@@ -6,6 +6,7 @@ on:
   pull_request:
     paths: 
       - 'node/**'
+      - 'libnode/**'
       - 'visaservice/thrift/**'
       - 'adapter/ph/**'
       - 'zpr-ext/**'
@@ -25,6 +26,10 @@ jobs:
 
     - name: Prepare Rust
       run: rustup default stable
+
+    - name: Build libnode
+      run: |
+        cd libnode && make all
 
     - name: Build
       run: |
