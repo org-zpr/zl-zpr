@@ -7,7 +7,7 @@ zpr:
       key: GExPGh5RE/nKo8WoN8EqknDDNIEjWBL6PZm08Uhvn0w=
       provider:
         - [zpr.adapter.cn, eq, node.zpr.org]
-      address: "fc5a:5052:90de::1" # ZPR contact addr
+      address: "fd5a:5052:90de::1" # ZPR contact addr
       interfaces:
         n0i0:
           netaddr: "192.168.0.55:5000" # POE
@@ -59,7 +59,7 @@ communications:
             - ping
           provider:
             - [zpr.adapter.cn, eq, service.zpr.org]
-          address: "10.1.0.8" # ZPR contact addr
+          address: "fd5a:5052:1::8080" # ZPR contact addr
           policies:
             - desc: specific client can access
               conditions:
