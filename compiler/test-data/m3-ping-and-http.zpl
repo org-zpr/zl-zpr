@@ -12,4 +12,5 @@ define ZWebService as a service with device.zpr.adapter.cn:'service.zpr.org'
 allow GoldenClient to access ZServicePingable
 allow GoldenClient to access ZWebService
 
+allow zpr.adapter.cn:'client.zpr.org' devices to access VisaService
 
