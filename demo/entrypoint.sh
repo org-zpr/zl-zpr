@@ -9,8 +9,6 @@ ip addr add 129.6.7.1/32 dev eth0
 # Ensure socket directory exists
 mkdir -p /var/run/zpr
 
-#!/bin/sh
-
 # Wait for the IPv6 address to be assigned
 echo "⏳ Waiting for fd5a:5052::2 to appear on eth0..."
 while ! ip -6 addr show eth0 | grep -q "fd5a:5052::2"; do
