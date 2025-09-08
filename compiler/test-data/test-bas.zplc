@@ -24,7 +24,7 @@ cert_path = ""
 api = "validation/2"
 client = "AuthService"
 cert_path = "bas-tls.crt"
-returns_attributes = [ "#user.government", "user.clearance", "#service.classified", "user.bas_id" ]
+returns_attributes = [ "endpoint.tint", "user.color", "#user.government", "user.clearance", "#service.classified", "user.bas_id" ]
 identity_attributes = [ "user.bas_id" ]
 provider = [[ "endpoint.zpr.adapter.cn", "bas.zpr.org" ]]
 # Will expect to find two service definitions later:
@@ -48,6 +48,10 @@ protocol = "http"
 
 [services.Image-database]
 protocol = "http"
+
+[services.database]
+protocol = "http"
+
 
 [services.gateway]
 protocol = "http"
