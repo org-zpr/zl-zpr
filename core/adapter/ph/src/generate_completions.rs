@@ -40,7 +40,7 @@ fn generate_completion(path: String) -> std::io::Result<()> {
     create_dir_all(&path)?;
 
     for (shell, extension) in shells_exts {
-        let formatted_path = format!("{path}/ph-cli.{extension}");
+        let formatted_path = format!("{path}/ph.{extension}");
         let file = File::create(formatted_path)?;
         let mut writer = BufWriter::new(file);
         generate(
