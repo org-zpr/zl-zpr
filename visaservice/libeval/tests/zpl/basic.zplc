@@ -17,8 +17,8 @@ cert_path = ""
 api = "validation/2"
 client = "AuthService"
 #cert_path = "bas-tls.crt"
-returns_attributes = [ "#user.red", "#user.green", "service.content", "user.bas_id"]
-identity_attributes = [ "user.bas_id" ]
+returns_attributes = [ "orange -> #user.orange", "red -> #user.red", "green -> #user.green", "content -> service.content", "bas_id -> user.bas_id"]
+identity_attributes = [ "bas_id" ]
 provider = [[ "endpoint.zpr.adapter.cn", "bas.zpr.org" ]]
 # Will expect to find two service definitions later:
 #    bas-vs and bas-client
