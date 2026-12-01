@@ -773,24 +773,25 @@ known-good set. Since zl-zipline#264 the demo's relay publishes no port: its
 Zodes dial it on the demo network, which is not NATed, so the relay observes
 each at its real container address (zl-zpr-demo#11).
 
-Last recorded full run: `build-sets/2026-11-24.yaml` (zl-zipline#237's
-release merge set S1, 2026-11-24, `--test unit,netns,docker`). It pins the
-set's PR heads: core `01d0cfe` (which also merges core's `zipline`, for
-core#147), the visa service `fe653fa` (= `v0.22.0`), the compiler `d4f0905`, the demo `eab0f29` and CoreDNS `39d49be`, all on
-zl-zpr-common `zl-v0.32.0` (`bf335f7`). Every tier passed: `unit` in the four
-built repositories; `netns` on the host route (`privilege: userns`), all
-fourteen scripts the core carries, with the seven adapter-era scripts skipped
-as absent from the checkout; and `docker` (stage, deploy, test, teardown) on
-the ported `dns-demo`. Its notes record the revisions that are not manifest
-entries: zl-zpr-common, zl-zpr-vsapi, zl-zpr-policy, and the zipline commit
-that pins the same set. It is the newest file in `build-sets/`, so a bare
-`zpr-dev build` builds it when the context checkout
+Last recorded full run: `build-sets/2026-12-01.yaml`, the monorepo
+baseline (zl-zipline#301), cut with `--tip --test all` from the frozen fork
+heads: core `60999a1`, the visa service `1151f7d`, the compiler `a6a8580`,
+the demo `ed6929e` and CoreDNS `39d49be`, on zl-zpr-common `zl-v0.32.0`.
+Every tier passed: `unit` in the four built repositories; `netns` on the host
+route (`privilege: userns`), all fourteen scripts; and `docker` (stage,
+deploy, test, teardown). Its notes record the revisions that are not manifest
+entries (zl-zpr-common, zl-zpr-policy, zl-zpr-vsapi, zl-zpr-utils,
+zl-zpr-dev-tools and zl-zpr-dev-context). It is the newest file in
+`build-sets/`, so a bare `zpr-dev build` builds it when the context checkout
 (`<workspace>/zl-zpr-dev-context` unless `--context` says otherwise; not the
 current directory) contains it; otherwise pass `--context <worktree>` or
-`--manifest <worktree>/build-sets/2026-11-24.yaml`. Either way, run a
-Zode-aware `zpr-dev`, such as the one the run used (dev-context `6db4e34`):
-an older one's netns drift guard rejects the Zode scripts it does not list. The run before it, `build-sets/2026-11-19T2133.yaml`
-(zl-zipline#264's merge set), was green the same way.
+`--manifest <worktree>/build-sets/2026-12-01.yaml`. Either way, run a
+Zode-aware `zpr-dev`, such as the one the run used (dev-context `02e6893`;
+any from `6db4e34` on lists every script this core carries): an older one's
+netns drift guard rejects the Zode scripts it does not list. The earlier
+`build-sets/2026-11-24.yaml` (zl-zipline#237's release merge set S1, pinning
+that set's PR heads) and `build-sets/2026-11-19T2133.yaml` (zl-zipline#264's
+merge set) were green the same way.
 
 `--test` selects: `none`, `default` (the flag absent means the same), `all`,
 or a comma-separated list. `default` selects every tier above with the
