@@ -21,7 +21,7 @@ env:
 jobs:
   zpr-ext:
     name: ZPR Utils
-    uses: org-zpr/zpr-dev-tools/.github/workflows/rust-build-test.yml@v1.5.0
+    uses: org-zpr/zl-zpr-dev-tools/.github/workflows/rust-build-test.yml@v1.5.1
     with:
       name: 'ZPR-Utils'
       path: './zpr-utils'
