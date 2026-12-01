@@ -5,13 +5,16 @@
 
 use std::process::Command;
 
+// Defines `DESCRIBE_ARGS`, the `git describe` arguments `build.rs` uses.
+include!("../src/describe_args.rs");
+
 /// True when `git describe` can answer for this checkout at test time —
 /// the precondition for the stamped suffix being a real describe string
 /// rather than the documented `(unknown)` fallback (git-less source
 /// archives, vendored trees, builders without a `git` executable).
 fn git_metadata_available() -> bool {
     Command::new("git")
-        .args(["describe", "--always", "--dirty", "--tags", "--match", "v*"])
+        .args(DESCRIBE_ARGS)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .map(|out| out.status.success())

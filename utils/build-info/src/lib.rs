@@ -11,7 +11,7 @@ include!(concat!(env!("OUT_DIR"), "/describe.rs"));
 ///
 /// The macro expands in the *calling* crate, so `<pkg-version>` is the
 /// caller's own `CARGO_PKG_VERSION` (org-zpr/zl-zipline#306). The suffix is
-/// `git describe --always --dirty --tags --match 'v*'`, or the value of
+/// `git describe --always --dirty --tags --match 'v[0-9]*'`, or the value of
 /// `ZPR_BUILD_ID` verbatim, or the literal `unknown` when neither is
 /// available; `build.rs` documents the precedence.
 #[macro_export]

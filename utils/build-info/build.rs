@@ -9,9 +9,10 @@
 //! Precedence:
 //! 1. `ZPR_BUILD_ID` set in the environment — used verbatim, no git run.
 //! 2. `git -c safe.directory=<repo root> describe --always --dirty --tags
-//!    --match 'v*'` run with the manifest directory as cwd. Only `v*` tags
-//!    name a release of this repository; other tags are ignored. The
-//!    `-c safe.directory` is
+//!    --match 'v[0-9]*'` run with the manifest directory as cwd. Only
+//!    `v<digit>…` tags name a release of this repository; other tags,
+//!    including imported history tags such as `visaservice/v…`, are
+//!    ignored (`src/describe_args.rs`). The `-c safe.directory` is
 //!    load-bearing: the documented container build runs as root over a
 //!    checkout owned by another uid, and without it git refuses ("dubious
 //!    ownership") and every binary silently stamps `unknown`. The directory
@@ -24,6 +25,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+// Defines `DESCRIBE_ARGS`, the `git describe` arguments.
+include!("src/describe_args.rs");
 
 fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
@@ -109,7 +113,7 @@ fn emit_rerun_path(manifest_dir: &str, safe_dir: &Path, args: &[&str]) {
 }
 
 /// Watch everything that can change the result of `git describe --dirty
-/// --tags --match 'v*'` without moving HEAD (zipline#64 review):
+/// --tags --match 'v[0-9]*'` without moving HEAD (zipline#64 review):
 ///
 /// - **Every tracked file.** Editing one flips `--dirty`, and it is the one
 ///   change that touches no git bookkeeping file at all — the index records
@@ -197,11 +201,7 @@ fn git_describe(manifest_dir: &str) -> String {
         }
     }
 
-    let describe = git(
-        manifest_dir,
-        &safe_dir,
-        &["describe", "--always", "--dirty", "--tags", "--match", "v*"],
-    );
+    let describe = git(manifest_dir, &safe_dir, &DESCRIBE_ARGS);
 
     match describe {
         Ok(out) if out.status.success() => {
