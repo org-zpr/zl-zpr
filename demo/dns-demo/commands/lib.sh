@@ -3,8 +3,8 @@
 #
 # One name table for the ZPR `ph` processes in the dns-demo docker env, plus a
 # single docker dispatch point (`on` / `on_tty`). Everything else in commands/
-# is a thin wrapper over these. Copied from multinode-demo's lib.sh, pruned to
-# docker-only dispatch: every process here runs in a local container.
+# is a thin wrapper over these. Dispatch is docker-only: every process here
+# runs in a local container.
 #
 # Each container runs one `ph zode`: the relay (which also hosts the visa
 # service) and three endpoint Zodes linked to it. Names match the containers.

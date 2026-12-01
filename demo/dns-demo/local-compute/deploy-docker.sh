@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Configure + run ZPR in the local docker env. Copied from multinode-demo's
-# deploy-docker.sh, pruned to local-only: the relay's address is compose's
+# Configure + run ZPR in the local docker env. Local-only: the relay's address is compose's
 # static IP, so this script only renders the policy's @@...@@ token,
 # generates vs_keys.toml, compiles the policy, brings the containers up, then
 # launches the ZPR processes in order via `docker exec`.

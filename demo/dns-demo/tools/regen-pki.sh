@@ -29,8 +29,7 @@ cd "$INC_DIR"
 
 # authpair NAME -- RSA-2048 identity keypair (bootstrap/auth key). Deliberately
 # NOT zpr-pki genkey: zplc loads bootstrap keys with load_rsa_public_key
-# (zpr-compiler src/crypto.rs), so these must be RSA, exactly like
-# multinode-demo's. zpr-pki stays the tool for everything X25519 (noise).
+# (compiler/src/crypto.rs), so these must be RSA. zpr-pki stays the tool for everything X25519 (noise).
 authpair() {
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
     -out "$1-private-key.pem" 2>/dev/null

@@ -11,9 +11,6 @@ endpoint Zodes linked to it: a web service, a client and a CoreDNS resolver
 ZPL service name (`web.demo`) over the overlay and gets the current provider's
 address from the VS admin API.
 
-Copied and pruned from `multinode-demo/`: docker technique only, none of its
-OCI/OpenTofu parts.
-
 ## Contents
 
 | Path | What |
@@ -220,8 +217,7 @@ identity-key/value JSON shape.
 
 ## PKI (zpr-conf/include/)
 
-All keys and certs are freshly generated for this demo — nothing is shared
-with `multinode-demo`. Each Zode has an RSA auth key (`<name>-private-key.pem`,
+All keys and certs are freshly generated for this demo. Each Zode has an RSA auth key (`<name>-private-key.pem`,
 its `[bootstrap]` key in the policy) and an X25519 link key with a cert signed
 by `auth-ca.crt` (`<name>-noise.{key,crt}`), from
 `zpr-visaservice/tools/zpr-pki` (CNs: `node.demo`, `web.demo`, `dns.demo`,
@@ -232,4 +228,4 @@ because Go's TLS verifier (the I1 CoreDNS plugin) ignores CN, and `zpr-pki
 gensignedcert` cannot emit a SAN. Regenerate with `tools/regen-pki.sh`.
 
 These are demo credentials for a private, local fixture; they are committed
-on purpose, like `multinode-demo`'s.
+on purpose.

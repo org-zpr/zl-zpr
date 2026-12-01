@@ -3,7 +3,7 @@
 # endpoint Zodes linked to it. Bring up via local-compute/deploy-docker.sh (it
 # assembles local-compute/conf/<name>/ first, then `docker compose up -d`).
 #
-# Subnet is 172.30.1.0/24 so it can coexist with multinode-demo's 172.30.0.0/24.
+# Subnet is 172.30.1.0/24.
 services:
   # The relay Zode (node.demo) with the visa service and valkey beside it, in
   # one network namespace: vs.zpr (fd5a:5052::1) is a second address on the

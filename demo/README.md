@@ -1,12 +1,9 @@
 # ZPR Demos
 
-This repo contains various demos of the ZPR project. Each demo has its own `README.md` with more detailed information.
+Demos of the ZPR project. Each demo has its own `README.md` with more detailed information.
 
-## containerized-demo 
+## dns-demo
 
-Shows a running ZPRnet 
-
-## iot-demo 
-
-Shows the integration of ZPR into the Oracle IoT platform
-
+A docker-compose ZPRnet of `ph zode` processes: a relay hosting the visa
+service and three endpoint Zodes, with DNS resolution of ZPL service names
+through the CoreDNS `zpr` plugin. `zpr-dev build` runs it as its docker tier.

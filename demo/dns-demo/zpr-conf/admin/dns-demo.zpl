@@ -16,8 +16,7 @@ Define vs-admin as a service.
 # attribute reference anywhere in ZPL the attrfile store never loads, alice
 # never receives a user.* attribute, and a bare `users` condition
 # (user.zpr.authority presence) can never match. Qualifying with access:all
-# (alice's value in attrfile.json) weaves the store — the same shape
-# multinode-demo uses (`Allow access:all users to access services.`).
+# (alice's value in attrfile.json) weaves the store.
 Allow access:all users to access web.
 
 Allow access:all users to access zpr-dns.
