@@ -19,9 +19,10 @@ common constants, and IDL schemas used across ZPR services and libraries.
 - Rust crate `zpr` with shared types (addresses, DNs, packet metadata, and
   helpers for writing/serializing structures).
 - Feature-gated policy and VSAPI type wrappers used by multiple services.
-- IDL sources for ZPR sub-protocols. These are included as **submodules**.
-  - `zpr-policy/` Policy schema (Cap'n Proto). 
-  - `zpr-vsapi/` Visa Service API IDL (Cap'n Proto).  
+- Bindings for the ZPR sub-protocol IDLs, compiled by `build.rs` from the
+  sibling directories of this repository:
+  - `../policy/` Policy schema (Cap'n Proto).
+  - `../vsapi/` Visa Service API IDL (Cap'n Proto).
 
 ## Crate features
 - `policy` - builds Cap'n Proto bindings and helpers for policy types.
