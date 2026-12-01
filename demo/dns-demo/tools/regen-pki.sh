@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Regenerate every key and cert in ../zpr-conf/include/ from scratch.
 #
-#   ZPR_ROOT=/path/to/repos [ZPR_REPO_PREFIX=zl-] tools/regen-pki.sh
+#   tools/regen-pki.sh
 #
-# X25519 link (noise) material comes from zpr-visaservice's tools/zpr-pki
+# X25519 link (noise) material comes from visaservice/tools/zpr-pki
 # (RFC 8410 X.509). The admin TLS cert is deliberately NOT zpr-pki: it must
 # carry subjectAltName = DNS:vs.zpr, IP:fd5a:5052::1 (Go's verifier ignores CN,
 # and the I1 CoreDNS plugin pins this CA with no insecure fallback), and
@@ -14,9 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INC_DIR="$(cd "$SCRIPT_DIR/../zpr-conf" && pwd)/include"
 
-: "${ZPR_ROOT:?ZPR_ROOT must point to the directory containing the ZPR repositories}"
-ZPR_REPO_PREFIX="${ZPR_REPO_PREFIX:-}"
-PKI="$ZPR_ROOT/${ZPR_REPO_PREFIX}zpr-visaservice/tools/zpr-pki"
+PKI="$SCRIPT_DIR/../../../visaservice/tools/zpr-pki"
 [ -x "$PKI" ] || { echo "ERROR: zpr-pki not found/executable at $PKI" >&2; exit 1; }
 
 DAYS=3650

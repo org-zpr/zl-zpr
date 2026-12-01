@@ -4,8 +4,8 @@
 # user-only, both) plus evals pinning which policies match each shape.
 set -euo pipefail
 
-ZPT_BIN=$(realpath "$(dirname $0)/../target/debug/zpt")
-INPUT=$(realpath "$(dirname $0)/pregen/zpt-test-oidc.zpt")
+ZPT_BIN=$(realpath "$(dirname $0)/../../target/debug/zpt")
+INPUT=$(realpath "${PREGEN:-$(dirname $0)/pregen}/zpt-test-oidc.zpt")
 
 PROG_CMD=("$ZPT_BIN" -i "$INPUT" --json)
 

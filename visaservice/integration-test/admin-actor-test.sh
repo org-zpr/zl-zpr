@@ -18,7 +18,8 @@
 # harness assembles the service in-process instead).
 set -euo pipefail
 
-REPO_ROOT=$(realpath "$(dirname "$0")/..")
+# The repository root: the Cargo workspace and its target/ directory.
+REPO_ROOT=$(realpath "$(dirname "$0")/../..")
 VS_ADMIN_BIN="$REPO_ROOT/target/debug/vs-admin"
 
 cd "$REPO_ROOT"

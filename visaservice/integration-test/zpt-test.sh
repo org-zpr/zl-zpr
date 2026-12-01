@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ZPT_BIN=$(realpath "$(dirname $0)/../target/debug/zpt")
-INPUT=$(realpath "$(dirname $0)/pregen/zpt-test.zpt")
+ZPT_BIN=$(realpath "$(dirname $0)/../../target/debug/zpt")
+INPUT=$(realpath "${PREGEN:-$(dirname $0)/pregen}/zpt-test.zpt")
 
 # Verify there are two EVAL+ALLOW objects for instruction=1
 result=$("$ZPT_BIN" -i "$INPUT" --json | jq -s '[.[] | select(.kind=="EVAL" and .instruction==1 and .decision=="ALLOW")] | length == 2')

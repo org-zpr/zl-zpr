@@ -1,4 +1,7 @@
-ZPLC ?= zplc
+# The ZPL compiler: by default this repository's debug build
+# (`cargo build -p zplc` at the root). Set ZPLC to use another.
+HERE := $(dir $(lastword $(MAKEFILE_LIST)))
+ZPLC ?= $(abspath $(HERE)../../../target/debug/zplc)
 KEY := zpr-rsa-key.pem
 
 OBJS := oidc-file-interplay.bin2 attr-query.bin2 zodes-policy-reauth.bin2 zodes-policy-reauth-no-zb.bin2 zodes-policy-reauth-no-zc.bin2 zodes.bin2 zodes-unlinked.bin2 zodes-pair.bin2 zodes-direct.bin2 zodes-login.bin2 zodes-rejoin.bin2 zodes-ping.bin2
@@ -12,8 +15,8 @@ info:
 	@echo make rebuild - run a clean followed by an all.
 	@echo
 	@echo Requires zplc 0.21.x, the only version the visa service loads.
-	@echo Requires that \'zplc\' the ZPL compiler is in your path.
-	@echo Or you can set path to zplc by setting ZPLC variable.
+	@echo Uses the repository\'s debug zplc, built by cargo build -p zplc at the root.
+	@echo Set ZPLC to use another.
 	@echo
 
 all: $(OBJS)

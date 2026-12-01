@@ -1,4 +1,7 @@
-
+# The visa service's script tests, against the debug zpt and vs-admin in the
+# repository root's target/ directory. The zpt scripts read their fixtures
+# from pregen/; set PREGEN to another directory holding the same files (the
+# root `make test` points it at a copy recompiled by this tree's zplc).
 .PHONY: test
 
 test:

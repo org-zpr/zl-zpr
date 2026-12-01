@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ZPT_BIN=$(realpath "$(dirname $0)/../target/debug/zpt")
-INPUT=$(realpath "$(dirname $0)/pregen/zpt-test-connect.zpt")
+ZPT_BIN=$(realpath "$(dirname $0)/../../target/debug/zpt")
+INPUT=$(realpath "${PREGEN:-$(dirname $0)/pregen}/zpt-test-connect.zpt")
 
 PROG_CMD=("$ZPT_BIN" -i "$INPUT" --json)
 

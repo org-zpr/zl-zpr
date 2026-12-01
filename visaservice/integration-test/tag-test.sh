@@ -3,8 +3,8 @@
 # allowed to web1, while bob (no tag) and carol (no color) get no match.
 set -euo pipefail
 
-ZPT_BIN=$(realpath "$(dirname $0)/../target/debug/zpt")
-INPUT=$(realpath "$(dirname $0)/pregen/tag-test.zpt")
+ZPT_BIN=$(realpath "$(dirname $0)/../../target/debug/zpt")
+INPUT=$(realpath "${PREGEN:-$(dirname $0)/pregen}/tag-test.zpt")
 
 out=$("$ZPT_BIN" -i "$INPUT" --json)
 

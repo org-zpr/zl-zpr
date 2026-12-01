@@ -71,15 +71,14 @@ source "$(dirname "$0")/lib/zode_funcs.sh"
 
 ZODE_POLICY_BIN=attr-query.bin2
 
-# The reference zpr-attr/1 server (zl-zpr-visaservice zpr-attr-server,
-# zipline#80). CI extracts it from the visa-service release next to this
-# script; locally, build it in zl-zpr-visaservice (`cargo build -p
-# zpr-attr-server`) and copy it here, or point ZPR_ATTR_SERVER_BIN at it.
-ZPR_ATTR_SERVER_BIN="${ZPR_ATTR_SERVER_BIN:-$(realpath -s "$(dirname "$0")/zpr-attr-server")}"
+# The reference zpr-attr/1 server (visaservice/zpr-attr-server,
+# zipline#80), from the repository's debug build (lib/zode_funcs.sh);
+# ZPR_ATTR_SERVER_BIN overrides it.
+ZPR_ATTR_SERVER_BIN="${ZPR_ATTR_SERVER_BIN:-$ZPR_TARGET_DIR/zpr-attr-server}"
 # Optional: with a zpdump on hand the both-services check runs first.
 # Absent, the check is skipped with a warning (the fixture Makefile's
 # compile is the fallback evidence).
-ZPDUMP_BIN="${ZPDUMP_BIN:-$(realpath -s "$(dirname "$0")/zpdump" 2>/dev/null || true)}"
+ZPDUMP_BIN="${ZPDUMP_BIN:-$ZPR_TARGET_DIR/zpdump}"
 
 # The attribute service listens on the relay namespace's loopback; the
 # port is pinned in the fixture's [trusted_services.zipline] url.
@@ -93,8 +92,8 @@ REVOKE_POLL_SECS=25
 
 if [ ! -e "$ZPR_ATTR_SERVER_BIN" ]; then
   echo "zpr-attr-server binary not found, expected it at $ZPR_ATTR_SERVER_BIN"
-  echo "build it in zl-zpr-visaservice: cargo build -p zpr-attr-server"
-  echo "then copy target/debug/zpr-attr-server next to this script, or set ZPR_ATTR_SERVER_BIN"
+  echo "build it at the repository root: cargo build -p zpr-attr-server"
+  echo "or set ZPR_ATTR_SERVER_BIN"
   exit 1
 fi
 

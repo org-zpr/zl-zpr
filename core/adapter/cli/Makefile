@@ -6,16 +6,19 @@ build:
 	cargo build --verbose
 
 .PHONY: release
+# Release build with the release-ph profile (panic=abort), as ph-cli ships;
+# the binary lands in target/release-ph/ at the repository root.
 release:
-	cargo build -r
+	cargo build --profile release-ph
 
 .PHONY: test
 test:
 	cargo test --verbose
 
 .PHONY: clean
+# Only this crate's artifacts: the target/ directory is the whole workspace's.
 clean:
-	cargo clean
+	cargo clean -p ph-cli
 
 # Create the completion scripts for the CLI
 TARGET_DIR = completions

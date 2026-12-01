@@ -1,4 +1,7 @@
-ZPLC ?= zplc
+# The ZPL compiler: by default this repository's debug build
+# (`cargo build -p zplc` at the root). Set ZPLC to use another.
+HERE := $(dir $(lastword $(MAKEFILE_LIST)))
+ZPLC ?= $(abspath $(HERE)../../../target/debug/zplc)
 KEY := zpr-rsa-key.pem
 
 OBJS := zpt-test.bin2 zpt-test-oidc.bin2
@@ -10,8 +13,8 @@ info:
 	@echo make clean - removes all the .bin policy files
 	@echo make all   - recompiles out of date policy files
 	@echo
-	@echo Requires that \'zplc\' the ZPL compiler is in your path.
-	@echo Or you can set path to zplc by setting ZPLC variable.
+	@echo Uses the repository\'s debug zplc, built by cargo build -p zplc at the root.
+	@echo Set ZPLC to use another.
 	@echo
 
 all: $(OBJS)

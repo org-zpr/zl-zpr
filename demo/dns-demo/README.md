@@ -49,14 +49,14 @@ discovers the client's address by CN via the VS admin API.
 
 ## Build
 
-Sibling checkouts of `zpr-core`, `zpr-visaservice`, `zpr-compiler` and
-`zl-zpr-coredns` are required (the Rust toolchain builds the first three in
-place; Go ≥ the version in `zl-zpr-coredns/go.mod` builds the resolver):
+The ZPR binaries are built from this repository's Cargo workspace. The
+resolver needs a `zl-zpr-coredns` checkout, by default next to this
+repository, and Go ≥ the version in its `go.mod`:
 
 ```sh
-make ZPR_ROOT=/path/to/repos
-# renamed checkouts (e.g. zl-zpr-core):
-make ZPR_ROOT=/path/to/repos ZPR_REPO_PREFIX='zl-'
+make
+# a zl-zpr-coredns checkout elsewhere:
+make COREDNS_DIR=/path/to/zl-zpr-coredns
 
 docker build -t zpr-dns-demo .
 ```
@@ -220,7 +220,7 @@ identity-key/value JSON shape.
 All keys and certs are freshly generated for this demo. Each Zode has an RSA auth key (`<name>-private-key.pem`,
 its `[bootstrap]` key in the policy) and an X25519 link key with a cert signed
 by `auth-ca.crt` (`<name>-noise.{key,crt}`), from
-`zpr-visaservice/tools/zpr-pki` (CNs: `node.demo`, `web.demo`, `dns.demo`,
+`visaservice/tools/zpr-pki` (CNs: `node.demo`, `web.demo`, `dns.demo`,
 `alice`). The visa service needs neither: it runs on the relay's TUN and
 authenticates by construction. The admin TLS cert is a plain openssl self-signed RSA
 cert carrying `subjectAltName = DNS:vs.zpr, IP:fd5a:5052::1` — required

@@ -12,16 +12,16 @@
 #   make docker-shell                     # root shell in this directory
 #
 # Host prerequisites: Docker running and the caller in the `docker` group.
-# The binaries are still built on the host (`make` in the repo root, plus the
-# vs / vs-admin / zpr-attr-server / zpdump symlinks next to the scripts) and
-# are bind-mounted into the container, not built inside it.
+# The binaries are still built on the host (`make build` at the repository
+# root puts ph, ph-cli, vs, vs-admin, zpr-attr-server and zpdump in its
+# target/debug/) and are bind-mounted into the container, not built inside it.
 
 IMAGE      ?= zpr-integration-test
 BASE_IMAGE ?= ubuntu:26.04
 
-# The vs, vs-admin, zpdump, ... symlinks point into sibling repositories two
-# levels up, so mount the whole workspace at the same absolute path and they
-# resolve unchanged inside the container.
+# The scripts find the binaries in the repository root's target/ directory,
+# two levels up, so mount the whole repository at the same absolute path and
+# the default paths resolve unchanged inside the container.
 WORKSPACE  := $(abspath $(CURDIR)/../..)
 
 # ponytail: --privileged covers CAP_SYS_ADMIN/CAP_NET_ADMIN for netns, /dev/net/tun,

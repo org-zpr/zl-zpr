@@ -60,7 +60,7 @@ ZODE_POLICY_BIN=oidc-file-interplay.bin2
 # Optional: with a zpdump on hand the both-services check runs before any
 # namespace is set up. Absent, the check is skipped with a warning (the
 # fixture Makefile's compile is the fallback evidence).
-ZPDUMP_BIN="${ZPDUMP_BIN:-$(realpath -s "$(dirname "$0")/zpdump" 2> /dev/null || true)}"
+ZPDUMP_BIN="${ZPDUMP_BIN:-$ZPR_TARGET_DIR/zpdump}"
 
 # happyfile's expiration_seconds in the fixture; the TTL-expiry refresh leg
 # waits this out (plus slack). Keep in sync with oidc-file-interplay.zplc.

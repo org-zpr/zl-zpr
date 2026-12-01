@@ -1,4 +1,4 @@
-# Runtime image for zl-zpr-core/integration-test.
+# Runtime image for core/integration-test.
 #
 # The test scripts stand up a ZPRnet on network namespaces inside an
 # unprivileged user namespace (`unshare -nr`, see lib/common_funcs.sh), so on

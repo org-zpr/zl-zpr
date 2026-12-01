@@ -1,5 +1,5 @@
 
-.PHONY: all build test clean check submodules-pull submodules-update bench
+.PHONY: all build test clean check bench
 
 all: build
 
@@ -12,18 +12,9 @@ test:
 check:
 	cargo fmt --check && cargo rustc --lib -- -D warnings
 
+# Only this crate's artifacts: the target/ directory is the whole workspace's.
 clean:
-	cargo clean
-
-# This command updates your local submodules if the submodule has been pointed
-# to a new commit in the remote branch
-submodules-pull:
-	git submodule update --init --recursive
-
-# This command will point the submodule to a new commit when the repo it points
-# to has been updated
-submodules-update:
-	git submodule update --remote --merge
+	cargo clean -p zpr
 
 bench: 
 	cargo bench --features vsapi,rcu-aarc
