@@ -1,7 +1,7 @@
 ---
 name: zpr-project
-description: Use when working on the zipline fork of ZPR (org-zpr/zl-zpr-*) — taking a task from a pd plan or a GitHub issue to merged PR. Also use on "work on the next issue" / "what is next", which takes ready pd work first, else picks the next unblocked issue from the tracker, and runs the pickup sequence.
-version: 2.11.1
+description: Use when working on ZPR in the org-zpr/zl-zpr monorepo — taking a task from a pd plan or a GitHub issue to merged PR. Also use on "work on the next issue" / "what is next", which takes ready pd work first, else picks the next unblocked issue from the tracker, and runs the pickup sequence.
+version: 3.0.0
 license: proprietary
 metadata:
   tags: [zpr, rust, capnp, networking, zero-trust]
@@ -11,106 +11,84 @@ metadata:
 
 ## When to Use
 
-Load this whenever the task touches ZPR: any `zl-zpr-*` repo in the `org-zpr`
-organization,
-the visa service, the ZPL compiler or ZPL policy, the packet handler `ph` (the Zode),
-the `policy.capnp` / `vs.capnp` schemas, or the ZPR RFCs.
+Load this whenever the task touches ZPR: the `org-zpr/zl-zpr` repository (or
+`zl-zpr-coredns` beside it), the visa service, the ZPL compiler or ZPL policy,
+the packet handler `ph` (the Zode), the `policy.capnp` / `vs.capnp` schemas, or
+the ZPR RFCs.
 
 ZPR = Zero-trust Packet Routing.
 
-**Fork layout.** The zipline workspace is a set of forks: every `zl-zpr-<name>`
-repository in `org-zpr` is a fork of `org-zpr/zpr-<name>` — except
-`zl-zpr-coredns`, a new non-fork Go repository — and all are
-public. **Branches and PRs live in the forks. Issues do not** — they are filed
-centrally in `org-zpr/zl-zipline`, a tracker-only repository with no code, and
-each one names the fork its code belongs in. So a task is `org-zpr/zl-zipline#7`
-while its branch and PR are in `org-zpr/zl-zpr-visaservice`. A second issue
-source, `org-zpr/zipline` (gated by org project #5), works the same way — issue in
-`org-zpr/zipline`, code in the forks; see "Second source" under "Picking the next
-issue". Issues in any `org-zpr/zpr-<name>` repository are **never** work for this
-agent, and those repositories are never touched.
+**Repository layout.** All the ZPR code is in **one public repository,
+`org-zpr/zl-zpr`**, one directory per component (`core/`, `visaservice/`,
+`compiler/`, `common/`, ...; `docs/LAYOUT.md` maps them). CoreDNS with the
+`zpr` plugin is the separate public `org-zpr/zl-zpr-coredns`, pinned by
+`coredns.ref`, and the RFCs are `org-zpr/zl-zpr-rfcs`. The `zl-zpr-*` forks
+that this repository was assembled from are archived: never open a branch,
+PR or issue there. **Branches and PRs live in `org-zpr/zl-zpr`. Issues do
+not** — they are filed centrally in `org-zpr/zl-zipline`, a private
+tracker-only repository with no code. So a task is `org-zpr/zl-zipline#7`
+while its branch and PR are in `org-zpr/zl-zpr`. A second issue source,
+`org-zpr/zipline` (gated by org project #5), works the same way — issue in
+`org-zpr/zipline`, code in `org-zpr/zl-zpr`; see "Second source" under "Picking
+the next issue". Issues in any `org-zpr/zpr-<name>` repository are **never**
+work for this agent, and those repositories are never touched.
 
 The project board for tracker issues is the **org-owned project #6 "zl-zpr"**
 (https://github.com/orgs/org-zpr/projects/6), private. For `org-zpr/zipline` issues
 it is the **org-owned project #5 "zipline"** (https://github.com/orgs/org-zpr/projects/5).
-No other board tracks this work — in particular not the retired `mk zl-zpr project`
-(user project #1 under `mkolehmainen`), which project #6 replaced on 2026-10-29.
+No other board tracks this work.
 
-Each fork has two long-lived branches: **`zipline`** is the working branch and the
-repository default, and **`main`** is a read-only mirror of upstream that nothing
-should ever commit to. Work targets `zipline`. See "Git / PR conventions" for the
-`gh pr create` footgun this creates. The one exception is **`zl-zpr-coredns`**:
-not a fork, so no upstream mirror exists — its working and default branch is
-**`main`**, and branches and PRs there start from and target `main`.
-
-The forks and the tracker were created under the personal `mkolehmainen`
-account and transferred to `org-zpr` on 2026-10-29 (`org-zpr/zl-zipline#207`;
-the tracker was renamed `zipline` → `zl-zipline`). Old URLs redirect, but every
-reference in the code, including the Cargo Git dependencies (`#209`), now names
-`org-zpr`, and the tracker's board moved to org project #6. Because
-forks and upstream now share an organization, write access no longer keeps you
-out of `org-zpr/zpr-*`; only the rule below and upstream's branch protection do.
+`org-zpr/zl-zpr` has one long-lived branch, **`main`**: branches start from it
+and PRs target it. `zl-zpr-coredns` works the same way.
 
 This skill covers **process**: how a task gets from an issue to a merged PR, and
-the traps specific to these repositories. It deliberately does *not* restate the
-architecture, the repository inventory, or the build procedure — those live in
-`zl-zpr-dev-context/docs/` and are maintained there. See "Where the knowledge lives".
+the traps specific to this repository. It deliberately does *not* restate the
+architecture, the layout, or the build procedure — those live in `docs/` and
+are maintained there. See "Where the knowledge lives".
 
 ## Reading the paths in this document
 
 - `scripts/...` and `references/...` are relative to **this skill's directory**.
-- `docs/...` is relative to the **`zl-zpr-dev-context` checkout**. The generated
-  `AGENTS.md` in whatever repository you are working in spells out the absolute
-  path in its `INDEX` section; use that.
-- A bare `zl-zpr-core/...` or `zl-zpr-visaservice/...` is relative to the **workspace
-  root** (`~/src/zl_zpr` by default, or `$ZPR_WORKSPACE`).
+- Every other path (`docs/...`, `core/...`, `visaservice/...`) is relative to
+  the **root of the `zl-zpr` checkout**.
+- `<workspace>` is the directory that holds the `zl-zpr`, `zl-zpr-coredns` and
+  `zl-zpr-rfcs` checkouts side by side.
 
 ## Where the knowledge lives
 
-Every repository in the workspace has a generated `AGENTS.md` carrying a
-**required-reading table** that maps the task you are about to do to the
-documents you must read first. Consult that table; it is the index, not this
-skill. The entries you will reach for most:
+The root `AGENTS.md` carries a **required-reading table** that maps the task
+you are about to do to the documents you must read first. Consult that table;
+it is the index, not this skill. A component may add its own `AGENTS.md`
+(for example `visaservice/AGENTS.md`). The entries you will reach for most:
 
 | Question | Document |
 |---|---|
-| What repository owns this, and what is in it? | `docs/REPOSITORIES.md` |
-| How do I build, test, or check it? What are the cross-repo deps? | `docs/BUILD.md` |
+| What directory owns this, and what is in it? | `docs/LAYOUT.md` |
+| How do I build, test, or check it? What does CI run? | `docs/BUILD.md` |
 | How does the system fit together? What do the terms mean? | `docs/SYSTEM_OVERVIEW.md`, `docs/TERMINOLOGY.md` |
 | Which RFC covers this, and where is it? | `references/rfc-index.md` |
 
 Two standing rules from `AGENTS.md` worth repeating, because they bite:
 **the docs record design intent and the code wins** — check a document's
 `## Implementation status` section before assuming a feature exists. And **a
-change to what policy can express usually spans three repositories**: the
-grammar and compiler in `zl-zpr-compiler`, the schema in `zl-zpr-policy`, and the
-evaluator in `zl-zpr-visaservice`.
+change to what policy can express usually spans three components**: the
+grammar and compiler in `compiler/`, the schema in `policy/`, and the
+evaluator in `visaservice/`. In one repository that is one branch and one PR.
 
-## Working in the workspace
+## Working in the repository
 
-The workspace is managed by `zpr-dev` (in `zl-zpr-dev-context/zpr-dev`). Do not
-clone repositories by hand — that produces a checkout with no generated context
-in it.
+Clone once, side by side under `<workspace>`:
 
-| Need | Command |
-|---|---|
-| A repository that is not checked out yet | `zpr-dev setup` |
-| This skill and the docs up to date before pickup | `zpr-dev update` (context checkout only) |
-| Up-to-date source repositories before starting work | `zpr-dev update --all` |
-| Which checkouts are dirty, behind, or stale | `zpr-dev status` |
-| Context files regenerated after a `docs/` change | `zpr-dev sync` |
-| Workspace health, exit 1 on problems | `zpr-dev validate` |
+```bash
+git clone https://github.com/org-zpr/zl-zpr.git
+git clone https://github.com/org-zpr/zl-zpr-coredns.git   # for zpr-dev build and the DNS demo
+```
 
-No `zpr-dev` command resets, rebases, stashes, pushes, or switches branches, so
-none of them can eat your work. `--dry-run` prints what would happen.
-
-**`AGENTS.md` and `CLAUDE.md` in a workspace repository are generated build
-artifacts.** They are rendered from `zl-zpr-dev-context/AGENTS.md` plus that
-repository's own `AGENTS.repo.md`, with documentation paths rewritten absolute.
-Never edit one, and never commit one — they will show as dirty or untracked in
-`git status` in every repository, and that is expected. A convention that should
-apply org-wide belongs in `zl-zpr-dev-context/AGENTS.md`; one that is specific to a
-single repository belongs in that repository's `AGENTS.repo.md`.
+`git pull` keeps `zl-zpr`, and with it this skill and the docs, up to date.
+`AGENTS.md` and `CLAUDE.md` are ordinary committed files: edit them in a PR
+like any other. A convention that applies to the whole repository belongs in
+the root `AGENTS.md`; one specific to a component belongs in that component's
+`AGENTS.md`.
 
 Before branching: fetch, and **check for an existing remote branch for your
 issue.** Branching a known branch name from `origin/main` silently discards
@@ -126,9 +104,8 @@ for the commands, the work loop, targets, gates, and handoff notes. This section
 adds only the ZPR mapping; it does not repeat `pd skill`.
 
 **Detection.** `pd` is available when `pd whoami` exits 0. The URL and token come
-from the workspace `.pd/` directory, so run it from inside the workspace.
-Below, `<workspace>` is the workspace root that `zpr-dev` uses: `--workspace`,
-else `$ZPR_WORKSPACE`, else `~/src/zl_zpr`. If it fails, use "Picking the next issue" and do not stop.
+from the `<workspace>/.pd/` directory, so run it from inside `<workspace>`
+(a worktree under `<workspace>/.worktrees/` counts). If it fails, use "Picking the next issue" and do not stop.
 
 **Project filter (site-specific).** A site can limit an agent to some pd project
 tags. The list is in the site's own instructions, for example a
@@ -141,29 +118,28 @@ site names no tags, do not filter. If a filtered command prints
 `hint: no plan has project TAG`, report the tag as possibly misspelled
 (`pd projects` lists the tags in use).
 
-**How pd maps onto ZPR.** One pd plan is one feature, however many forks it
-touches. Each fork it touches is one **target** of the plan.
+**How pd maps onto ZPR.** One pd plan is one feature. Its target is normally
+the one repository, `org-zpr/zl-zpr`; a feature that also changes CoreDNS has a
+second target for `org-zpr/zl-zpr-coredns`.
 
 | pd | ZPR |
 |---|---|
-| plan | One feature. The body holds the scope, the interface contracts between targets, the acceptance criteria, and the GitHub issue it comes from, if any. |
-| target | One fork. `name` is the fork name without `zl-zpr-` (`compiler`, `visaservice`, `dev-context`); `repo` is `https://github.com/org-zpr/<fork>.git`; `branch` is `feature/<topic>`, the same in every target; `base` is `zipline` (`main` for `zl-zpr-coredns`). |
+| plan | One feature. The body holds the scope, the interface contracts between components, the acceptance criteria, and the GitHub issue it comes from, if any. |
+| target | One repository. `name` is `zl-zpr` (or `coredns`); `repo` is `https://github.com/org-zpr/zl-zpr.git`; `branch` is `feature/<topic>`; `base` is `main`. |
 | task | Belongs to one target. Its branch is `<target-branch>--tN`, made from the target branch. `pd resume tN` prints it under `TARGET`. |
-| pointer | `pd pointer tN "<fork>:<task-branch> @ <sha>"`, after you push. |
+| pointer | `pd pointer tN "<repo>:<task-branch> @ <sha>"`, after you push. |
 | review | One PR per target: target branch into its base (see "Finishing a target"). |
 
-Order across forks is ordinary task ordering: a consumer's task is
-`--blocked-by` the definer's task, which is the old "wait for the definer to
-merge" rule moved into pd. pd has no "wait until another target's PR has merged"
-dependency. So when a consumer must pin a *merged* revision of another fork (a
-`zl-zpr-common` submodule bump, a tagged Cargo Git dependency), split that
-consumer into a second plan and order the plans with `pd plan block-by`. The
-first plan's body says which tag the second plan needs; tags follow
-`docs/BUILD.md` ("Versions and tags").
+Order between tasks is ordinary task ordering: a task that consumes another's
+interface is `--blocked-by` it. A change that spans components (a schema in
+`policy/`, the compiler and the evaluator) is one branch and one PR; there is
+no pin to move between them. A CoreDNS change the tree depends on merges in
+`zl-zpr-coredns` first, then a `zl-zpr` task moves `coredns.ref` to the merged
+commit.
 
 **Pickup order.** On *"work on the next issue"* (or *"what is next"*):
 
-1. `zpr-dev update` (pickup step 0 below; the same rules apply).
+1. `git pull` in the `zl-zpr` checkout (pickup step 0 below; the same rules apply).
 2. `pd ready`. If it lists a task, read its target name with
    `pd task show tN --json` (`.target`), and the target's repo and branches with
    `pd plan show pN`.
@@ -174,12 +150,8 @@ first plan's body says which tag the second plan needs; tags follow
    matches the worktree. If the claim fails, remove the worktree and go back to
    step 2. Only after the claim succeeds, create the branches (see "The target
    branch") and do the required reading the task implies.
-   **The worktree has no generated `AGENTS.md`**: `zpr-dev` writes it only into
-   `<workspace>/<fork>`, and it is untracked. Read
-   `<workspace>/<fork>/AGENTS.md` (the "Coding conventions" source of truth)
-   before you write code. If the task changes the fork's `AGENTS.repo.md`, read
-   that file in the worktree too, because the generated copy reflects the main
-   checkout's version.
+   Read the worktree's `AGENTS.md` (the "Coding conventions" source of truth),
+   and the `AGENTS.md` of any component you touch, before you write code.
 4. If no task is ready, run `pd plan ready`. It lists only plans that
    `pd plan start` accepts now: approved, every blocking plan completed, and no
    open gate. Take the first one, run `pd plan start pN`, and go back to step 2.
@@ -194,17 +166,12 @@ first plan's body says which tag the second plan needs; tags follow
    issue".
 
 **One worktree per claim.** `pd` stores a claim per working directory. Work each
-task in its own `git worktree` of the target's fork, and run every `pd` command
-for that task from there. Two agents never share a directory. Put the worktree
-inside the workspace, at `<workspace>/.worktrees/<fork>--tN`, so `pd` still
-finds the workspace `.pd/` directory. Remove it after `pd done` or `pd release`.
-If the fork has initialized submodules (`zl-zpr-common`), git refuses
-`git worktree remove` ("working trees containing submodules cannot be moved or
-removed"). `--force` discards uncommitted work, so first confirm that
-`git status --porcelain` and `git submodule foreach --quiet git status --porcelain`
-both print nothing and the branch is pushed, then run `git worktree remove --force`.
+task in its own `git worktree` of the target's repository, and run every `pd`
+command for that task from there. Two agents never share a directory. Put the
+worktree at `<workspace>/.worktrees/<repo>--tN`, so `pd` still finds the
+`<workspace>/.pd/` directory. Remove it after `pd done` or `pd release`.
 
-**The target branch.** After a successful claim, if the fork does not have the
+**The target branch.** After a successful claim, if the repository does not have the
 target branch yet (`git ls-remote --heads origin <target-branch>`), create it from
 its base and push it. Then make the task branch from the target branch. Target branches are named
 `feature/<topic>`; this is the one exception to the `<login>/<topic>` rule in
@@ -215,30 +182,26 @@ its base and push it. Then make the task branch from the target branch. Target b
 1. The task branch passes the repository's build gate (`make check`; see "Coding
    conventions"). If the task touches a "Gate escalation" path, the netns tier
    is part of the gate here too.
-2. Push the task branch, then `pd pointer tN "<fork>:<task-branch> @ <sha>"`.
+2. Push the task branch, then `pd pointer tN "<repo>:<task-branch> @ <sha>"`.
 3. Merge the task branch into the target branch: `git fetch`, check out
    `origin/<target-branch>` in a temporary worktree, merge, re-run `make check`
    on the result, and push. If the push is rejected because another task merged
-   first, fetch and repeat. Remove the temporary worktree (with the submodule
-   check in "One worktree per claim").
+   first, fetch and repeat. Remove the temporary worktree.
 4. `pd done tN --note "..."`. The note quotes the gate result and names the
    target branch revision that holds the merge.
 
 You merge task branches into the target branch yourself. The target branch is not
-`zipline`, so "never merge" does not apply to it. "Never merge" still applies to
+`main`, so "never merge" does not apply to it. "Never merge" still applies to
 every PR.
 
-**Integration runs.** A feature that needs the netns tier across forks (see
-"Gate escalation") gets an integration task on the target whose review it gates,
-normally `core`, which holds `integration-test/`. It is `--blocked-by` the last
-code task of every other target. Run the tier with a `zpr-dev build` manifest
-that pins every target branch, and record the revision of every target it
-tested in the task's notes. The agent on the integration task quotes that
-result in each PR it covers, editing the descriptions of PRs that are already
-open. A PR is not done (done-condition 2) until it quotes the result. If the run
-fails, do not finish the task: add a fix task on the target at fault and a
-re-run task blocked by it, then `pd done` the integration task with a note
-naming both.
+**Integration runs.** A feature that needs the netns tier (see "Gate
+escalation") gets an integration task, `--blocked-by` its last code task. Run
+the tier on the target branch's head (`zpr-dev build <sha> --test netns`) and
+record the sha and the build report's tier summary in the task's notes. The
+agent on the integration task quotes that result in the PR. A PR is not done
+(done-condition 2) until it quotes the result. If the run fails, do not finish
+the task: add a fix task and a re-run task blocked by it, then `pd done` the
+integration task with a note naming both.
 
 **Per-task checkpoint.** The approved pd plan is the go-ahead for its tasks. It
 replaces the issue plan comment and the `/go` gate of the GitHub flow.
@@ -258,15 +221,15 @@ targets. An agent that sees a target in `pd status` whose tasks are all done and
 which has no review does it too.
 
 1. Check that no PR for the target branch exists yet
-   (`gh pr list --repo org-zpr/<fork> --head <target-branch> --state all`). If one
+   (`gh pr list --repo org-zpr/<repo> --head <target-branch> --state all`). If one
    does, record it with `pd plan review` and go to the review loop.
 2. Run the full build gate on the target branch, plus "Gate escalation" (the
    netns tier) where it applies. See "Definition of done".
 3. Open the PR per "Git / PR conventions", target branch into the target's base.
    Set the assignee and reviewer by the issue author if the plan comes from an
    issue. If it does not, the assignee is `mkolehmainen` and there is no human
-   reviewer. If the PR must merge before or after another target's PR, say so in
-   both descriptions ("Merge after org-zpr/zl-zpr-policy#N").
+   reviewer. If a `zl-zpr` PR needs a CoreDNS PR merged first, say so in
+   both descriptions.
 4. **Request a review from Copilot, if it is available.** Copilot is the
    GitHub-hosted review agent. The installed `gh` has no Copilot option on
    `gh pr edit`, and the REST `requested_reviewers` endpoint returns success but
@@ -324,9 +287,9 @@ into a pd plan. Then:
   cannot work across repositories). The operator closes the issue.
 
 **Where the plan text lives.** In the pd plan body, including the interface
-contracts between forks. New work gets no `docs/plans/` file. A plan that makes
-design decisions worth keeping ends with a documentation task on a
-`dev-context` target. That task moves the lasting decisions into the spec's
+contracts between components. New work gets no `docs/plans/` file. A plan that makes
+design decisions worth keeping ends with a documentation task on the
+`zl-zpr` target. That task moves the lasting decisions into the spec's
 `## Design decisions` section, following "Plan retirement" below with two
 differences: there is no plan file to delete, and the section's opening line
 names the pd plan (`pN`) and its issue instead of a `git show` path.
@@ -378,8 +341,8 @@ Rules, all operator decisions (2026-10-07):
 - **Only `org-zpr/zipline` issues are candidates.** The project also carries legacy
   `org-zpr/zpr-*` issues — never work for this agent. **Never touch an
   `org-zpr/zpr-*` repository**: no branches, no pushes, no PRs. Implementation for
-  an org-zpr/zipline issue lands in the `org-zpr/zl-*` forks under all the
-  same conventions (base `zipline`, local gate, never merge). The plan comment,
+  an org-zpr/zipline issue lands in `org-zpr/zl-zpr` under all the
+  same conventions (base `main`, CI gate, never merge). The plan comment,
   `/go` polling and PR link comment go on the org-zpr/zipline issue itself.
 - **Tracker precedence:** every ready `org-zpr/zl-zipline` issue is picked before
   any org one. Among org candidates the tiebreak is lowest issue number (the org
@@ -425,7 +388,7 @@ same-numbered tracker issue:
 | Underway marker | assignment | Status `In progress` / `In review` |
 | Close command (operator's action, never the agent's) | `gh issue close N --repo org-zpr/zl-zipline` | `gh issue close N --repo org-zpr/zipline` |
 
-Code, branches and PRs go to the `org-zpr/zl-*` forks for both sources.
+Code, branches and PRs go to `org-zpr/zl-zpr` for both sources.
 
 The first three conditions are machine-readable ordering, in two places and
 nowhere else:
@@ -458,7 +421,7 @@ nowhere else:
   is a working document for the umbrella's lifetime only; once the work ships, its
   line references and "code as it is today" snapshots rot, and an agent that reads
   it pays context for stale text. So every plan's final child is a
-  documentation-closure task in `zl-zpr-dev-context` (it may share a child with the
+  documentation-closure task in `zl-zpr` (it may share a child with the
   integration re-run above) that, in one PR:
 
   1. **Moves the decisions up** into the spec the plan implements, under its
@@ -550,7 +513,7 @@ up an issue while others are `underway`, check it against every underway issue:
 - **Disjoint repositories.** The issue names the repositories it touches, and you never
   touch one it does not name. If that set intersects an underway issue's set, do not
   pick it up — the sub-issue order is a topological sort, so consecutive issues
-  frequently share repositories, and a second branch off a `zipline` that is about to
+  frequently share repositories, and a second branch off a `main` that is about to
   move is a merge conflict you scheduled for yourself.
 - **No cross-repository interface contract in common.** Two issues on different
   repositories still collide if one defines the type, wire format or trait the other
@@ -580,22 +543,12 @@ read the issue's comments first:
 
 **The pickup sequence.** On *"work on the next issue"*:
 
-0. **Refresh this skill before you follow it.** Run `zpr-dev update` — with no
-   arguments it fetches and fast-forwards the `zl-zpr-dev-context` checkout only, on
-   whatever branch it is on (`zipline`), then regenerates the context files. It never
-   resets, rebases, stashes or switches branches, so it cannot eat work.
-
-   **Read its output rather than assuming it worked.** It deliberately skips a
-   checkout that is dirty, on a detached HEAD, or has no upstream, and says so — if
-   yours was skipped, the copy of this document you are holding may be stale. If the
-   fast-forward moved `HEAD`, **re-read this file before acting on it**: the process
-   rules below change, and a stale copy is how an agent ends up self-approving a plan
-   or waiting forever on CI that no longer runs.
-
-   The limit of this instruction is worth naming: an agent already running a stale
-   copy cannot be told by that copy to refresh. So whatever launches the agent should
-   pull the context checkout too. This step catches the second and later pickups; the
-   launcher is what catches the first.
+0. **Refresh this skill before you follow it.** Run `git pull` in the `zl-zpr`
+   checkout. If it moved `HEAD`, **re-read this file before acting on it**: the
+   process rules below change. If the pull refused (a dirty or detached
+   checkout), the copy you are holding may be stale; say so. Whatever launches
+   the agent should pull too: this step catches the second and later pickups,
+   the launcher the first.
 
 1. Run `scripts/next-issue.py`. Name the issue and why it is next before touching
    anything. If the operator wanted a different one, they will say so. To run issues in
@@ -616,8 +569,7 @@ read the issue's comments first:
    **Then re-read the assignees and confirm you are the only one.** Claiming is not
    atomic, so two agents can assign within the same second. If someone else is also
    on it, drop it, take the next ready issue, and say so. Then set the board Status to
-   `In progress` and branch `<login>/<issue#>-<topic>` off `zipline` in the fork the
-   issue names — after checking for an existing remote branch for that issue.
+   `In progress` and branch `<login>/<issue#>-<topic>` off `main` in `org-zpr/zl-zpr` — after checking for an existing remote branch for that issue.
 4. **Post the bite-sized TDD plan as an issue comment, then STOP and wait for the
    go-ahead** (on the issue in its own repository — `org-zpr/zl-zipline` or
    `org-zpr/zipline`; approvers per "What counts as the go-ahead"). The comment must follow the plan comment format below —
@@ -722,7 +674,7 @@ The build gate — build, `cargo fmt --check`, test, warnings-as-errors — is i
 `docs/BUILD.md` under "Common conventions". Warnings are errors in CI, so
 `make check` before every push. Prefer each repository's `Makefile` over bare
 cargo: the targets carry required feature flags, and a bare `cargo build` fails
-misleadingly in `zl-zpr-common`.
+misleadingly in `common/`.
 
 Whether a PR bumps a repository's `Cargo.toml` version: `docs/BUILD.md`,
 "Versions and tags". Short answer: only when compatibility changes — never as
@@ -757,60 +709,14 @@ What that does and does not mean for assignment:
 
 - Branch names: `<login>/<topic>` or `<login>/<issue#>-<topic>`,
   e.g. `mk/254-json`, `ort/update-deps`.
-- **Base branch is `zipline`, never `main`** — in every fork. `main` is a
-  read-only mirror of
-  upstream in every fork; `zipline` is the working branch and the repository
-  default. Branch off `zipline` and target `zipline`. Merge subjects carry `(#NNN)`.
-  See `zl-zpr-dev-context/docs/REPOSITORIES.md` ("Branch model").
-  **Exception: `zl-zpr-coredns` is not a fork** and has only `main`, which is
-  its working and default branch — branch off `main` and target `main` there.
-- **`gh pr create` in a fork defaults its base to the *parent* repository.** Left
-  alone it will offer to open your PR against `org-zpr`, which is almost never what
-  you want. Always be explicit:
-
-  ```sh
-  gh pr create --repo org-zpr/<repo> --base zipline --head <login>/<topic>
-  ```
-
-  Running `gh repo set-default org-zpr/<repo>` once per clone makes the other
-  `gh` subcommands target the fork too. If you ever *do* want to send something
-  upstream, branch off `main` and say so explicitly — never by accident.
-- **Actions is enabled on every fork since the move to `org-zpr` (2026-10-29),
-  but CI is a gate only in `zl-zpr-core`.** From 2026-09 until the transfer it was switched off,
-  because none of it could run: `pr-notify.yml` needs `SLACK_ALERT_WEBHOOK_URL`, and
-  every caller of the shared `rust-build-test.yml` / `rust-test.yml` /
-  `go-build-test.yml` reusable workflows needs `ZPR_CICD_RO_TOKEN`, and a
-  personal-account fork inherits no secrets. Inside the organization both secrets
-  are available (`org-zpr/zl-zipline#207`), so the checks now run. They have been
-  seen fully green on `zl-zpr-core` (`zl-zpr-core#88`, `zipline#208`), so there
-  **CI is the gate**. Its integration jobs run every script in the netns tier
-  (`zipline#210`). In every other fork **the local build gate is still the gate**
-  until its CI has been seen green (see "Definition of done"): quote what CI
-  reported beside it, and never present either as the other. `scripts/fork-ci.sh` still reports and flips the switch.
-
-  Leftovers to recognize rather than fix: `zl-zpr-core#1` carries eight red check
-  runs recorded before the switch-off, which will not clear until that branch moves.
-
-  Two CI dependencies live outside the repository, and each one fails a job before
-  any code runs (`zipline#208`):
-
-  - `zl-zpr-core`'s `adapter.yml` integration jobs are not gated. Each one
-    downloads `release-linux-x86_64.tar.gz` for `VISA_SERVICE_RELEASE` from
-    `org-zpr/zl-zpr-visaservice` releases. Publish that release before you bump
-    the variable, or every job fails at **Download Asset**.
-  - Jobs built on `rust-containerized-build-test.yml` (`zl-zpr-core`'s
-    `libnode.yml`, `zl-zpr-visaservice`'s `vs-tools.yml`) run in the private
-    `ghcr.io/org-zpr/dev-env` image. A repository needs Read access under that
-    package's **Manage Actions access**, or the job fails with
-    `Docker pull failed` / `denied`. Only an org admin can grant it.
-
-  Most leaf workflows call the upstream reusable workflows in
-  `org-zpr/zpr-dev-tools`; only `zl-zpr-core`'s `adapter.yml` calls
-  `org-zpr/zl-zpr-dev-tools`. A change to `zl-zpr-dev-tools` reaches only that
-  caller. No workflow puts a branch filter on `pull_request`, so PR checks run on
-  every PR that touches a workflow's `paths`. Push filters are a different matter: `zl-zpr-core` filters pushes to
-  `zipline` (`zl-zpr-core#88`), but the other forks still filter to
-  `branches: ["main"]`, so their post-merge push builds on `zipline` stay silent.
+- **Base branch is `main`.** Branch off `origin/main` and target `main` in
+  `org-zpr/zl-zpr` (and in `org-zpr/zl-zpr-coredns`). Merge subjects carry `(#NNN)`.
+  Pass `--repo org-zpr/zl-zpr --base main` to `gh pr create` explicitly.
+- **CI is the gate.** `.github/workflows/ci.yml` runs on every PR and every push
+  to `main`: format, build, `make test`, macOS and Windows builds of `ph`, the
+  dashboard, every netns integration script, and `zpr-dev`'s tests
+  (`docs/BUILD.md`, "CI"). No workflow calls another repository's reusable
+  workflow, so no secret is needed for CI to run.
 - **What to work on comes from "Picking the next issue" above**, not from scanning
   the board. `scripts/my-current-tasks.py` answers a different question — what is
   already assigned and in the current iteration, i.e. what is *underway* — and is the
@@ -858,7 +764,7 @@ What that does and does not mean for assignment:
   issue is either a `org-zpr/zl-zipline` issue (tracker, board org project #6) or an
   `org-zpr/zipline` issue (second source, board org project #5) — read the issue's URL
   rather than assuming, because their numbers overlap. Either way the branch and PR
-  belong in the `org-zpr/zl-zpr-<name>` fork the issue names. Nothing else is a
+  belong in `org-zpr/zl-zpr`. Nothing else is a
   work source: a board item from an `org-zpr/zpr-<name>` repository (org project #5
   still carries legacy ones) is **never** work for this agent, and no branch, push, PR
   or comment goes to any `org-zpr/zpr-*` repository, even to resume or clarify.
@@ -874,8 +780,8 @@ What that does and does not mean for assignment:
   at creation time, not as an afterthought.** The issue comment is the link. A GitHub
   *closing* link is impossible here:
   closing keywords only work when the PR and the issue are in the same repository, and
-  the issues live in `org-zpr/zl-zipline` or `org-zpr/zipline` while the PRs live in the forks. So
-  `Closes #17` in a fork PR is an ordinary cross-reference — `closingIssuesReferences`
+  the issues live in `org-zpr/zl-zipline` or `org-zpr/zipline` while the PRs live in `org-zpr/zl-zpr`. So
+  `Closes #17` in a PR is an ordinary cross-reference — `closingIssuesReferences`
   stays empty and merging closes nothing. Do not write one; it reads like a link that
   will fire, and it will not. List every PR for the issue in one comment, with what
   each one covers.
@@ -901,7 +807,7 @@ What that does and does not mean for assignment:
   ```
 
   `<issue-repo>` is the issue's own repository (`org-zpr/zl-zipline` or
-  `org-zpr/zipline`), not the fork the PR lives in.
+  `org-zpr/zipline`), not the repository the PR lives in.
 
   - prints `active` -> member. Run
     `gh pr edit <PR> --repo org-zpr/<repo> --add-reviewer "$ISSUE_AUTHOR"`.
@@ -912,7 +818,7 @@ What that does and does not mean for assignment:
 
   The team being checked is upstream's, which is deliberate: `core-devs` exists in
   `org-zpr` and not in a personal account. In practice, when you filed the issue in
-  your own fork yourself, the author is you, self-review is rejected, and the correct
+  your own repository yourself, the author is you, self-review is rejected, and the correct
   outcome is a PR with no reviewer.
 
   If they are not a member, open the PR with no reviewer — the assignee rule above
@@ -947,42 +853,34 @@ as underway.
 A task is done only when ALL of these hold for the PR:
 
 1. Every review thread is resolved (no unresolved `reviewThreads`).
-2. **The build gate passes.** Which gate depends on the repository (see "Git / PR
-   conventions"):
-   - **`zl-zpr-core`: all CI checks pass.** `gh pr checks` reports every check as
-     `pass`, with none pending, and the PR description quotes that result. CI runs
-     one `Integration (<script>)` job for every `integration-test/*-test.sh`, the
-     same set as the netns tier (`zipline#210`), against the PR's `ph` and the
-     visa service release named by `VISA_SERVICE_RELEASE`. So for a
-     `zl-zpr-core`-only change those jobs also satisfy "Gate escalation" below.
-   - **Every other fork: the full local build gate passes** — build,
-     `cargo fmt --check`, test, `-D warnings` — with its output quoted in the PR
-     description. CI runs there but is not yet a gate, so quote what `gh pr checks`
-     reported beside it. Run the gate from the repository's `Makefile`.
+2. **CI passes.** `gh pr checks` reports every check as `pass`, with none
+   pending, and the PR description quotes that result beside the local run of
+   `cargo fmt --all --check`, `cargo build --workspace --locked` and `make test`.
+   CI runs one `Integration (<script>)` job for every
+   `core/integration-test/*-test.sh`, the same set as the netns tier, against
+   the PR's own binaries, so it also satisfies "Gate escalation" below.
    **Gate escalation:** if the change touches connection authorization or addressing
    semantics — `libeval`'s `approve_connection`, `vs`'s `authorize_connection` /
    `connection_control`, or `ph`'s link, actor-authentication or address paths — the unit gate is NOT
    sufficient: the netns integration tier is part of THIS condition. The routine
-   tier run is **`zpr-dev build --test netns`** with a manifest pinning the branch
-   under test (`--jobs N` to widen, default 4; the scripts need no sudo, and on
+   tier run is **`zpr-dev build <branch sha> --test netns`** (`--jobs N` to widen, default 4; the scripts need no sudo, and on
    a host without unprivileged user namespaces it falls back to per-script
    containers). For a lightweight single-PR rerun that skips the repo builds,
    run each script directly (`./<script>`, no sudo) or as one `make -C
-   integration-test docker-test TEST=<script>` per script in `zl-zpr-core`,
+   core/integration-test docker-test TEST=<script>` per script,
    at most 4 at once (e.g.
    `xargs -P4`), one log per script with a PASS/FAIL line each — width 4 matches
    the tested `zpr-dev` limit (spec-003 §6), because some scripts are
    timing-sensitive. **The rerun must run the PR's binaries, or it does not
-   satisfy this condition.** With only `TEST=` set, the scripts fall back to the
-   core checkout's `target/debug/ph` and the `integration-test/` symlinks, which
-   `docs/BUILD.md` warns are commonly stale — a green result may not exercise
-   the PR at all. Set every binary the netns plan sets (`zpr-dev` sets them from
+   satisfy this condition.** With only `TEST=` set, the scripts take the root
+   `target/debug/` binaries, which may be from an older build — a green result
+   may not exercise the PR at all. Set every binary the netns plan sets (`zpr-dev` sets them from
    `dist/`; see `zpr-dev/src/build/tiers.rs`) — `PH_BIN`, `PH_DEBUG_BIN`,
    `VS_BIN`, `VS_ADMIN_BIN`, `ZPR_ATTR_SERVER_BIN`, `ZPDUMP_BIN` — to the
    artifacts just built for THIS PR's unit gate; the integration-test `Makefile`
-   forwards them into the container, and paths under the workspace root resolve
-   unchanged inside it. Serial `make -C integration-test docker-test` (root alias
-   `make integration-test-docker`) is the debugging fallback only: one script or
+   forwards them into the container, and paths under the repository root resolve
+   unchanged inside it. Serial `make -C integration-test docker-test` (alias
+   `make -C core integration-test-docker`) is the debugging fallback only: one script or
    a root shell. Routes and measured timings live in `docs/BUILD.md`
    ("Integration tier: how to run it"); do not restate them here. Quote the
    tier's result in the PR beside the unit gate. This exists because zipline#95
@@ -991,18 +889,14 @@ A task is done only when ALL of these hold for the PR:
    same day. If the tier genuinely fails, say so explicitly in the PR and hand
    the run to the operator — never silently downgrade to the unit gate.
 3. `mergeable` is `MERGEABLE` and `mergeStateStatus` is `CLEAN` (not `BEHIND`,
-   `DIRTY`, or `BLOCKED`). `UNSTABLE` is acceptable **only** when it traces to check
-   runs recorded before Actions was switched off, as on `zl-zpr-core#1`, or to a
-   CI failure the PR description names and explains as not caused by the PR (only in
-   a fork where CI is not yet a gate; never in `zl-zpr-core`). Confirm which before accepting it.
+   `DIRTY`, or `BLOCKED`). `UNSTABLE` is not acceptable: CI is the gate.
 4. The board Status is `In review`, every PR for the issue is named in a comment
    on it, and every PR carries its assignee (the merger — see "Git / PR
    conventions"). "Linked" means exactly that comment — see "Git / PR conventions" for why a
    real closing link cannot exist across repositories.
 
 **Never report a check as passing when it did not run**, and never present the local
-gate as CI. Quote what you actually ran. Once CI has been seen green on another
-fork, move that fork into the "all CI checks pass" branch of condition 2.
+gate as CI. Quote what you actually ran.
 
 **`reviewDecision` is not on that list.** With no reviewer it stays empty forever, so
 requiring `APPROVED` would make every task permanently unfinishable. Hand the PR to
@@ -1014,7 +908,7 @@ their call to make, not a gate to wait on. `scripts/my-open-prs.py` still requir
 ### Monitoring for review activity
 
 Nothing pushes review comments to you. **Poll.** `scripts/my-open-prs.py` lists every
-open PR authored by the current `gh` login (override with `--user`) in the `org-zpr/zl-zpr-*` repositories with
+open PR authored by the current `gh` login (override with `--user`) in `org-zpr/zl-zpr` with
 review decision, mergeability, CI rollup, unresolved threads and comments, and prints
 `READY_FOR_HUMAN_MERGE=True` only when all four done-conditions hold.
 
@@ -1056,7 +950,7 @@ and always re-check before declaring done).
   the reviewer that the feedback is addressed.
 - If a review comment changes the agreed design, note the deviation on the issue.
 - If `mergeStateStatus` is `BEHIND`, update the branch (`gh pr update-branch <N>` or a
-  rebase onto the PR's base, `zipline` in a fork), re-run the build gate, and re-check.
+  rebase onto the PR's base, `main`), re-run the build gate, and re-check.
 
 Only when the four done-conditions hold do you stop. Leave the merge to a human; do
 not run `gh pr merge`.
@@ -1068,21 +962,20 @@ not run `gh pr merge`.
   (org project #5 "zipline") for `org-zpr/zipline` issues. The other org-owned boards
   under `org-zpr` (`ref impl`, roadmap) do not track this work.
 - Issue trackers: https://github.com/org-zpr/zl-zipline/issues (tracker-only repo;
-  the code lives in the `zl-zpr-*` forks) and https://github.com/org-zpr/zipline/issues
+  the code lives in `org-zpr/zl-zpr`) and https://github.com/org-zpr/zipline/issues
   (second source, private).
 - Start reading: RFC 12 (ZPR overview), RFC 4 (terminology), RFC 15 (ZPL), RFC 16 (identity).
   Full index, including which RFCs are public: `references/rfc-index.md`.
-- Packet path: the PlantUML diagrams in `zl-zpr-core/diagrams/` (`fastpath-overview`,
+- Packet path: the PlantUML diagrams in `core/diagrams/` (`fastpath-overview`,
   `substrate_ingress`, `substrate_egress`) and `docs/ZODE_LINKS.md`.
-- VS admin HTTP API: `zl-zpr-visaservice/admin-http-api.txt`.
-- ZPL grammar: `zl-zpr-compiler/zpl.bnf`.
+- VS admin HTTP API: `visaservice/admin-http-api.txt`.
+- ZPL grammar: `compiler/zpl.bnf`.
 
 ## Pitfalls
 
-- `zl-zpr-common` submodules are the schema repos — editing `policy.capnp` or `vs.capnp`
-  means a commit in `zl-zpr-policy`/`zl-zpr-vsapi` plus a submodule pointer bump in `zl-zpr-common`,
-  then a tag bump in the consumers. See `docs/BUILD.md`, "Cross-repository dependencies".
-- **Not every attribute domain is trusted-service backed.** In `zl-zpr-compiler`, `weaver.rs`
+- The schemas are `policy/policy.capnp` and `vs.capnp` in `vsapi/`; `common/build.rs`
+  compiles them, so a schema change, the `zpr` crate change and its consumers go in one PR.
+- **Not every attribute domain is trusted-service backed.** In `compiler/`, `weaver.rs`
   routes client/service conditions through `resolve_attributes`, which fails with
   "attribute #X not found in any trusted service" for anything a trusted service does not
   vouch for. `AttrDomain::Link` attributes are the exception: they come from the config
@@ -1095,9 +988,9 @@ not run `gh pr merge`.
   for a tag is the `#name` prefix with an empty value, same as `returns_attributes`.
   Whenever ZPL-side and config-side attributes must match, test the emitted condition key
   against the compiled topology, not just against itself.
-- Test fixtures in `zl-zpr-compiler/test-data` named `test-*.zpl` are swept by
+- Test fixtures in `compiler/test-data` named `test-*.zpl` are swept by
   `can_compile_misc_test_policies` and MUST compile. Name a deliberately-failing fixture
   something else (e.g. `bad-*.zpl`) or that sweep fails.
-- Adding a `TokenType` to `zl-zpr-compiler/src/lex.rs` for a word in `RESERVED_PREPOSITIONS`
+- Adding a `TokenType` to `compiler/src/lex.rs` for a word in `RESERVED_PREPOSITIONS`
   means deleting it from that list too, and `lex::test::test_reserved_prepositions`
   asserts the old behaviour — expect that pre-existing test to fail until updated.
