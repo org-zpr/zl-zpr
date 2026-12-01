@@ -9,8 +9,9 @@ mode that posts a `changed` notification to a visa service.
 the executable example for `zpr-attr/1` implementers, the fixture for the
 end-to-end test tier, and a second implementation that keeps the protocol
 honest. The only normative reference for the protocol is
-`zl-zpr-dev-context/docs/ATTRIBUTE_SERVICE.md` ("The wire protocol"); the
-OpenAPI rendering vendored at `tests/zpr-attr-v1.openapi.yaml` is
+[`docs/ATTRIBUTE_SERVICE.md`](../../docs/ATTRIBUTE_SERVICE.md) ("The wire protocol"); the
+OpenAPI rendering at
+[`docs/zpr-attr-v1.openapi.yaml`](../../docs/zpr-attr-v1.openapi.yaml) is
 non-normative, and the contract tests in `tests/contract.rs` hold this
 server to both.
 

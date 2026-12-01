@@ -2,7 +2,7 @@
 
 - Context: Part of the ZPR project. Umbrella issues: org-zpr/zl-zipline/issues/1 (OIDC), org-zpr/zl-zipline/issues/40 (silent re-authentication). Their master plans are retired; see *Design decisions*.
 - Note that this started life in the org-zpr/zpr-dev-context repository
-  and has been moved into org-zpr/zl-zpr-dev-context fork. So some
+  and has been moved into this repository (by way of the zl-zpr-dev-context fork). So some
   references may still be pointing into the old repo.
 
 
@@ -722,7 +722,7 @@ New capnp field numbers are backward compatible, but the visa service's minimum
 compiler version must bump from 0.15.0 — the constants are
 `POLICY_MIN_COMPILER_{MAJOR,MINOR,PATCH}` at `vs/src/config.rs:29-31`. This is the
 canonical three-repository change: grammar and config in `zpr-compiler`, schema
-in `zpr-policy`, consumer in `zl-zpr-visaservice`.
+in `zpr-policy`, consumer in `visaservice/`.
 
 ### ZPL language impact: none
 
@@ -884,7 +884,7 @@ keypair and a small token minter.
 | `auth_time` older than `max_auth_age_seconds` | reject |
 
 **`zpt` evaluation tests**, extending
-`zl-zpr-visaservice/integration-test/zpt-test-connect.sh`, which already asserts
+`visaservice/integration-test/zpt-test-connect.sh`, which already asserts
 `identity_keys == ["device.zpr.adapter.cn", "user.bas_id"]`: connect
 device-only, user-only, and both; assert `identity_keys` and which policies
 match. Once the class-presence prerequisite lands, assert that a bare
@@ -1099,13 +1099,13 @@ is refused as an unknown key, with no backwards compatibility.
 
 ## Implementation status
 
-Re-checked against the forks' `zipline` branches on 2026-09-17 (`zl-zpr-compiler`
-0.18.0, `zl-zpr-visaservice` 0.19.0 with `POLICY_MIN_COMPILER_MINOR = 18`,
-`zl-zpr-common` 0.27.0, `zl-zpr-core` 0.7.0).
+Re-checked against the forks' `zipline` branches on 2026-09-17 (`compiler/`
+0.18.0, `visaservice/` 0.19.0 with `POLICY_MIN_COMPILER_MINOR = 18`,
+`common/` 0.27.0, `core/` 0.7.0).
 The *A Zode's own login* entry below was checked on 2026-11-14 against
-`feature/zodes` (`zl-zpr-visaservice` `v0.22.0-zodes.6`, `zl-zpr-common`
-`zl-v0.32.0-zodes.4`) plus `zl-zpr-core` #120. The zl-zipline#234 entries
-were checked on 2026-11-18 against `zl-zpr-core` `feature/zodes` (2a9d380)
+`feature/zodes` (`visaservice/` `v0.22.0-zodes.6`, `common/`
+`zl-v0.32.0-zodes.4`) plus `core/` #120. The zl-zipline#234 entries
+were checked on 2026-11-18 against `core/` `feature/zodes` (2a9d380)
 plus the last #234 core PR.
 **The OIDC design in this document is implemented**: the umbrella epic
 [zipline#1](https://github.com/org-zpr/zl-zipline/issues/1) is closed, and the
@@ -1147,10 +1147,10 @@ what the *Credential lifetimes and re-authentication* section above describes.
 - **CN is not promoted to an authenticated claim** by `authorize_connection`;
   only the RSA path does so after verifying the signature.
 - **The `zpr.` sub-namespace is reserved from declared trusted services** —
-  zpr-compiler#146, merged as PR #147 (`zl-zpr-compiler` e2eecd6). The authority
+  zpr-compiler#146, merged as PR #147 (`compiler/` e2eecd6). The authority
   marker is now enforced, not advisory.
 - **An `api = "oidc"` service is retained regardless of whether policy
-  references its attributes** — zipline#23 (`zl-zpr-compiler` PR #4,
+  references its attributes** — zipline#23 (`compiler/` PR #4,
   `Weaver::retain_identity_vendors`). The weaver's reference-based pruning
   keeps a trusted service only when ZPL names one of its returned attributes
   (or another retained service's provider depends on it — see `docs/ZPL.md`);
@@ -1160,7 +1160,7 @@ what the *Credential lifetimes and re-authentication* section above describes.
   referenced a `file` store's attribute compiled with the OIDC provider pruned
   and every login failed with no OIDC service in the fabric.
 - **Namespaced authority attributes in the visa service** — zpr-visaservice#324,
-  merged as PR #331 (`zl-zpr-visaservice` 72230cf). `device.zpr.authority` and
+  merged as PR #331 (`visaservice/` 72230cf). `device.zpr.authority` and
   `user.zpr.authority` replace the single `zpr.authority`,
   `POLICY_MIN_COMPILER_MINOR` is 16, and `get_authentication_expiration` takes the
   minimum over both authorities and the identity keys. A compiler-0.16 policy's
@@ -1169,12 +1169,12 @@ what the *Credential lifetimes and re-authentication* section above describes.
 **Implemented (the design itself):**
 
 - **Schema mirrors** — `OidcConfig`, `OidcBlob`, `ServiceT`, `OidcClientConfig`
-  (zipline#4, `zl-zpr-common` 0.26.0). The forks' cross-repository dependencies
+  (zipline#4, `common/` 0.26.0). The forks' cross-repository dependencies
   were repointed at `mkolehmainen` first (zipline#17, plan issue A0, closed), so
   schema changes reach their consumers.
 - **`api = "oidc"` in the compiler** — the declaration is parsed and validated
   (zipline#5) and compiled to `OidcConfig`, with the JWKS-proxy access rule
-  woven (zipline#6). `zl-zpr-compiler` 0.17.0.
+  woven (zipline#6). `compiler/` 0.17.0.
 - **Multiple auth blobs** — the visa service accepts one blob per identity
   namespace, and a presented-but-invalid blob fails the whole connect
   (zipline#7). The old one-blob rejection (plan issue C1) is gone.
@@ -1188,7 +1188,7 @@ what the *Credential lifetimes and re-authentication* section above describes.
   (`vs/src/oidc/store.rs`).
 - **The connect path** — OIDC blobs validated on connect,
   `user.zpr.authority` stamped from the vouching service,
-  `POLICY_MIN_COMPILER_MINOR` raised to 17 (zipline#11); `zl-zpr-visaservice`
+  `POLICY_MIN_COMPILER_MINOR` raised to 17 (zipline#11); `visaservice/`
   0.19.0.
 - **The CLI flow** — the `AuthAgent` capability and the `ph-cli`
   relying-party flow (`adapter/cli/src/oidc.rs`), and `--no-browser` for
@@ -1202,7 +1202,7 @@ what the *Credential lifetimes and re-authentication* section above describes.
   zipline#32).
 - **End-to-end fixtures** — the fake-IdP harness (zipline#16; now used by
   `zode-login-test.sh` and `zode-oidc-test.sh`) and the
-  oidc + file trusted-service interplay test (zipline#27, `zl-zpr-core`
+  oidc + file trusted-service interplay test (zipline#27, `core/`
   02b730d): a `zpdump` pruning-regression pre-check, connect and visa
   assertions, and refresh legs covering the authority-collision regression
   recorded under `docs/VISA_SERVICE.md`'s *Design decisions*.
@@ -1259,7 +1259,7 @@ restart that drops the login and prompts the resident agent again.
 
 - **`allow_offline_access` validation** — the compiler requires
   `max_auth_age_seconds > 0` with offline access on, and
-  `max_auth_age_seconds >= expiration_seconds` (zipline#41). `zl-zpr-compiler`
+  `max_auth_age_seconds >= expiration_seconds` (zipline#41). `compiler/`
   0.18.0.
 - **The dual clock** — `ValidatedToken` carries `iat`, the OIDC store records
   `auth_time` and `iat` beside the attrs, `user.zpr.authority` expires at
@@ -1296,7 +1296,7 @@ restart that drops the login and prompts the resident agent again.
   no `nonce` claim (OIDC Core §12.2's SHOULD NOT, which is what Google does),
   plus `--revoke-refresh` (zipline#47).
 - **`authorize_connect` returns the authentication expiry as `authExpires`** —
-  zipline#86 (`zl-zpr-visaservice` PR #31). Root cause of the renewal never
+  zipline#86 (`visaservice/` PR #31). Root cause of the renewal never
   firing even with every hop in place: `authorize_connect` answered with the
   **ZPR-address attribute's** expiry — the ~100-year `NEVER_EXPIRES` default —
   so the node computed a renewal deadline a century out and never scheduled
@@ -1329,7 +1329,7 @@ restart that drops the login and prompts the resident agent again.
   pre-check there. A visa service change still needs the local netns tier
   ("Gate escalation" in `skills/zpr/SKILL.md`).
 - Real-Google validation is a manual release checklist
-  (`zl-zpr-core/integration-test/OIDC-RELEASE-CHECKLIST.md`), not automated —
+  (`core/integration-test/OIDC-RELEASE-CHECKLIST.md`), not automated —
   the fake IdP cannot prove the `hd`-absent rejection against Google's actual
   behavior.
 - The `OAuthRsa` client in `ph`, its hardcoded certificate and

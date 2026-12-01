@@ -19,7 +19,7 @@ separate piece.
 
 | Term | Definition |
 |------|------------|
-| Adapter | *(RFC)* Software that allows standard IP-based applications to connect to a ZPRnet through a secure docking session. In the implementation, the adapter role lives inside each Zode: there is no adapter process and no docking session. The `adapter/` directory of zl-zpr-core keeps the name for historical reasons. |
+| Adapter | *(RFC)* Software that allows standard IP-based applications to connect to a ZPRnet through a secure docking session. In the implementation, the adapter role lives inside each Zode: there is no adapter process and no docking session. The `adapter/` directory of `core/` keeps the name for historical reasons. |
 | Assertion | A declarative statement of policy intent in ZPL used to ensure permissions align with intended security goals and do not permit unintended communication. |
 | Attribute | A property of an identity (user, device, or service); may be a tag, a name/value pair, or a name/multi-value set. |
 | Authentication | The process of verifying the association between an identity and its device, user, or service. |
@@ -82,4 +82,4 @@ Terms the implementation uses that the RFC glossary does not have.
 ## Related documents
 
 - [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md) — how these pieces fit together.
-- [`REPOSITORIES.md`](REPOSITORIES.md) — which repository implements what.
+- [`LAYOUT.md`](LAYOUT.md) — which repository implements what.

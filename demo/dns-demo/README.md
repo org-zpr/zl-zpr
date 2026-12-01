@@ -2,12 +2,12 @@
 
 A containerized ZPR environment of Zodes for the DNS integration
 ([zipline#34](https://github.com/org-zpr/zl-zipline/issues/34); the design is
-`zl-zpr-dev-context/docs/DNS.md`).
+[`docs/DNS.md`](../../docs/DNS.md)).
 This fixture stands up a relay Zode hosting the visa service, and three
 endpoint Zodes linked to it: a web service, a client and a CoreDNS resolver
 (`dns`). Every ZPR process is a `ph zode`
 ([zl-zipline#235](https://github.com/org-zpr/zl-zipline/issues/235);
-`zl-zpr-dev-context/docs/ZODE_LINKS.md`). A policy governs both DNS hops: a ZPR client `dig`s a
+[`docs/ZODE_LINKS.md`](../../docs/ZODE_LINKS.md)). A policy governs both DNS hops: a ZPR client `dig`s a
 ZPL service name (`web.demo`) over the overlay and gets the current provider's
 address from the VS admin API.
 

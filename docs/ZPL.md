@@ -14,8 +14,8 @@ service evaluates policy.
 | Source | What it governs |
 |---|---|
 | **ZRFC 15** — `zl-zpr-rfcs/src/15-ZPL-Overview/body.md`, published as `pdf/15-ZPL-Overview.pdf` | The language as designed. The specification. |
-| **`zl-zpr-compiler/zpl.bnf`** | The grammar **as actually implemented**, reconciled against `lex.rs`, `parser.rs`, `allow.rs`, `define.rs`, and `never.rs`. Its inline comments mark every divergence from ZRFC 15. |
-| **`zl-zpr-compiler/README_ZPLC.md`** | The ZPLC configuration format (TOML). |
+| **`compiler/zpl.bnf`** | The grammar **as actually implemented**, reconciled against `lex.rs`, `parser.rs`, `allow.rs`, `define.rs`, and `never.rs`. Its inline comments mark every divergence from ZRFC 15. |
+| **`compiler/README_ZPLC.md`** | The ZPLC configuration format (TOML). |
 
 The two disagree in places, deliberately — the compiler is still catching up.
 `zpl.bnf` is the truth about what compiles today; ZRFC 15 is the truth about
@@ -300,7 +300,7 @@ supported.
 
 ### Configuration (`.zplc`)
 
-TOML, documented in full in `zl-zpr-compiler/README_ZPLC.md`. The blocks, in the
+TOML, documented in full in `compiler/README_ZPLC.md`. The blocks, in the
 suggested order:
 
 | Block | Purpose |
@@ -353,7 +353,7 @@ rule (and each retained as a visa-service-interpreted vendor), and a `file` or
 `zpr-attr/1` service (neither may declare identity attributes) that sits
 outside the reference-plus-provider closure is still pruned as before.
 
-A worked pair to read first: `zl-zpr-compiler/test-data/m3-ping-and-http.zpl` and
+A worked pair to read first: `compiler/test-data/m3-ping-and-http.zpl` and
 its `.zplc`. For the identity-vendor retention rule, see
 `test-data/test-oidc-file-interplay.zpl` / `.zplc`; for the
 visa-service-interpreted retention rule, `test-data/retain-vs-interpreted.zpl`
@@ -410,15 +410,15 @@ fixture that uses it.
 
 | Concern | Location |
 |---|---|
-| Lexer, parser | `zl-zpr-compiler/src/lex.rs`, `parser.rs` |
+| Lexer, parser | `compiler/src/lex.rs`, `parser.rs` |
 | Statement handling | `allow.rs`, `never.rs`, `define.rs` |
-| Configuration parsing | `zl-zpr-compiler/src/config/` |
+| Configuration parsing | `compiler/src/config/` |
 | Policy assembly and output | `weaver.rs`, `policybuilder.rs`, `policywriter.rs`, `policybinaryv2.rs` |
 | Binaries | `src/bin/zplc.rs`, `src/bin/zpdump.rs` |
-| Grammar | `zl-zpr-compiler/zpl.bnf` |
-| Binary policy schema | `zl-zpr-policy/policy.capnp` |
-| Evaluation at runtime | `zl-zpr-visaservice/libeval`, exercised by the `zpt` CLI |
+| Grammar | `compiler/zpl.bnf` |
+| Binary policy schema | `policy/policy.capnp` |
+| Evaluation at runtime | `visaservice/libeval`, exercised by the `zpt` CLI |
 
 A change to the language usually touches all three repositories: the grammar
-and compiler in `zl-zpr-compiler`, the schema in `zl-zpr-policy`, and the evaluator
-in `zl-zpr-visaservice`. See [REPOSITORIES.md](REPOSITORIES.md).
+and compiler in `compiler/`, the schema in `policy/`, and the evaluator
+in `visaservice/`. See [LAYOUT.md](LAYOUT.md).

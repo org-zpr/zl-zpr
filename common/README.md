@@ -1,4 +1,4 @@
-# zpr-common
+# common: the `zpr` crate
 
 Shared ZPR definitions and utilities. This crate packages core protocol types,
 common constants, and IDL schemas used across ZPR services and libraries.
@@ -6,7 +6,7 @@ common constants, and IDL schemas used across ZPR services and libraries.
 
 > **Pre-Release / Beta Notice**
 >
-> This repository is in active, early-stage development. The code contained here is **not stable** and should be treated as beta-quality work.
+> This component is in active, early-stage development. The code contained here is **not stable** and should be treated as beta-quality work.
 >
 > - **Breaking changes may occur at any time** without prior notice or deprecation periods.
 > - Do **not** rely on these definitions for production systems until a stable release is announced.
@@ -19,8 +19,8 @@ common constants, and IDL schemas used across ZPR services and libraries.
 - Rust crate `zpr` with shared types (addresses, DNs, packet metadata, and
   helpers for writing/serializing structures).
 - Feature-gated policy and VSAPI type wrappers used by multiple services.
-- Bindings for the ZPR sub-protocol IDLs, compiled by `build.rs` from the
-  sibling directories of this repository:
+- Bindings for the ZPR sub-protocol IDLs, compiled by `build.rs` from two
+  other directories of this repository:
   - `../policy/` Policy schema (Cap'n Proto).
   - `../vsapi/` Visa Service API IDL (Cap'n Proto).
 

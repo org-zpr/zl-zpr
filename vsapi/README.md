@@ -1,12 +1,12 @@
-# zpr-vsapi
+# vsapi
 
-This repository contains the IDL description of the ZPR Visa Service API.
+This directory contains the IDL description of the ZPR Visa Service API.
 
-This is pulled into ZPR projects as a submodule in the zpr-common repository.
+`common/build.rs` compiles it from here into the `zpr` crate.
 
 > **Pre-Release / Beta Notice**
 >
-> This repository is in active, early-stage development. The Cap'n Proto schemas contained here are **not stable** and should be treated as beta-quality work.
+> This component is in active, early-stage development. The Cap'n Proto schemas contained here are **not stable** and should be treated as beta-quality work.
 >
 > - **Breaking changes may occur at any time** without prior notice or deprecation periods.
 > - Schema definitions, field names, types, and overall structure are subject to significant revision.

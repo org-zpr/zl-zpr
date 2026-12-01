@@ -355,7 +355,7 @@ tests: `test_session_replacement_revokes_user_visas_on_reconnect`,
 `test_failed_reconnect_write_still_reports_the_drop`,
 `test_logout_cancelled_after_the_write_is_still_revoked`,
 `test_restart_reconciles_a_pending_obligation` and the `attributes_dropped`
-tests in zl-zpr-visaservice. End to end, `zode-login-test.sh` scenario 3
+tests in `visaservice/`. End to end, `zode-login-test.sh` scenario 3
 sees a logout revoke the user flow's visa, and scenario 6 runs the session
 replacement path (a visa-service restart)
 ([zl-zipline#265](https://github.com/org-zpr/zl-zipline/issues/265)).
@@ -917,7 +917,7 @@ the visa service keeps the revoke record (#248)".
 ## Implementation status
 
 What the code does today, checked against the RFCs while writing this.
-`zl-zpr-core` is a **pre-release reference implementation** whose README states
+`core/` is a **pre-release reference implementation** whose README states
 that the full suite of end-to-end security features is not yet implemented — do
 not read the RFCs as a description of current guarantees.
 
@@ -1156,7 +1156,7 @@ not read the RFCs as a description of current guarantees.
   Case 1 table's payload-encryption row is a design goal, not a current
   guarantee.
 - **Anti-replay enforcement.** ZDP headers carry sequence numbers, but no
-  receiver-side sliding window or duplicate rejection appears in `zl-zpr-core`;
+  receiver-side sliding window or duplicate rejection appears in `core/`;
   searches for anti-replay logic came up empty. Treat replay protection as
   specified but unverified, and confirm before depending on it.
 - **Quantitative limits.** Caps on bandwidth, connections, and transferred data
@@ -1232,18 +1232,18 @@ not read the RFCs as a description of current guarantees.
 
 | Guarantee | Enforced in |
 |---|---|
-| Policy decision | `zl-zpr-visaservice/libeval` |
-| Visa issuance and revocation | `zl-zpr-visaservice/vs` — `visareq_worker.rs`, `visa_reconciler.rs`, `policy_mgr.rs` |
-| Endpoint admission | `zl-zpr-visaservice/vs/src/connection_control.rs`, `auth.rs` |
-| Attribute sourcing and expiry | `zl-zpr-visaservice/vs/src/trusted_services/` |
-| A2A integrity | `zl-zpr-core/adapter/ph` — `zdp.rs`, `fastpath.rs`, `adapter_tables.rs` |
-| Link crypto and key management | `zl-zpr-core/adapter/ph` — `km_noise.rs`, `km_cert_exchange.rs`, `pki.rs` |
-| Per-packet visa enforcement | `zl-zpr-core/libnode2`, and the node side of `ph` in `zl-zpr-core/adapter/ph` |
-| Visa expiry on every packet; the expiry sweep | `zl-zpr-core/adapter/ph` — `fastpath.rs` (`forward`), `forwarding_tables.rs` (`PftPep`), `visa_table.rs` (`bind`, `commit_supersede`, `handle_expirations`), `visa_mgmt.rs` |
-| What policy can express | `zl-zpr-compiler` — see [ZPL.md](ZPL.md) |
+| Policy decision | `visaservice/libeval` |
+| Visa issuance and revocation | `visaservice/vs` — `visareq_worker.rs`, `visa_reconciler.rs`, `policy_mgr.rs` |
+| Endpoint admission | `visaservice/vs/src/connection_control.rs`, `auth.rs` |
+| Attribute sourcing and expiry | `visaservice/vs/src/trusted_services/` |
+| A2A integrity | `core/adapter/ph` — `zdp.rs`, `fastpath.rs`, `adapter_tables.rs` |
+| Link crypto and key management | `core/adapter/ph` — `km_noise.rs`, `km_cert_exchange.rs`, `pki.rs` |
+| Per-packet visa enforcement | `core/libnode2`, and the node side of `ph` in `core/adapter/ph` |
+| Visa expiry on every packet; the expiry sweep | `core/adapter/ph` — `fastpath.rs` (`forward`), `forwarding_tables.rs` (`PftPep`), `visa_table.rs` (`bind`, `commit_supersede`, `handle_expirations`), `visa_mgmt.rs` |
+| What policy can express | `compiler/` — see [ZPL.md](ZPL.md) |
 
 [ZDP.md](ZDP.md), "Flow setup", traces a flow's first packet and is the best
 orientation to the data path.
 
 Related: [VISA_SERVICE.md](VISA_SERVICE.md), [ZPL.md](ZPL.md),
-[REPOSITORIES.md](REPOSITORIES.md).
+[LAYOUT.md](LAYOUT.md).

@@ -1,9 +1,9 @@
-# zpr-policy
+# policy
 ZPR Policy descriptor source
 
 > **Pre-Release / Beta Notice**
 >
-> This repository is in active, early-stage development. The Cap'n Proto schemas contained here are **not stable** and should be treated as beta-quality work.
+> This component is in active, early-stage development. The Cap'n Proto schemas contained here are **not stable** and should be treated as beta-quality work.
 >
 > - **Breaking changes may occur at any time** without prior notice or deprecation periods.
 > - Schema definitions, field names, types, and overall structure are subject to significant revision.

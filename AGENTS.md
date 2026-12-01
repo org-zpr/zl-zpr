@@ -51,39 +51,39 @@ When unsure whether something is safe to publish, leave it out and ask.
 
 ## INDEX
 
-- `docs/` -> technical knowledge loaded when relevant.
-- `docs/plans/` -> master plans from the GitHub-issue flow that are **in flight**: ordering, cross-repository interface contracts, per-issue scope and acceptance criteria. Work planned in `pd` has no file here; its plan, including cross-fork contracts, is the pd plan body. A plan is retired when its umbrella closes -- decisions moved into the spec, file deleted -- so there is usually little or nothing here; `docs/plans/README.md` has the lifecycle and where each retired plan's rationale went.
+Paths are relative to the root of this repository.
+
+- `docs/` -> technical knowledge loaded when relevant. `docs/LAYOUT.md` maps every directory.
+- `docs/plans/` -> master plans that are **in flight**: ordering, interface contracts, per-issue scope and acceptance criteria. Work planned in `pd` has no file here; its plan is the pd plan body. A plan is retired when its umbrella closes -- decisions moved into the spec, file deleted -- so there is usually little or nothing here; `docs/plans/README.md` has the lifecycle and where each retired plan's rationale went.
 - `skills/` -> specialized, repeatable agent workflows.
-- `zpr-dev/` -> binary for configuring the ZPR development environment.
+- `zpr-dev/` -> `zpr-dev build`, which builds and tests the whole binary set from one commit.
+- `common/`, `policy/`, `vsapi/`, `utils/`, `compiler/`, `visaservice/`, `core/`, `demo/`, `dev-tools/` -> the components (see `docs/LAYOUT.md`). A component may carry its own `AGENTS.md` (for example `visaservice/AGENTS.md`).
+- `coredns.ref` -> the `zl-zpr-coredns` commit this tree works with. CoreDNS and the RFCs are separate repositories checked out beside this one.
 
 
 ## Before you start
 
-**This file and everything it points at are a checkout, so they go stale.** Run
-`zpr-dev update` first: with no arguments it fetches and fast-forwards the
-`zl-zpr-dev-context` checkout only, then regenerates these context files. It never
-resets, rebases, stashes or switches branches. Read its output — it skips a dirty or
-detached checkout and says so — and if `HEAD` moved, re-read the documents below and
+**This file and everything it points at go stale in a checkout.** Run
+`git pull` first (it never needs more: everything is in this one
+repository), and if `HEAD` moved, re-read the documents below and
 `skills/zpr/SKILL.md` before acting on them.
 
 ## Required reading by task
 
-Read these before making the change, not after. Paths are relative to the
-shared context checkout; a generated `AGENTS.md` rewrites them to absolute
-paths, so they can be opened directly.
+Read these before making the change, not after.
 
 | When you are | Read |
 |---|---|
 | Taking a task through GitHub: issue, plan, branch, PR, review | `skills/zpr/SKILL.md` |
 | Picking up work from `pd`, or turning a GitHub issue into a pd plan | `skills/zpr/SKILL.md` ("Work source: pd first"), `pd skill` |
 | New to ZPR, or unsure how the pieces fit | `docs/SYSTEM_OVERVIEW.md`, `docs/TERMINOLOGY.md` |
-| Unsure which repository owns something | `docs/REPOSITORIES.md` |
-| Building, testing, or changing a cross-repository dependency | `docs/BUILD.md` |
-| Building a compatible set of binaries, or working a build-set issue | `docs/BUILD.md` ("Compatible build sets"), `zpr-dev/docs/specs/spec-003-build.md` |
-| Changing how `zpr-dev build` gates or runs the netns test tier, or its Docker fallback | `zpr-dev/docs/specs/spec-003-build.md` ("Test tiers"), `docs/BUILD.md` |
+| Unsure which directory owns something | `docs/LAYOUT.md` |
+| Building or testing, or changing a dependency, the workspace or CI | `docs/BUILD.md` |
+| Building a tested binary set with `zpr-dev build`, moving `coredns.ref`, or proving a known-good commit | `docs/BUILD.md` ("`zpr-dev build`"), `zpr-dev/docs/specs/spec-003-build.md` |
+| Changing how `zpr-dev build` runs the netns test tier, or its Docker fallback | `zpr-dev/docs/specs/spec-003-build.md` ("Test tiers"), `docs/BUILD.md` |
 | Changing how the visa service assigns, pins or checks a ZPR address | `docs/VISA_SERVICE.md`, `docs/SECURITY_MODEL.md` |
 | Working on `ph zode` Windows support (Wintun, `WaitSet`, named-pipe control channel) | `docs/SYSTEM_OVERVIEW.md` ("Design decisions"), `docs/BUILD.md` ("Design decisions") |
-| Working an issue under the capnp FD-passing umbrella (the `mkolehmainen/capnproto-rust` fork, unix-only `capnp-ancillary`, retiring `capture.sock`), or changing core's capnp `[patch]` | docs/BUILD.md (incl. ## Design decisions), the fork's ZIPLINE.md |
+| Re-enabling packet capture to a file (the dropped `mkolehmainen/capnproto-rust` fork, unix-only `capnp-ancillary`) | `docs/BUILD.md` ("Design decisions"), the comment above `[profile.release]` in the root `Cargo.toml` |
 | Working on `ph zode` on macOS (macOS `new_mq` address rule, `macos-zode-test.md`) | `docs/SYSTEM_OVERVIEW.md` ("Design decisions") |
 | Changing ZPL syntax or semantics, or the compiler | `docs/ZPL.md` |
 | Changing visa issuance, revocation, or the evaluator | `docs/VISA_SERVICE.md`, `docs/SECURITY_MODEL.md` |
@@ -118,6 +118,6 @@ Three rules that apply to every task above:
   section recording where the code diverges, and flags divergence inline where
   it matters. **The code wins.** Check the status section before assuming a
   feature exists, and verify against the source before relying on a detail.
-- **A change to what policy can express usually spans three repositories** --
-  the grammar and compiler in `zl-zpr-compiler`, the schema in `zl-zpr-policy`, and
-  the evaluator in `zl-zpr-visaservice`. See `docs/REPOSITORIES.md`.
+- **A change to what policy can express usually spans three components** --
+  the grammar and compiler in `compiler/`, the schema in `policy/`, and the
+  evaluator in `visaservice/`. See `docs/LAYOUT.md`.

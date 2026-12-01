@@ -260,7 +260,7 @@ against system roots, the `client`, `provider`, `cert_path`, and `prefix` proper
 A `zpr-attr/1` trusted service declares a networked attribute service: an HTTPS API the
 visa service queries for actor attributes, keyed on identities vended by other trusted
 services (the same decorating-store role as `api = "file"`, but over the network). The
-wire protocol is specified in `zl-zpr-dev-context/docs/ATTRIBUTE_SERVICE.md`.
+wire protocol is specified in `docs/ATTRIBUTE_SERVICE.md` at the repository root.
 
 ```toml
 [trusted_services.zipline]

@@ -46,7 +46,7 @@ zl-zpr/
 ├── AGENTS.md
 ├── docs/
 │   ├── SYSTEM_OVERVIEW.md
-│   ├── REPOSITORIES.md
+│   ├── LAYOUT.md
 │   ├── TERMINOLOGY.md
 │   ├── BUILD.md
 │   └── ...

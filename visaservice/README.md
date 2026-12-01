@@ -22,11 +22,10 @@ ZPR visa service implementation (under active development).
   of `libeval` using `zpt`.
 - `tools` - Helper scripts, including `zpr-pki` for PKI operations.
 
-Most of the visa service code depends on the
-[zpr-common](https://github.com/org-zpr/zpr-common.git) repository, which
-defines data structures used in the NODE-VS API and the policy binary format.
-This dependency is pulled automatically via git in `Cargo.toml`, so no manual 
-setup is required.
+Most of the visa service code depends on the `zpr` crate in
+[`common/`](../common/README.md), which defines data structures used in the
+NODE-VS API and the policy binary format. It is a path dependency in the
+repository's one Cargo workspace, so no manual setup is required.
 
 
 ## Prerequisites

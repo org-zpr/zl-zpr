@@ -1,4 +1,4 @@
-# zpr-core
+# core
 
 Core ZPR components: the packet handler that runs a Zode (a ZPR node that
 carries its own actor), the command-line tool that controls it, and the end-to-end tests that stand
@@ -7,7 +7,7 @@ up a whole ZPRnet.
 Roadmap and backlog: [current iteration](https://github.com/orgs/org-zpr/projects/1/views/3),
 [roadmap](https://github.com/orgs/org-zpr/projects/3/views/8).
 
-> **Pre-release.** This repository is in active, early-stage development.
+> **Pre-release.** This component is in active, early-stage development.
 > Breaking changes land without notice, the end-to-end security features are
 > not all implemented yet, and these binaries are not for production use.
 
@@ -30,20 +30,20 @@ protocol) are libraries `ph` is built from.
 
 ## What is not here
 
-A ZPRnet needs more than this repository:
+A ZPRnet needs more than this directory:
 
 * **A running visa service**, `vs`, from the
-  [zl-zpr-visaservice repository](https://github.com/org-zpr/zl-zpr-visaservice).
+  [`visaservice/`](../visaservice/README.md).
   Nothing connects without it: every link is authorized by a visa it issues.
   It needs Valkey (or Redis) at runtime.
 * **A compiled policy**, produced by `zplc` from the
-  [zl-zpr-compiler repository](https://github.com/org-zpr/zl-zpr-compiler).
+  [`compiler/`](../compiler/README.md).
   The visa service evaluates it.
 
-The **`zpr-dev-context`** repository, checked out beside this one, holds
-what spans repositories: the system overview and terminology, the security
-model, the wire protocols, and the compatible build sets. Start with its
-`docs/SYSTEM_OVERVIEW.md` if ZPR is new to you.
+The repository's [`docs/`](../docs/) holds what spans components: the
+system overview and terminology, the security model, the wire protocols, and
+how to build and test everything. Start with
+[`docs/SYSTEM_OVERVIEW.md`](../docs/SYSTEM_OVERVIEW.md) if ZPR is new to you.
 
 
 ## Building
@@ -55,23 +55,17 @@ binary), and `libpcap-dev` for `ph-cli`.
 sudo apt install build-essential make capnproto libpcap-dev   # Debian/Ubuntu
 ```
 
-Dependencies are pulled from other ZPR repositories over HTTPS. While those
-are private, tell Git to use your SSH credentials for them:
+The repository is one Cargo workspace. From this directory:
 
 ```sh
-git config --global url.git@github.com:.insteadOf https://github.com/
-```
-
-Then:
-
-```sh
-make          # build everything; binaries land in target/debug
+make          # build core's crates; binaries land in ../target/debug
 make test     # unit tests
 make help     # the other targets
 ```
 
-Each workspace member also has its own `Makefile`, so a single component can
-be built alone.
+From the repository root, `make build` builds everything, including the visa
+service and compiler binaries the integration tests need, and `cargo build
+-p ph` builds one crate. See [`docs/BUILD.md`](../docs/BUILD.md).
 
 
 ## Running
@@ -117,10 +111,11 @@ With passwordless `sudo` on a Linux host, each script also runs directly:
 integration-test/zode-ping-test.sh
 ```
 
-Either way the scripts look next to themselves for binaries from the other
-repositories: `vs`, `vs-admin`, and `zpr-attr-server` from the visa service,
-`zpdump` from the compiler, and `valkey-server` unless `VALKEY_SERVER_BIN`
-points elsewhere. Symlinks are fine. `fake-idp-smoke-test.sh` needs neither
+Either way the scripts take every binary from the root debug build in
+`target/debug/` (`make build` at the repository root): `ph`, `ph-cli`, `vs`,
+`vs-admin`, `zpr-attr-server` and `zpdump`. The `*_BIN` variables override
+any of them, and `valkey-server` is looked for next to the scripts unless
+`VALKEY_SERVER_BIN` points elsewhere. `fake-idp-smoke-test.sh` needs neither
 root nor namespaces, so run it first when an OIDC test misbehaves.
 
 

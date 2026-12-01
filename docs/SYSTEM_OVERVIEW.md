@@ -321,14 +321,14 @@ live graph and selects routes.
 
 | Concept | Binary | Repository |
 |---|---|---|
-| Zode (node and its own actor) | `ph zode` | `zl-zpr-core/adapter/ph` |
-| Zode admin client | `ph-cli` | `zl-zpr-core/adapter/cli` |
-| Visa service | `vs` | `zl-zpr-visaservice/vs` |
-| Policy evaluation | `libeval` (library) | `zl-zpr-visaservice/libeval` |
-| Policy compiler | `zplc`, `zpdump` | `zl-zpr-compiler` |
-| Admin client / dashboard | `vs-admin`, `zpr-dashboard` | `zl-zpr-visaservice` |
-| Policy testing without a network | `zpt` | `zl-zpr-visaservice/zpt` |
-| Shared types and wire formats | `zpr` crate | `zl-zpr-common`, with `zl-zpr-policy` and `zl-zpr-vsapi` as submodules |
+| Zode (node and its own actor) | `ph zode` | `core/adapter/ph` |
+| Zode admin client | `ph-cli` | `core/adapter/cli` |
+| Visa service | `vs` | `visaservice/vs` |
+| Policy evaluation | `libeval` (library) | `visaservice/libeval` |
+| Policy compiler | `zplc`, `zpdump` | `compiler/` |
+| Admin client / dashboard | `vs-admin`, `zpr-dashboard` | `visaservice/` |
+| Policy testing without a network | `zpt` | `visaservice/zpt` |
+| Shared types and wire formats | `zpr` crate | `common/`, compiling the schemas in `policy/` and `vsapi/` |
 
 **`ph zode` is the only mode.** `ph` — the packet handler — has one
 subcommand, and every Zode uses a TUN interface for the IP side. (The
@@ -337,8 +337,9 @@ subcommand, and every Zode uses a TUN interface for the IP side. (The
 A minimal working ZPRnet is: one relay Zode hosting the visa service on its own
 TUN, a Valkey/Redis for visa service state, a compiled policy, and at least one
 more Zode that dials the relay, for something to talk to.
-`zl-zpr-core/docs/SETUP.md` walks through building one, key by key; `zl-zpr-demo` packages containerized, multi-node, and IoT demos.
-See [BUILD.md](BUILD.md) and [REPOSITORIES.md](REPOSITORIES.md).
+`core/docs/SETUP.md` walks through building one, key by key; `demo/dns-demo`
+runs a relay and three endpoint Zodes in Docker.
+See [BUILD.md](BUILD.md) and [LAYOUT.md](LAYOUT.md).
 
 ---
 
@@ -501,7 +502,7 @@ Zode and every endpoint
 
 `ph adapter` ran on Windows 10/11 (x64, MSVC), and `ph zode` does now. Build and toolchain decisions
 (crypto, pcap, capnp) are in [BUILD.md](BUILD.md) "Design decisions"; the
-user-facing walkthrough is `zl-zpr-core/docs/SETUP.md` "Windows".
+user-facing walkthrough is `core/docs/SETUP.md` "Windows".
 
 **Adapter first, elevated console, no service.** The first release was
 `ph adapter` on an end-user PC run from an Administrator console; the node
@@ -634,7 +635,7 @@ unix. ([zipline#127](https://github.com/org-zpr/zl-zipline/issues/127))
 **Verification is a Windows CI job plus a hand-run smoke test.**
 `windows-latest` builds `ph`/`ph-cli` and runs unit tests (inert while Actions
 stays disabled on the forks); end-to-end traffic is verified by hand, today
-per `zl-zpr-core/integration-test/windows-zode-test.md` (a Windows Zode
+per `core/integration-test/windows-zode-test.md` (a Windows Zode
 against a relay Zode and the visa service on Linux). A finding worth keeping: `cargo check --target x86_64-pc-windows-msvc`
 compiles no test code, so the Windows *tests* had never been built until the
 CI work ran them — four test-only fixes resulted. An unsigned `ph.exe` runs
@@ -648,7 +649,7 @@ by WireGuard LLC).
 Decisions carried over from the Windows node plan (umbrella
 [zipline#149](https://github.com/org-zpr/zl-zipline/issues/149); full text
 `git show cc02abd:docs/plans/2026-10-01-win-node.md`). The user-facing
-walkthrough is `zl-zpr-core/docs/SETUP.md` "Windows".
+walkthrough is `core/docs/SETUP.md` "Windows".
 
 **A dev/demo node: elevated console, single worker.** The visa service stays
 on Linux. The plan made a Windows node single-homed, with a
@@ -778,7 +779,7 @@ error; zipline#150 later allowed the wildcard.)
 ([zipline#160](https://github.com/org-zpr/zl-zipline/issues/160))
 
 **Verification is a hand-run test document plus unit tests; no new CI tier.**
-`zl-zpr-core/integration-test/windows-zode-test.md`: the Windows VM is a
+`core/integration-test/windows-zode-test.md`: the Windows VM is a
 Zode (`zb`) that dials a relay Zode on the Linux host, which also runs valkey
 and the visa service. (The node-era documents, `windows-node-test.md` and
 `windows-adapter-test.md`, were replaced by it in zl-zipline#234.) Automation remains
@@ -827,7 +828,7 @@ not tuned.
 Decisions carried over from the macOS node plan (umbrella
 [zipline#158](https://github.com/org-zpr/zl-zipline/issues/158); full text
 `git show 7323267:docs/plans/2026-10-01-mac-node.md`). The user-facing
-walkthrough is `zl-zpr-core/docs/SETUP.md` "macOS".
+walkthrough is `core/docs/SETUP.md` "macOS".
 
 **A dev/demo node: `sudo`, single worker, visa service on Linux.** Apple
 Silicon and Intel, no OS floor beyond what the earlier macOS adapter port
@@ -870,7 +871,7 @@ Linux and Windows.
 ([zipline#161](https://github.com/org-zpr/zl-zipline/issues/161))
 
 **Verification is a hand-run test document plus unit tests; no new CI
-tier.** `zl-zpr-core/integration-test/macos-zode-test.md`: the Mac is a
+tier.** `core/integration-test/macos-zode-test.md`: the Mac is a
 Zode (`zb`) that dials a relay Zode on the Linux host, which also runs valkey
 and the visa service (it replaced `macos-node-test.md` in zl-zipline#234). An automated
 macOS tier would need a macOS runner with root and a routable host — same
@@ -907,7 +908,7 @@ were needed, added, or validated. On a firewall-enabled Mac the knob is
 `/usr/libexec/ApplicationFirewall/socketfilterfw`, with rules keyed on the
 executable's path — allow the copy `ph` actually runs from, not the
 build-tree binary; the add-nothing-first procedure and expected command set
-are in `zl-zpr-core/integration-test/macos-zode-test.md` ("Prerequisites"),
+are in `core/integration-test/macos-zode-test.md` ("Prerequisites"),
 unvalidated until someone runs it with the firewall on.
 ([zipline#164](https://github.com/org-zpr/zl-zipline/issues/164))
 
@@ -1025,7 +1026,7 @@ from zl-zipline#234, each with an open issue unless noted:
 
 ## Implementation status
 
-`zl-zpr-core` is a **pre-release reference implementation**; its README says the
+`core/` is a **pre-release reference implementation**; its README says the
 full suite of end-to-end security features is not yet implemented. Read the
 RFCs as design intent, not as a description of current behavior.
 
@@ -1071,9 +1072,9 @@ properties specifically, including anti-replay and k-of-n administration.
 | [ZDP.md](ZDP.md) | The data protocol: packet formats and links. |
 | [ZODE_LINKS.md](ZODE_LINKS.md) | Zodes: who dials, link lifecycle, joining through the relay, forwarding. |
 | [SECURITY_MODEL.md](SECURITY_MODEL.md) | Threat model, trust boundaries, what ZPR does not defend against. |
-| [REPOSITORIES.md](REPOSITORIES.md) | Which repository implements what. |
+| [LAYOUT.md](LAYOUT.md) | Which repository implements what. |
 | [BUILD.md](BUILD.md) | Building and testing everything. |
 
-For the data path, the PlantUML diagrams in `zl-zpr-core/diagrams/`
+For the data path, the PlantUML diagrams in `core/diagrams/`
 (`fastpath-overview`, `substrate_ingress`, `substrate_egress`) are the best
 next read.

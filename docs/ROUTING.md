@@ -19,11 +19,11 @@ setup.
 | Source | What it governs |
 |---|---|
 | **ZRFC 6.4** §5.12 "Route Generation and Distribution", §5.11.2 "Next Hop Selection" | The intended design. Two pages, and its own editorial note says routing "should be moved into a new document that just covers ZPR Routing" — that document does not exist. |
-| **`zl-zpr-compiler/README_ZPLC.md`**, §Nodes / §Topology / §Link attributes | The topology schema as the compiler accepts it. |
-| **`zl-zpr-policy/policy.capnp`** — `Peering`, `CPolicy.linkConds` | How topology and link constraints are carried in a compiled policy. |
-| **`zl-zpr-visaservice/vs/src/router.rs`**, `topology_mgr.rs` | Path computation and the live graph, as implemented. |
-| **`zl-zpr-visaservice/vs/src/visa_policy.rs`**, `visa_mgr.rs` | Route selection and how a route becomes per-node visas. |
-| **`zl-zpr-vsapi/vs.capnp`** — `FwdPep`, `Link`, `setTopology` | The wire contract between visa service and node. |
+| **`compiler/README_ZPLC.md`**, §Nodes / §Topology / §Link attributes | The topology schema as the compiler accepts it. |
+| **`policy/policy.capnp`** — `Peering`, `CPolicy.linkConds` | How topology and link constraints are carried in a compiled policy. |
+| **`visaservice/vs/src/router.rs`**, `topology_mgr.rs` | Path computation and the live graph, as implemented. |
+| **`visaservice/vs/src/visa_policy.rs`**, `visa_mgr.rs` | Route selection and how a route becomes per-node visas. |
+| **`vsapi/vs.capnp`** — `FwdPep`, `Link`, `setTopology` | The wire contract between visa service and node. |
 
 Related: [ZPL.md](ZPL.md) for the `over` clause, [ZDP.md](ZDP.md) for what the
 data plane does with a next hop, [TERMINOLOGY.md](TERMINOLOGY.md).
@@ -105,7 +105,7 @@ ZPRnet" and then documents multi-node topology below. Read it as a statement
 about the data plane: the compiler and visa service both handle many nodes (see
 §Implementation status). Relatedly, the undocumented `[visa_service]` section —
 whose only key is `dock_node` — may be omitted, and the compiler fills it in on
-the assumption there is one node (`zl-zpr-compiler` issue 100).
+the assumption there is one node (`compiler/` issue 100).
 
 `README_ZPLC.md` states that only `device`, `user`, and `service` namespaces are
 valid for attributes. That rule is about actor attributes; link attributes are
@@ -161,7 +161,7 @@ Two parts of `policy.capnp` exist for Zodes (see "Design decisions" and
   substrate address, as for a laptop endpoint that changes networks. The visa
   service then uses the address the relay observed on that node's initial link
   ([#264](https://github.com/org-zpr/zl-zipline/issues/264)). Both ends may
-  be unset, for a direct link between two endpoints. `zl-zpr-common` decodes an
+  be unset, for a direct link between two endpoints. `common/` decodes an
   unset end as `None` (`Peering.substrate_a`/`substrate_b` are
   `Option<NetAddr>`), and writes `None` by leaving the field unset.
 - **`Policy.transitNodes`** lists the nodes, by ZPR address, that may carry
@@ -174,7 +174,7 @@ the address the relay observed when the node joined (see "Substrate address
 changes"). A peer on such a node must not name an `interface`.
 `transit = true` on `[nodes.<ID>]` puts the node in `transitNodes`; the
 compiler writes the list sorted, and leaves it unset when no node is marked
-(`zl-zpr-compiler/README_ZPLC.md`).
+(`compiler/README_ZPLC.md`).
 
 A `PolicySnapshot` additionally caches `resolved_peers_by_node`: the same peer
 list with hostnames already resolved to `SocketAddr`. Resolution happens once,
@@ -217,7 +217,7 @@ Two caveats, both documented in the code as TODOs:
   Meanwhile the node *is* still told the link exists (topology messages come
   from policy, not the router), so its visa requests over that link deny
   `NoRoute` with nothing node-side to explain why.
-  (`zl-zpr-visaservice` issue 302.)
+  (`visaservice/` issue 302.)
 - **Multi-homed nodes are not supported** by `substrate_addr_from_topology`,
   which takes a node's own substrate address from the first resolved link it
   finds.
@@ -688,8 +688,8 @@ Zode links (#251). In netns, `zode-line-test.sh` carries a three-Zode route
 (zb - relay - zc) end to end, and `zode-reroute-test.sh` a direct route that
 moves onto the relay when its link drops (#254), and new flows back onto
 the link once it is up again (#231). Longer routes and more
-than one transit node have not run end to end. `zl-zpr-demo/multinode-demo`
-is the two-node deployment being built out against this gap.
+than one transit node have not run end to end, and no maintained
+multi-node deployment example exists yet.
 
 ---
 
@@ -708,7 +708,7 @@ The full pipeline exists in outline and is disconnected at every runtime joint:
 |---|---|
 | Compiler parses `over`, checks satisfiability against declared links | **works** |
 | Compiler emits `CPolicy.linkConds` into the policy binary | **works** |
-| `libeval` reads `linkConds` | **never read** — no reference to the field anywhere in `zl-zpr-visaservice` |
+| `libeval` reads `linkConds` | **never read** — no reference to the field anywhere in `visaservice/` |
 | `RoutePredicate` (`DirectOnly`, `RequireLinkedPath`, `AnyLinkHas`, `NoLinkHas`, `AllLinksHave`, `And`, `Or`) | defined, never constructed |
 | `PartialEvalResult::NeedsRoute` | defined, never returned — evaluation always yields `AllowWithoutRoute` or `Deny` |
 | `RouteResidualEvaluator::eval_route` / `eval_routes` | `Err(InternalError("route evaluation not implemented"))`, with the intended algorithm written out in comments |
@@ -810,8 +810,7 @@ comes from a table lookup rather than from prefix containment.
 - The per-node admin endpoint lists that node's `adapters` and `links`. Since
   zl-zipline#234 the only entry in any `adapters` list is `vs.zpr`, on the
   relay (`hack_set_vs_docking_node`).
-- `zpr-dashboard` (TUI) and `vs-admin gui` render the same data;
-  `demo-zpr-dashboard` in the multinode demo wraps it.
+- `zpr-dashboard` (TUI) and `vs-admin gui` render the same data.
 - Deny reason **`NoRoute`** in the deny log is the routing-specific failure:
   either an endpoint is undocked or no path exists between the two docking
   nodes.
@@ -833,7 +832,7 @@ networks, so the end is left unset rather than given a placeholder. Until
 [#264](https://github.com/org-zpr/zl-zipline/issues/264) the node then
 reported its own address; since #264 the visa service uses the relay's
 observation of the node's initial link (see "Substrate address changes"). Readers
-must check `has_*()`: before `zl-zpr-common` made the field an `Option`, an
+must check `has_*()`: before `common/` made the field an `Option`, an
 unset `NetAddr` decoded as hostname `""` port 0 and looked like a real address.
 ([org-zpr/zl-zipline#225](https://github.com/org-zpr/zl-zipline/issues/225),
 [#218](https://github.com/org-zpr/zl-zipline/issues/218))
@@ -1019,7 +1018,8 @@ The compiler turns the flags into `Policy.transitNodes`.
 
 **The compiler version did not move with the new fields.** The visa service
 accepts only a policy whose compiler major and minor equal its minimum, so
-bumping the compiler's minor alone would fail `zpr-dev build` gate 3 on the
+bumping the compiler's minor alone would fail the compiler-version check (then
+`zpr-dev build` gate 3, now a unit test in `visaservice/vs/src/config.rs`) on the
 feature branch. The fields only become load-bearing once the visa service
 enforces transit: a policy from an older compiler then has no transit nodes and
 every multi-hop path gets `NoRoute`. So the compiler minor and
@@ -1147,14 +1147,14 @@ distributes next hops **per visa** instead. Nodes hold no routing table at all.
 
 | Concern | Location |
 |---|---|
-| Topology schema (`nodes`, `substrate_addrs`, `links`) | `zl-zpr-compiler/src/config/mod.rs`, `config_api.rs` |
-| Link → `Peering` emission, `over` satisfiability checks | `zl-zpr-compiler/src/weaver.rs`, `fabric.rs` |
-| Topology and link-condition schema | `zl-zpr-policy/policy.capnp` (`Peering`, `CPolicy.linkConds`) |
-| Peer table, link attributes, `describe_link`, default cost | `zl-zpr-visaservice/libeval/src/policy.rs` |
+| Topology schema (`nodes`, `substrate_addrs`, `links`) | `compiler/src/config/mod.rs`, `config_api.rs` |
+| Link → `Peering` emission, `over` satisfiability checks | `compiler/src/weaver.rs`, `fabric.rs` |
+| Topology and link-condition schema | `policy/policy.capnp` (`Peering`, `CPolicy.linkConds`) |
+| Peer table, link attributes, `describe_link`, default cost | `visaservice/libeval/src/policy.rs` |
 | Route and predicate types | `libeval/src/route.rs` |
 | Route-constraint evaluator (unimplemented) | `libeval/src/eval_route.rs` |
-| Graph, Dijkstra, all-paths DFS, route cache, link up/down flag, transit set | `zl-zpr-visaservice/vs/src/router.rs` |
-| `Policy.transitNodes` loaded (`is_transit_node`) | `zl-zpr-visaservice/libeval/src/policy.rs` |
+| Graph, Dijkstra, all-paths DFS, route cache, link up/down flag, transit set | `visaservice/vs/src/router.rs` |
+| `Policy.transitNodes` loaded (`is_transit_node`) | `visaservice/libeval/src/policy.rs` |
 | Transit in a policy pass (`withdraw_policy_transit`, `apply_policy_transit`) and at startup (`restore_topology`); revoking visas through a non-transit node | `vs/src/event_mgr.rs`, `vs/src/main.rs`, `vs/src/visa_reconciler.rs` (`revoke_visas_through_non_transit`) |
 | A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); re-proposal on session start and VSS worker start | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/vsapi_worker.rs` (`repropose_links_to_peers`) |
 | Link-state snapshots, the both-ends rule, failed pairs (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, handled in `vs/src/vsapi_worker.rs` (`report_link_states`), revocation in `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
@@ -1164,20 +1164,19 @@ distributes next hops **per visa** instead. Nodes hold no routing table at all.
 | Path orientation, per-node visa actualization, re-check | `vs/src/visa_mgr.rs` |
 | Bootstrap visas for a joining peer (`requestBootstrapVisas`) | `vs/src/visa_bootstrap.rs`, `vs/src/visa_mgr.rs` (`mint_bootstrap_visa`) |
 | Policy-pass pushes; nodes cut off by a removed link | `vs/src/event_mgr.rs` (`push_policy_to_nodes`, `nodes_cut_off`) |
-| Node: the relay's request and the joiner's hand-off (ZDP 146) | `zl-zpr-core/adapter/ph/src/bootstrap_handoff.rs` |
+| Node: the relay's request and the joiner's hand-off (ZDP 146) | `core/adapter/ph/src/bootstrap_handoff.rs` |
 | Link install on node connect | `vs/src/vsapi_worker.rs` |
 | `setTopology` send path | `vs/src/vss_worker.rs` |
 | Address pools, AAA prefixes | `vs/src/net_mgr.rs` |
-| Wire contract (`FwdPep`, `Link`, `setTopology`) | `zl-zpr-vsapi/vs.capnp` |
-| Node: visa install, next hop → egress link | `zl-zpr-core/adapter/ph/src/visa_mgmt.rs`, `visa_table.rs`, `assembly.rs` |
-| Node: stream binding, incl. `forwardOnly` link to link | `zl-zpr-core/adapter/ph/src/mgmt/node.rs` |
-| Node: `forwarding` setting | `zl-zpr-core/adapter/ph/src/config.rs`, `main_args.rs` |
-| Node: `setTopology` receive and store; Zode-link CN check | `zl-zpr-core/adapter/ph/src/vss_worker.rs`, `link_state.rs`, `assembly.rs`, `libnode2/src/vss.rs` |
-| Node: Zode link owner, acceptance, per-link record, `setTopology` application, link-state snapshots and reports | `zl-zpr-core/adapter/ph/src/zode_links.rs`, `zode_link_record.rs`, `libnode2/src/vsconn.rs` (`report_link_states`) |
-| Node: Zode-link certificate verification (both ends, validity window) | `zl-zpr-core/adapter/ph/src/km_noise.rs`, `km_multiplexor.rs`, `pki.rs` |
-| Two-node deployment | `zl-zpr-demo/multinode-demo/` |
+| Wire contract (`FwdPep`, `Link`, `setTopology`) | `vsapi/vs.capnp` |
+| Node: visa install, next hop → egress link | `core/adapter/ph/src/visa_mgmt.rs`, `visa_table.rs`, `assembly.rs` |
+| Node: stream binding, incl. `forwardOnly` link to link | `core/adapter/ph/src/mgmt/node.rs` |
+| Node: `forwarding` setting | `core/adapter/ph/src/config.rs`, `main_args.rs` |
+| Node: `setTopology` receive and store; Zode-link CN check | `core/adapter/ph/src/vss_worker.rs`, `link_state.rs`, `assembly.rs`, `libnode2/src/vss.rs` |
+| Node: Zode link owner, acceptance, per-link record, `setTopology` application, link-state snapshots and reports | `core/adapter/ph/src/zode_links.rs`, `zode_link_record.rs`, `libnode2/src/vsconn.rs` (`report_link_states`) |
+| Node: Zode-link certificate verification (both ends, validity window) | `core/adapter/ph/src/km_noise.rs`, `km_multiplexor.rs`, `pki.rs` |
 
 A change to the topology model usually touches all four repositories: the schema
-in `zl-zpr-compiler`, the wire format in `zl-zpr-policy` and/or `zl-zpr-vsapi`, the graph
-and route selection in `zl-zpr-visaservice`, and the consumer in `zl-zpr-core`. See
-[REPOSITORIES.md](REPOSITORIES.md).
+in `compiler/`, the wire format in `policy/` and/or `vsapi/`, the graph
+and route selection in `visaservice/`, and the consumer in `core/`. See
+[LAYOUT.md](LAYOUT.md).

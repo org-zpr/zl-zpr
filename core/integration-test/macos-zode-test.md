@@ -50,20 +50,16 @@ The keys and certificates come from `integration-test/pregen` and are
 
 Linux host:
 
-* Binaries built on the host: `make` at the `zl-zpr-core` root (gives
-  `target/debug/ph`, `ph-cli`), plus `vs` from a sibling
-  `zl-zpr-visaservice` checkout and `zplc` from a sibling `zl-zpr-compiler`
-  checkout, both from a compatible build set with this core (see
-  `docs/BUILD.md`, "Compatible build sets", in `zl-zpr-dev-context`).
-  Symlink `vs` into `integration-test/`, as for the netns tests (see the
-  README): the container below mounts the sibling checkouts at the same
-  paths, so the link resolves inside it.
+* Binaries built on the host: `make build` at the repository root gives
+  `ph`, `ph-cli`, `vs` and `zplc` in `target/debug/`, where the scripts'
+  helpers look for them. The container below mounts the repository root at
+  the same path.
 * Docker running, caller in the `docker` group. Build the test image once:
   `make -C integration-test docker-image`.
 
 Mac:
 
-* `ph` and `ph-cli` built on the Mac: `make` at the `zl-zpr-core` repository
+* `ph` and `ph-cli` built on the Mac: `make build` at the repository
   root (plain `cargo build -p ph -p ph-cli` works too). Nothing else — there
   is no wintun analogue; `utun` devices are in-kernel and `ph` creates them
   through a `PF_SYSTEM` control socket. Creation requires root, hence
@@ -95,7 +91,7 @@ The fixture policy `pregen/zodes-login.zplc` gives the relay the substrate
 address `10.2.0.1:5000`, gives zb none, and names a fake identity provider
 on `127.0.0.1:9000` for section 3. Copy `pregen` to a scratch directory,
 point both at the host's LAN address, and compile it. From the
-`zl-zpr-core` root:
+`core/` directory:
 
 ```sh
 export WORK=$(mktemp -d /tmp/zpr-zode.XXXX)
@@ -110,14 +106,10 @@ Enter the integration-test container (host network; the capabilities and
 the apparmor opt-out are what TUN creation needs):
 
 ```sh
-# Where integration-test/vs points (a linked worktree's sibling checkout or a
-# build-set directory may lie outside the parent mounted below).
-VS_DIR=$(dirname "$(realpath integration-test/vs)")
 docker run --rm -it --network host \
   --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
   --security-opt apparmor=unconfined --device /dev/net/tun \
   -v "$(realpath ..)":"$(realpath ..)" -v "$WORK":"$WORK" -e WORK \
-  -v "$VS_DIR":"$VS_DIR" \
   -w "$PWD/integration-test" zpr-integration-test bash
 ```
 

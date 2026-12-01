@@ -21,9 +21,9 @@ evaluation. Changes to issuance behavior should also be read against
 | Source | Status |
 |---|---|
 | *ZPR Visa Service Specification / Design Document* (2025-09-03) | The design intent. Explicitly work-in-progress, and parts are marked sketchy or TODO by its authors. |
-| `zl-zpr-visaservice/` | What actually runs. Workspace version 0.22.0, released as `v0.22.0`. |
-| `zl-zpr-visaservice/admin-http-api.txt` | The admin API, current as of 2026-09-15 and changing frequently. |
-| `zl-zpr-visaservice/libeval/README.md` | The evaluator's API and staging model. |
+| `visaservice/` | What actually runs. Workspace version 0.22.0, released as `v0.22.0`. |
+| `visaservice/admin-http-api.txt` | The admin API, current as of 2026-09-15 and changing frequently. |
+| `visaservice/libeval/README.md` | The evaluator's API and staging model. |
 
 The design document predates the current implementation and has drifted; §
 "Where the implementation diverges from the design document" records the gaps
@@ -60,7 +60,7 @@ parallel, and federated visa services for load balancing.
 | `integration-test` | Shell-driven integration tests, including `libeval` evaluation tests through `zpt`. |
 | `tools` | Helper scripts, including `zpr-pki` for PKI operations. |
 
-Most of it depends on `zl-zpr-common` for the NODE–VS API structures and the
+Most of it depends on `common/` for the NODE–VS API structures and the
 binary policy format, pulled by Git tag in `Cargo.toml` — no manual setup.
 Requires Rust edition 2024, `make`, OpenSSL, and a running Redis/Valkey.
 
@@ -903,7 +903,7 @@ attributes and no ZPL-referenced attributes, so reference-based pruning used to
 drop it — and the grant silently never happened (the device came up on a pool
 address). The weaver now retains any trusted service whose `returns_attributes`
 maps to a visa-service-interpreted attribute (`device.zpr_addr`,
-`device.hostname` — `zpl::KATTR_VS_INTERPRETED` in `zl-zpr-compiler/src/zpl.rs`,
+`device.hostname` — `zpl::KATTR_VS_INTERPRETED` in `compiler/src/zpl.rs`,
 kept in sync with the visa-service consumers), the same way it retains identity
 vendors, emitting an `info` diagnostic per retention. Any trusted-service API
 qualifies, because any declared service may grant. The accepted cost is that an
@@ -1583,7 +1583,7 @@ grant installed with nothing left to revoke it. Following the operator's
 comment on the issue, the visa service keeps the record and the Zode keeps
 nothing: "the visa service should not send visas it does not intend -- and if
 it happens (with an ordering hiccup) the VS should realize it and immediately
-send a revoke." The fix is in zl-zpr-visaservice only, with no protocol and no
+send a revoke." The fix is in `visaservice/` only, with no protocol and no
 core change. The decisions (gate g235, all defaults):
 
 - **The atomic grant.** One store step decides whether a copy is handed out:
@@ -1784,7 +1784,7 @@ no adapter docks on a Zode.
   evaluation semantics and every consumer of the key. Revisit only if a
   deployment needs two concurrent user authorities.
 - **Compile-time pool check.** Once the pool ranges are stable enough to share
-  through `zl-zpr-common`.
+  through `common/`.
 - **Refresh vs reauthorize for adapters.** For a node, an attribute refresh
   fetches outside `PolicyMgr::node_commit_lock` and takes it only to commit,
   discarding its write if the node was re-authorized since its copy was
@@ -1801,7 +1801,7 @@ no adapter docks on a Zode.
 
 - **Cap'n Proto, not Thrift.** The design document specifies Thrift for the
   binary policy and the node APIs. The implementation uses Cap'n Proto
-  throughout (see `zl-zpr-policy/policy.capnp`, `zl-zpr-vsapi/vs.capnp`); there is no
+  throughout (see `policy/policy.capnp`, `vsapi/vs.capnp`); there is no
   Thrift anywhere in the tree.
 - **Trusted-service attribute stores were file-backed only** until 2026-09-22:
   the factory accepted `api = "file"` and `api = "oidc"` and rejected
@@ -1894,7 +1894,7 @@ no adapter docks on a Zode.
 | State | `vs/src/db/` |
 | Admin API | `vs/src/admin_service.rs`, `admin_apikeys.rs`, `admin-http-api.txt` |
 | Configuration and constants | `vs/src/config.rs` |
-| Wire formats | `zl-zpr-vsapi/vs.capnp`, `zl-zpr-policy/policy.capnp` |
+| Wire formats | `vsapi/vs.capnp`, `policy/policy.capnp` |
 
 A change to what policy can express usually spans three repositories — see
-[ZPL.md](ZPL.md) and [REPOSITORIES.md](REPOSITORIES.md).
+[ZPL.md](ZPL.md) and [LAYOUT.md](LAYOUT.md).

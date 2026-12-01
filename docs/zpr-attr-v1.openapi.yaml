@@ -2,12 +2,12 @@
 #
 # NON-NORMATIVE. docs/ATTRIBUTE_SERVICE.md ("The wire protocol") is the
 # specification; this file follows it. If the two disagree, fix this file.
-# The reference server's contract tests (zl-zpr-visaservice/zpr-attr-server)
+# The reference server's contract tests (visaservice/zpr-attr-server)
 # validate every exchange against both.
 #
 # The change-notification callback the attribute service makes INTO the visa
 # service (POST /admin/services/{id}/changed) is part of the visa service admin
-# API, documented in zl-zpr-visaservice/admin-http-api.txt, not here.
+# API, documented in visaservice/admin-http-api.txt, not here.
 
 openapi: 3.1.0
 info:

@@ -7,7 +7,7 @@ document: read it before touching the resolver, the hosts index, or a demo's
 **Authoritative sources.** The code wins. Then, in order:
 `zl-zpr-coredns/README.md` (the plugin's own reference — Corefile syntax,
 name semantics, resolution order) and
-`zl-zpr-visaservice/admin-http-api.txt` (the three endpoints). This
+`visaservice/admin-http-api.txt` (the three endpoints). This
 document summarizes both and does not restate their detail; why the design
 is shaped this way is under [Design decisions](#design-decisions).
 
@@ -64,9 +64,9 @@ in the index.
 
 | Part | Repository | Role |
 |---|---|---|
-| The `zpr` CoreDNS plugin | `zl-zpr-coredns` | Answers `AAAA <name>.<zone>` by calling the admin API. Stateless per query; the stock `cache` plugin sits in front of it. The only Go repository, and not a fork — its branch is `main`. |
-| The resolve surface of the admin API | `zl-zpr-visaservice` | `GET /admin/services/{name}`, `GET /admin/hosts/{name}`, `GET /admin/services`. Nothing else. |
-| The hostname index | `zl-zpr-visaservice` | `host:<NAME>` → actor ZPR address, filled from authenticated `device.hostname` claims, first-claim-wins per value. |
+| The `zpr` CoreDNS plugin | `zl-zpr-coredns` | Answers `AAAA <name>.<zone>` by calling the admin API. Stateless per query; the stock `cache` plugin sits in front of it. A separate Go repository beside this one; `coredns.ref` pins the commit this tree works with. |
+| The resolve surface of the admin API | `visaservice/` | `GET /admin/services/{name}`, `GET /admin/hosts/{name}`, `GET /admin/services`. Nothing else. |
+| The hostname index | `visaservice/` | `host:<NAME>` → actor ZPR address, filled from authenticated `device.hostname` claims, first-claim-wins per value. |
 | The naming authority | operator-side | A trusted service that returns `hostnames -> device.hostname{}`. In `dns-demo` this is the `file` api over `machines.json`; in production it is the control plane. |
 
 ## Configuring it
@@ -205,7 +205,7 @@ on a cache miss; the visa service pushes nothing to CoreDNS. For a Zode
 - **A crash or a lost Zode** is removed once every link of it has been down for
   `ZODE_DEPARTURE_GRACE` (10 s), so detection (9-12 s), the grace and one cache
   period add up. That is about 52 s with the demo's `ttl 30`.
-- `ph` treats SIGHUP as a crash. zl-zpr-demo's `demo-stop-ph` kills ph's tmux
+- `ph` treats SIGHUP as a crash. dns-demo's `demo-stop-ph` kills ph's tmux
   session, so `test-dns.sh` section 3 exercises the crash path. It saw
   NXDOMAIN 25 s after the stop, against its 60 s deadline.
 - **Not removed:** a Zode that left while the visa service was down. A restart
@@ -219,8 +219,8 @@ on a cache miss; the visa service pushes nothing to CoreDNS. For a Zode
 - **The admin API endpoint must be `https`** — rejected at plugin startup
   otherwise, because plain HTTP would send the `X-API-Key` in the clear.
 - **The admin certificate is always verified** against `tls_ca`. Certificates
-  need a `subjectAltName`: Go's verifier ignores CN, so a CN-only cert (as in
-  `multinode-demo`) cannot be pinned.
+  need a `subjectAltName`: Go's verifier ignores CN, so a CN-only cert cannot
+  be pinned.
 - **A hostname is never self-asserted.** It must arrive as an authenticated
   trusted-service claim. Unauthenticated adapter claims are committed to the
   actor whenever a join policy matches, so accepting `device.hostname` from
@@ -321,21 +321,18 @@ another provider's live `service:<name>` entry.
 ## Implementation status
 
 Service names and machine names are fully implemented and merged. The end-to-end proof is
-`zl-zpr-demo/dns-demo`
+`demo/dns-demo`
 ([zl-zpr-demo#10](https://github.com/org-zpr/zl-zpr-demo/pull/10),
 [zl-zipline#235](https://github.com/org-zpr/zl-zipline/issues/235)). Its
 `local-compute/deploy-docker.sh` stands up a relay Zode that hosts the visa
 service on its own TUN, plus web, client and resolver endpoint Zodes linked to
 it, and `local-compute/test-dns.sh` exercises resolution, liveness, both policy
 hops, machine names and aliases, and the collision / precedence / invalid-name
-controls. It is `zpr-dev build`'s `docker` tier: all eight `test-dns.sh`
-sections passed in build set `build-sets/2026-11-24.yaml`. Reproduce it through
-that set: `zpr-dev build --manifest <zl-zpr-dev-context>/build-sets/2026-11-24.yaml
---test docker` (add `--force` to replace an earlier build of the set), with a
-Zode-aware `zpr-dev` such as dev-context `6db4e34` (`BUILD.md`, "Last recorded
-full run"). The
-demo's own `make` builds whatever the source checkouts hold, and needs a
-`ph zode` core (zl-zipline#234).
+controls. It is `zpr-dev build`'s `docker` tier: `zpr-dev build --test docker`
+builds one commit of this repository and the CoreDNS commit in its
+`coredns.ref`, then runs all eight `test-dns.sh` sections against those
+binaries (see [BUILD.md](BUILD.md), "`zpr-dev build`"). The demo's own `make`
+builds this tree and the CoreDNS checkout beside it as they are.
 
 On ZIPLINE the resolver runs behind a Zode named `dns.zpr` ([org-zpr/zipline#252](https://github.com/org-zpr/zipline/issues/252)):
 a Zode with an initial link to the relay, a server-generated link
@@ -373,15 +370,15 @@ names while one naming authority owns the namespace.
 | Query handling, zone/label rules, SOA synthesis | `zl-zpr-coredns/plugin/zpr/zpr.go` |
 | Admin API client, service-then-host lookup, status mapping | `zl-zpr-coredns/plugin/zpr/client.go` |
 | CoreDNS version pin and plugin ordering | `zl-zpr-coredns/Makefile`, `plugin.cfg` |
-| Resolve endpoints and their gate | `zl-zpr-visaservice/vs/src/admin_service.rs` (`can_resolve`) |
+| Resolve endpoints and their gate | `visaservice/vs/src/admin_service.rs` (`can_resolve`) |
 | `resolve` permission level | `vs/src/admin_apikeys.rs`, `vs/src/bin/vsapikey.rs` |
 | Hostname claim, validation, first-claim-wins, reconciliation | `vs/src/actor_mgr.rs`, `vs/src/event_mgr.rs`, `vs/src/db/actor.rs` |
-| Endpoint reference and types | `zl-zpr-visaservice/admin-http-api.txt`, `admin-api-types/src/admin_api_types.rs` |
-| Trusted-service `returns_attributes` parsing | `zl-zpr-compiler/src/config/trusted_service.rs` |
-| Worked example: policy, keys, container, tests | `zl-zpr-demo/dns-demo/` |
+| Endpoint reference and types | `visaservice/admin-http-api.txt`, `admin-api-types/src/admin_api_types.rs` |
+| Trusted-service `returns_attributes` parsing | `compiler/src/config/trusted_service.rs` |
+| Worked example: policy, keys, container, tests | `demo/dns-demo/` |
 
 **Unrelated use of the word.** `PolicyResolver` in
-`zl-zpr-visaservice/vs/src/policy_mgr.rs` does ordinary *substrate* DNS —
+`visaservice/vs/src/policy_mgr.rs` does ordinary *substrate* DNS —
 resolving node hostnames in a topology to underlay IPs at policy load, on the
 public internet's DNS, before any ZPRnet exists. It has nothing to do with
 this document. See [ROUTING.md](ROUTING.md).

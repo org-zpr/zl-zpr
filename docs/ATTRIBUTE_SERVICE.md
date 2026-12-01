@@ -27,7 +27,7 @@ end records version floors and what was deliberately not built.
 
 | Source | Status |
 |---|---|
-| `zl-zpr-visaservice/vs/src/trusted_services/` | The store trait and the two stores that exist today (`file`, `oidc`). |
+| `visaservice/vs/src/trusted_services/` | The store trait and the two stores that exist today (`file`, `oidc`). |
 | internal RFC-13.1, *Authentication, Identity and Attributes* | Design intent for trusted services generally. This document departs from it in one place, recorded under *Security*. |
 | [RFC 7643](https://www.rfc-editor.org/rfc/rfc7643) §7, SCIM 2.0 schema definitions | The attribute-definition vocabulary `GET {url}/schema` returns. |
 | `docs/zpr-attr-v1.openapi.yaml` | Machine-readable rendering of the wire protocol. This document is normative; the OpenAPI file follows it, and V3's contract tests hold the reference server to both. |
@@ -166,7 +166,7 @@ struct AttrQueryConfig {
 }
 ```
 
-Mirrored in `zl-zpr-common` as `TrustedService.attr_query: Option<AttrQueryConfig>`;
+Mirrored in `common/` as `TrustedService.attr_query: Option<AttrQueryConfig>`;
 an unset pointer decodes as `None`, exactly as `oidc` does today. The bearer
 token the visa service presents is **not** in the policy — see *Configuration*.
 
@@ -589,14 +589,14 @@ OpenAPI rendering. ([#80](https://github.com/org-zpr/zl-zipline/issues/80))
 under umbrella [#72](https://github.com/org-zpr/zl-zipline/issues/72), with
 these version floors:
 
-- Policy schema: `AttrQueryConfig` in `zl-zpr-policy/policy.capnp`
+- Policy schema: `AttrQueryConfig` in `policy/policy.capnp`
   ([#74](https://github.com/org-zpr/zl-zipline/issues/74)).
-- `zpr` crate (`zl-zpr-common`) **v0.29.0**: Rust mirror types and the
+- `zpr` crate (`common/`) **v0.29.0**: Rust mirror types and the
   submodule pointer bump
   ([#75](https://github.com/org-zpr/zl-zipline/issues/75)).
-- Compiler (`zl-zpr-compiler`) **0.19.0**: `api = "zpr-attr/1"` accepted and
+- Compiler (`compiler/`) **0.19.0**: `api = "zpr-attr/1"` accepted and
   woven ([#76](https://github.com/org-zpr/zl-zipline/issues/76)).
-- `zl-zpr-core` pinned to `zpr` **v0.29.0**
+- `core/` pinned to `zpr` **v0.29.0**
   ([#77](https://github.com/org-zpr/zl-zipline/issues/77)).
 - Visa service: `AttrQueryStore` behind the factory plus the `ts_secrets_dir`
   configuration key ([#78](https://github.com/org-zpr/zl-zipline/issues/78)),
@@ -604,7 +604,7 @@ these version floors:
   ([#79](https://github.com/org-zpr/zl-zipline/issues/79)).
 - Reference server `zpr-attr-server`, staged by `make release`
   ([#80](https://github.com/org-zpr/zl-zipline/issues/80)).
-- Netns end-to-end test `zl-zpr-core/integration-test/attr-query-test.sh`
+- Netns end-to-end test `core/integration-test/attr-query-test.sh`
   ([#81](https://github.com/org-zpr/zl-zipline/issues/81)).
 
 Why it was built this way is under *Design decisions*; this document and the
@@ -622,7 +622,7 @@ Already in place and relied on, unchanged:
   (`DELETE /admin/services/{id}/cache` in `vs/src/admin_service.rs`,
   `reconcile_obligations` in `vs/src/event_mgr.rs`).
 - The `OidcConfig` pattern for threading a per-kind configuration through
-  `policy.capnp`, `zl-zpr-common`, the compiler and the factory.
+  `policy.capnp`, `common/`, the compiler and the factory.
 
 Not built, and not planned in `zpr-attr/1`: `GET {url}/stream`,
 `POST {url}/satisfies`, batch query, on-net reach via `service`, request rate
@@ -632,13 +632,13 @@ limiting on `changed`.
 
 | Concern | Location |
 |---|---|
-| Schema | `zl-zpr-policy/policy.capnp` (`AttrQueryConfig`) |
-| Rust mirror | `zl-zpr-common/src/policy_types/trusted_service.rs` |
-| `.zplc` parsing | `zl-zpr-compiler/src/config/trusted_service.rs`, constant in `src/zpl.rs` |
-| Store | `zl-zpr-visaservice/vs/src/trusted_services/attr_query_store.rs` |
-| Factory arm, api constant | `zl-zpr-visaservice/vs/src/trusted_services/factory.rs` |
-| Secrets directory | `zl-zpr-visaservice/vs/src/config.rs` (`ts_secrets_dir`) |
-| `changed` endpoint, `notify` permission | `zl-zpr-visaservice/vs/src/admin_service.rs`, `admin_apikeys.rs`, `admin-http-api.txt` |
-| Reference server | `zl-zpr-visaservice/zpr-attr-server/`, staged by `make release` so the netns tier can run it |
-| End-to-end test | `zl-zpr-core/integration-test/attr-query-test.sh` |
+| Schema | `policy/policy.capnp` (`AttrQueryConfig`) |
+| Rust mirror | `common/src/policy_types/trusted_service.rs` |
+| `.zplc` parsing | `compiler/src/config/trusted_service.rs`, constant in `src/zpl.rs` |
+| Store | `visaservice/vs/src/trusted_services/attr_query_store.rs` |
+| Factory arm, api constant | `visaservice/vs/src/trusted_services/factory.rs` |
+| Secrets directory | `visaservice/vs/src/config.rs` (`ts_secrets_dir`) |
+| `changed` endpoint, `notify` permission | `visaservice/vs/src/admin_service.rs`, `admin_apikeys.rs`, `admin-http-api.txt` |
+| Reference server | `visaservice/zpr-attr-server/`, staged by `make release` so the netns tier can run it |
+| End-to-end test | `core/integration-test/attr-query-test.sh` |
 | OpenAPI rendering | `docs/zpr-attr-v1.openapi.yaml` (this repository) |
