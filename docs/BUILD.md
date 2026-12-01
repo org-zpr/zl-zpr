@@ -30,13 +30,13 @@ Debian/Ubuntu:
 
 ```bash
 sudo apt install build-essential make pkg-config libssl-dev capnproto \
-                 libpcap-dev golang valkey
+                 libpcap-dev golang valkey jq
 ```
 
 macOS:
 
 ```bash
-brew install make pkg-config openssl capnp go valkey
+brew install make pkg-config openssl capnp go valkey jq
 ```
 
 The canonical prerequisite list is the dev-env image in
@@ -223,8 +223,8 @@ scripts at a time (default 4): each script's namespaces are private to it,
 so parallel runs cannot collide. That parallelism is what makes it the fast
 route.
 
-**`make docker-test` (in `core/`, also `make integration-test-docker` at
-its root) is the fallback for hosts without unprivileged user namespaces and
+**`make -C core/integration-test docker-test` (also `make -C core
+integration-test-docker`) is the fallback for hosts without unprivileged user namespaces and
 without `zpr-dev`**, and it is much slower: it runs every script serially inside a
 single privileged container. Reach for it when you need one script under
 debugging (`TEST=<script>`), a root shell (`docker-shell`), or a run outside

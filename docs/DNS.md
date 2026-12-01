@@ -332,7 +332,8 @@ controls. It is `zpr-dev build`'s `docker` tier: `zpr-dev build --test docker`
 builds one commit of this repository and the CoreDNS commit in its
 `coredns.ref`, then runs all eight `test-dns.sh` sections against those
 binaries (see [BUILD.md](BUILD.md), "`zpr-dev build`"). The demo's own `make`
-builds this tree and the CoreDNS checkout beside it as they are.
+builds this tree and, like `zpr-dev build`, the CoreDNS commit in
+`coredns.ref` from the checkout beside it.
 
 On ZIPLINE the resolver runs behind a Zode named `dns.zpr` ([org-zpr/zipline#252](https://github.com/org-zpr/zipline/issues/252)):
 a Zode with an initial link to the relay, a server-generated link

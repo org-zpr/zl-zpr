@@ -179,13 +179,12 @@ its base and push it. Then make the task branch from the target branch. Target b
 
 **Finishing a task**, in this order:
 
-1. The task branch passes the repository's build gate (`make check`; see "Coding
-   conventions"). If the task touches a "Gate escalation" path, the netns tier
+1. The task branch passes the CI checks locally (`cargo fmt --all --check`, `cargo build
+   --workspace --locked`, `make test`). If the task touches a "Gate escalation" path, the netns tier
    is part of the gate here too.
 2. Push the task branch, then `pd pointer tN "<repo>:<task-branch> @ <sha>"`.
 3. Merge the task branch into the target branch: `git fetch`, check out
-   `origin/<target-branch>` in a temporary worktree, merge, re-run `make check`
-   on the result, and push. If the push is rejected because another task merged
+   `origin/<target-branch>` in a temporary worktree, merge, re-run the checks on the result, and push. If the push is rejected because another task merged
    first, fetch and repeat. Remove the temporary worktree.
 4. `pd done tN --note "..."`. The note quotes the gate result and names the
    target branch revision that holds the merge.
@@ -670,9 +669,9 @@ against a misread issue:
 Read it before writing code — do not rely on a summary here. (`CLAUDE.md` beside
 it is just an `@AGENTS.md` include, not a second document.)
 
-The build gate — build, `cargo fmt --check`, test, warnings-as-errors — is in
-`docs/BUILD.md` under "Common conventions". Warnings are errors in CI, so
-`make check` before every push. Prefer each repository's `Makefile` over bare
+The checks CI runs — `cargo fmt --all --check`, `cargo build --workspace
+--locked`, `make test` — are in `docs/BUILD.md` under "Building and testing";
+run them before every push. Prefer a component's `Makefile` over bare
 cargo: the targets carry required feature flags, and a bare `cargo build` fails
 misleadingly in `common/`.
 
@@ -711,12 +710,13 @@ What that does and does not mean for assignment:
   e.g. `mk/254-json`, `ort/update-deps`.
 - **Base branch is `main`.** Branch off `origin/main` and target `main` in
   `org-zpr/zl-zpr` (and in `org-zpr/zl-zpr-coredns`). Merge subjects carry `(#NNN)`.
-  Pass `--repo org-zpr/zl-zpr --base main` to `gh pr create` explicitly.
+  Pass `--repo org-zpr/<target repo> --base main` to `gh pr create` explicitly.
 - **CI is the gate.** `.github/workflows/ci.yml` runs on every PR and every push
   to `main`: format, build, `make test`, macOS and Windows builds of `ph`, the
   dashboard, every netns integration script, and `zpr-dev`'s tests
   (`docs/BUILD.md`, "CI"). No workflow calls another repository's reusable
-  workflow, so no secret is needed for CI to run.
+  workflow, so no secret is needed for CI to run. `zl-zpr-coredns` has no CI:
+  there the gate is its `make build` and `make test`, quoted in the PR.
 - **What to work on comes from "Picking the next issue" above**, not from scanning
   the board. `scripts/my-current-tasks.py` answers a different question — what is
   already assigned and in the current iteration, i.e. what is *underway* — and is the
