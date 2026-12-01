@@ -1,0 +1,40 @@
+[nodes.n0]
+provider = [["device.zpr.adapter.cn", "node0.zpr.org"]]
+zpr_address = "fd5a:5052:90de::1"
+
+[nodes.n0.substrate_addrs]
+i0 = "10.0.0.1:5000"
+
+[nodes.n1]
+provider = [["device.zpr.adapter.cn", "node1.zpr.org"]]
+zpr_address = "fd5a:5052:90de::2"
+
+[nodes.n1.substrate_addrs]
+i0 = "10.0.0.2:5000"
+
+[links.n0n1]
+attributes = [["zpr.cost", "10"], ["location", "us"]]
+peers = [{node="n0"}, {node="n1"}]
+
+
+[trusted_services.attrs]
+api = "file"
+returns_attributes = [ "color -> user.color", "content -> service.content", "uid -> user.uid" ]
+
+[bootstrap]
+"node0.zpr.org" = "rsa-pub-key.pem"
+"node1.zpr.org" = "rsa-pub-key.pem"
+
+
+[protocols.http]
+l4protocol = "TCP"
+port = 80
+
+[services.server]
+protocol = "http"
+
+[services.WebService]
+protocol = "http"
+
+[services.FooService]
+protocol = "http"
