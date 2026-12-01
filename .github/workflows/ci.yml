@@ -46,13 +46,14 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
-    # CI must not depend on workflows outside this repository: both the
-    # upstream (org-zpr/zpr-*) and the old forks' (org-zpr/zl-zpr-*)
-    # reusable workflows were retired by org-zpr/zl-zipline#309.
+    # CI must not depend on workflows outside this repository: the
+    # reusable workflows of the upstream zpr-* repositories and of the old
+    # zl-zpr-* forks were retired by org-zpr/zl-zipline#309. (This file
+    # spells neither as an org-qualified name, or the check would match it.)
     - name: No workflows from other repositories
       run: |
         if git grep -nE 'org-zpr/(zpr-|zl-zpr-)' -- .github; then
-          echo "::error::.github must not reference org-zpr/zpr-* or org-zpr/zl-zpr-* (see the lines above)"
+          echo "::error::.github must not use the zpr-* or zl-zpr-* repositories (lines above)"
           exit 1
         fi
 
