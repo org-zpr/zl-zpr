@@ -1,3 +1,7 @@
+# Publish the ZPL compiler (zplc and zpdump) as a GitHub release when a
+# version tag is pushed. Moved here from the compiler's own repository
+# (org-zpr/zl-zipline#309).
+
 name: Build & Release
 
 on:
@@ -7,24 +11,38 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_NET_GIT_FETCH_WITH_CLI: true
+  RUST_VERSION: '1.98.1'
 
 jobs:
   release:
     name: Build & Release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal
+        rustup default "$RUST_VERSION"
+
+    # The compiler builds the policy schema with capnp.
+    - name: Install capnp
+      timeout-minutes: 5
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y capnproto
+
     - name: Build Release Artifacts
       run: |
-        rustup toolchain install stable --profile minimal
-        cargo build --release --target x86_64-unknown-linux-gnu
+        cargo build --locked -p zplc --release --target x86_64-unknown-linux-gnu
 
         # TODO: Cross compiling currently runs into some dependency hiccups
         # rustup target add aarch64-apple-darwin
-        # cargo build --release --target aarch64-apple-darwin
+        # cargo build -p zplc --release --target aarch64-apple-darwin
+
     - name: Release
       uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd
       with:

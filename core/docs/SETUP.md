@@ -432,12 +432,11 @@ joining a relay on a Linux host, reaching the visa service, a user login,
 and control pipe access) is
 [`integration-test/windows-zode-test.md`](../integration-test/windows-zode-test.md);
 run it whenever a change touches the Windows path. CI covers Windows
-builds and unit tests (`.github/workflows/adapter.yml` builds and tests `ph`
-and `ph-cli` on `windows-latest`), but there is no automated end-to-end
-Windows tier that carries real traffic
-([zipline#152](https://github.com/org-zpr/zl-zipline/issues/152)); note
-that Actions is currently disabled on this fork, so no CI runs here either
-way.
+builds and unit tests (the `windows` job of the repository's
+`.github/workflows/ci.yml` builds and tests `ph` and `ph-cli` on
+`windows-latest`), but there is no automated end-to-end Windows tier that
+carries real traffic
+([zipline#152](https://github.com/org-zpr/zl-zipline/issues/152)).
 
 **Not supported on Windows** (deliberately, in this release):
 

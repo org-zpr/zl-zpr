@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       package:
-        description: 'Which Dockerfile package to build'
+        description: 'Which Dockerfile package (a directory under dev-tools/docker/) to build'
         required: true
         type: string
       dry-run:
@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: 'Which Dockerfile package to build'
+        description: 'Which Dockerfile package (a directory under dev-tools/docker/) to build'
         required: true
         type: string
       dry-run:
@@ -32,7 +32,7 @@ jobs:
       attestations: write
       id-token: write
     env:
-      path: "docker/${{ inputs.package }}"
+      path: "dev-tools/docker/${{ inputs.package }}"
       package-name: "ghcr.io/org-zpr/${{ inputs.package }}"
     steps:
       - name: Log in to the Container registry

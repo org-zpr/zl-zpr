@@ -1,0 +1,378 @@
+# Continuous integration for the whole repository (org-zpr/zl-zipline#309).
+#
+# Everything CI runs is in this file: the repository calls no reusable
+# workflow from another repository, and the `linux` job's first step fails
+# if one is ever added. The jobs:
+#
+#   linux        format, workspace build, every test `make test` runs, and a
+#                check that the tests left tracked files untouched
+#   macos        ph (and libnode2) on macOS
+#   windows      ph and ph-cli on Windows
+#   dashboard    the visa service's Go dashboard
+#   integration  the netns integration scripts, one runner each
+#   zpr-dev      the zpr-dev tool's tests
+#
+# macOS and Windows build only the crates that ship there (`-p`), never the
+# whole workspace: most members are Linux-only.
+
+name: CI
+
+on:
+  push:
+    branches: [ "main", "ci/**" ]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel a superseded run on a branch or pull request, but let every commit
+# pushed to main finish: each one must be shown green.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The toolchain every job builds with; the workspace's `rust-version`
+  # (Cargo.toml) and the dev-env image (dev-tools/docker/dev-env) match it.
+  RUST_VERSION: '1.98.1'
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+
+    # CI must not depend on workflows outside this repository: both the
+    # upstream (org-zpr/zpr-*) and the old forks' (org-zpr/zl-zpr-*)
+    # reusable workflows were retired by org-zpr/zl-zipline#309.
+    - name: No workflows from other repositories
+      run: |
+        if git grep -nE 'org-zpr/(zpr-|zl-zpr-)' -- .github; then
+          echo "::error::.github must not reference org-zpr/zpr-* or org-zpr/zl-zpr-* (see the lines above)"
+          exit 1
+        fi
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+        rustup default "$RUST_VERSION"
+
+    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+
+    # The dashboard tests need Go; the visa service's scripts need jq.
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: visaservice/zpr-dashboard/go.mod
+        cache-dependency-path: visaservice/zpr-dashboard/go.sum
+
+    - name: Install capnp, libpcap and jq
+      timeout-minutes: 5
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y capnproto libpcap-dev jq
+
+    - name: Check format
+      run: cargo fmt --all --check
+
+    - name: Build
+      run: cargo build --workspace --locked
+
+    # cargo test --workspace, the Go dashboard tests, and the visa service's
+    # zpt and vs-admin scripts against policies this tree's zplc recompiles
+    # into target/vs-pregen (Makefile).
+    - name: Test
+      run: make test
+
+    # Features no workspace member turns on, so `cargo test --workspace`
+    # never builds them; each component's own CI used to test them.
+    - name: Test feature-gated code
+      run: cargo test --locked -p zpr -p libnode2 --features zpr/rcu-crossbeam-epoch,libnode2/build-lnt
+
+    # The tests recompile the checked-in policies into a scratch copy; a
+    # change to a tracked file means a test wrote where it must not.
+    - name: Tests left tracked files unchanged
+      run: git diff --exit-code
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal
+        rustup default "$RUST_VERSION"
+
+    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+
+    - name: Install capnp
+      timeout-minutes: 5
+      run: brew install capnp
+
+    - name: Build ph
+      run: cargo build --locked -p ph
+
+    - name: Test ph and libnode2
+      run: cargo test --locked -p ph -p libnode2
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        # bash fails a step on its first failing command; pwsh only looks at
+        # the last one's exit code. Only the install step below uses pwsh.
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal
+        rustup default "$RUST_VERSION"
+
+    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+
+    # capnp builds the schemas; aws-lc-sys needs NASM on Windows MSVC (CMake
+    # is preinstalled). A Chocolatey outage once let capnp go silently
+    # missing, so every install is retried and checked, and each tool must
+    # run before the build starts.
+    - name: Install capnp and NASM
+      timeout-minutes: 10
+      shell: pwsh
+      run: |
+        foreach ($pkg in 'capnproto', 'nasm') {
+          $installed = $false
+          foreach ($attempt in 1..3) {
+            choco install -y --no-progress $pkg
+            if ($LASTEXITCODE -eq 0) { $installed = $true; break }
+            Write-Host "choco install $pkg failed with exit code $LASTEXITCODE (attempt $attempt of 3)"
+            if ($attempt -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          if (-not $installed) {
+            Write-Host "::error::choco install $pkg failed 3 times"
+            exit 1
+          }
+        }
+
+        # Run each tool once: an install that reported success but left no
+        # working binary fails here, not as an obscure build error later.
+        # choco does not shim nasm.exe, so call it by its install path.
+        $nasmDir = 'C:\Program Files\NASM'
+        $tools = @(
+          @{ Name = 'capnp'; Exe = 'capnp'; Arg = '--version' },
+          @{ Name = 'NASM'; Exe = "$nasmDir\nasm.exe"; Arg = '-v' }
+        )
+        foreach ($tool in $tools) {
+          try {
+            & $tool.Exe $tool.Arg
+            $ran = ($LASTEXITCODE -eq 0)
+          } catch {
+            $ran = $false
+          }
+          if (-not $ran) {
+            Write-Host "::error::$($tool.Name) is not usable after choco install ($($tool.Exe) $($tool.Arg) failed)"
+            exit 1
+          }
+        }
+
+        # Later steps find nasm.exe on the PATH.
+        Add-Content $env:GITHUB_PATH $nasmDir
+
+    - name: Build ph
+      run: cargo build --locked -p ph
+
+    # The pcap default feature is Linux-only; ph-cli on Windows builds
+    # without it.
+    - name: Build ph-cli
+      run: cargo build --locked -p ph-cli --no-default-features
+
+    - name: Test ph
+      run: cargo test --locked -p ph
+
+    - name: Test ph-cli
+      run: cargo test --locked -p ph-cli --no-default-features
+
+  dashboard:
+    name: Dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: visaservice/zpr-dashboard
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: visaservice/zpr-dashboard/go.mod
+        cache-dependency-path: visaservice/zpr-dashboard/go.sum
+
+    - name: Test
+      run: go test -v ./...
+
+    - name: Build
+      run: make build
+
+  # The netns integration tests: every top-level
+  # core/integration-test/*-test.sh, the same set as the local netns tier
+  # (`zpr-dev build --test netns`). The list comes from the glob, so a new
+  # script runs in CI without a workflow change.
+
+  # List the scripts, and run the helper-library self-check, which needs no
+  # built binaries.
+  integration-list:
+    name: Integration (list)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      scripts: ${{ steps.list.outputs.scripts }}
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Allow unprivileged user namespaces
+      # common_funcs_check.sh uses `unshare -r`, like the tests themselves;
+      # Ubuntu 24.04's AppArmor restriction would block that.
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+    - name: Check common_funcs.sh
+      timeout-minutes: 5
+      run: core/integration-test/common_funcs_check.sh
+
+    - name: List *-test.sh scripts
+      id: list
+      run: |
+        # Fail closed: an empty matrix would report green with nothing run.
+        shopt -s nullglob
+        scripts=(core/integration-test/*-test.sh)
+        if [ ${#scripts[@]} -eq 0 ]; then
+          echo "::error::no core/integration-test/*-test.sh scripts found"
+          exit 1
+        fi
+        json=$(printf '%s\n' "${scripts[@]##*/}" | jq -R . | jq -sc .)
+        echo "scripts=$json" >> "$GITHUB_OUTPUT"
+        echo "$json"
+
+  # Build, once, every binary the scripts run: ph, ph-cli, vs, vs-admin,
+  # zpr-attr-server and zpdump, all from this tree.
+  integration-build:
+    name: Integration (build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal
+        rustup default "$RUST_VERSION"
+
+    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+
+    - name: Install capnp and libpcap
+      timeout-minutes: 5
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y capnproto libpcap-dev
+
+    # a2a-pubkey-test.sh starts its node with
+    # --security-testing-mangle-forwarded-pings, which only an
+    # enable-security-testing build of ph accepts (zpr-dev's netns tier makes
+    # the same build). It is kept apart, as ph-security-testing, and only
+    # that script's runner uses it.
+    - name: Build security-testing ph
+      run: |
+        cargo build --locked -p ph --features enable-security-testing
+        mv target/debug/ph ph-security-testing
+
+    - name: Build
+      run: cargo build --locked -p ph -p ph-cli -p vs -p vs-admin -p zpr-attr-server -p zplc
+
+    # tar keeps the executable bits that an artifact upload alone drops.
+    - name: Package
+      run: |
+        tar -cvf integration-bin.tar ph-security-testing \
+          target/debug/{ph,ph-cli,vs,vs-admin,zpr-attr-server,zpdump}
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: integration-bin
+        path: integration-bin.tar
+        retention-days: 1
+
+  # Run each script on its own runner, against the binaries built above.
+  integration:
+    name: Integration (${{ matrix.script }})
+    needs: [integration-list, integration-build]
+    strategy:
+      # One failing script must not cancel the others: report every failure.
+      fail-fast: false
+      matrix:
+        script: ${{ fromJSON(needs.integration-list.outputs.scripts) }}
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: actions/download-artifact@v8
+      with:
+        name: integration-bin
+
+    # The scripts find the binaries in target/debug/ (lib/zode_funcs.sh).
+    - name: Unpack binaries
+      env:
+        SCRIPT: ${{ matrix.script }}
+      run: |
+        tar -xvf integration-bin.tar
+        if [ "$SCRIPT" = a2a-pubkey-test.sh ]; then
+          mv ph-security-testing target/debug/ph
+        fi
+
+    - name: Install valkey and jq
+      timeout-minutes: 5
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y valkey jq
+        sudo systemctl stop valkey-server
+        sudo systemctl disable valkey-server
+
+    - name: Allow unprivileged user namespaces
+      # The integration tests run inside `unshare -nr` instead of sudo;
+      # Ubuntu 24.04's AppArmor restriction would block that.
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+    - name: Run ${{ matrix.script }}
+      # One limit for every script: the longest (OIDC renewal, policy
+      # reauth) needed 25 minutes as separate jobs.
+      timeout-minutes: 25
+      env:
+        DEBUG_TARGETS: all=DEBUG
+        # ph is a debug build; zode-ping-test.sh then requires its
+        # debug-only out-of-order counter to be present and 0.
+        PH_DEBUG_BUILD: '1'
+        VALKEY_SERVER_BIN: /usr/bin/valkey-server
+        ZPR_TEST_VERBOSE: '1'
+      run: core/integration-test/${{ matrix.script }}
+
+  zpr-dev:
+    name: zpr-dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install Rust
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal
+        rustup default "$RUST_VERSION"
+
+    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+
+    - name: Test
+      run: cargo test --locked -p zpr-dev

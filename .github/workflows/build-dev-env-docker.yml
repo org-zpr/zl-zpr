@@ -4,10 +4,10 @@ on:
   push:
     branches: ['main']
     paths:
-      - 'docker/dev-env/Dockerfile'
+      - 'dev-tools/docker/dev-env/Dockerfile'
   pull_request:
     paths:
-      - 'docker/dev-env/Dockerfile'
+      - 'dev-tools/docker/dev-env/Dockerfile'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

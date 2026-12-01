@@ -1,18 +1,32 @@
+# Post a Slack message when someone is asked to review a pull request.
+#
+# The webhook comes from the SLACK_ALERT_WEBHOOK_URL secret. Where it is not
+# set (a repository without it, or a pull request from a fork, which gets no
+# secrets) the job skips the message and succeeds.
+
 name: PR Review Slack Notification
 
 on:
-  workflow_call:
-    secrets:
-      SLACK_WEBHOOK_URL:
-        required: true
+  pull_request:
+    types:
+      - review_requested
+
+permissions: {}
 
 jobs:
   notify-slack:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_ALERT_WEBHOOK_URL }}
 
     steps:
+      - name: No webhook configured
+        if: env.SLACK_WEBHOOK_URL == ''
+        run: echo "SLACK_ALERT_WEBHOOK_URL is not set; no Slack notification sent."
+
       - name: Build Slack payload
-        id: payload
+        if: env.SLACK_WEBHOOK_URL != ''
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -65,11 +79,9 @@ jobs:
           cat payload.json
 
       - name: Send Slack notification
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        if: env.SLACK_WEBHOOK_URL != ''
         run: |
-          curl -X POST \
+          curl --fail --silent --show-error -X POST \
             -H 'Content-type: application/json' \
             --data @payload.json \
             "$SLACK_WEBHOOK_URL"
-
