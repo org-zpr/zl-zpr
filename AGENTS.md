@@ -17,6 +17,38 @@ Additional coding guidelines:
 - Do not leave obsoleted or unused code paths in the code.
 
 
+## Public code, private discussion
+
+The code repository `org-zpr/zl-zpr`, and also `zl-zpr-coredns`, `zl-zpr-rfcs`
+and the archived `zl-zpr-*` forks, are **public**. The issue tracker
+`org-zpr/zl-zipline`, the product repository `org-zpr/zipline`, and the org
+project boards are **private**. Anything you write into a public repository is
+published the moment it is pushed: commits and their messages, branch names,
+PR titles and bodies, review comments and replies, code comments, docs, test
+fixtures and build reports. Force-pushing or deleting afterwards does not
+unpublish it.
+
+In a public repository, never write:
+
+- internal host or machine names, IP addresses, or network names of test or
+  deployment hosts (use a role: "the Windows test host", "the relay");
+- paths on an operator's or developer's machine (`/home/<user>/...`,
+  `~/src/...`, worktree locations);
+- names of customers, partners or people outside the project, or deployment
+  details of `org-zpr/zipline`;
+- credentials, keys, tokens, or anything that looks like one, even expired;
+- content quoted or summarized from a private issue, project board or the
+  `zipline` repository, beyond what the change itself needs to explain.
+  Referring to a private issue by number (`org-zpr/zl-zipline#N`) is fine.
+
+**Security vulnerabilities** are never described in a public issue, PR,
+commit message or comment before the fix is released. Stop and ask the
+operator. The fix goes through a GitHub private security advisory on
+`org-zpr/zl-zpr`.
+
+When unsure whether something is safe to publish, leave it out and ask.
+
+
 ## INDEX
 
 - `docs/` -> technical knowledge loaded when relevant.
@@ -66,6 +98,7 @@ paths, so they can be opened directly.
 | Changing OIDC token validation, JWKS handling, silent re-authentication, or the `api = "oidc"` trusted service | `docs/OIDC.md`, `docs/SECURITY_MODEL.md` |
 | Changing an attribute store, the `api = "zpr-attr/1"` attribute-service API, or implementing that API | `docs/ATTRIBUTE_SERVICE.md`, `docs/VISA_SERVICE.md` |
 | Writing or reviewing Rust code | `skills/rust-coding-guidelines/SKILL.md` |
+| Working an issue under the monorepo migration | `docs/plans/2026-12-01-monorepo.md`, `docs/plans/2026-12-01-monorepo-design.md` |
 
 Three rules that apply to every task above:
 
