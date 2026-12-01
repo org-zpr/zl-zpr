@@ -1,0 +1,97 @@
+# The one Cargo workspace of this repository (org-zpr/zl-zipline#306).
+#
+# Component versions live in each member's own `[package] version`; there is
+# no workspace version. Release builds unwind (`[profile.release]`), except
+# `ph` and `ph-cli`, which are built with `--profile release-ph` (panic=abort).
+[workspace]
+resolver = "3"
+members = [
+    "common",
+    "utils/cbpf-rs",
+    "utils/cslab",
+    "utils/rcu",
+    "utils/zpr-ext",
+    "utils/zpr-utils",
+    "utils/build-info",
+    "compiler",
+    "visaservice/vs",
+    "visaservice/libeval",
+    "visaservice/zpt",
+    "visaservice/vs-admin",
+    "visaservice/admin-api-types",
+    "visaservice/zpr-attr-server",
+    "core/adapter/admin-api",
+    "core/adapter/ph",
+    "core/adapter/cli",
+    "core/libnode2",
+    "core/fuzz",
+    "zpr-dev",
+]
+# cargo-fuzz harness for cbpf-rs; built with `cargo fuzz` from its own
+# directory, not part of the workspace build.
+exclude = ["utils/cbpf-rs/fuzz"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.98.1"
+
+[workspace.dependencies]
+# Crates of this repository. Each member picks its own features.
+build-info = { path = "utils/build-info" }
+cbpf-rs = { path = "utils/cbpf-rs" }
+cslab = { path = "utils/cslab" }
+rcu = { path = "utils/rcu", default-features = false }
+zpr = { path = "common" }
+zpr-ext = { path = "utils/zpr-ext" }
+zpr-utils = { path = "utils/zpr-utils" }
+
+# Cap'n Proto: one requirement each for the whole repository.
+capnp = { version = "0.27.3", features = ["sync_reader"] }
+capnp-rpc = "0.27.3"
+capnpc = "0.27"
+
+aws-lc-rs = "1.17"
+base64 = "0.22.1"
+bytes = "1.10.1"
+chrono = "0.4.42"
+clap = { version = "4.5.50", features = ["derive"] }
+clap_complete = "4.5.57"
+colored = "3.0.0"
+flate2 = "1.0.34"
+ip4sum = "0.1.0"
+ipnet = "2.11.0"
+openssl = "0.10.80"
+pcap = "2.0.0"
+rand = "0.9.2"
+reqwest = "0.13.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+serde_with = { version = "3.18.0", default-features = false, features = ["std", "macros", "base64", "chrono"] }
+strum = { version = "0.27.1", features = ["derive"] }
+thiserror = "2.0.18"
+tokio = { version = "1.48.0", features = ["full"] }
+tokio-util = { version = "0.7.17", features = ["rt", "compat"] }
+tracing = "0.1.41"
+tracing-subscriber = "0.3.20"
+x509-cert = "0.3.0"
+
+# Release builds unwind on panic. `ph` and `ph-cli` abort instead: build them
+# with `cargo build -p ph -p ph-cli --profile release-ph` (output in
+# `target/release-ph/`).
+[profile.release]
+
+[profile.release-ph]
+inherits = "release"
+panic = "abort"
+
+# Mainline crates.io Cap'n Proto only; no capnproto-rust fork.
+#
+# Packet capture to a file (`ph-cli capture ...`) used to need the
+# FD-passing fork (emilazy's capnproto-rust PR #666, carried as
+# mkolehmainen/capnproto-rust). It is compiled out of normal builds so that
+# fork is no longer a dependency. The capture code is still in the tree, gated
+# on cfg(all(unix, feature = "capnp-ancillary")). For a debug build that needs
+# capture, revert the commit that removed the fork: it restores this file's
+# [patch.crates-io] block, the `capnp-futures` workspace dependency, and the
+# `capnp-ancillary` feature in core/adapter/ph and core/adapter/cli.

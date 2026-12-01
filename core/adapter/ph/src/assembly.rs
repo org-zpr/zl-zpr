@@ -34,7 +34,7 @@ use zpr_utils::net_defs::{IpAddress, ScopedIpAddr, SocketAddrExt};
 
 /// The build-identity string reported by this assembly, e.g. on the
 /// mgmt-channel version TLV: `<pkg-version> (<git describe>)` (zipline#64).
-pub const VERSION: &'static str = build_info::BUILD_VERSION;
+pub const VERSION: &'static str = build_info::build_version!();
 
 /// Interface to full assembly of all stages.
 ///
@@ -2237,5 +2237,22 @@ pub mod test {
                 })
                 .await
         }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::VERSION;
+
+    /// `VERSION` carries this crate's own version, not that of `build-info`
+    /// or of the workspace: `build_info::build_version!()` expands in the
+    /// calling crate (org-zpr/zl-zipline#306).
+    #[test]
+    fn version_is_this_crates() {
+        assert!(
+            VERSION.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
+            "VERSION is not '<ph version> (<suffix>)': {VERSION}"
+        );
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.2");
     }
 }

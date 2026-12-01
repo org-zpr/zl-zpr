@@ -1,6 +1,6 @@
 [package]
 name = "vs"
-version.workspace = true
+version = "0.22.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ name = "vsapikey"
 path = "src/bin/vsapikey.rs"
 
 [dependencies]
-build-info = { path = "../build-info" }
+build-info.workspace = true
 admin-api-types = { path = "../admin-api-types" }
 arc-swap = "1.7.1"
 async-trait = "0.1.89"
@@ -59,7 +59,7 @@ tower-service = "0.3.3"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid = { version = "1.22.0", features = ["v4"] }
-zpr.workspace = true
+zpr = { workspace = true, features = ["vsapi", "policy"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,12 +1,12 @@
 [package]
 name = "vs-admin"
-version.workspace = true
+version = "0.22.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-build-info = { path = "../build-info" }
+build-info.workspace = true
 admin-api-types = { path = "../admin-api-types" }
 base64.workspace = true
 chrono.workspace = true
@@ -20,7 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 url = "2.5.8"
-zpr.workspace = true
+zpr = { workspace = true, features = ["vsapi", "policy"] }
 
 [features]
 complete = ["clap_complete"]

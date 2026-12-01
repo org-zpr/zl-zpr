@@ -76,7 +76,7 @@ fn validate_service_binding(permission: &Permission, service: Option<&str>) -> R
 }
 
 #[derive(Parser)]
-#[command(name = "vsapikey", version = build_info::BUILD_VERSION, about = "Manage VS API keys")]
+#[command(name = "vsapikey", version = build_info::build_version!(), about = "Manage VS API keys")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

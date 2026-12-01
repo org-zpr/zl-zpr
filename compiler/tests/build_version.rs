@@ -8,7 +8,7 @@ use std::process::Command;
 /// vendored trees, builders without a `git` executable).
 fn git_metadata_available() -> bool {
     Command::new("git")
-        .args(["describe", "--always", "--dirty", "--tags"])
+        .args(["describe", "--always", "--dirty", "--tags", "--match", "v*"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .map(|out| out.status.success())

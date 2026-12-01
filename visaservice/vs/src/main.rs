@@ -92,7 +92,7 @@ const DEFAULT_CONFIG_PATH: &str = "vs.toml";
 /// vs - ZPR visa service
 #[derive(Parser, Debug)]
 #[command(name = "vs")]
-#[command(version = build_info::BUILD_VERSION, verbatim_doc_comment)]
+#[command(version = build_info::build_version!(), verbatim_doc_comment)]
 struct Cli {
     /// Initial policy file (.bin2 format). If not specified we will load the current policy set in the database.
     /// If there is no policy in the database the visa service will fail to start.
@@ -162,7 +162,7 @@ async fn main() -> std::process::ExitCode {
         logging::Verbosity::NotVerbose
     };
     enable_logging(verbosity);
-    info!(target: MAIN, "vs version {}", build_info::BUILD_VERSION);
+    info!(target: MAIN, "vs version {}", build_info::build_version!());
     let cfg = match load_config(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -1736,5 +1736,21 @@ mod startup_exit_tests {
             source: std::io::Error::other("listen failed"),
         });
         assert_eq!(exit_steps(err).await, vec!["shutdown", "release"]);
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    /// `vs --version` carries this crate's own version, not that of
+    /// `build-info` or of the workspace: `build_info::build_version!()`
+    /// expands in the calling crate (org-zpr/zl-zipline#306).
+    #[test]
+    fn version_is_this_crates() {
+        let version = build_info::build_version!();
+        assert!(
+            version.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
+            "version is not '<vs version> (<suffix>)': {version}"
+        );
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.22.1");
     }
 }

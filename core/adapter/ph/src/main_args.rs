@@ -40,7 +40,7 @@ pub enum ArgsError {
 ///    sudo ./ph zode -c zode_config.toml --initial-link relay.zpr@10.1.0.8:5000
 ///
 #[derive(Debug, Parser)]
-#[command(version = build_info::BUILD_VERSION, verbatim_doc_comment)]
+#[command(version = build_info::build_version!(), verbatim_doc_comment)]
 pub struct Control {
     #[command(subcommand)]
     pub command: Command,

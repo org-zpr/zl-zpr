@@ -8,7 +8,7 @@ license = "Apache-2.0"
 [dependencies]
 base64 = { version = "0.22.1", optional = true }
 bytes = { version = "1.10.1", optional = true }
-capnp = { version = "0.27.3", optional = true }
+capnp = { workspace = true, optional = true }
 colored = { version = "3.0.0", optional = true}
 flate2 = { version = "1.0.34", optional = true}
 open-enum = { version = "0.5" }
@@ -18,7 +18,7 @@ thiserror = "1.0.65"
 url = "2.5.4"
 range-set-blaze = { version = "0.5.0" }
 ip_network_table-deps-treebitmap = { version = "0.5.0" }
-rcu = { git = "https://github.com/org-zpr/zl-zpr-utils.git", tag = "zl-rcu-v0.1.6", default-features = false, optional = true }
+rcu = { workspace = true, optional = true }
 rand = "0.10.1"
 x25519-dalek = { version = "3.0.0", optional = true }
 
@@ -26,7 +26,7 @@ x25519-dalek = { version = "3.0.0", optional = true }
 criterion = "0.8.2"
 
 [build-dependencies]
-capnpc = "0.27"
+capnpc = { workspace = true }
 
 [features]
 rcu-aarc = ["rcu/rcu-aarc", "rcu"]

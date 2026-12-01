@@ -9,16 +9,13 @@
 // This lib.rs is here to allow the integration tests
 // to use the modules in the src directory.
 
-/// Build-identity string: `<pkg-version> (<git describe>)`, stamped by
-/// `build.rs` at build time (zipline#64). The suffix is
-/// `git describe --always --dirty --tags`, or the value of `ZPR_BUILD_ID`
-/// verbatim, or the literal `unknown` when neither is available.
-pub const BUILD_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    " (",
-    env!("ZPR_BUILD_DESCRIBE"),
-    ")"
-);
+/// Build-identity string: `<pkg-version> (<describe>)`, stamped by the
+/// shared `build-info` crate at build time (zipline#64). The suffix is
+/// `git describe --always --dirty --tags --match 'v*'`, or the value of
+/// `ZPR_BUILD_ID` verbatim, or the literal `unknown` when neither is
+/// available. Used by the `zpc` and `zpdump` binaries and by
+/// `tests/build_version.rs`.
+pub const BUILD_VERSION: &str = build_info::build_version!();
 
 mod allow;
 pub mod compilation;
