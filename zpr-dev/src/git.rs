@@ -2,7 +2,7 @@
 //! reimplemented here: every function shells out to `git` and interprets its
 //! output. Nothing in this module fetches, resets, rebases, stashes, switches
 //! branches, or pushes: a build never mutates the live checkouts beyond
-//! registering and removing its own detached worktrees (spec-003 §5).
+//! registering and removing its own detached worktrees (spec-003).
 
 use std::path::Path;
 use std::process::Command;
@@ -42,11 +42,6 @@ pub fn is_repo(dir: &Path) -> bool {
     }
 }
 
-/// The abbreviated commit hash of `HEAD`.
-pub fn head_short(dir: &Path) -> Result<String> {
-    git(dir, &["rev-parse", "--short", "HEAD"])
-}
-
 /// Resolves `rev` — a tag, branch, short or full sha — to the full 40-character
 /// sha of the commit it names, without fetching. `^{commit}` peels annotated
 /// tags to the commit they point at. An unknown rev is an error naming it,
@@ -69,20 +64,8 @@ pub fn rev_parse(dir: &Path, rev: &str) -> Result<String> {
     })
 }
 
-/// The repository's tags, one per line from `git tag --list`. Empty when there
-/// are none. Gate 2 (spec-003 §4.2) orders these by semantic version itself;
-/// this returns git's plain listing.
-pub fn tag_list(dir: &Path) -> Result<Vec<String>> {
-    let output = git(dir, &["tag", "--list"])?;
-    Ok(output
-        .lines()
-        .map(str::to_string)
-        .filter(|line| !line.is_empty())
-        .collect())
-}
-
 /// Adds a detached worktree of `repo` at `dest`, checked out at `sha`
-/// (spec-003 §5). Detached means the source checkout's branch, `HEAD` and
+/// (spec-003). Detached means the source checkout's branch, `HEAD` and
 /// working tree are untouched — the worktree shares the object store and
 /// nothing else. A `dest` that already exists and is not empty is refused
 /// naming the path: half-overwriting a previous run's directory is how stale
@@ -113,7 +96,7 @@ pub fn worktree_add(repo: &Path, dest: &Path, sha: &str) -> Result<()> {
 }
 
 /// Removes the worktree of `repo` at `dest` and prunes stale administrative
-/// entries (spec-003 §5). `--force` because build worktrees are throwaways:
+/// entries (spec-003). `--force` because build worktrees are throwaways:
 /// logs and build artifacts in them must not block removal.
 pub fn worktree_remove(repo: &Path, dest: &Path) -> Result<()> {
     git(
@@ -168,18 +151,6 @@ mod tests {
         assert!(!is_repo(&nested));
     }
 
-    #[test]
-    fn head_short_returns_seven_or_more_hex_chars() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        let sha = head_short(tmp.path()).unwrap();
-        assert!(sha.len() >= 7, "unexpectedly short sha: {sha:?}");
-        assert!(
-            sha.chars().all(|c| c.is_ascii_hexdigit()),
-            "not hex: {sha:?}"
-        );
-    }
-
     /// A tag (annotated, so `^{commit}` peeling matters), a branch, a short sha
     /// and the full sha all name the same commit and must resolve identically.
     #[test]
@@ -208,24 +179,11 @@ mod tests {
         assert!(error.contains("no-such-tag"), "{error}");
     }
 
-    #[test]
-    fn tag_list_returns_tags_or_empty() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        assert!(tag_list(tmp.path()).unwrap().is_empty());
-
-        git(tmp.path(), &["tag", "v0.1.0"]).unwrap();
-        git(tmp.path(), &["tag", "v0.2.0"]).unwrap();
-        let mut tags = tag_list(tmp.path()).unwrap();
-        tags.sort();
-        assert_eq!(tags, vec!["v0.1.0", "v0.2.0"]);
-    }
-
-    // -- worktree lifecycle (spec-003 §5, task B3 step 1) ---------------------
+    // -- worktree lifecycle (spec-003, task B3 step 1) ---------------------
 
     /// A detached worktree appears at the requested sha, and the source
     /// checkout — branch, `HEAD`, and a dirty file — is byte-identical
-    /// afterwards. This is the §5 guarantee that a build never touches the
+    /// afterwards. This is the spec-003 guarantee that a build never touches the
     /// live checkouts.
     #[test]
     fn worktree_add_is_detached_at_sha_and_leaves_source_untouched() {

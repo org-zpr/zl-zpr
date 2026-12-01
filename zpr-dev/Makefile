@@ -16,6 +16,6 @@ check:
 	cargo fmt --check && cargo build --all-targets --config 'build.rustflags = ["-D", "warnings"]'
 
 clean:
-	cargo clean
+	cargo clean -p zpr-dev
 
 .DEFAULT_GOAL := all

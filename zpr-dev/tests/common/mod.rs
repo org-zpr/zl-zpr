@@ -1,48 +1,28 @@
 //! Fixture harness for the integration tests.
 //!
-//! Every fixture is a self-contained workspace in a `tempfile::TempDir`: bare
-//! origin repositories addressed by `file://` URL, and a context checkout cloned
-//! from one of them. No network access and no credentials are ever required.
+//! Every fixture is self-contained in a `tempfile::TempDir`: a stand-in for
+//! this repository whose `coredns.ref` pins the HEAD of a CoreDNS stand-in
+//! beside it — the default `--coredns` layout. No network access and no
+//! credentials are ever required.
 //!
 //! ```text
-//! <tmp>/origins/zl-zpr-dev-context.git    bare, seeded with the shared context
-//! <tmp>/origins/zl-zpr-core.git           bare, seeded with a README
-//! <tmp>/origins/zl-zpr-common.git         bare, seeded with a README
-//! <tmp>/workspace/zl-zpr-dev-context/     cloned checkout (has an upstream)
-//! <tmp>/workspace/<name>/                 only after `clone_repos`
-//! <tmp>/home/                             $HOME for the binary, so a run can
-//!                                         never reach the developer's own files
+//! <tmp>/zl-zpr/            git repository with README.md and coredns.ref;
+//!                          the binary runs with this as its working directory
+//! <tmp>/zl-zpr-coredns/    git repository with README.md
+//! <tmp>/home/              $HOME for the binary, so a run can never reach
+//!                          the developer's own files
 //! ```
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tempfile::TempDir;
-
-/// Directory name of the context checkout inside the workspace.
-pub const CONTEXT: &str = "zl-zpr-dev-context";
-
-/// The source repositories every fixture provides.
-pub const REPOS: [&str; 2] = ["zl-zpr-core", "zl-zpr-common"];
-
-/// The fixture's shared context body, with one documentation reference.
-const AGENTS_BODY: &str = "\
-Shared ZPR conventions for the fixture workspace.
-
-See [the example](docs/EXAMPLE.md) for the house style.
-";
-
-const EXAMPLE_DOC: &str = "# Example\n\nFixture documentation.\n";
-
-/// Makes scratch directories and fixture commits unique across the whole test
-/// binary, whose tests run in parallel.
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Builds a command whose Git behavior is independent of the developer's
 /// machine: no global or system configuration, a fixed identity, and no
 /// credential prompts. Set per child process, so nothing mutates this
-/// process's environment (`std::env::set_var` is unsound while tests run in parallel).
+/// process's environment (`std::env::set_var` is unsound while tests run in
+/// parallel).
 fn sanitized(program: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -52,8 +32,7 @@ fn sanitized(program: &str) -> Command {
         .env("GIT_AUTHOR_EMAIL", "tests@example.invalid")
         .env("GIT_COMMITTER_NAME", "zpr-dev tests")
         .env("GIT_COMMITTER_EMAIL", "tests@example.invalid")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("ZPR_WORKSPACE");
+        .env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 
@@ -76,139 +55,65 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Writes `body` to `path`, creating parent directories as needed.
-fn write_file(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
+/// Creates a git repository at `dir` holding `files` in one commit.
+fn init_repo(dir: &Path, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    for (path, body) in files {
+        std::fs::write(dir.join(path), body).unwrap();
     }
-    std::fs::write(path, body).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "seed"]);
 }
 
 pub struct Fixture {
     /// Held only to keep the temporary directory alive for the test's duration.
     _tmp: TempDir,
-    /// The temporary root, holding `origins/` and `workspace/`.
+    /// The stand-in for this repository; the binary's working directory.
     pub root: PathBuf,
-    /// Passed to the binary as `--workspace`.
-    pub workspace: PathBuf,
-    /// `<workspace>/zl-zpr-dev-context`, where the binary resolves it by default.
-    pub context: PathBuf,
-    /// Passed to the binary as `$HOME`, so nothing a run reads or writes under
-    /// `$HOME` is the developer's own.
-    pub home: PathBuf,
-    origins: PathBuf,
+    /// The CoreDNS stand-in, at `<root>/../zl-zpr-coredns`.
+    pub coredns: PathBuf,
+    /// `$HOME` for the binary.
+    home: PathBuf,
 }
 
 impl Fixture {
-    /// Assembles the fixture: three seeded bare origins and a context checkout
-    /// cloned from its own origin. The source repositories are *not* cloned —
-    /// call [`Fixture::clone_repos`] for that.
+    /// Assembles the fixture: the CoreDNS repository first, then this
+    /// repository with a `coredns.ref` pinning CoreDNS's HEAD.
     pub fn new() -> Fixture {
-        let tmp = tempfile::tempdir().unwrap();
-        // Canonicalized so the `file://` URLs and any path assertions match the
-        // paths the binary reports.
-        let root = tmp.path().canonicalize().unwrap();
-        let workspace = root.join("workspace");
-        let origins = root.join("origins");
-        let home = root.join("home");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::create_dir_all(&origins).unwrap();
+        let tmp = tempfile::tempdir().expect("cannot create a temporary directory");
+        let base = tmp.path().to_path_buf();
+        let coredns = base.join("zl-zpr-coredns");
+        init_repo(&coredns, &[("README.md", "coredns\n")]);
+        let pin = format!("{}\n", git(&coredns, &["rev-parse", "HEAD"]));
+        let root = base.join("zl-zpr");
+        init_repo(&root, &[("README.md", "zl-zpr\n"), ("coredns.ref", &pin)]);
+        let home = base.join("home");
         std::fs::create_dir_all(&home).unwrap();
-
-        let fixture = Fixture {
+        Fixture {
             _tmp: tmp,
-            context: workspace.join(CONTEXT),
             root,
-            workspace,
+            coredns,
             home,
-            origins,
-        };
-
-        for name in REPOS {
-            let readme = format!("# {name}\n");
-            fixture.create_origin(name, &[("README.md", &readme)]);
-        }
-        let manifest = fixture.manifest();
-        fixture.create_origin(
-            CONTEXT,
-            &[
-                ("AGENTS.md", AGENTS_BODY),
-                ("docs/EXAMPLE.md", EXAMPLE_DOC),
-                ("workspace.yaml", &manifest),
-            ],
-        );
-        git(
-            &fixture.workspace,
-            &["clone", &fixture.origin_url(CONTEXT), CONTEXT],
-        );
-        fixture
-    }
-
-    /// The `file://` URL of a fixture origin, usable as a manifest URL.
-    pub fn origin_url(&self, name: &str) -> String {
-        format!(
-            "file://{}",
-            self.origins.join(format!("{name}.git")).display()
-        )
-    }
-
-    /// The fixture's `workspace.yaml`.
-    fn manifest(&self) -> String {
-        let mut yaml = String::from("version: 1\nworkspace:\n  name: fixture\nrepositories:\n");
-        for name in REPOS {
-            yaml.push_str(&format!(
-                "  - name: {name}\n    url: {}\n",
-                self.origin_url(name)
-            ));
-        }
-        yaml.push_str("documentation:\n  root: docs\n");
-        yaml
-    }
-
-    /// Creates a bare origin for `name` and seeds it with one commit.
-    fn create_origin(&self, name: &str, files: &[(&str, &str)]) {
-        let bare = self.origins.join(format!("{name}.git"));
-        std::fs::create_dir_all(&bare).unwrap();
-        git(&bare, &["init", "--bare", "-b", "main"]);
-        self.push_to_origin(name, files);
-    }
-
-    /// Adds one commit containing `files` to `name`'s origin, through a
-    /// throwaway clone — the only way to move a bare repository forward without
-    /// reimplementing git. The push lives here in the fixture; `zpr-dev` never
-    /// pushes.
-    fn push_to_origin(&self, name: &str, files: &[(&str, &str)]) {
-        let scratch = self.root.join(format!(
-            "scratch-{name}-{}",
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        git(
-            &self.root,
-            &["clone", &self.origin_url(name), &scratch.to_string_lossy()],
-        );
-        for (rel, body) in files {
-            write_file(&scratch.join(rel), body);
-        }
-        git(&scratch, &["add", "-A"]);
-        git(&scratch, &["commit", "-m", &format!("fixture: {name}")]);
-        git(&scratch, &["push", "origin", "HEAD:main"]);
-        std::fs::remove_dir_all(&scratch).unwrap();
-    }
-
-    /// Clones every source repository into the workspace.
-    pub fn clone_repos(&self) {
-        for name in REPOS {
-            git(&self.workspace, &["clone", &self.origin_url(name), name]);
         }
     }
 
-    /// Runs the compiled binary against this fixture's workspace.
+    /// Commits `files` into this repository's stand-in, returning the new sha.
+    pub fn commit(&self, files: &[(&str, Option<&str>)]) -> String {
+        for (path, body) in files {
+            match body {
+                Some(body) => std::fs::write(self.root.join(path), body).unwrap(),
+                None => std::fs::remove_file(self.root.join(path)).unwrap(),
+            }
+        }
+        git(&self.root, &["add", "-A"]);
+        git(&self.root, &["commit", "-q", "-m", "change"]);
+        git(&self.root, &["rev-parse", "HEAD"])
+    }
+
+    /// Runs the compiled binary with this repository as its working directory.
     pub fn run(&self, args: &[&str]) -> Output {
-        sanitized(env!("CARGO_BIN_EXE_zpr-dev"))
-            .current_dir(&self.root)
-            .env("HOME", &self.home)
-            .arg("--workspace")
-            .arg(&self.workspace)
+        self.command()
             .args(args)
             .output()
             .expect("cannot run the zpr-dev binary")
@@ -224,7 +129,7 @@ impl Fixture {
     /// No real unshare or docker is ever invoked — the stubs shadow them.
     pub fn run_with_fake_probes(&self, args: &[&str]) -> Output {
         use std::os::unix::fs::PermissionsExt as _;
-        let fake_bin = self.root.join("fake-bin");
+        let fake_bin = self.home.join("fake-bin");
         std::fs::create_dir_all(&fake_bin).unwrap();
         for (name, body) in [
             ("unshare", "#!/bin/sh\nexit 1\n"),
@@ -240,32 +145,18 @@ impl Fixture {
         let mut dirs = vec![fake_bin];
         dirs.extend(std::env::split_paths(&inherited));
         let path = std::env::join_paths(dirs).unwrap();
-        sanitized(env!("CARGO_BIN_EXE_zpr-dev"))
-            .current_dir(&self.root)
-            .env("HOME", &self.home)
+        self.command()
             .env("PATH", path)
             .env_remove("VALKEY_SERVER_BIN")
-            .arg("--workspace")
-            .arg(&self.workspace)
             .args(args)
             .output()
             .expect("cannot run the zpr-dev binary")
     }
 
-    /// Reads a workspace-relative file, panicking if it is absent.
-    pub fn read(&self, rel: &str) -> String {
-        let path = self.workspace.join(rel);
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
-    }
-
-    /// Writes a workspace-relative file, creating parent directories as needed.
-    pub fn write(&self, rel: &str, body: &str) {
-        write_file(&self.workspace.join(rel), body);
-    }
-
-    /// True when a workspace-relative path exists.
-    pub fn exists(&self, rel: &str) -> bool {
-        self.workspace.join(rel).exists()
+    /// The binary, sanitized, in this repository, with the fixture's `$HOME`.
+    fn command(&self) -> Command {
+        let mut command = sanitized(env!("CARGO_BIN_EXE_zpr-dev"));
+        command.current_dir(&self.root).env("HOME", &self.home);
+        command
     }
 }

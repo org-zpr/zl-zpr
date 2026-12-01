@@ -1,13 +1,8 @@
-//! The five build recipes of spec-003 §5 (zipline#60) and
+//! The two build recipes of spec-003 — this repository and CoreDNS — and
 //! their staging lists, plus the step runner that shells out with the worktree
 //! as the working directory, tees output to `logs/<repo>-<step>.log`, and
-//! echoes the last 40 lines on a non-zero exit.
-//!
-//! Each repository's own `Makefile` stays authoritative: nothing here knows a
-//! `cargo` flag a repository's build already knows, and `zl-zpr-visaservice`'s
-//! `make release` staging is reused (its `build-release/` is the staging
-//! source), not reimplemented. Actual compilation is exercised by the
-//! acceptance run; the unit tests cover the table's shape.
+//! echoes the last 40 lines on a non-zero exit. Actual compilation is
+//! exercised by the acceptance run; the unit tests cover the table's shape.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -41,19 +36,42 @@ pub struct Recipe {
     pub staged: &'static [Staged],
 }
 
-/// The contract-4 table, in build order — the same order as
-/// [`super::BUILD_ORDER`], asserted by test. Step 1 comes first because the
-/// visa service's `pregen` and the demo's policy compilation both need `zplc`;
-/// step 5 builds nothing because the `docker` tier copies `dist/` into
-/// `dns-demo/bin/` instead (spec-003 §5).
+/// The build table. This repository is one Cargo workspace: one release
+/// build of every crate, then `ph` and `ph-cli` again with the `release-ph`
+/// profile (panic=abort — the only crates that ship with it), then the visa
+/// service's Go dashboard, which cargo does not build. `ph` and `ph-cli` are
+/// staged from `target/release-ph/`, never from the unwinding
+/// `target/release/` copies the workspace build also produces. CoreDNS is a
+/// Go build in its own worktree. The two recipes have disjoint worktrees and
+/// staged names, so they may build concurrently.
 pub const RECIPES: &[Recipe] = &[
     Recipe {
-        repo: "zl-zpr-compiler",
-        steps: &[Step {
-            name: "build",
-            program: "cargo",
-            args: &["build", "--release"],
-        }],
+        repo: super::MONOREPO,
+        steps: &[
+            Step {
+                name: "build",
+                program: "cargo",
+                args: &["build", "--release", "--workspace"],
+            },
+            Step {
+                name: "build-ph",
+                program: "cargo",
+                args: &[
+                    "build",
+                    "-p",
+                    "ph",
+                    "-p",
+                    "ph-cli",
+                    "--profile",
+                    "release-ph",
+                ],
+            },
+            Step {
+                name: "dashboard",
+                program: "make",
+                args: &["-C", "visaservice/zpr-dashboard", "build"],
+            },
+        ],
         staged: &[
             Staged {
                 name: "zplc",
@@ -63,65 +81,42 @@ pub const RECIPES: &[Recipe] = &[
                 name: "zpdump",
                 source: "target/release/zpdump",
             },
-        ],
-    },
-    Recipe {
-        // `make release` runs its own `make clean` first, so the visa service
-        // is compiled twice per set (release here, debug again if the unit
-        // tier's `make test` runs). Recorded in contract 4, not optimized.
-        repo: "zl-zpr-visaservice",
-        steps: &[Step {
-            name: "release",
-            program: "make",
-            args: &["release"],
-        }],
-        staged: &[
             Staged {
                 name: "vs",
-                source: "build-release/vs",
+                source: "target/release/vs",
             },
             Staged {
                 name: "vs-admin",
-                source: "build-release/vs-admin",
+                source: "target/release/vs-admin",
             },
             Staged {
                 name: "vsapikey",
-                source: "build-release/vsapikey",
+                source: "target/release/vsapikey",
             },
             Staged {
                 name: "zpt",
-                source: "build-release/zpt",
-            },
-            Staged {
-                name: "zpr-dashboard",
-                source: "build-release/zpr-dashboard",
+                source: "target/release/zpt",
             },
             Staged {
                 name: "zpr-attr-server",
-                source: "build-release/zpr-attr-server",
+                source: "target/release/zpr-attr-server",
             },
-        ],
-    },
-    Recipe {
-        repo: "zl-zpr-core",
-        steps: &[Step {
-            name: "build",
-            program: "cargo",
-            args: &["build", "--release"],
-        }],
-        staged: &[
+            Staged {
+                name: "zpr-dashboard",
+                source: "visaservice/zpr-dashboard/bin/zpr-dashboard",
+            },
             Staged {
                 name: "ph",
-                source: "target/release/ph",
+                source: "target/release-ph/ph",
             },
             Staged {
                 name: "ph-cli",
-                source: "target/release/ph-cli",
+                source: "target/release-ph/ph-cli",
             },
         ],
     },
     Recipe {
-        repo: "zl-zpr-coredns",
+        repo: super::COREDNS,
         steps: &[Step {
             name: "build",
             program: "make",
@@ -132,19 +127,10 @@ pub const RECIPES: &[Recipe] = &[
             source: "bin/coredns",
         }],
     },
-    Recipe {
-        // The demo builds nothing: its Makefile only populates dns-demo/bin/
-        // from sibling repositories, and the docker tier (B5) copies dist/
-        // there instead so the DNS test exercises the set's own binaries.
-        repo: "zl-zpr-demo",
-        steps: &[],
-        staged: &[],
-    },
 ];
 
 /// The recipe for one repository, when it has one. `None` is not an error:
-/// a build set may resolve repositories outside the recipe table, and the
-/// caller reports them rather than building them.
+/// the caller reports a repository outside the table rather than building it.
 #[cfg(test)]
 pub fn recipe_for(repo: &str) -> Option<&'static Recipe> {
     RECIPES.iter().find(|recipe| recipe.repo == repo)
@@ -255,16 +241,16 @@ pub fn stage_into(recipe: &Recipe, worktree: &Path, dist: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Every repository in build order has exactly one recipe, in that order —
-    /// the table and `BUILD_ORDER` must never drift apart.
+    /// The table builds exactly this repository and CoreDNS, in that order.
     #[test]
-    fn recipes_cover_build_order_in_order() {
+    fn recipes_cover_the_two_repositories() {
         let recipe_repos: Vec<&str> = RECIPES.iter().map(|r| r.repo).collect();
-        assert_eq!(recipe_repos, super::super::BUILD_ORDER.to_vec());
+        assert_eq!(recipe_repos, ["zl-zpr", "zl-zpr-coredns"]);
     }
 
-    /// The staged names across all recipes are exactly the eleven binaries of
-    /// spec-003 §5, each staged once.
+    /// The staged names across all recipes are exactly the eleven binaries
+    /// `dist/` has always held, each staged once — the distribution did not
+    /// change when the repositories merged.
     #[test]
     fn staged_names_are_exactly_the_eleven_binaries() {
         let mut names: Vec<&str> = RECIPES
@@ -289,48 +275,69 @@ mod tests {
         assert_eq!(names, expected);
     }
 
-    /// Contract 4 row by row: the command each recipe runs and where it
-    /// stages from. `zl-zpr-visaservice` stages from its own `build-release/`
-    /// (its `make release` staging is reused, not reimplemented) and
-    /// `zl-zpr-demo` builds nothing.
+    /// `ph` and `ph-cli` ship panic=abort: they are built with the
+    /// `release-ph` profile and staged from `target/release-ph/`, not from
+    /// the unwinding `target/release/`.
     #[test]
-    fn recipe_commands_and_staging_match_contract_4() {
-        let by_repo = |name: &str| RECIPES.iter().find(|r| r.repo == name).unwrap();
+    fn ph_and_ph_cli_are_staged_from_release_ph() {
+        let monorepo = recipe_for("zl-zpr").unwrap();
+        for name in ["ph", "ph-cli"] {
+            let staged = monorepo.staged.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(staged.source, format!("target/release-ph/{name}"));
+        }
+        assert!(monorepo.steps.iter().any(|step| step.program == "cargo"
+            && step.args
+                == [
+                    "build",
+                    "-p",
+                    "ph",
+                    "-p",
+                    "ph-cli",
+                    "--profile",
+                    "release-ph"
+                ]));
+    }
 
-        let compiler = by_repo("zl-zpr-compiler");
-        assert_eq!(compiler.steps.len(), 1);
-        assert_eq!(compiler.steps[0].program, "cargo");
-        assert_eq!(compiler.steps[0].args, ["build", "--release"]);
-        assert!(
-            compiler
-                .staged
-                .iter()
-                .all(|s| s.source.starts_with("target/release/"))
+    /// The commands each recipe runs and where it stages from: one release
+    /// build of the workspace, the release-ph build, and the Go dashboard;
+    /// CoreDNS's own `make build`.
+    #[test]
+    fn recipe_commands_and_staging() {
+        let monorepo = recipe_for("zl-zpr").unwrap();
+        let commands: Vec<(&str, &[&str])> = monorepo
+            .steps
+            .iter()
+            .map(|step| (step.program, step.args))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                ("cargo", &["build", "--release", "--workspace"][..]),
+                (
+                    "cargo",
+                    &[
+                        "build",
+                        "-p",
+                        "ph",
+                        "-p",
+                        "ph-cli",
+                        "--profile",
+                        "release-ph"
+                    ][..]
+                ),
+                ("make", &["-C", "visaservice/zpr-dashboard", "build"][..]),
+            ]
         );
+        for staged in monorepo.staged {
+            if !matches!(staged.name, "ph" | "ph-cli" | "zpr-dashboard") {
+                assert_eq!(staged.source, format!("target/release/{}", staged.name));
+            }
+        }
 
-        let vs = by_repo("zl-zpr-visaservice");
-        assert_eq!(vs.steps.len(), 1);
-        assert_eq!(vs.steps[0].program, "make");
-        assert_eq!(vs.steps[0].args, ["release"]);
-        assert!(
-            vs.staged
-                .iter()
-                .all(|s| s.source.starts_with("build-release/"))
-        );
-        assert_eq!(vs.staged.len(), 6);
-
-        let core = by_repo("zl-zpr-core");
-        assert_eq!(core.steps[0].program, "cargo");
-        assert_eq!(core.steps[0].args, ["build", "--release"]);
-
-        let coredns = by_repo("zl-zpr-coredns");
+        let coredns = recipe_for("zl-zpr-coredns").unwrap();
         assert_eq!(coredns.steps[0].program, "make");
         assert_eq!(coredns.steps[0].args, ["build"]);
         assert_eq!(coredns.staged[0].source, "bin/coredns");
-
-        let demo = by_repo("zl-zpr-demo");
-        assert!(demo.steps.is_empty());
-        assert!(demo.staged.is_empty());
     }
 
     /// Staging sources are worktree-relative: never absolute, never escaping
@@ -409,16 +416,19 @@ mod tests {
     fn stage_into_copies_listed_binaries_executably() {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("wt");
+        std::fs::create_dir_all(worktree.join("target/release-ph")).unwrap();
         std::fs::create_dir_all(worktree.join("target/release")).unwrap();
-        fake_binary(&worktree.join("target/release/zplc"), "zplc binary\n");
-        fake_binary(&worktree.join("target/release/zpdump"), "zpdump binary\n");
+        std::fs::create_dir_all(worktree.join("visaservice/zpr-dashboard/bin")).unwrap();
+        let recipe = recipe_for("zl-zpr").unwrap();
+        for staged in recipe.staged {
+            fake_binary(&worktree.join(staged.source), staged.name);
+        }
         let dist = tmp.path().join("dist");
         std::fs::create_dir_all(&dist).unwrap();
 
-        let recipe = recipe_for("zl-zpr-compiler").unwrap();
         stage_into(recipe, &worktree, &dist).unwrap();
 
-        for name in ["zplc", "zpdump"] {
+        for name in recipe.staged.iter().map(|staged| staged.name) {
             let staged = dist.join(name);
             assert!(staged.is_file(), "{name} not staged");
             let mode = std::os::unix::fs::PermissionsExt::mode(
@@ -435,17 +445,16 @@ mod tests {
     fn stage_into_missing_source_errors_naming_it() {
         let tmp = tempfile::tempdir().unwrap();
         let worktree = tmp.path().join("wt");
-        std::fs::create_dir_all(worktree.join("target/release")).unwrap();
-        fake_binary(&worktree.join("target/release/zplc"), "zplc\n");
-        // zpdump deliberately absent.
+        std::fs::create_dir_all(&worktree).unwrap();
+        // bin/coredns deliberately absent.
         let dist = tmp.path().join("dist");
         std::fs::create_dir_all(&dist).unwrap();
 
-        let recipe = recipe_for("zl-zpr-compiler").unwrap();
+        let recipe = recipe_for("zl-zpr-coredns").unwrap();
         let error = stage_into(recipe, &worktree, &dist)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("zl-zpr-compiler"), "{error}");
-        assert!(error.contains("zpdump"), "{error}");
+        assert!(error.contains("zl-zpr-coredns"), "{error}");
+        assert!(error.contains("bin/coredns"), "{error}");
     }
 }

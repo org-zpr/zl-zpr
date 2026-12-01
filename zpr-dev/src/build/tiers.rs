@@ -1,8 +1,9 @@
-//! The test tiers of spec-003 §6 (task B4): parsing the `--test` selection,
-//! and the `unit` tier — each built repository's own `make test` in build
-//! order, preceded in `zl-zpr-visaservice` by `make pregen ZPLC=<dist>/zplc`
-//! so the visa service's policy fixtures are compiled by the set's own
-//! compiler (the dynamic form of gate 3).
+//! The test tiers of spec-003: parsing the `--test` selection; the `unit`
+//! tier — each built repository's own `make test` (this repository's root
+//! `make test` compiles the visa service's policy fixtures with the tree's
+//! own zplc); the `netns` tier — the integration scripts in
+//! `core/integration-test/` against `dist/`; and the `docker` tier — the DNS
+//! demo in `demo/dns-demo/` against `dist/`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,19 +19,19 @@ use super::recipes;
 /// probe-gated skip-with-reason.
 const IMPLEMENTED: &[&str] = &["unit", "netns", "docker"];
 
-/// Every tier spec-003 §6 names, in run order. Now identical to
+/// Every tier spec-003 names, in run order. Now identical to
 /// `IMPLEMENTED` — B5 landed the last two — but kept separate so the
 /// unknown-name error and any future tier land in the right place.
 const KNOWN: &[&str] = &["unit", "netns", "docker"];
 
-/// Which tiers a run executes, parsed from `--test` (spec-003 §7). Empty
+/// Which tiers a run executes, parsed from `--test` (spec-003). Empty
 /// means `--test none`: build only, no tier runs and none is reported.
 ///
 /// Each selected tier also records whether it was *explicit* — named in a
 /// `--test` list or covered by `--test all` — because the two end-to-end
 /// tiers are probe-gated: a default-selected tier whose prerequisites are
 /// missing is skipped with the reason, while an explicitly requested one is
-/// an error (exit 1), never a silent skip (spec-003 §6; approved Q1 on
+/// an error (exit 1), never a silent skip (spec-003; approved Q1 on
 /// zipline#62).
 #[derive(Debug, PartialEq)]
 pub struct Selection {
@@ -68,7 +69,7 @@ impl Selection {
             }
             // `all` asks for every known tier by name, so each is explicit:
             // an asked-for tier that cannot run is an error, never a silent
-            // skip (spec-003 §6).
+            // skip (spec-003).
             "all" => {
                 return Ok(Selection {
                     tiers: KNOWN.iter().map(|tier| (*tier, true)).collect(),
@@ -125,7 +126,7 @@ impl Selection {
 
     /// True when `tier` was selected *explicitly* — named in a `--test`
     /// list or covered by `--test all` — which turns a failing prerequisite
-    /// probe from a skip-with-reason into an error (spec-003 §6; approved
+    /// probe from a skip-with-reason into an error (spec-003; approved
     /// Q1 on zipline#62). False for a tier that was not selected at all.
     pub fn is_explicit(&self, tier: &str) -> bool {
         self.tiers
@@ -134,7 +135,7 @@ impl Selection {
     }
 }
 
-/// Every tier spec-003 §6 names, in run order — the set the emitted
+/// Every tier spec-003 names, in run order — the set the emitted
 /// manifest's coverage summary must account for (zipline#87).
 pub fn known() -> &'static [&'static str] {
     KNOWN
@@ -189,7 +190,7 @@ pub struct Probes {
 
 impl Probes {
     /// Probes the live host. Every check is read-only, so gathering is legal
-    /// under `--dry-run` (spec-003 §7.2).
+    /// under `--dry-run` (spec-003).
     pub fn gather() -> Probes {
         let valkey_server = std::env::var_os("VALKEY_SERVER_BIN")
             .map(PathBuf::from)
@@ -208,7 +209,7 @@ impl Probes {
             docker_compose: docker && command_succeeds("docker", &["compose", "version"]),
             // Same guard: `docker info` answers only when the daemon is up,
             // and asking without a client is a spawn failure, not a probe.
-            // Read-only, so legal under --dry-run (spec-003 §7.2).
+            // Read-only, so legal under --dry-run (spec-003).
             docker_daemon: docker && command_succeeds("docker", &["info"]),
         }
     }
@@ -338,7 +339,7 @@ fn host_route_reason(probes: &Probes) -> Option<String> {
 }
 
 /// Decides which route the netns tier takes (zipline#92; the rationale is
-/// spec-003 §10.2): the host route wins whenever it can run;
+/// spec-003): the host route wins whenever it can run;
 /// otherwise the container is selected when a Docker daemon is reachable —
 /// a `docker` client on PATH with no daemon is not a usable fallback; and
 /// when neither route works the `Err` names both routes' gaps, e.g.
@@ -442,7 +443,7 @@ pub fn netns_tier_header(runner: &NetnsRunner) -> String {
 }
 
 /// The container route's floor check (zipline#93, contract 1): the
-/// `zl-zpr-core` worktree must carry `integration-test/Makefile` defining
+/// `zl-zpr` worktree must carry `core/integration-test/Makefile` defining
 /// `FORWARD_ENV` — added by `c163628`, the commit that forwards the caller's
 /// `*_BIN` overrides into the container. An older worktree would run the
 /// scripts against the image's own defaults and silently test the wrong
@@ -457,7 +458,7 @@ pub fn docker_runner_floor(core_worktree: &Path, head_sha: &str) -> Result<(), S
         return Ok(());
     }
     Err(format!(
-        "zl-zpr-core @ {head_sha} predates the Docker runner \
+        "zl-zpr @ {head_sha} predates the Docker runner \
          (integration-test/Makefile with FORWARD_ENV, zl-zpr-core c163628)"
     ))
 }
@@ -470,7 +471,7 @@ pub const HOST_RUNNER_FLOOR_COMMIT: &str = "3ad48ed";
 
 /// The host route's floor check, the counterpart of
 /// [`docker_runner_floor`] (review of zl-zpr-dev-context#65): the
-/// `zl-zpr-core` worktree's `integration-test/lib/common_funcs.sh` must
+/// `zl-zpr` worktree's `core/integration-test/lib/common_funcs.sh` must
 /// define `pkill_own`. That function landed in
 /// [`HOST_RUNNER_FLOOR_COMMIT`], the same commit that converted every
 /// script and removed the transitional sudo path, so its presence is the
@@ -490,14 +491,14 @@ pub fn host_runner_floor(core_worktree: &Path, head_sha: &str) -> Result<(), Str
         return Ok(());
     }
     Err(format!(
-        "zl-zpr-core @ {head_sha} predates the unprivileged netns harness \
+        "zl-zpr @ {head_sha} predates the unprivileged netns harness \
          (integration-test/lib/common_funcs.sh with pkill_own, zl-zpr-core \
          {HOST_RUNNER_FLOOR_COMMIT})"
     ))
 }
 
 /// Applies the execution-time floors to the probe-time route selection,
-/// once the `zl-zpr-core` worktree exists, and returns the route that
+/// once the `zl-zpr` worktree exists, and returns the route that
 /// actually runs:
 ///
 /// - `Host` on a worktree that passes [`host_runner_floor`] stays `Host`.
@@ -509,7 +510,7 @@ pub fn host_runner_floor(core_worktree: &Path, head_sha: &str) -> Result<(), Str
 ///   as is.
 ///
 /// The caller turns an `Err` into a skip or, for an explicit request, an
-/// error, as for any gate (spec-003 §6). Pure over the filesystem.
+/// error, as for any gate (spec-003). Pure over the filesystem.
 pub fn apply_runner_floors(
     runner: &NetnsRunner,
     core_worktree: &Path,
@@ -572,33 +573,23 @@ pub fn check_gate(tier: &str, gate: TierGate, explicit: bool) -> Result<Option<S
 // ---------------------------------------------------------------------------
 
 /// One command the unit tier runs, with the repository's worktree as the
-/// working directory. `name` labels the log file and attributes a failure —
-/// a failing `pregen` must be named `pregen`, because a `zplc` that cannot
-/// compile the visa service's own fixtures is exactly the incompatibility
-/// this tier exists to catch.
+/// working directory. `name` labels the log file and attributes a failure.
 #[derive(Debug)]
 pub struct TierStep {
     pub name: &'static str,
     pub program: &'static str,
-    /// Owned, unlike `recipes::Step`: the `ZPLC=<dist>/zplc` argument is
-    /// computed per run.
     pub args: Vec<String>,
 }
 
-/// One repository's part of the unit-tier plan: commands to run, or a skip
-/// with its reason. A repository with nothing to test is reported `skipped`,
-/// never silently omitted (issue constraint; approved Q2 on zipline#61).
+/// One repository's part of the unit-tier plan: the commands to run in its
+/// worktree.
 #[derive(Debug)]
-pub enum RepoPlan {
-    /// Run `steps` in order in `worktree`; the first failure fails the
-    /// repository and the sweep moves on to the next one.
-    Run {
-        repo: String,
-        worktree: PathBuf,
-        steps: Vec<TierStep>,
-    },
-    /// Nothing to run here, and the reason says why.
-    Skip { repo: String, reason: String },
+pub struct RepoPlan {
+    pub repo: String,
+    pub worktree: PathBuf,
+    /// Run in order; the first failure fails the repository and the sweep
+    /// moves on to the next one.
+    pub steps: Vec<TierStep>,
 }
 
 /// The unit tier's outcome: overall pass/fail and the per-repository
@@ -614,62 +605,28 @@ pub struct TierOutcome {
 }
 
 /// Builds the unit tier's plan from the worktrees a build produced: `make
-/// test` in each built repository **in build order** (the recipe table's
-/// order, whatever order the worktrees arrived in), preceded in
-/// `zl-zpr-visaservice` by `make pregen ZPLC=<dist>/zplc` so the policy
-/// fixtures its tests load are compiled by the set's own compiler. A
-/// repository whose recipe builds nothing has no unit suite to run and is
-/// planned as a skip (approved Q2: `zl-zpr-demo`; the docker tier covers it).
-/// Pure planning: nothing here executes a command.
+/// test` in each built repository **in recipe-table order**, whatever order
+/// the worktrees arrived in. Pure planning: nothing here executes a command.
 pub fn unit_plan(
     recipes: &[recipes::Recipe],
     worktrees: &[(&recipes::Recipe, PathBuf)],
-    dist: &Path,
 ) -> Vec<RepoPlan> {
-    let mut plans: Vec<RepoPlan> = Vec::new();
-    // Iterating the recipe table, not the input, is what makes the plan
-    // build-ordered: the table's order is BUILD_ORDER, asserted by test.
-    for recipe in recipes {
-        let Some((_, worktree)) = worktrees.iter().find(|(wt, _)| wt.repo == recipe.repo) else {
-            continue; // not in this set: nothing was built, nothing to test
-        };
-
-        // A recipe with no build steps builds nothing, so there is no unit
-        // suite to run against the set (approved Q2 on zipline#61).
-        if recipe.steps.is_empty() {
-            plans.push(RepoPlan::Skip {
+    recipes
+        .iter()
+        .filter_map(|recipe| {
+            // Not built in this run: nothing to test.
+            let (_, worktree) = worktrees.iter().find(|(wt, _)| wt.repo == recipe.repo)?;
+            Some(RepoPlan {
                 repo: recipe.repo.to_string(),
-                reason: "no unit tests (docker tier covers it)".to_string(),
-            });
-            continue;
-        }
-
-        let mut steps: Vec<TierStep> = Vec::new();
-        if recipe.repo == "zl-zpr-visaservice" {
-            // `pregen` recompiles the visa service's policy fixtures with
-            // the set's own zplc before `make test` loads them — the dynamic
-            // form of gate 3, and the reason this tier exists (spec-003 §6).
-            steps.push(TierStep {
-                name: "pregen",
-                program: "make",
-                args: vec![
-                    "pregen".to_string(),
-                    format!("ZPLC={}", dist.join("zplc").display()),
-                ],
-            });
-        }
-        steps.push(TierStep {
-            name: "test",
-            program: "make",
-            args: vec!["test".to_string()],
-        });
-        plans.push(RepoPlan::Run {
-            repo: recipe.repo.to_string(),
-            worktree: worktree.clone(),
-            steps,
-        });
-    }
-    plans
+                worktree: worktree.clone(),
+                steps: vec![TierStep {
+                    name: "test",
+                    program: "make",
+                    args: vec!["test".to_string()],
+                }],
+            })
+        })
+        .collect()
 }
 
 /// Runs a unit-tier plan: each repository's steps in order, logging through
@@ -684,58 +641,44 @@ pub fn run_unit(plans: &[RepoPlan], logs: &Path, quiet: bool) -> TierOutcome {
         repos: BTreeMap::new(),
     };
     for plan in plans {
-        match plan {
-            RepoPlan::Skip { repo, reason } => {
-                // Visible, never omitted: a tier entry that did not run
-                // always says why (issue constraint; approved Q2).
+        let RepoPlan {
+            repo,
+            worktree,
+            steps,
+        } = plan;
+        // The first failing step fails the repository, but the sweep
+        // continues to the next repository so one run reports every broken
+        // one (issue step 2).
+        let failure = steps.iter().find_map(|step| {
+            recipes::run_command(
+                repo,
+                step.name,
+                step.program,
+                &step.args,
+                worktree,
+                logs,
+                quiet,
+            )
+            .err()
+            .map(|error| (step.name, error))
+        });
+        match failure {
+            None => {
                 if !quiet {
-                    println!("{repo}: skipped ({reason})");
+                    println!("{repo}: passed");
                 }
+                outcome.repos.insert(repo.clone(), "passed".to_string());
+            }
+            Some((step, error)) => {
+                // The entry names the failing step and carries the
+                // run_command error, which names the log path.
+                if !quiet {
+                    println!("{repo}: FAILED at step `{step}`");
+                }
+                outcome.passed = false;
                 outcome
                     .repos
-                    .insert(repo.clone(), format!("skipped: {reason}"));
-            }
-            RepoPlan::Run {
-                repo,
-                worktree,
-                steps,
-            } => {
-                // The first failing step fails the repository — a failed
-                // `pregen` must not let `make test` run against stale
-                // fixtures — but the sweep continues to the next repository
-                // so one run reports every broken one (issue step 2).
-                let failure = steps.iter().find_map(|step| {
-                    recipes::run_command(
-                        repo,
-                        step.name,
-                        step.program,
-                        &step.args,
-                        worktree,
-                        logs,
-                        quiet,
-                    )
-                    .err()
-                    .map(|error| (step.name, error))
-                });
-                match failure {
-                    None => {
-                        if !quiet {
-                            println!("{repo}: passed");
-                        }
-                        outcome.repos.insert(repo.clone(), "passed".to_string());
-                    }
-                    Some((step, error)) => {
-                        // The entry names the failing step and carries the
-                        // run_command error, which names the log path.
-                        if !quiet {
-                            println!("{repo}: FAILED at step `{step}`");
-                        }
-                        outcome.passed = false;
-                        outcome
-                            .repos
-                            .insert(repo.clone(), format!("failed at `{step}`: {error}"));
-                    }
-                }
+                    .insert(repo.clone(), format!("failed at `{step}`: {error}"));
             }
         }
     }
@@ -880,7 +823,8 @@ pub struct PrepStep {
     pub name: &'static str,
     pub program: &'static str,
     pub args: Vec<String>,
-    /// Working directory — the `zl-zpr-core` worktree, not `integration-test/`.
+    /// Working directory — the `zl-zpr` worktree, whose `target/` the
+    /// security-testing `ph` lands in.
     pub dir: PathBuf,
 }
 
@@ -914,7 +858,7 @@ pub struct NetnsScript {
 /// planning — nothing here executes a command.
 #[derive(Debug)]
 pub struct NetnsPlan {
-    /// `<zl-zpr-core worktree>/integration-test`.
+    /// `<zl-zpr worktree>/core/integration-test`.
     pub dir: PathBuf,
     /// How many scripts may run at once, on either route: [`NETNS_JOBS`]
     /// unless `--jobs` overrides it.
@@ -933,7 +877,7 @@ pub struct NetnsPlan {
 // run where 4 proves wrong for a host (zipline#144).
 pub const NETNS_JOBS: usize = 4;
 
-/// Builds the netns plan against the `zl-zpr-core` worktree and `dist/`:
+/// Builds the netns plan against the `zl-zpr` worktree's `core/` and `dist/`:
 /// the blessed scripts in order, each with the `*_BIN` overrides the
 /// scripts already honour pointed at `dist/` — nothing is copied into
 /// `integration-test/`. `a2a-pubkey-test.sh` alone runs the worktree-local
@@ -957,7 +901,7 @@ pub const NETNS_JOBS: usize = 4;
 /// `jobs` is the operator's `--jobs` override for the tier's width on
 /// either route (zipline#144, zipline#192); `None` keeps [`NETNS_JOBS`].
 pub fn netns_plan(
-    core_worktree: &Path,
+    worktree: &Path,
     dist: &Path,
     valkey: &Path,
     verbose: bool,
@@ -967,6 +911,7 @@ pub fn netns_plan(
 ) -> Result<NetnsPlan> {
     let display = |path: PathBuf| path.display().to_string();
     let container = matches!(runner, NetnsRunner::Container { .. });
+    let core_worktree = worktree.join("core");
     let integration = core_worktree.join("integration-test");
     // The drift guard (zipline#103): judge the worktree under test before
     // planning anything — an unlisted top-level script is a plan error,
@@ -977,9 +922,10 @@ pub fn netns_plan(
         .map(|script| {
             let a2a = *script == "a2a-pubkey-test.sh";
             // The security-testing ph is a debug-profile build in the
-            // worktree's own target/, pointed at for this one script only.
+            // worktree's workspace target/, pointed at for this one script
+            // only.
             let ph_bin = if a2a {
-                display(core_worktree.join("target/debug/ph"))
+                display(worktree.join("target/debug/ph"))
             } else {
                 display(dist.join("ph"))
             };
@@ -1038,7 +984,7 @@ pub fn netns_plan(
                         .iter()
                         .map(|arg| arg.to_string())
                         .collect(),
-                    dir: core_worktree.to_path_buf(),
+                    dir: worktree.to_path_buf(),
                 }),
             }
         })
@@ -1048,7 +994,7 @@ pub fn netns_plan(
         // names the Makefile's directory); the host route keeps running
         // the scripts from integration-test/ as before.
         dir: if container {
-            core_worktree.to_path_buf()
+            core_worktree
         } else {
             integration
         },
@@ -1322,14 +1268,15 @@ pub struct DockerStep {
 pub struct DockerPlan {
     /// Where the built set's binaries are.
     pub dist: PathBuf,
-    /// `<zl-zpr-demo worktree>/dns-demo/bin` — the copy target.
+    /// `<zl-zpr worktree>/demo/dns-demo/bin` — the copy target.
     pub bin: PathBuf,
     pub deploy: DockerStep,
     pub test: DockerStep,
     pub teardown: DockerStep,
 }
 
-/// Builds the docker plan against the `zl-zpr-demo` worktree and `dist/`:
+/// Builds the docker plan against the `zl-zpr` worktree's `demo/` directory
+/// (`demo_worktree`) and `dist/`:
 /// stage `dist/`'s binaries into `dns-demo/bin/` — skipping the demo's own
 /// `make` entirely, so the DNS test exercises the set's binaries rather
 /// than a fresh build — then `local-compute/deploy-docker.sh`,
@@ -1497,7 +1444,7 @@ mod tests {
 
     /// A tier named in `--test <list>` is explicit: the user asked for it,
     /// so a failing prerequisite probe is an error, never a silent skip
-    /// (spec-003 §6; approved Q1 on zipline#62).
+    /// (spec-003; approved Q1 on zipline#62).
     #[test]
     fn a_listed_tier_is_explicit() {
         let selection = Selection::parse(Some("docker")).unwrap();
@@ -1510,7 +1457,7 @@ mod tests {
     }
 
     /// `all` selects every known tier, each explicitly — an asked-for tier
-    /// that cannot run must never silently degrade (spec-003 §6).
+    /// that cannot run must never silently degrade (spec-003).
     #[test]
     fn all_selects_every_tier_explicitly() {
         let selection = Selection::parse(Some("all")).unwrap();
@@ -1663,7 +1610,7 @@ mod tests {
     }
 
     /// Each missing netns prerequisite lands in the skip reason by name, so
-    /// the output and the manifest say exactly what to install (spec-003 §6:
+    /// the output and the manifest say exactly what to install (spec-003:
     /// never a silent skip). The daemon is out too — with a fallback
     /// available this scenario now selects the container instead (see
     /// `netns_gate_refuses_a_container_selection_until_93_lands`) — so the
@@ -1816,7 +1763,7 @@ mod tests {
 
     /// The host route wins whenever it can run: with every prerequisite
     /// present the selection is `Host`, never the container — the fallback
-    /// is a fallback, not a preference (zipline#92; spec-003 §10.2).
+    /// is a fallback, not a preference (zipline#92; spec-003).
     #[test]
     fn selector_picks_the_host_when_both_routes_work() {
         let runner = select_netns_runner(&all_present()).unwrap();
@@ -1994,7 +1941,7 @@ mod tests {
     /// update (zipline#93 step 2).
     #[test]
     fn docker_runner_floor_names_the_sha_and_the_floor_commit() {
-        let expected = "zl-zpr-core @ c0ffee1 predates the Docker runner \
+        let expected = "zl-zpr @ c0ffee1 predates the Docker runner \
                         (integration-test/Makefile with FORWARD_ENV, zl-zpr-core c163628)";
 
         // No integration-test/Makefile at all.
@@ -2066,7 +2013,7 @@ mod tests {
     /// `enter_test_namespace` but still runs unconverted scripts under sudo.
     #[test]
     fn host_runner_floor_requires_the_unprivileged_harness() {
-        let expected = "zl-zpr-core @ c0ffee1 predates the unprivileged netns harness \
+        let expected = "zl-zpr @ c0ffee1 predates the unprivileged netns harness \
                         (integration-test/lib/common_funcs.sh with pkill_own, zl-zpr-core 3ad48ed)";
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -2158,7 +2105,7 @@ mod tests {
         );
         assert!(
             reason.contains(
-                "docker fallback unavailable: zl-zpr-core @ c0ffee1 predates the Docker runner"
+                "docker fallback unavailable: zl-zpr @ c0ffee1 predates the Docker runner"
             ),
             "{reason}"
         );
@@ -2208,7 +2155,7 @@ mod tests {
             host_reason: format!("missing: {MISSING_USERNS}"),
         };
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             false,
@@ -2218,7 +2165,7 @@ mod tests {
         )
         .expect("a fixture-free plan is clean");
         // The workdir is the worktree; `-C` names the Makefile's directory.
-        assert_eq!(plan.dir, Path::new("/wt/zl-zpr-core"));
+        assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core"));
         // Each container is its own network namespace, so scripts run
         // concurrently.
         assert_eq!(plan.jobs, NETNS_JOBS);
@@ -2228,7 +2175,7 @@ mod tests {
                 script.args,
                 [
                     "-C",
-                    "/wt/zl-zpr-core/integration-test",
+                    "/wt/zl-zpr/core/integration-test",
                     "docker-test",
                     &format!("TEST={}", script.script),
                     "WORKSPACE=/b",
@@ -2256,10 +2203,7 @@ mod tests {
             if script.script == "a2a-pubkey-test.sh" {
                 let prep = script.prep.as_ref().expect("a2a needs a prep build");
                 assert_eq!(prep.program, "cargo");
-                assert_eq!(
-                    env_of(script, "PH_BIN"),
-                    Some("/wt/zl-zpr-core/target/debug/ph")
-                );
+                assert_eq!(env_of(script, "PH_BIN"), Some("/wt/zl-zpr/target/debug/ph"));
             } else {
                 assert!(script.prep.is_none(), "{} must not prep", script.script);
                 assert_eq!(env_of(script, "PH_BIN"), Some("/b/dist/ph"));
@@ -2280,7 +2224,7 @@ mod tests {
         let six = std::num::NonZeroUsize::new(6);
         let plan = |runner: &NetnsRunner, jobs| {
             netns_plan(
-                Path::new("/wt/zl-zpr-core"),
+                Path::new("/wt/zl-zpr"),
                 Path::new("/b/dist"),
                 Path::new("/usr/bin/valkey-server"),
                 false,
@@ -2311,7 +2255,7 @@ mod tests {
     #[test]
     fn netns_plan_host_route_shape_is_unchanged() {
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             false,
@@ -2320,11 +2264,11 @@ mod tests {
             None,
         )
         .expect("a fixture-free plan is clean");
-        assert_eq!(plan.dir, Path::new("/wt/zl-zpr-core/integration-test"));
+        assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core/integration-test"));
         for script in &plan.scripts {
             assert_eq!(
                 script.program,
-                format!("/wt/zl-zpr-core/integration-test/{}", script.script)
+                format!("/wt/zl-zpr/core/integration-test/{}", script.script)
             );
             assert!(script.args.is_empty(), "{}", script.script);
             assert!(script.env_remove.is_empty(), "{}", script.script);
@@ -2344,7 +2288,7 @@ mod tests {
             host_reason: "missing: valkey-server".to_string(),
         };
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             true,
@@ -2377,7 +2321,7 @@ mod tests {
     #[test]
     fn netns_plan_lists_the_scripts_in_order() {
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             false,
@@ -2409,16 +2353,16 @@ mod tests {
                 "zode-policy-reauth-test.sh",
             ]
         );
-        assert_eq!(plan.dir, Path::new("/wt/zl-zpr-core/integration-test"));
+        assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core/integration-test"));
     }
 
     /// Writes a fixture `integration-test/` directory carrying the named
     /// top-level scripts (plus `lib/` and `unused_or_outdated/` decoys that
     /// the guard must never see — approved Q2 on zipline#103), and returns
-    /// the worktree root.
+    /// the worktree root (the fixture lives in its `core/`).
     fn drift_fixture(scripts: &[&str]) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("integration-test");
+        let dir = tmp.path().join("core/integration-test");
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::create_dir_all(dir.join("unused_or_outdated")).unwrap();
         for script in scripts {
@@ -2504,7 +2448,7 @@ mod tests {
         scripts.push("new-test.sh");
         let tmp = drift_fixture(&scripts);
         netns_script_drift(
-            &tmp.path().join("integration-test"),
+            &tmp.path().join("core/integration-test"),
             NETNS_SCRIPTS,
             &[("new-test.sh", "deliberately unrun: fixture reason")],
         )
@@ -2513,7 +2457,7 @@ mod tests {
         // constants, empty exclusion list included.
         let tmp = drift_fixture(NETNS_SCRIPTS);
         netns_script_drift(
-            &tmp.path().join("integration-test"),
+            &tmp.path().join("core/integration-test"),
             NETNS_SCRIPTS,
             NETNS_EXCLUDED,
         )
@@ -2530,7 +2474,7 @@ mod tests {
     fn drift_guard_fails_closed_on_a_non_utf8_script_name() {
         use std::os::unix::ffi::OsStrExt;
         let tmp = drift_fixture(NETNS_SCRIPTS);
-        let dir = tmp.path().join("integration-test");
+        let dir = tmp.path().join("core/integration-test");
         let bad = std::ffi::OsStr::from_bytes(b"bad-\xff-test.sh");
         std::fs::write(dir.join(bad), "#!/bin/sh\n").unwrap();
         let error = netns_script_drift(&dir, NETNS_SCRIPTS, NETNS_EXCLUDED)
@@ -2552,7 +2496,7 @@ mod tests {
         scripts.push("new-test.sh");
         let tmp = drift_fixture(&scripts);
         let error = netns_script_drift(
-            &tmp.path().join("integration-test"),
+            &tmp.path().join("core/integration-test"),
             NETNS_SCRIPTS,
             &[("new-test.sh", "")],
         )
@@ -2564,7 +2508,7 @@ mod tests {
         );
         // Whitespace is not a reason either.
         let error = netns_script_drift(
-            &tmp.path().join("integration-test"),
+            &tmp.path().join("core/integration-test"),
             NETNS_SCRIPTS,
             &[("new-test.sh", "  ")],
         )
@@ -2586,7 +2530,7 @@ mod tests {
     #[test]
     fn netns_plan_points_the_bin_overrides_at_dist() {
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             false,
@@ -2620,7 +2564,7 @@ mod tests {
     #[test]
     fn netns_plan_host_route_removes_nothing_from_the_environment() {
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             false,
@@ -2735,7 +2679,7 @@ mod tests {
     #[test]
     fn netns_plan_sets_test_verbose_only_under_verbose() {
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             true,
@@ -2761,7 +2705,7 @@ mod tests {
     #[test]
     fn netns_plan_gives_a2a_its_own_security_testing_ph() {
         let plan = netns_plan(
-            Path::new("/wt/zl-zpr-core"),
+            Path::new("/wt/zl-zpr"),
             Path::new("/b/dist"),
             Path::new("/usr/bin/valkey-server"),
             false,
@@ -2778,11 +2722,8 @@ mod tests {
                     prep.args,
                     ["build", "-p", "ph", "--features", "enable-security-testing"]
                 );
-                assert_eq!(prep.dir, Path::new("/wt/zl-zpr-core"));
-                assert_eq!(
-                    env_of(script, "PH_BIN"),
-                    Some("/wt/zl-zpr-core/target/debug/ph")
-                );
+                assert_eq!(prep.dir, Path::new("/wt/zl-zpr"));
+                assert_eq!(env_of(script, "PH_BIN"), Some("/wt/zl-zpr/target/debug/ph"));
             } else {
                 assert!(script.prep.is_none(), "{} must not prep", script.script);
                 assert_eq!(env_of(script, "PH_BIN"), Some("/b/dist/ph"));
@@ -3340,79 +3281,29 @@ mod tests {
             .collect()
     }
 
-    /// The plan for a repository whose recipe built something is `make test`
-    /// in its worktree; `zl-zpr-visaservice` gets `make pregen ZPLC=<dist>/zplc`
-    /// prepended, named `pregen` so a failure attributes to the step that
-    /// proves compiler compatibility.
-    #[test]
-    fn unit_plan_runs_make_test_with_pregen_first_in_the_visa_service() {
-        let worktrees = fixture_worktrees(&["zl-zpr-compiler", "zl-zpr-visaservice"]);
-        let plans = unit_plan(recipes::RECIPES, &worktrees, Path::new("/build/dist"));
-        assert_eq!(plans.len(), 2);
-
-        let RepoPlan::Run { repo, steps, .. } = &plans[0] else {
-            panic!("compiler must run, not skip: {:?}", plans[0]);
-        };
-        assert_eq!(repo, "zl-zpr-compiler");
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].name, "test");
-        assert_eq!(steps[0].program, "make");
-        assert_eq!(steps[0].args, ["test"]);
-
-        let RepoPlan::Run {
-            repo,
-            worktree,
-            steps,
-        } = &plans[1]
-        else {
-            panic!("visa service must run, not skip: {:?}", plans[1]);
-        };
-        assert_eq!(repo, "zl-zpr-visaservice");
-        assert_eq!(worktree, Path::new("/wt/zl-zpr-visaservice"));
-        assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0].name, "pregen");
-        assert_eq!(steps[0].program, "make");
-        assert_eq!(steps[0].args, ["pregen", "ZPLC=/build/dist/zplc"]);
-        assert_eq!(steps[1].name, "test");
-        assert_eq!(steps[1].args, ["test"]);
-    }
-
-    /// A repository whose recipe builds nothing has no unit suite: it is
-    /// planned as a skip with the reason, never omitted (approved Q2 on
-    /// zipline#61 — `zl-zpr-demo`; the docker tier covers it).
-    #[test]
-    fn unit_plan_skips_a_repository_that_builds_nothing_with_a_reason() {
-        let worktrees = fixture_worktrees(&["zl-zpr-demo"]);
-        let plans = unit_plan(recipes::RECIPES, &worktrees, Path::new("/build/dist"));
-        assert_eq!(plans.len(), 1);
-        let RepoPlan::Skip { repo, reason } = &plans[0] else {
-            panic!("demo must skip, not run: {:?}", plans[0]);
-        };
-        assert_eq!(repo, "zl-zpr-demo");
-        assert!(reason.contains("no unit tests"), "{reason}");
-        assert!(reason.contains("docker"), "{reason}");
-    }
-
-    /// The plan is in build order — the recipe table's order — whatever
+    /// The plan is `make test` in each built worktree — this repository's
+    /// root `make test` and CoreDNS's own — in recipe-table order, whatever
     /// order the worktrees arrived in.
     #[test]
-    fn unit_plan_is_in_build_order_regardless_of_input_order() {
-        let worktrees = fixture_worktrees(&["zl-zpr-coredns", "zl-zpr-compiler"]);
-        let plans = unit_plan(recipes::RECIPES, &worktrees, Path::new("/d"));
-        let repos: Vec<&str> = plans
-            .iter()
-            .map(|plan| match plan {
-                RepoPlan::Run { repo, .. } | RepoPlan::Skip { repo, .. } => repo.as_str(),
-            })
-            .collect();
-        assert_eq!(repos, ["zl-zpr-compiler", "zl-zpr-coredns"]);
+    fn unit_plan_runs_make_test_in_table_order() {
+        let worktrees = fixture_worktrees(&["zl-zpr-coredns", "zl-zpr"]);
+        let plans = unit_plan(recipes::RECIPES, &worktrees);
+        let repos: Vec<&str> = plans.iter().map(|plan| plan.repo.as_str()).collect();
+        assert_eq!(repos, ["zl-zpr", "zl-zpr-coredns"]);
+        assert_eq!(plans[0].worktree, Path::new("/wt/zl-zpr"));
+        for plan in &plans {
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].name, "test");
+            assert_eq!(plan.steps[0].program, "make");
+            assert_eq!(plan.steps[0].args, ["test"]);
+        }
     }
 
     // -- the unit tier's runner (issue steps 1-2) ------------------------------
 
     /// A one-step run plan whose command is a shell fixture.
     fn fixture_plan(repo: &str, dir: &Path, name: &'static str, script: &str) -> RepoPlan {
-        RepoPlan::Run {
+        RepoPlan {
             repo: repo.to_string(),
             worktree: dir.to_path_buf(),
             steps: vec![TierStep {
@@ -3472,7 +3363,7 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         let marker = tmp.path().join("ran-anyway");
 
-        let plans = vec![RepoPlan::Run {
+        let plans = vec![RepoPlan {
             repo: "repo-vs".to_string(),
             worktree: tmp.path().to_path_buf(),
             steps: vec![
@@ -3492,28 +3383,5 @@ mod tests {
         assert!(!outcome.passed);
         assert!(outcome.repos["repo-vs"].contains("pregen"));
         assert!(!marker.exists(), "test step ran after pregen failed");
-    }
-
-    /// A planned skip lands in the outcome as `skipped: <reason>` and does
-    /// not fail the tier — visible, never omitted (approved Q2).
-    #[test]
-    fn run_unit_reports_skips_without_failing_the_tier() {
-        let tmp = tempfile::tempdir().unwrap();
-        let logs = tmp.path().join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-
-        let plans = vec![
-            fixture_plan("repo-a", tmp.path(), "test", "true"),
-            RepoPlan::Skip {
-                repo: "zl-zpr-demo".to_string(),
-                reason: "no unit tests (docker tier covers it)".to_string(),
-            },
-        ];
-        let outcome = run_unit(&plans, &logs, true);
-        assert!(outcome.passed, "a skip must not fail the tier");
-        assert_eq!(
-            outcome.repos["zl-zpr-demo"],
-            "skipped: no unit tests (docker tier covers it)"
-        );
     }
 }
