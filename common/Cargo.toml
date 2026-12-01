@@ -1,0 +1,43 @@
+[package]
+name = "zpr"
+version = "0.32.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "Apache-2.0"
+
+[dependencies]
+base64 = { version = "0.22.1", optional = true }
+bytes = { version = "1.10.1", optional = true }
+capnp = { version = "0.27.3", optional = true }
+colored = { version = "3.0.0", optional = true}
+flate2 = { version = "1.0.34", optional = true}
+open-enum = { version = "0.5" }
+serde = { version = "1.0.228", features = ["derive"], optional = true }
+zerocopy = { version = "0.8", features = ["derive"] }
+thiserror = "1.0.65"
+url = "2.5.4"
+range-set-blaze = { version = "0.5.0" }
+ip_network_table-deps-treebitmap = { version = "0.5.0" }
+rcu = { git = "https://github.com/org-zpr/zl-zpr-utils.git", tag = "zl-rcu-v0.1.6", default-features = false, optional = true }
+rand = "0.10.1"
+x25519-dalek = { version = "3.0.0", optional = true }
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[build-dependencies]
+capnpc = "0.27"
+
+[features]
+rcu-aarc = ["rcu/rcu-aarc", "rcu"]
+rcu-arc-swap = ["rcu/rcu-arc-swap", "rcu"]
+rcu-crossbeam-epoch = ["rcu/rcu-crossbeam-epoch", "rcu"]
+rcu-mutex-arc = ["rcu/rcu-mutex-arc", "rcu"]
+rcu-rwlock = ["rcu/rcu-rwlock", "rcu"]
+policy = ["capnp", "bytes", "base64", "colored", "flate2", "serde"]
+vsapi = ["capnp", "x25519-dalek", "serde"]
+all = ["policy", "vsapi"]
+
+[[bench]]
+name = "ft_lookup_benchmark"
+harness = false
