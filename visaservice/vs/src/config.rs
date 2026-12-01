@@ -35,6 +35,48 @@ pub const POLICY_MIN_COMPILER_MAJOR: u32 = 0;
 pub const POLICY_MIN_COMPILER_MINOR: u32 = 21;
 pub const POLICY_MIN_COMPILER_PATCH: u32 = 0;
 
+/// Keeps the policy-compiler minimum above in lockstep with the compiler
+/// in this repository. This test replaces `zpr-dev build` gate 3, which
+/// compared the two across separate checkouts (org-zpr/zl-zipline#307).
+#[cfg(test)]
+mod compiler_version_test {
+    use super::{POLICY_MIN_COMPILER_MAJOR, POLICY_MIN_COMPILER_MINOR, POLICY_MIN_COMPILER_PATCH};
+
+    /// The compiler's manifest, embedded at build time so a version bump
+    /// there rebuilds and re-runs this test.
+    const COMPILER_MANIFEST: &str = include_str!("../../../compiler/Cargo.toml");
+
+    /// The `[package] version` of `manifest`, as `(major, minor, patch)`.
+    /// Parsed with the `toml` crate the service already uses for its own
+    /// configuration, so any valid manifest formatting is accepted.
+    fn package_version(manifest: &str) -> (u32, u32, u32) {
+        let manifest: toml::Table =
+            toml::from_str(manifest).expect("compiler/Cargo.toml is not TOML");
+        let version = manifest["package"]["version"]
+            .as_str()
+            .expect("compiler/Cargo.toml has no string [package] version");
+        let parts: Vec<u32> = version
+            .split('.')
+            .map(|p| p.parse().expect("non-numeric version component"))
+            .collect();
+        assert_eq!(parts.len(), 3, "version is not x.y.z: {version}");
+        (parts[0], parts[1], parts[2])
+    }
+
+    #[test]
+    fn compiler_version_satisfies_policy_minimum() {
+        let (major, minor, patch) = package_version(COMPILER_MANIFEST);
+        assert!(
+            major == POLICY_MIN_COMPILER_MAJOR
+                && minor == POLICY_MIN_COMPILER_MINOR
+                && patch >= POLICY_MIN_COMPILER_PATCH,
+            "compiler version {major}.{minor}.{patch} does not satisfy the visa service's \
+             policy minimum {POLICY_MIN_COMPILER_MAJOR}.{POLICY_MIN_COMPILER_MINOR}.\
+             {POLICY_MIN_COMPILER_PATCH} (same major and minor, patch >= minimum)"
+        );
+    }
+}
+
 /// Retry hint (seconds) sent with `temporarilyUnavailable` when an OIDC
 /// provider has no signing keys at all yet (no seed, no successful fetch).
 pub const OIDC_NO_KEYS_RETRY_SECS: u32 = 30;
