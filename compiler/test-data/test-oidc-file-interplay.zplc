@@ -1,5 +1,5 @@
 # oidc + file trusted-service interplay (zipline#23).
-# The zipline#22 configuration (rationale: zl-zpr-dev-context/docs/VISA_SERVICE.md,
+# The zipline#22 configuration (rationale: docs/VISA_SERVICE.md,
 # "Design decisions"): an off-net OIDC
 # identity vendor plus a file attribute store keyed on its identity
 # attribute (user.sub). No policy statement references google's returned

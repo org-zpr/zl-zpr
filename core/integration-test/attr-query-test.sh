@@ -3,7 +3,7 @@
 # E1; on Zodes since zl-zipline#234). oidc-file-interplay-test.sh's harness
 # (fake IdP, no browser, no Google) with the `file` decorator replaced by
 # the networked `zpr-attr/1` attribute service: the reference
-# `zpr-attr-server` from zl-zpr-visaservice (zipline#80) serving
+# `zpr-attr-server` (visaservice/zpr-attr-server, zipline#80) serving
 # attr-query-data.json over pinned TLS on the relay namespace's loopback,
 # next to the visa service.
 #

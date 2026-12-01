@@ -1,5 +1,5 @@
 //! Link-state reports from nodes, and the rule that turns them into usable edges
-//! (zl-zipline#224; R14 of zl-zpr-dev-context `docs/ZODE_LINKS.md`).
+//! (zl-zipline#224; R14 of `docs/ZODE_LINKS.md`).
 //!
 //! A node (Zode) tells the visa service which of its links are up with
 //! `VSHandle.reportLinkStates`. Each call is a **snapshot**: it lists every link the

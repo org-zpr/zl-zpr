@@ -1,5 +1,5 @@
 # oidc + file trusted-service interplay fixture (zipline#23).
-# The zipline#22 configuration (rationale: zl-zpr-dev-context/docs/VISA_SERVICE.md,
+# The zipline#22 configuration (rationale: docs/VISA_SERVICE.md,
 # "Design decisions"):
 # `google` authenticates the user; `happyfile` adds attributes keyed on
 # google's identity attribute (user.sub). The policy references only the

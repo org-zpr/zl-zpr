@@ -9,7 +9,7 @@
 //! honest — the contract tests in `tests/contract.rs` hold this crate to
 //! every example in the spec and to the vendored OpenAPI rendering.
 //!
-//! **Normative reference:** `zl-zpr-dev-context/docs/ATTRIBUTE_SERVICE.md`
+//! **Normative reference:** `docs/ATTRIBUTE_SERVICE.md`
 //! ("The wire protocol"). The OpenAPI file in `tests/` is a non-normative
 //! rendering of the same protocol. This is a development and test tool, not
 //! a product binary.

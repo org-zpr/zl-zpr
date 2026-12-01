@@ -18,7 +18,7 @@ use zpr::write_to::WriteTo;
 use crate::error::VSApiError;
 use crate::logging::targets::VSS_RPC;
 
-// TODO: Move/implement this in zpr-common
+// TODO: Move/implement this in the `zpr` crate (common/)
 pub struct Ack {
     pub ok: bool,
     pub error: ApiResponseError,

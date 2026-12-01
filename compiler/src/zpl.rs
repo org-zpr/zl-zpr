@@ -56,9 +56,9 @@ pub const KATTR_ADDR: &str = "zpr.addr";
 /// The compiler cannot depend on `libeval`, so like `KATTR_CN` these are
 /// spelled here and MUST stay in sync with the visa service:
 /// - `device.zpr_addr`: the static-address grant --
-///   `zl-zpr-visaservice/vs/src/connection_control.rs`, `key::DEVICE_ZPR_ADDR`.
+///   `visaservice/vs/src/connection_control.rs`, `key::DEVICE_ZPR_ADDR`.
 /// - `device.hostname`: the DNS hosts index --
-///   `zl-zpr-visaservice/vs/src/db/actor.rs`, `ATTR_DEVICE_HOSTNAME`.
+///   `visaservice/vs/src/db/actor.rs`, `ATTR_DEVICE_HOSTNAME`.
 ///
 /// Entries are full ZPL keys (domain prefix included), matching
 /// `Attribute::zpl_key()` on a Device-domain tuple attribute and the spelling

@@ -326,7 +326,7 @@ mod tests {
         }
     }
 
-    /// AAA kept unused in v1 (zl-zpr-dev-context docs/ZODE_LINKS.md,
+    /// AAA kept unused in v1 (docs/ZODE_LINKS.md,
     /// Design decisions, "AAA kept, unused"): the visa service still pushes
     /// `Configure([AAA_PREFIX])`, and the Zode fills its AAA pool from it. A prefix that does not parse, or is longer than /88, is
     /// refused and leaves the pool as it was; so is a second AAA_PREFIX.

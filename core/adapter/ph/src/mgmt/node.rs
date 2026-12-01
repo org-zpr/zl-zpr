@@ -167,7 +167,7 @@ pub fn bind_actor_address(
 
     // Ensure the requesting actor owns this source address: one of its
     // authenticated addresses, or the link's AAA address (AAA kept unused
-    // in v1: zl-zpr-dev-context docs/ZODE_LINKS.md, Design decisions, "AAA
+    // in v1: docs/ZODE_LINKS.md, Design decisions, "AAA
     // kept, unused").
 
     if !peer_state.actor_auth.owns_address(&five_tuple.src_address)

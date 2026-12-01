@@ -448,7 +448,7 @@ pub struct CliAuthAgent {
     pub progress: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Refresh tokens from interactive logins, keyed by issuer, held in
     /// memory for the life of the agent process only (zipline#46; the
-    /// rationale is in zl-zpr-dev-context/docs/OIDC.md): never logged, never
+    /// rationale is in docs/OIDC.md): never logged, never
     /// written to disk, never set on RPC results.
     /// `RefCell` suffices — the capnp server runs single-threaded on a
     /// LocalSet, same as the existing `Rc<Self>` receiver.

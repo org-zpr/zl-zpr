@@ -173,7 +173,7 @@
 #     moves a live stream binding onto the newer visa ID atomically (a Stream ID
 #     Request for the new ID, swapped in once it is answered) and then stops
 #     using the older visa. If the move fails the old binding stays until its
-#     visa expires (zl-zpr-dev-context docs/ZODE_LINKS.md, J11).
+#     visa expires (docs/ZODE_LINKS.md, J11).
 #
 #   * A joining Zode reaches the visa service first over two short-lived
 #     bootstrap visas that its relay requests for it (requestBootstrapVisas,
@@ -438,7 +438,7 @@ interface VSHandle {
   getLoginNonce     @9 () -> (res :Result(LoginNonce));
 
   # The relay asks for the bootstrap visas of a Zode that is joining over an
-  # initial link to it (zl-zpr-dev-context docs/ZODE_LINKS.md, J2-J4 and J7).
+  # initial link to it (docs/ZODE_LINKS.md, J2-J4 and J7).
   #
   # When: as soon as the joiner's initial link is up, the relay calls this over
   # its own VS-API session. The joiner has no session yet, and these visas are
@@ -901,7 +901,7 @@ struct Ack {
 # tells the visa service which of them are up with VSHandle.reportLinkStates; the
 # visa service routes over a link only when both of its ends report it up.
 # The link lifecycle (who dials, what is accepted, what is reported and when) is
-# specified in zl-zpr-dev-context docs/ZODE_LINKS.md.
+# specified in docs/ZODE_LINKS.md.
 
 struct Link {
   linkId   @0 :Text;     # unique, for debugging.

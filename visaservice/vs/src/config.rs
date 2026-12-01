@@ -142,7 +142,7 @@ pub const LOGIN_POLICY_CHANGED_RETRY_SECS: u32 = 1;
 /// - The two ends detect a silent link independently, up to one 3 s keep-alive period apart.
 ///   5 s lets the second end's `down` coalesce into the pending re-proposal.
 /// - The owner then redials about once a second for its 10 s link-up window
-///   (`LINK_UP_WINDOW` in zl-zpr-core), so an outage that clears within about 15 s of the
+///   (`LINK_UP_WINDOW` in `core/adapter/ph/src/zode_link_record.rs`), so an outage that clears within about 15 s of the
 ///   first `down` heals by itself. A longer one ends in `failed`, and rule 13a stops
 ///   proposing the link until something about the pair changes.
 /// - Much longer only keeps the pair on the relay for no benefit.

@@ -98,7 +98,7 @@ use zpr::packet_info::{DOCK_LINK_ID, LOCAL_ACTOR_LINK_ID};
 use zpr::vsapi_types::AuthServicesList;
 
 /// The UDP port a Zode listens on for its links when `--self-addr` names
-/// none. zl-zpr-common still calls it the tether port, from when adapters
+/// none. The `zpr` crate (common/) still calls it the tether port, from when adapters
 /// tethered to nodes; there are no tethers any more (zl-zipline#234).
 const DEFAULT_LINK_PORT: u16 = zpr::addrs::DEFAULT_TETHER_PORT;
 

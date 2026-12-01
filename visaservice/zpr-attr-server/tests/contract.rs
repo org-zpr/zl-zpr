@@ -2,11 +2,11 @@
 //! (zipline#80, task V3).
 //!
 //! Every request/response example in the normative spec
-//! (`zl-zpr-dev-context/docs/ATTRIBUTE_SERVICE.md`, "The wire protocol") is
+//! (`docs/ATTRIBUTE_SERVICE.md`, "The wire protocol") is
 //! driven against the router **in-process** (`tower::ServiceExt::oneshot`,
 //! no network) and asserted byte-for-byte on the JSON shapes; each exchange
-//! is additionally validated against the vendored OpenAPI rendering
-//! (`tests/zpr-attr-v1.openapi.yaml`) with the lightweight structural
+//! is additionally validated against the OpenAPI rendering
+//! (`docs/zpr-attr-v1.openapi.yaml`) with the lightweight structural
 //! validator at the bottom of this file — path documented, method
 //! documented, status documented, response body valid against the
 //! referenced schema. These tests hold the reference server to the spec and
@@ -456,7 +456,7 @@ fn canonicalize_identity_keys(value: &Value) -> Value {
     out
 }
 
-/// Lightweight structural validation of an exchange against the vendored
+/// Lightweight structural validation of an exchange against the
 /// OpenAPI file — the Q1-approved approach: parse the YAML with
 /// `serde_yaml`, assert the path, method and status are documented, and
 /// walk the response body against the referenced schema (required fields,
@@ -466,14 +466,13 @@ mod openapi {
     use super::*;
     use std::sync::OnceLock;
 
-    /// The vendored OpenAPI document, parsed once. The vendored copy's
-    /// source of truth is `zl-zpr-dev-context/docs/zpr-attr-v1.openapi.yaml`
-    /// (see the header comment in the file).
+    /// The OpenAPI document `docs/zpr-attr-v1.openapi.yaml`, read from
+    /// the repository's `docs/` at compile time and parsed once.
     fn document() -> &'static Value {
         static DOC: OnceLock<Value> = OnceLock::new();
         DOC.get_or_init(|| {
-            serde_yaml::from_str(include_str!("zpr-attr-v1.openapi.yaml"))
-                .expect("vendored OpenAPI file must parse as YAML")
+            serde_yaml::from_str(include_str!("../../../docs/zpr-attr-v1.openapi.yaml"))
+                .expect("docs/zpr-attr-v1.openapi.yaml must parse as YAML")
         })
     }
 

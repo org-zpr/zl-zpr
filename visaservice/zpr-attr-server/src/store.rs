@@ -1,7 +1,7 @@
 //! The file-backed data set a reference server serves.
 //!
 //! The on-disk format is **exactly the visa service `file` store's JSON**
-//! (`zl-zpr-visaservice/vs/src/trusted_services/file_attribute_store.rs`):
+//! (`visaservice/vs/src/trusted_services/file_attribute_store.rs`):
 //! identity attribute key -> identity value -> attribute name -> values —
 //! so one fixture file drives both a `file` store and this server — plus two
 //! server-only extensions:

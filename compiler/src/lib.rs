@@ -11,7 +11,7 @@
 
 /// Build-identity string: `<pkg-version> (<describe>)`, stamped by the
 /// shared `build-info` crate at build time (zipline#64). The suffix is
-/// `git describe --always --dirty --tags --match 'v*'`, or the value of
+/// `git describe --always --dirty --tags --match 'v[0-9]*'`, or the value of
 /// `ZPR_BUILD_ID` verbatim, or the literal `unknown` when neither is
 /// available. Used by the `zpc` and `zpdump` binaries and by
 /// `tests/build_version.rs`.

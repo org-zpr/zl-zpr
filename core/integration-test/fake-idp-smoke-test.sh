@@ -215,7 +215,7 @@ test "$RC" = "400" || fail "/auth accepted a non-S256 code_challenge_method (HTT
 # 5. offline_access and the refresh grant (zipline#47)
 #
 # The properties the visa service's reauthorize path binds to, per
-# zl-zpr-dev-context/docs/OIDC.md ("Credential lifetimes and
+# docs/OIDC.md ("Credential lifetimes and
 # re-authentication"): same sub, strictly
 # increasing iat, unchanged auth_time.
 #

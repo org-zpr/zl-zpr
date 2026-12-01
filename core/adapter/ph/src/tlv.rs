@@ -27,7 +27,7 @@ impl DataType {
     pub const POLICY_ID: TlvType = 1;
     pub const VERSION: TlvType = 2;
     /// Actor Authentication Address: a temporary address an actor may use
-    /// for authentication. AAA kept unused in v1 (zl-zpr-dev-context
+    /// for authentication. AAA kept unused in v1 (see
     /// docs/ZODE_LINKS.md, Design decisions, "AAA kept, unused"): never sent
     /// on a Zode link, and refused when a Zode link carries it.
     pub const AAA: TlvType = 3;

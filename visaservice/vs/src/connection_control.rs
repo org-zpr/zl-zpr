@@ -4745,7 +4745,7 @@ pub(crate) mod tests {
 
     /// Regression (one-node-oidc-test.sh): a user-only adapter presents no device
     /// blob, and the node therefore sends **no** `device.zpr.adapter.cn` claim at all
-    /// (zl-zpr-core adapter/ph/src/visa_mgmt.rs only emits the CN claim from a
+    /// (core/adapter/ph/src/visa_mgmt.rs only emits the CN claim from a
     /// self-signed blob). The connect entry point must not demand that claim; the
     /// other OIDC-only tests all go through `make_connect_request`, which always
     /// supplies a CN, so they never exercised the real wire shape.

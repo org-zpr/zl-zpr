@@ -512,6 +512,9 @@ dependencies = [
 [[package]]
 name = "build-info"
 version = "0.7.2"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "bumpalo"
