@@ -1,0 +1,35 @@
+[package]
+name = "vs-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+build-info = { path = "../build-info" }
+admin-api-types = { path = "../admin-api-types" }
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+clap_complete = { version = "4.5.57", optional = true}
+colored.workspace = true
+flate2.workspace = true
+futures-io = "0.3.31"
+reqwest = { workspace = true, features = ["json", "blocking"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url = "2.5.8"
+zpr.workspace = true
+
+[features]
+complete = ["clap_complete"]
+
+[[bin]]
+name = "vs-admin"
+path = "src/main.rs"
+
+[[bin]]
+name = "generate_completions"
+path = "src/generate_completions.rs"
+required-features = ["complete"]

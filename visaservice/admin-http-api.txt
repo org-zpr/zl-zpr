@@ -1,0 +1,606 @@
+Admin HTTP API  - Current as of 9/22/2026
+-----------------------------------------
+
+This document describes the admin HTTPS API implemented by the server and
+consumed by vs-admin. This API is under active development and changes
+frequently.
+
+Base URL
+--------
+  The default admin port for the visa service is 8182. So in a default visa
+  service setup, the base url is "https://[fd5a:5052::1]:8182".
+
+Transport
+---------
+  TLS required. The admin client uses a configured root certificate and also
+  accepts invalid certs.
+
+Content Type
+------------
+  All request and response bodies are JSON.
+
+API KEY
+-------
+  Every request requires passing the api key in the `X-API-Key` header.
+  A missing, malformed, or unknown key gets a 401 (not listed per endpoint).
+  Keys carry one of four permission levels: resolve, read, read/write, or
+  notify.
+  GET /admin/services, GET /admin/services/{name} and GET /admin/hosts/{name}
+  accept any active key except notify — a resolve key reaches exactly those
+  three endpoints. All other read endpoints require read; write endpoints
+  (POST/DELETE) require read/write, else 403.
+  A notify key reaches exactly one endpoint: POST /admin/services/{id}/changed,
+  and only for the single trusted-service id the key was bound to at mint
+  time (vsapikey create notify <owner> --service <id>). Read/write keys may
+  also call that endpoint, for any id.
+
+Notes
+-----
+  - DELETE /admin/visas and DELETE /admin/actors still return placeholder or
+    fixed data; they are marked "placeholder" below.
+  - A few fields are hardcoded or not tracked yet; see endpoint notes.
+  - All timestamps are integer seconds since the Unix epoch. Nullable
+    timestamps serialize as JSON null.
+
+
+Common Types
+------------
++-----------------+----------------------------------------------------------+
+| Type            | Shape                                                    |
++-----------------+----------------------------------------------------------+
+| ListEntry       | { "id": number }                                         |
+|                 |                                                          |
+| NamedListEntry  | { "id": string }                                         |
+|                 |                                                          |
+| ActorEntry      | { "zpr_addr": string, "cn": string | null }              |
+|                 |   zpr_addr identifies the actor; cn is a display label   |
+|                 |   that may be absent.                                    |
+|                 |                                                          |
+| PolicyBundle    | { "config_id": number, "version": string,                |
+|                 |   "format": string, "container": string }                |
+|                 |   format is e.g. "base64;zip;<compiler-version>";        |
+|                 |   container is the encoded policy container.             |
+|                 |                                                          |
+| VisaDescriptor  | { "id": number, "expires": number, "created": number,    |
+|                 |   "policy_id": string, "zpl": string,                    |
+|                 |   "direction": "forward" | "reverse",                    |
+|                 |   "requesting_node": string,                             |
+|                 |   "source_addr": string | null,                          |
+|                 |   "dest_addr": string | null,                            |
+|                 |   "source_port": number | null,                          |
+|                 |   "dest_port": number | null,                            |
+|                 |   "proto": string, "signals": string[],                  |
+|                 |   "session_key": ApiKeySet }                             |
+|                 |                                                          |
+| ApiKeySet       | { "format": "ZprKF01",                                   |
+|                 |   "ingress_key": string, "egress_key": string }          |
+|                 |   keys are base64-encoded (and encrypted) byte strings.  |
+|                 |                                                          |
+| ActorDescriptor | { "cn": string | null, "created": number,                |
+|                 |   "ident": string,                                       |
+|                 |   "node": boolean, "zpr_addr": string,                   |
+|                 |   "attrs": ApiAttribute[],                               |
+|                 |   "auth_exp": number | null,                             |
+|                 |   "node_details": NodeRecordBrief | null,                |
+|                 |   "hostname_conflicts": string[] }                       |
+|                 |   hostname_conflicts lists device.hostname values this   |
+|                 |   actor claimed that were refused (held by another actor |
+|                 |   or matching a policy service name); empty in the       |
+|                 |   normal case. Display data only.                        |
+|                 |                                                          |
+| HostDescriptor  | { "hostname": string, "zpr_addr": string,                |
+|                 |   "actor_cn": string }                                   |
+|                 |   actor_cn is the holder's display label; "" when the    |
+|                 |   actor has no CN.                                       |
+|                 |                                                          |
+| ApiAttribute    | { "key": string, "value": string[],                      |
+|                 |   "expires_at": number }                                 |
+|                 |                                                          |
+| NodeRecordBrief | { "pending_install": number,                             |
+|                 |   "last_contact": number | null,                         |
+|                 |   "visa_requests": number, "connect_requests": number,   |
+|                 |   "in_sync": boolean,                                     |
+|                 |   "approved_vreqs": number, "denied_vreqs": number,      |
+|                 |   "last_vreq": number | null,                            |
+|                 |   "adapters": string[], "links": string[],               |
+|                 |   (adapters and links are ZPR address strings)           |
+|                 |   "visas": number[], "visas_enqueued": number[],         |
+|                 |   "pending_revocation": number,                          |
+|                 |   "vss_port": number | null }                            |
+|                 |   in_sync is true while a live VSS worker exists for the |
+|                 |   node (one in its 3 s start delay or still connecting   |
+|                 |   counts). A node with a live vsapi session gets a new   |
+|                 |   worker on its next ping (~5 s), so a false that lasts  |
+|                 |   longer means the VS has no live VSS worker and cannot  |
+|                 |   push to the node's VSS (e.g. the VSS listener refuses  |
+|                 |   the connect, so each new worker exits at once). It     |
+|                 |   does not show that the node is unreachable: use        |
+|                 |   last_contact for that.                                 |
+|                 |   vss_port is the registered VSS port and stays set      |
+|                 |   after the worker exits. last_contact is the last time  |
+|                 |   the VS heard from the node in either direction: node   |
+|                 |   join, any inbound vsapi call (incl. the 5 s node       |
+|                 |   ping), or a successful outbound VSS ping.              |
+|                 |                                                          |
+| ServiceDesc     | { "service_name": string, "actor_cn": string,            |
+|                 |   "zpr_addr": string, "dock_zpr_addr": string,           |
+|                 |   "service_kind": string, "service_endpoints": string }  |
+|                 |   service_endpoints is a comma-separated list of         |
+|                 |   "PROTO/port" or "PROTO/lo-hi" entries (e.g.             |
+|                 |   "TCP/80,UDP/53"); unknown protocols render as          |
+|                 |   "PROTO_<n>". Both fields are "" if the service is not  |
+|                 |   found in the current policy.                           |
+|                 |                                                          |
+| NetworkDetails  | { "network": NodeConnection[] }                          |
+|                 |                                                          |
+| NodeConnection  | { "node_a_addr": string, "node_b_addr": string,          |
+|                 |   "ctype": "UP" | "DOWN" | "INVALID",                     |
+|                 |   "node_a_substrate": string,                            |
+|                 |   "node_b_substrate": string, "link_id": string,         |
+|                 |   "link_attrs": ApiAttribute[], "link_cost": number }    |
+|                 |   addrs are ZPR (IPv6) addresses; node_a_substrate and    |
+|                 |   node_b_substrate are stringified NetAddrs              |
+|                 |   ("host:port"), the substrate address of each end of the |
+|                 |   link. IPv6 hosts are bracketed, for example            |
+|                 |   "[fd5a:5052::1]:5000". link_id, link_attrs and         |
+|                 |   link_cost come from the policy's link description.     |
+|                 |                                                          |
+| Revokes         | { "id": string, "revoked": number[] }                    |
+|                 |                                                          |
+| AuthRevokeDesc  | { "ty": string, "cn": string }                           |
+|                 |                                                          |
+| Stats           | { "stats": { string: string } }                          |
+|                 |   a map of stat name to value (values are stringified).  |
+|                 |                                                          |
+| DenyRecord      | { "source_addr": string, "dest_addr": string,            |
+|                 |   "protocol": number, "dest_port": number,               |
+|                 |   "icmp_type": number | null,                           |
+|                 |   "count": number, "last_deny_ms": number,               |
+|                 |   "deny_code": string }                                  |
+|                 |   protocol is the raw IANA IP protocol number (6=TCP,    |
+|                 |   17=UDP, 1=ICMP, 58=IPV6_ICMP). last_deny_ms is epoch   |
+|                 |   MILLISECONDS. deny_code is one of NoReason, NoMatch,   |
+|                 |   Denied, SourceNotFound, DestNotFound, SourceAuthError, |
+|                 |   DestAuthError, QuotaExceeded, NoRoute.                 |
++-----------------+----------------------------------------------------------+
+
+  Type name notes:
+    - ServiceDesc corresponds to ServiceDescriptor.
+    - AuthRevokeDesc corresponds to AuthRevokeDescriptor.
+
+
+Endpoints
+---------
+GET /admin/actors
+-----------------
+  Summary
+    Returns a list of connected actors: ZPR address plus optional CN.
+  Query
+    role: node | adapter (optional; invalid value => 400)
+  Request
+    (none)
+  Response
+    200: ActorEntry[]
+    400: invalid role query value
+    403: permission denied (empty list)
+    500: empty list
+
+GET /admin/actors/{zpr_addr}
+----------------------------
+  Summary
+    Returns details for the actor at the given ZPR address.
+  Request
+    (none)
+  Response
+    200: ActorDescriptor
+    400: malformed ZPR address
+    403: permission denied
+    404: not found
+    500: server error
+  Notes
+    created is currently 0 (actor create time not tracked yet).
+    node_details is populated for node actors and null for adapters.
+    cn is null for actors without a CN (e.g. an OIDC-only connect).
+    hostname_conflicts lists the actor's refused device.hostname claims
+    (first-claim-wins; see GET /admin/hosts/{name}). Empty in the normal case.
+
+DELETE /admin/actors/{zpr_addr}
+-------------------------------
+  Summary
+    Kicks the actor's live session (its credential is untouched;
+    credential revocation is /admin/authrevoke). Placeholder: the
+    address is validated but the response is fixed.
+  Request
+    (none)
+  Response
+    200: Revokes
+    400: malformed ZPR address
+    403: permission denied
+    404: not found
+
+GET /admin/actors/{zpr_addr}/visas
+----------------------------------
+  Summary
+    Returns the IDs of all visas whose five-tuple has this actor's ZPR
+    address as either the source or destination.
+  Request
+    (none)
+  Response
+    200: ListEntry[]
+    400: malformed ZPR address (empty list)
+    403: permission denied (empty list)
+    404: actor not found (empty list)
+    500: server error (empty list)
+  Notes
+    Currently scans every visa (O(n)); an index is pending a visa_mgr
+    rework. No pagination support yet.
+
+GET /admin/nodes/{zpr_addr}/visas
+---------------------------------
+  Summary
+    Returns the IDs of the visas currently installed on the given node.
+  Request
+    (none)
+  Response
+    200: ListEntry[]
+    400: malformed ZPR address, or actor is not a node (empty list)
+    403: permission denied (empty list)
+    404: actor not found (empty list)
+    500: server error (empty list)
+  Notes
+    {zpr_addr} must resolve to a node actor; non-node actors return 400.
+
+GET /admin/services
+-------------------
+  Summary
+    Returns a list of service names.
+  Request
+    (none)
+  Response
+    200: NamedListEntry[]
+    403: permission denied (empty list)
+    500: empty list
+
+GET /admin/services/{name}
+--------------------------
+  Summary
+    Returns details for a specific service by name.
+  Request
+    (none)
+  Response
+    200: ServiceDescriptor
+    403: permission denied
+    404: not found
+    500: server error
+  Notes
+    Note that passed {name} must be url path encoded.
+    service_kind and service_endpoints are sourced from the current policy
+    (both "" if the service is not present in it).
+
+DELETE /admin/services/{id}/cache
+---------------------------------
+  Summary
+    Refreshes a trusted service's attribute data and reconciles the system against
+    it. Use after the service's external data (e.g. its attribute file) changed.
+  Request
+    (none)
+  Response
+    202: accepted (reload succeeded, reconciliation queued)
+    403: permission denied (read-only key)
+    404: no such trusted service
+    500: reload failed (e.g. the attribute file is missing or unparseable), or
+         the revocation obligation could not be recorded
+  Notes
+    The reload is synchronous, so a 202 means the new data is live. A durable
+    revocation obligation is recorded before the reload; the reconciliation that
+    satisfies it is asynchronous and retried until it completes: the actors behind live visas are
+    refreshed from the service and their visas re-checked against current policy,
+    with visas no longer allowed queued for revocation. Its outcome is logged, not
+    returned.
+    Actors with no live visa are not touched here -- they refresh on their next
+    visa request.
+    Note that passed {id} must be url path encoded.
+
+POST /admin/services/{id}/changed
+---------------------------------
+  Summary
+    A trusted (attribute) service notifies the VS that its data changed
+    (zipline#79). Rides the same flush -> revision -> reconcile -> revoke
+    path as DELETE /admin/services/{id}/cache.
+  Request
+    {}                                        everything changed
+    { "identities": [ { "<zpr key>": "<value>" }, ... ] }
+                                              only the actors carrying a
+                                              listed identity pair changed
+  Response
+    202: accepted (reconciliation queued)
+    400: malformed body (non-JSON, unknown fields, an empty identity
+         object, or an explicit null identities field)
+    403: permission denied (key without notify rights, or a notify key bound
+         to a different service id)
+    404: no such trusted service
+    500: reload failed, actor listing failed, or the revocation obligation
+         could not be recorded
+  Notes
+    Requires a notify or readwrite key. A notify key is bound to exactly one
+    service id at mint time and gets 403 for any other id — checked BEFORE
+    the existence check, so a bound key cannot probe which ids exist. A
+    readwrite key may notify any id and sees the 404 for an unknown one.
+    Body {} is equivalent to DELETE /admin/services/{id}/cache: the service
+    is reloaded synchronously and the asynchronous reconciliation is queued
+    (actors behind live visas refreshed, their visas re-checked).
+    A targeted body does NOT reload the service (a service pushing a
+    notification is assumed to vend current data). Instead, for every
+    connected actor whose stored attributes contain a listed key=value pair
+    exactly, the actor's recorded revision for this source is forgotten, so
+    the queued reconciliation re-queries exactly those actors. Actors with no
+    live visa refresh lazily on their next visa request.
+    Note that passed {id} must be url path encoded.
+
+GET /admin/hosts/{name}
+-----------------------
+  Summary
+    Resolves a claimed hostname to the actor holding it (zipline#54).
+  Request
+    (none)
+  Response
+    200: HostDescriptor
+    403: permission denied
+    404: no such hostname (unclaimed, or never claimable)
+    500: server error
+  Notes
+    Accepts any active key, including a resolve key — this endpoint sits on
+    the resolve surface with the two service-resolution endpoints. A resolve
+    key reaches exactly those three; in particular it cannot read actors, so
+    resolving grants no actor visibility beyond the one name asked for. There
+    is deliberately no GET /admin/hosts listing.
+    Names enter the index via the device.hostname attribute claim
+    (first-claim-wins per value; policy service names always win). The claim
+    side stores the caller's value without transformation, and this lookup
+    queries the same way — no mangling on either side — so the name must be
+    spelled exactly as claimed: a single lowercase DNS label. An invalid label
+    is simply never in the index and reports the same 404 as an unclaimed one.
+    Refused claims are visible on the losing actor's ActorDescriptor
+    hostname_conflicts field (read-gated).
+    Note that passed {name} must be url path encoded.
+
+GET /admin/visas
+----------------
+  Summary
+    Returns a list of all visa IDs (u64).
+  Request
+    (none)
+  Response
+    200: ListEntry[]
+    403: permission denied (empty list)
+    500: empty list
+  Notes
+    No pagination support yet.
+
+GET /admin/visas/{id}
+---------------------
+  Summary
+    Returns details for a specific visa.
+  Request
+    (none)
+  Response
+    200: VisaDescriptor
+    403: permission denied
+    404: not found
+    500: server error
+  Notes
+    expires and created are seconds since epoch.
+    policy_id is the policy version the visa was issued under.
+    proto is derived from the visa (TCP, UDP, ICMP, or N/A).
+    For UDP/TCP, source_port/dest_port are ports; for ICMP they carry the
+    ICMP type/code. All of source_addr, dest_addr, and the ports are null
+    when the visa has no dock_pep.
+
+GET /admin/visas/denies
+-----------------------
+  Summary
+    Returns the recent visa denies, most recently denied first. Denies are
+    collapsed on (source_addr, dest_addr, protocol, dest_port, icmp_type,
+    deny_code), so a repeat of the same traffic bumps count rather than adding
+    a row.
+  Query
+    since: number (optional; epoch MILLISECONDS, inclusive)
+    limit: number (optional; max entries returned)
+  Request
+    (none)
+  Response
+    200: DenyRecord[]
+    400: malformed query value (non-numeric or negative since/limit)
+    403: permission denied (empty list)
+  Notes
+    last_deny_ms and since are epoch MILLISECONDS, unlike the seconds used by
+    every other endpoint in this API.
+    since is inclusive: an entry is returned when last_deny_ms >= since.
+    The window holds at most DENY_LOG_SIZE (500) entries; recording a new key
+    beyond that drops the least recently denied one. A repeat of an existing key
+    moves it back to the newest end, so it survives eviction.
+    The window is in memory only and starts empty after a visa service restart.
+    Entries are ordered by deny recency, not by last_deny_ms. A system clock
+    change can therefore leave timestamps out of order in the returned list.
+    Per protocol: for TCP/UDP, dest_port is the destination port and icmp_type
+    is null. For ICMP (protocol 1) and ICMPv6 (protocol 58), dest_port is the
+    ICMP code and icmp_type is the ICMP type; the visa request's five-tuple
+    carries them in dest_port and source_port. icmp_type is always present,
+    as null when it does not apply (or for a malformed ICMP type above 255).
+    The TCP/UDP source port is not part of the key and is not reported: it is
+    usually ephemeral, and keying on it would flood the window.
+    Only actual visa denials are recorded; internal errors and request timeouts
+    are not.
+
+DELETE /admin/visas/{id}
+------------------------
+  Summary
+    Revokes a visa. Placeholder: returns a fixed response.
+  Request
+    (none)
+  Response
+    200: Revokes
+
+GET /admin/network
+------------------
+  Summary
+    Returns the links the current policy declares between nodes, each marked
+    with whether it is actually up.
+  Request
+    (none)
+  Response
+    200: NetworkDetails
+    403: permission denied
+    500: server error
+  Notes
+    Links are deduplicated by normalized node pair, so each link appears
+    exactly once; node_a_addr is whichever endpoint policy iteration
+    reached first.
+    ctype is UP if a connected node reports the link, DOWN if the policy
+    declares it but no node reports it, and INVALID otherwise.
+    INVALID entries carry no substrate addresses, link_id, or link_cost.
+
+GET /admin/stats
+----------------
+  Summary
+    Returns service statistics as a map of stat name to value.
+  Request
+    (none)
+  Response
+    200: Stats
+    403: permission denied
+  Notes
+    Always includes "uptime" (seconds since service start). Remaining
+    entries are the service counters, keyed by counter name. All values
+    are stringified.
+
+GET /admin/policies
+-------------------
+  Summary
+    Returns the current policy id. Currently there is only one policy (id 0).
+  Request
+    (none)
+  Response
+    200: ListEntry (single object, not an array)
+    403: permission denied
+
+GET /admin/policies/{id}
+------------------------
+  Summary
+    Returns the policy bundle for the given id.
+  Request
+    (none)
+  Response
+    200: PolicyBundle
+    403: permission denied
+    404: not found (any id other than 0)
+    500: server error
+
+GET /admin/policies/curr
+------------------------
+  Summary
+    Returns the current policy bundle (equivalent to id 0).
+  Request
+    (none)
+  Response
+    200: PolicyBundle
+    403: permission denied
+    500: server error
+  Notes
+    May be renamed to "current".
+
+POST /admin/policies
+--------------------
+  Summary
+    Installs a policy bundle and makes it the current policy. Records a durable
+    revocation obligation before the policy is committed and starts the
+    reconciler, which applies the policy to nodes and links and re-checks every
+    live visa (asynchronously; retried until it completes). A failure to record
+    the obligation fails the install (500).
+  Request
+    Body: PolicyBundle (config_id is ignored; the new policy is always id 0)
+  Response
+    200: ListEntry (id of installed policy, always 0)
+    400: bundle container could not be decoded
+    403: permission denied (write permission required)
+    500: policy update failed
+
+GET /admin/authrevoke
+---------------------
+  Summary
+    Lists the bootstrap-key denylist (zipline#136): the ids of every
+    revoked-credential entry, ascending. Resolve an id to its descriptor
+    with GET /admin/authrevoke/{id}.
+  Request
+    (none)
+  Response
+    200: ListEntry[]
+    403: permission denied (read permission required)
+
+GET /admin/authrevoke/{id}
+--------------------------
+  Summary
+    Returns the descriptor behind one denylist entry.
+  Request
+    (none)
+  Response
+    200: AuthRevokeDescriptor ({ "ty": "bootstrap", "cn": string })
+    400: non-numeric id
+    403: permission denied
+    404: no such entry
+
+POST /admin/authrevoke/{cn}
+---------------------------
+  Summary
+    Revokes a bootstrap authentication root (zipline#136): the CN named in
+    the path. The CN is recorded on a persisted denylist and every connected
+    actor the key admitted is revoked immediately through the revoke
+    pipeline -- no policy install and no reauth_deadline wait. Nodes admitted
+    under the CN are disconnected together with their docked adapters;
+    adapters are revoked on their docking node and removed on the positive
+    ack. A revocation the node did not ack is retried by the periodic sweep;
+    the response lists only what was revoked now.
+
+    The denylist is consulted on the connect and SS-renewal paths, so a
+    re-connect presenting the revoked key is refused even while a stale
+    policy still carries it. Unlike admin actor disconnects (which clear on
+    the next policy install), denylist entries deliberately PERSIST across
+    policy installs -- a compromised key is not un-compromised by an
+    install -- until explicitly removed (DELETE /admin/authrevoke/{id}) or
+    the list is cleared (POST /admin/authrevoke/clear).
+  Request
+    Body: AuthRevokeDesc -- { "ty": "bootstrap", "cn": string }. ty must be
+    "bootstrap" (the only revocable credential type here; OIDC roots are
+    revoked at the provider) and cn must equal the path CN.
+  Response
+    200: AuthRevokeResult -- { "id": number, "ty": "bootstrap",
+         "cn": string, "revoked": [zpr_addr, ...] }
+    400: malformed body, ty != "bootstrap", or body/path cn mismatch
+    403: permission denied (write permission required)
+  Notes
+    Adding an already-denylisted CN is idempotent: the existing entry id is
+    returned and enforcement re-runs (which retries deferred revocations).
+
+POST /admin/authrevoke/clear
+----------------------------
+  Summary
+    Empties the denylist. Every revoked bootstrap key becomes connectable
+    again wherever policy still carries it.
+  Request
+    (none)
+  Response
+    200: ListEntry[] (the removed entry ids)
+    403: permission denied (write permission required)
+
+DELETE /admin/authrevoke/{id}
+-----------------------------
+  Summary
+    Removes one denylist entry -- the explicit un-revocation. The entry's
+    key becomes connectable again wherever policy still carries it.
+  Request
+    (none)
+  Response
+    200: ListEntry (the removed id)
+    400: non-numeric id
+    403: permission denied (write permission required)
+    404: no such entry

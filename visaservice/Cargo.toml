@@ -1,0 +1,32 @@
+# zpr-visaservice
+[workspace]
+resolver = "3"
+members = ["vs", "libeval", "zpt", "vs-admin", "admin-api-types", "build-info", "zpr-attr-server"]
+
+[workspace.package]
+version = "0.22.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.98.1"
+
+[workspace.dependencies]
+base64 = "0.22.1"
+bytes = "1.10.1"
+capnp = { version = "0.27.3", features = ["sync_reader"] }
+capnp-rpc = "0.27.3"
+chrono = "0.4.42"
+clap = { version = "4.5.50", features = ["derive"] }
+colored = "3.0.0"
+flate2 = "1.0.34"
+openssl = "0.10.80"
+rand = "0.9.2"
+reqwest = "0.13.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+serde_with = { version = "3.18.0", default-features = false, features = ["std", "macros", "base64", "chrono"] }
+thiserror = "2.0.18"
+tracing = "0.1.41"
+tracing-subscriber = "0.3.20"
+zpr = { git = "https://github.com/org-zpr/zl-zpr-common.git", tag = "zl-v0.32.0", features = ["vsapi", "policy"]}
+
+
