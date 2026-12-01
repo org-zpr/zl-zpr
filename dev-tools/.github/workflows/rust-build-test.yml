@@ -99,6 +99,13 @@ jobs:
       timeout-minutes: 5
       run: ${{ inputs.setup }}
 
+    - name: Refresh apt index [Linux]
+      # The runner image can ship a stale apt index, so installs fail with
+      # 404 Not Found for a superseded package version. Refresh it once.
+      if: ${{ (inputs.needs-libpcap || inputs.needs-capnp) && runner.os == 'Linux' }}
+      timeout-minutes: 5
+      run: sudo apt-get update
+
     - name: Install libpcap-dev
       if: ${{ inputs.needs-libpcap && runner.os == 'Linux' }}
       timeout-minutes: 5
