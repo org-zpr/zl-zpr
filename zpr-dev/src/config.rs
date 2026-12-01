@@ -1,125 +1,46 @@
 //! The workspace manifest (`workspace.yaml`) and the path resolution rules for
-//! locating the workspace and the context checkout. See spec §3.
+//! locating the workspace and the context checkout. `build` reads the manifest
+//! to learn which repositories exist and their default branches (spec-003
+//! §2.1).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
-/// Directory name of the context checkout inside the workspace (spec §3.3).
+/// Directory name of the context checkout inside the workspace.
 pub const CONTEXT_DIR_NAME: &str = "zl-zpr-dev-context";
 
-/// The manifest's file name inside the context checkout (spec §3.1).
+/// The manifest's file name inside the context checkout.
 pub const MANIFEST_FILE: &str = "workspace.yaml";
 
-/// The only manifest version this tool understands (spec §3.1).
+/// The only manifest version this tool understands.
 const SUPPORTED_VERSION: u32 = 1;
 
-/// `workspace.yaml` in full. Unknown keys are ignored on purpose — no
-/// `deny_unknown_fields` anywhere — so the manifest can grow ahead of the tool.
+/// The parts of `workspace.yaml` that `build` reads. Unknown keys are ignored
+/// on purpose — no `deny_unknown_fields` anywhere — so the manifest's other
+/// sections (URLs, context file names, agent settings) parse without being
+/// modelled here.
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub version: u32,
-    // Parsed so the manifest round-trips and unknown-key tolerance is tested;
-    // nothing in v0.1 acts on the workspace name (spec §3.1).
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub workspace: WorkspaceMeta,
     #[serde(default)]
     pub repositories: Vec<Repo>,
-    #[serde(default)]
-    pub documentation: Documentation,
-    #[serde(default)]
-    pub agent: AgentConfig,
 }
 
-/// Informational only; nothing in v0.1 acts on it.
-#[derive(Debug, Default, Deserialize)]
-pub struct WorkspaceMeta {
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub name: Option<String>,
-}
-
-/// One repository to clone into the workspace.
+/// One repository in the workspace.
 #[derive(Debug, Deserialize)]
 pub struct Repo {
     pub name: String,
-    pub url: String,
     #[serde(default = "default_branch")]
     pub default_branch: String,
-    #[serde(default)]
-    pub context: RepoContext,
-}
-
-/// Per-repository context file names.
-#[derive(Debug, Deserialize)]
-pub struct RepoContext {
-    /// Hand-written, repository-specific context, merged in when present.
-    #[serde(default = "default_local_context")]
-    pub local: String,
-    /// The file `zpr-dev` generates and owns.
-    #[serde(default = "default_generated_context")]
-    pub generated: String,
-}
-
-/// Where the shared documentation tree lives inside the context checkout.
-#[derive(Debug, Deserialize)]
-pub struct Documentation {
-    #[serde(default = "default_documentation_root")]
-    pub root: String,
-}
-
-/// Agent-specific settings. Parsed and validated for existence in v0.1 only.
-#[derive(Debug, Default, Deserialize)]
-pub struct AgentConfig {
-    #[serde(default)]
-    pub hermes: Option<HermesConfig>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct HermesConfig {
-    #[serde(default)]
-    pub shared_skills: Option<String>,
 }
 
 fn default_branch() -> String {
     "main".to_string()
 }
 
-fn default_local_context() -> String {
-    "AGENTS.repo.md".to_string()
-}
-
-fn default_generated_context() -> String {
-    "AGENTS.md".to_string()
-}
-
-fn default_documentation_root() -> String {
-    "docs".to_string()
-}
-
-// `Default` impls exist so an omitted block still gets the field defaults above;
-// serde's `#[serde(default)]` on the containing field needs them.
-impl Default for RepoContext {
-    fn default() -> Self {
-        Self {
-            local: default_local_context(),
-            generated: default_generated_context(),
-        }
-    }
-}
-
-impl Default for Documentation {
-    fn default() -> Self {
-        Self {
-            root: default_documentation_root(),
-        }
-    }
-}
-
-/// Reads and validates the manifest at `path`. The structural checks live here
-/// so `validate` and every other command share one code path (spec §7).
+/// Reads and validates the manifest at `path`.
 pub fn load(path: &Path) -> Result<Manifest> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("cannot read manifest {}: {e}", path.display()))?;
@@ -198,11 +119,7 @@ repositories:
     #[test]
     fn minimal_repo_entry_gets_defaults() {
         let manifest = parse(MINIMAL).unwrap();
-        let repo = &manifest.repositories[0];
-        assert_eq!(repo.default_branch, "main");
-        assert_eq!(repo.context.local, "AGENTS.repo.md");
-        assert_eq!(repo.context.generated, "AGENTS.md");
-        assert_eq!(manifest.documentation.root, "docs");
+        assert_eq!(manifest.repositories[0].default_branch, "main");
     }
 
     #[test]
@@ -265,8 +182,7 @@ repositories:
         );
     }
 
-    /// The real manifest at the repository root must parse and match spec §3.2
-    /// plus the later `zl-zpr-coredns` addition: eleven repositories, every fork
+    /// The real manifest at the repository root must parse: eleven repositories, every fork
     /// pinned explicitly to `zipline`. In the zipline forks `main` is a
     /// read-only mirror of upstream, so a repository that fell back to the
     /// `main` serde default would check out the wrong branch — this asserts

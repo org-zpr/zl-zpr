@@ -7,9 +7,11 @@ written before implementation. It is kept for the rationale behind the
 configuration decisions in §2; its command surface, examples, and open
 questions are not a description of the shipped tool.
 
-For the tool as built, read [`spec-001-zpr-dev.md`](spec-001-zpr-dev.md). Where
-the two disagree, spec-001 governs. For how the workspace behaves today, read
-the repository `README.md`.
+The multi-checkout commands this document designs (`setup`, `update`,
+`status`, `sync`, `validate`, `agent`) have been removed: the workspace is now
+one repository. The one command `zpr-dev` still has is specified in
+[`spec-003-build.md`](spec-003-build.md); where the two disagree, spec-003
+governs.
 
 ## 1. Purpose
 

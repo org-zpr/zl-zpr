@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result};
 
 use super::PinDrift;
 
-/// Severity of one gate finding, in `zpr-dev validate` report style
+/// Severity of one gate finding, in `[OK]`/`[WARN]`/`[ERROR]` report style
 /// (spec-003 §4): only errors decide the exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {

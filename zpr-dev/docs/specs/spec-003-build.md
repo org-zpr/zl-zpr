@@ -3,7 +3,7 @@
 Status: implemented (B1–B6, umbrella `org-zpr/zl-zipline#57`, complete
 2026-09-21); the netns container fallback followed (`zipline#90`)
 Date: 2026-09-17
-Parent spec: `spec-001-zpr-dev.md`
+Parent spec: `spec-000-parent.md`
 Design rationale: §10
 
 `zpr-dev build` builds the whole ZPR binary set — `vs`, `vs-admin`, `vsapikey`,
@@ -99,7 +99,7 @@ allow_pin_drift:              # optional; each entry MUST carry a reason
   derives `zpr-set-X` — slightly clunky, harmless, and collision-free with
   the original; the `zpr-set-` prefix gets no special handling.
 - Unknown keys are ignored, matching `workspace.yaml`'s tolerance
-  (spec-001 §3.1: no `deny_unknown_fields` anywhere), so the schema can grow
+  (no `deny_unknown_fields` anywhere), so the schema can grow
   ahead of the tool. This is also what makes the emitted manifest (§3) valid
   input: its `resolved:` block is an unknown key by design.
 - An `allow_pin_drift` entry without a non-empty `reason` is an error naming
@@ -142,7 +142,7 @@ checkout:
   `origin/<default_branch>` from `workspace.yaml` is resolved instead —
   `zipline` for the forks, `main` for `zl-zpr-coredns`.
 - **No fetch, ever.** Resolution runs against whatever the local checkout
-  already has; `zpr-dev` treats a fetch as a mutation (spec-001 §5.1), and
+  already has; `zpr-dev` treats a fetch as a mutation, and
   `--dry-run` must not perform one. A tag pushed but never fetched therefore
   fails as an unknown ref; an opt-in `--fetch` is recorded in §10.5,
   not part of this spec.
@@ -241,8 +241,8 @@ Normative behavior:
 
 Gates run **before compilation**, against the worktrees (or, until B3, the
 live checkouts). A set whose pins disagree must fail in seconds, not after
-fifteen minutes of cargo. Findings accumulate and print together in the style
-of `zpr-dev validate` (`[OK]` / `[WARN]` / `[ERROR]` lines); any surviving
+fifteen minutes of cargo. Findings accumulate and print together as
+`[OK]` / `[WARN]` / `[ERROR]` lines; any surviving
 error exits 1.
 
 ### 4.1 Gate 1 — shared-dep agreement (error)
@@ -484,7 +484,7 @@ untouched: deliberately retained worktrees remain until something —
 ### 7.1 Global options and exit codes
 
 Global `--workspace`, `--context`, `--verbose`, `--quiet`, `--dry-run` and the
-exit codes are inherited from spec-001 §5.1 and §6.4 unchanged: `0` success or
+exit codes are: `0` success or
 warnings, `1` gate/build/test failure, `2` command or configuration error.
 `--manifest` together with `--tip` is a usage error (exit 2), enforced by the
 argument parser. Flags whose stages have not landed (`--test`, `--repo`,
@@ -497,8 +497,7 @@ rather than pretending.
 Prints the resolved shas, the planned build order, the planned tier list with
 prerequisite probe results, and the target `dist/` path — and creates
 nothing. No worktree, no directory, no log file, and **no `git fetch`**:
-`zpr-dev`'s existing rule that a fetch is already a mutation applies
-(spec-001 §5.1). Probes that are themselves read-only (`unshare -nr true`,
+`zpr-dev`'s rule that a fetch is already a mutation applies. Probes that are themselves read-only (`unshare -nr true`,
 `docker` on `PATH`) may run; anything else is reported as "would probe".
 Final output is a one-screen summary in the existing `zpr-dev` style.
 
@@ -514,7 +513,7 @@ nothing; the build directory still exists afterwards (zipline#71).
   `allow_pin_drift` entry without a `reason` is rejected; default-manifest
   selection picks the newest name and errors clearly on an absent or empty
   `build-sets/`.
-- **Ref-resolution tests** against the `Fixture` of spec-001 §8.1, extended
+- **Ref-resolution tests** against the integration-test `Fixture`, extended
   with tags and branches: a tag, a branch, a short sha and a full sha resolve
   to the same 40-character sha; an unknown ref errors naming repository and
   ref; `--tip` resolves `origin/<default_branch>` and ignores manifest
@@ -533,8 +532,8 @@ nothing; the build directory still exists afterwards (zipline#71).
 ## 9. Dependencies
 
 B1 adds no crates. `toml` (reading pins out of `Cargo.toml`, gate 1) arrives
-with B2, and `sha2` (binary digests) with B3 — each recorded in spec-001 §6.1
-when it lands, so the manifest and the spec never disagree. No
+with B2, and `sha2` (binary digests) with B3 — each recorded in
+`Cargo.toml` with the reason it is there. No
 `cargo-metadata`, no `git2`, no async runtime.
 
 ---

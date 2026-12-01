@@ -238,7 +238,7 @@ fn resolve_one(workspace: &Path, name: &str, reference: &str) -> Result<Resolved
     let dir = workspace.join(name);
     if !dir.is_dir() {
         bail!(
-            "repository {name} is not checked out at {} (run: zpr-dev setup)",
+            "repository {name} is not checked out at {} (clone it there first)",
             dir.display()
         );
     }
@@ -697,7 +697,7 @@ fn run_clean(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCod
 
 /// The `build --gates-only` path (spec-003 §4, stage B2): runs the three
 /// compatibility gates against the live checkouts and prints one
-/// `zpr-dev validate`-style report. Read-only by construction: it parses
+/// `[OK]`/`[WARN]`/`[ERROR]` report. Read-only by construction: it parses
 /// manifests and lists tags, and never fetches or builds. The real build path
 /// runs the same suite against its worktrees instead (spec-003 §4).
 fn run_gates(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode> {
@@ -1051,7 +1051,7 @@ fn collect_gate_findings(
     })
 }
 
-/// Prints the findings in `zpr-dev validate` style (spec-003 §4) and returns
+/// Prints the findings as `[OK]`/`[WARN]`/`[ERROR]` lines (spec-003 §4) and returns
 /// the error count, which decides the exit code.
 fn print_findings(quiet: bool, set_name: &str, findings: &[gates::Finding]) -> usize {
     let mut errors = 0usize;
@@ -2154,8 +2154,8 @@ fn host_stamps() -> BTreeMap<String, String> {
 
 /// Writes `dist/zpr-set-<name>-linux-<arch>.tar.gz` holding everything in
 /// `dist/` except the tarball itself (the emitted manifest is deliberately
-/// inside). Shells out to `tar`, consistent with how git is invoked (spec-001
-/// §6.1: no new crates beyond `toml` and `sha2`).
+/// inside). Shells out to `tar`, consistent with how git is invoked (no
+/// archive crate; see the dependency notes in `Cargo.toml`).
 fn write_tarball(dist: &Path, name: &str, quiet: bool) -> Result<()> {
     let arch = std::env::consts::ARCH;
     let tarball = format!("zpr-set-{name}-linux-{arch}.tar.gz");
@@ -2248,8 +2248,8 @@ fn pins_for_manifest(pins: &[gates::PinOccurrence], workspace: &Path) -> Vec<Pin
 
 /// The current time as `YYYY-MM-DDTHH:MM:SSZ`, from the system clock and the
 /// proleptic-Gregorian conversion of Howard Hinnant's `civil_from_days` —
-/// spelled out here because spec-001 §6.1 keeps the dependency set free of a
-/// date crate for the sake of one timestamp.
+/// spelled out here to keep the dependency set free of a date crate for the
+/// sake of one timestamp.
 fn utc_now() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

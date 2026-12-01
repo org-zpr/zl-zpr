@@ -1,4 +1,4 @@
-//! Fixture harness for the integration tests (spec §8.1).
+//! Fixture harness for the integration tests.
 //!
 //! Every fixture is a self-contained workspace in a `tempfile::TempDir`: bare
 //! origin repositories addressed by `file://` URL, and a context checkout cloned
@@ -9,27 +9,24 @@
 //! <tmp>/origins/zl-zpr-core.git           bare, seeded with a README
 //! <tmp>/origins/zl-zpr-common.git         bare, seeded with a README
 //! <tmp>/workspace/zl-zpr-dev-context/     cloned checkout (has an upstream)
-//! <tmp>/workspace/<name>/                 only after `clone_repos` or `setup`
-//! <tmp>/home/                             $HOME for the binary, so the Hermes
-//!                                         cases can never reach the developer's
-//!                                         own ~/.hermes/config.yaml
+//! <tmp>/workspace/<name>/                 only after `clone_repos`
+//! <tmp>/home/                             $HOME for the binary, so a run can
+//!                                         never reach the developer's own files
 //! ```
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
 
 use tempfile::TempDir;
 
-/// Directory name of the context checkout inside the workspace (spec §3.3).
+/// Directory name of the context checkout inside the workspace.
 pub const CONTEXT: &str = "zl-zpr-dev-context";
 
 /// The source repositories every fixture provides.
 pub const REPOS: [&str; 2] = ["zl-zpr-core", "zl-zpr-common"];
 
-/// The fixture's shared context body. The documentation reference is what
-/// Step 5's rewriting turns into an absolute path.
+/// The fixture's shared context body, with one documentation reference.
 const AGENTS_BODY: &str = "\
 Shared ZPR conventions for the fixture workspace.
 
@@ -45,7 +42,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// Builds a command whose Git behavior is independent of the developer's
 /// machine: no global or system configuration, a fixed identity, and no
 /// credential prompts. Set per child process, so nothing mutates this
-/// process's environment (see the Step 3 notes on `std::env::set_var`).
+/// process's environment (`std::env::set_var` is unsound while tests run in parallel).
 fn sanitized(program: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -96,18 +93,16 @@ pub struct Fixture {
     pub workspace: PathBuf,
     /// `<workspace>/zl-zpr-dev-context`, where the binary resolves it by default.
     pub context: PathBuf,
-    /// Passed to the binary as `$HOME` (spec-002 §7.2), so a command that reads
-    /// another program's configuration reads a fixture instead of the
-    /// developer's own.
+    /// Passed to the binary as `$HOME`, so nothing a run reads or writes under
+    /// `$HOME` is the developer's own.
     pub home: PathBuf,
     origins: PathBuf,
 }
 
 impl Fixture {
-    /// Assembles the §8.1 fixture: three seeded bare origins and a context
-    /// checkout cloned from its own origin, so `update` has an upstream to
-    /// fast-forward onto. The source repositories are *not* cloned — call
-    /// [`Fixture::clone_repos`] for that, or let `setup` do it.
+    /// Assembles the fixture: three seeded bare origins and a context checkout
+    /// cloned from its own origin. The source repositories are *not* cloned —
+    /// call [`Fixture::clone_repos`] for that.
     pub fn new() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         // Canonicalized so the `file://` URLs and any path assertions match the
@@ -149,8 +144,7 @@ impl Fixture {
         fixture
     }
 
-    /// The `file://` URL of a fixture origin, usable as a manifest URL or as
-    /// `setup --context-url`.
+    /// The `file://` URL of a fixture origin, usable as a manifest URL.
     pub fn origin_url(&self, name: &str) -> String {
         format!(
             "file://{}",
@@ -158,8 +152,7 @@ impl Fixture {
         )
     }
 
-    /// The fixture's `workspace.yaml`. Deliberately minimal: no `agent` block,
-    /// so tests that care about `agent.hermes.shared_skills` add one themselves.
+    /// The fixture's `workspace.yaml`.
     fn manifest(&self) -> String {
         let mut yaml = String::from("version: 1\nworkspace:\n  name: fixture\nrepositories:\n");
         for name in REPOS {
@@ -182,8 +175,8 @@ impl Fixture {
 
     /// Adds one commit containing `files` to `name`'s origin, through a
     /// throwaway clone — the only way to move a bare repository forward without
-    /// reimplementing git. The push lives here in the fixture; no command in
-    /// `zpr-dev` ever pushes (spec §11).
+    /// reimplementing git. The push lives here in the fixture; `zpr-dev` never
+    /// pushes.
     fn push_to_origin(&self, name: &str, files: &[(&str, &str)]) {
         let scratch = self.root.join(format!(
             "scratch-{name}-{}",
@@ -202,15 +195,7 @@ impl Fixture {
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
-    /// Advances `name`'s origin by one commit, leaving any existing checkout of
-    /// it one commit behind.
-    pub fn commit_to_origin(&self, name: &str) {
-        let file = format!("upstream-{}.md", COUNTER.fetch_add(1, Ordering::Relaxed));
-        self.push_to_origin(name, &[(&file, "added upstream\n")]);
-    }
-
-    /// Clones every source repository into the workspace, for tests that need
-    /// checkouts present without going through `setup`.
+    /// Clones every source repository into the workspace.
     pub fn clone_repos(&self) {
         for name in REPOS {
             git(&self.workspace, &["clone", &self.origin_url(name), name]);
@@ -283,64 +268,4 @@ impl Fixture {
     pub fn exists(&self, rel: &str) -> bool {
         self.workspace.join(rel).exists()
     }
-
-    /// Modification time of a workspace-relative file, for asserting that a
-    /// second `sync` writes nothing.
-    pub fn mtime(&self, rel: &str) -> SystemTime {
-        std::fs::metadata(self.workspace.join(rel))
-            .unwrap()
-            .modified()
-            .unwrap()
-    }
-
-    /// Where the binary will look for the Hermes configuration, given this
-    /// fixture's `$HOME` (spec-002 §2).
-    pub fn hermes_config(&self) -> PathBuf {
-        self.home.join(".hermes").join("config.yaml")
-    }
-
-    /// Writes a Hermes configuration for the binary to find. Pass
-    /// [`HERMES_CONFIG`] unless the test is about a document of a different
-    /// shape.
-    pub fn write_hermes_config(&self, body: &str) {
-        write_file(&self.hermes_config(), body);
-    }
-
-    /// Declares `agent.hermes.shared_skills` in the fixture manifest and creates
-    /// the directory it names. The fixture manifest deliberately omits the
-    /// `agent` block, so the tests that need one ask for it (spec §8.1).
-    pub fn declare_shared_skills(&self) {
-        let manifest_path = format!("{CONTEXT}/workspace.yaml");
-        let manifest = self.read(&manifest_path);
-        self.write(
-            &manifest_path,
-            &format!("{manifest}agent:\n  hermes:\n    shared_skills: skills\n"),
-        );
-        self.write(&format!("{CONTEXT}/skills/EXAMPLE.md"), "a skill\n");
-    }
-
-    /// The absolute shared skills path `agent configure hermes` should write.
-    pub fn shared_skills_path(&self) -> String {
-        self.context.join("skills").display().to_string()
-    }
 }
-
-/// A small stand-in for a real Hermes configuration: machine-serialized keys,
-/// the `_config_version` Hermes maintains, an inline comment, and a trailing
-/// commented-out block, which is the shape a parse-and-re-emit edit would
-/// destroy (spec-002 §1.3.1).
-pub const HERMES_CONFIG: &str = "\
-model:
-  default: claude-fable-5
-agent:
-  max_turns: 150
-skills:
-  external_dirs: []
-  template_vars: true
-_config_version: 38
-
-# \u{2500}\u{2500} Fallback Model \u{2500}\u{2500}
-# Uncomment to enable.
-# fallback_model:
-#   provider: openrouter
-";

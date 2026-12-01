@@ -1,13 +1,10 @@
-//! `zpr-dev` — synchronizes the ZPR workspace and renders shared agent context.
+//! `zpr-dev` — builds and tests a compatible set of ZPR binaries.
 //!
-//! See `docs/specs/spec-001-zpr-dev.md` for the specification this implements.
+//! See `docs/specs/spec-003-build.md` for the specification this implements.
 
 mod build;
-mod commands;
 mod config;
-mod generate;
 mod git;
-mod hermes;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,14 +12,11 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-/// Default context repository, cloned by `setup` when absent (spec §5.2).
-const DEFAULT_CONTEXT_URL: &str = "git@github.com:org-zpr/zl-zpr-dev-context.git";
-
 #[derive(Parser, Debug)]
 #[command(
     name = "zpr-dev",
     version,
-    about = "Manage the ZPR development workspace"
+    about = "Build and test a compatible set of ZPR binaries"
 )]
 struct Cli {
     /// Override the workspace directory
@@ -55,53 +49,6 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Clone the workspace, generate context files, and validate
-    Setup {
-        /// Git URL of the context repository
-        #[arg(long, value_name = "GIT-URL", default_value = DEFAULT_CONTEXT_URL)]
-        context_url: String,
-
-        /// Branch to clone for the context repository
-        #[arg(long, value_name = "BRANCH")]
-        branch: Option<String>,
-
-        /// Do not clone missing source repositories
-        #[arg(long)]
-        no_clone: bool,
-    },
-
-    /// Fetch and fast-forward repositories, then regenerate context files
-    Update {
-        /// Also update source repositories
-        #[arg(long)]
-        all: bool,
-
-        /// Update only the named repository
-        #[arg(long, value_name = "NAME")]
-        repo: Option<String>,
-
-        /// Skip regeneration afterward
-        #[arg(long)]
-        no_generate: bool,
-    },
-
-    /// Report repository and generated-context state
-    Status {
-        /// Machine-readable, tab-separated output
-        #[arg(long)]
-        porcelain: bool,
-
-        /// Restrict to one repository
-        #[arg(long, value_name = "NAME")]
-        repo: Option<String>,
-    },
-
-    /// Write the generated context files
-    Sync,
-
-    /// Check workspace health
-    Validate,
-
     /// Resolve a build set; later stages gate, build and test it (spec-003)
     Build {
         /// Build set to build; default: newest file in build-sets/
@@ -168,49 +115,19 @@ enum Command {
         )]
         clean: bool,
     },
-
-    /// Configure or inspect a coding agent's global setup
-    Agent {
-        #[command(subcommand)]
-        command: AgentCommand,
-    },
 }
 
-/// The `agent` command group (spec-002 §6). Kept separate from [`Command`] so
-/// the top-level `status` and its `--porcelain` contract stay untouched.
-#[derive(Subcommand, Debug)]
-enum AgentCommand {
-    /// Point an agent at the workspace's shared skills directory
-    Configure {
-        /// The agent to configure
-        #[arg(value_enum)]
-        agent: AgentName,
-    },
-
-    /// Report each agent's configuration state
-    Status,
-}
-
-/// The agents that need global configuration beyond a repository-local
-/// `AGENTS.md`. A `ValueEnum` so an unknown name is rejected by the parser, with
-/// the list of valid values, rather than by a hand-written match.
-#[derive(clap::ValueEnum, Clone, Copy, Debug)]
-enum AgentName {
-    Hermes,
-}
-
-/// Everything a command needs that is not specific to that command (spec §6.2).
+/// The global options, resolved once and handed to `build`.
 #[derive(Debug)]
 pub struct Ctx {
     /// Directory holding the repository checkouts.
     pub workspace: PathBuf,
     /// The `zl-zpr-dev-context` checkout providing the shared context.
     pub context: PathBuf,
-    /// When set, no mutation of any kind is performed (spec §5.1).
+    /// When set, `build` reports its plan and creates, fetches or removes nothing.
     pub dry_run: bool,
-    /// When set, a hand-written `AGENTS.md` or `CLAUDE.md` is overwritten
-    /// instead of being left alone. Off by default: the guard exists because
-    /// clobbering one silently destroys a repository's own conventions.
+    /// When set, `build` removes a build directory left by a previous run
+    /// instead of refusing it.
     pub force: bool,
     pub verbose: bool,
     pub quiet: bool,
@@ -239,19 +156,6 @@ fn run() -> Result<ExitCode> {
     };
 
     match &cli.command {
-        Command::Setup {
-            context_url,
-            branch,
-            no_clone,
-        } => commands::setup(&ctx, context_url, branch.as_deref(), *no_clone),
-        Command::Update {
-            all,
-            repo,
-            no_generate,
-        } => commands::update(&ctx, *all, repo.as_deref(), *no_generate),
-        Command::Status { porcelain, repo } => commands::status(&ctx, *porcelain, repo.as_deref()),
-        Command::Sync => commands::sync(&ctx),
-        Command::Validate => commands::validate(&ctx),
         Command::Build {
             manifest,
             tip,
@@ -282,17 +186,11 @@ fn run() -> Result<ExitCode> {
                 clean: *clean,
             },
         ),
-        Command::Agent { command } => match command {
-            AgentCommand::Configure { agent } => match agent {
-                AgentName::Hermes => commands::agent_configure_hermes(&ctx),
-            },
-            AgentCommand::Status => commands::agent_status(&ctx),
-        },
     }
 }
 
 /// Maps the command result to a process exit code: an error that reaches here
-/// is a command or configuration failure and exits `2` (spec §6.4).
+/// is a command or configuration failure and exits `2`.
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -323,17 +221,11 @@ mod tests {
     fn build_jobs_flag_parses_and_rejects_zero() {
         let cli =
             Cli::try_parse_from(["zpr-dev", "build", "--jobs", "6"]).expect("--jobs 6 parses");
-        match cli.command {
-            Command::Build { jobs, .. } => {
-                assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(6))
-            }
-            other => panic!("parsed to {other:?}"),
-        }
+        let Command::Build { jobs, .. } = cli.command;
+        assert_eq!(jobs.map(std::num::NonZeroUsize::get), Some(6));
         let cli = Cli::try_parse_from(["zpr-dev", "build"]).expect("build without --jobs parses");
-        match cli.command {
-            Command::Build { jobs, .. } => assert_eq!(jobs, None),
-            other => panic!("parsed to {other:?}"),
-        }
+        let Command::Build { jobs, .. } = cli.command;
+        assert_eq!(jobs, None);
         assert!(
             Cli::try_parse_from(["zpr-dev", "build", "--jobs", "0"]).is_err(),
             "--jobs 0 must be a parse error"
