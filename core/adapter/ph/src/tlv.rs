@@ -1,0 +1,1148 @@
+use bytes::Buf;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use thiserror::Error;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+use zpr::write_to::WriteTo as _;
+use zpr_utils::net_defs::IpAddress;
+
+const X25519_KEY_LEN: u8 = 32; // 32 bytes for X25519 key
+
+#[derive(Debug, Error)]
+pub enum TlvError {
+    #[error("bad TLV structure")]
+    BadStructure,
+    #[error("TLV value too large: {0} bytes exceeds the 255-byte cap")]
+    ValueTooLarge(usize),
+}
+
+/// A single byte that identifies the type of TLV data.
+type TlvType = u8;
+
+/// Repository of all our TLV types.
+pub struct DataType;
+impl DataType {
+    pub const NULL: TlvType = 0; // Note that Null type has no other fields. So is just one byte.
+
+    pub const POLICY_ID: TlvType = 1;
+    pub const VERSION: TlvType = 2;
+    /// Actor Authentication Address: a temporary address an actor may use
+    /// for authentication. AAA kept unused in v1 (zl-zpr-dev-context
+    /// docs/ZODE_LINKS.md, Design decisions, "AAA kept, unused"): never sent
+    /// on a Zode link, and refused when a Zode link carries it.
+    pub const AAA: TlvType = 3;
+    // TlvType 4 was ASA (Authentication Service SocketAddress), removed with
+    // the legacy BAS/OAuthRsa client (zipline#15); unknown TLVs are skipped by
+    // the parser, so older peers that still send it remain compatible.
+    pub const STATIC_ADDR: TlvType = 5; // Static Address - used for static address requests from an adapter
+    pub const WINDOW_SIZE: TlvType = 6;
+    pub const A2A_DH_PUBKEY: TlvType = 7; // Actor to Actor Diffie-Hellman Public Key
+    pub const BOOTSTRAP_VISA: TlvType = 8;
+    pub const ACTOR_AUTH_PROTOCOL: TlvType = 9;
+    /// Marked the visa service adapter's dock, which is gone
+    /// (zl-zipline#234). Never sent; a Zode refuses a HelloResponse that
+    /// carries it.
+    pub const VS_BOOTSTRAP_LINK: TlvType = 10;
+    /// Zipline-local (zipline#12): OIDC identity provider advertisement
+    /// (JSON OidcIdpInfo) in HelloResponse. Formerly 9; moved when upstream
+    /// #1410 claimed 9 and 10.
+    pub const OIDC_IDP: TlvType = 11;
+}
+
+pub const ACTOR_AUTH_PROTOCOL_VERSION: u16 = 1;
+
+/// TlvEncoding is a designed to be an easy way to create and write TLV data
+/// into a buffer.
+pub struct TlvEncoding {
+    tlv_type: TlvType,
+    value: TlvValue,
+}
+
+impl TlvEncoding {
+    pub fn new_actor_auth_protocol() -> Self {
+        Self {
+            tlv_type: DataType::ACTOR_AUTH_PROTOCOL,
+            value: TlvValue::U16(ACTOR_AUTH_PROTOCOL_VERSION),
+        }
+    }
+
+    pub fn new_policy_id(policy_id: i64) -> TlvEncoding {
+        TlvEncoding {
+            tlv_type: DataType::POLICY_ID,
+            value: TlvValue::I64(policy_id),
+        }
+    }
+
+    pub fn new_version(version: &str) -> TlvEncoding {
+        TlvEncoding {
+            tlv_type: DataType::VERSION,
+            value: TlvValue::Str(version.to_string()),
+        }
+    }
+
+    /// Actor Authentication Address
+    pub fn new_aaa(addr: IpAddress) -> TlvEncoding {
+        let ipa: IpAddr = addr.into();
+        match ipa {
+            IpAddr::V4(ipa) => TlvEncoding {
+                tlv_type: DataType::AAA,
+                value: TlvValue::Ipv4Addr(ipa),
+            },
+            IpAddr::V6(ipa) => TlvEncoding {
+                tlv_type: DataType::AAA,
+                value: TlvValue::Ipv6Addr(ipa),
+            },
+        }
+    }
+
+    /// Actor requested static address for an adapter.
+    #[allow(dead_code)]
+    pub fn new_static_addr(addr: IpAddress) -> TlvEncoding {
+        Self::new_static_addr_std(addr.into())
+    }
+
+    /// Actor requested static address for an adapter.
+    pub fn new_static_addr_std(ipa: IpAddr) -> TlvEncoding {
+        match ipa {
+            IpAddr::V4(ipa) => TlvEncoding {
+                tlv_type: DataType::STATIC_ADDR,
+                value: TlvValue::Ipv4Addr(ipa),
+            },
+            IpAddr::V6(ipa) => TlvEncoding {
+                tlv_type: DataType::STATIC_ADDR,
+                value: TlvValue::Ipv6Addr(ipa),
+            },
+        }
+    }
+
+    pub fn new_window_size(window_size: u16) -> TlvEncoding {
+        TlvEncoding {
+            tlv_type: DataType::WINDOW_SIZE,
+            value: TlvValue::U16(window_size),
+        }
+    }
+
+    /// Actor to Actor Diffie-Hellman Public Key
+    pub fn new_a2a_dh_pubkey(pubkey: x25519_dalek::PublicKey) -> TlvEncoding {
+        TlvEncoding {
+            tlv_type: DataType::A2A_DH_PUBKEY,
+            value: TlvValue::X25519PubKey(pubkey),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn new_bootstrap_visa(visa: zpr::vsapi_types::Visa) -> TlvEncoding {
+        TlvEncoding {
+            tlv_type: DataType::BOOTSTRAP_VISA,
+            value: TlvValue::Visa(visa),
+        }
+    }
+
+    /// OIDC identity provider advertisement. The value is the JSON encoding of
+    /// an [crate::auth::OidcIdpInfo]. The TLV length field is a single u8, so
+    /// the encoded value is hard-capped at 255 bytes; an oversize config is an
+    /// encode-time error rather than a silent truncation.
+    pub fn new_oidc_idp(info: &crate::auth::OidcIdpInfo) -> Result<TlvEncoding, TlvError> {
+        let json = serde_json::to_string(info).map_err(|_| TlvError::BadStructure)?;
+        if json.len() > u8::MAX as usize {
+            return Err(TlvError::ValueTooLarge(json.len()));
+        }
+        Ok(TlvEncoding {
+            tlv_type: DataType::OIDC_IDP,
+            value: TlvValue::Str(json),
+        })
+    }
+
+    /// Write this encoding to the buffer, advancing the buffer position.
+    pub fn put(&self, buf: &mut dyn bytes::BufMut) {
+        match &self.value {
+            TlvValue::U16(v) => put_u16(buf, self.tlv_type, *v),
+            TlvValue::I64(v) => put_i64(buf, self.tlv_type, *v),
+            TlvValue::Str(v) => put_str(buf, self.tlv_type, v),
+            TlvValue::Ipv6Addr(v) => put_ipv6addr(buf, self.tlv_type, v),
+            TlvValue::Ipv4Addr(v) => put_ipv4addr(buf, self.tlv_type, v),
+            TlvValue::X25519PubKey(v) => put_x25519_pubkey(buf, self.tlv_type, v),
+            TlvValue::Visa(v) => put_visa(buf, self.tlv_type, v),
+        }
+    }
+
+    /// The number of bytes [Self::put] will write: 2-byte header + value.
+    /// Only implemented for the value shapes with a fixed or precomputed
+    /// length (all but `Visa`, which serializes on `put`).
+    pub fn encoded_len(&self) -> usize {
+        let value_len = match &self.value {
+            TlvValue::U16(_) => 2,
+            TlvValue::I64(_) => 8,
+            TlvValue::Str(v) => v.len().min(u8::MAX as usize),
+            TlvValue::Ipv6Addr(_) => 16,
+            TlvValue::Ipv4Addr(_) => 4,
+            TlvValue::X25519PubKey(_) => X25519_KEY_LEN as usize,
+            TlvValue::Visa(_) => {
+                unimplemented!("encoded_len is not implemented for Visa TLVs")
+            }
+        };
+        size_of::<TLVHdr>() + value_len
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum TlvValue {
+    U16(u16),
+    I64(i64),
+    Str(String),
+    Ipv6Addr(Ipv6Addr),
+    Ipv4Addr(Ipv4Addr),
+    X25519PubKey(x25519_dalek::PublicKey),
+    Visa(zpr::vsapi_types::Visa),
+}
+
+impl std::fmt::Display for TlvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TlvValue::U16(v) => write!(f, "{v}"),
+            TlvValue::I64(v) => write!(f, "{v}"),
+            TlvValue::Str(v) => write!(f, "{v}"),
+            TlvValue::Ipv6Addr(v) => write!(f, "{v}"),
+            TlvValue::Ipv4Addr(v) => write!(f, "{v}"),
+            TlvValue::X25519PubKey(v) => write!(f, "{v:?}"),
+            TlvValue::Visa(v) => write!(f, "{v:?}"),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(packed)]
+#[allow(dead_code)]
+struct TLVHdr {
+    pub tlv_type: TlvType,
+    pub tlv_length: u8,
+    // Followed by tlv_length bytes of value
+}
+
+fn put_u16(buf: &mut dyn bytes::BufMut, tlv_type: TlvType, value: u16) {
+    let hdr = TLVHdr {
+        tlv_type,
+        tlv_length: 2, // Length of u16 is always 2 bytes
+    };
+    buf.put_slice(&hdr.as_bytes());
+    buf.put_u16(value);
+}
+
+fn put_i64(buf: &mut dyn bytes::BufMut, tlv_type: TlvType, value: i64) {
+    let hdr = TLVHdr {
+        tlv_type,
+        tlv_length: 8, // Length of i64 is always 8 bytes
+    };
+    buf.put_slice(&hdr.as_bytes());
+    buf.put_i64(value);
+}
+
+/// Will truncate string value if it is longer than 255 bytes.
+fn put_str(buf: &mut dyn bytes::BufMut, tlv_type: TlvType, value: &str) {
+    let strlen = if value.len() > 255 {
+        255
+    } else {
+        value.len() as u8
+    };
+    let hdr = TLVHdr {
+        tlv_type,
+        tlv_length: strlen,
+    };
+    buf.put_slice(&hdr.as_bytes());
+    buf.put_slice(&value.as_bytes()[..strlen as usize]);
+}
+
+fn put_ipv6addr(buf: &mut dyn bytes::BufMut, tlv_type: TlvType, value: &Ipv6Addr) {
+    let hdr = TLVHdr {
+        tlv_type,
+        tlv_length: 16,
+    };
+    buf.put_slice(&hdr.as_bytes());
+    buf.put_slice(&value.octets());
+}
+
+fn put_ipv4addr(buf: &mut dyn bytes::BufMut, tlv_type: TlvType, value: &Ipv4Addr) {
+    let hdr = TLVHdr {
+        tlv_type,
+        tlv_length: 4,
+    };
+    buf.put_slice(&hdr.as_bytes());
+    buf.put_slice(&value.octets());
+}
+
+/// Serialize the x25519 public key into the buffer
+fn put_x25519_pubkey(
+    buf: &mut dyn bytes::BufMut,
+    tlv_type: TlvType,
+    value: &x25519_dalek::PublicKey,
+) {
+    let hdr = TLVHdr {
+        tlv_type,
+        tlv_length: X25519_KEY_LEN,
+    };
+    buf.put_slice(&hdr.as_bytes());
+    buf.put_slice(value.as_bytes());
+}
+
+/// Encode `visa` as a packed Cap'n Proto `Visa` message: the form a visa
+/// takes inside a ZDP message (this TLV, and the Bootstrap Visas message,
+/// [crate::bootstrap_handoff]).
+pub fn pack_visa(visa: &zpr::vsapi_types::Visa) -> Vec<u8> {
+    let mut builder = capnp::message::TypedBuilder::<zpr::vsapi::v1::visa::Owned>::new_default();
+    let mut builder_root = builder.init_root();
+    visa.write_to(&mut builder_root);
+
+    let mut msg_buf = Vec::new();
+    capnp::serialize_packed::write_message(&mut msg_buf, builder.borrow_inner())
+        .expect("writing to a Vec cannot fail");
+    msg_buf
+}
+
+/// Decode a visa written by [pack_visa]. `None` if `bytes` is not exactly
+/// one well-formed packed `Visa` message, or if its expiry is out of the
+/// range this node can hold ([expiry_millis_in_range]). The bytes come from
+/// a peer, so nothing here panics.
+pub fn unpack_visa(bytes: &[u8]) -> Option<zpr::vsapi_types::Visa> {
+    let mut rest = bytes;
+    let reader =
+        capnp::serialize_packed::read_message(&mut rest, capnp::message::ReaderOptions::new())
+            .ok()?;
+    // Bytes left over after the message are not part of it: refuse them.
+    if !rest.is_empty() {
+        return None;
+    }
+    let typed_reader = capnp::message::TypedReader::<_, zpr::vsapi::v1::visa::Owned>::new(reader);
+    let root = typed_reader.get().ok()?;
+    // Check the raw expiry before the conversion below, which does not.
+    if !expiry_millis_in_range(root.get_expiration()) {
+        return None;
+    }
+    root.try_into().ok()
+}
+
+/// Can this node hold a visa expiring `millis` ms after the Unix epoch?
+/// The `Visa` conversion adds it to the epoch unchecked, which panics past
+/// `SystemTime`'s range (much narrower on Windows), and the visa table
+/// keeps expiries as chrono timestamps, whose conversion panics past
+/// chrono's range. Both are checked here, before either conversion.
+fn expiry_millis_in_range(millis: u64) -> bool {
+    let Ok(signed) = i64::try_from(millis) else {
+        return false;
+    };
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(signed).is_some()
+        && std::time::SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_millis(millis))
+            .is_some()
+}
+
+fn put_visa(buf: &mut dyn bytes::BufMut, tlv_type: TlvType, visa: &zpr::vsapi_types::Visa) {
+    let msg_buf = pack_visa(visa);
+    assert!(msg_buf.len() <= u8::MAX as usize);
+
+    let hdr = TLVHdr {
+        tlv_type,
+        tlv_length: msg_buf.len() as u8,
+    };
+    buf.put_slice(&hdr.as_bytes());
+    buf.put_slice(&msg_buf);
+}
+
+/// Parse TLV data out of a buffer, advancing the internal position.  Only known
+/// TLV types are parsed, unknown are skipped.
+/// Null entries (type 0) are skipped over and not returned.
+pub fn parse_from_buf(
+    buf: &mut dyn bytes::Buf,
+) -> Result<HashMap<TlvType, Vec<TlvValue>>, TlvError> {
+    let mut tlv_map = HashMap::new();
+
+    // The null type just uses 1 byte.
+    while buf.remaining() >= 1 {
+        // Read first byte to determine type.
+        let tlv_type = buf.get_u8();
+        if tlv_type == DataType::NULL {
+            // Null type has no length or value, just skip it.
+            continue;
+        }
+        if buf.remaining() < 1 {
+            return Err(TlvError::BadStructure); // Not enough room for the length byte
+        }
+        let tlv_length = buf.get_u8();
+        if buf.remaining() < tlv_length as usize {
+            return Err(TlvError::BadStructure); // Not enough room for value
+        }
+        match tlv_type {
+            DataType::POLICY_ID => {
+                if tlv_length != 8 {
+                    return Err(TlvError::BadStructure); // Policy ID must be 8 bytes
+                }
+                let value = buf.get_i64();
+                tlv_map
+                    .entry(tlv_type)
+                    .or_insert_with(Vec::new)
+                    .push(TlvValue::I64(value));
+            }
+            DataType::VERSION | DataType::OIDC_IDP => {
+                let strbuf = buf.copy_to_bytes(tlv_length as usize);
+                let ver_str = String::from_utf8_lossy(&strbuf);
+                tlv_map
+                    .entry(tlv_type)
+                    .or_insert_with(Vec::new)
+                    .push(TlvValue::Str(ver_str.to_string()));
+            }
+            DataType::AAA | DataType::STATIC_ADDR => {
+                let addr_val = parse_address_value(buf, tlv_length)?;
+                tlv_map
+                    .entry(tlv_type)
+                    .or_insert_with(Vec::new)
+                    .push(addr_val);
+            }
+            DataType::A2A_DH_PUBKEY => {
+                // Parse an x25519 public key. It should be 32 bytes.
+                if tlv_length != X25519_KEY_LEN {
+                    return Err(TlvError::BadStructure);
+                }
+                let mut key_bytes = [0u8; X25519_KEY_LEN as usize];
+                buf.copy_to_slice(&mut key_bytes);
+                tlv_map
+                    .entry(tlv_type)
+                    .or_insert_with(Vec::new)
+                    .push(TlvValue::X25519PubKey(x25519_dalek::PublicKey::from(
+                        // Deserialize the public key from bytes
+                        key_bytes,
+                    )));
+            }
+            DataType::WINDOW_SIZE | DataType::ACTOR_AUTH_PROTOCOL | DataType::VS_BOOTSTRAP_LINK => {
+                if tlv_length != 2 {
+                    return Err(TlvError::BadStructure);
+                }
+                let value = buf.get_u16();
+                tlv_map
+                    .entry(tlv_type)
+                    .or_insert_with(Vec::new)
+                    .push(TlvValue::U16(value));
+            }
+            DataType::BOOTSTRAP_VISA => {
+                let mut msg_buf = Vec::new();
+                msg_buf.resize(tlv_length as usize, 0);
+                buf.copy_to_slice(&mut msg_buf);
+                let Some(visa) = unpack_visa(&msg_buf) else {
+                    return Err(TlvError::BadStructure);
+                };
+                tlv_map
+                    .entry(tlv_type)
+                    .or_insert_with(Vec::new)
+                    .push(TlvValue::Visa(visa));
+            }
+            _ => {
+                // For unknown types, just skip the value.
+                buf.advance(tlv_length as usize);
+            }
+        }
+    }
+    Ok(tlv_map)
+}
+
+fn parse_address_value(buf: &mut dyn bytes::Buf, tlv_length: u8) -> Result<TlvValue, TlvError> {
+    if buf.remaining() < tlv_length as usize {
+        return Err(TlvError::BadStructure); // Not enough data for address value
+    }
+    match tlv_length {
+        4 => {
+            let addr_bytes = buf.get_u32().to_be_bytes();
+            let value = Ipv4Addr::from(addr_bytes);
+            Ok(TlvValue::Ipv4Addr(value))
+        }
+        16 => {
+            let mut addr_bytes = [0u8; 16];
+            buf.copy_to_slice(&mut addr_bytes);
+            let value = Ipv6Addr::from(addr_bytes);
+            Ok(TlvValue::Ipv6Addr(value))
+        }
+        _ => {
+            Err(TlvError::BadStructure) // Unsupported address length
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::{BufMut, BytesMut};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn test_put_and_parse_u16() {
+        let mut buf = BytesMut::new();
+        let test_value = 0x1234_u16;
+
+        // Write the TLV
+        put_u16(&mut buf, DataType::WINDOW_SIZE, test_value);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::WINDOW_SIZE).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::U16(value) => assert_eq!(*value, test_value),
+            _ => panic!("Expected U16 value for WINDOW_SIZE"),
+        }
+    }
+
+    #[test]
+    fn test_put_and_parse_i64() {
+        let mut buf = BytesMut::new();
+        let test_value = 0x0123456789abcdef_i64;
+
+        // Write the TLV
+        put_i64(&mut buf, DataType::POLICY_ID, test_value);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::POLICY_ID).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::I64(value) => assert_eq!(*value, test_value),
+            _ => panic!("Expected I64 value for POLICY_ID"),
+        }
+    }
+
+    #[test]
+    fn test_put_and_parse_string() {
+        let mut buf = BytesMut::new();
+        let test_value = "test_version_1.2.3";
+
+        // Write the TLV
+        put_str(&mut buf, DataType::VERSION, test_value);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::VERSION).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Str(value) => assert_eq!(value, test_value),
+            _ => panic!("Expected Str value for VERSION"),
+        }
+    }
+
+    /// zipline#64: `assembly::VERSION` is now the stamped build-identity
+    /// string, e.g. `0.7.0 (v0.6.0-12-gabc1234-dirty)` — longer than the
+    /// bare package version the mgmt version TLV used to carry. Prove the
+    /// exact value the hello response encodes round-trips unmodified.
+    #[test]
+    fn test_version_tlv_carries_stamped_build_version() {
+        let stamped = crate::assembly::VERSION;
+        assert!(
+            stamped.len() <= 255,
+            "stamped version must fit an un-truncated string TLV: {stamped}"
+        );
+
+        let mut buf = BytesMut::new();
+        TlvEncoding::new_version(stamped).put(&mut buf);
+
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+        let values = result.get(&DataType::VERSION).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Str(value) => assert_eq!(value, stamped),
+            _ => panic!("Expected Str value for VERSION"),
+        }
+    }
+
+    #[test]
+    fn test_put_and_parse_string_truncation() {
+        let mut buf = BytesMut::new();
+        let test_value = "a".repeat(300); // String longer than 255 bytes
+
+        // Write the TLV
+        put_str(&mut buf, DataType::VERSION, &test_value);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result is truncated to 255 bytes
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::VERSION).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Str(value) => {
+                assert_eq!(value.len(), 255);
+                assert_eq!(value, &"a".repeat(255));
+            }
+            _ => panic!("Expected Str value for VERSION"),
+        }
+    }
+
+    #[test]
+    fn test_put_and_parse_oidc_idp() {
+        use crate::auth::OidcIdpInfo;
+
+        let info = OidcIdpInfo {
+            issuer: "https://accounts.google.com".to_string(),
+            client_id: "1234-abc.apps.googleusercontent.com".to_string(),
+            client_secret: None,
+            scopes: vec!["openid".to_string(), "email".to_string()],
+            allow_offline_access: true,
+        };
+
+        // Round-trip: encode -> put -> parse -> deserialize.
+        let mut buf = BytesMut::new();
+        TlvEncoding::new_oidc_idp(&info).unwrap().put(&mut buf);
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::OIDC_IDP).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Str(json) => {
+                let decoded: OidcIdpInfo = serde_json::from_str(json).unwrap();
+                assert_eq!(decoded, info);
+            }
+            _ => panic!("Expected Str value for OIDC_IDP"),
+        }
+
+        // A value that would exceed the u8 TLV length cap (255 bytes) is an
+        // encode-time error, never a silent truncation.
+        let oversize = OidcIdpInfo {
+            issuer: format!("https://{}.example.com", "i".repeat(200)),
+            client_id: "c".repeat(100),
+            client_secret: None,
+            scopes: vec![],
+            allow_offline_access: false,
+        };
+        assert!(TlvEncoding::new_oidc_idp(&oversize).is_err());
+    }
+
+    #[test]
+    fn test_put_and_parse_ipv6() {
+        let mut buf = BytesMut::new();
+        let test_addr = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x85a3, 0x0000, 0x0000, 0x8a2e, 0x0370, 0x7334,
+        );
+
+        // Write the TLV
+        put_ipv6addr(&mut buf, DataType::AAA, &test_addr);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::AAA).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Ipv6Addr(addr) => assert_eq!(*addr, test_addr),
+            _ => panic!("Expected Ipv6Addr value for AAA"),
+        }
+    }
+
+    #[test]
+    fn test_put_and_parse_ipv4() {
+        let mut buf = BytesMut::new();
+        let test_addr = Ipv4Addr::new(10, 0, 0, 1);
+
+        // Write the TLV using the helper function
+        put_ipv4addr(&mut buf, DataType::AAA, &test_addr);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::AAA).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Ipv4Addr(addr) => assert_eq!(*addr, test_addr),
+            _ => panic!("Expected Ipv4Addr value for AAA"),
+        }
+    }
+
+    #[test]
+    fn test_parse_ipv4_address() {
+        let mut buf = BytesMut::new();
+        let test_addr = Ipv4Addr::new(192, 168, 1, 1);
+
+        // Manually construct IPv4 TLV (since we don't have a put_ipv4addr function)
+        let hdr = TLVHdr {
+            tlv_type: DataType::AAA,
+            tlv_length: 4,
+        };
+        buf.put_slice(&hdr.as_bytes());
+        buf.put_slice(&test_addr.octets());
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::AAA).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Ipv4Addr(addr) => assert_eq!(*addr, test_addr),
+            _ => panic!("Expected Ipv4Addr value for AAA"),
+        }
+    }
+
+    #[test]
+    fn test_parse_multiple_tlvs() {
+        let mut buf = BytesMut::new();
+        let policy_id = 12345_i64;
+        let version = "v2.0.1";
+        let ipv6_addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+
+        // Write multiple TLVs
+        put_i64(&mut buf, DataType::POLICY_ID, policy_id);
+        put_str(&mut buf, DataType::VERSION, version);
+        put_ipv6addr(&mut buf, DataType::AAA, &ipv6_addr);
+
+        // Parse them back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify all values
+        assert_eq!(result.len(), 3);
+
+        let policy_values = result.get(&DataType::POLICY_ID).unwrap();
+        assert_eq!(policy_values.len(), 1);
+        match &policy_values[0] {
+            TlvValue::I64(value) => assert_eq!(*value, policy_id),
+            _ => panic!("Expected I64 value for POLICY_ID"),
+        }
+
+        let version_values = result.get(&DataType::VERSION).unwrap();
+        assert_eq!(version_values.len(), 1);
+        match &version_values[0] {
+            TlvValue::Str(value) => assert_eq!(value, version),
+            _ => panic!("Expected Str value for VERSION"),
+        }
+
+        let aaa_values = result.get(&DataType::AAA).unwrap();
+        assert_eq!(aaa_values.len(), 1);
+        match &aaa_values[0] {
+            TlvValue::Ipv6Addr(addr) => assert_eq!(*addr, ipv6_addr),
+            _ => panic!("Expected Ipv6Addr value for AAA"),
+        }
+    }
+
+    #[test]
+    fn test_parse_with_null_types() {
+        let mut buf = BytesMut::new();
+
+        // Add a NULL type
+        buf.put_u8(DataType::NULL);
+
+        // Add a real TLV
+        put_i64(&mut buf, DataType::POLICY_ID, 42);
+
+        // Add another NULL type
+        buf.put_u8(DataType::NULL);
+
+        // Parse
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Should only have the POLICY_ID, nulls should be skipped
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::POLICY_ID).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::I64(value) => assert_eq!(*value, 42),
+            _ => panic!("Expected I64 value for POLICY_ID"),
+        }
+    }
+
+    #[test]
+    fn test_parse_unknown_type() {
+        let mut buf = BytesMut::new();
+
+        // Add an unknown TLV type
+        let unknown_type = 99_u8;
+        let unknown_data = [0x01, 0x02, 0x03, 0x04];
+        buf.put_u8(unknown_type);
+        buf.put_u8(unknown_data.len() as u8);
+        buf.put_slice(&unknown_data);
+
+        // Add a known TLV
+        put_i64(&mut buf, DataType::POLICY_ID, 123);
+
+        // Parse
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Should only have the known TLV, unknown should be skipped
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::POLICY_ID).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::I64(value) => assert_eq!(*value, 123),
+            _ => panic!("Expected I64 value for POLICY_ID"),
+        }
+    }
+
+    #[test]
+    fn test_parse_bad_structure_incomplete_length() {
+        let mut buf = BytesMut::new();
+
+        // Add a TLV type without length byte
+        buf.put_u8(DataType::POLICY_ID);
+        // Missing length byte
+
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader);
+
+        assert!(matches!(result, Err(TlvError::BadStructure)));
+    }
+
+    #[test]
+    fn test_parse_bad_structure_incomplete_value() {
+        let mut buf = BytesMut::new();
+
+        // Add a TLV header claiming 8 bytes but only provide 4
+        buf.put_u8(DataType::POLICY_ID);
+        buf.put_u8(8); // Claims 8 bytes
+        buf.put_u32(0x12345678); // Only provides 4 bytes
+
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader);
+
+        assert!(matches!(result, Err(TlvError::BadStructure)));
+    }
+
+    #[test]
+    fn test_parse_bad_policy_id_length() {
+        let mut buf = BytesMut::new();
+
+        // Add a POLICY_ID with wrong length
+        buf.put_u8(DataType::POLICY_ID);
+        buf.put_u8(4); // Wrong length, should be 8
+        buf.put_u32(0x12345678);
+
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader);
+
+        assert!(matches!(result, Err(TlvError::BadStructure)));
+    }
+
+    #[test]
+    fn test_parse_bad_address_length() {
+        let mut buf = BytesMut::new();
+
+        // Add an address TLV with invalid length
+        buf.put_u8(DataType::AAA);
+        buf.put_u8(8); // Invalid length for address (should be 4 or 16)
+        buf.put_u64(0x0123456789abcdef);
+
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader);
+
+        assert!(matches!(result, Err(TlvError::BadStructure)));
+    }
+
+    #[test]
+    fn test_parse_bad_x25519_pubkey_length() {
+        let mut buf = BytesMut::new();
+
+        // Claim 16 bytes for a key that must be 32
+        buf.put_u8(DataType::A2A_DH_PUBKEY);
+        buf.put_u8(16);
+        buf.put_slice(&[0xabu8; 16]);
+
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader);
+
+        assert!(matches!(result, Err(TlvError::BadStructure)));
+    }
+
+    #[test]
+    fn test_empty_buffer() {
+        let buf = BytesMut::new();
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        assert_eq!(result.len(), 0);
+    }
+
+    #[test]
+    fn test_parse_multiple_values_same_type() {
+        let mut buf = BytesMut::new();
+
+        // Add multiple VERSION TLVs
+        put_str(&mut buf, DataType::VERSION, "v1.0.0");
+        put_str(&mut buf, DataType::VERSION, "v2.0.0");
+        put_str(&mut buf, DataType::VERSION, "v3.0.0");
+
+        // Add multiple POLICY_ID TLVs
+        put_i64(&mut buf, DataType::POLICY_ID, 100);
+        put_i64(&mut buf, DataType::POLICY_ID, 200);
+
+        // Parse them back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify we have 2 different TLV types
+        assert_eq!(result.len(), 2);
+
+        // Check VERSION values
+        let version_values = result.get(&DataType::VERSION).unwrap();
+        assert_eq!(version_values.len(), 3);
+        match &version_values[0] {
+            TlvValue::Str(value) => assert_eq!(value, "v1.0.0"),
+            _ => panic!("Expected Str value for VERSION[0]"),
+        }
+        match &version_values[1] {
+            TlvValue::Str(value) => assert_eq!(value, "v2.0.0"),
+            _ => panic!("Expected Str value for VERSION[1]"),
+        }
+        match &version_values[2] {
+            TlvValue::Str(value) => assert_eq!(value, "v3.0.0"),
+            _ => panic!("Expected Str value for VERSION[2]"),
+        }
+
+        // Check POLICY_ID values
+        let policy_values = result.get(&DataType::POLICY_ID).unwrap();
+        assert_eq!(policy_values.len(), 2);
+        match &policy_values[0] {
+            TlvValue::I64(value) => assert_eq!(*value, 100),
+            _ => panic!("Expected I64 value for POLICY_ID[0]"),
+        }
+        match &policy_values[1] {
+            TlvValue::I64(value) => assert_eq!(*value, 200),
+            _ => panic!("Expected I64 value for POLICY_ID[1]"),
+        }
+    }
+
+    #[test]
+    fn test_put_and_parse_x25519_pubkey() {
+        let mut buf = BytesMut::new();
+        let secret = x25519_dalek::ReusableSecret::random();
+        let test_key = x25519_dalek::PublicKey::from(&secret);
+
+        // Write the TLV
+        put_x25519_pubkey(&mut buf, DataType::A2A_DH_PUBKEY, &test_key);
+
+        // Check the wire structure before parsing it back
+        assert_eq!(buf.as_ref()[0], DataType::A2A_DH_PUBKEY);
+        assert_eq!(buf.as_ref()[1], X25519_KEY_LEN);
+        assert_eq!(buf.len(), 2 + X25519_KEY_LEN as usize);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::A2A_DH_PUBKEY).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::X25519PubKey(key) => assert_eq!(*key, test_key),
+            _ => panic!("Expected X25519PubKey value for A2A_DH_PUBKEY"),
+        }
+    }
+
+    #[test]
+    fn test_new_aaa_ipv4_encoding() {
+        let mut buf = BytesMut::new();
+        let test_ipv4 = Ipv4Addr::new(192, 168, 1, 100);
+        let ip_address = IpAddress::from(test_ipv4);
+
+        // Create AAA TLV using new_aaa function
+        let aaa_encoding = TlvEncoding::new_aaa(ip_address);
+        aaa_encoding.put(&mut buf);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::AAA).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Ipv4Addr(addr) => assert_eq!(*addr, test_ipv4),
+            _ => panic!("Expected Ipv4Addr value for AAA created with new_aaa"),
+        }
+    }
+
+    #[test]
+    fn test_new_static_addr_encoding_ipv4() {
+        let mut buf = BytesMut::new();
+        let test_ipv4 = Ipv4Addr::new(192, 168, 1, 100);
+        let ip_address = IpAddress::from(test_ipv4);
+
+        // Create STATIC_ADDR TLV using new_static_addr function
+        let static_encoding = TlvEncoding::new_static_addr(ip_address);
+        static_encoding.put(&mut buf);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::STATIC_ADDR).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Ipv4Addr(addr) => assert_eq!(*addr, test_ipv4),
+            _ => panic!("Expected Ipv4Addr value for STATIC_ADDR created with new_static_addr"),
+        }
+    }
+
+    #[test]
+    fn test_new_aaa_ipv6_encoding() {
+        let mut buf = BytesMut::new();
+        let test_ipv6 = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x85a3, 0x0000, 0x0000, 0x8a2e, 0x0370, 0x7334,
+        );
+        let ip_address = IpAddress::from(test_ipv6);
+
+        // Create AAA TLV using new_aaa function
+        let aaa_encoding = TlvEncoding::new_aaa(ip_address);
+        aaa_encoding.put(&mut buf);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::AAA).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Ipv6Addr(addr) => assert_eq!(*addr, test_ipv6),
+            _ => panic!("Expected Ipv6Addr value for AAA created with new_aaa"),
+        }
+    }
+
+    #[test]
+    fn test_new_static_addr_encoding_ipv6() {
+        let mut buf = BytesMut::new();
+        let test_ipv6 = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x85a3, 0x0000, 0x0000, 0x8a2e, 0x0370, 0x7334,
+        );
+        let ip_address = IpAddress::from(test_ipv6);
+
+        // Create STATIC_ADDR TLV using new_static_addr function
+        let static_encoding = TlvEncoding::new_static_addr(ip_address);
+        static_encoding.put(&mut buf);
+
+        // Parse it back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify the result
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::STATIC_ADDR).unwrap();
+        assert_eq!(values.len(), 1);
+        match &values[0] {
+            TlvValue::Ipv6Addr(addr) => assert_eq!(*addr, test_ipv6),
+            _ => panic!("Expected Ipv6Addr value for STATIC_ADDR created with new_static_addr"),
+        }
+    }
+
+    #[test]
+    fn test_new_aaa_localhost_addresses() {
+        let mut buf = BytesMut::new();
+
+        // Test IPv4 localhost
+        let ipv4_localhost = IpAddress::from(Ipv4Addr::LOCALHOST);
+        let aaa_v4 = TlvEncoding::new_aaa(ipv4_localhost);
+        aaa_v4.put(&mut buf);
+
+        // Test IPv6 localhost
+        let ipv6_localhost = IpAddress::from(Ipv6Addr::LOCALHOST);
+        let aaa_v6 = TlvEncoding::new_aaa(ipv6_localhost);
+        aaa_v6.put(&mut buf);
+
+        // Parse both back
+        let mut buf_reader = buf.as_ref();
+        let result = parse_from_buf(&mut buf_reader).unwrap();
+
+        // Verify we have one TLV type with two values
+        assert_eq!(result.len(), 1);
+        let values = result.get(&DataType::AAA).unwrap();
+        assert_eq!(values.len(), 2);
+
+        // Check IPv4 localhost
+        match &values[0] {
+            TlvValue::Ipv4Addr(addr) => assert_eq!(*addr, Ipv4Addr::LOCALHOST),
+            _ => panic!("Expected Ipv4Addr value for IPv4 localhost AAA"),
+        }
+
+        // Check IPv6 localhost
+        match &values[1] {
+            TlvValue::Ipv6Addr(addr) => assert_eq!(*addr, Ipv6Addr::LOCALHOST),
+            _ => panic!("Expected Ipv6Addr value for IPv6 localhost AAA"),
+        }
+    }
+
+    #[test]
+    fn test_new_aaa_tlv_structure_ipv4() {
+        let mut buf = BytesMut::new();
+        let test_ipv4 = Ipv4Addr::new(10, 0, 0, 1);
+        let ip_address = IpAddress::from(test_ipv4);
+
+        // Create AAA TLV using new_aaa function
+        let aaa_encoding = TlvEncoding::new_aaa(ip_address);
+        aaa_encoding.put(&mut buf);
+
+        // Verify the buffer structure manually
+        let bytes = buf.as_ref();
+
+        // Check header
+        assert_eq!(bytes[0], DataType::AAA); // TLV type
+        assert_eq!(bytes[1], 4); // TLV length (4 bytes for IPv4)
+
+        // Check IPv4 address bytes (10.0.0.1)
+        assert_eq!(bytes[2], 10);
+        assert_eq!(bytes[3], 0);
+        assert_eq!(bytes[4], 0);
+        assert_eq!(bytes[5], 1);
+    }
+
+    #[test]
+    fn test_new_aaa_tlv_structure_ipv6() {
+        let mut buf = BytesMut::new();
+        let test_ipv6 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        let ip_address = IpAddress::from(test_ipv6);
+
+        // Create AAA TLV using new_aaa function
+        let aaa_encoding = TlvEncoding::new_aaa(ip_address);
+        aaa_encoding.put(&mut buf);
+
+        // Verify the buffer structure manually
+        let bytes = buf.as_ref();
+
+        // Check header
+        assert_eq!(bytes[0], DataType::AAA); // TLV type
+        assert_eq!(bytes[1], 16); // TLV length (16 bytes for IPv6)
+
+        // Check first few bytes of IPv6 address (2001:db8::1)
+        assert_eq!(bytes[2], 0x20);
+        assert_eq!(bytes[3], 0x01);
+        assert_eq!(bytes[4], 0x0d);
+        assert_eq!(bytes[5], 0xb8);
+
+        // Check that bytes 6-15 are zero (representing the compressed ::)
+        for i in 6..17 {
+            assert_eq!(bytes[i], 0);
+        }
+
+        // Check last byte is 1
+        assert_eq!(bytes[17], 1);
+    }
+}

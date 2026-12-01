@@ -1,0 +1,27 @@
+[package]
+name = "admin-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+capnp = { workspace = true }
+strum = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["user"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    # GetComputerNameW: local_group_sid qualifies the lookup with this
+    # machine's account domain (zipline#154).
+    "Win32_System_WindowsProgramming",
+] }
+
+[build-dependencies]
+capnpc = "0.27"

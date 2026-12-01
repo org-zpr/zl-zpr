@@ -1,0 +1,112 @@
+How does a human log in, and keep the session alive?
+
+On a Zode, `connect` and `auth-agent` log in YOU, the person at this
+machine (zl-zipline#233). The Zode's own actor (the machine) then carries
+your identity-provider attributes as well as its own, until you log out.
+One person is logged in per Zode at a time. Use `auth-agent` for an
+interactive session and `connect` for scripts.
+
+  ph-cli auth-agent [--no-browser]   log in, stay resident, renew silently;
+                                     if the visa service drops the login (a
+                                     reconnect or restart) it asks you to log
+                                     in again
+  ph-cli connect [--no-browser]      log in and exit, with exit codes (2
+                                     declined, 3 timeout, 4 IdP unreachable,
+                                     5 visa service rejected the token,
+                                     6 policy denied); nothing renews the
+                                     login, so it ends at expiration_seconds
+  ph-cli login-status                state, identity provider, time left,
+                                     whether an agent is registered, and the
+                                     last failure
+  ph-cli logout                      drop your attributes; the machine stays
+                                     connected
+
+A resident `auth-agent` renews your login silently, so you log in once per
+session ceiling (`max_auth_age_seconds`) instead of once per
+`expiration_seconds`. The refresh token is held in this process's memory;
+when a renewal comes due, ph asks the agent for a fresh credential and it
+is served non-interactively, with no browser. Run `auth-agent` and leave it
+resident.
+
+A second login while logged in is refused: log out first. When nothing
+renews the login, ph logs you out itself when it expires. Anyone who can
+reach the control socket (or, on Windows, the named pipe) can log in or out
+for the whole machine.
+
+Does it need sudo? ph needs root for the tun interface, but since
+zipline#39 the control socket is handed off after bind
+(`adapter/ph/src/socket_access.rs`, `adapter/admin-api/src/socket_owner.rs`),
+so whether ph-cli needs privilege depends only on how ph was started:
+
+* ph started via sudo or pkexec: the socket is chowned to the invoking
+  user at /var/run/zpr/<uid>/control.sock, mode 0600. Run
+  `ph-cli auth-agent` as yourself - no sudo, and the browser opens
+  normally.
+* ph started by systemd (or a direct root login) on a host that has a
+  "zpr" group: the shared socket is group zpr, mode 0660. Members of that
+  group run `ph-cli auth-agent` unprivileged, browser as normal.
+* Residual case - no recorded owner AND no "zpr" group: the socket stays
+  root-only, and the documented form is
+
+    sudo ph-cli auth-agent --no-browser
+
+  In this case only, `--no-browser` is the norm, not a workaround: a root
+  process cannot usefully open the user's browser, and `xdg-open` fails
+  silently after a successful spawn, so the printed URL is pasted into the
+  user's own browser instead. That browser then redirects to
+  http://127.0.0.1:<port>/callback - a plain loopback connect into the
+  ph-cli process - so the cross-user boundary does not matter. The paste is
+  bounded by a 300 s login timeout, and is needed once per session ceiling
+  (`max_auth_age_seconds`) rather than once per `expiration_seconds`.
+
+How ph-cli finds the right socket for each of these deployments is the
+"Which socket does ph-cli talk to?" section below.
+
+Run ph-cli without sudo so it can open your browser. On Windows, under the
+`zipline` service ph runs as LocalSystem: your account needs to be in the
+configured `control_group` to reach the pipe.
+
+Which socket does ph-cli talk to?
+
+ph-cli needs no sudo except in the residual case above (no recorded owner
+and no "zpr" group - see the login section). By default it searches
+for the packet handler's control socket in this order (zipline#39):
+
+1. The per-user socket for your uid: /var/run/zpr/<uid>/control.sock.
+   This is where a sudo- or pkexec-started ph puts it, owned by the user
+   who ran sudo, mode 0600. The base /var/run/zpr is fixed (never derived
+   from HOME/XDG_DATA_HOME) so ph and ph-cli agree across the sudo
+   privilege boundary.
+2. The shared socket: <data_home>/zpr/control.sock. This is where a
+   systemd-started ph puts it; if the host has a "zpr" group the socket is
+   group zpr, mode 0660, so group members can use ph-cli directly.
+
+If neither answers, ph-cli fails with an error naming both paths it tried.
+A candidate is selected by probe-connecting to it, not by checking the
+pathname exists, so a stale socket file left by a dead ph never shadows a
+live server at the other path.
+An explicit -p (control socket) always wins and short-circuits the search.
+
+Security note: reaching the control socket means being able to start and
+stop links and to log a user in or out through an AuthAgent - i.e. to
+supply and observe user credentials for this Zode. Socket access is Zode
+control; the zpr group is not a low-privilege convenience.
+
+How to generate Bash completion script 
+
+Compile the program using cargo build
+
+Run the program using the generate flag and the path to the file:
+
+./target/debug/ph-cli --generate <FILE_PATH>
+
+Run 'source ./FILE_PATH' 
+This will only work for your session,if you want it to be permanent, you can 
+add it to /etc/bash_completion.d or put source ./ph-cli.bash in your 
+.bashrc or .bash_profile
+
+Now run the program:
+
+target/debug/ph-cli
+
+And you can tab complete command line arguments 

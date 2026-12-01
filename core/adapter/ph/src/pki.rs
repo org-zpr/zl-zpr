@@ -1,0 +1,477 @@
+//! Collection of PKI related utility functions.
+use aws_lc_rs::signature::{self, UnparsedPublicKey};
+#[cfg(test)]
+use ed25519_dalek::{Signature as EdSignature, SigningKey as EdSigningKey};
+use std::fs;
+use std::path::Path;
+#[cfg(test)]
+use std::str::FromStr;
+#[cfg(test)]
+use std::time::Duration;
+use thiserror::Error;
+use x509_cert::{
+    Certificate,
+    der::{
+        Decode, Encode, EncodePem,
+        asn1::OctetStringRef,
+        oid::ObjectIdentifier,
+        pem::{self, LineEnding},
+    },
+    name::Name,
+    spki::SubjectPublicKeyInfoOwned,
+};
+#[cfg(test)]
+use x509_cert::{
+    builder::{Builder, CertificateBuilder, profile::BuilderProfile},
+    certificate::TbsCertificate,
+    der::asn1::BitString,
+    ext::{
+        Extension,
+        pkix::{KeyUsage, KeyUsages},
+    },
+    serial_number::SerialNumber,
+    spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoRef},
+    time::Validity,
+};
+
+#[cfg(test)]
+use crate::km_noise::NoiseKeypair;
+use pkcs8::PrivateKeyInfoRef;
+
+const PEM_BEGIN_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END_CERTIFICATE: &str = "-----END CERTIFICATE-----";
+
+/// The size in bytes of a noise key.
+pub const NOISE_KEY_LEN: usize = 32;
+
+#[derive(Debug, Error)]
+pub enum ParseError {
+    #[error("PEM certificate not found in text data")]
+    PEMCertNotFound,
+
+    #[error("PEM format error: {0}")]
+    PEMFormatError(String),
+
+    #[error("certificate decode error: {0}")]
+    DecodeError(String),
+
+    #[error("key error: {0}")]
+    KeyError(String),
+
+    #[error("I/O error {0}")]
+    IOError(#[from] std::io::Error),
+}
+
+/// Construct from DER bytes
+pub fn from_der(der: &[u8]) -> Result<Certificate, ParseError> {
+    Certificate::from_der(der)
+        .map_err(|e| ParseError::DecodeError(format!("cannot parse certificate: {e}")))
+}
+
+/// Construct from PEM bytes
+pub fn from_pem(pem_data: &[u8]) -> Result<Certificate, ParseError> {
+    let text = std::str::from_utf8(pem_data)
+        .map_err(|e| ParseError::PEMFormatError(format!("data is not valid UTF-8: {e}")))?;
+    let block = extract_cert_pem_data(text)?;
+    let (_, der) =
+        pem::decode_vec(block.as_bytes()).map_err(|e| ParseError::PEMFormatError(e.to_string()))?;
+    from_der(&der)
+}
+
+/// The DER encoding of the certificate.
+pub fn to_der(cert: &Certificate) -> Result<Vec<u8>, ParseError> {
+    cert.to_der()
+        .map_err(|e| ParseError::DecodeError(format!("cannot encode certificate: {e}")))
+}
+
+/// The PEM encoding of the certificate. (Used in tests)
+#[allow(dead_code)]
+pub fn to_pem(cert: &Certificate) -> Result<String, ParseError> {
+    EncodePem::to_pem(cert, LineEnding::LF)
+        .map_err(|e| ParseError::DecodeError(format!("cannot encode certificate as PEM: {e}")))
+}
+
+/// The certificate subject's Common Name
+pub fn common_name(cert: &Certificate) -> Option<String> {
+    cert.tbs_certificate()
+        .subject()
+        .common_name()
+        .ok()?
+        .map(|cn| cn.value().to_string())
+}
+
+/// The certificate subject's full distinguished name
+pub fn subject_name(cert: &Certificate) -> &Name {
+    cert.tbs_certificate().subject()
+}
+
+/// Extract the certificate's public key.
+pub fn public_key(cert: &Certificate) -> &SubjectPublicKeyInfoOwned {
+    cert.tbs_certificate().subject_public_key_info()
+}
+
+/// Is `now` inside the certificate's validity window (notBefore through
+/// notAfter, inclusive)?
+pub fn is_valid_at(cert: &Certificate, now: std::time::SystemTime) -> bool {
+    let validity = cert.tbs_certificate().validity();
+    validity.not_before.to_system_time() <= now && now <= validity.not_after.to_system_time()
+}
+
+/// Verify a certificate's signature against the presumed issuer's
+/// public key
+pub fn verify(cert: &Certificate, key: &SubjectPublicKeyInfoOwned) -> Result<bool, ParseError> {
+    let tbs = cert
+        .tbs_certificate()
+        .to_der()
+        .map_err(|e| ParseError::DecodeError(format!("cannot re-encode TBS certificate: {e}")))?;
+    let sig = cert.signature().raw_bytes();
+    let sig_alg = &cert.signature_algorithm().oid;
+    let key_alg = &key.algorithm.oid;
+    let raw_key = key.subject_public_key.raw_bytes();
+    if *key_alg == OID_RSA_ENCRYPTION {
+        if *sig_alg != OID_SHA256_WITH_RSA {
+            return Err(ParseError::KeyError(format!(
+                "signature algorithm {sig_alg} is not valid for an RSA issuer key"
+            )));
+        }
+        let vk = UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, raw_key);
+        Ok(vk.verify(&tbs, sig).is_ok())
+    } else if *key_alg == OID_ED25519 {
+        if *sig_alg != OID_ED25519 {
+            return Err(ParseError::KeyError(format!(
+                "signature algorithm {sig_alg} is not valid for an Ed25519 issuer key"
+            )));
+        }
+        let vk = UnparsedPublicKey::new(&signature::ED25519, raw_key);
+        Ok(vk.verify(&tbs, sig).is_ok())
+    } else {
+        Err(ParseError::KeyError(format!(
+            "unsupported issuer public key algorithm: {key_alg}"
+        )))
+    }
+}
+
+/// Look for first instance of "-----BEGIN CERTIFICATE-----" and return that up to and
+/// including the "-----END CERTIFICATE-----" line.
+///
+/// - `textdata` is the textual representation of a certificate that must include the PEM
+///    encoded certificate in it somewhere.  Typically, a certificate file has the PEM data
+///    at the end.
+///
+/// Returns a copy of the PEM data from the intput without trying to parse it.
+fn extract_cert_pem_data(textdata: &str) -> Result<String, ParseError> {
+    let mut pemdata = String::new();
+    let mut reading = false;
+    for line in textdata.lines() {
+        if reading {
+            pemdata.push_str(line);
+            pemdata.push_str("\n");
+            if line.starts_with(PEM_END_CERTIFICATE) {
+                return Ok(pemdata);
+            }
+        } else if line.starts_with(PEM_BEGIN_CERTIFICATE) {
+            reading = true;
+            pemdata.push_str(line);
+            pemdata.push_str("\n");
+        }
+    }
+    if !reading {
+        Err(ParseError::PEMCertNotFound)
+    } else {
+        Err(ParseError::PEMFormatError(
+            "certificate PEM block is not terminated".to_string(),
+        ))
+    }
+}
+
+/// Load a certificate from a file.
+pub fn load_cert(path: &Path) -> Result<Certificate, ParseError> {
+    let contents = fs::read_to_string(path)?;
+    from_pem(contents.as_bytes())
+}
+
+/// Load a private X22519 key from a PEM file
+pub fn load_noise_private_key(path: &Path) -> Result<[u8; NOISE_KEY_LEN], ParseError> {
+    let contents = fs::read(path)?;
+    let (_, der) = pem::decode_vec(&contents)
+        .map_err(|e| ParseError::PEMFormatError(format!("cannot read key from PEM data: {e}")))?;
+    let pki = PrivateKeyInfoRef::try_from(der.as_slice())
+        .map_err(|e| ParseError::KeyError(format!("cannot parse PKCS#8 private key: {e}")))?;
+    let inner = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
+        .map_err(|e| ParseError::KeyError(format!("cannot decode CurvePrivateKey: {e}")))?;
+    let raw = inner.as_bytes();
+    <[u8; NOISE_KEY_LEN]>::try_from(raw).map_err(|_| {
+        ParseError::KeyError(format!(
+            "private key has wrong length (got {}, expected {NOISE_KEY_LEN})",
+            raw.len()
+        ))
+    })
+}
+
+#[cfg(test)]
+/// Load a public X22519 key from a PEM file
+pub fn load_noise_public_key(path: &Path) -> Result<[u8; NOISE_KEY_LEN], ParseError> {
+    let contents = fs::read(path)?;
+    let (_, der) = pem::decode_vec(&contents)
+        .map_err(|e| ParseError::PEMFormatError(format!("cannot read key from PEM data: {e}")))?;
+    let spki = SubjectPublicKeyInfoOwned::from_der(&der)
+        .map_err(|e| ParseError::KeyError(format!("cannot parse SubjectPublicKeyInfo: {e}")))?;
+    let raw = spki.subject_public_key.raw_bytes();
+    <[u8; NOISE_KEY_LEN]>::try_from(raw).map_err(|_| {
+        ParseError::KeyError(format!(
+            "public key has wrong length (got {} bytes, expected {NOISE_KEY_LEN})",
+            raw.len()
+        ))
+    })
+}
+
+#[cfg(test)]
+const OID_X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
+const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const OID_SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+
+#[cfg(test)]
+struct NoiseCertProfile {
+    issuer: Name,
+    subject: Name,
+}
+
+#[cfg(test)]
+impl BuilderProfile for NoiseCertProfile {
+    fn get_issuer(&self, _subject: &Name) -> Name {
+        self.issuer.clone()
+    }
+    fn get_subject(&self) -> Name {
+        self.subject.clone()
+    }
+
+    fn build_extensions(
+        &self,
+        _spk: SubjectPublicKeyInfoRef<'_>,
+        _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+        _tbs: &TbsCertificate,
+    ) -> x509_cert::builder::Result<Vec<Extension>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Generate a self-signed certificate binding `cn` to a noise public key.
+/// Production code no longer sends self-signed certificates during keying
+/// (an adapter without a certificate sends none at all); this remains for
+/// tests that need throwaway certificates.
+#[cfg(test)]
+pub fn generate_self_signed_noise_cert(
+    cn: &str,
+    keypair: &NoiseKeypair,
+) -> Result<Certificate, Box<dyn std::error::Error>> {
+    let mut seed = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut seed)?;
+    let signer = EdSigningKey::from_bytes(&seed);
+    let name = Name::from_str(&format!("CN={cn}"))?;
+    build_noise_cert(
+        cn,
+        keypair,
+        name,
+        &signer,
+        Validity::from_now(Duration::from_hours(365 * 24))?,
+    )
+}
+
+/// A throwaway Ed25519 certificate authority for tests (zl-zipline#220):
+/// the checked-in test certificates have expired, and Zode links refuse
+/// expired certificates.
+#[cfg(test)]
+pub struct TestCa {
+    pub cert: Certificate,
+    name: Name,
+    signer: EdSigningKey,
+}
+
+#[cfg(test)]
+impl TestCa {
+    /// A new self-signed CA named `CN=<cn>`, valid for a year from now.
+    pub fn new(cn: &str) -> Self {
+        let mut seed = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut seed).unwrap();
+        let signer = EdSigningKey::from_bytes(&seed);
+        let name = Name::from_str(&format!("CN={cn}")).unwrap();
+        let spki = SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: OID_ED25519,
+                parameters: None,
+            },
+            subject_public_key: BitString::from_bytes(signer.verifying_key().as_bytes()).unwrap(),
+        };
+        let profile = NoiseCertProfile {
+            issuer: name.clone(),
+            subject: name.clone(),
+        };
+        let validity = Validity::from_now(Duration::from_hours(365 * 24)).unwrap();
+        let builder =
+            CertificateBuilder::new(profile, random_serial().unwrap(), validity, spki).unwrap();
+        let cert = builder.build::<_, EdSignature>(&signer).unwrap();
+        TestCa { cert, name, signer }
+    }
+
+    /// A certificate for `keypair`'s noise key, named `CN=<cn>` and signed
+    /// by this CA, valid over `validity`.
+    pub fn issue(&self, cn: &str, keypair: &NoiseKeypair, validity: Validity) -> Certificate {
+        build_noise_cert(cn, keypair, self.name.clone(), &self.signer, validity).unwrap()
+    }
+}
+
+/// A random positive 16-byte certificate serial number.
+#[cfg(test)]
+fn random_serial() -> Result<SerialNumber, Box<dyn std::error::Error>> {
+    let mut serial_bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut serial_bytes)?;
+    serial_bytes[0] &= 0x7f;
+    Ok(SerialNumber::new(&serial_bytes)?)
+}
+
+/// Build a certificate binding `cn` to `keypair`'s noise public key, issued
+/// by `issuer` and signed with `signer`.
+#[cfg(test)]
+fn build_noise_cert(
+    cn: &str,
+    keypair: &NoiseKeypair,
+    issuer: Name,
+    signer: &EdSigningKey,
+    validity: Validity,
+) -> Result<Certificate, Box<dyn std::error::Error>> {
+    if cn.is_empty() {
+        return Err("CN (common name) must be non-empty".into());
+    }
+    let subject = Name::from_str(&format!("CN={cn}"))?;
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: OID_X25519,
+            parameters: None,
+        },
+        subject_public_key: BitString::from_bytes(&keypair.public)?,
+    };
+    let mut builder = CertificateBuilder::new(
+        NoiseCertProfile { issuer, subject },
+        random_serial()?,
+        validity,
+        spki,
+    )?;
+    let key_usage = KeyUsage(KeyUsages::DigitalSignature | KeyUsages::KeyEncipherment);
+    builder.add_extension((false, &key_usage))?;
+    Ok(builder.build::<_, EdSignature>(signer)?)
+}
+
+#[cfg(test)]
+mod test {
+
+    use super::*;
+
+    const TEST_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDWzCCAUOgAwIBAgIURkj38EC8A6U5BF8Ue/ZWxz/+SLcwDQYJKoZIhvcNAQEL
+BQAwYjELMAkGA1UEBhMCVVMxCzAJBgNVBAgMAk1BMQ8wDQYDVQQHDAZCb3N0b24x
+CzAJBgNVBAoMAkFJMQwwCgYDVQQLDANaUFIxGjAYBgNVBAMMEWF1dGhvcml0eS56
+cHIub3JnMB4XDTI1MDQyMjE5NDI1MFoXDTI2MDQyMjE5NDI1MFowFjEUMBIGA1UE
+AwwLYmFzLnpwci5vcmcwKjAFBgMrZW4DIQBNXMASeEGW3ctMJtw7R90cdlLCf0Gk
+hO9Wp+gJcQvCAqNPME0wCwYDVR0PBAQDAgMIMB0GA1UdDgQWBBTGlOk8ool6B5Hc
+yWQ2ccZZO9fHijAfBgNVHSMEGDAWgBTXkyt7dSNy0AvuM57CcuqTVg0EQjANBgkq
+hkiG9w0BAQsFAAOCAgEAFf2OnYsNdvjIty6csAUXLmY7pXMyucWTn5x6l0IVU+BO
+2DFVUorEFE9Wfa6e/SuVnBnNe1jHcFN4RuA/Y/UVR1RHOePY1IT7ktRfje1BBFlI
+D6H1LhxtdkKUhdOP1xqyNIpi6x7sH8MKnbJSa8rig8usO15rDSHqkyR8RgViGTcT
+q+MMVLJXTy7qlAvIA21CQ9/P7c/VIw1BGSYsdaDSOhm4accX7ehnV9YOCiDYyTjY
+x8Eps7wj7u7vGPDZCc2N+SroYa1TpJ9Gffmx1lh3t6/HCDMuSymHbJhbN8X39jcD
+2KKeyVJpTl/EfQTOzA4ztOF1HiXzSyL/+F8BtnKPKsXK35b2s5O0NYDxtDHwHVHG
+t3npCLN1jWCzTA4ggkLB0hcpG5BvBEsSH7hjlidBCmeNlwY4vQmaDDVJQgCI3ivx
+DbQFb9lVBYEg73MARYcCfkL3oHaZKecNUi2iWl32aQH3IBqp3UciR0Lrt1zFVyAw
+aL0HpHww+ZyAYtgo5+0wskLyO9U+hKPXhpQifjm51YI5ISLcdlXch1pR6pE/EQxJ
+BriqxhRYR33Xnlb86e5JeKlXNCZFk4vybD5mozh03mu6AvO3XLd8hrmOT1gQfZTq
+n5ystfC9RDOzkrR8ICLvoWBQ52ctmNH3oWs1p1DT3uL6k3QMnNlejIkUqAY51aI=
+-----END CERTIFICATE-----
+"#;
+
+    #[test]
+    fn test_extract_cert_pem_data() {
+        let cert = from_pem(TEST_CERT_PEM.as_bytes()).unwrap();
+        let cns = common_name(&cert);
+        assert!(cns.is_some());
+        let cns = cns.unwrap();
+        assert_eq!(cns, "bas.zpr.org".to_string());
+    }
+
+    #[test]
+    fn test_that_self_signed_cert_encodes_cn() {
+        let keypair = NoiseKeypair::generate();
+        let self_signed_cert = generate_self_signed_noise_cert("foo.zpr", &keypair).unwrap();
+        let cn = common_name(&self_signed_cert).unwrap();
+        assert_eq!(cn, "foo.zpr".to_string());
+    }
+
+    const TEST_X25519_PRIV_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VuBCIEINjp9Br1Ykn9R6D2sCUkOUMJKSEZXMX5JPR65vb6+yl6\n-----END PRIVATE KEY-----\n";
+    const TEST_X25519_PUB_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEAFlTnsuk9He+ISGuIRgE37erOxcR3HhV3fFJt4NSyUH4=\n-----END PUBLIC KEY-----\n";
+
+    fn write_temp(name: &str, contents: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_load_noise_keys_roundtrip() {
+        use crate::km_noise::derive_public_key;
+
+        let priv_path = write_temp("zpr_test_noise_priv.pem", TEST_X25519_PRIV_PEM);
+        let pub_path = write_temp("zpr_test_noise_pub.pem", TEST_X25519_PUB_PEM);
+
+        let priv_key = load_noise_private_key(&priv_path).unwrap();
+        let pub_key = load_noise_public_key(&pub_path).unwrap();
+
+        std::fs::remove_file(&priv_path).ok();
+        std::fs::remove_file(&pub_path).ok();
+
+        assert_eq!(priv_key.len(), NOISE_KEY_LEN);
+        assert_eq!(pub_key.len(), NOISE_KEY_LEN);
+        assert_eq!(derive_public_key(&priv_key), pub_key);
+    }
+
+    #[test]
+    fn test_verify_ed25519_signature() {
+        let mut seed = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut seed).unwrap();
+        let signer = EdSigningKey::from_bytes(&seed);
+        let verifying = signer.verifying_key();
+
+        let name = Name::from_str("CN=ed25519.test").unwrap();
+        let mut serial_bytes = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut serial_bytes).unwrap();
+        serial_bytes[0] &= 0x7f;
+        let serial = SerialNumber::new(&serial_bytes).unwrap();
+        let validity = Validity::from_now(Duration::from_hours(24)).unwrap();
+        let spki = SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned {
+                oid: OID_ED25519,
+                parameters: None,
+            },
+            subject_public_key: BitString::from_bytes(verifying.as_bytes()).unwrap(),
+        };
+        let builder = CertificateBuilder::new(
+            NoiseCertProfile {
+                issuer: name.clone(),
+                subject: name,
+            },
+            serial,
+            validity,
+            spki,
+        )
+        .unwrap();
+        let cert = builder.build::<_, EdSignature>(&signer).unwrap();
+
+        // The correct Ed25519 key verifies the signature.
+        assert!(verify(&cert, public_key(&cert)).unwrap());
+        // A tampered key does not.
+        let mut tampered = public_key(&cert).clone();
+        let mut raw_tampered = tampered.subject_public_key.raw_bytes().to_vec();
+        raw_tampered[0] ^= 0xff;
+        tampered.subject_public_key = BitString::from_bytes(&raw_tampered).unwrap();
+        assert!(!verify(&cert, &tampered).unwrap());
+    }
+}
