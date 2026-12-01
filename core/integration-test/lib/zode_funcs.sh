@@ -31,8 +31,8 @@ KM_IMPL=${KM_IMPL:-noise}
 
 # Every binary under test defaults to the repository's debug build
 # (`cargo build --workspace` at the root, or `make build`); the *_BIN
-# variables override any of them.
-ZPR_TARGET_DIR=$(realpath "$(dirname "$0")/../../target/debug")
+# variables override any of them, and target/ need not exist when they do.
+ZPR_TARGET_DIR="$(realpath "$(dirname "$0")/../..")/target/debug"
 PH_BIN="${PH_BIN:-$ZPR_TARGET_DIR/ph}"
 PH_DEBUG_BIN="${PH_DEBUG_BIN:-$ZPR_TARGET_DIR/ph-cli}"
 VS_BIN="${VS_BIN:-$ZPR_TARGET_DIR/vs}"

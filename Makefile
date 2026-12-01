@@ -31,15 +31,18 @@ build:
 # scripts, the zpt ones against policies freshly compiled by this tree's zplc.
 test: zplc
 	cargo test --workspace
-	rm -rf $(TEST_PREGEN)
-	cp -r visaservice/integration-test/pregen $(TEST_PREGEN)
-	$(MAKE) -C $(TEST_PREGEN) rebuild ZPLC=$(ZPLC)
-	PREGEN=$(TEST_PREGEN) $(MAKE) -C visaservice test-go test-integration
+	rm -rf "$(TEST_PREGEN)"
+	cp -r visaservice/integration-test/pregen "$(TEST_PREGEN)"
+	rm -f "$(TEST_PREGEN)"/*.bin2
+	$(MAKE) -C "$(TEST_PREGEN)" all ZPLC="$(ZPLC)"
+	PREGEN="$(TEST_PREGEN)" $(MAKE) -C visaservice test-go test-integration
 
 # Recompile the visa service's checked-in integration-test policies in place
-# with this tree's zplc, for committing after a policy or compiler change.
+# with this tree's zplc, after a policy or compiler change. Each compiled
+# policy records the compile host and user (`zpdump` shows them): check that
+# metadata before committing the result to this public repository.
 pregen: zplc
-	$(MAKE) -C visaservice pregen ZPLC=$(ZPLC)
+	$(MAKE) -C visaservice pregen ZPLC="$(ZPLC)"
 
 # The ZPL compiler that test and pregen use.
 zplc:
