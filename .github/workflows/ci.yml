@@ -23,11 +23,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Cancel a superseded run on a branch or pull request, but let every commit
-# pushed to main finish: each one must be shown green.
+# Cancel a superseded run on a branch or pull request. Every commit pushed to
+# main gets a group of its own, so none is cancelled or replaced while
+# queued: each one must be shown green.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

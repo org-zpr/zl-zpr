@@ -1,0 +1,18 @@
+# Notify Slack when a review is requested on a pull request in this
+# repository. Without the SLACK_ALERT_WEBHOOK_URL secret the notification is
+# skipped and the job still succeeds (pr-review-notify.yml).
+
+name: PR Notifications
+
+on:
+  pull_request:
+    types:
+      - review_requested
+
+permissions: {}
+
+jobs:
+  notify:
+    uses: ./.github/workflows/pr-review-notify.yml
+    secrets:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_ALERT_WEBHOOK_URL }}

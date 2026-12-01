@@ -1,15 +1,17 @@
 # Post a Slack message when someone is asked to review a pull request.
 #
-# The webhook comes from the SLACK_ALERT_WEBHOOK_URL secret. Where it is not
-# set (a repository without it, or a pull request from a fork, which gets no
-# secrets) the job skips the message and succeeds.
+# A reusable workflow: this repository's pr-notify.yml calls it, and so may
+# other repositories. The webhook is the SLACK_WEBHOOK_URL secret. Where the
+# caller has none to pass (the secret is not configured, or a pull request
+# from a fork, which gets no secrets) the job skips the message and succeeds.
 
 name: PR Review Slack Notification
 
 on:
-  pull_request:
-    types:
-      - review_requested
+  workflow_call:
+    secrets:
+      SLACK_WEBHOOK_URL:
+        required: false
 
 permissions: {}
 
@@ -18,12 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_ALERT_WEBHOOK_URL }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
 
     steps:
       - name: No webhook configured
         if: env.SLACK_WEBHOOK_URL == ''
-        run: echo "SLACK_ALERT_WEBHOOK_URL is not set; no Slack notification sent."
+        run: echo "No Slack webhook configured; no notification sent."
 
       - name: Build Slack payload
         if: env.SLACK_WEBHOOK_URL != ''
