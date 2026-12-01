@@ -93,7 +93,8 @@ tree is known to work with. It changes by ordinary pull request.
   commit built.
 
 `demo/dns-demo/Makefile`'s `coredns` target uses the same file and the same
-format rule: it checks `coredns.ref`, and builds CoreDNS in a detached
+rules: it checks the raw `coredns.ref` and that it names a commit object,
+and builds CoreDNS in a detached
 worktree of `COREDNS_DIR` (default `../zl-zpr-coredns`) at that commit. The
 worktree is a fresh `mktemp -d` directory under `target/` per run, so
 concurrent runs never share one, and is removed however the build ends.

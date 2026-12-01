@@ -62,14 +62,22 @@ coredns:
 		echo "coredns.ref must hold exactly one line of 40 lowercase hex characters" >&2; \
 		exit 1; \
 	}
+	@# A commit object, not an annotated tag's id: zpr-dev build records the
+	@# pin as the commit built, so both entry points refuse anything else.
+	@test "$$(git -C "$(COREDNS_DIR)" cat-file -t "$(COREDNS_REF)" 2>/dev/null)" = commit || { \
+		echo "coredns.ref names $(COREDNS_REF), which is not a commit in $(COREDNS_DIR) (fetch it there first)" >&2; \
+		exit 1; \
+	}
 	mkdir -p bin "$(TARGET_DIR)"
 	@# A scratch worktree per run, under the gitignored target/, so
 	@# concurrent runs never share one. It is removed however the build
-	@# ends; when `worktree add` itself failed it is still the empty
+	@# ends, interrupted included (an INT or TERM exits through the EXIT
+	@# trap); when `worktree add` itself failed it is still the empty
 	@# directory mktemp made.
 	set -e; \
 	src=$$(mktemp -d "$(TARGET_DIR)/coredns-src.XXXXXX"); \
 	trap 'git -C "$(COREDNS_DIR)" worktree remove --force "$$src" || rmdir "$$src"' EXIT; \
+	trap 'exit 1' INT TERM; \
 	git -C "$(COREDNS_DIR)" worktree add --detach "$$src" "$(COREDNS_REF)"; \
 	$(MAKE) -C "$$src" build; \
 	cp "$$src/bin/coredns" bin/

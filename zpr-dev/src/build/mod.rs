@@ -931,17 +931,19 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     // Building first would spend the whole build on a run already known to
     // fail; skipping the report would leave no record of why (spec-003).
     if !inputs.refused.is_empty() {
-        write_report(
-            inputs,
-            &dist,
-            Vec::new(),
-            inputs.refused.clone(),
-            false,
-            None,
-        )?;
+        // Every other selected tier is recorded with why it did not run,
+        // so the report never leaves a bare "not run" to inference.
+        let refused: Vec<&str> = inputs.refused.keys().map(String::as_str).collect();
+        let mut tier_results = inputs.refused.clone();
+        for tier in tiers::known() {
+            if inputs.selection.contains(tier) && !tier_results.contains_key(*tier) {
+                let reason = format!("not run: requested tier {} cannot run", refused.join(", "));
+                tier_results.insert(tier.to_string(), Tier::skipped(&reason));
+            }
+        }
+        write_report(inputs, &dist, Vec::new(), tier_results, false, None)?;
         if !inputs.quiet {
-            let failed: Vec<&str> = inputs.refused.keys().map(String::as_str).collect();
-            for line in tier_failure_lines(&failed, &inputs.refused) {
+            for line in tier_failure_lines(&refused, &inputs.refused) {
                 println!("{line}");
             }
         }
@@ -2386,8 +2388,9 @@ mod tests {
             yaml["resolved"]["tests_requested"].as_str(),
             Some("unit,docker")
         );
-        assert!(
-            yaml["resolved"]["tests_skipped"]["unit"].is_string(),
+        assert_eq!(
+            yaml["resolved"]["tests_skipped"]["unit"].as_str(),
+            Some("not run: requested tier docker cannot run"),
             "{text}"
         );
     }
