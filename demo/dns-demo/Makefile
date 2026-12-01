@@ -19,9 +19,8 @@
 REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
 TARGET_DIR := $(REPO_ROOT)/target
 COREDNS_DIR ?= $(REPO_ROOT)/../zl-zpr-coredns
-COREDNS_REF := $(shell cat "$(REPO_ROOT)/coredns.ref")
-# Scratch worktree for the CoreDNS build, under the gitignored target/.
-COREDNS_SRC := $(TARGET_DIR)/coredns-src
+COREDNS_REF_FILE := $(REPO_ROOT)/coredns.ref
+COREDNS_REF := $(shell cat "$(COREDNS_REF_FILE)")
 
 .PHONY: all ph visaservice compiler coredns clean
 
@@ -54,17 +53,26 @@ coredns:
 		echo "COREDNS_DIR=$(COREDNS_DIR) is not a zl-zpr-coredns checkout" >&2; \
 		exit 1; \
 	}
-	@printf '%s\n' "$(COREDNS_REF)" | grep -qxE '[0-9a-f]{40}' || { \
+	@# $(shell) strips trailing newlines, so the raw file must also equal
+	@# the sha byte for byte, with or without one trailing newline: the
+	@# rule zpr-dev build applies.
+	@printf '%s\n' "$(COREDNS_REF)" | grep -qxE '[0-9a-f]{40}' && \
+	{ printf '%s\n' "$(COREDNS_REF)" | cmp -s - "$(COREDNS_REF_FILE)" || \
+	  printf '%s' "$(COREDNS_REF)" | cmp -s - "$(COREDNS_REF_FILE)"; } || { \
 		echo "coredns.ref must hold exactly one line of 40 lowercase hex characters" >&2; \
 		exit 1; \
 	}
-	mkdir -p bin
-	rm -rf "$(COREDNS_SRC)"
-	git -C "$(COREDNS_DIR)" worktree prune
-	git -C "$(COREDNS_DIR)" worktree add --detach "$(COREDNS_SRC)" "$(COREDNS_REF)"
-	$(MAKE) -C "$(COREDNS_SRC)" build
-	cp "$(COREDNS_SRC)/bin/coredns" bin/
-	git -C "$(COREDNS_DIR)" worktree remove --force "$(COREDNS_SRC)"
+	mkdir -p bin "$(TARGET_DIR)"
+	@# A scratch worktree per run, under the gitignored target/, so
+	@# concurrent runs never share one. It is removed however the build
+	@# ends; when `worktree add` itself failed it is still the empty
+	@# directory mktemp made.
+	set -e; \
+	src=$$(mktemp -d "$(TARGET_DIR)/coredns-src.XXXXXX"); \
+	trap 'git -C "$(COREDNS_DIR)" worktree remove --force "$$src" || rmdir "$$src"' EXIT; \
+	git -C "$(COREDNS_DIR)" worktree add --detach "$$src" "$(COREDNS_REF)"; \
+	$(MAKE) -C "$$src" build; \
+	cp "$$src/bin/coredns" bin/
 
 clean:
 	rm -rf bin

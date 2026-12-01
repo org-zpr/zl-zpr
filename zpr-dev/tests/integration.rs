@@ -103,6 +103,20 @@ fn build_rejects_a_malformed_coredns_ref() {
     assert!(all.contains("40 lowercase hex"), "{all}");
 }
 
+/// The committed pin is read byte for byte: a valid sha with a trailing
+/// blank line, or with leading spaces, is rejected rather than trimmed into
+/// shape.
+#[test]
+fn build_rejects_a_coredns_ref_with_extra_whitespace() {
+    let fixture = Fixture::new();
+    let pin = common::git(&fixture.coredns, &["rev-parse", "HEAD"]);
+    for text in [format!("{pin}\n\n"), format!("  {pin}\n")] {
+        fixture.commit(&[("coredns.ref", Some(&text))]);
+        let all = output_with_code(&fixture.run(&["build", "--dry-run"]), 1);
+        assert!(all.contains("40 lowercase hex"), "{text:?}: {all}");
+    }
+}
+
 /// An unknown `REF` exits 1 naming the repository and the ref.
 #[test]
 fn build_dry_run_unknown_ref_exits_one_naming_repo_and_ref() {

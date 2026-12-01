@@ -78,19 +78,25 @@ tree is known to work with. It changes by ordinary pull request.
 - It is read from the **resolved commit's tree**, not from the working tree,
   so building an older commit builds the CoreDNS that commit pinned.
 - It must be exactly one line of 40 lowercase hexadecimal characters, with an
-  optional trailing newline. Anything else — a short sha, a branch or tag
-  name, two lines, an empty file, uppercase hex — is an error naming the
-  file. A missing file is an error naming it. Only a full sha is accepted
+  optional trailing newline. The committed bytes are judged as they are,
+  never trimmed. Anything else — a short sha, a branch or tag name, two
+  lines, a trailing blank line, leading spaces, an empty file, uppercase
+  hex — is an error naming the file. A missing file is an error naming it. Only a full sha is accepted
   because a branch or tag can move and a short sha can become ambiguous: the
   pin must name one commit, forever.
 - The sha is resolved in the CoreDNS checkout given by `--coredns`, default
   `<repository root>/../zl-zpr-coredns`. That checkout must already contain
   the commit; `zpr-dev` does not fetch it. A commit missing from the checkout
-  is an error naming the sha and the checkout (exit 1).
+  is an error naming the sha and the checkout (exit 1). The sha must name a
+  commit object: an annotated tag's object id is refused even though it
+  peels to a commit, because the report records the pin as the CoreDNS
+  commit built.
 
-`demo/dns-demo/Makefile`'s `coredns` target uses the same file: it reads
-`coredns.ref`, checks its format, and builds CoreDNS in a temporary detached
-worktree of `COREDNS_DIR` (default `../zl-zpr-coredns`) at that commit.
+`demo/dns-demo/Makefile`'s `coredns` target uses the same file and the same
+format rule: it checks `coredns.ref`, and builds CoreDNS in a detached
+worktree of `COREDNS_DIR` (default `../zl-zpr-coredns`) at that commit. The
+worktree is a fresh `mktemp -d` directory under `target/` per run, so
+concurrent runs never share one, and is removed however the build ends.
 
 ### 2.3 Build name and build directory
 
@@ -227,7 +233,10 @@ risk.
   explicit. A tier that was asked for explicitly — named in a `--test` list
   or covered by `--test all` — and cannot run is an error (exit 1); a
   default-selected tier that cannot run is reported `skipped` with the
-  probe's failure text as the reason. So the report's `tiers:` block, not the
+  probe's failure text as the reason. An explicit tier that cannot run is
+  refused before anything is built, and the report is still written, the
+  tier recorded `skipped` with the refusal's text (`--test <tier> was
+  requested but cannot run: <probe reason>`). So the report's `tiers:` block, not the
   exit status, is the record of coverage. A skipped test is always visible in
   the output **and** in the report — a green run must never overstate
   coverage.
@@ -275,15 +284,7 @@ risk.
   which also adds a generated coverage note quoting the host route's real
   failure — `netns integration tests ran in a privileged Docker container,
   not on the host (host route unavailable: <reason>)` — so a green report
-  never implies the tests ran on the host. Each route also has a floor on
-  the worktree, checked once it exists: the host route requires
-  `core/integration-test/lib/common_funcs.sh` to define `pkill_own`
-  (zipline#191), whose absence means scripts that still call `sudo` and
-  share fixed namespace names; the container route requires
-  `core/integration-test/Makefile` to define `FORWARD_ENV`. A host selection
-  that misses its floor falls back to the container when a Docker daemon
-  answered at probe time, quoting the host floor as the host route's
-  failure; otherwise the tier skips or errors with both gaps (§9.3).
+  never implies the tests ran on the host.
 - `a2a-pubkey-test.sh` needs a `ph` built with `enable-security-testing`;
   the tier builds it in the `zl-zpr` worktree, at `target/debug/ph`, and
   that binary must never be staged into `dist/`. After the tiers, the build
@@ -372,8 +373,10 @@ tests:
 
 - **`coredns.ref` parsing**: one line of 40 lowercase hex characters is
   accepted with or without a trailing newline; a 7-character sha, `main`,
-  two lines, an empty string and uppercase hex are rejected; a missing file
-  fails with a message naming its path.
+  two lines, an empty string and uppercase hex are rejected; a committed pin
+  with a trailing blank line or leading spaces is rejected; a missing file
+  fails with a message naming its path; a pin naming an annotated tag
+  object is rejected.
 - **Ref resolution**: a tag, a branch, a short sha and a full sha resolve to
   the same 40-character sha; an unknown ref errors naming the ref; a CoreDNS
   commit missing from the checkout errors.
@@ -560,16 +563,15 @@ host NATs for them. An unprivileged user namespace has no `CAP_NET_ADMIN`
 over the host's network namespace. It is a manual tool, not part of this
 tier. ([zipline#191](https://github.com/org-zpr/zl-zipline/issues/191))
 
-**The host route has a worktree floor, like the container route.** The
-route is chosen from live host probes before any worktree exists, but the
-core sources being built could predate zipline#191, with scripts that still
-use `sudo` and fixed namespace names; run on the host, now four at once,
-they fail or collide. So once the worktree exists the host route requires
-`pkill_own` in `common_funcs.sh` — added by the same change that converted
-every script — and a worktree without it falls back to the container, or
-skips, exactly as a probe miss would. Found in review of
-zl-zpr-dev-context#65, when the build that was then the default pinned such
-a core. ([zipline#192](https://github.com/org-zpr/zl-zipline/issues/192))
+**The routes' worktree floors are gone.** Until zl-zipline#311 each route
+checked the built worktree once it existed: the host route required
+`pkill_own` in `common_funcs.sh` (zipline#191), the container route a
+`FORWARD_ENV` Makefile (zipline#93), so an old core pinned by a build set
+fell back or skipped instead of running sudo-based scripts four at once
+(found in review of zl-zpr-dev-context#65). `zpr-dev build` now builds only
+commits of this repository that carry `coredns.ref`, and every such commit
+already has both, so the floors could no longer trigger and were deleted.
+([zipline#192](https://github.com/org-zpr/zl-zipline/issues/192))
 
 **`--prompt-for-sudo` is retired, and the route probe is `unshare -nr
 true`.** Nothing in the tier uses sudo any more, so the prompt, the

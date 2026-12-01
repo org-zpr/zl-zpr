@@ -12,6 +12,15 @@ use anyhow::{Result, bail};
 /// Runs `git` with `args` in `dir` and returns its trimmed stdout. A nonzero
 /// exit becomes an error carrying git's stderr.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let stdout = git_raw(dir, args)?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+/// Runs `git` with `args` in `dir` and returns its stdout byte for byte,
+/// untrimmed: for reading committed file contents whose exact bytes are
+/// validated, such as `coredns.ref`. A nonzero exit becomes an error carrying
+/// git's stderr.
+pub fn git_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .current_dir(dir)
         .args(args)
@@ -26,7 +35,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output.stdout)
 }
 
 /// True when `dir` is itself the root of a Git working tree. The comparison

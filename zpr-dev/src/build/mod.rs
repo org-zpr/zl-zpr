@@ -48,16 +48,24 @@ pub fn read_coredns_ref(text: &str) -> Result<String> {
 
 /// Reads `coredns.ref` from the tree of commit `sha` in `root` — the commit
 /// being built, not the working tree, so the pin always matches the source.
-/// A missing file is an error naming it.
+/// The blob is read byte for byte (`git cat-file -p`, untrimmed) so that
+/// [`read_coredns_ref`] judges exactly what was committed: stray whitespace
+/// or blank lines are rejected, never trimmed into shape. A missing file is
+/// an error naming it.
 fn load_coredns_ref(root: &Path, sha: &str) -> Result<String> {
-    let text =
-        crate::git::git(root, &["show", &format!("{sha}:{COREDNS_REF_FILE}")]).map_err(|e| {
-            anyhow::anyhow!(
-                "cannot read {COREDNS_REF_FILE} at {} in {}: {e}",
-                &sha[..12.min(sha.len())],
-                root.display()
-            )
-        })?;
+    let short = &sha[..12.min(sha.len())];
+    let bytes = crate::git::git_raw(
+        root,
+        &["cat-file", "-p", &format!("{sha}:{COREDNS_REF_FILE}")],
+    )
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "cannot read {COREDNS_REF_FILE} at {short} in {}: {e}",
+            root.display()
+        )
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("{COREDNS_REF_FILE} at {short} is not valid UTF-8"))?;
     read_coredns_ref(&text)
 }
 
@@ -90,13 +98,23 @@ pub fn resolve(root: &Path, reference: &str, coredns: &Path) -> Result<Vec<Resol
             coredns.display()
         );
     }
-    crate::git::rev_parse(coredns, &coredns_sha).map_err(|_| {
+    let commit = crate::git::rev_parse(coredns, &coredns_sha).map_err(|_| {
         anyhow::anyhow!(
             "{COREDNS} at {} does not have commit {coredns_sha} named by \
              {COREDNS_REF_FILE}; fetch it there first",
             coredns.display()
         )
     })?;
+    // `rev_parse` peels to a commit, so an annotated tag's object id
+    // resolves to a different sha. The pin is defined as a commit sha, and
+    // the report records the pin, so anything else is refused rather than
+    // recorded under an id that is not the commit built.
+    if commit != coredns_sha {
+        bail!(
+            "{COREDNS_REF_FILE} names {coredns_sha}, which is not a commit in {COREDNS} \
+             (it peels to {commit}); pin the commit sha"
+        );
+    }
     Ok(vec![
         Resolved {
             repo: MONOREPO.to_string(),
@@ -293,40 +311,15 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
 
     // The end-to-end tiers' prerequisite probes (task B5), resolved before
     // any building: an explicitly requested tier that cannot run is a
-    // gate-style finding — this machine cannot run what was asked — so it
-    // exits 1 before fifteen minutes of cargo, not after (approved Q1 on
-    // zipline#62). A default-selected tier's failure becomes its skip reason.
-    let mut netns_runner: Option<Result<tiers::NetnsRunner, String>> = None;
-    let mut docker_skip: Option<String> = None;
-    let mut valkey: Option<PathBuf> = None;
-    if selection.contains("netns") || selection.contains("docker") {
-        let probes = tiers::Probes::gather();
-        valkey = probes.valkey_server.clone();
-        if selection.contains("netns") {
-            if let Err(error) = tiers::check_gate(
-                "netns",
-                tiers::netns_gate(&probes),
-                selection.is_explicit("netns"),
-            ) {
-                eprintln!("error: {error:#}");
-                return Ok(std::process::ExitCode::from(1));
-            }
-            netns_runner = Some(tiers::select_netns_runner(&probes));
-        }
-        if selection.contains("docker") {
-            match tiers::check_gate(
-                "docker",
-                tiers::docker_gate(&probes),
-                selection.is_explicit("docker"),
-            ) {
-                Ok(reason) => docker_skip = reason,
-                Err(error) => {
-                    eprintln!("error: {error:#}");
-                    return Ok(std::process::ExitCode::from(1));
-                }
-            }
-        }
-    }
+    // gate-style finding — this machine cannot run what was asked — so the
+    // run writes its report and exits 1 before fifteen minutes of cargo, not
+    // after (approved Q1 on zipline#62). A default-selected tier's failure
+    // becomes its skip reason.
+    let gates = if selection.contains("netns") || selection.contains("docker") {
+        gate_tiers(&selection, &tiers::Probes::gather())
+    } else {
+        TierGates::default()
+    };
 
     let ok = execute_build(&BuildInputs {
         name: &name,
@@ -338,9 +331,10 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
         quiet: ctx.quiet,
         no_tarball: args.no_tarball,
         selection: &selection,
-        netns_runner,
-        docker_skip,
-        valkey,
+        netns_runner: gates.netns_runner,
+        docker_skip: gates.docker_skip,
+        valkey: gates.valkey,
+        refused: gates.refused,
         verbose: ctx.verbose,
         jobs: args.jobs,
         notes: &args.note,
@@ -358,6 +352,59 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
     } else {
         std::process::ExitCode::from(1)
     })
+}
+
+/// What the end-to-end tiers' prerequisite probes decided for one run,
+/// before anything is built. Empty (the default) when neither end-to-end
+/// tier is selected.
+#[derive(Default)]
+struct TierGates {
+    /// The netns route, as [`BuildInputs::netns_runner`] takes it.
+    netns_runner: Option<Result<tiers::NetnsRunner, String>>,
+    /// The docker tier's skip reason, as [`BuildInputs::docker_skip`].
+    docker_skip: Option<String>,
+    /// Where the probe found `valkey-server`.
+    valkey: Option<PathBuf>,
+    /// Explicitly requested tiers that cannot run, as
+    /// [`BuildInputs::refused`].
+    refused: BTreeMap<String, Tier>,
+}
+
+/// Applies the netns and docker gates to `probes` under the approved Q1
+/// policy (zipline#62): a default-selected tier that cannot run becomes a
+/// skip reason; an explicitly requested one is refused — printed as an
+/// error and recorded `skipped` with the error text, so the report still
+/// says why. Pure: the probes are injected.
+fn gate_tiers(selection: &tiers::Selection, probes: &tiers::Probes) -> TierGates {
+    let mut gates = TierGates {
+        valkey: probes.valkey_server.clone(),
+        ..TierGates::default()
+    };
+    let refuse = |refused: &mut BTreeMap<String, Tier>, tier: &str, error: anyhow::Error| {
+        eprintln!("error: {error:#}");
+        refused.insert(tier.to_string(), Tier::skipped(&error.to_string()));
+    };
+    if selection.contains("netns") {
+        match tiers::check_gate(
+            "netns",
+            tiers::netns_gate(probes),
+            selection.is_explicit("netns"),
+        ) {
+            Ok(_) => gates.netns_runner = Some(tiers::select_netns_runner(probes)),
+            Err(error) => refuse(&mut gates.refused, "netns", error),
+        }
+    }
+    if selection.contains("docker") {
+        match tiers::check_gate(
+            "docker",
+            tiers::docker_gate(probes),
+            selection.is_explicit("docker"),
+        ) {
+            Ok(reason) => gates.docker_skip = reason,
+            Err(error) => refuse(&mut gates.refused, "docker", error),
+        }
+    }
+    gates
 }
 
 /// The `build --clean` path (zipline#71): removes the build directory and
@@ -577,7 +624,7 @@ impl Tier {
     }
 
     /// The report record of a tier that did not run, with why: a failed
-    /// prerequisite probe or an execution-time floor. Always
+    /// prerequisite probe or a missing route. Always
     /// recorded — a skipped tier must be visible in the report and never
     /// presented as coverage (spec-003; zipline#62).
     pub fn skipped(reason: &str) -> Tier {
@@ -737,6 +784,10 @@ struct BuildInputs<'a> {
     /// Where the netns probe found `valkey-server`; `None` whenever the
     /// netns tier is skipped or unselected.
     valkey: Option<PathBuf>,
+    /// Explicitly requested tiers whose probe failed in `run()`, each
+    /// recorded `skipped` with the refusal's text. When any is present,
+    /// nothing is built: the report is written and the run fails (exit 1).
+    refused: BTreeMap<String, Tier>,
     /// `--verbose`: the netns scripts get `ZPR_TEST_VERBOSE=1`.
     verbose: bool,
     /// The operator's `--jobs` override for the netns tier's width, on
@@ -875,6 +926,27 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     let dist = inputs.build_dir.join("dist");
     let logs = inputs.build_dir.join("logs");
     let src = inputs.build_dir.join("src");
+
+    // -- an explicitly requested tier cannot run: report and stop ------------
+    // Building first would spend the whole build on a run already known to
+    // fail; skipping the report would leave no record of why (spec-003).
+    if !inputs.refused.is_empty() {
+        write_report(
+            inputs,
+            &dist,
+            Vec::new(),
+            inputs.refused.clone(),
+            false,
+            None,
+        )?;
+        if !inputs.quiet {
+            let failed: Vec<&str> = inputs.refused.keys().map(String::as_str).collect();
+            for line in tier_failure_lines(&failed, &inputs.refused) {
+                println!("{line}");
+            }
+        }
+        return Ok(false);
+    }
     std::fs::create_dir_all(&src)?;
 
     // -- worktrees: one per resolved repository that has a recipe ------------
@@ -962,143 +1034,80 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     // docker-test` (zipline#93); no route at all skips with the
     // selector's two-route reason.
     if failure.is_none() && inputs.selection.contains("netns") {
-        let monorepo = src.join(MONOREPO);
         // The not-run reason, when no runner was selected at all: the
         // selector's two-route text, carried verbatim so the report and
-        // the selector can never disagree (zipline#92). A `Container`
-        // selection runs since zipline#93 — its remaining prerequisite, the
-        // worktree's Makefile floor, is checked below against the actual
-        // worktree.
-        let skip_reason = match &inputs.netns_runner {
-            Some(Ok(_)) => None,
-            Some(Err(reason)) => Some(reason.clone()),
+        // the selector can never disagree (zipline#92).
+        let runner = match &inputs.netns_runner {
+            Some(Ok(runner)) => Ok(runner),
+            Some(Err(reason)) => Err(reason.clone()),
             // Inconsistent caller: the tier is selected but no selection
             // was stored. Refusing to run beats guessing a route.
-            None => Some("netns runner selection missing".to_string()),
+            None => Err("netns runner selection missing".to_string()),
         };
-        match (skip_reason, &inputs.valkey) {
-            (Some(reason), _) => {
+        match runner {
+            Err(reason) => {
                 if !inputs.quiet {
                     println!("netns tier: skipped ({reason})");
                 }
                 tier_results.insert("netns".to_string(), Tier::skipped(&reason));
             }
-            (None, valkey) => {
-                // skip_reason is None only when the stored runner is
-                // Some(Ok(..)); the defensive default cannot be reached
-                // while that invariant holds.
-                let selected = match &inputs.netns_runner {
-                    Some(Ok(runner)) => runner.clone(),
-                    _ => tiers::NetnsRunner::Host {
-                        docker_fallback: Err("netns runner selection missing".to_string()),
-                    },
-                };
-                let sha = inputs
-                    .resolved
-                    .iter()
-                    .find(|entry| entry.repo == MONOREPO)
-                    .map(|entry| entry.sha.get(..7).unwrap_or(&entry.sha).to_string())
-                    .unwrap_or_default();
-                // The routes' floors, checked here rather than at the gate
-                // because the worktree does not exist at gate time: the
-                // container route needs a Makefile that forwards the
-                // environment (zipline#93, contract 1), and the host route
-                // needs the unprivileged harness, or an older core would
-                // run sudo-based, shared-name scripts on the host (review
-                // of zl-zpr-dev-context#65). A host
-                // selection on an older worktree falls to the container
-                // when Docker answered at probe time. `check_gate` keeps the
-                // explicitness rule: a default selection skips visibly, an
-                // explicit `--test netns` / `--test all` errors.
-                let (runner, floor) =
-                    match tiers::apply_runner_floors(&selected, &monorepo.join("core"), &sha) {
-                        Ok(runner) => (runner, Ok(())),
-                        Err(reason) => (selected, Err(reason)),
-                    };
-                if let Err(reason) = floor {
-                    match tiers::check_gate(
-                        "netns",
-                        tiers::TierGate::Skip(reason),
-                        inputs.selection.is_explicit("netns"),
-                    ) {
-                        Ok(Some(reason)) => {
-                            if !inputs.quiet {
-                                println!("netns tier: skipped ({reason})");
-                            }
-                            tier_results.insert("netns".to_string(), Tier::skipped(&reason));
-                        }
-                        // check_gate on a Skip never returns Ok(None).
-                        Ok(None) => unreachable!("check_gate mapped a Skip to Run"),
-                        Err(error) => {
-                            // An explicit request that cannot run is a
-                            // gate-style finding: exit 1 through the tier
-                            // failure path, not a `?`-propagated exit 2 —
-                            // and the report still records the tier as
-                            // skipped, with the reason (spec-003).
-                            eprintln!("error: {error:#}");
-                            failed_tiers.push("netns");
-                            let reason = error.to_string();
-                            tier_results.insert("netns".to_string(), Tier::skipped(&reason));
-                        }
+            Ok(runner) => {
+                if !inputs.quiet {
+                    // The container header names the fallback and quotes
+                    // the host route's real failure (zipline#93 step 5).
+                    println!("{}", tiers::netns_tier_header(runner));
+                }
+                // The probe passed, so valkey was found; the fallback name
+                // only defends against an inconsistent caller.
+                let valkey = inputs
+                    .valkey
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("valkey-server"));
+                // Planning is fallible since zipline#103: an unlisted
+                // top-level `*-test.sh` in the worktree fails the tier
+                // here, before anything runs — a drifted script list is
+                // a finding, never silently reduced coverage.
+                match tiers::netns_plan(
+                    &src.join(MONOREPO),
+                    &dist,
+                    &valkey,
+                    inputs.verbose,
+                    runner,
+                    inputs.build_dir,
+                    inputs.jobs,
+                ) {
+                    Err(error) => {
+                        eprintln!("error: {error:#}");
+                        failed_tiers.push("netns");
+                        tier_results.insert(
+                            "netns".to_string(),
+                            Tier {
+                                status: "failed".to_string(),
+                                reason: Some(error.to_string()),
+                                repos: BTreeMap::new(),
+                                privilege: None,
+                            },
+                        );
                     }
-                } else {
-                    if !inputs.quiet {
-                        // The container header names the fallback and quotes
-                        // the host route's real failure (zipline#93 step 5).
-                        println!("{}", tiers::netns_tier_header(&runner));
-                    }
-                    // The probe passed, so valkey was found; the fallback name
-                    // only defends against an inconsistent caller.
-                    let valkey = valkey
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from("valkey-server"));
-                    // Planning is fallible since zipline#103: an unlisted
-                    // top-level `*-test.sh` in the worktree fails the tier
-                    // here, before anything runs — a drifted script list is
-                    // a finding, never silently reduced coverage.
-                    match tiers::netns_plan(
-                        &monorepo,
-                        &dist,
-                        &valkey,
-                        inputs.verbose,
-                        &runner,
-                        inputs.build_dir,
-                        inputs.jobs,
-                    ) {
-                        Err(error) => {
-                            eprintln!("error: {error:#}");
+                    Ok(plan) => {
+                        let outcome = tiers::run_netns(&plan, &logs, inputs.quiet);
+                        if !outcome.passed {
                             failed_tiers.push("netns");
-                            tier_results.insert(
-                                "netns".to_string(),
-                                Tier {
-                                    status: "failed".to_string(),
-                                    reason: Some(error.to_string()),
-                                    repos: BTreeMap::new(),
-                                    privilege: None,
-                                },
-                            );
                         }
-                        Ok(plan) => {
-                            let outcome = tiers::run_netns(&plan, &logs, inputs.quiet);
-                            if !outcome.passed {
-                                failed_tiers.push("netns");
-                            }
-                            // The coverage note exists iff the container route
-                            // actually ran, quoting the real host gap
-                            // (zipline#93, contract 2).
-                            if let tiers::NetnsRunner::Container { host_reason } = &runner {
-                                netns_container_note = Some(format!(
-                                    "netns integration tests ran in a privileged Docker \
-                                     container, not on the host (host route unavailable: \
-                                     {host_reason})"
-                                ));
-                            }
-                            // A tier that ran records how it was privileged,
-                            // derived from the route (zipline#192).
-                            let tier =
-                                Tier::from_outcome(&outcome).with_privilege(runner.privilege());
-                            tier_results.insert("netns".to_string(), tier);
+                        // The coverage note exists iff the container route
+                        // actually ran, quoting the real host gap
+                        // (zipline#93, contract 2).
+                        if let tiers::NetnsRunner::Container { host_reason } = runner {
+                            netns_container_note = Some(format!(
+                                "netns integration tests ran in a privileged Docker \
+                                 container, not on the host (host route unavailable: \
+                                 {host_reason})"
+                            ));
                         }
+                        // A tier that ran records how it was privileged,
+                        // derived from the route (zipline#192).
+                        let tier = Tier::from_outcome(&outcome).with_privilege(runner.privilege());
+                        tier_results.insert("netns".to_string(), tier);
                     }
                 }
             }
@@ -1142,33 +1151,14 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     }
 
     // -- the build report, written even on build or tier failure -------------
-    let mut report = new_report(inputs.name, inputs.reference, inputs.resolved);
-    report.resolved.host = host_stamps();
-    report.resolved.binaries = digest_binaries(&dist, &worktrees)?;
-    // What the run did not cover, spelled out for the reader (zipline#87):
-    // a green report must never leave the tiers it skipped to inference.
-    let coverage = coverage_summary(
-        inputs.selection,
-        &tier_results,
+    let report = write_report(
+        inputs,
+        &dist,
+        digest_binaries(&dist, &worktrees)?,
+        tier_results,
         failure.is_some(),
         netns_container_note.as_deref(),
-        inputs.notes,
-    );
-    report.resolved.tests_requested = inputs.selection.requested().to_string();
-    report.resolved.tests_skipped = coverage.skipped;
-    report.resolved.notes = coverage.notes;
-    report.resolved.tiers = tier_results;
-    let report_file = dist.join(REPORT_FILE);
-    std::fs::write(&report_file, report_yaml(&report)?)
-        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", report_file.display()))?;
-    if !inputs.quiet {
-        println!("build report: {}", report_file.display());
-        // The same notes on the terminal, so the run's summary and the
-        // file it wrote never disagree about coverage.
-        for note in &report.resolved.notes {
-            println!("note: {note}");
-        }
-    }
+    )?;
 
     if let Some(failure) = failure {
         // Worktrees stay for debugging; dist/ (with the report) survives.
@@ -1212,6 +1202,46 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
         let _ = std::fs::remove_dir(&src);
     }
     Ok(true)
+}
+
+/// Writes the build report to `dist/zpr-build-report.yaml` and returns it:
+/// the resolution, the host stamps, `binaries`, the tier results and the
+/// coverage they leave out (zipline#87) — a green report must never leave
+/// the tiers it skipped to inference. Unless quiet, prints the report's path
+/// and its notes, so the run's summary and the file it wrote never disagree
+/// about coverage.
+fn write_report(
+    inputs: &BuildInputs,
+    dist: &Path,
+    binaries: Vec<Binary>,
+    tier_results: BTreeMap<String, Tier>,
+    build_failed: bool,
+    netns_container_note: Option<&str>,
+) -> Result<BuildReport> {
+    let mut report = new_report(inputs.name, inputs.reference, inputs.resolved);
+    report.resolved.host = host_stamps();
+    report.resolved.binaries = binaries;
+    let coverage = coverage_summary(
+        inputs.selection,
+        &tier_results,
+        build_failed,
+        netns_container_note,
+        inputs.notes,
+    );
+    report.resolved.tests_requested = inputs.selection.requested().to_string();
+    report.resolved.tests_skipped = coverage.skipped;
+    report.resolved.notes = coverage.notes;
+    report.resolved.tiers = tier_results;
+    let report_file = dist.join(REPORT_FILE);
+    std::fs::write(&report_file, report_yaml(&report)?)
+        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", report_file.display()))?;
+    if !inputs.quiet {
+        println!("build report: {}", report_file.display());
+        for note in &report.resolved.notes {
+            println!("note: {note}");
+        }
+    }
+    Ok(report)
 }
 
 /// The terminal summary for a run whose test tiers failed: one line per
@@ -1909,6 +1939,7 @@ mod tests {
             netns_runner: None,
             docker_skip: None,
             valkey: None,
+            refused: BTreeMap::new(),
             verbose: false,
             jobs: None,
             notes: &[],
@@ -2305,6 +2336,62 @@ mod tests {
         assert!(text.contains("reason: docker not found"), "{text}");
     }
 
+    /// An explicitly requested tier whose probe fails is refused before
+    /// anything is built, and the run still writes the build report: the
+    /// tier recorded `skipped` with the probe's reason, the refusal failing
+    /// the run (exit 1), and no worktree created.
+    #[test]
+    fn execute_build_reports_an_explicit_tier_that_failed_its_probe() {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let resolved = fixture_resolved(&workspace);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("t");
+        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
+
+        // A Linux host with every netns prerequisite but no docker at all.
+        let probes = tiers::Probes {
+            linux: true,
+            unprivileged_userns: true,
+            valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
+            python3: true,
+            docker: false,
+            docker_compose: false,
+            docker_daemon: false,
+        };
+        let selection = tiers::Selection::parse(Some("unit,docker")).unwrap();
+        let gates = gate_tiers(&selection, &probes);
+        assert_eq!(gates.refused.len(), 1, "only docker is refused");
+
+        let recipes = vec![ok_recipe()];
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.refused = gates.refused;
+        let ok = execute_build(&in_).unwrap();
+        assert!(!ok, "an explicit request that cannot run must fail the run");
+        assert!(
+            !build_dir.join("src").join(MONOREPO).exists(),
+            "nothing may be built for a refused run"
+        );
+
+        let text =
+            std::fs::read_to_string(build_dir.join("dist").join("zpr-build-report.yaml")).unwrap();
+        let yaml = report(&text);
+        let docker = &yaml["resolved"]["tiers"]["docker"];
+        assert_eq!(docker["status"].as_str(), Some("skipped"), "{text}");
+        assert_eq!(
+            docker["reason"].as_str(),
+            Some("--test docker was requested but cannot run: docker not found"),
+            "{text}"
+        );
+        assert_eq!(
+            yaml["resolved"]["tests_requested"].as_str(),
+            Some("unit,docker")
+        );
+        assert!(
+            yaml["resolved"]["tests_skipped"]["unit"].is_string(),
+            "{text}"
+        );
+    }
+
     /// The netns tier's manifest entry records how it was privileged
     /// (zipline#192): `privilege: userns` for a host-route run in an
     /// unprivileged user namespace, `privilege: container` for the docker
@@ -2316,12 +2403,8 @@ mod tests {
             repos: BTreeMap::new(),
         };
 
-        let userns = Tier::from_outcome(&outcome).with_privilege(
-            tiers::NetnsRunner::Host {
-                docker_fallback: Ok(()),
-            }
-            .privilege(),
-        );
+        let userns =
+            Tier::from_outcome(&outcome).with_privilege(tiers::NetnsRunner::Host.privilege());
         let yaml = serde_yaml_ng::to_string(&userns).unwrap();
         assert!(yaml.contains("privilege: userns"), "{yaml}");
 
@@ -2340,80 +2423,6 @@ mod tests {
         let unclaimed = Tier::skipped("missing: python3");
         let yaml = serde_yaml_ng::to_string(&unclaimed).unwrap();
         assert!(!yaml.contains("privilege:"), "{yaml}");
-    }
-
-    /// A stored `Container` selection whose worktree predates the Docker
-    /// runner (no `integration-test/Makefile` with `FORWARD_ENV` — the
-    /// fixture repository has none) is skipped at execution with the floor's
-    /// reason when the tier was default-selected (zipline#93 step 2/4): the
-    /// run does not fail, no privilege is claimed, and the manifest
-    /// names the sha and the floor commit.
-    #[test]
-    fn execute_build_skips_a_container_selection_that_fails_the_floor() {
-        let (_tmp, workspace, sha) = workspace_with_repo();
-        let resolved = fixture_resolved(&workspace);
-        let tmp = tempfile::tempdir().unwrap();
-        let build_dir = tmp.path().join("t");
-        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
-
-        let recipes = vec![ok_recipe()];
-        // Default selection: netns is not explicit, so the floor failure is
-        // a visible skip, not an error. The docker tier is probe-skipped to
-        // keep the fixture off a live docker.
-        let selection = tiers::Selection::parse(None).unwrap();
-        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
-        in_.netns_runner = Some(Ok(tiers::NetnsRunner::Container {
-            host_reason: format!("missing: {}", tiers::MISSING_USERNS),
-        }));
-        in_.docker_skip = Some("docker not found".to_string());
-        let ok = execute_build(&in_).unwrap();
-        assert!(ok, "a floor skip must not fail the run");
-
-        let text =
-            std::fs::read_to_string(build_dir.join("dist").join("zpr-build-report.yaml")).unwrap();
-        assert!(text.contains("netns:"), "{text}");
-        assert!(text.contains("status: skipped"), "{text}");
-        assert!(
-            text.contains(&format!(
-                "zl-zpr @ {} predates the Docker runner \
-                 (integration-test/Makefile with FORWARD_ENV, zl-zpr-core c163628)",
-                &sha[..7]
-            )),
-            "{text}"
-        );
-        assert!(!text.contains("privilege:"), "{text}");
-    }
-
-    /// The same floor failure on an *explicitly requested* netns tier fails
-    /// the run through `check_gate` (zipline#93 step 2) — exit 1, never a
-    /// silent exit-0 skip — while the manifest still records the tier as
-    /// skipped with the reason: the explicitness rule of spec-003 holds
-    /// at the execution-time floor exactly as it does at the gate.
-    #[test]
-    fn execute_build_errors_an_explicit_container_request_that_fails_the_floor() {
-        let (_tmp, workspace, _sha) = workspace_with_repo();
-        let resolved = fixture_resolved(&workspace);
-        let tmp = tempfile::tempdir().unwrap();
-        let build_dir = tmp.path().join("t");
-        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
-
-        let recipes = vec![ok_recipe()];
-        let selection = tiers::Selection::parse(Some("netns")).unwrap();
-        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
-        in_.netns_runner = Some(Ok(tiers::NetnsRunner::Container {
-            host_reason: format!("missing: {}", tiers::MISSING_USERNS),
-        }));
-        let ok = execute_build(&in_).unwrap();
-        assert!(!ok, "an explicit request that cannot run must fail the run");
-
-        let text =
-            std::fs::read_to_string(build_dir.join("dist").join("zpr-build-report.yaml")).unwrap();
-        assert!(text.contains("status: skipped"), "{text}");
-        assert!(
-            text.contains("--test netns was requested but cannot run"),
-            "{text}"
-        );
-        assert!(text.contains("predates the Docker runner"), "{text}");
     }
 
     /// A stored no-route selection (`Err`) is recorded `skipped` with the
@@ -2457,7 +2466,7 @@ mod tests {
     /// records how it was privileged.
     #[test]
     fn execute_build_derives_the_manifest_provenance_from_the_host_runner() {
-        let (_tmp, workspace, _sha) = workspace_with_userns_harness_repo();
+        let (_tmp, workspace, _sha) = workspace_with_repo();
         let resolved = fixture_resolved(&workspace);
         let tmp = tempfile::tempdir().unwrap();
         let build_dir = tmp.path().join("t");
@@ -2466,9 +2475,7 @@ mod tests {
         let recipes = vec![ok_recipe()];
         let selection = tiers::Selection::parse(Some("netns")).unwrap();
         let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
-        in_.netns_runner = Some(Ok(tiers::NetnsRunner::Host {
-            docker_fallback: Ok(()),
-        }));
+        in_.netns_runner = Some(Ok(tiers::NetnsRunner::Host));
         let ok = execute_build(&in_).unwrap();
         assert!(!ok, "the fixture has no scripts, so the tier must fail");
 
@@ -2485,125 +2492,10 @@ mod tests {
         );
     }
 
-    /// Commits `files` (path relative to `core/`, contents) into the
-    /// fixture `zl-zpr` checkout of `workspace` and pushes them,
-    /// returning the new sha.
-    fn commit_into_core(workspace: &Path, files: &[(&str, &str)], message: &str) -> String {
-        let repo = workspace.join("zl-zpr");
-        for (path, contents) in files {
-            let file = repo.join("core").join(path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, contents).unwrap();
-        }
-        setup_git(&repo, &["config", "user.name", "zpr-dev tests"]);
-        setup_git(&repo, &["config", "user.email", "tests@example.invalid"]);
-        setup_git(&repo, &["config", "commit.gpgsign", "false"]);
-        setup_git(&repo, &["add", "-A"]);
-        setup_git(&repo, &["commit", "-m", message]);
-        setup_git(&repo, &["push", "origin", "HEAD:main"]);
-        setup_git(&repo, &["rev-parse", "HEAD"])
-    }
-
-    /// [`workspace_with_repo`] whose `zl-zpr` carries the unprivileged
-    /// harness marker (`pkill_own` in `integration-test/lib/common_funcs.sh`,
-    /// zipline#191), so a host selection passes the host floor.
-    fn workspace_with_userns_harness_repo() -> (tempfile::TempDir, PathBuf, String) {
-        let (tmp, workspace, _seed) = workspace_with_repo();
-        let sha = commit_into_core(
-            &workspace,
-            &[(
-                "integration-test/lib/common_funcs.sh",
-                "function pkill_own() {\n  pkill --ns $$ --nslist user \"$@\"\n}\n",
-            )],
-            "unprivileged harness",
-        );
-        (tmp, workspace, sha)
-    }
-
-    /// A host selection on a worktree that predates the unprivileged
-    /// harness, with no Docker fallback, is refused at execution (review of
-    /// zl-zpr-dev-context#65): an explicit request fails the run, the
-    /// manifest records the tier skipped with both gaps, and no `userns`
-    /// privilege is claimed for scripts that never ran.
-    #[test]
-    fn execute_build_refuses_the_host_route_on_a_pre_conversion_worktree() {
-        let (_tmp, workspace, sha) = workspace_with_repo();
-        let resolved = fixture_resolved(&workspace);
-        let tmp = tempfile::tempdir().unwrap();
-        let build_dir = tmp.path().join("t");
-        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
-
-        let recipes = vec![ok_recipe()];
-        let selection = tiers::Selection::parse(Some("netns")).unwrap();
-        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
-        in_.netns_runner = Some(Ok(tiers::NetnsRunner::Host {
-            docker_fallback: Err("docker not found".to_string()),
-        }));
-        let ok = execute_build(&in_).unwrap();
-        assert!(!ok, "an explicit request that cannot run must fail the run");
-
-        let text =
-            std::fs::read_to_string(build_dir.join("dist").join("zpr-build-report.yaml")).unwrap();
-        assert!(text.contains("status: skipped"), "{text}");
-        assert!(
-            text.contains(&format!(
-                "zl-zpr @ {} predates the unprivileged netns harness",
-                &sha[..7]
-            )),
-            "{text}"
-        );
-        assert!(
-            text.contains("docker fallback unavailable: docker not found"),
-            "{text}"
-        );
-        assert!(!text.contains("privilege:"), "{text}");
-    }
-
-    /// The same pre-conversion worktree with a usable Docker fallback runs
-    /// through the container instead (review of zl-zpr-dev-context#65): the
-    /// manifest records `privilege: container`, and the coverage note
-    /// quotes the host floor as the reason the host route was unavailable.
-    #[test]
-    fn execute_build_sends_a_pre_conversion_host_selection_to_the_container() {
-        let (_tmp, workspace, _sha) = workspace_with_docker_runner_repo();
-        let resolved = fixture_resolved(&workspace);
-        let tmp = tempfile::tempdir().unwrap();
-        let build_dir = tmp.path().join("t");
-        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
-
-        let recipes = vec![ok_recipe()];
-        let selection = tiers::Selection::parse(Some("netns")).unwrap();
-        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
-        in_.netns_runner = Some(Ok(tiers::NetnsRunner::Host {
-            docker_fallback: Ok(()),
-        }));
-        execute_build(&in_).unwrap();
-
-        let text =
-            std::fs::read_to_string(build_dir.join("dist").join("zpr-build-report.yaml")).unwrap();
-        assert!(text.contains("privilege: container"), "{text}");
-        assert!(!text.contains("privilege: userns"), "{text}");
-        assert!(
-            text.contains("not on the host (host route unavailable: zl-zpr @ ")
-                && text.contains("predates the unprivileged netns harness"),
-            "{text}"
-        );
-        let log = std::fs::read_to_string(
-            build_dir
-                .join("logs")
-                .join("netns-oidc-file-interplay-test.sh.log"),
-        )
-        .unwrap();
-        assert!(
-            log.contains("container ran oidc-file-interplay-test.sh"),
-            "{log}"
-        );
-    }
-
     /// [`workspace_with_repo`] whose committed repository also carries an
-    /// `integration-test/Makefile` defining `FORWARD_ENV` and a fake
-    /// `docker-test` target — enough for the container route to pass the
-    /// floor and "run" each script without a live docker (zipline#93).
+    /// `integration-test/Makefile` with a fake `docker-test` target — enough
+    /// for the container route to "run" each script without a live docker
+    /// (zipline#93).
     fn workspace_with_docker_runner_repo() -> (tempfile::TempDir, PathBuf, String) {
         let (tmp, workspace, _seed) =
             workspace_with_repo_and_makefile("test:\n\t@echo unit tested\n");
@@ -2612,8 +2504,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("Makefile"),
-            "FORWARD_ENV := PH_BIN PH_DEBUG_BIN VS_BIN VS_ADMIN_BIN VALKEY_SERVER_BIN\n\
-             docker-test:\n\t@echo container ran $(TEST) in $(WORKSPACE)\n",
+            "docker-test:\n\t@echo container ran $(TEST) in $(WORKSPACE)\n",
         )
         .unwrap();
         setup_git(&repo, &["config", "user.name", "zpr-dev tests"]);
@@ -2627,8 +2518,8 @@ mod tests {
     }
 
     /// The container route end to end through `execute_build` (zipline#93
-    /// step 5, zipline#87 test style): with a worktree that passes the
-    /// Makefile floor, a stored `Container` runner runs every script through
+    /// step 5, zipline#87 test style): a stored `Container` runner runs
+    /// every script through
     /// `make docker-test`, the manifest records `privilege: container`, and
     /// `resolved.notes` carries the generated coverage note quoting the real
     /// host-route failure. The fake `docker-test` target echoes instead of
@@ -2970,6 +2861,22 @@ mod tests {
         let error = resolve(&root, "HEAD", &coredns).unwrap_err().to_string();
         assert!(error.contains(PIN), "{error}");
         assert!(error.contains("fetch"), "{error}");
+    }
+
+    /// The pin is defined as a commit sha: an annotated tag's object id is
+    /// rejected even though it peels to a commit the checkout has, so the
+    /// report never records an id that is not the commit built.
+    #[test]
+    fn resolve_rejects_a_coredns_ref_naming_a_tag_object() {
+        let (_tmp, root, coredns, _) = resolution_fixture(None);
+        setup_git(&coredns, &["tag", "-a", "-m", "pin", "v1"]);
+        let tag = setup_git(&coredns, &["rev-parse", "v1"]);
+        std::fs::write(root.join("coredns.ref"), format!("{tag}\n")).unwrap();
+        setup_git(&root, &["add", "-A"]);
+        setup_git(&root, &["commit", "-q", "-m", "pin a tag"]);
+        let error = resolve(&root, "HEAD", &coredns).unwrap_err().to_string();
+        assert!(error.contains(&tag), "{error}");
+        assert!(error.contains("not a commit"), "{error}");
     }
 
     /// The `dist/` the build verifies is exactly the eleven binaries it
