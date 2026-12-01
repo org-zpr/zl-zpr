@@ -1,0 +1,11 @@
+[package]
+name = "zpr-utils"
+version = "0.2.4"
+edition = "2024"
+rust-version = "1.98.1"
+
+[dependencies]
+aws-lc-rs = "1.17"
+ip4sum = "0.1.0"
+pem-rfc7468 = { version = "1.0", features = ["alloc"] }
+zerocopy = { version = "0.8.3", features = ["derive", "std"] }
