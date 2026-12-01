@@ -968,6 +968,17 @@ not run `gh pr merge`.
   `substrate_ingress`, `substrate_egress`) and `docs/ZODE_LINKS.md`.
 - VS admin HTTP API: `visaservice/admin-http-api.txt`.
 - ZPL grammar: `compiler/zpl.bnf`.
+- Coordinating an epic across many issues (the gh-pd-dev orchestration skill, kept outside
+  this repository): its monitors take, for this project, `GH_OWNER=org-zpr`, `GH_REPO` = the
+  repository the epic issue lives in (`zl-zipline`, or `zipline` for a second-source epic),
+  the epic's issue number, `REPOS=zl-zpr` and `BASE=main`. Hosted Codex review is paused, so
+  run its `ready-watch.sh` with `REQUIRE_CODEX=0` (Copilot is the only hosted reviewer).
+  The full netns tier takes about 16 minutes (about 4 to build, about 12 to run the
+  scripts). CI runs one job per netns script, so a PR whose CI is green needs no extra
+  local run *of the PR*. That does not replace the integration run on the target branch's
+  head that "Integration runs" above requires for pd work. Run single scripts while
+  iterating, and `zpr-dev build <main sha> --test all` once on the exact commit to be
+  tagged known-good, handing its tier summary to the operator for the tag message.
 
 ## Pitfalls
 
