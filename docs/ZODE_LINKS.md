@@ -1711,8 +1711,8 @@ What the real machines showed beyond the netns test:
 - **The testbed's masquerade in front of the relay hid the Zodes' addresses**
   (#264, org-zpr/zipline#289). On the libvirt testbed the VMs reach the relay
   container's published port through libvirt's masquerade, which Docker then
-  DNATs, so the relay observed both VMs at the Docker bridge gateway
-  (`172.33.0.1`). The VS proposed that address as `Link.peer`, the direct
+  DNATs, so the relay observed both VMs at the Docker bridge gateway.
+  The VS proposed that address as `Link.peer`, the direct
   dial failed, rule 13a marked the pair, and traffic flowed through the relay
   (a 64 MiB download matched its SHA-256;
   [2026-11-19-264-L-L](https://github.com/org-zpr/zipline/tree/feature/zodes/e2etest/manual/zodes-demo/runs/2026-11-19-264-L-L)). Before #264 each Zode reported
@@ -1720,7 +1720,7 @@ What the real machines showed beyond the netns test:
   rule in libvirt's `LIBVIRT_PRT` chain that exempts VM-to-Docker-subnet
   traffic from the masquerade. With it (package 2.0.9, core `d0f6121`, visa
   service `6b85e4e`), the relay observed the VMs at their real addresses
-  (`192.168.122.212`, `.92` and `.39`, port 5000), the direct links formed, and
+  (their own libvirt NAT addresses, port 5000), the direct links formed, and
   L-L and L-W both passed 17/17: the 256 MiB direct download raised the
   relay's received bytes by 38 KB, against 291 MB when the direct link was
   blocked ([L-L-natfix](https://github.com/org-zpr/zipline/tree/feature/zodes/e2etest/manual/zodes-demo/runs/2026-11-19-264-L-L-natfix),

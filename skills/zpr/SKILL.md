@@ -262,8 +262,8 @@ which has no review does it too.
    pd accepts the new task only while the plan is `in-progress`. Once the plan is
    `in-review` (every target has a review), pd has no way back, so the poller
    fixes the feedback on the target branch directly, as in "Responding to review
-   comments", and quotes the gate result in a PR comment (workaround for
-   mkolehmainen/pd#9).
+   comments", and quotes the gate result in a PR comment (a workaround for a
+   known pd limitation).
    To re-request Copilot, run the same GraphQL mutation again: `gh pr edit
    --add-reviewer` silently does nothing for it. For a plan with no issue,
    done-condition 4 is met when the PR has its assignee and its review is
@@ -301,12 +301,10 @@ make a target of an `org-zpr/zpr-*` repository, whatever a plan says.
 **pd feedback.** `pd` is under active development. Report every bug, and every
 step that feels awkward or slow:
 
-1. If `glab auth status --hostname gitlab.appliedinvention.com` succeeds, search
-   first (`GITLAB_HOST=gitlab.appliedinvention.com glab issue list -R
-   mkolehmainen/pd --all --search "<words>"`), then file a new issue with
-   `GITLAB_HOST=gitlab.appliedinvention.com glab issue create -R mkolehmainen/pd
-   --label dogfooding` if none matches.
-2. If GitLab is not available, write the finding in a `## pd feedback` section of
+1. If the operator has given you access to pd's issue tracker (your local
+   instructions name it), search it first, then file a new issue labelled
+   `dogfooding` if none matches.
+2. If the tracker is not available, write the finding in a `## pd feedback` section of
    one of the plan's PRs.
 3. Either way, a PR of the plan lists the pd issues it filed. With no plan PR (for
    example, during GitHub-flow work), put the finding in your report to the

@@ -506,11 +506,11 @@ service runs beside the relay).
 * Build (`zl-zpr-core`): `feature/zodes-230-2-network-change` at `81c474e`,
   the same build on the VM and the Linux host · vs `v0.22.0-zodes.8` ·
   policy: `pregen/zodes.zplc`, relay `i0` rewritten, zplc 0.21.0
-* Windows 11 Home, version 10.0.26200; VM at 192.168.122.39 on libvirt NAT
+* Windows 11 Home, version 10.0.26200; VM at `<vm-ip>` on libvirt NAT
 
 | Check | Result | Evidence |
 |---|---|---|
-| start with the wildcard and no advertised address, then join | PASS | `dock listening on 0.0.0.0:5000` (`UDP 0.0.0.0:5000`); no startup error; `Using packet I/O engine windows_unbatched`; bootstrap visas installed, `node access granted`, `registered VSS`, topology received. zb `link show`: one link, `192.168.122.1:5000 (Active)`. The relay accepted one link from `192.168.122.39:5000` and handed it bootstrap visas. The relay's topology went from `peer unset` to `peer 192.168.122.39:5000` for zb. `ping -6` to the visa service: 5/5, 1-15 ms. Only the temporary VSS rule was added, and it was removed. |
+| start with the wildcard and no advertised address, then join | PASS | `dock listening on 0.0.0.0:5000` (`UDP 0.0.0.0:5000`); no startup error; `Using packet I/O engine windows_unbatched`; bootstrap visas installed, `node access granted`, `registered VSS`, topology received. zb `link show`: one link, `192.168.122.1:5000 (Active)`. The relay accepted one link from `<vm-ip>:5000` and handed it bootstrap visas. The relay's topology went from `peer unset` to `peer <vm-ip>:5000` for zb. `ping -6` to the visa service: 5/5, 1-15 ms. Only the temporary VSS rule was added, and it was removed. |
 
 ### 2026-11-13 — Zode login (zl-zipline#233), partial
 
@@ -519,7 +519,7 @@ service runs beside the relay).
   `192.168.122.1:5000`, the visa service (`v0.22.0-zodes.6`) docked on it
   from a netns, the zodes fixture policy plus a fake-IdP trusted service, and
   `fake-idp.py --host 192.168.122.1`. The VM ran Zode `zb`
-  (`--self-addr 192.168.122.39:5000 --initial-link relay@192.168.122.1:5000`).
+  (`--self-addr <vm-ip>:5000 --initial-link relay@192.168.122.1:5000`).
 * No change to the VM: no firewall rule, no CA in the trust store.
 * Result: the Zode joined, got its VS-API session and registered its VSS,
   but the visa service could not reach the VSS (no VSS firewall rule), so

@@ -30,7 +30,8 @@ Two machines:
   fixtures.
 * **Mac** (Apple Silicon or Intel) — runs `ph zode` under `sudo` from a
   terminal. It must reach the Linux host's LAN address directly; the
-  commands below use `192.168.0.212`, the test lab's.
+  commands below read it from `RELAY_IP`; set it in each shell first
+  with its IPv4 LAN address, for example `export RELAY_IP=192.0.2.10`.
 
 The keys and certificates come from `integration-test/pregen` and are
 **test-only fixtures** — do not reuse them outside a private test network.
@@ -96,8 +97,8 @@ point both at the host's LAN address, and compile it. From the
 ```sh
 export WORK=$(mktemp -d /tmp/zpr-zode.XXXX)
 cp -r integration-test/pregen "$WORK/pregen" && cd "$WORK/pregen"
-sed -i -e 's/i0 = "10.2.0.1:5000"/i0 = "192.168.0.212:5000"/' \
-  -e 's|https://127.0.0.1:9000|https://192.168.0.212:9443|' zodes-login.zplc
+sed -i -e "s/i0 = \"10.2.0.1:5000\"/i0 = \"${RELAY_IP}:5000\"/" \
+  -e "s|https://127.0.0.1:9000|https://${RELAY_IP}:9443|" zodes-login.zplc
 zplc -c zodes-login.zplc -k zpr-rsa-key.pem -f v2 -o zodes-remote.bin2 zodes-login.zpl
 cd -
 ```
@@ -109,7 +110,7 @@ the apparmor opt-out are what TUN creation needs):
 docker run --rm -it --network host \
   --cap-add=NET_ADMIN --cap-add=SYS_ADMIN --cap-add=NET_RAW \
   --security-opt apparmor=unconfined --device /dev/net/tun \
-  -v "$(realpath ..)":"$(realpath ..)" -v "$WORK":"$WORK" -e WORK \
+  -v "$(realpath ..)":"$(realpath ..)" -v "$WORK":"$WORK" -e WORK -e RELAY_IP \
   -w "$PWD/integration-test" zpr-integration-test bash
 ```
 
@@ -174,7 +175,7 @@ Network-change runs (moving the Mac's address) are tracked in
 
 ```sh
 cd ~/zpr-zode
-sudo ./ph zode -l all=INFO --initial-link relay@192.168.0.212:5000 \
+sudo ./ph zode -l all=INFO --initial-link "relay@${RELAY_IP}:5000" \
   --tun-if utun9 --zpr-addr fd5a:5052::3 \
   --ca-file ca.crt --certificate-file zb.crt -k zb.key \
   --auth-private-key zb-rsa-key.pem
@@ -194,7 +195,7 @@ Leave it running and open a **second terminal** for the checks. Run
 * zb: `Using packet I/O engine posix_unbatched`; `dock listening on
   0.0.0.0:5000`; `reporting substrate address the initial link's local
   address at each connect/open, port 5000 (wildcard self_addr) to the visa
-  service`; `Started Zode link with 192.168.0.212:5000 as the dialer`;
+  service`; `Started Zode link with <relay-ip>:5000 as the dialer`;
   `installed bootstrap visas [...] bound to the link`; `node access granted
   to visa service`; `registered VSS`; `received topology update`. No
   startup error. `WARN startup: Unable to enable ingress packet steering:
@@ -203,7 +204,7 @@ Leave it running and open a **second terminal** for the checks. Run
   `netstat -rn -f inet6 | grep fd5a:5052` shows `fd5a:5052::/32` on
   `utun9`.
 * `netstat -an -p udp` shows `*.5000`; `./ph-cli link show` shows one link,
-  `192.168.0.212:5000 (Active)`; `./ph-cli counters` answers.
+  `<relay-ip>:5000 (Active)`; `./ph-cli counters` answers.
 * relay.log: `Started Zode link with <Mac IP>:5000 as the answerer`, then
   `handed bootstrap visas [...] to "zb"`. The relay's topology goes from
   `peer unset, ... peer cn "zb"` to `peer <Mac IP>:5000, ... peer cn "zb"`:
@@ -226,7 +227,7 @@ Setup, beyond sections 1 and 2:
   `$WORK/run`:
 
   ```sh
-  HOST_IP=192.168.0.212
+  HOST_IP="$RELAY_IP"
   openssl req -new -newkey rsa:2048 -nodes -keyout idp.key -subj "/CN=$HOST_IP" -out idp.csr
   openssl x509 -req -in idp.csr -CA idp-ca.crt -CAkey idp-ca.key -CAcreateserial -days 1 \
     -out idp.crt -extfile <(printf "subjectAltName=IP:$HOST_IP")
@@ -328,21 +329,20 @@ Packet captures, if needed: `tcpdump -ni utun9` on the Mac;
 * Build (`zl-zpr-core`): `feature/zodes-230-2-network-change` at `81c474e`,
   the same build on the Mac and the Linux host · vs `v0.22.0-zodes.8` ·
   policy: `pregen/zodes.zplc`, relay `i0` rewritten, zplc 0.21.0
-* macOS 26.5.2 (25F84), Apple Silicon, on Wi-Fi at 192.168.0.150; relay at
-  192.168.0.212
+* macOS 26.5.2 (25F84), Apple Silicon, on Wi-Fi at `<mac-ip>`; relay at
+  `<relay-ip>`
 
 | Check | Result | Evidence |
 |---|---|---|
-| start with the wildcard and no advertised address, then join | PASS | `dock listening on 0.0.0.0:5000` (`udp4 *.5000`); no startup error; `Using packet I/O engine posix_unbatched`; bootstrap visas installed, `node access granted`, `registered VSS`, topology received. zb `link show`: one link, `192.168.0.212:5000 (Active)`. Relay `link show`: the visa service's link plus one link, `192.168.0.150:5000 (Active)`. The relay handed zb bootstrap visas, and its topology went from `peer unset` to `peer 192.168.0.150:5000` for zb. `ping6` to the visa service: 5/5, 11-47 ms. No lab change; the application firewall is off on the test Mac. |
+| start with the wildcard and no advertised address, then join | PASS | `dock listening on 0.0.0.0:5000` (`udp4 *.5000`); no startup error; `Using packet I/O engine posix_unbatched`; bootstrap visas installed, `node access granted`, `registered VSS`, topology received. zb `link show`: one link, `<relay-ip>:5000 (Active)`. Relay `link show`: the visa service's link plus one link, `<mac-ip>:5000 (Active)`. The relay handed zb bootstrap visas, and its topology went from `peer unset` to `peer <mac-ip>:5000` for zb. `ping6` to the visa service: 5/5, 11-47 ms. No lab change; the application firewall is off on the test Mac. |
 
 ### 2026-11-13 — Zode login (zl-zipline#233), partial
 
 * Build: `zl-zpr-core` `feature/zodes-233-zode-login` @ `1fa417b`, on the Mac
   (macOS 26.5.2, arm64). Linux side as in the Windows guide's run of the same
-  day, advertising `192.168.0.212:5000`, with `fake-idp.py --host
-  192.168.0.212`. The Mac ran Zode `zb` under sudo (`--self-addr
-  0.0.0.0:5000 --advertised-substrate-addr 192.168.0.150:5000
-  --initial-link relay@192.168.0.212:5000`); `ph-cli` ran as the user.
+  day, advertising `<relay-ip>:5000`, with `fake-idp.py --host <relay-ip>`. The Mac ran Zode `zb` under sudo (`--self-addr 0.0.0.0:5000
+  --advertised-substrate-addr <mac-ip>:5000 --initial-link
+  relay@<relay-ip>:5000`); `ph-cli` ran as the user.
 * No change to the Mac: the test CA is not trusted.
 * Result: the Zode joined and the visa service connected to its VSS. Over
   the unix socket: `login-status` printed `State: logged out` (exit 0);
