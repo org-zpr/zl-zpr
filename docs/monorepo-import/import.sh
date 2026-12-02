@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fold the ten zl-zpr forks into one history (monorepo design sec. 5.2-5.4).
+# Fold the ten zl-zpr forks into one history (see README.md here).
 #
 # Usage: import.sh <baseline.env>
 #

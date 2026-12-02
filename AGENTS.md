@@ -98,7 +98,6 @@ Read these before making the change, not after.
 | Changing OIDC token validation, JWKS handling, silent re-authentication, or the `api = "oidc"` trusted service | `docs/OIDC.md`, `docs/SECURITY_MODEL.md` |
 | Changing an attribute store, the `api = "zpr-attr/1"` attribute-service API, or implementing that API | `docs/ATTRIBUTE_SERVICE.md`, `docs/VISA_SERVICE.md` |
 | Writing or reviewing Rust code | `skills/rust-coding-guidelines/SKILL.md` |
-| Working an issue under the monorepo migration | `docs/plans/2026-12-01-monorepo.md`, `docs/plans/2026-12-01-monorepo-design.md` |
 
 Three rules that apply to every task above:
 
