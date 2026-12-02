@@ -7,8 +7,9 @@
 # "# key =" are optional keys with a sample value: remove the "# " to set
 # them. Unknown sections and keys are refused.
 #
-# Relative paths (ca_file, certificate_file, private_key_file,
-# auth_private_key) are resolved against the directory holding this file.
+# Relative paths (control_path, ca_file, certificate_file,
+# private_key_file, auth_private_key) are resolved against the directory
+# holding this file.
 #
 # Most keys can also be given on the command line (`ph zode --help`); a
 # command line flag overrides the file's value.
@@ -21,9 +22,15 @@
     # ------------------------------------------------------------------------
     # control_path
     #
-    # [optional] - Pathname of the unix domain socket used by the
-    #              debug packet capture system. Defaults to
-    #              "control.sock" in the default local files dir.
+    # [optional] - Path of the control channel socket, which ph-cli
+    #              connects to. Defaults to a per-user path: on
+    #              Linux/macOS /var/run/zpr/<uid>/control.sock when run
+    #              under sudo, otherwise control.sock in the local data
+    #              directory; on Windows the named pipe
+    #              \\.\pipe\zpr-control (with the user's SID appended
+    #              when run on a user's behalf). Setting it turns the
+    #              per-user placement off, and its parent directory must
+    #              already exist.
     # ------------------------------------------------------------------------
 # control_path = "/var/run/zpr/control.sock"
 
@@ -61,7 +68,9 @@ zpr_addr = [ "fd5a:5052::2" ]
     # ------------------------------------------------------------------------
     # ca_file
     #
-    # [required] - Path to PEM certificate for the certificate authority.
+    # [optional] - Path to PEM certificate for the certificate authority.
+    #              Set it: without it, the certificates of peer Zodes are
+    #              NOT verified (ph only logs a warning at startup).
     # ------------------------------------------------------------------------
 ca_file = "tests/ca.pem"
 
@@ -139,7 +148,7 @@ initial_link = { addr = "192.168.0.1:5000", cn = "relay.zpr" }
     #
     # [optional] - Whether this Zode carries other Zodes' traffic, i.e.
     #              accepts forward-only visas. Defaults to false. A relay
-    #              sets it.
+    #              should set it: relay = true does not turn it on.
     # ------------------------------------------------------------------------
 # forwarding = true
 
