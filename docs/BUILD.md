@@ -665,3 +665,93 @@ repositories to capnp 0.26. A capture-enabled debug build reverts the
 zl-zpr-core#93 commit (see the comment above `[profile.release]` in the root
 `Cargo.toml`).
 ([zl-zpr-core#93](https://github.com/org-zpr/zl-zpr-core/pull/93))
+
+### Monorepo (2026-12)
+
+The ten `zl-zpr-*` forks were folded into this repository (operator decision,
+2026-12-01). The plan and its design are in git history:
+
+- `git show b24000f:docs/plans/2026-12-01-monorepo.md` and
+  `git show b24000f:docs/plans/2026-12-01-monorepo-design.md` — umbrella
+  [zl-zipline#298](https://github.com/org-zpr/zl-zipline/issues/298)
+
+**The divergence from upstream is permanent.** Nothing is synced from the
+upstream `org-zpr/zpr-*` repositories again; an upstream feature we want is
+re-implemented here, copying what we can. That removed the only reason for ten
+forks, whose split made every change that crossed the shared crates cost a
+tag, a pin bump in every consumer and a set of lockstep PRs (six pre-release
+tags in the Zodes epic). In one repository and one Cargo workspace that is one
+PR. `zl-zpr-coredns` (coupled to the visa service only at run time, over HTTP)
+and `zl-zpr-rfcs` (an untouched upstream mirror) stay separate.
+([zl-zipline#298](https://github.com/org-zpr/zl-zipline/issues/298))
+
+**History imported with `git filter-repo` into subdirectories (approach A).**
+Each fork's `zipline` history was rewritten into `<dir>/` (dev-context into
+the root), its tags renamed `<dir>/<tag>`, and the histories merged. Shas
+changed, but per-path `git log` and `git blame` reach past the migration,
+which an audited reference implementation needs. Rejected: a snapshot import
+(blame would stop at the migration) and a subtree merge keeping the shas (its
+only benefit, syncing with upstream, is a non-goal). The forks are archived,
+never deleted: released tags, old build sets and review threads point at them.
+The tools and the import evidence are in
+[`docs/monorepo-import/`](monorepo-import/README.md).
+([zl-zipline#299](https://github.com/org-zpr/zl-zipline/issues/299),
+[zl-zipline#303](https://github.com/org-zpr/zl-zipline/issues/303))
+
+**A new public repository; the tracker stays private.** The code stays
+publicly auditable and fetchable without credentials, while
+`org-zpr/zl-zipline` keeps its issues and their numbers, so PRs still cite
+`org-zpr/zl-zipline#N`. Rejected: moving the code into the private tracker
+(the reference implementation would stop being auditable and every fetch
+would need credentials) and making the tracker public (it would publish its
+private issues). The price is the "Public code, private discussion" rule in
+[`AGENTS.md`](../AGENTS.md).
+([zl-zipline#298](https://github.com/org-zpr/zl-zipline/issues/298))
+
+**Bare `#N` in imported commit messages was qualified.** In this repository a
+bare `#N` would link to the wrong PR or issue. The filter-repo pass rewrote
+it by where the commit came from: reachable from upstream `main` →
+`org-zpr/zpr-<dir>#N`; fork-only, and the fork has an issue or PR N →
+`org-zpr/zl-zpr-<dir>#N`; any other fork-only commit →
+`org-zpr/zl-zipline#N`. Qualified references were left alone. There are no
+per-commit overrides; the few known mislinks are listed under "Known
+residuals" in [`import-report.md`](monorepo-import/import-report.md). Tag
+messages were not rewritten.
+([zl-zipline#299](https://github.com/org-zpr/zl-zipline/issues/299))
+
+**`ph` and `ph-cli` build with the `release-ph` profile.** Only the workspace
+root's profiles take effect, and Cargo cannot set `panic` per package. `ph`
+aborts on panic, while `vs` relies on unwinding (it handles
+`JoinError::is_panic()`). So `release` unwinds, and `release-ph`
+(`inherits = "release"`, `panic = "abort"`) builds `ph` and `ph-cli` into
+`target/release-ph/`. Neither side's behaviour changed.
+([zl-zipline#306](https://github.com/org-zpr/zl-zipline/issues/306))
+
+**A commit sha replaces the build set.** A build set said which refs across
+nine repositories go together; here one commit does, and `coredns.ref` in it
+pins the one outside input. `zpr-dev build` writes its run report to
+`dist/zpr-build-report.yaml` (not committed), and a known-good commit is an
+annotated `v*` tag whose message carries the report's tier summary, the first
+being `v0.2.0` (`4a9384f8`). Old build sets reproduce only with the `zpr-dev`
+of the archived `zl-zpr-dev-context`; the current one does not read them.
+Details are in
+[`spec-003-build.md`](../zpr-dev/docs/specs/spec-003-build.md) "Design
+decisions".
+([zl-zipline#311](https://github.com/org-zpr/zl-zipline/issues/311),
+[zl-zipline#314](https://github.com/org-zpr/zl-zipline/issues/314))
+
+**No upstream workflows (operator decision).** Nothing under `.github/` calls a
+reusable workflow from the upstream `org-zpr/zpr-*` repositories or the
+archived `org-zpr/zl-zpr-*` forks; what was still needed was copied in-tree.
+The first step of the `linux` CI job greps for such references and fails.
+([zl-zipline#309](https://github.com/org-zpr/zl-zipline/issues/309))
+
+**The adapter-era demos were deleted (operator decision).**
+`containerized-demo`, `multinode-demo` and `iot-demo` predated Zodes and
+nothing tested them. Only `demo/dns-demo`, the `docker` tier, remains.
+([zl-zipline#308](https://github.com/org-zpr/zl-zipline/issues/308))
+
+**The `.bin2` fixtures are published as they are (operator decision).** The
+committed compiled policies carry the metadata `zplc` records when it
+compiles, including the compiling host and user. They were not regenerated or
+scrubbed for the public repository.

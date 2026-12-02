@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Acceptance check for the import (monorepo design sec. 5.2 step 4): every
+# Acceptance check for the import (step 5 of README.md here): every
 # fork's tree at its baseline sha is byte-identical to its place in the
 # monorepo's HEAD.
 #
