@@ -193,7 +193,7 @@ pub struct Config {
     pub private_key_data: Option<String>,
 
     /// The RSA private key used by a node to authenticate with the visa service.
-    /// Required for nodes.
+    /// Required: [Config::check_valid] refuses a config without it.
     pub auth_private_key: Option<PathBuf>,
 
     /// Optionally specify the name of the TUN interface to use. In most cases this
@@ -546,6 +546,13 @@ impl Config {
         }
         if self.private_key_file.is_none() && self.private_key_data.is_none() {
             return Err("private_key_file or noise_private_key".arg_missing());
+        }
+        // The Zode authenticates to the visa service with this key; without
+        // it the Zode could never join, so refuse it here rather than at
+        // startup.
+        match &self.auth_private_key {
+            Some(path) => check_file_exists("auth private key file", path)?,
+            None => return Err("auth_private_key".arg_missing()),
         }
         Ok(())
     }
@@ -1182,6 +1189,7 @@ mod test {
         let node = |self_addr: &str, link: &str| Config {
             zpr_addr: vec!["fd5a:5052::2".parse().unwrap()],
             certificate_file: Some(std::env::temp_dir()),
+            auth_private_key: Some(std::env::temp_dir()),
             private_key_data: Some("key".to_owned()),
             control_path: std::env::temp_dir().join("ctl.sock"),
             self_addr: self_addr.parse().unwrap(),
@@ -1205,6 +1213,7 @@ mod test {
         let node = || Config {
             zpr_addr: vec!["fd5a:5052::2".parse().unwrap()],
             certificate_file: Some(std::env::temp_dir()),
+            auth_private_key: Some(std::env::temp_dir()),
             private_key_data: Some("key".to_owned()),
             control_path: std::env::temp_dir().join("ctl.sock"),
             ..Config::default()
@@ -1248,6 +1257,7 @@ mod test {
                 // A Zode that is not a relay dials one.
                 initial_link: (!relay).then(|| InitialLink::parse_cli("r@10.0.0.9:5000").unwrap()),
                 certificate_file: Some(std::env::temp_dir()),
+                auth_private_key: Some(std::env::temp_dir()),
                 private_key_data: Some("key".to_owned()),
                 control_path: std::env::temp_dir().join("ctl.sock"),
                 ..Config::default()

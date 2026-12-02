@@ -39,6 +39,9 @@ pub enum ArgsError {
 /// Eg, start a Zode that dials its relay:
 ///    sudo ./ph zode -c zode_config.toml --initial-link relay.zpr@10.1.0.8:5000
 ///
+/// Eg, write a config file that documents every key, to edit:
+///    ./ph gen-config > zode_config.toml
+///
 #[derive(Debug, Parser)]
 #[command(version = build_info::build_version!(), verbatim_doc_comment)]
 pub struct Control {
@@ -184,6 +187,10 @@ pub enum Command {
         #[command(flatten)]
         common: CommonArgs,
     },
+
+    /// Print an example Zode configuration file that documents every key,
+    /// then exit. Eg: ph gen-config > zode_config.toml
+    GenConfig,
 }
 
 fn parse_socket_addr_or_scoped_ip_addr(

@@ -29,6 +29,7 @@ mod compress;
 mod config;
 mod counters;
 mod defs;
+mod example_config;
 mod fastpath;
 mod fastpath_io;
 mod fastpath_worker;
@@ -110,7 +111,12 @@ fn main() -> ExitCode {
     //
 
     let mut config = match main_argparse::argparse(None) {
-        Ok(config) => config,
+        Ok(main_argparse::Action::Zode(config)) => config,
+        // Before logging starts, so stdout carries only the file.
+        Ok(main_argparse::Action::PrintExampleConfig) => {
+            print!("{}", example_config::EXAMPLE_ZODE_CONFIG);
+            return ExitCode::SUCCESS;
+        }
         Err(e) => {
             eprintln!("failed to parse command line arguments: {:?}", e);
             eprintln!("try `ph --help` for help");
@@ -388,7 +394,7 @@ fn main() -> ExitCode {
         let auth_key_path = config
             .auth_private_key
             .as_ref()
-            .expect("nodes require auth_private_key for visa service authentication");
+            .expect("check_valid refuses a config without auth_private_key");
         let auth_key_pem = fs::read_to_string(auth_key_path)
             .unwrap_or_else(|e| panic!("failed to read auth_private_key {auth_key_path:?}: {e}"));
         let auth_private_key = zpr_utils::rsa_sign::load_rsa_key(auth_key_pem.as_bytes())
