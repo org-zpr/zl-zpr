@@ -744,6 +744,8 @@ decisions".
 reusable workflow from the upstream `org-zpr/zpr-*` repositories or the
 archived `org-zpr/zl-zpr-*` forks; what was still needed was copied in-tree.
 The first step of the `linux` CI job greps for such references and fails.
+No `CODEOWNERS` was carried over either (operator decision): dev-tools' copy
+went with the other per-directory `.github/` trees.
 ([zl-zipline#309](https://github.com/org-zpr/zl-zipline/issues/309))
 
 **The adapter-era demos were deleted (operator decision).**
