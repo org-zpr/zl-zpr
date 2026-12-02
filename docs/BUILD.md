@@ -754,6 +754,5 @@ nothing tested them. Only `demo/dns-demo`, the `docker` tier, remains.
 ([zl-zipline#308](https://github.com/org-zpr/zl-zipline/issues/308))
 
 **The `.bin2` fixtures are published as they are (operator decision).** The
-committed compiled policies carry the metadata `zplc` records when it
-compiles, including the compiling host and user. They were not regenerated or
-scrubbed for the public repository.
+committed compiled policies, and the metadata `zplc` recorded in them, were not
+regenerated for the public repository.
