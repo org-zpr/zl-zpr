@@ -1,0 +1,158 @@
+# Example of a Zode configuration file: `ph zode -c <this file>`.
+# `ph gen-config` prints this file, so you can write a copy to edit:
+#
+#     ph gen-config > zode.toml
+#
+# Every key a Zode config file accepts is listed below. Lines starting with
+# "# key =" are optional keys with a sample value: remove the "# " to set
+# them. Unknown sections and keys are refused.
+#
+# Relative paths (ca_file, certificate_file, private_key_file,
+# auth_private_key) are resolved against the directory holding this file.
+#
+# Most keys can also be given on the command line (`ph zode --help`); a
+# command line flag overrides the file's value.
+
+# ============================================================================
+# GLOBAL section
+# ============================================================================
+[global]
+
+    # ------------------------------------------------------------------------
+    # control_path
+    #
+    # [optional] - Pathname of the unix domain socket used by the
+    #              debug packet capture system. Defaults to
+    #              "control.sock" in the default local files dir.
+    # ------------------------------------------------------------------------
+# control_path = "/var/run/zpr/control.sock"
+
+    # ------------------------------------------------------------------------
+    # control_group
+    #
+    # [optional] - Local group whose members may drive the control
+    #              channel when ph runs as a service. No default.
+    #              Windows: an extra ACE on the control pipe.
+    #              Linux/macOS: the socket's group when no invoking
+    #              user is resolved (systemd/launchd).
+    #              The name must not contain any of
+    #              \ / " [ ] : | < > + = ; , ? * @
+    # ------------------------------------------------------------------------
+# control_group = "zpr"
+
+    # ------------------------------------------------------------------------
+    # self_addr
+    #
+    # [optional] - The substrate address and port this Zode's peers dial.
+    #              Defaults to "0.0.0.0:0"; port 0 becomes the default
+    #              link port, 5000.
+    # ------------------------------------------------------------------------
+# self_addr = "192.168.0.1:12345"
+
+    # ------------------------------------------------------------------------
+    # zpr_addr
+    #
+    # [required] - The Zode's ZPR addresses. The first is its own address,
+    #              an IPv6 address: the VS-API session to vs.zpr leaves
+    #              from it. A relay lists fd5a:5052::1 (vs.zpr) after it.
+    # ------------------------------------------------------------------------
+zpr_addr = [ "fd5a:5052::2" ]
+
+    # ------------------------------------------------------------------------
+    # ca_file
+    #
+    # [required] - Path to PEM certificate for the certificate authority.
+    # ------------------------------------------------------------------------
+ca_file = "tests/ca.pem"
+
+    # ------------------------------------------------------------------------
+    # certificate_file
+    #
+    # [required] - Path to PEM certificate holding the noise
+    #              public key signed by the certificate
+    #              authority.
+    # ------------------------------------------------------------------------
+certificate_file = "tests/certificate.pem"
+
+    # ------------------------------------------------------------------------
+    # private_key_file
+    #
+    # [required] - Path to PEM file containing the noise private
+    #              key for this node. (On the command line,
+    #              --noise-private-key can give the key itself instead.)
+    # ------------------------------------------------------------------------
+private_key_file = "tests/private_key.pem"
+
+    # ------------------------------------------------------------------------
+    # tun_if
+    #
+    # [optional] - Explicitly name the TUN interface to use. If not
+    #              specified then the kernel picks a free one.
+    # ------------------------------------------------------------------------
+# tun_if = "tun23"
+
+    # ------------------------------------------------------------------------
+    # logging
+    #
+    # [optional] - Log levels, as a list of [target, level] pairs.
+    #              Targets: all, capture, datapath, flow_mgmt, key_mgmt,
+    #              link_state, mgmt_events, net_os, peer_mgmt, reporting,
+    #              rpc, startup, visa_mgmt, vs_rpc, vss_rpc, zdp.
+    #              Levels: OFF, ERROR, WARN, INFO, DEBUG, TRACE
+    #              (OFF currently logs errors, as ERROR does).
+    #              "all" sets the level of every target not named in
+    #              its own pair; without it, that level is INFO. If a
+    #              target is listed twice, the later pair wins.
+    #              --logging on the command line replaces this whole list.
+    # ------------------------------------------------------------------------
+# logging = [ ["all", "INFO"], ["zdp", "DEBUG"] ]
+
+    # ------------------------------------------------------------------------
+    # io_engine
+    #
+    # [optional] - Packet I/O engine. Defaults to "auto", which picks the
+    #              best engine for this system. The other engine names
+    #              depend on the platform and build: `ph zode --help`
+    #              lists those this binary accepts (--io-engine).
+    # ------------------------------------------------------------------------
+# io_engine = "auto"
+
+# ============================================================================
+# NODE section
+# ============================================================================
+[node]
+
+    # ------------------------------------------------------------------------
+    # relay / initial_link
+    #
+    # [required] - Exactly one of them. A relay (relay = true) never dials;
+    #              any other Zode dials its relay over its initial link.
+    #              initial_link has two keys, both required:
+    #                addr - the relay's substrate address, "IP:port"
+    #                cn   - the CN the relay's certificate must carry
+    # ------------------------------------------------------------------------
+# relay = true
+initial_link = { addr = "192.168.0.1:5000", cn = "relay.zpr" }
+
+    # ------------------------------------------------------------------------
+    # forwarding
+    #
+    # [optional] - Whether this Zode carries other Zodes' traffic, i.e.
+    #              accepts forward-only visas. Defaults to false. A relay
+    #              sets it.
+    # ------------------------------------------------------------------------
+# forwarding = true
+
+# ============================================================================
+# AUTHENTICATION section
+# ============================================================================
+[authentication]
+
+    # ------------------------------------------------------------------------
+    # auth_private_key
+    #
+    # [required] - Path to the PEM RSA private key this Zode authenticates
+    #              to the visa service with. The policy maps its public
+    #              key to the Zode's CN.
+    # ------------------------------------------------------------------------
+auth_private_key = "tests/auth_private_key.pem"

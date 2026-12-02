@@ -29,6 +29,7 @@ mod compress;
 mod config;
 mod counters;
 mod defs;
+mod example_config;
 mod fastpath;
 mod fastpath_io;
 mod fastpath_worker;
