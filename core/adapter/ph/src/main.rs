@@ -394,7 +394,7 @@ fn main() -> ExitCode {
         let auth_key_path = config
             .auth_private_key
             .as_ref()
-            .expect("nodes require auth_private_key for visa service authentication");
+            .expect("check_valid refuses a config without auth_private_key");
         let auth_key_pem = fs::read_to_string(auth_key_path)
             .unwrap_or_else(|e| panic!("failed to read auth_private_key {auth_key_path:?}: {e}"));
         let auth_private_key = zpr_utils::rsa_sign::load_rsa_key(auth_key_pem.as_bytes())

@@ -276,6 +276,9 @@ mod test {
         control_path = "/tmp/control.sock"
         zpr_addr = [ "fd5a:5052::2" ]
 
+        [authentication]
+        auth_private_key = '$AUTHFILE'
+
         [node.initial_link]
         addr = "10.0.0.9:5000"
         cn = "relay.zpr"
@@ -284,8 +287,10 @@ mod test {
         let ca_file = TempFile::touch();
         let cert_file = TempFile::touch();
         let pk_file = TempFile::touch();
+        let auth_file = TempFile::touch();
 
         let tmp = tomltxt
+            .replace("$AUTHFILE", auth_file.get_path().to_str().unwrap())
             .replace("$CERTFILE", cert_file.get_path().to_str().unwrap())
             .replace("$PKFILE", pk_file.get_path().to_str().unwrap())
             .replace("$CAFILE", ca_file.get_path().to_str().unwrap());
@@ -322,6 +327,8 @@ mod test {
         let cert_file_fname = String::from(cert_file.get_path().to_str().unwrap());
         let pk_file = TempFile::touch();
         let pk_file_fname = String::from(pk_file.get_path().to_str().unwrap());
+        let auth_file = TempFile::touch();
+        let auth_file_fname = String::from(auth_file.get_path().to_str().unwrap());
         let control_sock = portable_tmp_paths("/tmp/control.sock");
 
         let args = vec![
@@ -333,6 +340,8 @@ mod test {
             &cert_file_fname,
             "--private-key-file",
             &pk_file_fname,
+            "--auth-private-key",
+            &auth_file_fname,
             "--control-path",
             &control_sock,
             "--zpr-addr",
@@ -388,6 +397,7 @@ mod test {
         let ca_file = TempFile::touch();
         let cert_file = TempFile::touch();
         let pk_file = TempFile::touch();
+        let auth_file = TempFile::touch();
 
         let tomltxt = r#"
         [global]
@@ -398,10 +408,14 @@ mod test {
         self_addr = "10.0.0.1:12345"
         zpr_addr = [ "fd5a:5052::2" ]
 
+        [authentication]
+        auth_private_key = '$AUTHFILE'
+
         [node]
         forwarding = true
         initial_link = { addr = "10.0.0.9:5000", cn = "relay.zpr" }
         "#
+        .replace("$AUTHFILE", auth_file.get_path().to_str().unwrap())
         .replace("$CERTFILE", cert_file.get_path().to_str().unwrap())
         .replace("$PKFILE", pk_file.get_path().to_str().unwrap())
         .replace("$CAFILE", ca_file.get_path().to_str().unwrap());
@@ -428,17 +442,17 @@ mod test {
 
     /// A minimal node config file whose `[node]` section is `node_section`,
     /// with the referenced key files kept alive by the returned guards.
-    fn node_config_file(node_section: &str) -> (TempFile, [TempFile; 3]) {
+    fn node_config_file(node_section: &str) -> (TempFile, [TempFile; 4]) {
         node_config_file_at("10.0.0.1:12345", node_section)
     }
 
     /// [node_config_file] with substrate address `self_addr`.
-    fn node_config_file_at(self_addr: &str, node_section: &str) -> (TempFile, [TempFile; 3]) {
+    fn node_config_file_at(self_addr: &str, node_section: &str) -> (TempFile, [TempFile; 4]) {
         node_config_file_full(self_addr, r#"[ "fd5a:5052::2" ]"#, node_section)
     }
 
     /// [node_config_file] whose `zpr_addr` is the TOML array `zpr_addr`.
-    fn node_config_file_addrs(zpr_addr: &str, node_section: &str) -> (TempFile, [TempFile; 3]) {
+    fn node_config_file_addrs(zpr_addr: &str, node_section: &str) -> (TempFile, [TempFile; 4]) {
         node_config_file_full("10.0.0.1:12345", zpr_addr, node_section)
     }
 
@@ -448,8 +462,8 @@ mod test {
         self_addr: &str,
         zpr_addr: &str,
         node_section: &str,
-    ) -> (TempFile, [TempFile; 3]) {
-        node_config_file_with(self_addr, zpr_addr, "", node_section)
+    ) -> (TempFile, [TempFile; 4]) {
+        node_config_file_with(self_addr, zpr_addr, "", node_section, true)
     }
 
     /// [node_config_file] whose `[global]` section also carries
@@ -457,25 +471,53 @@ mod test {
     fn node_config_file_global(
         global_extra: &str,
         node_section: &str,
-    ) -> (TempFile, [TempFile; 3]) {
+    ) -> (TempFile, [TempFile; 4]) {
         node_config_file_with(
             "10.0.0.1:12345",
             r#"[ "fd5a:5052::2" ]"#,
             global_extra,
             node_section,
+            true,
+        )
+    }
+
+    /// [node_config_file] without an `[authentication]` section, so no
+    /// `auth_private_key`.
+    fn node_config_file_without_auth_key(node_section: &str) -> (TempFile, [TempFile; 4]) {
+        node_config_file_with(
+            "10.0.0.1:12345",
+            r#"[ "fd5a:5052::2" ]"#,
+            "",
+            node_section,
+            false,
         )
     }
 
     /// The general form of [node_config_file]: substrate address
     /// `self_addr`, `zpr_addr` the TOML array `zpr_addr`, and `global_extra`
-    /// appended verbatim to the `[global]` section.
+    /// appended verbatim to the `[global]` section. With `with_auth_key`,
+    /// an `[authentication]` section names the fourth key file as
+    /// `auth_private_key`; the guards are the `ca_file`,
+    /// `certificate_file`, `private_key_file` and `auth_private_key`
+    /// files, in that order.
     fn node_config_file_with(
         self_addr: &str,
         zpr_addr: &str,
         global_extra: &str,
         node_section: &str,
-    ) -> (TempFile, [TempFile; 3]) {
-        let files = [TempFile::touch(), TempFile::touch(), TempFile::touch()];
+        with_auth_key: bool,
+    ) -> (TempFile, [TempFile; 4]) {
+        let files = [
+            TempFile::touch(),
+            TempFile::touch(),
+            TempFile::touch(),
+            TempFile::touch(),
+        ];
+        let auth_section = if with_auth_key {
+            "[authentication]\n        auth_private_key = '$AUTHFILE'"
+        } else {
+            ""
+        };
         let tomltxt = r#"
         [global]
         ca_file = '$CAFILE'
@@ -486,8 +528,12 @@ mod test {
         zpr_addr = $ZPRADDR
         $GLOBALEXTRA
 
+        $AUTHSECTION
+
         [node]
         "#
+        .replace("$AUTHSECTION", auth_section)
+        .replace("$AUTHFILE", files[3].get_path().to_str().unwrap())
         .replace("$GLOBALEXTRA", global_extra)
         .replace("$SELFADDR", self_addr)
         .replace("$ZPRADDR", zpr_addr)
@@ -694,6 +740,9 @@ mod test {
         control_path = "/tmp/control.sock"
         zpr_addr = [ "fd5a:5052::2" ]
 
+        [authentication]
+        auth_private_key = '$AUTHFILE'
+
         [node.initial_link]
         addr = "10.0.0.9:5000"
         cn = "relay.zpr"
@@ -701,8 +750,10 @@ mod test {
 
         let ca_file = TempFile::touch();
         let cert_file = TempFile::touch();
+        let auth_file = TempFile::touch();
 
         let tmp = tomltxt
+            .replace("$AUTHFILE", auth_file.get_path().to_str().unwrap())
             .replace("$CERTFILE", cert_file.get_path().to_str().unwrap())
             .replace("$CAFILE", ca_file.get_path().to_str().unwrap());
         tomltxt = &tmp;
@@ -733,7 +784,7 @@ mod test {
     /// `global_extra` verbatim, with `extra_args` appended to the command
     /// line (zipline#154 `control_group` tests).
     fn argparse_zode_with(global_extra: &str, extra_args: &[&str]) -> Result<Config, ArgsError> {
-        argparse_zode_full(global_extra, "", extra_args).0
+        argparse_zode_full(global_extra, extra_args).0
     }
 
     /// The `[node]` section text of a Zode that dials `relay.zpr` over its
@@ -743,20 +794,15 @@ mod test {
 
     /// The general form of [argparse_zode_with] (zl-zipline#278): parse a
     /// minimal valid Zode config whose `[global]` section carries
-    /// `global_extra` verbatim and whose node section is followed by
-    /// `trailing_sections` verbatim (e.g. an `[authentication]` table),
-    /// with `extra_args` appended to the command line. Returns the parse
-    /// result and the guards of the file's `ca_file`, `certificate_file`
-    /// and `private_key_file`, in that order, so a test can compare paths.
+    /// `global_extra` verbatim, with `extra_args` appended to the command
+    /// line. Returns the parse result and the guards of the file's
+    /// `ca_file`, `certificate_file`, `private_key_file` and
+    /// `auth_private_key`, in that order, so a test can compare paths.
     fn argparse_zode_full(
         global_extra: &str,
-        trailing_sections: &str,
         extra_args: &[&str],
-    ) -> (Result<Config, ArgsError>, [TempFile; 3]) {
-        let (tmpfile, keys) = node_config_file_global(
-            global_extra,
-            &format!("{INITIAL_LINK_TABLE}\n\n{trailing_sections}"),
-        );
+    ) -> (Result<Config, ArgsError>, [TempFile; 4]) {
+        let (tmpfile, keys) = node_config_file_global(global_extra, INITIAL_LINK_TABLE);
         let mut args = vec!["ph", "zode", "-c", tmpfile.get_path().to_str().unwrap()];
         args.extend_from_slice(extra_args);
         (argparse_zode(args), keys)
@@ -782,17 +828,13 @@ mod test {
             .expect("every platform has a packet I/O engine")
     }
 
-    /// The `[authentication]` table the zl-zipline#278 tests put in the file.
-    const FILE_AUTH_SECTION: &str =
-        "[authentication]\nauth_private_key = \"/tmp/zl278-file-auth.pem\"";
-
     /// zl-zipline#278: with no flags, every `[global]` value the file sets
     /// survives, and so does `[authentication] auth_private_key`. In
     /// particular a flag's default must not beat the file (`io_engine`).
     #[test]
     #[parallel(env)]
     fn test_file_values_survive_without_flags() {
-        let (config, keys) = argparse_zode_full(&file_only_global_extra(), FILE_AUTH_SECTION, &[]);
+        let (config, keys) = argparse_zode_full(&file_only_global_extra(), &[]);
         let config = config.expect("a valid file-only Zode config");
         assert_eq!(
             config.control_path,
@@ -817,12 +859,7 @@ mod test {
             ("zdp".to_string(), "DEBUG".to_string()),
         ];
         assert_eq!(config.logging, expected_logging);
-        assert_eq!(
-            config.auth_private_key,
-            Some(PathBuf::from(portable_tmp_paths(
-                "/tmp/zl278-file-auth.pem"
-            )))
-        );
+        assert_eq!(config.auth_private_key, Some(keys[3].get_path().into()));
     }
 
     /// zl-zipline#278: `--control-path` overrides `control_path` in the file.
@@ -930,12 +967,13 @@ mod test {
     #[test]
     #[parallel(env)]
     fn test_flag_overrides_file_auth_private_key() {
-        let flag = portable_tmp_paths("/tmp/zl278-flag-auth.pem");
-        let (config, _keys) =
-            argparse_zode_full("", FILE_AUTH_SECTION, &["--auth-private-key", &flag]);
+        // The flag's file must exist, like the file's.
+        let flag_file = TempFile::touch();
+        let flag = flag_file.get_path().to_str().unwrap();
+        let (config, _keys) = argparse_zode_full("", &["--auth-private-key", flag]);
         assert_eq!(
             config.unwrap().auth_private_key,
-            Some(path::absolute(&flag).unwrap())
+            Some(path::absolute(flag).unwrap())
         );
     }
 
@@ -1125,13 +1163,8 @@ mod test {
     #[parallel(env)]
     fn test_zode_needs_relay_or_initial_link() {
         let (cfg, _keys) = node_config_file("");
-        let err = argparse_zode(vec![
-            "ph",
-            "zode",
-            "-c",
-            cfg.get_path().to_str().unwrap(),
-        ])
-        .expect_err("neither relay nor initial_link");
+        let err = argparse_zode(vec!["ph", "zode", "-c", cfg.get_path().to_str().unwrap()])
+            .expect_err("neither relay nor initial_link");
         assert!(err.to_string().contains("relay or initial_link"), "{err}");
     }
 
@@ -1144,13 +1177,8 @@ mod test {
             "",
             "[node.initial_link]\naddr = \"10.0.0.9:5000\"\ncn = \"relay.zpr\"\n\n[adapter]\nnode_addr = \"10.0.0.9:5000\"",
         );
-        let err = argparse_zode(vec![
-            "ph",
-            "zode",
-            "-c",
-            cfg.get_path().to_str().unwrap(),
-        ])
-        .expect_err("[adapter] section");
+        let err = argparse_zode(vec!["ph", "zode", "-c", cfg.get_path().to_str().unwrap()])
+            .expect_err("[adapter] section");
         assert!(err.to_string().contains("adapter"), "{err}");
     }
 
@@ -1160,23 +1188,27 @@ mod test {
     #[test]
     #[parallel(env)]
     fn test_zode_config_refuses_unknown_keys() {
-        for (global_extra, rest, key) in [
-            (r#"name = "adapter1""#, DIAL, "name"),
-            ("", "auto_connect = true", "auto_connect"),
+        // The misspelt-key case writes its own `[authentication]` table, so
+        // the fixture must not write one too.
+        for (global_extra, rest, key, with_auth_key) in [
+            (r#"name = "adapter1""#, DIAL, "name", true),
+            ("", "auto_connect = true", "auto_connect", true),
             (
                 "",
                 "[authentication]\nauth_private_ky = \"key.pem\"",
                 "auth_private_ky",
+                false,
             ),
         ] {
-            let (cfg, _keys) = node_config_file_global(global_extra, rest);
-            let err = argparse_zode(vec![
-                "ph",
-                "zode",
-                "-c",
-                cfg.get_path().to_str().unwrap(),
-            ])
-            .expect_err(key);
+            let (cfg, _keys) = node_config_file_with(
+                "10.0.0.1:12345",
+                r#"[ "fd5a:5052::2" ]"#,
+                global_extra,
+                rest,
+                with_auth_key,
+            );
+            let err = argparse_zode(vec!["ph", "zode", "-c", cfg.get_path().to_str().unwrap()])
+                .expect_err(key);
             assert!(err.to_string().contains(key), "{key}: {err}");
         }
     }
@@ -1197,5 +1229,36 @@ mod test {
     #[parallel(env)]
     fn test_gen_config_refuses_zode_flags() {
         assert!(Control::try_parse_from(["ph", "gen-config", "-c", "x.toml"]).is_err());
+    }
+
+    /// A Zode config without `auth_private_key` is refused when parsed, not
+    /// at startup: the Zode cannot authenticate to the visa service
+    /// without it.
+    #[test]
+    #[parallel(env)]
+    fn test_missing_auth_private_key_is_refused() {
+        let (cfg, _keys) = node_config_file_without_auth_key(DIAL);
+        let err = argparse_zode(vec!["ph", "zode", "-c", cfg.get_path().to_str().unwrap()])
+            .expect_err("a config without auth_private_key");
+        assert!(err.to_string().contains("auth_private_key"), "{err}");
+    }
+
+    /// An `auth_private_key` file that does not exist is refused, like the
+    /// other key files.
+    #[test]
+    #[parallel(env)]
+    fn test_auth_private_key_file_must_exist() {
+        let (cfg, _keys) = node_config_file(DIAL);
+        let missing = portable_tmp_paths("/tmp/zpr-no-such-dir/auth.pem");
+        let err = argparse_zode(vec![
+            "ph",
+            "zode",
+            "-c",
+            cfg.get_path().to_str().unwrap(),
+            "--auth-private-key",
+            &missing,
+        ])
+        .expect_err("a missing auth_private_key file");
+        assert!(err.to_string().contains("auth.pem"), "{err}");
     }
 }

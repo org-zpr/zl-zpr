@@ -153,8 +153,8 @@ mod test {
         let on: toml::Table = toml::from_str(&all_keys_on(EXAMPLE_ZODE_CONFIG))
             .expect("example with every key turned on must parse");
         for (path, fields) in SECTIONS {
-            let table = table_at(&on, path)
-                .unwrap_or_else(|| panic!("example has no [{path}] table"));
+            let table =
+                table_at(&on, path).unwrap_or_else(|| panic!("example has no [{path}] table"));
             let in_file: BTreeSet<&str> = table.keys().map(String::as_str).collect();
             let in_code: BTreeSet<&str> = fields().iter().copied().collect();
             assert_eq!(
