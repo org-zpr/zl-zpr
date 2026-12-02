@@ -1,7 +1,5 @@
 use clap::{Args, Parser, Subcommand};
-use std::path::{Path, PathBuf};
-
-use admin_api::{choose_socket_path, control_socket_candidates};
+use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(version = build_info::build_version!(), about = "This program controls the RPC calls to the ZPR Packet Handler\nRun without a command to enter CLI mode", long_about = None)]
@@ -14,35 +12,6 @@ pub struct CmdlineArgs {
     /// socket (zipline#39).
     #[arg(long, short = 'p')]
     pub socket: Option<PathBuf>,
-}
-
-/// Resolve the control socket path for this invocation (zipline#39). An
-/// explicit `-p` short-circuits. Otherwise the control socket is searched:
-/// per-uid path for the caller's euid first, then the shared path; when
-/// neither answers the error names both. A candidate is selected by a probe
-/// connect, not by pathname existence — a stale socket file left by a dead
-/// ph must not shadow a live server at the other path.
-pub fn resolve_sockets(explicit_control: Option<PathBuf>) -> Result<PathBuf, String> {
-    let user_id = admin_api::current_user_id()
-        .map_err(|e| format!("cannot determine the current user id: {e}"))?;
-    resolve_sockets_with(explicit_control, &user_id, admin_api::socket_is_live)
-}
-
-/// Testable core of [resolve_sockets]: the caller's user id (as
-/// [admin_api::current_user_id] spells it) and liveness predicate injected.
-pub fn resolve_sockets_with<F>(
-    explicit_control: Option<PathBuf>,
-    user_id: &str,
-    exists: F,
-) -> Result<PathBuf, String>
-where
-    F: Fn(&Path) -> bool,
-{
-    choose_socket_path(
-        explicit_control,
-        control_socket_candidates(user_id),
-        &exists,
-    )
 }
 
 #[derive(Parser, Debug)]
@@ -241,7 +210,6 @@ fn parse_key_val(s: &str) -> Result<(String, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use admin_api::control_socket_path;
 
     /// `auth-agent --no-browser` must parse, setting the flag
     /// (zipline#20).
@@ -289,60 +257,6 @@ mod tests {
             ),
             "`ph-cli tun` should parse to Commands::Tun: {parsed:?}"
         );
-    }
-
-    /// An explicit `-p` short-circuits the socket search entirely, even
-    /// when the path does not exist (zipline#39).
-    #[test]
-    fn explicit_sockets_short_circuit() {
-        let control = resolve_sockets_with(
-            Some(PathBuf::from("/x/control.sock")),
-            "1000",
-            |_: &Path| false,
-        )
-        .unwrap();
-        assert_eq!(control, PathBuf::from("/x/control.sock"));
-    }
-
-    /// Default search prefers the per-uid socket for the caller's euid — the
-    /// path a sudo-started ph created for us (zipline#39).
-    #[test]
-    fn per_uid_socket_preferred() {
-        let per_uid = control_socket_path(Some("1000"));
-        let control =
-            resolve_sockets_with(None, "1000", |p: &Path| p == per_uid.as_path()).unwrap();
-        assert_eq!(control, per_uid);
-    }
-
-    /// When there is no per-uid socket the shared path is used (systemd-run
-    /// ph) (zipline#39).
-    #[test]
-    fn shared_socket_fallback() {
-        let shared = control_socket_path(None);
-        let control = resolve_sockets_with(None, "1000", |p: &Path| p == shared.as_path()).unwrap();
-        assert_eq!(control, shared);
-    }
-
-    /// A systemd/launchd-started ph binds `/var/run/zpr/control.sock`; a
-    /// non-root user whose data home is `~/.local/share` must still find it
-    /// without `-p` (zipline#77).
-    #[cfg(unix)]
-    #[test]
-    fn fixed_shared_socket_fallback() {
-        let fixed = Path::new("/var/run/zpr/control.sock");
-        let control = resolve_sockets_with(None, "1000", |p: &Path| p == fixed).unwrap();
-        assert_eq!(control, fixed);
-    }
-
-    /// With no socket anywhere the error names every path tried (zipline#39).
-    #[test]
-    fn missing_sockets_error_names_paths() {
-        let err = resolve_sockets_with(None, "1000", |_: &Path| false)
-            .expect_err("no socket exists, resolution must fail");
-        for path in control_socket_candidates("1000") {
-            let path = path.to_str().unwrap().to_string();
-            assert!(err.contains(&path), "error must name {path}: {err}");
-        }
     }
 
     /// zl-zipline#234: `connect` and `auth-agent` take no link id (they

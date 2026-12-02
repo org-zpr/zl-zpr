@@ -86,7 +86,7 @@ async fn main() -> Result<(), CliError> {
     // zipline#39: default socket search — per-uid path for our euid, then the
     // shared path; explicit -p short-circuits. Commands that never touch
     // the packet handler socket must not fail when no socket exists.
-    let socket = match main_args::resolve_sockets(args.socket.clone()) {
+    let socket = match control::resolve_sockets(args.socket.clone()) {
         Ok(path) => path,
         Err(msg) => {
             if matches!(

@@ -12,7 +12,6 @@ use std::str::FromStr;
 
 /// Errors you may encounter when trying to parse command line or configuration
 /// file.
-#[cfg(not(feature = "complete"))]
 #[derive(thiserror::Error, Debug)]
 pub enum ArgsError {
     #[error("missing argument: {0}")]
