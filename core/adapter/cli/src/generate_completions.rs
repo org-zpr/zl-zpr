@@ -1,3 +1,5 @@
+//! Writes the shell completion files for `ph-cli` (`make completions`).
+
 mod main_args;
 
 use clap::{CommandFactory, Parser};
@@ -9,11 +11,12 @@ use std::io::BufWriter;
 #[derive(Parser, Debug)]
 #[command(version, about = "This program creates the shell completion files for the CLI", long_about = None, override_usage = "cargo run --features complete --bin generate_completions -- --generate <PATH>")]
 struct Args {
-    // Path to the generations file you want to create
+    /// Directory to write the completion files into
     #[arg(long, short = 'g')]
     generate: String,
 }
 
+/// Parses the arguments and writes the completion files.
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
 
@@ -22,6 +25,8 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes one completion file per supported shell into `path`,
+/// named `ph-cli.<ext>`. Creates `path` if it does not exist.
 fn generate_completion(path: String) -> std::io::Result<()> {
     let shells_exts: Vec<(Shell, &str)> = Vec::from([
         (Shell::Bash, "sh"),

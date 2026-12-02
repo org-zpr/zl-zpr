@@ -94,6 +94,17 @@ jobs:
     - name: Test feature-gated code
       run: cargo test --locked -p zpr -p libnode2 --features zpr/rcu-crossbeam-epoch,libnode2/build-lnt
 
+    # `make completions` in ph and ph-cli builds a generator behind the
+    # `complete` feature, which nothing else builds (zl-zipline#320). Build
+    # each one with its own warnings denied, then run it: clap checks the
+    # command definition when the generator builds it.
+    - name: Shell completion generators
+      run: |
+        for pkg in ph ph-cli; do
+          cargo rustc --locked -p "$pkg" --features complete --bin generate_completions -- -D warnings
+          target/debug/generate_completions --generate "$RUNNER_TEMP/completions-$pkg"
+        done
+
     # The tests recompile the checked-in policies into a scratch copy; a
     # change to a tracked file means a test wrote where it must not.
     - name: Tests left tracked files unchanged
