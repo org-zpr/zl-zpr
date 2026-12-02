@@ -117,7 +117,8 @@ openssl req -new -newkey rsa:4096 -x509 -sha256 -days 365 -nodes -out admin-tls-
 
 The schema, with every key explained, is
 [`adapter/ph/example-zode-config.toml`](../adapter/ph/example-zode-config.toml).
-Unknown sections and keys are refused. Most settings can also be given on
+`ph gen-config` prints the same file, so `ph gen-config > zode.toml` gives you
+a copy to edit. Unknown sections and keys are refused. Most settings can also be given on
 the command line (`ph zode --help`). `ph zode` applies the file first and
 the command line last, so every flag you give overrides the file's value
 (zl-zipline#278). A list flag replaces the file's whole list: `--zpr-addr`

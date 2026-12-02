@@ -111,7 +111,12 @@ fn main() -> ExitCode {
     //
 
     let mut config = match main_argparse::argparse(None) {
-        Ok(config) => config,
+        Ok(main_argparse::Action::Zode(config)) => config,
+        // Before logging starts, so stdout carries only the file.
+        Ok(main_argparse::Action::PrintExampleConfig) => {
+            print!("{}", example_config::EXAMPLE_ZODE_CONFIG);
+            return ExitCode::SUCCESS;
+        }
         Err(e) => {
             eprintln!("failed to parse command line arguments: {:?}", e);
             eprintln!("try `ph --help` for help");
