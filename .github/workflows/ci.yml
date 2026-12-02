@@ -63,7 +63,7 @@ jobs:
         rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
         rustup default "$RUST_VERSION"
 
-    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     # The dashboard tests need Go; the visa service's scripts need jq.
     - uses: actions/setup-go@v7
@@ -111,7 +111,7 @@ jobs:
         rustup toolchain install "$RUST_VERSION" --profile minimal
         rustup default "$RUST_VERSION"
 
-    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     - name: Install capnp
       timeout-minutes: 5
@@ -140,7 +140,7 @@ jobs:
         rustup toolchain install "$RUST_VERSION" --profile minimal
         rustup default "$RUST_VERSION"
 
-    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     # capnp builds the schemas; aws-lc-sys needs NASM on Windows MSVC (CMake
     # is preinstalled). A Chocolatey outage once let capnp go silently
@@ -276,7 +276,7 @@ jobs:
         rustup toolchain install "$RUST_VERSION" --profile minimal
         rustup default "$RUST_VERSION"
 
-    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     - name: Install capnp and libpcap
       timeout-minutes: 5
@@ -374,7 +374,7 @@ jobs:
         rustup toolchain install "$RUST_VERSION" --profile minimal
         rustup default "$RUST_VERSION"
 
-    - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     - name: Test
       run: cargo test --locked -p zpr-dev
