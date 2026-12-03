@@ -333,8 +333,10 @@ HelloVerifyRequest and QUIC's Retry do
   fails to read is dropped and counted (`Unreadable Handshake Messages
   Dropped`), and the handshake continues: snow 0.10 restores the handshake
   hash and chaining key on a failed read, and the real message rewrites the
-  rest. There is no give-up after N such messages; the attempt is bounded by
-  `ZODE_KEYING_TIMEOUT`.
+  rest. The one exception is a final message that fails after its static-key
+  field has decrypted: the attempt ends at the keying timeout and the owner
+  redials (SECURITY_MODEL.md, *Design decisions*). There is no give-up after
+  N such messages; the attempt is bounded by `ZODE_KEYING_TIMEOUT`.
 
 A real handshake takes two round trips, the check and then Noise XX, inside
 the 2-second keying timeout.

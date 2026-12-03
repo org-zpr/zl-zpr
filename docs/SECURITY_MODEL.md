@@ -948,11 +948,16 @@ mechanism is in ZDP.md, "Keying").
   Zodes behind one shared (CGNAT) address that all dial within the same
   2-second keying window can meet it; they redial with their usual backoff.
 - **Keying drops a handshake message it cannot read; the handshake
-  continues.** snow 0.10's `read_message` restores the handshake hash and
-  chaining key on a failed read, and in Noise XX the real message rewrites
-  the remaining state, so the next good message completes the handshake
-  (tested to transport in `km_noise.rs`). There is no give-up after N
-  unreadable messages: `ZODE_KEYING_TIMEOUT` already bounds the attempt.
+  continues.** snow 0.10's `read_message` restores only the symmetric hash
+  state (handshake hash, chaining key) on a failed read, not the cipher key
+  and nonce. A reply (message 2) always recovers: the real one rewrites the
+  rest before it decrypts anything. So does a final message (message 3) that
+  fails at its static-key field. A final message that fails after that field
+  has decrypted ends the attempt at the keying timeout, and the owner
+  redials; only a party holding this handshake's keys can cause that. The
+  recovering cases are tested to transport in `km_noise.rs`. There is no
+  give-up after N unreadable messages: `ZODE_KEYING_TIMEOUT` already bounds
+  the attempt.
 - **Rejected.** A half-open budget kept apart from the peer table, or a
   global or per-address cap without the check: an unchecked source address
   proves nothing, so such a cap limits the wrong party. Several handshakes
