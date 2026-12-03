@@ -236,7 +236,7 @@ actor (the `reauthorize` target is the calling node's address):
   | node `authenticate` persist (a `Reset` connect's teardown of the old node state runs only after the recheck, in the same locked commit) | — (it writes the new session) | refused, `temporarilyUnavailable`; the node authenticates again, its old state untouched |
   | `open` (session resume) | load and write both under the lock | — (no re-authorization) |
   | `getLoginNonce` mint | the handle's | — |
-  | attribute refresh of a node | the copy's (and its identity token) | discarded, `AttributesIndeterminate` (denied, retried); a visa request's refresh also while the node's own `reauthorize` is in progress |
+  | attribute refresh of a node | none: it merges only the attributes it changed into the actor stored at commit (a reconnect of the same identity is merged into), and is discarded if the node was re-authorized since its read (the identity token differs) | discarded, `AttributesIndeterminate` (that request is denied); a visa request's refresh also while the node's own login or renewal is in progress |
   | `disconnect` | the actor record is removed under the lock | — |
   | policy install | — | publication itself takes the lock |
 
@@ -1077,10 +1077,13 @@ claims and make the renewal's recheck refuse it, again on every retry. So a
 visa request's refresh of a node gives way to a login or renewal of the
 node's own actor in progress (a logout admits nothing):
 `PolicyMgr::self_renewals` marks the node from the request's load until it
-returns or is cancelled, and such a refresh that
+returns or is cancelled. At most one is marked per node: a node's overlapping
+OIDC renewals are serialized, a second one refused with a retry before its
+blobs are validated. Such a refresh that
 finds the mark under the lock writes nothing and is `AttributesIndeterminate`
-(the visa request is denied and retried), as before #247, when the refresh
-waited for the renewal's lock and was then discarded. The reconciler's
+(that visa request is denied; the visa service does not retry it), as
+before #247, when the refresh waited for the renewal's lock and was then
+discarded. The reconciler's
 refreshes (the revocation sweep, the policy pass) do not give way: they wait
 for the lock like any commit, so a node's renewals can never defer them, and
 a renewal that then finds its actor changed is refused and retried. The
@@ -1840,8 +1843,9 @@ no adapter docks on a Zode.
 - **Refresh vs reauthorize for adapters.** For a node, an attribute refresh
   fetches outside `PolicyMgr::node_commit_lock` and takes it only to commit,
   discarding its write if the node was re-authorized since its copy was
-  loaded (the `zpr.vs.bootstrap.ident` token differs) or the session or
-  policy generation moved, so a refresh cannot undo a Zode's logout. Adapters keep the older
+  loaded (the `zpr.vs.bootstrap.ident` token differs) or the policy
+  generation moved (a reconnect of the same identity is merged into), so a
+  refresh cannot undo a Zode's logout. Adapters keep the older
   race: `refresh_and_persist_actor` can write back an adapter copy loaded
   before a concurrent renewal. The fix is a shared per-actor lock or a
   revision-checked update.

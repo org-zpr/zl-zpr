@@ -87,7 +87,8 @@ pub(crate) async fn refresh_and_persist_actor(
     actor: &mut Actor,
     during_renewal: DuringRenewal,
 ) -> Result<bool, ServiceError> {
-    let policy = asm.policy_mgr.get_current();
+    let psnap = asm.policy_mgr.get_current_snapshot();
+    let policy = psnap.policy_arc();
     // The actor as read, before the refresh: its trusted services are queried outside
     // the topology lock, so the commit below applies only what the refresh changed.
     let read_before = actor.clone();
@@ -96,7 +97,7 @@ pub(crate) async fn refresh_and_persist_actor(
     if outcome.changed {
         // The attributes moved, so the services they grant may have too: the commit
         // recomputes them under the policy current then.
-        if !commit_refresh(asm, &read_before, actor, during_renewal).await? {
+        if !commit_refresh(asm, &read_before, actor, psnap.vinst(), during_renewal).await? {
             // The actor left while the refresh was in flight: nothing to write back,
             // and no revision to record against a departed actor.
             return Err(ServiceError::Internal(format!(
@@ -129,7 +130,7 @@ pub(crate) async fn refresh_and_persist_actor(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DuringRenewal {
     /// Give way: write nothing and fail `AttributesIndeterminate`, so the visa
-    /// request is denied and retried and no source revision is recorded. A
+    /// request is denied and no source revision is recorded. A
     /// visa request's refresh does this: the renewal's own OIDC admission
     /// changes what it fetches, and committing that would make the renewal's
     /// recheck refuse the renewal.
@@ -166,13 +167,17 @@ pub(crate) enum DuringRenewal {
 /// re-minted VS identity token -- so nothing is written, and a refreshed
 /// `user.*` attribute of a pre-logout copy is never put back.
 ///
-/// While a `reauthorize` of the node's own actor is in progress
-/// (`PolicyMgr::self_renewals`), a refresh with [DuringRenewal::GiveWay] writes
-/// nothing and fails `AttributesIndeterminate` ([DuringRenewal]).
+/// Under the same lock, a node's refresh prepared under policy generation
+/// `prepared_vinst` writes nothing and fails `AttributesIndeterminate` if an
+/// install landed since: its fetch asked the trusted services of the
+/// superseded policy (zl-zipline#247 audit). While a `reauthorize` of the
+/// node's own actor is in progress (`PolicyMgr::self_renewals`), a refresh with
+/// [DuringRenewal::GiveWay] does the same ([DuringRenewal]).
 pub(crate) async fn commit_refresh(
     asm: &Assembly,
     read_before: &Actor,
     refreshed: &mut Actor,
+    prepared_vinst: u64,
     during_renewal: DuringRenewal,
 ) -> Result<bool, ServiceError> {
     let Some(zpr_addr) = refreshed.get_zpr_addr().copied() else {
@@ -184,6 +189,12 @@ pub(crate) async fn commit_refresh(
     } else {
         None
     };
+    if node_commit.is_some() && asm.policy_mgr.get_current_snapshot().vinst() != prepared_vinst {
+        debug!(target: VREQ, "not committing attribute refresh for node {zpr_addr}: the policy changed while it was fetched");
+        return Err(ServiceError::AttributesIndeterminate(format!(
+            "attribute refresh of node {zpr_addr} was fetched under a superseded policy"
+        )));
+    }
     if node_commit.is_some()
         && during_renewal == DuringRenewal::GiveWay
         && asm.policy_mgr.self_renewals.in_progress(&zpr_addr)
@@ -1594,9 +1605,15 @@ mod refresh_commit {
             .unwrap();
 
         assert!(
-            !commit_refresh(&asm, &read_before, &mut refreshed, DuringRenewal::Commit)
-                .await
-                .unwrap()
+            !commit_refresh(
+                &asm,
+                &read_before,
+                &mut refreshed,
+                asm.policy_mgr.get_current_snapshot().vinst(),
+                DuringRenewal::Commit
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(stored_attr(&asm, ACTOR, TS_KEY).await, None);
     }
@@ -1648,9 +1665,15 @@ mod refresh_commit {
             .await
             .unwrap();
         assert!(
-            commit_refresh(&asm, &read_before, &mut refreshed, DuringRenewal::Commit)
-                .await
-                .unwrap()
+            commit_refresh(
+                &asm,
+                &read_before,
+                &mut refreshed,
+                asm.policy_mgr.get_current_snapshot().vinst(),
+                DuringRenewal::Commit
+            )
+            .await
+            .unwrap()
         );
 
         let stored = asm

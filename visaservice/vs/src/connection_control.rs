@@ -1365,17 +1365,25 @@ impl ConnectionControl {
         // visa request's refresh of the node gives way meanwhile instead of
         // committing what this request's own OIDC admission changed, which the
         // recheck would then refuse it for (`PolicyMgr::self_renewals`). A
-        // logout admits nothing, and never refuses on a changed actor.
+        // logout admits nothing, and never refuses on a changed actor. A
+        // node's OIDC renewals are serialized: while one is in progress,
+        // another is refused with a retry before its blobs are validated (and
+        // before a login's nonce is spent).
         let (loaded, _renewal_marker) = {
             let load_guard = if zpr_addr == *connect_via {
                 Some(asm.policy_mgr.node_commit_lock.lock().await)
             } else {
                 None
             };
-            let marker = load_guard
-                .as_ref()
-                .filter(|_| oidc_blob.is_some())
-                .map(|_| asm.policy_mgr.self_renewals.begin(zpr_addr));
+            let marker = if load_guard.is_some() && oidc_blob.is_some() {
+                let Some(marker) = asm.policy_mgr.self_renewals.try_begin(zpr_addr) else {
+                    info!(target: CC, "reauthorize of {zpr_addr} refused for now: another login or renewal of it is in progress");
+                    return Err(policy_moved_error());
+                };
+                Some(marker)
+            } else {
+                None
+            };
             (
                 asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?,
                 marker,
@@ -9832,6 +9840,7 @@ pub(crate) mod tests {
             &asm,
             &stale,
             &mut refreshed,
+            asm.policy_mgr.get_current_snapshot().vinst(),
             crate::actor_attributes::DuringRenewal::Commit,
         )
         .await;
@@ -9863,6 +9872,7 @@ pub(crate) mod tests {
                 &asm,
                 &current,
                 &mut refreshed,
+                asm.policy_mgr.get_current_snapshot().vinst(),
                 crate::actor_attributes::DuringRenewal::Commit
             )
             .await
@@ -10549,6 +10559,38 @@ pub(crate) mod tests {
         assert!(has_user_attrs(&renewed));
     }
 
+    /// zl-zipline#247: a node's overlapping OIDC renewals are serialized. A
+    /// second login or renewal of the node's own actor while one is in
+    /// progress is refused with a retry before its blobs are validated; the
+    /// first one commits.
+    #[tokio::test]
+    async fn test_overlapping_oidc_renewal_is_refused() {
+        let cn = "zode-247l.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let (first, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+
+        let second = completes_promptly(cc.reauthorize_actor(
+            asm.clone(),
+            addr,
+            zode_renewal_blobs(&asm, addr, &privkey, cn),
+            &addr,
+            Some(ZODE_SESSION),
+        ))
+        .await;
+        let api = api_err(second);
+        assert!(
+            matches!(api.code, ErrorCode::TemporarilyUnavailable),
+            "the overlapping renewal is refused with a retry, got {api:?}"
+        );
+
+        resume.notify_one();
+        let renewed = first.await.unwrap().expect("the first renewal commits");
+        assert!(has_user_attrs(&renewed));
+    }
+
     /// zl-zipline#247: only a visa request's refresh gives way to a renewal in
     /// progress. The reconciler's refreshes (the revocation sweep, the policy
     /// pass) commit regardless, so a node's renewals never defer them; the
@@ -10607,6 +10649,51 @@ pub(crate) mod tests {
         assert!(
             matches!(result, Ok(true)),
             "the refresh commits once the renewal is gone, got {result:?}"
+        );
+    }
+
+    /// zl-zipline#247 audit: a node's attribute refresh fetched under one policy
+    /// generation is discarded (`AttributesIndeterminate`) when an install
+    /// landed before its commit, as VISA_SERVICE.md describes: its fetch may
+    /// have asked trusted services the new policy no longer declares.
+    #[tokio::test]
+    async fn test_node_refresh_discarded_when_policy_moved() {
+        let cn = "zode-247m.zpr";
+        let (asm, _cc, addr, privkey) = zode_fixture(cn).await;
+        let read_before = stored_actor(&asm, addr).await;
+        let prepared_vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        let mut refreshed = read_before.clone();
+        refreshed
+            .add_attribute(
+                AttributeSource::new("hr")
+                    .builder("device.clearance")
+                    .expires_in(Duration::from_secs(600))
+                    .value("secret"),
+            )
+            .unwrap();
+        let pubkey_der = privkey.public_key_to_der().unwrap();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_zode_oidc_policy(cn, &pubkey_der))
+            .await
+            .expect("a new policy installs");
+
+        let result = crate::actor_attributes::commit_refresh(
+            &asm,
+            &read_before,
+            &mut refreshed,
+            prepared_vinst,
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ServiceError::AttributesIndeterminate(_))),
+            "a refresh prepared under a superseded policy is discarded, got {result:?}"
+        );
+        assert!(
+            stored_actor(&asm, addr)
+                .await
+                .get_attribute("device.clearance")
+                .is_none()
         );
     }
 
@@ -10844,6 +10931,7 @@ pub(crate) mod tests {
                 &asm,
                 &copy,
                 &mut refreshed,
+                asm.policy_mgr.get_current_snapshot().vinst(),
                 crate::actor_attributes::DuringRenewal::Commit
             )
             .await
@@ -10884,6 +10972,7 @@ pub(crate) mod tests {
             &asm,
             &ss,
             &mut refreshed,
+            asm.policy_mgr.get_current_snapshot().vinst(),
             crate::actor_attributes::DuringRenewal::Commit,
         )
         .await;
@@ -11101,6 +11190,7 @@ pub(crate) mod tests {
                     &asm,
                     &copy,
                     &mut refreshed,
+                    asm.policy_mgr.get_current_snapshot().vinst(),
                     crate::actor_attributes::DuringRenewal::Commit,
                 )
                 .await

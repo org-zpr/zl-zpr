@@ -13,7 +13,7 @@
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -156,61 +156,58 @@ impl CandidateState {
 }
 
 /// The nodes whose login or renewal of their own actor (a `reauthorize` with
-/// an OIDC blob) is in progress (zl-zipline#247), counted per node address. A visa request's refresh of a
-/// node's attributes reads it under [PolicyMgr::node_commit_lock] and gives
-/// way, writing nothing, while a renewal of that node prepares: otherwise the
-/// refresh could commit what the renewal's own OIDC admission changed, and the
-/// renewal's commit-time recheck would then find the actor changed and refuse
-/// it. It is a marker, not a lock: nothing waits on it, policy publication
-/// never reads it, and the reconciler's refreshes ignore it
+/// an OIDC blob) is in progress (zl-zipline#247); at most one per node, so a
+/// node's overlapping OIDC renewals are serialized. A visa request's refresh
+/// of a node's attributes reads it under [PolicyMgr::node_commit_lock] and
+/// gives way, writing nothing, while a renewal of that node prepares:
+/// otherwise the refresh could commit what the renewal's own OIDC admission
+/// changed, and the renewal's commit-time recheck would then find the actor
+/// changed and refuse it. It is a marker, not a lock: nothing waits on it,
+/// policy publication never reads it, and the reconciler's refreshes ignore it
 /// (`actor_attributes::DuringRenewal`).
 #[derive(Default)]
 pub(crate) struct SelfRenewals {
-    in_progress: std::sync::Mutex<HashMap<IpAddr, usize>>,
+    in_progress: std::sync::Mutex<HashSet<IpAddr>>,
 }
 
 impl SelfRenewals {
     /// Mark a renewal of `node`'s own actor in progress until the returned
-    /// marker is dropped -- also when the renewal's future is cancelled.
-    pub(crate) fn begin(&self, node: IpAddr) -> SelfRenewalMarker<'_> {
-        *self.counts().entry(node).or_default() += 1;
-        SelfRenewalMarker {
+    /// marker is dropped -- also when the renewal's future is cancelled. `None`
+    /// when one is in progress already.
+    pub(crate) fn try_begin(&self, node: IpAddr) -> Option<SelfRenewalMarker<'_>> {
+        // Lazily built: a marker dropped here would unmark the node, and its
+        // drop takes the lock this statement still holds.
+        let inserted = self.nodes().insert(node);
+        inserted.then(|| SelfRenewalMarker {
             renewals: self,
             node,
-        }
+        })
     }
 
     /// Whether a renewal of `node`'s own actor is in progress.
     pub(crate) fn in_progress(&self, node: &IpAddr) -> bool {
-        self.counts().contains_key(node)
+        self.nodes().contains(node)
     }
 
-    /// The per-node counts. A poisoned lock is recovered: the counts are
-    /// only changed by whole increments and decrements, and a marker's drop
-    /// must not panic.
-    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+    /// The marked nodes. A poisoned lock is recovered: the set is only changed
+    /// by single inserts and removes, and a marker's drop must not panic.
+    fn nodes(&self) -> std::sync::MutexGuard<'_, HashSet<IpAddr>> {
         self.in_progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-/// One renewal in progress ([SelfRenewals::begin]); dropping it ends it.
+/// One renewal in progress ([SelfRenewals::try_begin]); dropping it ends it.
 pub(crate) struct SelfRenewalMarker<'a> {
     renewals: &'a SelfRenewals,
     node: IpAddr,
 }
 
 impl Drop for SelfRenewalMarker<'_> {
-    /// Count this renewal out; the node is unmarked when none is left.
+    /// Unmark the node.
     fn drop(&mut self) {
-        let mut counts = self.renewals.counts();
-        if let Some(count) = counts.get_mut(&self.node) {
-            *count -= 1;
-            if *count == 0 {
-                counts.remove(&self.node);
-            }
-        }
+        self.renewals.nodes().remove(&self.node);
     }
 }
 
@@ -1081,6 +1078,29 @@ async fn resolve_netaddr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// zl-zipline#247: a node holds at most one renewal marker; a refused
+    /// second one leaves the first in place, and dropping the first unmarks
+    /// the node.
+    #[test]
+    fn test_self_renewals_one_marker_per_node() {
+        let renewals = SelfRenewals::default();
+        let node: IpAddr = "fd5a:5052::1".parse().unwrap();
+        let first = renewals
+            .try_begin(node)
+            .expect("the first renewal is marked");
+        assert!(
+            renewals.try_begin(node).is_none(),
+            "a second one is refused"
+        );
+        assert!(
+            renewals.in_progress(&node),
+            "the refusal keeps the first mark"
+        );
+        drop(first);
+        assert!(!renewals.in_progress(&node));
+        assert!(renewals.try_begin(node).is_some());
+    }
 
     use crate::test_helpers::{make_peering, make_trusted_service_policy, policy_with_peerings};
     use std::sync::Arc;
