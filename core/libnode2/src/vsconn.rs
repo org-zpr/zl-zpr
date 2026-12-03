@@ -20,6 +20,7 @@ use zpr_utils::rsa_sign::sign_rsa_key;
 use crate::error::VSApiError;
 use crate::keepalive;
 use crate::logging::targets::VS_RPC;
+use crate::vs_clock::VsClock;
 
 use zpr::vsapi_types::{
     AuthBlob, BootstrapVisas, ChallengeAlg, ConnectRequest, ConnectType, Connection,
@@ -224,6 +225,9 @@ pub struct VSConn {
     /// (zl-zipline#229): the node's own ZPR address, `zpr_addr[0]`. Only the
     /// default `connect_fn` uses it; see [connect_from].
     local_addr: IpAddr,
+    /// The visa service's clock as this node estimates it (zl-zipline#281):
+    /// every `authenticate` and `ping` reply records a sample in it.
+    vs_clock: Arc<VsClock>,
 }
 
 /// Handle for sending commands to a running [VSConn].
@@ -238,6 +242,8 @@ pub struct VSConn {
 #[derive(Clone)]
 pub struct VSConnHandle {
     cmd_tx: mpsc::Sender<VS2Command>,
+    /// The [VSConn]'s estimate of the visa service's clock.
+    vs_clock: Arc<VsClock>,
 }
 
 struct VSCommandState {
@@ -322,6 +328,7 @@ impl VSConn {
             life_tx,
             connect_fn: Box::new(move |addr| Box::pin(connect_from(local_addr, addr))),
             local_addr,
+            vs_clock: Arc::default(),
         }
     }
 
@@ -475,7 +482,7 @@ impl VSConn {
                         // Time for the next probe.
                         () = &mut next_probe, if probe.is_none() => {
                             match cmd_state.vs_handle.clone() {
-                                Some(vs_h) => probe = Some(tokio::task::spawn_local(Self::probe_liveness(vs_h))),
+                                Some(vs_h) => probe = Some(tokio::task::spawn_local(Self::probe_liveness(vs_h, self.vs_clock.clone()))),
                                 // Not connected, just reset the probe timer.
                                 None => next_probe.as_mut().reset(tokio::time::Instant::now() + VSAPI_PING_INTERVAL),
                             }
@@ -519,6 +526,7 @@ impl VSConn {
     pub fn handle(&self) -> VSConnHandle {
         VSConnHandle {
             cmd_tx: self.cmd_tx.clone(),
+            vs_clock: self.vs_clock.clone(),
         }
     }
 
@@ -733,7 +741,12 @@ impl VSConn {
                         "not connected to VS-API".to_string(),
                     ))
                 } else {
-                    Self::do_ping(cmd_state.vs_handle.as_ref().unwrap(), VSAPI_PING_TIMEOUT).await
+                    Self::do_ping(
+                        cmd_state.vs_handle.as_ref().unwrap(),
+                        VSAPI_PING_TIMEOUT,
+                        &self.vs_clock,
+                    )
+                    .await
                 };
                 if let Err(e) = resp_tx.send(resp) {
                     error!(target: VS_RPC, "failed to send ping response: {:?}", e);
@@ -956,12 +969,17 @@ impl VSConn {
         auth_bldr.set_bytes(&signed_payload);
 
         debug!(target: VS_RPC, "VS-API -> authenticate");
+        // Read just before the request goes out: see [VsClock] (zl-zipline#281).
+        let sent_at = SystemTime::now();
         let gate_response = rpc_with_timeout(
             "authenticate",
             DEFAULT_CONNECT_RPC_TIMEOUT,
             gate_request.send().promise,
         )
         .await?;
+        // A refusal carries no `vsNowMs` (0), which `record` ignores.
+        self.vs_clock
+            .record(sent_at, gate_response.get()?.get_vs_now_ms());
         let handle_or_error = gate_response.get()?.get_res()?;
 
         let vs_handle_svc: vsapi2::v_s_handle::Client = match handle_or_error.which()? {
@@ -1256,12 +1274,15 @@ impl VSConn {
     /// next sent as soon as one misses. A miss always takes the full
     /// timeout, so pings refused at once use up the budget no faster than
     /// silence would. Returns Ok on the first answered ping, or the last
-    /// error once every ping missed.
-    async fn probe_liveness(vs_h: vsapi2::v_s_handle::Client) -> VSPingResponse {
+    /// error once every ping missed. Every reply samples `vs_clock`.
+    async fn probe_liveness(
+        vs_h: vsapi2::v_s_handle::Client,
+        vs_clock: Arc<VsClock>,
+    ) -> VSPingResponse {
         let mut misses = 0;
         loop {
             let miss_ends = tokio::time::Instant::now() + VSAPI_PING_TIMEOUT;
-            match Self::do_ping(&vs_h, VSAPI_PING_TIMEOUT).await {
+            match Self::do_ping(&vs_h, VSAPI_PING_TIMEOUT, &vs_clock).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     misses += 1;
@@ -1275,14 +1296,19 @@ impl VSConn {
         }
     }
 
-    /// Ping the visa service on `vs_h`, giving up after `with_timeout`.
+    /// Ping the visa service on `vs_h`, giving up after `with_timeout`, and
+    /// record the reply's `vsNowMs` in `vs_clock` (zl-zipline#281).
     async fn do_ping(
         vs_h: &vsapi2::v_s_handle::Client,
         with_timeout: Duration,
+        vs_clock: &VsClock,
     ) -> Result<(), VSApiError> {
         trace!(target: VS_RPC, "VS-API -> ping");
+        // Read just before the request goes out: see [VsClock].
+        let sent_at = SystemTime::now();
         let ping_response_rdr =
             rpc_with_timeout("ping", with_timeout, vs_h.ping_request().send().promise).await?;
+        vs_clock.record(sent_at, ping_response_rdr.get()?.get_vs_now_ms());
         match ping_response_rdr.get()?.get_res()?.which()? {
             vsapi2::ok_or_error::Which::Ok(_) => Ok(()),
             vsapi2::ok_or_error::Which::Error(err_rdr) => {
@@ -1353,6 +1379,13 @@ impl VSConn {
 }
 
 impl VSConnHandle {
+    /// The visa service's clock as this node estimates it (zl-zipline#281).
+    /// The [VSConn] records a sample on every `authenticate` and `ping`
+    /// reply; compare every time the visa service issued with its `now()`.
+    pub fn vs_clock(&self) -> Arc<VsClock> {
+        self.vs_clock.clone()
+    }
+
     // Push a command onto the command channel.
     async fn send_command(&self, cmd: VS2Command) -> Result<(), VSApiError> {
         self.cmd_tx
@@ -1711,6 +1744,7 @@ mod tests {
                 life_tx,
                 connect_fn,
                 local_addr: std::net::Ipv4Addr::LOCALHOST.into(),
+                vs_clock: Arc::default(),
             }
         }
     }
@@ -1992,6 +2026,22 @@ mod tests {
         /// When set, `ping` answers `authRequired` at once, as the VS does
         /// for a handle it no longer serves.
         refuse_pings: bool,
+        /// How far, in ms, the fake's clock runs ahead of the local wall
+        /// clock (negative: behind). `authenticate` and `ping` reply with
+        /// `vsNowMs` on that clock (zl-zipline#281).
+        vs_ahead_ms: i64,
+    }
+
+    impl FakeVsState {
+        /// The fake's clock now, as `vsNowMs`: the local wall clock plus
+        /// `vs_ahead_ms`.
+        fn vs_now_ms(&self) -> u64 {
+            let local = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            (local + self.vs_ahead_ms) as u64
+        }
     }
 
     struct FakeVs {
@@ -2070,6 +2120,7 @@ mod tests {
                 state: self.state.clone(),
             });
             results.get().init_res().set_ok(handle)?;
+            results.get().set_vs_now_ms(self.state.borrow().vs_now_ms());
             Ok(())
         }
     }
@@ -2115,6 +2166,7 @@ mod tests {
                 return Ok(());
             }
             results.get().init_res().set_ok(());
+            results.get().set_vs_now_ms(self.state.borrow().vs_now_ms());
             Ok(())
         }
 
@@ -2258,6 +2310,7 @@ mod tests {
             pings_started: 0,
             hung_ping_handle: None,
             refuse_pings: false,
+            vs_ahead_ms: 0,
         }));
 
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -2571,6 +2624,49 @@ mod tests {
                 })
                 .await
                 .expect("the new handle must be pinged");
+
+                handle.stop().await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            })
+            .await;
+    }
+
+    /// Assert that `estimate`, read just before `local`, is the local wall
+    /// clock shifted by `vs_ahead_ms`, within a second.
+    fn assert_vs_clock_reads(estimate: SystemTime, local: SystemTime, vs_ahead_ms: i64) {
+        let expected = if vs_ahead_ms >= 0 {
+            local + Duration::from_millis(vs_ahead_ms as u64)
+        } else {
+            local - Duration::from_millis(vs_ahead_ms.unsigned_abs())
+        };
+        let error = estimate
+            .duration_since(expected)
+            .unwrap_or_else(|e| e.duration());
+        assert!(
+            error < Duration::from_secs(1),
+            "the estimate is {error:?} off a clock {vs_ahead_ms} ms ahead"
+        );
+    }
+
+    /// zl-zipline#281: the handle's estimate of the visa service's clock
+    /// follows the `vsNowMs` of the `authenticate` reply, and then that of
+    /// each `ping` reply.
+    #[tokio::test]
+    async fn the_vs_clock_follows_vs_now_from_authenticate_and_ping() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (handle, mut lifecycle_rx, state, task) =
+                    running_vsconn_against_fake_vs().await;
+                let clock = handle.vs_clock();
+                state.borrow_mut().vs_ahead_ms = 60_000;
+                wait_for_run_loop(&mut lifecycle_rx).await;
+
+                handle.connect(test_node_connect()).await.expect("connect");
+                assert_vs_clock_reads(clock.now(), SystemTime::now(), 60_000);
+
+                state.borrow_mut().vs_ahead_ms = -30_000;
+                handle.ping().await.expect("ping");
+                assert_vs_clock_reads(clock.now(), SystemTime::now(), -30_000);
 
                 handle.stop().await.unwrap();
                 let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
