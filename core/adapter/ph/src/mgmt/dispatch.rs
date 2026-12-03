@@ -72,13 +72,14 @@ pub fn dispatch_mgmt_packet_with_addr(
 }
 
 /// The Noise message carried in `km_body` (a KM header and its payload), or
-/// an empty slice if the header is malformed. Both the Noise and the null KM
-/// header carry a Noise handshake: `--km-impl null` only changes the label.
+/// an empty slice if the header is malformed or declares more bytes than
+/// follow it. Both the Noise and the null KM header carry a Noise handshake:
+/// `--km-impl null` only changes the label.
 fn km_noise_message(km_body: &[u8]) -> &[u8] {
     match zdp::ZdpKeyManagementHeader::ref_from_prefix(km_body) {
-        Ok((hdr, rest)) if hdr.is_noise() || hdr.is_null() => {
-            &rest[..usize::from(hdr.message_length.get()).min(rest.len())]
-        }
+        Ok((hdr, rest)) if hdr.is_noise() || hdr.is_null() => rest
+            .get(..usize::from(hdr.message_length.get()))
+            .unwrap_or(&[]),
         _ => &[],
     }
 }
@@ -1373,6 +1374,38 @@ mod test {
                 assert_eq!(asm.peer_table.len(), 1);
                 let already = ManagementCounterType::ZodeHandshakeAlreadyKeying;
                 assert_eq!(count(&asm, already), 1);
+            })
+            .await
+    }
+
+    /// p90 (zl-zipline#291): a checked first message whose Noise message is
+    /// shorter than its header declares starts no link, so the message
+    /// sent again whole from the same address still does.
+    #[tokio::test(start_paused = true)]
+    async fn test_truncated_checked_first_message_starts_no_link() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = zode_a();
+                let sa = SubstrateAddr::from(([127, 0, 0, 1], 4001));
+                let iface = net_defs::ScopedIpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+                let (msg0, _) = first_messages();
+                let mut truncated = checked_first_message(&asm, sa, iface, &msg0);
+                let noise_at = size_of::<zdp::ZdpBaseHeader>() + HANDSHAKE_CHECK_MSG_LEN;
+                let (noise_hdr, _) = zdp::ZdpKeyManagementHeader::mut_from_prefix(
+                    &mut truncated.body_mut()[noise_at..],
+                )
+                .unwrap();
+                noise_hdr.message_length = (msg0.len() as u16 + 1).into();
+                deliver_packet_from(&asm, sa, iface, truncated);
+                assert_eq!(asm.peer_table.len(), 0, "no link for a truncated message");
+
+                deliver_packet_from(
+                    &asm,
+                    sa,
+                    iface,
+                    checked_first_message(&asm, sa, iface, &msg0),
+                );
+                assert_eq!(asm.peer_table.len(), 1, "the whole message starts a link");
             })
             .await
     }
