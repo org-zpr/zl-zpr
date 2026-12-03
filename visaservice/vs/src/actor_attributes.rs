@@ -138,12 +138,20 @@ pub(crate) async fn refresh_and_persist_actor(
 /// For a node, the commit also takes the node commit lock
 /// (`PolicyMgr::node_commit_lock`, inside the topology guard -- lock order:
 /// topology lock, then node commit lock), which a node's `reauthorize` of its
-/// own actor holds from its read through its write (#63 review). Without it a
-/// refresh could read the pre-login actor, a login commit, and the refresh then
-/// write its merge over the login. A node re-authorized since `read_before` was
-/// read (a login, logout or renewal) fails [same_actor] -- its identity values
-/// begin with the re-minted VS identity token -- so nothing is written, and a
-/// refreshed `user.*` attribute of a pre-logout copy is never put back.
+/// own actor holds for its load and from its recheck through its write (#63
+/// review, zl-zipline#247). Without it a refresh could read the pre-login
+/// actor, a login commit, and the refresh then write its merge over the login.
+/// A node re-authorized since `read_before` was read (a login, logout or
+/// renewal) fails [same_actor] -- its identity values begin with the
+/// re-minted VS identity token -- so nothing is written, and a refreshed
+/// `user.*` attribute of a pre-logout copy is never put back.
+///
+/// While a `reauthorize` of the node's own actor is in progress
+/// (`PolicyMgr::self_renewals`), the refresh gives way: it writes nothing and
+/// fails `AttributesIndeterminate`, so the visa request is denied and retried
+/// and no source revision is recorded. Committing could store what the
+/// renewal's own OIDC admission changed, and the renewal's recheck would then
+/// refuse it (zl-zipline#247).
 pub(crate) async fn commit_refresh(
     asm: &Assembly,
     read_before: &Actor,
@@ -158,6 +166,12 @@ pub(crate) async fn commit_refresh(
     } else {
         None
     };
+    if node_commit.is_some() && asm.policy_mgr.self_renewals.in_progress(&zpr_addr) {
+        debug!(target: VREQ, "not committing attribute refresh for node {zpr_addr}: its re-authorization is in progress");
+        return Err(ServiceError::AttributesIndeterminate(format!(
+            "attribute refresh of node {zpr_addr} gave way to its re-authorization in progress"
+        )));
+    }
     let Some(mut stored) = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await? else {
         return Ok(false);
     };

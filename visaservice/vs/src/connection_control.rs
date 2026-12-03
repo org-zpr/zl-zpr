@@ -1360,13 +1360,23 @@ impl ConnectionControl {
         // read could see a write half done), and the commit, whose recheck
         // refuses to commit over an actor that changed meanwhile -- so the
         // classification below still describes the actor that gets replaced.
-        let loaded = {
-            let _load_guard = if zpr_addr == *connect_via {
+        // With the load, the node is marked as renewing until this returns or
+        // is cancelled, so its attribute refreshes give way meanwhile instead
+        // of committing what this renewal's own OIDC admission changed, which
+        // the recheck would then refuse it for (`PolicyMgr::self_renewals`).
+        let (loaded, _renewal_marker) = {
+            let load_guard = if zpr_addr == *connect_via {
                 Some(asm.policy_mgr.node_commit_lock.lock().await)
             } else {
                 None
             };
-            asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?
+            let marker = load_guard
+                .as_ref()
+                .map(|_| asm.policy_mgr.self_renewals.begin(zpr_addr));
+            (
+                asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?,
+                marker,
+            )
         };
 
         // The renewal target must be a live actor admitted through the
@@ -10409,6 +10419,65 @@ pub(crate) mod tests {
         assert!(
             new_store.session_anchors(&addr.to_string()).is_none(),
             "the logout forgets the removed login's anchors"
+        );
+    }
+
+    /// zl-zipline#247: a node's attribute refresh gives way to a renewal of the
+    /// node's own actor in progress. The renewal's OIDC admission changes what
+    /// the refresh fetches; were the refresh to commit, the renewal's recheck
+    /// would find the actor changed and refuse it. Instead the refresh writes
+    /// nothing and is indeterminate (the visa request retries), and the
+    /// renewal commits.
+    #[tokio::test]
+    async fn test_refresh_yields_to_a_renewal_in_progress() {
+        let cn = "zode-247g.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+
+        let before = stored_actor(&asm, addr).await;
+        let mut copy = before.clone();
+        let result = completes_promptly(crate::actor_attributes::refresh_and_persist_actor(
+            &asm, &mut copy,
+        ))
+        .await;
+        assert!(
+            matches!(result, Err(ServiceError::AttributesIndeterminate(_))),
+            "the refresh gives way to the renewal, got {result:?}"
+        );
+        assert_eq!(
+            stored_actor(&asm, addr).await,
+            before,
+            "the refresh writes nothing"
+        );
+
+        resume.notify_one();
+        let renewed = renewal.await.unwrap().expect("the renewal commits");
+        assert!(has_user_attrs(&renewed));
+    }
+
+    /// zl-zipline#247: the renewal-in-progress marker clears when the renewal
+    /// is cancelled (its future dropped), so the node's refreshes commit again.
+    #[tokio::test]
+    async fn test_renewal_marker_clears_when_cancelled() {
+        let cn = "zode-247h.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let (renewal, _resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        renewal.abort();
+        assert!(renewal.await.unwrap_err().is_cancelled());
+
+        // The cancelled renewal's OIDC admission changed what the refresh
+        // fetches, so with no renewal in progress the refresh commits.
+        let mut copy = stored_actor(&asm, addr).await;
+        let result = crate::actor_attributes::refresh_and_persist_actor(&asm, &mut copy).await;
+        assert!(
+            matches!(result, Ok(true)),
+            "the refresh commits once the renewal is gone, got {result:?}"
         );
     }
 

@@ -155,6 +155,64 @@ impl CandidateState {
     }
 }
 
+/// The nodes whose `reauthorize` of their own actor is in progress
+/// (zl-zipline#247), counted per node address. A node's attribute refresh
+/// reads it under [PolicyMgr::node_commit_lock] and gives way, writing
+/// nothing, while a renewal of that node prepares: otherwise the refresh
+/// could commit what the renewal's own OIDC admission changed, and the
+/// renewal's commit-time recheck would then find the actor changed and refuse
+/// it. It is a marker, not a lock: nothing waits on it, and policy
+/// publication never reads it.
+#[derive(Default)]
+pub(crate) struct SelfRenewals {
+    in_progress: std::sync::Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl SelfRenewals {
+    /// Mark a renewal of `node`'s own actor in progress until the returned
+    /// marker is dropped -- also when the renewal's future is cancelled.
+    pub(crate) fn begin(&self, node: IpAddr) -> SelfRenewalMarker<'_> {
+        *self.counts().entry(node).or_default() += 1;
+        SelfRenewalMarker {
+            renewals: self,
+            node,
+        }
+    }
+
+    /// Whether a renewal of `node`'s own actor is in progress.
+    pub(crate) fn in_progress(&self, node: &IpAddr) -> bool {
+        self.counts().contains_key(node)
+    }
+
+    /// The per-node counts. A poisoned lock is recovered: the counts are
+    /// only changed by whole increments and decrements, and a marker's drop
+    /// must not panic.
+    fn counts(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One renewal in progress ([SelfRenewals::begin]); dropping it ends it.
+pub(crate) struct SelfRenewalMarker<'a> {
+    renewals: &'a SelfRenewals,
+    node: IpAddr,
+}
+
+impl Drop for SelfRenewalMarker<'_> {
+    /// Count this renewal out; the node is unmarked when none is left.
+    fn drop(&mut self) {
+        let mut counts = self.renewals.counts();
+        if let Some(count) = counts.get_mut(&self.node) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.node);
+            }
+        }
+    }
+}
+
 pub struct PolicyMgr {
     state: ArcSwap<PolicyState>,
     repo: db::PolicyRepo,
@@ -188,6 +246,10 @@ pub struct PolicyMgr {
     /// ponytail: one global lock; per-address locks if node commits become
     /// frequent (today: Zode logins/logouts, node authentications, refreshes).
     pub(crate) node_commit_lock: tokio::sync::Mutex<()>,
+    /// The nodes whose renewal of their own actor is in progress; a node's
+    /// attribute refresh gives way to it (zl-zipline#247). Never read by
+    /// policy publication.
+    pub(crate) self_renewals: SelfRenewals,
     /// The topology operation lock ([crate::topology_mgr::TopoOps]), bound once the
     /// Assembly exists. An install commits under it, so the current policy cannot
     /// change while a topology operation that read it is still running.
@@ -653,6 +715,7 @@ impl PolicyMgr {
             repo,
             update_lock: tokio::sync::Mutex::new(()),
             node_commit_lock: tokio::sync::Mutex::new(()),
+            self_renewals: SelfRenewals::default(),
             topology_lock: std::sync::OnceLock::new(),
             revocations: std::sync::OnceLock::new(),
             resolver,
