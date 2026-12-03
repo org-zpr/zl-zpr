@@ -552,6 +552,19 @@ async fn send_auth_services(
 /// re-proposal, per worker, however often the first send fails). A link's outcome
 /// never starts a worker (workers start only on `registerVss` and on a VS-API `ping`
 /// that finds none), so link outcomes and retries cannot loop.
+///
+/// Known races, accepted (operator, 2026-12-03; tracked in org-zpr/zl-zipline#323).
+/// Each can leave a direct link on the relay until the next pair change, never a wrong
+/// link:
+/// - re-proposal before the corrected topology: when the clear after the send finds a
+///   pair, the peers are re-proposed at once, while the node gets its corrected
+///   topology only at the next heartbeat; an owner whose rule-6 window ends first is
+///   refused and may report `failed` again;
+/// - a late `failed` from a dial before the sync: an owner's report from its earlier
+///   window can land after [complete_first_sync] clears the pair, so the re-proposal
+///   leaves the link out;
+/// - a superseded worker: a worker replaced by `VssMgr::restart_vss_worker` can still
+///   clear its node's failed pairs, for its replacement, before it reads its `Stop`.
 async fn send_topology(
     state: &mut VssState,
     asm: &Arc<Assembly>,

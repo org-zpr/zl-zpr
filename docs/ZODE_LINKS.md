@@ -1273,7 +1273,26 @@ question.
   re-proposal. A send for a `SetTopology` command that succeeds first
   completes the first sync the same way. If the clear after the send finds a
   pair, the topology just delivered lacks its link, so the node is sent its
-  topology again at the next heartbeat. The bound is in rule 13a: one more try per VSS worker start,
+  topology again at the next heartbeat.
+
+  **Known races, accepted** (operator, 2026-12-03; tracked in
+  org-zpr/zl-zipline#323). Each can leave a direct link on the relay until the
+  next pair change, never a wrong link:
+  - *Re-proposal before the corrected topology.* When the clear after the send
+    finds a pair, the peers are re-proposed at once, while the node gets its
+    corrected topology only at the next heartbeat. An owner whose rule-6 window
+    ends first is refused and may report `failed` again.
+  - *A late `failed` from a dial before the sync.* An owner's report from its
+    earlier window can land after the first sync clears the pair, so the
+    re-proposal leaves the link out.
+  - *A superseded worker.* A worker replaced by `VssMgr::restart_vss_worker`
+    can still clear its node's failed pairs, for its replacement, before it
+    reads its `Stop`.
+
+  Upgrade path, if these ever matter: a worker generation checked under
+  `TopoOps` before each clear, a peer re-proposal held until the node acks a
+  topology that has the link, and failed marks scoped to the attempt that
+  failed. The bound is in rule 13a: one more try per VSS worker start,
   and a link's outcome never starts a worker. The session start's
   clear-and-re-propose is unchanged.
 
