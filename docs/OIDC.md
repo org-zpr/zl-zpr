@@ -595,7 +595,9 @@ succeeds, the expired user authority still caps the actor's authentication
 lifetime, so the visa service can deny the Zode's new visa requests. A
 stream bound under a user visa before the expiry stops at the visa's
 expiry, which the login's expiry bounds: `ph` checks expiry on every packet,
-by each Zode's own clock ([#274](https://github.com/org-zpr/zl-zipline/issues/274)).
+by each Zode's estimate of the visa service's clock
+([#274](https://github.com/org-zpr/zl-zipline/issues/274),
+[#281](https://github.com/org-zpr/zl-zipline/issues/281)).
 `zode-oidc-test.sh` binds a user flow before the login expires and checks
 that, after the expiry, it gets no reply, that a later ping asks for a
 new visa, and that a ping after that gets no reply.
