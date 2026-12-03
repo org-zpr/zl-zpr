@@ -811,13 +811,18 @@ async fn add_node_serialized(
     written
 }
 
-/// A VS-API session of `node` has just started (`authenticate`, or `open` for a
-/// reconnect), so its peers may now be able to make a link to it they could not before:
-/// a direct link is proposed only when both ends' addresses are known, and the node's
-/// address (policy's, or the relay's observation) has just become known, or changed
-/// (ZODE_LINKS.md rule 13b, zl-zipline#255). `cleared` are the other ends of the failed pairs the session start
-/// cleared under the topology guard (R13a: it counts as "something about the pair
-/// changed"; [TopologyMgr::clear_failed_pairs_for]).
+/// Something about `node`'s pairs has changed, so its peers may now be able to make a
+/// link to it they could not before. The two callers:
+/// - a VS-API session of `node` has just started (`authenticate`, or `open` for a
+///   reconnect): a direct link is proposed only when both ends' addresses are known,
+///   and the node's address (policy's, or the relay's observation) has just become
+///   known, or changed (ZODE_LINKS.md rule 13b, zl-zipline#255);
+/// - `node`'s VSS worker has just delivered its first topology
+///   (`vss_worker::send_topology`; zl-zipline#287, pd plan p89).
+///
+/// `cleared` are the other ends of the failed pairs the caller cleared under the
+/// topology guard (R13a: it counts as "something about the pair changed";
+/// [TopologyMgr::clear_failed_pairs_for]).
 ///
 /// Sends `setTopology` to every policy peer of `node` with a live VSS worker, and to
 /// every node in `cleared`. `node` itself gets its topology through its normal connect
@@ -828,7 +833,7 @@ async fn add_node_serialized(
 /// roll it back -- and never under the topology guard: the sends wait on node RPCs
 /// ([TopoOps] rules), so they run in a spawned task. A session that is rolled back must
 /// not have told its peers its address (visaservice#68 review).
-fn repropose_links_to_peers(asm: &Arc<Assembly>, node: &IpAddr, cleared: Vec<IpAddr>) {
+pub(crate) fn repropose_links_to_peers(asm: &Arc<Assembly>, node: &IpAddr, cleared: Vec<IpAddr>) {
     let asm = asm.clone();
     let node = *node;
     tokio::spawn(async move {
@@ -847,7 +852,7 @@ fn repropose_links_to_peers(asm: &Arc<Assembly>, node: &IpAddr, cleared: Vec<IpA
         if peers.is_empty() {
             return;
         }
-        info!(target: API, "node {node} started a VS-API session: proposing links to its peers {peers:?} again");
+        info!(target: API, "pairs of node {node} changed: proposing links to its peers {peers:?} again");
         crate::event_mgr::send_topology_to(&asm, &psnap, &peers).await;
     });
 }
@@ -891,8 +896,9 @@ fn schedule_link_repropose(asm: &Arc<Assembly>, ops: &TopoOps<'_>, reporter: IpA
 /// anew, and decides whether the send is still wanted. It is not if the pair has been
 /// marked failed meanwhile, the link is up again (a session start re-proposed it, say),
 /// or policy no longer declares it. After dropping the guard, both ends need a live VSS
-/// worker: an end without one is rejoining, and its session start proposes its links
-/// again. The send waits on node RPCs, so it never runs under the guard ([TopoOps]).
+/// worker: an end without one gets one again, and that worker's first topology sync
+/// proposes its links to its peers again (`vss_worker::send_topology`, zl-zipline#287).
+/// The send waits on node RPCs, so it never runs under the guard ([TopoOps]).
 async fn repropose_link_after_down(asm: Arc<Assembly>, a: IpAddr, b: IpAddr, delay: Duration) {
     tokio::time::sleep(delay).await;
     let ops = asm.topo_mgr.ops().await;
