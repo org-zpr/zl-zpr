@@ -583,13 +583,14 @@ impl KeyManagerStateMachine for KmNoise {
         }
         assert!(self.hs_state.is_some()); // or a programming error has occurred
 
-        // A dialer reads the answerer's reply only after the return-address
-        // check: an answerer sends it only for a checked first message, so
-        // one that comes before this dialer sent one is not from such an
-        // answerer (zl-zipline#291). It is dropped like an unreadable
-        // message, before Noise sees it: the handshake stays as it was and
-        // the attempt goes on.
-        if self.initiate && self.msg_nr == 1 && self.check_replies == 0 {
+        // A dialing Zode reads the answerer's reply only after the
+        // return-address check: an answerer sends it only for a checked
+        // first message, so one that comes before this dialer sent one is
+        // not from such an answerer (zl-zipline#291). It is dropped like an
+        // unreadable message, before Noise sees it: the handshake stays as
+        // it was and the attempt goes on. Only a Zode handshake (`strict`,
+        // whose first message carries the marker) has the check.
+        if self.strict && self.initiate && self.msg_nr == 1 && self.check_replies == 0 {
             return Err(KmError::UnreadableMessage);
         }
 
@@ -851,7 +852,6 @@ mod test {
             "unexpected handshake message-0 length",
         );
         assert!(initiator.get_state() == KmSMState::Configuring);
-        km::pass_check(|e| initiator.answer_handshake_check(e), &handshake_msg_0);
 
         match responder.reset() {
             Ok(Some(_m)) => panic!("unexpected message from responder.reset!"),
@@ -1038,7 +1038,6 @@ mod test {
         .unwrap();
 
         let handshake_msg_0 = initiator.reset().unwrap().unwrap();
-        km::pass_check(|e| initiator.answer_handshake_check(e), &handshake_msg_0);
         assert!(responder.reset().unwrap().is_none());
 
         let handshake_msg_1 = responder
@@ -1088,7 +1087,6 @@ mod test {
             KmNoise::new(false, false, None, ZPIPair::new(3, 4), responder_exchanger).unwrap();
 
         let handshake_msg_0 = initiator.reset().unwrap().unwrap();
-        km::pass_check(|e| initiator.answer_handshake_check(e), &handshake_msg_0);
         assert!(responder.reset().unwrap().is_none());
 
         let handshake_msg_1 = responder
@@ -1237,7 +1235,6 @@ mod test {
         match timeout(Duration::from_secs(2), a_km_rx.recv()).await {
             Ok(resp) => match resp {
                 Some(linkmsg) => {
-                    km::pass_check(|e| adapter.answer_handshake_check(e), &linkmsg.msg);
                     // Node will process message and then should generate a handshake reply on its output channel.
                     n_km_payload_tx.send(linkmsg.msg).await.unwrap();
                 }
