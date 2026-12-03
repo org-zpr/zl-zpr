@@ -34,6 +34,11 @@ pub enum KmError {
     InvalidPacketType,
     #[error("HandshakeError")]
     HandshakeError,
+    /// A handshake message that could not be read was dropped, and the
+    /// handshake goes on as it was (zl-zipline#291). Not an error of the
+    /// state machine.
+    #[error("UnreadableMessage")]
+    UnreadableMessage,
     #[error("CertExchangeError")]
     CertExchangeError,
     #[error("NoHeadroom")]
@@ -127,6 +132,10 @@ impl PeerCertificate {
     }
 }
 
+/// How often [KeyManager] logs a key-management message it failed to
+/// handle (zl-zipline#291).
+const KM_MESSAGE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
 // Copying of off std::io::Result
 pub type KmResult<T> = Result<T, KmError>;
 
@@ -147,6 +156,10 @@ pub enum KmSignal {
 
     /// Sent during a clean shutdown of the KeyManager (when the CancellationToken is cancelled).
     Termination,
+
+    /// A handshake message that could not be read was dropped
+    /// ([KmError::UnreadableMessage]); counted by the multiplexor.
+    UnreadableMessage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -329,6 +342,15 @@ impl KeyManager {
         })
     }
 
+    /// The first handshake message to send again, with the check in front,
+    /// in answer to a Zode handshake check reply carrying `echo`
+    /// ([KeyManagerStateMachine::answer_handshake_check]), or `None` if the
+    /// reply is not answered.
+    pub fn answer_handshake_check(&self, echo: &[u8]) -> Option<Bytes> {
+        let mut state = self.shared.state.lock().unwrap();
+        state.statemachine.answer_handshake_check(echo)
+    }
+
     /// Indicate that the KM state machine should restart out of the error state.
     /// For an initiator type link, this will trigger generation of a new handshake message.
     ///
@@ -397,7 +419,7 @@ impl KeyManager {
                 }
 
                 Some(inmsg) = km_messages_in.recv() => {
-                    match self.dispatch_km_message(inmsg, link_id, &km_buffers_out, km_impl).await {
+                    match self.dispatch_km_message(inmsg, link_id, &km_buffers_out, &km_signals_out, km_impl).await {
                         Ok(_) => {}
                         Err(e) => {
                             return Err(e);
@@ -654,24 +676,45 @@ impl KeyManager {
 
     /// Deliver a Key Management Payload to the state machine implemntation, forwarding out
     /// a response message if there is one.
+    ///
+    /// A message the state machine drops as unreadable is reported on
+    /// `km_signals_out` ([KmSignal::UnreadableMessage]). Any other failure
+    /// is logged at most once per [KM_MESSAGE_LOG_INTERVAL]: a sender on
+    /// the network can cause one with every packet it sends from a peer's
+    /// address, for example to a link already keyed (zl-zipline#291).
     async fn dispatch_km_message(
         &self,
         inmsg: Bytes,
         link_id: LinkId,
         km_buffers_out: &mpsc::Sender<KmLinkMsg<Bytes>>,
+        km_signals_out: &mpsc::Sender<KmLinkMsg<KmSignal>>,
         km_impl: KmId,
     ) -> KmResult<()> {
-        let resp: Option<Bytes>;
-        {
+        static FAILURE_LOG: crate::logging::LogLimiter =
+            crate::logging::LogLimiter::new(KM_MESSAGE_LOG_INTERVAL);
+        let handled = {
             let mut state = self.shared.state.lock().unwrap();
-            resp = match state.statemachine.handle_message(&inmsg, km_impl) {
-                Ok(h) => h,
-                Err(e) => {
-                    error!(target: KEY_MGMT, "failed to handle key manager message: {e}");
-                    None
+            state.statemachine.handle_message(&inmsg, km_impl)
+        };
+        let resp = match handled {
+            Ok(h) => h,
+            Err(KmError::UnreadableMessage) => {
+                if self
+                    .send_signal(km_signals_out, link_id, KmSignal::UnreadableMessage)
+                    .await
+                    .is_err()
+                {
+                    return Err(KmError::EnqueueFailed);
                 }
-            };
-        }
+                None
+            }
+            Err(e) => {
+                if FAILURE_LOG.allow() {
+                    error!(target: KEY_MGMT, "failed to handle key manager message on link {link_id}: {e} (logged at most once per {KM_MESSAGE_LOG_INTERVAL:?})");
+                }
+                None
+            }
+        };
         if let Some(r) = resp {
             match km_buffers_out.send(KmLinkMsg::new(link_id, r)).await {
                 Ok(_) => {}
@@ -944,6 +987,27 @@ pub trait KeyManagerStateMachine: Send + Sync {
     /// May transition internal state
     /// If this returns error, internal state should be error too.
     fn tick(self: &mut Self) -> Result<Option<Bytes>, KmError>;
+
+    /// A Zode handshake check reply carrying `echo` arrived (zl-zipline#291).
+    /// Returns the first handshake message to send again, unchanged, with
+    /// the check in front, or `None` to ignore the reply. Only a dialing
+    /// Zode's handshake answers one; by default nothing does.
+    fn answer_handshake_check(&mut self, _echo: &[u8]) -> Option<Bytes> {
+        None
+    }
+}
+
+/// Take a dialer whose first handshake message was `first_msg` through the
+/// return-address check, as an answerer's check reply does
+/// (zl-zipline#291): `answer` is the dialer's `answer_handshake_check`, and
+/// it must answer with `first_msg`, unchanged. A dialer reads the answerer's
+/// reply only after this, so every test that runs a handshake past its
+/// first message goes through it.
+#[cfg(test)]
+pub(crate) fn pass_check(answer: impl FnOnce(&[u8]) -> Option<Bytes>, first_msg: &[u8]) {
+    let ephemeral = first_msg[..crate::pki::NOISE_KEY_LEN].try_into().unwrap();
+    let echo = crate::zode_check::echo(ephemeral);
+    assert_eq!(answer(&echo).as_deref(), Some(first_msg));
 }
 
 #[cfg(test)]

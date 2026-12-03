@@ -56,9 +56,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The plaintext payload a dialing Zode puts in the first Noise XX message of
 /// a Zode link (zl-zipline#250). The node it reaches reads it before any link
-/// exists, so it can create a Zode link instead of an adapter dock (see
-/// `mgmt::dispatch`). Noise mixes the payload into the handshake hash, so a
-/// marker changed in transit makes the handshake fail. Adding the marker gains
+/// exists: it answers the message with a return-address check, and creates
+/// a Zode link only for the message sent again with that check
+/// (zl-zipline#291; see `mgmt::dispatch` and `zode_check`). Noise mixes the
+/// payload into the handshake hash, so a marker changed in transit makes the
+/// handshake fail. Adding the marker gains
 /// an attacker nothing: a Zode link then demands a CA-signed certificate
 /// whose CN passes the acceptance rules.
 pub const ZODE_HANDSHAKE_MARKER: &[u8] = b"ZODE1";
@@ -108,6 +110,13 @@ pub struct KmNoise {
     certx: KmCertExchange,
     /// result of key exchange
     peer_cert: Option<PeerCertificate>,
+    /// The initiator's first handshake message, kept so it can be sent
+    /// again unchanged in answer to a check reply (zl-zipline#291). A copy
+    /// of its own bytes, released once the reply is read.
+    first_msg: Option<Bytes>,
+    /// How many check replies this attempt has answered
+    /// ([config::MAX_CHECK_REPLIES_PER_ATTEMPT]).
+    check_replies: u8,
 }
 
 /// Should this message number in the Noise handshake sequence carry a ZPI
@@ -246,6 +255,8 @@ impl KmNoise {
             send_zpis: None,
             certx,
             peer_cert: None,
+            first_msg: None,
+            check_replies: 0,
         })
     }
 
@@ -504,6 +515,8 @@ impl KeyManagerStateMachine for KmNoise {
         };
         aws_lc_rs::rand::fill(&mut self.recv_hmac_key).expect("OS RNG Failed"); // generate an HMAC key
         self.send_hmac_key = None;
+        self.first_msg = None;
+        self.check_replies = 0;
         if self.initiate {
             let mut initiator = match snow::Builder::new(np)
                 .local_private_key(self.local_keypair.private.as_ref())
@@ -529,6 +542,7 @@ impl KeyManagerStateMachine for KmNoise {
             };
             self.hs_state = Some(initiator);
             self.hs_sent_t = Some(Instant::now());
+            self.first_msg = Some(Bytes::copy_from_slice(&hs_msg));
             Ok(Some(hs_msg))
         } else {
             let responder = match snow::Builder::new(np)
@@ -558,7 +572,9 @@ impl KeyManagerStateMachine for KmNoise {
     // Responder will only get a handshake-request msg (and return a reply).
     fn handle_message(&mut self, message: &[u8], km_impl: KmId) -> Result<Option<Bytes>, KmError> {
         if self.state != KmSMState::Configuring {
-            error!(
+            // Not error!: any packet from the peer's address gets here once
+            // keyed, and the caller logs the failure at a limited rate.
+            debug!(
                 target: KEY_MGMT,
                 "noise: handle_message called but not in configuring state: in {:?}",
                 self.state
@@ -567,13 +583,59 @@ impl KeyManagerStateMachine for KmNoise {
         }
         assert!(self.hs_state.is_some()); // or a programming error has occurred
 
-        // message received; clear timeout
-        self.hs_sent_t = None;
+        // A dialing Zode reads the answerer's reply only after the
+        // return-address check: an answerer sends it only for a checked
+        // first message, so one that comes before this dialer sent one is
+        // not from such an answerer (zl-zipline#291). It is dropped like an
+        // unreadable message, before Noise sees it: the handshake stays as
+        // it was and the attempt goes on. Only a Zode handshake (`strict`,
+        // whose first message carries the marker) has the check.
+        if self.strict && self.initiate && self.msg_nr == 1 && self.check_replies == 0 {
+            return Err(KmError::UnreadableMessage);
+        }
 
         let mut hs = self.hs_state.take().unwrap();
         let mut payload = BytesMut::zeroed(MSG_BUF_SIZE);
         match hs.read_message(&message[..], &mut payload) {
+            // A message that cannot be read is dropped, and the handshake
+            // goes on as it was, so the real message can still complete it
+            // (zl-zipline#291). Nothing else changes: the state stays
+            // `Configuring`, `msg_nr` does not advance and the initiator's
+            // timeout (`hs_sent_t`) keeps running. The caller counts it.
+            //
+            // This relies on snow 0.10: on a failed read,
+            // `HandshakeState::read_message` restores only the symmetric
+            // hash state (chaining key, handshake hash, has-key) from a
+            // checkpoint, and advances the message pattern only on success.
+            // It does not restore the cipher key and nonce or the remote
+            // keys it read. In Noise XX:
+            // - A reply (message 2) always recovers: the real reply starts
+            //   with its ephemeral key and `ee`, which write the remote
+            //   ephemeral, the cipher key and the nonce again before
+            //   anything is decrypted.
+            // - A final message (message 3) recovers when it fails at its
+            //   static-key field, as a message not made with this
+            //   handshake's keys does: a failed decryption changes nothing.
+            //   One that fails after that field has decrypted has already
+            //   moved the cipher key on (`se`), so the real final message
+            //   no longer reads; the attempt ends at the keying timeout and
+            //   the owner redials. Only a party holding this handshake's
+            //   keys can make that field decrypt.
+            // The tests below check each recovering case.
+            //
+            // Cost: a dropped reply costs the initiator one X25519 (snow
+            // computes `ee` before it decrypts the responder's static key).
+            // Only a packet from the peer's own substrate address reaches
+            // this handshake, and only while it waits for the reply.
+            Err(_) => {
+                self.hs_state = Some(hs);
+                return Err(KmError::UnreadableMessage);
+            }
             Ok(len) => {
+                // message read; clear timeout, and the first message is
+                // never sent again
+                self.hs_sent_t = None;
+                self.first_msg = None;
                 let msg_nr = self.msg_nr;
                 self.msg_nr += 1;
                 if msg_carries_zpi_payload(msg_nr) {
@@ -606,12 +668,6 @@ impl KeyManagerStateMachine for KmNoise {
                         }
                     }
                 }
-            }
-            Err(e) => {
-                error!(target: KEY_MGMT, "noise: error handling handshake message: {e:?}");
-                self.state = KmSMState::Error;
-                self.hs_state = Some(hs);
-                return Err(KmError::HandshakeError);
             }
         };
 
@@ -683,6 +739,31 @@ impl KeyManagerStateMachine for KmNoise {
             self.hs_state = Some(hs);
         }
         return Ok(hs_msg);
+    }
+
+    /// Answer a Zode handshake check reply carrying `echo` (zl-zipline#291)
+    /// with this initiator's unchanged first message, if all hold:
+    ///
+    /// - this end initiated, and is still waiting for the reply (message 2);
+    /// - `echo` is the echo of its own first message
+    ///   ([crate::zode_check::echo]), so the reply answers that message;
+    /// - it has answered fewer than [config::MAX_CHECK_REPLIES_PER_ATTEMPT]
+    ///   replies since its last reset.
+    ///
+    /// Noise state is not touched: the answerer has not read the first
+    /// message, so sending it again changes nothing.
+    fn answer_handshake_check(&mut self, echo: &[u8]) -> Option<Bytes> {
+        let waiting_for_reply =
+            self.initiate && self.state == KmSMState::Configuring && self.msg_nr == 1;
+        let first = self.first_msg.as_ref().filter(|_| waiting_for_reply)?;
+        let ephemeral: &[u8; NOISE_KEY_LEN] = first.get(..NOISE_KEY_LEN)?.try_into().ok()?;
+        if self.check_replies >= config::MAX_CHECK_REPLIES_PER_ATTEMPT
+            || !crate::zode_check::is_equal(&crate::zode_check::echo(ephemeral), echo)
+        {
+            return None;
+        }
+        self.check_replies += 1;
+        Some(first.clone())
     }
 
     fn tick(&mut self) -> Result<Option<Bytes>, KmError> {
@@ -1414,6 +1495,7 @@ mod test {
         responder: &mut KmNoise,
     ) -> ZodeHandshakeOutcome {
         let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         assert!(responder.reset().unwrap().is_none());
         let msg1 = responder
             .handle_message(&msg0, KM_ID_NOISE)
@@ -1501,6 +1583,7 @@ mod test {
         let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
         let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
         let mut msg0 = initiator.reset().unwrap().unwrap().to_vec();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         *msg0.last_mut().unwrap() ^= 0x01;
         assert!(responder.reset().unwrap().is_none());
         let msg1 = responder
@@ -1596,6 +1679,235 @@ mod test {
             ZodeHandshakeOutcome::InitiatorRefused,
             "expired responder certificate"
         );
+    }
+
+    /// Deliver `msg` to `end`, which cannot read it: the message is
+    /// refused, nothing is sent, and the end is still configuring.
+    fn assert_dropped(end: &mut KmNoise, msg: &[u8]) {
+        assert!(end.handle_message(msg, KM_ID_NOISE).is_err());
+        assert_eq!(end.get_state(), KmSMState::Configuring);
+    }
+
+    /// Each end's transport keys work with the other's: a message sealed by
+    /// `a` opens with `b`, and the other way round.
+    fn assert_transport_interoperates(a: &KmNoise, b: &KmNoise) {
+        let (KmSMState::Transport(a), KmSMState::Transport(b)) = (a.get_state(), b.get_state())
+        else {
+            panic!("both ends should be in transport state");
+        };
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            let mut sealed = [0u8; 128];
+            let len = from
+                .codec
+                .encrypt_transport_stateless(b"after keying", &mut sealed)
+                .unwrap();
+            let mut opened = [0u8; 128];
+            let n = to
+                .codec
+                .decrypt_transport_stateless(&sealed[..len], &mut opened)
+                .unwrap();
+            assert_eq!(&opened[..n], b"after keying");
+        }
+    }
+
+    /// The reply and the final message of a separate handshake between two
+    /// other Zodes: well-formed Noise messages, keyed for someone else.
+    fn other_handshake_messages(ca: &pki::TestCa) -> (Bytes, Bytes) {
+        let mut initiator = zode_end(true, ca, ca, "c.zpr", valid_now());
+        let mut responder = zode_end(false, ca, ca, "d.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+        responder.reset().unwrap();
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        let msg2 = initiator
+            .handle_message(&msg1, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        (msg1, msg2)
+    }
+
+    /// p90 (zl-zipline#291): a dialer waiting for the answerer's reply
+    /// drops a reply it cannot read, among them a well-formed one carrying
+    /// a different ephemeral key, and the real reply still completes the
+    /// handshake with working transport keys.
+    #[test]
+    fn test_unreadable_reply_is_dropped_and_the_handshake_completes() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+        responder.reset().unwrap();
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+
+        let (other_reply, _) = other_handshake_messages(&ca);
+        assert_dropped(&mut initiator, &[7u8; 64]);
+        assert_dropped(&mut initiator, &other_reply);
+
+        let msg2 = initiator
+            .handle_message(&msg1, KM_ID_NOISE)
+            .unwrap()
+            .expect("the real reply is answered");
+        assert!(
+            responder
+                .handle_message(&msg2, KM_ID_NOISE)
+                .unwrap()
+                .is_none()
+        );
+        assert_transport_interoperates(&initiator, &responder);
+    }
+
+    /// p90 (zl-zipline#291): an answerer waiting for the dialer's final
+    /// message drops one it cannot read, among them a well-formed final
+    /// message of another handshake, and the real one still completes the
+    /// handshake with working transport keys.
+    #[test]
+    fn test_unreadable_final_message_is_dropped_and_the_handshake_completes() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+        responder.reset().unwrap();
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        let msg2 = initiator
+            .handle_message(&msg1, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+
+        let (_, other_final) = other_handshake_messages(&ca);
+        assert_dropped(&mut responder, &[7u8; 64]);
+        assert_dropped(&mut responder, &other_final);
+
+        assert!(
+            responder
+                .handle_message(&msg2, KM_ID_NOISE)
+                .unwrap()
+                .is_none()
+        );
+        assert_transport_interoperates(&initiator, &responder);
+    }
+
+    /// p90 (zl-zipline#291): the dialer keeps its first message only while
+    /// it may need to send it again, and then only its own bytes.
+    #[test]
+    fn test_initiator_keeps_its_first_message_only_until_the_reply() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+        let kept = initiator
+            .first_msg
+            .as_ref()
+            .expect("kept for check replies");
+        assert_eq!(kept, &msg0);
+        assert!(
+            kept.is_unique(),
+            "a copy, not a view of the handshake buffer"
+        );
+
+        responder.reset().unwrap();
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        initiator.handle_message(&msg1, KM_ID_NOISE).unwrap();
+        assert!(
+            initiator.first_msg.is_none(),
+            "released once the reply is read"
+        );
+    }
+
+    /// p90 (zl-zipline#291): a dropped message leaves the dialer's
+    /// handshake timeout running, so it still ends the attempt.
+    #[test]
+    fn test_dropped_message_keeps_the_handshake_timeout() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        initiator.reset().unwrap();
+        assert_dropped(&mut initiator, &[7u8; 64]);
+
+        let sent = initiator.hs_sent_t.expect("the timeout is still armed");
+        initiator.hs_sent_t = Some(sent - HANDSHAKE_TIMEOUT - Duration::from_secs(1));
+        assert!(initiator.tick().is_err(), "the timeout fires");
+        assert_eq!(initiator.get_state(), KmSMState::Error);
+    }
+
+    /// p90 (zl-zipline#291): a dialer answers a check reply for its own
+    /// first message with that message, unchanged, at most
+    /// MAX_CHECK_REPLIES_PER_ATTEMPT times per attempt. It ignores a reply
+    /// whose echo is not its own, and any reply once it has the answerer's
+    /// reply or when it is the answerer. A reset starts a new attempt.
+    #[test]
+    fn test_initiator_answers_check_replies_for_its_own_first_message() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        responder.reset().unwrap();
+        let echo = crate::zode_check::echo(msg0[..NOISE_KEY_LEN].try_into().unwrap());
+
+        assert_eq!(initiator.answer_handshake_check(&[0; 16]), None);
+        for _ in 0..config::MAX_CHECK_REPLIES_PER_ATTEMPT {
+            assert_eq!(initiator.answer_handshake_check(&echo), Some(msg0.clone()));
+        }
+        assert_eq!(initiator.answer_handshake_check(&echo), None, "gives up");
+        assert_eq!(responder.answer_handshake_check(&echo), None);
+
+        // The answerer reads the first message only now; the handshake is
+        // the one the first message started.
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        initiator.handle_message(&msg1, KM_ID_NOISE).unwrap();
+        assert_eq!(initiator.answer_handshake_check(&echo), None, "not waiting");
+
+        let msg0 = initiator.reset().unwrap().unwrap();
+        let echo = crate::zode_check::echo(msg0[..NOISE_KEY_LEN].try_into().unwrap());
+        assert_eq!(initiator.answer_handshake_check(&echo), Some(msg0));
+    }
+
+    /// p90 (zl-zipline#291): a dialer reads the answerer's reply only after
+    /// it has sent its first message with a check. One that comes straight
+    /// after the unchecked first message is dropped, leaving the handshake
+    /// as it was, and the reply after the check round trip completes it.
+    #[test]
+    fn test_reply_before_the_check_round_trip_is_dropped() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        responder.reset().unwrap();
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+
+        assert_dropped(&mut initiator, &msg1);
+
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+        let msg2 = initiator
+            .handle_message(&msg1, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        assert!(
+            responder
+                .handle_message(&msg2, KM_ID_NOISE)
+                .unwrap()
+                .is_none()
+        );
+        assert_transport_interoperates(&initiator, &responder);
     }
 
     /// A Zode without a CA certificate cannot start a Zode link at all.

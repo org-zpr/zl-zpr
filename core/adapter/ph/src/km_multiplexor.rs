@@ -1,3 +1,4 @@
+use crate::counters::ManagementCounterType;
 use crate::km::*;
 use crate::km_cert_exchange::KmCertExchange;
 use crate::km_noise::{KmNoise, NoiseKeypair};
@@ -76,6 +77,11 @@ pub async fn launch_signal_worker(
     asm: Arc<Assembly>,
     mut sig_queue: mpsc::Receiver<KmLinkMsg<KmSignal>>,
 ) {
+    // A sender on the network can cause an unreadable message at will, so
+    // it is counted every time and logged at a limited rate (zl-zipline#291).
+    static UNREADABLE_LOG: crate::logging::LogLimiter =
+        crate::logging::LogLimiter::new(time::Duration::from_secs(1));
+
     let sp_ctok = asm.km_state.ctok.clone();
 
     let mut status: HashMap<LinkId, ErrorStatus> = HashMap::new();
@@ -111,7 +117,11 @@ pub async fn launch_signal_worker(
             }
 
             Some(linkmsg) = sig_queue.recv() => {
-                debug!(target: KEY_MGMT, "multiplexor: {}, signal {:?}", asm.formatted_link_id(linkmsg.link_id), linkmsg.msg);
+                // An unreadable message is logged only through its own rate
+                // limit (UNREADABLE_LOG, below), at every log level.
+                if !matches!(linkmsg.msg, KmSignal::UnreadableMessage) {
+                    debug!(target: KEY_MGMT, "multiplexor: {}, signal {:?}", asm.formatted_link_id(linkmsg.link_id), linkmsg.msg);
+                }
                 match linkmsg.msg {
                     KmSignal::SaIdChange { old, new } => {
                         debug!(target: KEY_MGMT, "multiplexor: SA ID change on {}: {} -> {}", asm.formatted_link_id(linkmsg.link_id), old, new);
@@ -160,6 +170,12 @@ pub async fn launch_signal_worker(
                         stat.error_count += 1;
                         stat.last_error_t = time::Instant::now();
                         warn!(target: KEY_MGMT, "multiplexor: Error signal on {}", asm.formatted_link_id(linkmsg.link_id));
+                    }
+                    KmSignal::UnreadableMessage => {
+                        asm.counters.management[ManagementCounterType::KmMessageUnreadable].increment();
+                        if UNREADABLE_LOG.allow() {
+                            warn!(target: KEY_MGMT, "multiplexor: dropped a handshake message that could not be read on {}; the handshake continues (logged at most once per second, counted in KmMessageUnreadable)", asm.formatted_link_id(linkmsg.link_id));
+                        }
                     }
                     KmSignal::Termination => {
                         let _ = status.remove(&linkmsg.link_id);
@@ -399,6 +415,10 @@ mod test {
                             .is_security_association_established(dialer_link_id)
                     )
                 }
+
+                // The dialer goes through the answering Zode's check.
+                let dialer_km = asm.peer_table.clone_km_manager(dialer_link_id).unwrap();
+                crate::km::pass_check(|e| dialer_km.answer_handshake_check(e), &handshake_req);
 
                 // Pretend to be the answering Zode and send back a valid reply.
                 let mut responder =

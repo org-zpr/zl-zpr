@@ -161,6 +161,25 @@ pub enum ManagementCounterType {
     /// or a pending bind whose next hop was lost (rule 9). The log line of
     /// each refusal names its reason.
     StreamIdRequestRejected,
+
+    // Zode handshakes (zl-zipline#291, #286; docs/ZDP.md, "Keying")
+    /// A first Zode handshake message without a valid check, answered with
+    /// a check reply and nothing else. A reply the egress queue has no room
+    /// for counts as `QueueBackpressure` instead.
+    ZodeCheckReplySent,
+    /// A checked first Zode handshake message refused because its source
+    /// already has `MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE` links keying.
+    ZodeHalfOpenCapRefused,
+    /// A checked first Zode handshake message dropped because a link from
+    /// its address is already keying.
+    ZodeHandshakeAlreadyKeying,
+    /// A check reply this dialer did not answer: not for its own first
+    /// message, not while waiting for the reply, or over the per-attempt
+    /// limit.
+    ZodeCheckReplyIgnored,
+    /// A handshake message that could not be read, dropped while the
+    /// handshake goes on.
+    KmMessageUnreadable,
 }
 
 impl FastpathCounterType {
@@ -258,6 +277,13 @@ impl ManagementCounterType {
             Self::RebindFailed => "Rebind Failed",
             Self::BootstrapHandoffRefused => "Bootstrap Hand-offs Refused",
             Self::StreamIdRequestRejected => "Stream ID Request Rejected",
+
+            // Zode handshakes
+            Self::ZodeCheckReplySent => "Zode Check Replies Sent",
+            Self::ZodeHalfOpenCapRefused => "Zode Handshakes Refused by Per-Source Cap",
+            Self::ZodeHandshakeAlreadyKeying => "Zode Handshakes Already Keying",
+            Self::ZodeCheckReplyIgnored => "Zode Check Replies Ignored",
+            Self::KmMessageUnreadable => "Unreadable Handshake Messages Dropped",
         }
     }
 }
