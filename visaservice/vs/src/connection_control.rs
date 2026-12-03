@@ -10018,16 +10018,15 @@ pub(crate) mod tests {
         );
     }
 
-    /// A trusted service that starts a policy install (re-installing the Zode
-    /// policy, which advances the generation) the first time it is queried --
-    /// i.e. in the middle of a reauthorize's enrichment -- and vends
-    /// `device.clearance` from its own source. The install runs as its own
-    /// task; since policy publication takes the node commit lock, it must wait
-    /// until the in-flight commit has written (#63 review, operator decision).
+    /// A trusted service that runs a policy install (re-installing the Zode
+    /// policy, which advances the generation) to completion the first time it
+    /// is queried -- i.e. in the middle of a reauthorize's enrichment -- and
+    /// vends `device.clearance` from its own source. A reauthorize does not
+    /// hold the node commit lock while it enriches, so the install does not
+    /// wait for it (zl-zipline#247); if it did, the timeout fails the test.
     struct PolicyInstallingTs {
         asm: std::sync::Mutex<Option<Arc<Assembly>>>,
         next_policy: Vec<u8>,
-        install: std::sync::Mutex<Option<tokio::task::JoinHandle<u64>>>,
     }
 
     #[async_trait::async_trait]
@@ -10038,18 +10037,12 @@ pub(crate) mod tests {
         ) -> Result<Vec<Attribute>, ServiceError> {
             let asm = self.asm.lock().unwrap().take();
             if let Some(asm) = asm {
-                let bytes = self.next_policy.clone();
-                let handle = tokio::spawn(async move {
+                completes_promptly(
                     asm.policy_mgr
-                        .update_policy_from_container_bytes(bytes)
-                        .await
-                        .expect("the mid-flight policy installs")
-                });
-                // Give the install every chance to run before the commit.
-                for _ in 0..20 {
-                    tokio::task::yield_now().await;
-                }
-                *self.install.lock().unwrap() = Some(handle);
+                        .update_policy_from_container_bytes(self.next_policy.clone()),
+                )
+                .await
+                .expect("the mid-flight policy installs");
             }
             Ok(vec![
                 AttributeSource::new("installer")
@@ -10072,32 +10065,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// Arm a policy install for the next enrichment on `asm`; returns the hook
-    /// so the test can await the install afterwards.
-    fn arm_mid_flight_install(
-        asm: &Arc<Assembly>,
-        cn: &str,
-        privkey: &PKey<Private>,
-    ) -> Arc<PolicyInstallingTs> {
+    /// Arm a policy install for the next enrichment on `asm`.
+    fn arm_mid_flight_install(asm: &Arc<Assembly>, cn: &str, privkey: &PKey<Private>) {
         let pubkey_der = privkey.public_key_to_der().unwrap();
-        let hook = Arc::new(PolicyInstallingTs {
-            asm: std::sync::Mutex::new(Some(asm.clone())),
-            next_policy: make_zode_oidc_policy(cn, &pubkey_der),
-            install: std::sync::Mutex::new(None),
-        });
-        asm.policy_mgr.add_trusted_service_for_tests(hook.clone());
-        hook
-    }
-
-    /// Await the install the hook started; returns its generation.
-    async fn finish_mid_flight_install(hook: &PolicyInstallingTs) -> u64 {
-        let handle = hook
-            .install
-            .lock()
-            .unwrap()
-            .take()
-            .expect("the hook started an install");
-        handle.await.expect("the install task completes")
+        asm.policy_mgr
+            .add_trusted_service_for_tests(Arc::new(PolicyInstallingTs {
+                asm: std::sync::Mutex::new(Some(asm.clone())),
+                next_policy: make_zode_oidc_policy(cn, &pubkey_der),
+            }));
     }
 
     /// The `zpr.vinst` stored on the actor at `addr`.
@@ -10111,73 +10086,85 @@ pub(crate) mod tests {
         actor_prepared_vinst(&stored)
     }
 
-    /// #63 review (operator decision): a policy install that starts during a
-    /// node's device-only renewal waits for the renewal's commit, so the
-    /// renewal commits under the generation it was authorized under and the
-    /// install lands afterwards (its re-authentication obligation then covers
-    /// the node).
+    /// zl-zipline#247 (was #63's "the install waits for the renewal's commit"):
+    /// a policy install that lands during a node's device-only renewal's
+    /// enrichment does not wait for it; the renewal, authorized under the
+    /// superseded generation, is refused with a retry and writes nothing.
     #[tokio::test]
-    async fn test_install_waits_for_in_flight_renewal_commit() {
+    async fn test_renewal_refused_when_install_lands_during_enrichment() {
         let cn = "zode-ad.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let before = asm.policy_mgr.get_current_snapshot().vinst();
-        let hook = arm_mid_flight_install(&asm, cn, &privkey);
-        cc.reauthorize_actor(
-            asm.clone(),
-            addr,
-            vec![make_fresh_ss_blob(&privkey, cn)],
-            &addr,
-            Some(ZODE_SESSION),
-        )
-        .await
-        .expect("the renewal commits; the install waits for it");
-        assert_eq!(
-            asm.policy_mgr.get_current_snapshot().vinst(),
-            before,
-            "not yet published"
+        arm_mid_flight_install(&asm, cn, &privkey);
+        let api = api_err(
+            cc.reauthorize_actor(
+                asm.clone(),
+                addr,
+                vec![make_fresh_ss_blob(&privkey, cn)],
+                &addr,
+                Some(ZODE_SESSION),
+            )
+            .await,
         );
-        let after = finish_mid_flight_install(&hook).await;
-        assert!(after > before);
-        assert_eq!(stored_vinst(&asm, addr).await, Some(before));
+        assert!(
+            matches!(api.code, ErrorCode::TemporarilyUnavailable),
+            "the renewal is refused with a retry, got {api:?}"
+        );
+        assert!(asm.policy_mgr.get_current_snapshot().vinst() > before);
+        assert_eq!(
+            stored_vinst(&asm, addr).await,
+            Some(before),
+            "the refused renewal writes nothing"
+        );
     }
 
-    /// #63 review (operator decision): a login whose enrichment overlaps a
-    /// policy install commits first; the install publishes after it.
+    /// zl-zipline#247 (was #63's "the install waits for the login's commit"):
+    /// a login whose enrichment overlaps a policy install is refused with a
+    /// retry; the install does not wait for it.
     #[tokio::test]
-    async fn test_install_waits_for_in_flight_login_commit() {
+    async fn test_login_refused_when_install_lands_during_enrichment() {
         let cn = "zode-af.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let before = asm.policy_mgr.get_current_snapshot().vinst();
-        let hook = arm_mid_flight_install(&asm, cn, &privkey);
+        arm_mid_flight_install(&asm, cn, &privkey);
         let nonce = mint_zode_nonce(&cc, addr);
-        let renewed = cc
-            .reauthorize_actor(
+        let api = api_err(
+            cc.reauthorize_actor(
                 asm.clone(),
                 addr,
                 zode_login_blobs(&privkey, cn, &nonce, oidc_base_claims()),
                 &addr,
                 Some(ZODE_SESSION),
             )
-            .await
-            .expect("the login commits; the install waits for it");
-        assert!(renewed.get_attribute(key::USER_AUTHORITY).is_some());
-        assert!(finish_mid_flight_install(&hook).await > before);
-        assert_eq!(stored_vinst(&asm, addr).await, Some(before));
+            .await,
+        );
+        assert!(
+            matches!(api.code, ErrorCode::TemporarilyUnavailable),
+            "the login is refused with a retry, got {api:?}"
+        );
+        assert!(asm.policy_mgr.get_current_snapshot().vinst() > before);
+        assert!(!has_user_attrs(&stored_actor(&asm, addr).await));
     }
 
-    /// #63 review (operator decision): a logout whose enrichment overlaps a
-    /// policy install commits its re-authorized actor (no fallback needed),
-    /// with a fresh identity token; the install publishes after it.
+    /// zl-zipline#247 (was #63's "the install waits for the logout's commit"):
+    /// a logout whose enrichment overlaps a policy install still commits: the
+    /// reduced actor under the new policy, with a fresh identity token and
+    /// without the attribute enriched under the superseded snapshot.
     #[tokio::test]
-    async fn test_install_waits_for_in_flight_logout_commit() {
+    async fn test_logout_commits_when_install_lands_during_enrichment() {
         let cn = "zode-ag.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let logged_in = zode_login(&asm, &cc, addr, &privkey, cn).await;
         let before = asm.policy_mgr.get_current_snapshot().vinst();
-        let hook = arm_mid_flight_install(&asm, cn, &privkey);
+        arm_mid_flight_install(&asm, cn, &privkey);
         let renewed = zode_logout(&asm, &cc, addr, &privkey, cn).await;
+        assert!(asm.policy_mgr.get_current_snapshot().vinst() > before);
         assert!(!has_user_attrs(&renewed));
         assert!(renewed.is_node());
+        assert!(
+            renewed.get_attribute("device.clearance").is_none(),
+            "nothing enriched under the superseded snapshot is persisted"
+        );
         let ident = |a: &Actor| {
             a.get_attribute(ATTR_KEY_VS_IDENT)
                 .and_then(|i| i.get_single_value().ok())
@@ -10188,14 +10175,7 @@ pub(crate) mod tests {
             ident(&logged_in),
             "the identity token is re-minted"
         );
-        assert!(finish_mid_flight_install(&hook).await > before);
-        let stored = asm
-            .actor_mgr
-            .get_actor_by_zpr_addr(&addr)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!has_user_attrs(&stored));
+        assert!(!has_user_attrs(&stored_actor(&asm, addr).await));
     }
 
     // ---- reauthorize prepares without the node commit lock (zl-zipline#247) ----
@@ -10712,86 +10692,53 @@ pub(crate) mod tests {
         );
     }
 
-    /// A trusted service that, the first time it is queried -- during a
-    /// renewal's attribute fetch, while the renewal holds the node commit lock
-    /// -- denylists `cn` and starts a task that takes the topology lock and
-    /// then waits for the node commit lock, the order a policy install or a
-    /// refresh commit uses. It gives that task time to take the topology lock
-    /// before the renewal continues.
-    struct LockOrderProbeTs {
-        asm: std::sync::Mutex<Option<Arc<Assembly>>>,
-        cn: String,
-        task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for LockOrderProbeTs {
-        async fn get_attributes_for_actor(
-            &self,
-            _identities: &[(String, String)],
-        ) -> Result<Vec<Attribute>, ServiceError> {
-            let asm = self.asm.lock().unwrap().take();
-            if let Some(asm) = asm {
-                crate::db::BootstrapDenylist::new(asm.state_db.clone())
-                    .add(&self.cn)
-                    .await
-                    .unwrap();
-                let task = tokio::spawn(async move {
-                    let _topology = asm.topo_mgr.ops().await;
-                    let _commit = asm.policy_mgr.node_commit_lock.lock().await;
-                });
-                for _ in 0..20 {
-                    tokio::task::yield_now().await;
-                }
-                *self.task.lock().unwrap() = Some(task);
-            }
-            Ok(Vec::new())
-        }
-
-        async fn flush(&self) -> Result<(), ServiceError> {
-            Ok(())
-        }
-
-        fn current_revision(&self) -> u64 {
-            1
-        }
-
-        fn get_source_id(&self) -> &str {
-            "lock-order-probe"
-        }
-    }
-
     /// #224 merge: the lock order is topology lock, then node commit lock. A
     /// renewal holding the node commit lock that must then disconnect (its CN
     /// was denylisted mid-renewal) releases the commit lock first, so it
     /// cannot deadlock with a task that holds the topology lock and waits for
     /// the commit lock. Taking the topology lock under the commit lock (the
     /// wrong order) deadlocks here, which the timeout turns into a failure.
+    /// The renewal holds the commit lock from its recheck (zl-zipline#247), so
+    /// the test denylists the CN and starts that task right after the write.
     #[tokio::test]
     async fn test_lock_order_no_deadlock_on_post_persist_disconnect() {
+        use crate::visareq_worker::race_gate;
         let cn = "zode-an.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
-        let probe = Arc::new(LockOrderProbeTs {
-            asm: std::sync::Mutex::new(Some(asm.clone())),
-            cn: cn.to_string(),
-            task: std::sync::Mutex::new(None),
+        let cc = Arc::new(cc);
+        let (parked, resume) = race_gate::arm(addr, race_gate::Point::AfterActorWrite);
+        let renewal = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
+            async move {
+                cc.reauthorize_actor(asm, addr, blobs, &addr, Some(ZODE_SESSION))
+                    .await
+            }
         });
-        asm.policy_mgr.add_trusted_service_for_tests(probe.clone());
+        parked.notified().await; // written, still under the node commit lock
+        race_gate::disarm(&addr);
+        crate::db::BootstrapDenylist::new(asm.state_db.clone())
+            .add(cn)
+            .await
+            .unwrap();
+        let task = tokio::spawn({
+            let asm = asm.clone();
+            async move {
+                let _topology = asm.topo_mgr.ops().await;
+                let _commit = asm.policy_mgr.node_commit_lock.lock().await;
+            }
+        });
+        // Let the task take the topology lock before the renewal continues.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        resume.notify_one();
 
-        let renewal = tokio::time::timeout(
-            Duration::from_secs(5),
-            cc.reauthorize_actor(
-                asm.clone(),
-                addr,
-                vec![make_fresh_ss_blob(&privkey, cn)],
-                &addr,
-                Some(ZODE_SESSION),
-            ),
-        )
-        .await
-        .expect("no deadlock between the topology lock and the node commit lock");
+        let renewal = tokio::time::timeout(Duration::from_secs(5), renewal)
+            .await
+            .expect("no deadlock between the topology lock and the node commit lock")
+            .unwrap();
         assert_auth_rejected(api_err(renewal));
-        let task = probe.task.lock().unwrap().take().expect("the probe ran");
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the topology-then-commit task completes")
@@ -10808,7 +10755,7 @@ pub(crate) mod tests {
 
     /// #224 merge: a node's refresh commit waits for the node commit lock
     /// (inside the topology guard), so it cannot land between a self-renewal's
-    /// read and its write.
+    /// recheck and its write.
     #[tokio::test]
     async fn test_node_refresh_commit_waits_for_node_commit_lock() {
         let cn = "zode-ao.zpr";
