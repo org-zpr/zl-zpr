@@ -18,21 +18,95 @@ use zpr_utils::net_defs::IpAddress;
 
 /// send a Key Management message (RFC 6.5 § 6.2.8)
 pub fn send_key_management(asm: &Assembly, link_id: LinkId, km_id: KmId, payload: &[u8]) {
-    let mut pkt = core::new_heap_packet();
-
-    let km_hdr = pkt.alloc_zeroed_header::<zdp::ZdpKeyManagementHeader>();
-    km_hdr.message_type = km_id.into();
-    km_hdr.message_length = (payload.len() as u16).into();
-
-    pkt.put(payload);
-
-    let hdr = pkt.alloc_zeroed_header::<zdp::ZdpBaseHeader>();
-    hdr.packet_type = zdp::ZdpPacketType::KeyManagement;
+    let mut pkt = km_message_packet(km_id, payload);
+    push_km_base_header(&mut pkt);
 
     // bypass ZDPR
     let _ = asm
         .mgmt_substrate_egress
         .try_enqueue_packet(link_id, &mut pkt);
+}
+
+/// send a dialing Zode's first handshake message `first_msg` again, with the
+/// handshake check `check` from the answerer's check reply in front of it
+/// in the same packet (zl-zipline#291; docs/ZDP.md, "Keying"). Returns
+/// `false` if the egress queue had no room and the message was dropped.
+pub fn send_checked_first_message(
+    asm: &Assembly,
+    link_id: LinkId,
+    km_id: KmId,
+    check: &zdp::ZdpHandshakeCheck,
+    first_msg: &[u8],
+) -> bool {
+    let mut pkt = checked_first_message_packet(km_id, check, first_msg);
+
+    // bypass ZDPR, as all key management does
+    asm.mgmt_substrate_egress
+        .try_enqueue_packet(link_id, &mut pkt)
+}
+
+/// send a check reply, alone in its packet, to substrate address `dst` from
+/// interface `iface`, on no link: an answering Zode's only answer to a first
+/// handshake message without a valid check (zl-zipline#291, #286).
+/// Returns `false` if the egress queue had no room and the reply was dropped.
+pub fn send_check_reply(
+    asm: &Assembly,
+    dst: &SubstrateAddr,
+    iface: &zpr_utils::net_defs::ScopedIpAddr,
+    check: &zdp::ZdpHandshakeCheck,
+) -> bool {
+    let mut pkt = check_reply_packet(check);
+    asm.mgmt_substrate_egress
+        .try_enqueue_to_addr(dst, iface, &mut pkt)
+}
+
+/// The packet of [send_check_reply] (ZDP base header first): one Key
+/// Management message carrying `check`.
+pub fn check_reply_packet(check: &zdp::ZdpHandshakeCheck) -> Packet {
+    let mut pkt = core::new_heap_packet();
+    push_handshake_check(&mut pkt, check);
+    push_km_base_header(&mut pkt);
+    pkt
+}
+
+/// The packet of [send_checked_first_message] (ZDP base header first): a
+/// Key Management message carrying `check`, then one of type `km_id`
+/// carrying `first_msg`.
+pub fn checked_first_message_packet(
+    km_id: KmId,
+    check: &zdp::ZdpHandshakeCheck,
+    first_msg: &[u8],
+) -> Packet {
+    let mut pkt = km_message_packet(km_id, first_msg);
+    push_handshake_check(&mut pkt, check);
+    push_km_base_header(&mut pkt);
+    pkt
+}
+
+/// A packet holding one Key Management message: its header (type `km_id`)
+/// and `payload`.
+fn km_message_packet(km_id: KmId, payload: &[u8]) -> Packet {
+    let mut pkt = core::new_heap_packet();
+    let km_hdr = pkt.alloc_zeroed_header::<zdp::ZdpKeyManagementHeader>();
+    km_hdr.message_type = km_id.into();
+    km_hdr.message_length = (payload.len() as u16).into();
+    pkt.put(payload);
+    pkt
+}
+
+/// Put a Key Management message carrying `check` in front of what `pkt`
+/// holds.
+fn push_handshake_check(pkt: &mut Packet, check: &zdp::ZdpHandshakeCheck) {
+    *pkt.alloc_zeroed_header::<zdp::ZdpHandshakeCheck>() = *check;
+    let km_hdr = pkt.alloc_zeroed_header::<zdp::ZdpKeyManagementHeader>();
+    km_hdr.message_type = KM_ID_HANDSHAKE_CHECK.into();
+    km_hdr.message_length = (size_of::<zdp::ZdpHandshakeCheck>() as u16).into();
+}
+
+/// Put the ZDP base header of a Key Management packet in front of `pkt`.
+fn push_km_base_header(pkt: &mut Packet) {
+    let hdr = pkt.alloc_zeroed_header::<zdp::ZdpBaseHeader>();
+    hdr.packet_type = zdp::ZdpPacketType::KeyManagement;
 }
 
 /// send a Discard message (RFC 6.5 § 6.3.1)

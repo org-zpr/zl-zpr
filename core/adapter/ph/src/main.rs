@@ -71,6 +71,7 @@ mod zdp;
 mod zdp_ll;
 mod zdpr;
 mod zdpr_worker;
+mod zode_check;
 mod zode_link_record;
 mod zode_links;
 mod zode_login;
@@ -442,6 +443,7 @@ fn main() -> ExitCode {
         counters: Default::default(),
         tun_ctl,
         peer_table: peer_table::PeerTable::new(),
+        zode_check: Default::default(),
         elt: adapter_tables::EndpointLookupTable::new(),
         dlt: adapter_tables::DockLookupTable::new(),
         mgmt_dispatch_factory: MgmtDispatchFactory::new(md_inq_factory),

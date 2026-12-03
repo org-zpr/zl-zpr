@@ -50,7 +50,9 @@ pub const DEFAULT_ZDPR_RETRY_LIMIT: u8 = 3;
 pub const DEFAULT_TERMINATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long either end of a Zode link may stay in `Keying` before it closes
-/// the link (zl-zipline#250). A real handshake takes one round trip.
+/// the link (zl-zipline#250). A real handshake takes two round trips: the
+/// answerer's return-address check, then the Noise handshake
+/// ([ZODE_CHECK_SECRET_LIFETIME]).
 ///
 /// Every per-attempt bound on a Zode link fits inside the owner's link-up
 /// window (ZODE_LINKS.md rule 6, `zode_link_record::LINK_UP_WINDOW`): this
@@ -63,6 +65,25 @@ pub const ZODE_KEYING_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// ([DEFAULT_ZDPR_RETRY_TIMER]) of the dialer's HelloRequest. See
 /// [ZODE_KEYING_TIMEOUT] for how the two fit the link-up window.
 pub const ZODE_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long an answering Zode makes return-address checks with one secret
+/// before it draws a new one (zl-zipline#291, #286; docs/ZDP.md, "Keying").
+/// A check made with the current or the previous secret is accepted, so a
+/// check value is honoured for at most twice this long.
+pub const ZODE_CHECK_SECRET_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How many Zode links an answering Zode keeps in `Keying` for one source:
+/// one IPv4 address, or one IPv6 /64, which a single host may hold whole
+/// (zl-zipline#291). A first handshake message beyond it is refused. It is
+/// counted only after the return-address check, so the source is real.
+/// Zodes behind one shared (CGNAT) address that all dial within the same
+/// [ZODE_KEYING_TIMEOUT] can meet it; they redial with their usual backoff.
+pub const MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE: usize = 4;
+
+/// How many check replies a dialing Zode answers in one attempt
+/// (zl-zipline#291). After that it answers none, and the attempt ends at
+/// [ZODE_KEYING_TIMEOUT].
+pub const MAX_CHECK_REPLIES_PER_ATTEMPT: u8 = 3;
 
 pub const DEFAULT_VSS_PORT: u16 = 8183;
 

@@ -13,7 +13,9 @@ use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::oneshot::error::RecvError;
-use zpr::packet_info::{LinkId, SubstrateAddr};
+use zerocopy::byteorder::network_endian::{U16, U32};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+use zpr::packet_info::{LINK_ID_UNKNOWN, LinkId, SubstrateAddr};
 use zpr_utils::net_defs;
 
 pub enum TryEnqueueError<T = ()> {
@@ -104,6 +106,86 @@ impl MgmtSubstrateEgress {
             Ok(()) => true,
             Err(packet_queue::TrySendError::Full) => false,
             Err(err) => panic!("unrecoverable I/O error: {err:?}"),
+        }
+    }
+
+    /// Try to enqueue a key-management packet to be sent to substrate
+    /// address `dst` from interface `src`, on no link: the answer to a
+    /// packet from an address with no link (a Zode handshake check reply,
+    /// zl-zipline#291). The fastpath sends it under ZPI 0, as it sends key
+    /// management on a link. Returns `false` if there is no room in the
+    /// queue.
+    pub fn try_enqueue_to_addr(
+        &self,
+        dst: &SubstrateAddr,
+        src: &net_defs::ScopedIpAddr,
+        packet: &mut Packet,
+    ) -> bool {
+        *packet.alloc_zeroed_header::<EgressAddrs>() = EgressAddrs::new(dst, src);
+        packet.metadata_mut().flags |= packet::flags::TO_ADDR;
+        self.try_enqueue_packet(LINK_ID_UNKNOWN, packet)
+    }
+}
+
+/// Where a packet enqueued with [MgmtSubstrateEgress::try_enqueue_to_addr]
+/// goes. It rides in front of the ZDP packet on the queue, and the fastpath
+/// takes it off before sending. Each address keeps its family, so it comes
+/// back exactly as it went in.
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct EgressAddrs {
+    dst_is_v6: u8,
+    dst_ip: net_defs::IpAddress,
+    dst_port: U16,
+    dst_scope_id: U32,
+    src_is_v6: u8,
+    src_ip: net_defs::IpAddress,
+    src_scope_id: U32,
+}
+
+impl EgressAddrs {
+    /// The header for a packet to `dst` from `src`.
+    fn new(dst: &SubstrateAddr, src: &net_defs::ScopedIpAddr) -> Self {
+        let dst_scope_id = match dst {
+            SubstrateAddr::V4(_) => 0,
+            SubstrateAddr::V6(v6) => v6.scope_id(),
+        };
+        let src_scope_id = match src {
+            net_defs::ScopedIpAddr::V4(_) => 0,
+            net_defs::ScopedIpAddr::V6(v6) => v6.scope_id(),
+        };
+        EgressAddrs {
+            dst_is_v6: dst.is_ipv6().into(),
+            dst_ip: net_defs::IpAddress::new_from_std(&dst.ip()),
+            dst_port: dst.port().into(),
+            dst_scope_id: dst_scope_id.into(),
+            src_is_v6: src.ip().is_ipv6().into(),
+            src_ip: net_defs::IpAddress::new_from_std(&src.ip()),
+            src_scope_id: src_scope_id.into(),
+        }
+    }
+
+    /// The destination substrate address.
+    pub fn dst(&self) -> SubstrateAddr {
+        match self.dst_is_v6 {
+            0 => SubstrateAddr::from((self.dst_ip.read_as_v4(), self.dst_port.get())),
+            _ => SubstrateAddr::V6(std::net::SocketAddrV6::new(
+                self.dst_ip.v6.into(),
+                self.dst_port.get(),
+                0,
+                self.dst_scope_id.get(),
+            )),
+        }
+    }
+
+    /// The interface address to send from.
+    pub fn src(&self) -> net_defs::ScopedIpAddr {
+        match self.src_is_v6 {
+            0 => net_defs::ScopedIpAddr::V4(self.src_ip.read_as_v4().into()),
+            _ => net_defs::ScopedIpAddr::V6(net_defs::ScopedIpv6Addr::new(
+                self.src_ip.v6.into(),
+                self.src_scope_id.get(),
+            )),
         }
     }
 }
@@ -494,6 +576,7 @@ mod tests {
     use bytes::BufMut;
     use std::time::{Duration, UNIX_EPOCH};
     use zerocopy::FromBytes;
+    use zpr_ext::zerocopy::FromBytesExt;
 
     const HDR_LEN: usize = std::mem::size_of::<PcaprecHdr>();
 
@@ -627,5 +710,38 @@ mod tests {
         drop(receiver);
         let mut pkt = packet_with_body(b"x");
         let _ = capture.try_enqueue_packet(&mut pkt, SystemTime::now(), 1);
+    }
+
+    /// p90 (zl-zipline#291): a packet enqueued to an address comes off the
+    /// queue marked `TO_ADDR`, with its destination and source exactly as
+    /// given, for IPv4 and for scoped IPv6, and its ZDP bytes unchanged.
+    #[test]
+    fn test_enqueue_to_addr_keeps_both_addresses() {
+        let (tx, mut rx) = packet_queue::packet_queue(4);
+        let egress = MgmtSubstrateEgress::new(tx);
+        let v6_dst = SubstrateAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::9".parse().unwrap(),
+            5000,
+            0,
+            3,
+        ));
+        let v6_src = net_defs::ScopedIpAddr::V6(net_defs::ScopedIpv6Addr::new(
+            "fe80::1".parse().unwrap(),
+            3,
+        ));
+        let v4_dst = SubstrateAddr::from(([192, 0, 2, 9], 5001));
+        let v4_src = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
+        for (dst, src) in [(v6_dst, v6_src), (v4_dst, v4_src)] {
+            let mut pkt = Packet::new(vec![0u8; config::PACKET_BUFFER_SIZE].into(), 128);
+            pkt.put(&b"zdp"[..]);
+            assert!(egress.try_enqueue_to_addr(&dst, &src, &mut pkt));
+            let mut got = rx
+                .try_recv(vec![0u8; config::PACKET_BUFFER_SIZE].into())
+                .unwrap();
+            assert_ne!(got.metadata().flags & packet::flags::TO_ADDR, 0);
+            let addrs = EgressAddrs::read_from_buf(&mut got).unwrap();
+            assert_eq!((addrs.dst(), addrs.src()), (dst, src));
+            assert_eq!(got.body(), b"zdp");
+        }
     }
 }

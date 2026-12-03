@@ -138,3 +138,48 @@ fn get_level(level: &str) -> Level {
         _ => Level::INFO,
     }
 }
+
+/// Lets a log line through at most once per `interval`, for events that a
+/// sender on the network can cause at will (zl-zipline#291): each one is
+/// counted, and the log shows only that they are happening.
+pub struct LogLimiter {
+    interval: std::time::Duration,
+    last: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl LogLimiter {
+    /// A limiter that allows one line per `interval`.
+    pub const fn new(interval: std::time::Duration) -> Self {
+        LogLimiter {
+            interval,
+            last: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Whether a line may be logged now. When it returns true, the next
+    /// `interval` is spent.
+    pub fn allow(&self) -> bool {
+        let now = std::time::Instant::now();
+        let mut last = self.last.lock().unwrap();
+        if last.is_some_and(|at| now.duration_since(at) < self.interval) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod log_limiter_test {
+    use super::LogLimiter;
+    use std::time::Duration;
+
+    /// One line per interval: the second call inside it is refused.
+    #[test]
+    fn test_allows_one_line_per_interval() {
+        let limiter = LogLimiter::new(Duration::from_secs(3600));
+        assert!(limiter.allow());
+        assert!(!limiter.allow());
+        assert!(LogLimiter::new(Duration::ZERO).allow());
+    }
+}

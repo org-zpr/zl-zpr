@@ -116,6 +116,10 @@ pub struct Assembly {
 
     pub peer_table: peer_table::PeerTable,
 
+    /// The secrets this Zode makes and verifies Zode handshake checks with
+    /// when it answers a dial (zl-zipline#291, [crate::zode_check]).
+    pub zode_check: crate::zode_check::ZodeCheck,
+
     // Adapter tables
     pub elt: adapter_tables::EndpointLookupTable,
     pub dlt: adapter_tables::DockLookupTable,
@@ -1297,6 +1301,7 @@ pub mod test {
             counters,
             tun_ctl,
             peer_table,
+            zode_check: Default::default(),
             elt,
             dlt,
             mgmt_dispatch_factory,
@@ -2274,6 +2279,6 @@ mod version_tests {
             VERSION.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
             "VERSION is not '<ph version> (<suffix>)': {VERSION}"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.2");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.0");
     }
 }

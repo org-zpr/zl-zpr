@@ -928,6 +928,55 @@ that kept waiting longer could install a grant after the visa service gave up
 on revoking it. See VISA_SERVICE.md, "A grant is atomic against revocation;
 the visa service keeps the revoke record (#248)".
 
+**A Zode answers a handshake only after a return-address check, and caps
+half-open handshakes per source** (pd plan p90,
+[zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291),
+[zl-zipline#286](https://github.com/org-zpr/zl-zipline/issues/286); the
+mechanism is in ZDP.md, "Keying").
+
+- **The check, always on.** An answerer keeps no state and does no
+  Diffie-Hellman for a first handshake message until its source shows that
+  it receives at its address, as IKEv2's COOKIE (RFC 7296 §2.6), DTLS's
+  HelloVerifyRequest and QUIC's Retry do. The check is a keyed MAC over the
+  source address and port, the receiving interface and the dialer's
+  ephemeral key, under a secret that rotates every 120 s, so the answerer
+  stores nothing per source. It runs on every answerer, relay and Zodes
+  alike, on every link setup including the initial link: one extra round
+  trip inside the unchanged 2-second keying timeout, so a path with a
+  round-trip time above about 1 s depends on the owner's redial, and no load
+  trigger whose two modes would both need testing. The check reply is no
+  larger than the message that caused it, and the certificate goes only to a
+  checked source. A dialer reads the answerer's reply only after it has sent
+  a checked first message, so a Zode without the check links in neither
+  direction: legacy behaviour is rejected, not tolerated.
+- **The per-source cap.** After the check an answerer keeps at most 4 Zode
+  links keying per source, so one host cannot hold the peer table's slots
+  through many ports. A source is an IPv4 address or an IPv6 /64, because one
+  host can hold a whole /64; the port is ignored. The cap is counted only
+  after the check, when the source address is known to be real. Cost:
+  Zodes behind one shared (CGNAT) address that all dial within the same
+  2-second keying window can meet it; they redial with their usual backoff.
+- **Keying drops a handshake message it cannot read; the handshake
+  continues.** snow 0.10's `read_message` restores only the symmetric hash
+  state (handshake hash, chaining key) on a failed read, not the cipher key
+  and nonce. A reply (message 2) always recovers: the real one rewrites the
+  rest before it decrypts anything. So does a final message (message 3) that
+  fails at its static-key field. A final message that fails after that field
+  has decrypted ends the attempt at the keying timeout, and the owner
+  redials; only a party holding this handshake's keys can cause that. The
+  recovering cases are tested to transport in `km_noise.rs`. There is no
+  give-up after N unreadable messages: `ZODE_KEYING_TIMEOUT` already bounds
+  the attempt.
+- **Rejected.** A half-open budget kept apart from the peer table, or a
+  global or per-address cap without the check: an unchecked source address
+  proves nothing, so such a cap limits the wrong party. Several handshakes
+  keying at one address, told apart by the dialer's key: after the check
+  only a host that receives at an address creates state there, so it would
+  add nothing.
+- **Non-goal.** Floods from many real addresses that each pass the check are
+  volumetric load for the network or hosting provider (*Implementation
+  status*, "Not yet").
+
 ## Implementation status
 
 What the code does today, checked against the RFCs while writing this.
@@ -1062,10 +1111,19 @@ not read the RFCs as a description of current guarantees.
   into peers' `Link.peer`, and the link still needs the node's CA-signed
   certificate with the CN policy gives it
   ([zipline#264](https://github.com/org-zpr/zl-zipline/issues/264); see
-  *Design decisions*). Not verified: whether the relay's first handshake
-  reply, which may carry its certificate, is much larger than an initiator's
-  first message, which would let a spoofed initiator use the relay as a UDP
-  amplifier; message sizes have not been measured.
+  *Design decisions*).
+- **Zode handshakes: return-address check before keying, and a cap per
+  source** ([zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291),
+  [zl-zipline#286](https://github.com/org-zpr/zl-zipline/issues/286);
+  *Design decisions*, above; ZDP.md, "Keying"). Every answerer, the relay
+  and Zodes alike, answers a first handshake message from a source it has
+  not checked with a check reply no larger than that message (41 bytes on
+  the wire against 46), and sends its certificate-bearing reply (about 382
+  bytes with the test CA) only to a source that returned the check. After
+  the check it keeps at most 4 Zode links keying per IPv4 address or IPv6
+  /64. A handshake message that fails to read is dropped and counted; the
+  handshake continues. Unit-tested in `mgmt/dispatch.rs`, `km_noise.rs` and
+  `zode_check.rs`.
 - **A Windows Zode accepts direct links through Windows Firewall.** The
   ZIPLINE MSI installs an inbound rule, "Zipline (direct links)": `ph.exe`
   only, UDP 5000, every profile, removed with the package
@@ -1078,7 +1136,8 @@ not read the RFCs as a description of current guarantees.
     substrate listener, as on Linux and macOS, where nothing filters it.
     Only the Zode link responder answers there: `mgmt/dispatch.rs` refuses
     and counts (`UnknownPeer`) any first handshake that is not a Zode
-    handshake. Before zl-zipline#234 an unmarked handshake reached a legacy
+    handshake, and a Zode handshake gets only a return-address check until
+    its source returns it (#291). Before zl-zipline#234 an unmarked handshake reached a legacy
     adapter-docking responder, as it still does on a ZIPLINE MSI whose
     service runs `ph node` (the 2.0.x Zode packages before 2.0.6). 2.0.6 ships the `ph zode`-only core
     ([org-zpr/zipline#256](https://github.com/org-zpr/zipline/issues/256)).
@@ -1178,6 +1237,12 @@ not read the RFCs as a description of current guarantees.
   receiver-side sliding window or duplicate rejection appears in `core/`;
   searches for anti-replay logic came up empty. Treat replay protection as
   specified but unverified, and confirm before depending on it.
+- **Floods of Zode handshakes from many real addresses.** The return-address
+  check and the per-source cap (*Design decisions*) bound what one source can
+  make an answerer do. Many sources that each pass the check are volumetric
+  load, for the network or hosting provider to absorb, not something a Zode
+  can tell apart from real dialers
+  ([zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291)).
 - **Quantitative limits.** Caps on bandwidth, connections, and transferred data
   carry much of the DoS and exfiltration story in the threat model, but ZPL
   conditions and limits do not compile — see [ZPL.md](ZPL.md).

@@ -4,7 +4,8 @@ use open_enum::open_enum;
 use zerocopy::byteorder::network_endian::*;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use zpr::packet_info::{
-    A2aSaid, KM_ID_EXPERIMENTAL, KM_ID_IKEV2, KM_ID_NOISE, KM_ID_NULL, L3Type, Tcst,
+    A2aSaid, KM_ID_EXPERIMENTAL, KM_ID_HANDSHAKE_CHECK, KM_ID_IKEV2, KM_ID_NOISE, KM_ID_NULL,
+    L3Type, Tcst,
 };
 
 #[open_enum]
@@ -248,6 +249,37 @@ impl ZdpKeyManagementHeader {
     pub fn is_null(&self) -> bool {
         self.message_type.get() == KM_ID_NULL
     }
+
+    /// TRUE if this is a Zode handshake check ([ZdpHandshakeCheck])
+    pub fn is_handshake_check(&self) -> bool {
+        self.message_type.get() == KM_ID_HANDSHAKE_CHECK
+    }
+}
+
+/// Length of the check value in a [ZdpHandshakeCheck].
+pub const HANDSHAKE_CHECK_LEN: usize = 16;
+
+/// Length of the echo in a [ZdpHandshakeCheck].
+pub const HANDSHAKE_ECHO_LEN: usize = 16;
+
+/// The body of a Key Management message of type `KM_ID_HANDSHAKE_CHECK`
+/// (zl-zipline#291, #286; docs/ZDP.md, "Keying"). The same 32 bytes go both
+/// ways:
+///
+/// - answerer to dialer, alone in the packet: the check reply to a first
+///   Zode handshake message that carried no valid check;
+/// - dialer to answerer, in front of the unchanged first handshake message
+///   in the same packet: the check the dialer received, sent back.
+///
+/// `check` is the answerer's keyed MAC over the dialer's substrate address,
+/// the receiving interface and the dialer's ephemeral key. `echo` is a hash
+/// of that ephemeral key alone, so the dialer can tell a reply to its own
+/// first message from any other ([crate::zode_check]).
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct ZdpHandshakeCheck {
+    pub check: [u8; HANDSHAKE_CHECK_LEN],
+    pub echo: [u8; HANDSHAKE_ECHO_LEN],
 }
 
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
@@ -285,3 +317,4 @@ pub const ZDP_PACKET_MAC_SIZE: usize = 8;
 const _: () = assert!(core::mem::size_of::<ZdpBaseHeader>() == 2);
 const _: () = assert!(core::mem::size_of::<ZdpMgmtHeader>() == 8);
 const _: () = assert!(core::mem::size_of::<ZdpPerFlowHeader>() == 4);
+const _: () = assert!(core::mem::size_of::<ZdpHandshakeCheck>() == 32);
