@@ -167,8 +167,12 @@ fn answer_first_message(
             check: asm.zode_check.make(sa, iface, &first.ephemeral),
             echo: crate::zode_check::echo(&first.ephemeral),
         };
-        super::requests::send_check_reply(asm, sa, iface, &reply);
-        core::count_event(asm, ManagementCounterType::ZodeCheckReplySent);
+        let event = if super::requests::send_check_reply(asm, sa, iface, &reply) {
+            ManagementCounterType::ZodeCheckReplySent
+        } else {
+            ManagementCounterType::QueueBackpressure
+        };
+        core::count_event(asm, event);
         return;
     }
 
@@ -1156,6 +1160,33 @@ mod test {
                 let replies = drain(&mut egress);
                 assert_eq!(replies.len(), 1, "exactly one reply");
                 assert!(replies[0].body().len() <= first_len);
+            })
+            .await
+    }
+
+    /// p90 (zl-zipline#291): a check reply counts as sent only when it is
+    /// queued; one that finds the egress queue full counts as backpressure.
+    #[tokio::test(start_paused = true)]
+    async fn test_check_reply_counts_only_when_queued() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (asm, mut egress) = zode_a();
+                let iface = net_defs::ScopedIpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+                let (zode_msg0, _) = first_messages();
+                let mut senders =
+                    (0..65u16).map(|i| SubstrateAddr::from(([127, 0, 0, 1], 4000 + i)));
+                for sa in senders.by_ref().take(64) {
+                    deliver_km_from(&asm, sa, iface, &zode_msg0);
+                }
+                let backpressure = count(&asm, ManagementCounterType::QueueBackpressure);
+                deliver_km_from(&asm, senders.next().unwrap(), iface, &zode_msg0);
+
+                assert_eq!(drain(&mut egress).len(), 64, "the queue holds 64");
+                assert_eq!(count(&asm, ManagementCounterType::ZodeCheckReplySent), 64);
+                assert_eq!(
+                    count(&asm, ManagementCounterType::QueueBackpressure),
+                    backpressure + 1
+                );
             })
             .await
     }

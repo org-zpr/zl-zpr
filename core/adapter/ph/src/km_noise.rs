@@ -592,15 +592,24 @@ impl KeyManagerStateMachine for KmNoise {
             // timeout (`hs_sent_t`) keeps running. The caller counts it.
             //
             // This relies on snow 0.10: on a failed read,
-            // `HandshakeState::read_message` restores the symmetric state
-            // (chaining key, handshake hash, has-key) from a checkpoint and
-            // advances the message pattern only on success. What it does
-            // not restore is harmless in Noise XX: a failed reply (message
-            // 2) leaves a remote ephemeral key and a cipher key derived from
-            // it, and the real reply writes both again before using them; a
-            // failed decryption never advances the cipher's nonce, and the
-            // final message carries no ephemeral key. The tests below check
-            // each case.
+            // `HandshakeState::read_message` restores only the symmetric
+            // hash state (chaining key, handshake hash, has-key) from a
+            // checkpoint, and advances the message pattern only on success.
+            // It does not restore the cipher key and nonce or the remote
+            // keys it read. In Noise XX:
+            // - A reply (message 2) always recovers: the real reply starts
+            //   with its ephemeral key and `ee`, which write the remote
+            //   ephemeral, the cipher key and the nonce again before
+            //   anything is decrypted.
+            // - A final message (message 3) recovers when it fails at its
+            //   static-key field, as a message not made with this
+            //   handshake's keys does: a failed decryption changes nothing.
+            //   One that fails after that field has decrypted has already
+            //   moved the cipher key on (`se`), so the real final message
+            //   no longer reads; the attempt ends at the keying timeout and
+            //   the owner redials. Only a party holding this handshake's
+            //   keys can make that field decrypt.
+            // The tests below check each recovering case.
             //
             // Cost: a dropped reply costs the initiator one X25519 (snow
             // computes `ee` before it decrypts the responder's static key).

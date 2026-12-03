@@ -47,17 +47,17 @@ pub fn send_checked_first_message(
 
 /// send a check reply, alone in its packet, to substrate address `dst` from
 /// interface `iface`, on no link: an answering Zode's only answer to a first
-/// handshake message without a valid check (zl-zipline#291, #286)
+/// handshake message without a valid check (zl-zipline#291, #286).
+/// Returns `false` if the egress queue had no room and the reply was dropped.
 pub fn send_check_reply(
     asm: &Assembly,
     dst: &SubstrateAddr,
     iface: &zpr_utils::net_defs::ScopedIpAddr,
     check: &zdp::ZdpHandshakeCheck,
-) {
+) -> bool {
     let mut pkt = check_reply_packet(check);
-    let _ = asm
-        .mgmt_substrate_egress
-        .try_enqueue_to_addr(dst, iface, &mut pkt);
+    asm.mgmt_substrate_egress
+        .try_enqueue_to_addr(dst, iface, &mut pkt)
 }
 
 /// The packet of [send_check_reply] (ZDP base header first): one Key

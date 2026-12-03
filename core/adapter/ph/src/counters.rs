@@ -164,7 +164,8 @@ pub enum ManagementCounterType {
 
     // Zode handshakes (zl-zipline#291, #286; docs/ZDP.md, "Keying")
     /// A first Zode handshake message without a valid check, answered with
-    /// a check reply and nothing else.
+    /// a check reply and nothing else. A reply the egress queue has no room
+    /// for counts as `QueueBackpressure` instead.
     ZodeCheckReplySent,
     /// A checked first Zode handshake message refused because its source
     /// already has `MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE` links keying.
