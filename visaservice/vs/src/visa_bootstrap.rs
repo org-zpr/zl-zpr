@@ -77,8 +77,11 @@ pub(crate) enum Refusal {
     Failed(ServiceError),
 }
 
-/// Whether `node` is the relay: the node the visa service docks on, the only node that may
-/// ask for a joining peer's bootstrap visas (see the module rules).
+/// Whether `node` is the relay: the node the visa service docks on, which hosts it (`vs.zpr`
+/// is on the relay's TUN). It is the only node that may ask for a joining peer's bootstrap
+/// visas (see the module rules). Its VS-API session and the visa service's VSS connection to
+/// it run over `lo` and never reach its dataplane, so it gets no core visas either: no J5a,
+/// J5b or J9 (`core_visas`, zl-zipline#279).
 pub(crate) fn is_relay(asm: &Assembly, node: &IpAddr) -> bool {
     asm.actor_mgr
         .get_docking_node_for_adapter(&asm.config.get_vs_addr())
