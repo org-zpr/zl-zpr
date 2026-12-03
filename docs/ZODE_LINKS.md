@@ -203,8 +203,9 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
     A policy install is not a pair change: it keeps the marks.
     **The first-sync bound.** A failed pair gets one more try per VSS worker
     start: the worker's first topology sync clears its node's failed pairs before
-    it builds the node's topology, then re-proposes the node's links to its
-    peers. A link's outcome never starts a worker (workers start only on
+    it builds the node's topology, clears them once more when the send succeeds,
+    and then re-proposes the node's links to its peers. A failed send is retried
+    without clearing again. A link's outcome never starts a worker (workers start only on
     `registerVss` and on a VS-API `ping` that finds none), so link outcomes and
     retries cannot loop.
     This is also the v2 hook: once both sides have holes open, the visa service just
@@ -1264,9 +1265,12 @@ question.
 
   Now the worker's first topology sync (`vss_worker::send_topology`) clears
   its node's failed pairs before it builds the node's topology, sends it,
-  and then re-proposes the node's links to its peers
-  (`repropose_links_to_peers`). A failed send keeps the cleared peers for
-  the retry. The bound is in rule 13a: one more try per VSS worker start,
+  clears them once more when the send succeeds (an owner whose window ended
+  while the RPC was in flight may have reported `failed` meanwhile), and
+  then re-proposes the node's links to its peers
+  (`repropose_links_to_peers`). A failed send is retried at the next
+  heartbeat without clearing again, and keeps the cleared peers for the
+  re-proposal. The bound is in rule 13a: one more try per VSS worker start,
   and a link's outcome never starts a worker. The session start's
   clear-and-re-propose is unchanged.
 

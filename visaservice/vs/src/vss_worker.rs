@@ -40,13 +40,23 @@ struct VssState {
     last_configure: Option<Instant>,
     services_state: AgedState,
     topology_state: AgedState,
-    /// True once this worker's first topology sync has reached its node and the node's
-    /// links have been re-proposed to its peers ([send_topology]). Tracked on its own:
-    /// `topology_state` goes back to "needs sync" after every `SetTopology` command.
-    first_sync_done: bool,
-    /// The other ends of the failed pairs the first sync cleared, still owed a
-    /// re-proposal; kept across a failed first send for the retry.
-    first_sync_cleared: Vec<IpAddr>,
+    /// Where this worker's first topology sync stands ([send_topology]). Tracked on its
+    /// own: `topology_state` goes back to "needs sync" after every `SetTopology` command.
+    first_sync: FirstSync,
+}
+
+/// The progress of a VSS worker's first topology sync, a pair change (R13a; see
+/// [send_topology]).
+#[derive(Debug, Default)]
+enum FirstSync {
+    /// Not attempted yet: the node's failed pairs are still to be cleared.
+    #[default]
+    Due,
+    /// Cleared, but no topology has reached the node yet. Holds the other ends of the
+    /// cleared pairs, owed a re-proposal once a send succeeds.
+    Pending(Vec<IpAddr>),
+    /// Delivered, and the node's links re-proposed to its peers.
+    Done,
 }
 
 impl VssState {
@@ -517,9 +527,12 @@ async fn send_auth_services(
 /// Send `node_addr` its topology from housekeeping, and handle the worker's first sync.
 ///
 /// The first topology sync a VSS worker delivers to its node is a pair change (R13a,
-/// ZODE_LINKS.md rule 13a; zl-zipline#287, pd plan p89). Until it succeeds, each attempt
-/// first clears the node's failed pairs, so the topology it sends already holds those
-/// links, and once it succeeds the node's links are re-proposed to its peers
+/// ZODE_LINKS.md rule 13a; zl-zipline#287, pd plan p89). Its first attempt clears the
+/// node's failed pairs, so the topology it sends already holds those links. A failed
+/// attempt is retried at the next heartbeat without clearing again. Once a send
+/// succeeds, the node's failed pairs are cleared once more (a peer whose dial window
+/// ended while the node could not yet accept it may have reported `failed` meanwhile),
+/// and the node's links are re-proposed to its peers
 /// (`vsapi_worker::repropose_links_to_peers`). This covers two windows the session
 /// start cannot:
 /// - a joiner known only by its observation is named to its peers at its session
@@ -530,7 +543,8 @@ async fn send_auth_services(
 ///   again (`repropose_link_after_down` skips it); that end's next worker's first sync
 ///   tells its peers.
 ///
-/// The bound: a failed pair gets one more try per VSS worker start. A link's outcome
+/// The bound: a failed pair gets one more try per VSS worker start (two clears, and one
+/// re-proposal, per worker, however often the first send fails). A link's outcome
 /// never starts a worker (workers start only on `registerVss` and on a VS-API `ping`
 /// that finds none), so link outcomes and retries cannot loop.
 async fn send_topology(
@@ -539,13 +553,8 @@ async fn send_topology(
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    if !state.first_sync_done {
-        // Clear under the topology guard, and drop it before the RPC: no guard holder
-        // awaits a node RPC (TopoOps rules), so this cannot deadlock.
-        let ops = asm.topo_mgr.ops().await;
-        let cleared = asm.topo_mgr.clear_failed_pairs_for(&ops, node_addr);
-        drop(ops);
-        state.first_sync_cleared.extend(cleared);
+    if let FirstSync::Due = state.first_sync {
+        state.first_sync = FirstSync::Pending(clear_failed_pairs(asm, node_addr).await);
     }
     let psnap = asm.policy_mgr.get_current_snapshot();
     debug!(target: VSS, "sending initial topology to VSS at {}", node_addr);
@@ -556,11 +565,21 @@ async fn send_topology(
     }
     debug!(target: VSS, "initial topology sent to VSS at {}", node_addr);
     state.mark_topology_synced();
-    if !state.first_sync_done {
-        state.first_sync_done = true;
-        let cleared = std::mem::take(&mut state.first_sync_cleared);
+    if let FirstSync::Pending(mut cleared) =
+        std::mem::replace(&mut state.first_sync, FirstSync::Done)
+    {
+        cleared.extend(clear_failed_pairs(asm, node_addr).await);
         crate::vsapi_worker::repropose_links_to_peers(asm, node_addr, cleared);
     }
+}
+
+/// Clear `node_addr`'s failed pairs (R13a) under the topology guard, and drop it before
+/// returning, so the caller's next RPC runs without it: no guard holder awaits a node RPC
+/// (TopoOps rules), so taking it from a worker cannot deadlock. Returns the other ends of
+/// the cleared pairs.
+async fn clear_failed_pairs(asm: &Assembly, node_addr: &IpAddr) -> Vec<IpAddr> {
+    let ops = asm.topo_mgr.ops().await;
+    asm.topo_mgr.clear_failed_pairs_for(&ops, node_addr)
 }
 
 #[derive(Debug)]
@@ -1062,7 +1081,9 @@ mod tests {
     /// the received addresses and answers with a configurable `Ack` — the same
     /// local-stub spirit as `oidc/jwks.rs` `test_support`. Its `set_topology` records
     /// the peer ZPR addresses of each topology it accepts, after failing the first
-    /// `topology_failures` calls.
+    /// `topology_failures` calls. `during_topology`, if set, runs once inside the first
+    /// `set_topology` call, before it answers: something that happens while the RPC is
+    /// in flight.
     #[derive(Default)]
     struct StubVss {
         seen: Rc<RefCell<Vec<IpAddr>>>,
@@ -1071,6 +1092,7 @@ mod tests {
         error_msg: Option<String>,
         topologies: Rc<RefCell<Vec<Vec<IpAddr>>>>,
         topology_failures: std::cell::Cell<u32>,
+        during_topology: RefCell<Option<std::pin::Pin<Box<dyn Future<Output = ()>>>>>,
     }
 
     impl v1::v_s_s_handle::Server for StubVss {
@@ -1101,6 +1123,10 @@ mod tests {
             params: v1::v_s_s_handle::SetTopologyParams,
             mut results: v1::v_s_s_handle::SetTopologyResults,
         ) -> Result<(), capnp::Error> {
+            let during = self.during_topology.borrow_mut().take();
+            if let Some(during) = during {
+                during.await;
+            }
             if self.topology_failures.get() > 0 {
                 self.topology_failures.set(self.topology_failures.get() - 1);
                 return Err(capnp::Error::failed("stub: set_topology fails".into()));
@@ -1592,20 +1618,34 @@ mod tests {
             )
         }
 
-        /// A, the owner of the A-B link, reports it `failed` (R13a). A report counts only
-        /// from a node in the topology, so A is added to it first.
-        async fn a_reports_b_failed(asm: &Assembly) {
-            asm.topo_mgr.add_node(ip(A)).unwrap();
+        /// A, the owner of the A-B link, sends a link-state snapshot listing B as `state`.
+        async fn a_reports_b(asm: &Assembly, state: zpr::vsapi_types::LinkState) {
             asm.topo_mgr.record_link_states(
                 &asm.topo_mgr.ops().await,
                 &ip(A),
                 None,
                 vec![zpr::vsapi_types::LinkStateReport {
                     peer_cn: B.to_string(),
-                    state: zpr::vsapi_types::LinkState::Failed,
+                    state,
                 }],
                 &|| asm.policy_mgr.get_current_snapshot(),
             );
+        }
+
+        /// A, the owner of the A-B link, reports it `failed` (R13a). A report counts only
+        /// from a node in the topology, so A is added to it first.
+        async fn a_reports_b_failed(asm: &Assembly) {
+            asm.topo_mgr.add_node(ip(A)).unwrap();
+            a_reports_b(asm, zpr::vsapi_types::LinkState::Failed).await;
+            assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
+        }
+
+        /// A reports the A-B link `failed` again after the mark was cleared. Its snapshot
+        /// first stops listing it `failed`, as a retried link does, so the next `failed`
+        /// counts as new (`LinkStateTable::record_failures`).
+        async fn a_reports_b_failed_again(asm: &Assembly) {
+            a_reports_b(asm, zpr::vsapi_types::LinkState::Down).await;
+            a_reports_b(asm, zpr::vsapi_types::LinkState::Failed).await;
             assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
         }
 
@@ -1707,6 +1747,68 @@ mod tests {
                         next_topology_of(&asm, B, &mut b_vss).await.is_none(),
                         "B is re-proposed exactly once"
                     );
+                })
+                .await;
+        }
+
+        /// Codex review: a failed first send clears the node's failed pairs only once, so
+        /// a pair marked failed again while the send keeps failing stays marked (one more
+        /// try per worker start). The send that succeeds clears it again.
+        #[tokio::test]
+        async fn a_failing_first_sync_clears_the_failed_pairs_only_once() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, _db) = build().await;
+                    connect(&asm, A, "192.0.2.10:7000").await;
+                    connect(&asm, B, "198.51.100.20:7001").await;
+                    a_reports_b_failed(&asm).await;
+                    let stub = start_stub(StubVss {
+                        topology_failures: std::cell::Cell::new(2),
+                        ..Default::default()
+                    });
+                    let mut state = VssState::default();
+
+                    send_topology(&mut state, &asm, &ip(A), &stub).await;
+                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
+                    a_reports_b_failed_again(&asm).await;
+                    send_topology(&mut state, &asm, &ip(A), &stub).await;
+                    assert!(
+                        asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)),
+                        "a second failing attempt clears nothing"
+                    );
+                    send_topology(&mut state, &asm, &ip(A), &stub).await;
+                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
+                })
+                .await;
+        }
+
+        /// Codex review: B's first sync is in flight when A, the owner, reports the link
+        /// `failed` (its dial window ended before B had its topology). Once B has its
+        /// topology, A is still proposed the link: the failure belongs to the dial that
+        /// B could not yet accept.
+        #[tokio::test]
+        async fn a_failure_reported_during_the_first_sync_is_cleared_too() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, _db) = build().await;
+                    connect(&asm, A, "192.0.2.10:7000").await;
+                    connect(&asm, B, "198.51.100.20:7001").await;
+                    let mut a_vss = capture_vss(&asm, A);
+                    let reporter = asm.clone();
+                    let stub = start_stub(StubVss {
+                        during_topology: RefCell::new(Some(Box::pin(async move {
+                            a_reports_b_failed(&reporter).await;
+                        }))),
+                        ..Default::default()
+                    });
+
+                    send_topology(&mut VssState::default(), &asm, &ip(B), &stub).await;
+
+                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
+                    let a = next_topology_of(&asm, A, &mut a_vss)
+                        .await
+                        .expect("A is proposed its links again");
+                    assert!(a.contains_key(&ip(B)), "{a:?}");
                 })
                 .await;
         }
