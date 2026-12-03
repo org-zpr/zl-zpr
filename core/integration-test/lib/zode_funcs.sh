@@ -606,16 +606,29 @@ function assert_joiner_table() {
 
 # J11 after a join of Zode $2 with the hand-off $3 ("FORWARD REVERSE"): wait
 # up to $1 seconds for the Zode's own VS-API visa (J5a) to supersede the
-# forward bootstrap visa and for its VS-API stream to be rebound onto it.
-# Then check that no rebind failed on that Zode, in its log and its
-# `Rebind Failed` counter. With the stream off the bootstrap visa, its
-# expiry (5 minutes) does not break the session, so there is no J10 rejoin.
+# forward bootstrap visa and for its VS-API stream to be rebound onto it,
+# and then, as long again, for the relay (log relay.log) to rebind its side
+# of that stream off the reverse bootstrap visa. Then check that no rebind
+# failed on that Zode, in its log and its `Rebind Failed` counter. With the
+# stream off the bootstrap visa, its expiry (5 minutes) does not break the
+# session, so there is no J10 rejoin.
+#
+# The relay's wait is there because the relay is the ingress of the reverse
+# visa of the Zode's new pair, and under "ingress last" it gets that visa
+# only on the next tick of its VSS worker (VSS_HEARTBEAT_INTERVAL), after
+# the Zode has rebound. A caller that changes the policy as soon as this
+# returns could otherwise take the link away before the relay's rebind,
+# which the relay then rightly refuses, and a whole-run "no rebind failed
+# at the relay" check counts that refusal (zl-zipline#324).
 function assert_superseded() {
   local FORWARD=${3%% *}
+  local REVERSE=${3##* }
   wait_log_after "$1" "$2.log" "visa [0-9]+ supersedes visa ${FORWARD}([^0-9]|\$)" 0 \
     "$2's own VS-API visa supersedes bootstrap visa $FORWARD (J5a)" || return 1
   wait_log_after "$1" "$2.log" "rebound a stream from visa $FORWARD onto visa [0-9]+" 0 \
     "$2's VS-API stream moves off bootstrap visa $FORWARD (J11)" || return 1
+  wait_log_after "$1" relay.log "rebound a stream from visa $REVERSE onto visa [0-9]+" 0 \
+    "the relay's VS-API stream moves off bootstrap visa $REVERSE (J11)" || return 1
   assert_no_log "$2.log" 'its rebind onto visa [0-9]+ failed' "no rebind failed on $2" || return 1
   assert_counter_zero "$2" "Rebind Failed"
 }
