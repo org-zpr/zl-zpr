@@ -58,9 +58,10 @@ const MIN_RENEWAL_SPACING: Duration = Duration::from_secs(1);
 /// (zl-zipline#247) -- before it falls back to K2, which drops the user.
 const POLICY_RENEWAL_RETRIES: u32 = 3;
 
-/// How long after a policy re-authentication's first renewal attempt it may
-/// still retry, counting the attempts as well as the waits between them. A
-/// retry whose wait would end past it is not taken: K2 follows at once, so
+/// How long after a policy re-authentication starts its first renewal
+/// attempt it may still retry: one absolute deadline for everything a retry
+/// awaits. A retry whose wait would end past it is not taken, and one still
+/// running at it is abandoned: K2 follows at once, so
 /// it still lands well before the visa service's re-authentication deadline
 /// (300 s by default) even when the refusal asks for a long wait, e.g. while
 /// an identity provider's keys are unavailable (zl-zipline#247).
@@ -902,20 +903,39 @@ pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
         // Retries keep the time of the request, so a renewal that lands
         // elsewhere meanwhile (the timer, another policy request) answers it.
         let asked = SystemTime::now();
-        let started = tokio::time::Instant::now();
+        // The first attempt is bounded as any renewal is (the agent's
+        // timeout, the RPC's). Every retry after it -- its wait, the renewal
+        // lock, the renewal spacing, the auth agent, the `reauthorize` lock
+        // and the RPC -- runs under this one absolute deadline, so K2 still
+        // lands before the visa service's re-authentication deadline. A retry
+        // cut off after its `reauthorize` was sent is safe to abandon: K2
+        // replaces the node's session, and the visa service refuses a
+        // renewal made under a replaced session.
+        let deadline = tokio::time::Instant::now() + POLICY_RENEWAL_RETRY_WINDOW;
+        let mut attempt = renew(&asm, generation, asked).await;
         let mut retries = 0;
         let outcome = loop {
-            match renew(&asm, generation, asked).await {
+            match attempt {
                 Err(RenewFailure {
+                    reason,
                     retry_in: Some(wait),
-                    ..
                 }) if retries < POLICY_RENEWAL_RETRIES
-                    && started.elapsed() + wait <= POLICY_RENEWAL_RETRY_WINDOW
+                    && tokio::time::Instant::now() + wait <= deadline
                     && asm.zode_login.current(generation).is_some() =>
                 {
                     retries += 1;
                     info!(target: RPC, "Zode login: the policy renewal was refused for now; retrying in {}s", wait.as_secs());
-                    tokio::time::sleep(wait).await;
+                    let retry = async {
+                        tokio::time::sleep(wait).await;
+                        renew(&asm, generation, asked).await
+                    };
+                    attempt = match tokio::time::timeout_at(deadline, retry).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            info!(target: RPC, "Zode login: the policy renewal retry did not finish in {}s", POLICY_RENEWAL_RETRY_WINDOW.as_secs());
+                            break Err(reason);
+                        }
+                    };
                 }
                 outcome => break outcome.map_err(|f| f.reason),
             }
@@ -1649,6 +1669,95 @@ pub(crate) mod tests {
                     .filter(|shape| *shape == with_user("vs-nonce-1"))
                     .count();
                 assert_eq!(first_login, 3, "the login, the renewal and one retry");
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (PR review): a retry of a refused policy renewal whose
+    /// `reauthorize` stalls is given up at the end of the retry window, and
+    /// K2 follows, before the visa service's re-authentication deadline. The
+    /// refusal comes late in the window, so the RPC's own timeout would end
+    /// the retry well past it.
+    #[tokio::test]
+    async fn policy_reauth_retry_stalled_in_the_visa_service_falls_back_to_k2() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_delay = Some(POLICY_RENEWAL_RETRY_WINDOW * 6 / 10);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                let asked = tokio::time::Instant::now();
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await,
+                    "the login and the renewal"
+                );
+                // The retry's `reauthorize` stalls well past the window.
+                fake.borrow_mut().reauth_delay = Some(POLICY_RENEWAL_RETRY_WINDOW * 10);
+
+                assert!(
+                    eventually(POLICY_RENEWAL_RETRY_WINDOW * 2, || fake
+                        .borrow()
+                        .connects
+                        .len()
+                        == 2)
+                    .await,
+                    "K2 after the stalled retry"
+                );
+                assert!(
+                    asked.elapsed() < POLICY_RENEWAL_RETRY_WINDOW + Duration::from_secs(3),
+                    "K2 at the end of the retry window, not after {:?}",
+                    asked.elapsed()
+                );
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (PR review): as above, with the retry stalled in the
+    /// auth agent instead: it never answers the retry's token request.
+    #[tokio::test]
+    async fn policy_reauth_retry_stalled_in_the_agent_falls_back_to_k2() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let silent_requests = std::cell::Cell::new(0);
+                let (agent, _seen) = agent(move |interactive| {
+                    if interactive {
+                        return Some(Ok(ID_TOKEN.to_string()));
+                    }
+                    silent_requests.set(silent_requests.get() + 1);
+                    // The first renewal is answered; the retry's never is.
+                    (silent_requests.get() == 1).then(|| Ok(ID_TOKEN.to_string()))
+                });
+                login(&asm, agent).await.expect("login");
+                fake.borrow_mut()
+                    .reauth_errors
+                    .push_back(ErrorCode::TemporarilyUnavailable);
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(POLICY_RENEWAL_RETRY_WINDOW * 2, || fake
+                        .borrow()
+                        .connects
+                        .len()
+                        == 2)
+                    .await,
+                    "K2 at the end of the retry window"
+                );
+                let first_login = reauth_shapes(&fake)
+                    .into_iter()
+                    .filter(|shape| *shape == with_user("vs-nonce-1"))
+                    .count();
+                assert_eq!(first_login, 2, "the retry never reached the visa service");
             })
             .await;
     }

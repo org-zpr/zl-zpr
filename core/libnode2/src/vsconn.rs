@@ -827,7 +827,7 @@ impl VSConn {
                 Ok(())
             }
 
-            VS2Command::ReauthorizeOwnActor(zpr_addr, oidc, resp_tx) => {
+            VS2Command::ReauthorizeOwnActor(zpr_addr, oidc, mut resp_tx) => {
                 debug!(target: VS_RPC, "VSConn: reauthorize own actor (with OIDC: {})", oidc.is_some());
                 let resp = match cmd_state.vs_handle.as_ref() {
                     None => Err(VSApiError::CommandFailed(
@@ -836,8 +836,18 @@ impl VSConn {
                     Some(vs_h) => {
                         let mut blobs = vec![AuthBlob::SS(self.device_leg())];
                         blobs.extend(oidc.map(AuthBlob::Oidc));
-                        self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs })
-                            .await
+                        // Commands run one at a time: a caller that gave up
+                        // (a policy renewal retry past its deadline,
+                        // zl-zipline#247) must not hold up the next command,
+                        // e.g. its K2 re-authentication, for the rest of the
+                        // RPC timeout. Its answer has nowhere to go.
+                        tokio::select! {
+                            resp = self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs }) => resp,
+                            _ = resp_tx.closed() => {
+                                debug!(target: VS_RPC, "VSConn: reauthorize own actor abandoned: its caller gave up");
+                                return Ok(());
+                            }
+                        }
                     }
                 };
                 if let Err(e) = resp_tx.send(resp) {
