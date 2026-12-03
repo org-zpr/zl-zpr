@@ -847,6 +847,9 @@ pub(crate) mod race_gate {
         /// `VisaMgr::visas_for_node_by_ids`, after a copy passed the fetch check and
         /// before it is built.
         AfterFetchCheck,
+        /// `reauthorize_actor`, right before its policy re-run (the trusted-service
+        /// fetch), which runs without the node commit lock (zl-zipline#247).
+        BeforeReauthEnrichment,
         /// `reauthorize_actor`, right after the actor write.
         AfterActorWrite,
         /// A disconnect, between recording its obligation and removing the actor.
