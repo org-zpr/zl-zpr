@@ -822,11 +822,15 @@ J2 and *Design decisions*):
   a policy address, such an observation, or the source of an inbound packet
   it answers. The relay never dials; only a link's owner dials, and only to
   `Link.peer`; a keyed link never roams to a later packet's source; and an
-  observed address counts only while its Zode has a live VS-API session (as
-  built, a live VSS worker), so once the visa service sees a vanished Zode's
-  session end, its IP, perhaps reassigned by DHCP or CGNAT, is no longer
-  proposed. Until the worker notices, a topology built meanwhile may still
-  carry it.
+  observed address counts only while its Zode is registered (has a stored
+  node actor, zl-zipline#287), so once the visa service removes a vanished
+  Zode's actor, its IP, perhaps reassigned by DHCP or CGNAT, is no longer
+  proposed. Until then a topology built meanwhile may still carry it: up to
+  the departure grace after a peer reports the link `down`, and up to the 4 h
+  startup cull for a Zode that left while the visa service was down. A dial
+  that reaches the IP's new holder is refused by the dialer's CN check, so a
+  peer is never linked to the wrong Zode (ZODE_LINKS.md, *Design decisions*,
+  "An observation is known while its Zode is registered").
 - **Policy is the only override**, for a NAT that does not keep a forwarded
   port for outbound traffic or a multi-homed server. A Zode-supplied address
   cross-checked against the observation was rejected (operator), and so was a
@@ -1041,11 +1045,9 @@ not read the RFCs as a description of current guarantees.
   `open` take policy's address first, then the observation, then the stored
   claim (`substrate_addr_for`). `connect` refuses any unknown parameter,
   including the old `substrate_addr`; `ph` has no option to set one. A stored
-  claim counts only while its node has a live VSS worker; gating it on the
-  worker rather than on registration lets a VSS-only outage during a policy
-  push flap a healthy direct link
-  ([zl-zipline#287](https://github.com/org-zpr/zl-zipline/issues/287),
-  deferred: availability only, not a check). The claim does not record its
+  claim counts only while its node is registered (has a stored node actor,
+  [zl-zipline#287](https://github.com/org-zpr/zl-zipline/issues/287); see
+  "No party can aim another's traffic" above for the window). The claim does not record its
   source, so a visa-service store kept across the upgrade may still hold a
   claim a pre-#264 Zode reported, until that Zode's next bootstrap request
   replaces it. Upgrading a visa service across #264 (on `zipline`, the
