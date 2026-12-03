@@ -100,8 +100,8 @@ pub enum HandoffError {
     /// A hand-off carries exactly [HANDOFF_VISA_COUNT] visas.
     #[error("the hand-off carries {0} visas, not {HANDOFF_VISA_COUNT}")]
     WrongCount(usize),
-    /// The visa ID is below `MIN_VISA_ID`, the range of a node's own
-    /// visas, which the visa service never issues.
+    /// The visa ID is below `MIN_VISA_ID`: the visa service never issues
+    /// one, so the visa did not come from it.
     #[error("visa {0} has a reserved ID")]
     ReservedId(VisaId),
     /// The two visas are not exactly one forward and one reverse VS-API
@@ -913,9 +913,8 @@ mod tests {
         );
     }
 
-    /// An ID in a node's own range (below `MIN_VISA_ID`) is refused: the
-    /// visa service never issues one, and a node's self-granted VS-API
-    /// visas live there.
+    /// An ID below `MIN_VISA_ID` is refused: the visa service never issues
+    /// one.
     #[test]
     fn test_check_refuses_a_reserved_id() {
         let mut low = reverse();

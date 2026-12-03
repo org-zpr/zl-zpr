@@ -4,6 +4,11 @@
 //!   VS-API session starts (`authenticate`, or `open` for a reconnect), and
 //! - its VSS visa, `vs:0 -> node:VSS` (J5b), issued on every `registerVss`.
 //!
+//! **Not the relay** (zl-zipline#279). The node the visa service docks on hosts it: its
+//! VS-API session and the visa service's VSS connection to it run over `lo` and never reach
+//! its dataplane. So it gets no core visas at all: no J5a, no J5b, no J9
+//! ([crate::visa_bootstrap::is_relay]).
+//!
 //! **Visas are immutable** (core tenet). Everything here issues *new* visas. A granted visa
 //! is never edited. A live stream moves onto a new visa for the same five-tuple by
 //! supersede-and-rebind (J11), which the nodes do.
@@ -232,13 +237,18 @@ pub(crate) async fn renew_core_visas(
 /// The core visas of `node` due for renewal at `now` (see [renew_core_visas]): for each of
 /// the VSAPI pair and the VSS visa on `vss_port`, the five-tuple and the ID of its newest
 /// visa still grantable to the node, if that one has reached [RENEW_AT]. Empty for a node
-/// with no VS-API session.
+/// with no VS-API session, and for the relay ([crate::visa_bootstrap::is_relay]): it gets no core visas,
+/// so any it still holds (a store from before zl-zipline#279) are left to expire.
 async fn due_renewals(
     asm: &Assembly,
     node: &IpAddr,
     vss_port: u16,
     now: SystemTime,
 ) -> Result<Vec<(VsapiFiveTuple, u64)>, ServiceError> {
+    if crate::visa_bootstrap::is_relay(asm, node) {
+        debug!(target: VISA, "node {node} hosts the visa service: no core-visa renewal");
+        return Ok(Vec::new());
+    }
     match asm.actor_mgr.get_actor_by_zpr_addr(node).await? {
         Some(actor) if actor.is_node() => {}
         _ => {
@@ -762,6 +772,90 @@ pub(crate) mod tests {
         assert!(reply[0].fwd_pep.is_none());
     }
 
+    /// The IDs of every live visa between `node` and the visa service (either direction):
+    /// its VSAPI and VSS core visas, and its bootstrap visas.
+    async fn visas_with_the_visa_service(asm: &Assembly, node: &IpAddr) -> Vec<u64> {
+        let vs = asm.config.get_vs_addr();
+        node_visas_where(asm, node, |vwm| {
+            let ft = &vwm.metadata.five_tuple;
+            (ft.source_addr == *node && ft.dest_addr == vs)
+                || (ft.source_addr == vs && ft.dest_addr == *node)
+        })
+        .await
+        .unwrap()
+        .iter()
+        .map(|vwm| vwm.visa.issuer_id)
+        .collect()
+    }
+
+    /// zl-zipline#279, J5a: the relay, the node the visa service docks on, reaches it over
+    /// `lo`, so a session start mints it no VSAPI pair. The Zode still gets its pair.
+    #[tokio::test]
+    async fn a_session_start_mints_no_vsapi_visas_for_the_relay() {
+        let (asm, relay, zode) = build_net().await;
+        assert!(crate::visa_bootstrap::is_relay(&asm, &relay));
+        assert!(!crate::visa_bootstrap::is_relay(&asm, &zode));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for node in [relay, zode] {
+                    let actor = asm
+                        .actor_mgr
+                        .get_actor_by_zpr_addr(&node)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    crate::vsapi_worker::start_session_core_visas(&asm, &actor).await;
+                }
+            })
+            .await;
+
+        assert!(
+            visas_with_the_visa_service(&asm, &relay).await.is_empty(),
+            "the relay holds no VS-API visas"
+        );
+        assert_eq!(
+            visas_with_the_visa_service(&asm, &zode).await.len(),
+            2,
+            "the Zode gets its VSAPI pair"
+        );
+    }
+
+    /// zl-zipline#279, J5b: the visa service dials the relay's VSS over `lo`, so the relay's
+    /// `registerVss` reply carries no visa and nothing is minted for it. The Zode's reply
+    /// still carries its VSS visa.
+    #[tokio::test]
+    async fn register_vss_mints_no_vss_visa_for_the_relay() {
+        let (asm, relay, zode) = build_net().await;
+
+        let reply = asm
+            .visa_mgr
+            .post_register_vss_visas_for_node(
+                asm.clone(),
+                &relay,
+                &std::net::SocketAddr::new(relay, VSS_PORT),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(reply.is_empty(), "the relay's reply carries no visa");
+        assert!(
+            visas_with_the_visa_service(&asm, &relay).await.is_empty(),
+            "the relay holds no VSS visa"
+        );
+
+        let reply = asm
+            .visa_mgr
+            .post_register_vss_visas_for_node(
+                asm.clone(),
+                &zode,
+                &std::net::SocketAddr::new(zode, VSS_PORT),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.len(), 1, "the Zode's reply carries its VSS visa");
+    }
+
     /// Issuance belongs to one VS-API session. A call made for a session that is no longer
     /// the node's current one mints nothing and revokes nothing.
     #[tokio::test]
@@ -891,11 +985,11 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// Issue the Zode its three core visas (J5a, J5b); returns them forward VSAPI, reverse
+    /// Issue `node` its three core visas (J5a, J5b); returns them forward VSAPI, reverse
     /// VSAPI, VSS.
-    async fn issue_all(asm: &Arc<Assembly>, zode: &IpAddr) -> [u64; 3] {
-        let [fwd, rev] = issue_vsapi_visas(asm, zode, None).await.unwrap();
-        let vss = issue_vss_visa(asm, zode, VSS_PORT, None).await.unwrap();
+    async fn issue_all(asm: &Arc<Assembly>, node: &IpAddr) -> [u64; 3] {
+        let [fwd, rev] = issue_vsapi_visas(asm, node, None).await.unwrap();
+        let vss = issue_vss_visa(asm, node, VSS_PORT, None).await.unwrap();
         [fwd, rev, vss]
     }
 
@@ -982,6 +1076,30 @@ pub(crate) mod tests {
             assert_eq!(old_now.expires, old.expires, "old visa untouched");
             assert!(not_revoked(&asm, old.issuer_id, &[relay, zode]).await);
         }
+    }
+
+    /// zl-zipline#279, J9: core visas the relay still holds from before it stopped getting
+    /// them (a store carried over an upgrade) are not renewed. The Zode's, in the same
+    /// state, are.
+    #[tokio::test]
+    async fn the_relays_leftover_core_visas_are_not_renewed() {
+        let (asm, relay, zode) = build_net().await;
+        let leftover = issue_all(&asm, &relay).await;
+        let zodes = issue_all(&asm, &zode).await;
+        let at = renew_point(&asm, &leftover)
+            .await
+            .max(renew_point(&asm, &zodes).await);
+
+        let renewed = renew_core_visas(&asm, &relay, VSS_PORT, at).await.unwrap();
+        assert!(renewed.is_empty(), "nothing renewed for the relay");
+        assert_eq!(
+            visas_with_the_visa_service(&asm, &relay).await.len(),
+            leftover.len(),
+            "nothing minted for the relay"
+        );
+
+        let renewed = renew_core_visas(&asm, &zode, VSS_PORT, at).await.unwrap();
+        assert_eq!(renewed.len(), 3, "the Zode's are renewed");
     }
 
     /// A node with no VS-API session gets nothing: its rejoin (J10) brings it back.

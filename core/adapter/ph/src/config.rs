@@ -87,9 +87,9 @@ pub const MAX_CHECK_REPLIES_PER_ATTEMPT: u8 = 3;
 
 pub const DEFAULT_VSS_PORT: u16 = 8183;
 
-/// Visa service minimum visa ID value. Values below this are reserved.
-/// More importantly, if code puts visas into the table with IDs below this, they will not be cleared
-/// out during normal operation.
+/// The visa service's lowest visa ID: it never issues one below this, so a
+/// visa with a lower ID did not come from it (the bootstrap hand-off refuses
+/// one, `bootstrap_handoff.rs`).
 pub const MIN_VISA_ID: u64 = 1000;
 
 /// If we loose the Cap'n Proto connection to the VS, or are unable to establish it in the first place,
