@@ -10255,7 +10255,9 @@ pub(crate) mod tests {
                     .await
             }
         });
-        parked.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the reauthorize must reach its policy re-run");
         race_gate::disarm(&addr);
         (task, resume)
     }
