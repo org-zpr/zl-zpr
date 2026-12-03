@@ -188,7 +188,7 @@ pub(crate) fn visa_detail(
     let _ = writeln!(text, "Key format: {key_format}");
     let expiry = expiry_as_utc(granted.expires).map_or_else(
         || "out of range".to_string(),
-        |utc| utc.to_rfc3339_opts(SecondsFormat::Secs, true),
+        |utc| utc.to_rfc3339_opts(SecondsFormat::Millis, true),
     );
     let _ = writeln!(text, "Expires: {expiry} ({})", expires_text(visa, now));
     let offset =
@@ -662,7 +662,7 @@ pub(crate) mod tests {
     fn detail_fields() {
         let mut granted = new_vsapi_visa_forward_only_from(
             42,
-            UNIX_EPOCH + Duration::from_secs(1_800_000_252),
+            UNIX_EPOCH + Duration::from_millis(1_800_000_252_900),
             Some(zb()),
             zc(),
         );
@@ -708,7 +708,7 @@ pub(crate) mod tests {
              Data cap: cap-1 (5000 bytes)\n\
              Data cap affinity address: 10.0.0.9\n\
              Key format: -\n\
-             Expires: 2027-01-15T08:04:12Z (in 252s)\n\
+             Expires: 2027-01-15T08:04:12.900Z (in 252s)\n\
              Visa service clock offset: -1500 ms\n\
              Streams: 2\n  \
              link 3 stream 17 -> link 4 stream 9\n  \
