@@ -811,13 +811,18 @@ async fn add_node_serialized(
     written
 }
 
-/// A VS-API session of `node` has just started (`authenticate`, or `open` for a
-/// reconnect), so its peers may now be able to make a link to it they could not before:
-/// a direct link is proposed only when both ends' addresses are known, and the node's
-/// address (policy's, or the relay's observation) has just become known, or changed
-/// (ZODE_LINKS.md rule 13b, zl-zipline#255). `cleared` are the other ends of the failed pairs the session start
-/// cleared under the topology guard (R13a: it counts as "something about the pair
-/// changed"; [TopologyMgr::clear_failed_pairs_for]).
+/// Something about `node`'s pairs has changed, so its peers may now be able to make a
+/// link to it they could not before. The two callers:
+/// - a VS-API session of `node` has just started (`authenticate`, or `open` for a
+///   reconnect): a direct link is proposed only when both ends' addresses are known,
+///   and the node's address (policy's, or the relay's observation) has just become
+///   known, or changed (ZODE_LINKS.md rule 13b, zl-zipline#255);
+/// - `node`'s VSS worker has just delivered its first topology
+///   (`vss_worker::send_topology`; zl-zipline#287, pd plan p89).
+///
+/// `cleared` are the other ends of the failed pairs the caller cleared under the
+/// topology guard (R13a: it counts as "something about the pair changed";
+/// [TopologyMgr::clear_failed_pairs_for]).
 ///
 /// Sends `setTopology` to every policy peer of `node` with a live VSS worker, and to
 /// every node in `cleared`. `node` itself gets its topology through its normal connect
@@ -828,7 +833,7 @@ async fn add_node_serialized(
 /// roll it back -- and never under the topology guard: the sends wait on node RPCs
 /// ([TopoOps] rules), so they run in a spawned task. A session that is rolled back must
 /// not have told its peers its address (visaservice#68 review).
-fn repropose_links_to_peers(asm: &Arc<Assembly>, node: &IpAddr, cleared: Vec<IpAddr>) {
+pub(crate) fn repropose_links_to_peers(asm: &Arc<Assembly>, node: &IpAddr, cleared: Vec<IpAddr>) {
     let asm = asm.clone();
     let node = *node;
     tokio::spawn(async move {
@@ -847,7 +852,7 @@ fn repropose_links_to_peers(asm: &Arc<Assembly>, node: &IpAddr, cleared: Vec<IpA
         if peers.is_empty() {
             return;
         }
-        info!(target: API, "node {node} started a VS-API session: proposing links to its peers {peers:?} again");
+        info!(target: API, "pairs of node {node} changed: proposing links to its peers {peers:?} again");
         crate::event_mgr::send_topology_to(&asm, &psnap, &peers).await;
     });
 }
@@ -891,8 +896,9 @@ fn schedule_link_repropose(asm: &Arc<Assembly>, ops: &TopoOps<'_>, reporter: IpA
 /// anew, and decides whether the send is still wanted. It is not if the pair has been
 /// marked failed meanwhile, the link is up again (a session start re-proposed it, say),
 /// or policy no longer declares it. After dropping the guard, both ends need a live VSS
-/// worker: an end without one is rejoining, and its session start proposes its links
-/// again. The send waits on node RPCs, so it never runs under the guard ([TopoOps]).
+/// worker: an end without one gets one again, and that worker's first topology sync
+/// proposes its links to its peers again (`vss_worker::send_topology`, zl-zipline#287).
+/// The send waits on node RPCs, so it never runs under the guard ([TopoOps]).
 async fn repropose_link_after_down(asm: Arc<Assembly>, a: IpAddr, b: IpAddr, delay: Duration) {
     tokio::time::sleep(delay).await;
     let ops = asm.topo_mgr.ops().await;
@@ -2074,21 +2080,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 config::VSS_START_DELAY,
             )
         };
-        let started = match start_result {
-            Ok(_) => true,
-            Err(e) => {
-                warn!(target: API, "failed to start VSS worker for node {:?}: {}", self.node.get_cn(), e);
-                false
-            }
-        };
         drop(ops);
-
-        // A node with no policy address is known by the relay's observation only while
-        // it has a live VSS worker (`vss_worker::known_substrate_addr`), so the topology
-        // its session start sent its peers could not name it. Its worker is live now:
-        // propose its links to its peers again (zl-zipline#264).
-        if started {
-            repropose_links_to_peers(&self.asm, node_zpr_addr, Vec::new());
+        if let Err(e) = start_result {
+            warn!(target: API, "failed to start VSS worker for node {:?}: {}", self.node.get_cn(), e);
         }
 
         Ok(())
@@ -2782,9 +2776,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                         info!(
                             "found no VSS worker running for node {node_cn} @ {node_addr} - started one"
                         );
-                        // As after `registerVss`: a live worker makes an observed address
-                        // known again (zl-zipline#264).
-                        repropose_links_to_peers(&self.asm, &node_addr, Vec::new());
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -6051,12 +6042,11 @@ mod tests {
         /// A relay and a Zode with a direct link and no policy address at either end;
         /// the relay observed the Zode at the returned address, and the Zode's session
         /// has started (it has no VSS worker yet, as on a join). Returns the assembly,
-        /// the relay's captured VSS queue (drained of the session start's topology), the
-        /// Zode's VS-API handle and the observed address.
+        /// the relay's captured VSS queue (holding what the session start sent it) and
+        /// the observed address.
         async fn unaddressed_zode_session() -> (
             Arc<Assembly>,
             tokio::sync::mpsc::Receiver<crate::vss::VssCmd>,
-            vsapi::v_s_handle::Client,
             SocketAddr,
         ) {
             use crate::core_visas::tests::{RELAY, VSS_PORT, ZODE, build_net_with_policy};
@@ -6071,19 +6061,11 @@ mod tests {
                 &[("vsapi", config::VSAPI_PORT), ("vss", VSS_PORT)],
             ))
             .await;
-            let mut relay_vss = capture_vss(&asm, RELAY);
+            let relay_vss = capture_vss(&asm, RELAY);
             let observed = SocketAddr::new("192.0.2.20".parse().unwrap(), R13A_PORT);
             asm.observed_substrate.insert(zode, observed);
             reopen(&asm, ZODE, "zode").await;
-            let _ = tokio::time::timeout(Duration::from_secs(1), relay_vss.recv()).await;
-            let node = asm
-                .actor_mgr
-                .get_actor_by_zpr_addr(&zode)
-                .await
-                .unwrap()
-                .unwrap();
-            let handle = capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node));
-            (asm, relay_vss, handle, observed)
+            (asm, relay_vss, observed)
         }
 
         /// The links of the next topology `relay_vss` receives within a second, as
@@ -6113,36 +6095,19 @@ mod tests {
                 .unwrap()
         }
 
-        /// netns zode-link-test and hosted review (Copilot): a node with no policy
-        /// address is known only by its observation, and only while it has a live VSS
-        /// worker, so the topology its session start sends its peers cannot name it yet.
-        /// Its `registerVss` starts the worker, so it proposes the link to its peers
-        /// again, now at the observed address.
+        /// zl-zipline#287 (netns zode-link-test): a node with no policy address is known
+        /// by the relay's observation while it is registered, whether or not it has a VSS
+        /// worker yet. So the topology its session start sends the relay already names
+        /// the link to it at the observed address.
         #[tokio::test]
-        async fn register_vss_re_proposes_the_link_at_the_observed_address() {
+        async fn the_session_start_proposes_the_link_at_the_observed_address() {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let (asm, mut relay_vss, handle, observed) = unaddressed_zode_session().await;
-                    let zode: IpAddr = crate::core_visas::tests::ZODE.parse().unwrap();
-                    let mut req = handle.register_vss_request();
-                    {
-                        let mut sa = req.get().init_addr();
-                        zode.write_to(&mut sa.reborrow().init_addr());
-                        sa.set_port(crate::core_visas::tests::VSS_PORT);
-                    }
-                    let resp = req.send().promise.await.unwrap();
-                    assert!(
-                        matches!(
-                            resp.get().unwrap().get_res().unwrap().which().unwrap(),
-                            vsapi::result::Which::Ok(_)
-                        ),
-                        "registerVss succeeds"
-                    );
-
+                    let (asm, mut relay_vss, observed) = unaddressed_zode_session().await;
                     let links = next_relay_links(
                         &asm,
                         &mut relay_vss,
-                        "the Zode's registerVss sends the relay topology again",
+                        "the Zode's session start sends the relay topology",
                     )
                     .await;
                     assert_eq!(links.len(), 1, "{links:?}");
@@ -6431,33 +6396,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(crate::connection_control::substrate_claim(&stored), None);
-        }
-
-        /// Local review (Codex): a `ping` that restarts a Zode's missing VSS worker makes
-        /// its observed address known again, so it proposes its links to its peers again
-        /// too, as `registerVss` does.
-        #[tokio::test]
-        async fn a_ping_that_restarts_the_vss_worker_re_proposes_the_link() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, mut relay_vss, handle, _) = unaddressed_zode_session().await;
-                    let zode: IpAddr = crate::core_visas::tests::ZODE.parse().unwrap();
-                    let vss = SocketAddr::new(zode, crate::core_visas::tests::VSS_PORT);
-                    asm.actor_mgr.set_node_vss(&zode, &vss).await.unwrap();
-
-                    handle.ping_request().send().promise.await.unwrap();
-
-                    // Only that the relay is told: the restarted worker is a real one with
-                    // no VSS listener behind it, so it may exit at any moment, and with it
-                    // the address (the registerVss test checks the address).
-                    next_relay_links(
-                        &asm,
-                        &mut relay_vss,
-                        "the ping that restarted the worker sends the relay topology again",
-                    )
-                    .await;
-                })
-                .await;
         }
 
         /// A peer whose VSS worker has exited is skipped; the other peers are still told.
