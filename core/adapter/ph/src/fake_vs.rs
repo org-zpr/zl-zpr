@@ -71,6 +71,8 @@ pub struct FakeVsState {
     /// How long `reauthorize` takes to answer, after recording the
     /// request; immediate when unset.
     pub reauth_delay: Option<Duration>,
+    /// The `retryIn` seconds a refused `reauthorize` carries (zl-zipline#247).
+    pub reauth_retry_in: u32,
 }
 
 struct FakeVs {
@@ -241,16 +243,17 @@ impl vsapi2::v_s_handle::Server for FakeVsHandle {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        let (refusal, lifetime) = {
+        let (refusal, lifetime, retry_in) = {
             let mut st = self.state.borrow_mut();
             (
                 st.reauth_errors.pop_front(),
                 st.auth_lifetime.unwrap_or(DEFAULT_AUTH_LIFETIME),
+                st.reauth_retry_in,
             )
         };
         if let Some(code) = refusal {
             let mut err = results.get().init_resp().init_error();
-            ApiResponseError::new_code_msg(code, "fake reauthorize refusal").write_to(&mut err);
+            ApiResponseError::new(code, "fake reauthorize refusal", retry_in).write_to(&mut err);
             return Ok(());
         }
         let auth_expires = (SystemTime::now() + lifetime)

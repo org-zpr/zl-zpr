@@ -58,6 +58,13 @@ const MIN_RENEWAL_SPACING: Duration = Duration::from_secs(1);
 /// (zl-zipline#247) -- before it falls back to K2, which drops the user.
 const POLICY_RENEWAL_RETRIES: u32 = 3;
 
+/// The most a policy re-authentication waits in total across those retries.
+/// A retry whose wait would go past it is not taken: K2 follows at once, so
+/// it still lands well before the visa service's re-authentication deadline
+/// (300 s by default) even when the refusal asks for a long wait, e.g. while
+/// an identity provider's keys are unavailable (zl-zipline#247).
+const POLICY_RENEWAL_RETRY_WINDOW: Duration = Duration::from_secs(10);
+
 /// Where a Zode's own login stands.
 #[derive(Clone, Debug)]
 pub enum LoginState {
@@ -880,7 +887,8 @@ pub fn session_replaced(asm: &Arc<Assembly>) {
 /// fall back to K2 ([crate::vss_worker::spawn_self_reauth]), which replaces
 /// the session ([session_replaced]). A renewal refused as
 /// `temporarilyUnavailable` is retried first, up to [POLICY_RENEWAL_RETRIES]
-/// times and only while the same login is current (zl-zipline#247). Returns
+/// times within [POLICY_RENEWAL_RETRY_WINDOW], and only while the same login
+/// is current (zl-zipline#247). Returns
 /// false, doing nothing, when nobody is logged in.
 pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
     use std::sync::atomic::Ordering;
@@ -894,15 +902,18 @@ pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
         // elsewhere meanwhile (the timer, another policy request) answers it.
         let asked = SystemTime::now();
         let mut retries = 0;
+        let mut waited = Duration::ZERO;
         let outcome = loop {
             match renew(&asm, generation, asked).await {
                 Err(RenewFailure {
                     retry_in: Some(wait),
                     ..
                 }) if retries < POLICY_RENEWAL_RETRIES
+                    && waited + wait <= POLICY_RENEWAL_RETRY_WINDOW
                     && asm.zode_login.current(generation).is_some() =>
                 {
                     retries += 1;
+                    waited += wait;
                     info!(target: RPC, "Zode login: the policy renewal was refused for now; retrying in {}s", wait.as_secs());
                     tokio::time::sleep(wait).await;
                 }
@@ -1563,6 +1574,41 @@ pub(crate) mod tests {
                 assert_eq!(fake.borrow().reauths.len(), 2, "the retry sends nothing");
                 assert_eq!(fake.borrow().connects.len(), 1, "no re-authentication");
                 assert!(asm.zode_login.is_logged_in());
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a refused policy renewal is not
+    /// retried when the visa service asks for a long wait (e.g. an identity
+    /// provider's keys are unavailable): the K2 re-authentication must still
+    /// land before the visa service's re-authentication deadline, so it
+    /// follows at once, as before the retries.
+    #[tokio::test]
+    async fn policy_reauth_does_not_wait_long_before_k2() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_retry_in = 3600;
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().connects.len() == 2).await,
+                    "K2 without waiting out the long retry"
+                );
+                let first_login = reauth_shapes(&fake)
+                    .into_iter()
+                    .filter(|shape| *shape == with_user("vs-nonce-1"))
+                    .count();
+                assert_eq!(first_login, 2, "the login and the renewal, no retry");
             })
             .await;
     }
