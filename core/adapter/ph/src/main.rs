@@ -424,11 +424,8 @@ fn main() -> ExitCode {
         // One estimate of the visa service's clock per process: the one the
         // VS-API connection samples (zl-zipline#281).
         vs_clock: vsconn.handle().vs_clock(),
-        // J1 (zl-zipline#252): a joiner starts with no visas at all.
-        visa_table: std::sync::RwLock::new(visa_table::VisaTable::initial_for_node(
-            &node_zpr_addr,
-            config.initial_link.is_some(),
-        )),
+        // J1 (zl-zipline#252, zl-zipline#279): every node starts with no visas at all.
+        visa_table: std::sync::RwLock::new(visa_table::VisaTable::new()),
         topology: Default::default(),
         zode_links: Default::default(),
         zode_login: Default::default(),

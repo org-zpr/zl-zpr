@@ -1042,6 +1042,10 @@ const CORE_VISA_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// J5a: a VS-API session for `node` has just started (`authenticate`, or `open` for a
 /// reconnect), so issue the node its own VSAPI pair ([crate::core_visas::issue_vsapi_visas]).
 ///
+/// The relay, the node the visa service docks on, gets none: its session runs over `lo`
+/// ([crate::visa_bootstrap::is_relay], zl-zipline#279). `authenticate` records that
+/// docking node before it calls this, so the relay's first session is recognised too.
+///
 /// The first try runs inline. On a first join it usually fails: the joiner has not yet
 /// reported its link to the relay, so the link is not routable (R14) and the pair has no
 /// route. So a failure is retried every [CORE_VISA_RETRY_INTERVAL], in the background, until
@@ -1049,10 +1053,14 @@ const CORE_VISA_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// stale session), or [crate::visa_bootstrap::BOOTSTRAP_VISA_LIFETIME] has passed. By then
 /// the bootstrap pair has expired, the session breaks, and the node rejoins (J10), which
 /// starts a new session and tries again.
-async fn start_session_core_visas(asm: &Arc<Assembly>, node_actor: &Actor) {
+pub(crate) async fn start_session_core_visas(asm: &Arc<Assembly>, node_actor: &Actor) {
     let Some(node) = node_actor.get_zpr_addr().copied() else {
         return; // every authenticated node has one; nothing to issue for without it
     };
+    if crate::visa_bootstrap::is_relay(asm, &node) {
+        info!(target: API, "node {node} hosts the visa service: its VS-API session runs over lo, so no VSAPI visas (J5a)");
+        return;
+    }
     let session = node_actor
         .get_attribute(key::SESSION)
         .and_then(|a| a.get_single_value().ok().map(str::to_string));

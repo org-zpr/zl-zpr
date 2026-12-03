@@ -110,7 +110,7 @@ to a dock covers every tether on it.
 | Name | Type | Notes |
 |---|---|---|
 | **Stream ID** | `u32` | The generic name. Called a **Visa ID** on a link, a **Tether ID** on a docking session. Sole basis of forwarding. |
-| Visa ID (control plane) | `u64` | The visa service's name for a visa. Distinct from the on-wire Stream ID. `MIN_VISA_ID = 1000`. |
+| Visa ID (control plane) | `u64` | The visa service's name for a visa. Distinct from the on-wire Stream ID. The visa service issues none below `MIN_VISA_ID = 1000`. |
 | **Link ID** | `u32` | Local handle for a link or docking session. `0` = unknown, `1` = local actor, `2` = the dock. |
 | **ZPI** | `u8` | ZPR Parameter Index — selects SA and configuration. |
 | **A2A SAID** | `u8` | Selects the adapter-to-adapter SA within a flow. |
@@ -422,8 +422,8 @@ joiner's two VS-API visas and hands them over in this message
      initial-link CN,
   4. the joiner has no VS-API session yet,
   5. it holds exactly two visas,
-  6. neither visa has an ID below `MIN_VISA_ID` (the range of a node's own
-     visas, which the visa service never issues),
+  6. neither visa has an ID below `MIN_VISA_ID` (the visa service never
+     issues one),
   7. the visas are exactly one forward visa (full, TCP, from the joiner's own
      address, any port, to the visa service's VSAPI port, with a forwarding
      PEP whose next hop is set and is not the joiner) and one reverse visa

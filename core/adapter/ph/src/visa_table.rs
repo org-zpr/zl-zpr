@@ -10,21 +10,14 @@ use crate::tc;
 use chrono::{DateTime, Utc};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
-use std::net::{IpAddr, Ipv6Addr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::net::IpAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zpr::addrs::{VISA_SERVICE_ADDR, VISA_SERVICE_PORT};
 use zpr::five_tuple_lookup_table::FiveTupleLookupTable;
 use zpr::vsapi_types;
-use zpr::vsapi_types::{HasFiveTuple, VsapiFiveTuple};
+use zpr::vsapi_types::{HasFiveTuple, VsapiFiveTuple, vsapi_ip_number};
 use zpr_utils::net_defs::IpAddress;
-
-// TODO: Figure out correct value for this visa expiration
-const VS_VISAS_DURATION: Duration = Duration::from_secs(60 * 60 * 24); // 24 hours
-
-// TODO: This is a placeholder.  We need this in the visa struct but at the time when
-// we are creating these we don't have access to a valid configuration ID.
-const VS_VISAS_CONFIG_ID: i64 = 100;
 
 #[derive(Debug, Error)]
 pub enum VisaTableError {
@@ -309,6 +302,10 @@ impl From<&VsapiFiveTuple> for FlowKey {
 }
 
 impl VisaTable {
+    /// An empty visa table. Every node starts with one (ZODE_LINKS.md J1):
+    /// a joiner's VS-API visas come from its relay's hand-off, and the
+    /// relay needs none, as it reaches the visa service over `lo`
+    /// (zl-zipline#279).
     pub fn new() -> Self {
         Self {
             table: HashMap::new(),
@@ -323,101 +320,27 @@ impl VisaTable {
         }
     }
 
-    /// The visa table a node starts with (ZODE_LINKS.md J1, zl-zipline#252).
-    /// A Zode with an initial link starts empty: its VS-API visas come from
-    /// its relay's hand-off ([crate::bootstrap_handoff]). A Zode without
-    /// one (the relay, which hosts the visa service) grants itself the
-    /// VS-API pair ([VisaTable::new_with_vs_visas]): its first
-    /// authentication runs over it.
-    ///
-    /// On a relay that hosts the visa service on its own TUN (zl-zipline#229),
-    /// the VS-API session runs over `lo` and never reaches `ph`, so this pair,
-    /// and the J5a and J9 visas that supersede it, match no packet. They are
-    /// kept on purpose (gate g117 q5): harmless, and the J10 relay path stays
-    /// as it is. Removing them waits for #234, which retires adapters.
-    pub fn initial_for_node(node_addr: &IpAddr, has_initial_link: bool) -> Self {
-        if has_initial_link {
-            Self::new()
-        } else {
-            Self::new_with_vs_visas(node_addr)
-        }
-    }
-
-    /// Create a table holding this node's self-granted VS-API pair
-    /// ([self_granted_vs_visas]).
-    pub fn new_with_vs_visas(node_addr: &IpAddr) -> Self {
-        let mut visa_table = Self::new();
-        for visa in self_granted_vs_visas(node_addr) {
-            visa_table
-                .insert_visa(visa)
-                .expect("a self-granted VS-API visa is well formed");
-        }
-        visa_table
-    }
-
-    /// Grant this node its VS-API pair ([self_granted_vs_visas]) afresh.
-    /// The relay calls this when its VS-API session is lost, its equivalent
-    /// of J10 (zl-zipline#252, gate question 7). Every visa held for its
-    /// VS-API flows (the pair itself, and the J5a visas that superseded it)
-    /// belonged to the lost session and is revoked first, even one with a
-    /// live binding: the dock link to the visa service stays up, so that
-    /// binding would otherwise keep a dead session's visa current, and its
-    /// expiry would leave the flow with no visa (removal never promotes an
-    /// older visa). The fresh pair is then the only visa for those flows.
-    /// Returns the bindings the revocation removed; the caller handles them
-    /// after it releases the visa-table lock (zipline#9).
-    pub fn regrant_vs_visas(
-        &mut self,
-        peer_table: &peer_table::PeerTable,
-        node_addr: &IpAddr,
-    ) -> Vec<StreamBinding> {
-        let withdrawn = self.revoke_by_vs_api_flow(peer_table, node_addr, true);
-        for visa in self_granted_vs_visas(node_addr) {
-            self.insert_visa(visa)
-                .expect("a self-granted VS-API visa is well formed");
-        }
-        withdrawn
-    }
-
     /// R16 (zl-zipline#252): this node is about to connect to the visa
     /// service as `reset`, declaring that it holds no state. Revoke every
-    /// visa except those for its own VS-API flows, which carry the reset
-    /// itself: nothing the visa service granted it earlier may stay usable
-    /// here once the service no longer counts it as installed. Returns the
-    /// removed bindings; the caller handles them after it releases the
-    /// visa-table lock (zipline#9).
+    /// visa except those for its own VS-API flows ([vs_api_flow_keys]),
+    /// which carry the reset itself: nothing the visa service granted it
+    /// earlier may stay usable here once the service no longer counts it
+    /// as installed. Returns the removed bindings; the caller handles them
+    /// after it releases the visa-table lock (zipline#9).
     pub fn retain_vs_api_visas(
         &mut self,
         peer_table: &peer_table::PeerTable,
         node_addr: &IpAddr,
     ) -> Vec<StreamBinding> {
-        self.revoke_by_vs_api_flow(peer_table, node_addr, false)
-    }
-
-    /// Revoke every held visa whose dock-PEP five-tuple is one of the VS-API
-    /// flows of the node at `node_addr` (`vs_api` true), or every visa whose
-    /// five-tuple is not (`vs_api` false). The VS-API flows are those of
-    /// [self_granted_vs_visas]; the bootstrap and J5a visas share them.
-    /// Returns the removed bindings.
-    fn revoke_by_vs_api_flow(
-        &mut self,
-        peer_table: &peer_table::PeerTable,
-        node_addr: &IpAddr,
-        vs_api: bool,
-    ) -> Vec<StreamBinding> {
-        let vs_api_flows: Vec<FlowKey> = self_granted_vs_visas(node_addr)
-            .into_iter()
-            .filter_map(|visa| Visa::new(visa).ok()?.ftuple.as_ref().map(FlowKey::from))
-            .collect();
+        let vs_api_flows = vs_api_flow_keys(node_addr);
         let doomed: Vec<VisaId> = self
             .table
             .keys()
             .copied()
             .filter(|id| {
-                let is_vs_api = self
+                !self
                     .flow_key(*id)
-                    .is_some_and(|key| vs_api_flows.contains(&key));
-                is_vs_api == vs_api
+                    .is_some_and(|key| vs_api_flows.contains(&key))
             })
             .collect();
         let mut withdrawn = Vec::new();
@@ -918,10 +841,9 @@ impl VisaTable {
             .is_some_and(|entry| entry.expiration <= now_utc)
         {
             let timeout_entry = self.timeout_queue.pop().unwrap();
-            // An entry is stale if its visa was revoked, or revoked and an
-            // ID of this node's own range granted again with a new lifetime
-            // ([VisaTable::regrant_vs_visas]): only the held visa's own
-            // expiry removes it.
+            // An entry is stale if its visa was revoked, or revoked and
+            // installed again with an entry of its own: only the held
+            // visa's own expiry removes it.
             let held_expiry = self
                 .table
                 .get(&timeout_entry.id)
@@ -982,9 +904,6 @@ impl VisaTable {
     /// under the table's write lock, and the send path takes the peer's
     /// `zdpr_send` mutex, which must never nest under it (zipline#9).
     ///
-    /// Visas with IDs below `MIN_VISA_ID` (this node's own visas to and from
-    /// the visa service) are not affected.
-    ///
     /// The whole visa is revoked even if it has bindings on other links: a
     /// partly cleaned visa could forward traffic over a stale route.
     pub fn revoke_for_link(
@@ -992,11 +911,7 @@ impl VisaTable {
         link_id: LinkId,
         peer_table: &peer_table::PeerTable,
     ) -> Vec<StreamBinding> {
-        let to_revoke: Vec<VisaId> = self
-            .visas_bound_over(link_id)
-            .into_iter()
-            .filter(|visa_id| *visa_id >= config::MIN_VISA_ID)
-            .collect();
+        let to_revoke = self.visas_bound_over(link_id);
         let mut withdrawn = Vec::new();
         if !to_revoke.is_empty() {
             info!(target: VISA_MGMT, "ejecting {} visa(s) for removed link {link_id}", to_revoke.len());
@@ -1103,85 +1018,24 @@ impl VisaTable {
     }
 }
 
-/// The two visas that let a node reach a visa service docked on itself,
-/// IDs 1 and 2 (below `MIN_VISA_ID`, which the visa service never issues),
-/// valid for `VS_VISAS_DURATION`:
-///  1) NODEADDR/any-port -> VISA_SERVICE/VS_PORT
-///  2) VISA_SERVICE/VS_PORT -> NODEADDR/any-port (TODO: not great, really needs to check this is non-syn)
-fn self_granted_vs_visas(node_addr: &IpAddr) -> [vsapi_types::Visa; 2] {
-    // Node ZPR address must be IPv6, right?
-    let node_zpr_addr = match node_addr {
-        IpAddr::V4(addr) => addr.to_ipv6_mapped(),
-        IpAddr::V6(addr) => *addr,
+/// The two VS-API flows of the node at `node_addr`, as the dock-PEP
+/// five-tuples of the visas that carry them (its bootstrap and J5a visas):
+/// its requests `node:any -> vs:VSAPI`, then the visa service's replies
+/// `vs:VSAPI -> node:any`. The node's port is the wildcard: it is the
+/// client.
+fn vs_api_flow_keys(node_addr: &IpAddr) -> [FlowKey; 2] {
+    let flow = |source_addr, source_port, dest_addr, dest_port| FlowKey {
+        l3_type: L3Type::new_from_addr(&source_addr),
+        source_addr,
+        dest_addr,
+        l4_protocol: vsapi_ip_number::TCP,
+        source_port,
+        dest_port,
     };
-
-    // TODO: This is crazy since VS is always IPv6
-    let vs_zpr_addr = match VISA_SERVICE_ADDR {
-        IpAddr::V4(addr) => addr.to_ipv6_mapped(),
-        IpAddr::V6(addr) => addr,
-    };
-
-    let expires_ms = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + VS_VISAS_DURATION)
-        .as_millis() as i64;
-
-    let node2vs = make_tcp_visa(
-        1,
-        &node_zpr_addr,
-        0,
-        &vs_zpr_addr,
-        VISA_SERVICE_PORT,
-        VS_VISAS_CONFIG_ID,
-        expires_ms,
-    );
-    let vs2node = make_tcp_visa(
-        2,
-        &vs_zpr_addr,
-        VISA_SERVICE_PORT,
-        &node_zpr_addr,
-        0,
-        VS_VISAS_CONFIG_ID,
-        expires_ms,
-    );
-
-    [node2vs, vs2node]
-}
-
-fn make_tcp_visa(
-    visa_id: u64,
-    source: &Ipv6Addr,
-    source_port: u16,
-    dest: &Ipv6Addr,
-    dest_port: u16,
-    configuration: i64,
-    expiration_ms: i64,
-) -> vsapi_types::Visa {
-    let tcp_pepargs = vsapi_types::TcpUdpPep {
-        source_port: source_port,
-        dest_port: dest_port,
-        endpoint: vsapi_types::EndpointT::Any,
-    };
-    let dur = Duration::from_millis(expiration_ms as u64);
-
-    let dock_pep = vsapi_types::DockPep {
-        source_addr: (*source).into(),
-        dest_addr: (*dest).into(),
-        session_key: vsapi_types::KeySet::default(),
-        pep: vsapi_types::DockPepType::TCP(tcp_pepargs),
-    };
-
-    vsapi_types::Visa {
-        issuer_id: visa_id,
-        config: configuration,
-        expires: UNIX_EPOCH + dur,
-        visa_type: vsapi_types::VisaType::Full,
-        dock_pep: Some(dock_pep),
-        fwd_pep: None,
-        cons: None,
-        // A node's own visas to and from the visa service are installed
-        // locally and never arrive by StreamIdRequest, so they have no
-        // previous hop (zl-zipline#245).
-        prev_hop: None,
-    }
+    [
+        flow(*node_addr, 0, VISA_SERVICE_ADDR, VISA_SERVICE_PORT),
+        flow(VISA_SERVICE_ADDR, VISA_SERVICE_PORT, *node_addr, 0),
+    ]
 }
 
 /// `expires` as a chrono timestamp, or `None` if chrono cannot represent it
@@ -1200,11 +1054,50 @@ pub mod tests {
     use crate::forwarding_tables::{PftPep, unix_ms};
     use crate::link_state::LinkType;
     use crate::peer_table::test::create_dummy_peer_state;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
+    use std::time::Duration;
     use zpr::packet_info::{L3Type, SubstrateAddr};
     use zpr_utils::net_defs;
     use zpr_utils::net_defs::ip_number;
+
+    /// A full TCP visa `visa_id` for `source:source_port -> dest:dest_port`
+    /// (0 is the wildcard port), with no forwarding PEP and no previous hop,
+    /// expiring at `expiration_ms` after the Unix epoch.
+    fn make_tcp_visa(
+        visa_id: u64,
+        source: &Ipv6Addr,
+        source_port: u16,
+        dest: &Ipv6Addr,
+        dest_port: u16,
+        configuration: i64,
+        expiration_ms: i64,
+    ) -> vsapi_types::Visa {
+        let tcp_pepargs = vsapi_types::TcpUdpPep {
+            source_port,
+            dest_port,
+            endpoint: vsapi_types::EndpointT::Any,
+        };
+        let dur = Duration::from_millis(expiration_ms as u64);
+
+        let dock_pep = vsapi_types::DockPep {
+            source_addr: (*source).into(),
+            dest_addr: (*dest).into(),
+            session_key: vsapi_types::KeySet::default(),
+            pep: vsapi_types::DockPepType::TCP(tcp_pepargs),
+        };
+
+        vsapi_types::Visa {
+            issuer_id: visa_id,
+            config: configuration,
+            expires: UNIX_EPOCH + dur,
+            visa_type: vsapi_types::VisaType::Full,
+            dock_pep: Some(dock_pep),
+            fwd_pep: None,
+            cons: None,
+            prev_hop: None,
+        }
+    }
 
     /// A visa expiry that will not arrive during a test run.  Deliberately
     /// not `DateTime::<Utc>::MAX_UTC`: Windows `SystemTime` (a FILETIME) cannot
@@ -1975,59 +1868,6 @@ pub mod tests {
         );
     }
 
-    /// J1 (zl-zipline#252): a Zode with an initial link starts with an
-    /// empty visa table; its VS-API visas come from its relay's hand-off.
-    /// A Zode without one (the relay, which hosts the visa service) grants
-    /// itself the VS-API pair, which its first authentication runs over.
-    #[test]
-    fn test_initial_visa_table_is_empty_only_for_a_joiner() {
-        let addr: IpAddr = "fd5a:5052::b".parse().unwrap();
-        assert!(VisaTable::initial_for_node(&addr, true).table.is_empty());
-        let relay = VisaTable::initial_for_node(&addr, false);
-        assert!(relay.contains(1) && relay.contains(2));
-        assert_eq!(relay.table.len(), 2);
-    }
-
-    /// The relay's equivalent of J10 (zl-zipline#252, gate question 7):
-    /// when its VS-API session is lost, it grants itself the VS-API pair
-    /// again, so it can reach its visa service even after the visas that
-    /// superseded the pair (J5a) were revoked: removal never promotes an
-    /// older visa, so without this nothing would match the flow.
-    #[test]
-    fn test_regranting_the_vs_visas_restores_the_vs_api_flow() {
-        let addr: IpAddr = "fd5a:5052::2".parse().unwrap();
-        let peer_table = crate::peer_table::PeerTable::new();
-        let mut visa_table = VisaTable::new_with_vs_visas(&addr);
-        let mut j5a = visa_table.get(1).unwrap().visa().clone();
-        j5a.issuer_id = 5000;
-        visa_table.insert_visa(j5a).unwrap();
-        visa_table.revoke(&peer_table, 5000).unwrap();
-        // A VS-API packet from the relay, from some client port.
-        let packet = crate::defs::FiveTuple {
-            src_address: IpAddress::new_from_std(&addr),
-            dst_address: IpAddress::new_from_std(&VISA_SERVICE_ADDR),
-            l3_type: zpr::packet_info::L3Type::Ipv6,
-            l4_protocol: net_defs::ip_number::TCP,
-            src_port: 40000,
-            dst_port: VISA_SERVICE_PORT,
-        };
-        assert_eq!(
-            visa_table
-                .match_traffic(&asm_less_peer_table(), &packet, SystemTime::now())
-                .0,
-            None
-        );
-
-        visa_table.regrant_vs_visas(&peer_table, &addr);
-        assert_eq!(
-            visa_table
-                .match_traffic(&asm_less_peer_table(), &packet, SystemTime::now())
-                .0,
-            Some(1)
-        );
-        assert!(visa_table.contains(2));
-    }
-
     /// A VS-API packet from the node at `addr` to the visa service.
     fn vs_api_packet(addr: &IpAddr) -> crate::defs::FiveTuple {
         crate::defs::FiveTuple {
@@ -2040,43 +1880,6 @@ pub mod tests {
         }
     }
 
-    /// Hosted review (Copilot): the session is lost while the J5a visa
-    /// that superseded the pair still has a live binding (the dock link to
-    /// the visa service stays up). The regrant must still make the pair
-    /// current: the dead session's J5a visas are revoked, so their expiry
-    /// cannot leave the flow with no visa at all.
-    #[test]
-    fn test_regranting_drops_a_bound_j5a_visa() {
-        let addr: IpAddr = "fd5a:5052::2".parse().unwrap();
-        let peer_table = crate::peer_table::PeerTable::new();
-        let mut visa_table = VisaTable::new_with_vs_visas(&addr);
-        visa_table
-            .bind(1, binding_on(4, 7), SystemTime::now())
-            .unwrap();
-        let mut j5a = visa_table.get(1).unwrap().visa().clone();
-        j5a.issuer_id = 5000;
-        visa_table.insert_visa(j5a).unwrap();
-        visa_table
-            .bind(5000, binding_on(4, 8), SystemTime::now())
-            .unwrap();
-
-        visa_table.regrant_vs_visas(&peer_table, &addr);
-        assert!(
-            !visa_table.contains(5000),
-            "the old session's J5a visa is gone"
-        );
-        assert_eq!(
-            visa_table
-                .match_traffic(
-                    &asm_less_peer_table(),
-                    &vs_api_packet(&addr),
-                    SystemTime::now()
-                )
-                .0,
-            Some(1)
-        );
-    }
-
     /// Hosted review (Codex): before connecting as `reset` (R16), a node
     /// keeps only the visas for its own VS-API flows, which carry the
     /// reset; every other visa the visa service granted before is revoked.
@@ -2085,9 +1888,17 @@ pub mod tests {
         let addr: IpAddr = "fd5a:5052::3".parse().unwrap();
         let peer_table = crate::peer_table::PeerTable::new();
         let mut visa_table = VisaTable::new();
-        let [forward, reverse] = self_granted_vs_visas(&addr);
-        for (mut visa, id) in [(forward, 1500), (reverse, 1501)] {
-            visa.issuer_id = id;
+        let IpAddr::V6(node) = addr else {
+            unreachable!("a ZPR address")
+        };
+        let IpAddr::V6(vs) = VISA_SERVICE_ADDR else {
+            unreachable!("a ZPR address")
+        };
+        let expires_ms = unix_ms(never_expires()) as i64;
+        for visa in [
+            make_tcp_visa(1500, &node, 0, &vs, VISA_SERVICE_PORT, 100, expires_ms),
+            make_tcp_visa(1501, &vs, VISA_SERVICE_PORT, &node, 0, 100, expires_ms),
+        ] {
             visa_table.insert_visa(visa).unwrap();
         }
         insert_full_visa(&mut visa_table, 5200);
@@ -2119,23 +1930,6 @@ pub mod tests {
                 .0,
             Some(1500)
         );
-    }
-
-    /// Local Codex review: a regranted ID keeps its new lifetime. The
-    /// expiry entry of the copy it replaced is stale, and handling it must
-    /// not revoke the new grant.
-    #[test]
-    fn test_a_regranted_vs_visa_outlives_its_predecessors_expiry() {
-        let addr: IpAddr = "fd5a:5052::2".parse().unwrap();
-        let peer_table = crate::peer_table::PeerTable::new();
-        let mut visa_table = VisaTable::new();
-        for mut visa in self_granted_vs_visas(&addr) {
-            visa.expires = ALREADY_EXPIRED + Duration::from_secs(1);
-            visa_table.insert_visa(visa).unwrap();
-        }
-        visa_table.regrant_vs_visas(&peer_table, &addr);
-        visa_table.handle_expirations(&peer_table, SystemTime::now());
-        assert!(visa_table.contains(1) && visa_table.contains(2));
     }
 
     /// A visa whose expiry chrono cannot represent (a visa service bug, or

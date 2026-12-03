@@ -469,11 +469,9 @@ status" says where the code lives.
 J1. **The link comes up.** The joiner dials its configured relay (an initial
     link). The relay verifies the joiner's certificate and accepts the link only
     if that CN is in its topology (rule 4). The joiner starts with an empty VS-API
-    visa table. *Built:* the relay, which has no initial link, keeps its
-    self-granted VS-API pair (IDs 1 and 2) (`VisaTable::initial_for_node`).
-    Since #229 the relay's session to its own visa service runs over `lo`, so
-    this pair matches no packet; it is kept on purpose (gate g117 q5, see "The
-    relay hosts the visa service (#229)").
+    visa table. *Built:* so does the relay, which has no initial link
+    (`VisaTable::new`). Its session to its own visa service runs over `lo` and
+    needs no visa (#279, see "The relay hosts the visa service (#229)").
 J2. **The relay requests the bootstrap visas.** Once the link is up, the relay
     asks over its own VS-API session for joiner ↔ visa service:VSAPI, in both
     directions. The request names the joiner by its **link-verified CN**. The
@@ -531,8 +529,9 @@ J5. **Authentication.** The joiner authenticates as a node over the bootstrap
       bootstrap visa, and the ingress rebinds the live stream onto it. A failed
       issue is retried every second, for the same session only, until it
       succeeds, the session is replaced, or `BOOTSTRAP_VISA_LIFETIME` has
-      passed. The relay that hosts the visa service gets J5a visas too (gate g89
-      q7). The visas carry no session keys (see "Design decisions").
+      passed. The relay that hosts the visa service gets no J5a visas, and no
+      J5b or J9 visas either: its session and its VSS connection run over `lo`
+      (#279). The visas carry no session keys (see "Design decisions").
     - **J5b.** On `registerVss`, the visa service issues the **VSS visa** (visa
       service → Zode's VSS port), as today. *Built:* a new VSS visa on every
       `registerVss`, even when an older one is still installed. The answer to
@@ -624,8 +623,8 @@ J10. **Fallback: a broken session means rejoin.** If a Zode's VS-API session
     failed `registerVss` (after its retries), the VS-API run loop exiting (which
     is how an `authRequired` handle shows up), and losing the initial link.
     The Zode closes the link once, and its record redials. The relay that hosts
-    the visa service has no initial link: when it loses its session, it grants
-    itself its VS-API pair (IDs 1 and 2) again and reconnects (gate g89 q7).
+    the visa service has no initial link: when it loses its session, it just
+    reconnects over `lo`, with no visa (#279).
     *Built (#284):* a Zode that the visa service removed while it was still
     alive (rule 11b, for example a partition longer than the grace) takes the
     same path with no manual step. The rejoin's `requestBootstrapVisas` finds
@@ -675,10 +674,10 @@ J11. The visas from J5a (after authentication) and J9 (renewal) have the **same
      session keys, say), which counts then. The stale commit is logged at
      INFO (#271, gate q5). A refused commit with no newer
      successor, and a next hop that refuses the rebind itself, still warn
-     ("stays on visa") and count `RebindFailed`. The supersede of the
-     bootstrap visas by the J5a visas, and of the relay's own pair by its
-     J5a visas, runs in netns in `zode-link-test.sh` (join, restart and forced-drop rejoin), which also
-     checks that no rebind fails. `zode-rejoin-test.sh` (#271) sends two
+     ("stays on visa") and count `RebindFailed`. The supersede of zb's
+     bootstrap visas by its J5a visas runs in netns in `zode-link-test.sh`
+     (join, restart and forced-drop rejoin), which also checks that no rebind
+     fails and that the relay holds no VS-API or VSS visa (#279). `zode-rejoin-test.sh` (#271) sends two
      concurrent queries per round to a UDP service, whose reply visas
      (`zc:53 -> zb:*`, a wildcard port) share a five-tuple and can supersede
      one another at zc.
@@ -704,7 +703,9 @@ gate g89) answered them, along with the choices the code forced:
 - **q6, schema removals:** renumber the later ordinals as a flag day, with all
   pins moving together.
 - **q7, the relay:** it gets J5a/J9 visas like every Zode, and grants itself
-  its VS-API pair again whenever it loses its session.
+  its VS-API pair again whenever it loses its session. *Superseded by #279:*
+  the relay gets no core visas and grants itself none (see "Design
+  decisions").
 - **q8, netns scope:** the join and rejoin go into `zode-link-test.sh`; the
   two-joiner and wrong-CA scripts are #254. *Done in #254:*
   `zode-join-test.sh` and `zode-wrong-ca-test.sh`.
@@ -767,14 +768,15 @@ one TUN. `vs.zpr` has no adapter of its own.
   handshake, so a relay or a Zode accepts Zode links only. Gate g117 q4 first
   closed the visa service's own adapter dock on a relay; zl-zipline#234 removed
   adapter docks everywhere.
-- **The relay's own VS-API visas.** The self-granted pair (IDs 1 and 2), and
-  the J5a and J9 visas that supersede it, match no packet, because the session
-  runs over `lo`. They stay (gate g117 q5): an insert supersedes, there is no
-  live stream to rebind, and the J10 relay path that #252 stabilised stays
-  untouched.
-- **The visa service needs no change.** It authenticates itself at startup.
-  With no adapter, the first node to authenticate becomes the node the
-  `vs.zpr` actor docks on (VISA_SERVICE.md), and that is always the relay.
+- **The relay holds no visas for its own sessions** (#279). Its VS-API
+  session and the visa service's VSS connection to it run over `lo`, so a visa
+  for either would match no packet. `ph` grants it none, and the visa service
+  mints it no J5a, J5b or J9 visa.
+- **The visa service knows the relay as its docking node.** It authenticates
+  itself at startup. With no adapter, the first node to authenticate becomes
+  the node the `vs.zpr` actor docks on (VISA_SERVICE.md), and that is always
+  the relay. That node is the one it issues no core visas
+  (`visa_bootstrap::is_relay`).
 
 ## Left to the builder
 
@@ -949,9 +951,18 @@ co-located relay, with J7 tested by stopping the visa service (SIGSTOP and
 SIGCONT). zl-zipline#234 then removed adapter docks and the adapter-docked
 `one-node-*` scripts: no Zode accepts a dock now.
 
-**The relay's self-granted VS-API pair stays** (q5). Rejected: dropping it on a
-relay, which would be half done, because the visa service would still mint J5a
-and J9 visas for the relay unless the visa service changed too.
+**The relay holds no visas for its own VS-API and VSS flows** (#279, pd plan
+p87). Both run over `lo` and never reach `ph`, so every such visa was dead: the
+pair `ph` granted itself (IDs 1 and 2, re-granted when the session was lost)
+and the J5a, J5b and J9 visas the visa service minted for the relay. All are
+gone, end to end. The visa service recognises the relay as the node `vs.zpr`
+docks on and checks that one predicate once each in J5a, J5b and J9; the
+relay's `registerVss` reply carries no visa. In `ph` every node starts with an
+empty table, and the exceptions that spared IDs below `MIN_VISA_ID` from a
+link's revocation are gone with the pair. This replaces gate g117 q5, which
+kept the visas until #234 retired adapters, and g89 q7. If the visa service
+ever runs off the relay, or is reached over a transit path, the relay needs
+VS-API visas again, and that work brings them back.
 
 **Bind, never deprecate.** Following #228, `ph` does no `preferred_lft`
 handling on the relay's TUN; every client that matters binds its source.
@@ -1429,7 +1440,7 @@ relay with its `forwarding` on and off (F1, F2, F8).
 | F1 egress to a Zode: an up link record whose verified CN's topology `zprAddr` is the next hop; address matching on the Internal links only (`actor_auth`, and the kept, unused AAA arm): the local-actor link and its pair inside the process, which carry no Zode link record; a configured local address resolves to the local-actor link | `assembly.rs::find_egress_link` |
 | F1 warning when a `setTopology` lacks the initial link's CN | `zode_links.rs::apply_topology` (`initial_link_missing_from_topology`) |
 | F2 guards, in order: no visa or no egress, the previous hop (#253: `check_prev_hop`, F1's `find_zode_egress_link` for the visa's `prev_hop` must give the ingress link; `Visa::prev_hop`), the loop guard (egress == ingress is refused), a forward-only visa from or to an adapter, and a refusal when transaction IDs run out. Every refused `Stream ID Request` is counted once, as `StreamIdRequestRejected`, in `bind_reject` | `mgmt/node.rs::prepare_next_hop_bind` |
-| F3 bindings beside the visa (`StreamBinding { ingress, egress }`), recorded by `requested_tether_granted`; `revoke_for_link` revokes on either side, except the node's built-in visa-service visas (IDs below `MIN_VISA_ID`). Rule 9's cleanup of the bootstrap visas carried over an initial link is #252's `bootstrap_handoff::revoke_for_lost_link` | `visa_table.rs` (`VisaTable::bind`, `revoke_for_link`), `mgmt/node.rs` |
+| F3 bindings beside the visa (`StreamBinding { ingress, egress }`), recorded by `requested_tether_granted`; `revoke_for_link` revokes on either side. Rule 9's cleanup of the bootstrap visas carried over an initial link is #252's `bootstrap_handoff::revoke_for_lost_link` | `visa_table.rs` (`VisaTable::bind`, `revoke_for_link`), `mgmt/node.rs` |
 | Rule 9 for pending binds: binds waiting on the lost link are refused, next-hop binds issued for it are abandoned | `mgmt/node.rs::clear_pending_binds_for_lost_link`, called from `assembly.rs::drop_peer` |
 | F5 types 5 and 13 refused on Zode links; none sent on one | `mgmt/handlers.rs` (`handle_stream_id_withdrawal`, `handle_unbind_indication`), `assembly.rs::withdraw_streams` |
 | F6 `down`/`failed` skip the coalescing window; the loss barrier | `zode_links.rs` (`register_loss`, `wait_for_loss_reports`, `run_link_state_reporter`), `mgmt/node.rs` (`visa_request_task`, `visa_push_request_task`) |
@@ -1494,13 +1505,13 @@ merge set C, which merges together with this document.
 | ZDP 146: the codec (`encode`, `decode`), the joiner's checks (`check_handoff`) and install bound to the link (`accept`, `install_bound_to_link`); rule 9 for bootstrap visas (`revoke_for_lost_link`); the joiner's egress before topology (`pre_topology_relay_cn`, `topology_names_relay`) | `core/adapter/ph/src/bootstrap_handoff.rs`; the handler is `mgmt/handlers.rs::handle_bootstrap_visas`, the packing `tlv.rs` (`pack_visa`, `unpack_visa`) |
 | The relay's request and hand-off, and J7 (`start_relay_hand_off`, `relay_hand_off`), started after Hello | `core/adapter/ph/src/bootstrap_handoff.rs`, called from `zode_links.rs::link_up` |
 | `requestBootstrapVisas` on the node | `core/libnode2/src/vsconn.rs` (`VSConnHandle::request_bootstrap_visas`) |
-| J1 (`VisaTable::initial_for_node`); the relay's own pair after a lost session (`regrant_vs_visas`); R16 reset (`retain_vs_api_visas`) | `core/adapter/ph/src/visa_table.rs` |
+| J1 (`VisaTable::new`, every node); R16 reset (`retain_vs_api_visas`, `vs_api_flow_keys`) | `core/adapter/ph/src/visa_table.rs` |
 | J5 (connect only after a hand-off), J10 (`rejoin`), the `registerVss` retries, R16 | `core/adapter/ph/src/vs_worker.rs` |
 | J11 supersede in the visa table (`insert_superseding`, `commit_supersede`, `has_same_session_keys`) | `core/adapter/ph/src/visa_table.rs` |
 | J11 rebind at the ingress (`rebind_stream`, counted `RebindFailed`), started by `visa_mgmt.rs::insert_visa`; the in-place PFT swap | `core/adapter/ph/src/mgmt/node.rs`, `forwarding_tables.rs` |
 | `requestBootstrapVisas`: the handler, the rule (`request_bootstrap_visas`), the rejoin teardown (`end_previous_join`), the sweep recheck (`bootstrap_visa_authorized`) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/visa_bootstrap.rs` |
 | The bootstrap mint (`mint_bootstrap_visa`), ingress-last delivery (`deliverable_visas_for_node`), the by-ID fetch (`visas_for_node_by_ids`), no keys on node-to-VS flows (`session_key_for`, `is_node_vs_flow`), a rejoin's re-push (`forget_installs_on_node`) | `visaservice/vs/src/visa_mgr.rs` |
-| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); the issuance lock and its lock order (`lock_issuance`); a join's core-visa revocation (`revoke_previous_join`) | `visaservice/vs/src/core_visas.rs` |
+| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); the issuance lock and its lock order (`lock_issuance`); a join's core-visa revocation (`revoke_previous_join`) | `visaservice/vs/src/core_visas.rs` |
 | The policy pass's pushes (`push_policy_to_nodes`) and the cut-off rule (`nodes_cut_off`); stopping a VSS worker without waiting (`ConnectionControl::stop_vss_worker`) | `visaservice/vs/src/event_mgr.rs`, `vs/src/connection_control.rs` |
 | Topology without visas (`topology_links`) | `visaservice/vs/src/vss_worker.rs` |
 
@@ -1533,9 +1544,9 @@ against one built against `zodes.4` with a decode or "unimplemented" error.
 `zode-link-test.sh` covers the join: the relay hands zb two new visa IDs
 (1000 or above), zb holds only those before it authenticates, then it
 authenticates, reports its link to the relay up, registers its VSS and gets
-topology. The J5a VS-API visa supersedes zb's forward bootstrap visa, and the
-relay's own pair is superseded the same way; no rebind fails and nothing
-rejoins. It also covers a restart and a forced link drop (a rejoin, with new
+topology. The J5a VS-API visa supersedes zb's forward bootstrap visa; no
+rebind fails and nothing rejoins. Since #279 it also checks that the relay
+holds no VS-API or VSS visa. It also covers a restart and a forced link drop (a rejoin, with new
 IDs each time), a CN outside the relay's topology (no request), J7 (the relay
 cut off from its visa service closes zb's link), and the relay never dialing.
 Before the g101 fix, the policy scenario (a policy removes, then restores, the
@@ -1696,6 +1707,10 @@ service `v0.22.0-zodes.8`). The design is "The relay hosts the visa service
 - J7 (scenario 6) stops the visa service with SIGSTOP. The relay's bootstrap
   request times out after `BOOTSTRAP_REQUEST_TIMEOUT` (5 s) and it closes zb's
   link. SIGCONT follows at once, so the relay's own session never drops.
+- #279 removed the relay's dead visas (see "Design decisions"). Scenario 7 of
+  `zode-link-test.sh` asserts over the whole run that the relay inserts no
+  visa with ID 1 or 2 and that the visa service logs no J5a or J5b issue for
+  the relay, while it does for zb.
 
 ### On real machines (org-zpr/zipline#255, #256)
 
@@ -1869,7 +1884,7 @@ the lock is released, through `Assembly::update_visa_table_and_withdraw`,
 the tail it shares with `bind_actor_address` and `handle_revocation`.
 `handle_expirations` drains `timeout_queue`, which grew forever before;
 re-queues a visa still in its transit grace (O(visas in grace) per sweep);
-skips a stale queue entry for a regranted VS-API ID; and rebuilds the
+skips a stale queue entry for a visa revoked meanwhile; and rebuilds the
 lookup only when it freed a visa. Whether a stream enters over a Zode link
 is `PeerState::is_zode_link`, shared with `withdraw_streams` and
 `drop_peer`. So an expired local flow can stay stalled until the next

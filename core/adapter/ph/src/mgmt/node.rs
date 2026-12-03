@@ -1233,13 +1233,11 @@ pub fn clear_pending_binds_for_lost_link(asm: &Arc<Assembly>, lost: LinkId) {
         }
     });
     // Revoke before refusing, so a requestor that retries at once already
-    // misses. This node's own visas (below MIN_VISA_ID) are spared, as in
-    // `revoke_for_link`. Revoke under the visa-table write lock, but
-    // withdraw only after it is released: the send path takes the peer's
-    // `zdpr_send` mutex, which must never nest under it (zipline#9). A
-    // pending bind has no binding of its own, so anything withdrawn here
-    // belongs to another binding of the same visa.
-    revoke.retain(|visa_id| *visa_id >= config::MIN_VISA_ID);
+    // misses. Revoke under the visa-table write lock, but withdraw only
+    // after it is released: the send path takes the peer's `zdpr_send`
+    // mutex, which must never nest under it (zipline#9). A pending bind has
+    // no binding of its own, so anything withdrawn here belongs to another
+    // binding of the same visa.
     if !revoke.is_empty() {
         let mut withdrawn = Vec::new();
         {

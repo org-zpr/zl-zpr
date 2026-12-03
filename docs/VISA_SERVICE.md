@@ -610,6 +610,12 @@ J5b, J9; `vs/src/core_visas.rs`):
   is retried on the next heartbeat. A node with no VS-API session gets none.
   The new visa is pushed as an ordinary install. Nothing names the visa it
   replaces: the Zode matches the two by five-tuple (J11).
+- **Not the relay** ([#279](https://github.com/org-zpr/zl-zipline/issues/279)).
+  The node `vs.zpr` docks on, the relay that hosts the visa service
+  (`visa_bootstrap::is_relay`), gets no core visas: its VS-API session
+  and the VSS connection to it run over `lo` and never reach `ph`. J5a
+  issues it nothing, its `registerVss` answer carries no visa, and J9 renews
+  nothing for it, not even core visas a store kept from before.
 
 All three mint through the ordinary visa-request pipeline, evaluated by
 policy, never built by hand. Each is requested as if by the ingress Zode of
@@ -1958,7 +1964,7 @@ no adapter docks on a Zode.
 | A node's substrate address (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded in `request_bootstrap_visas`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs` |
 | Which links a node is offered (`proposed_links`, `known_substrate_addr`) | `vs/src/vss_worker.rs` |
 | Bootstrap visas (`requestBootstrapVisas`, the rejoin teardown, the sweep recheck) | `vs/src/visa_bootstrap.rs`, `vsapi_worker.rs`, `visa_mgr.rs` (`mint_bootstrap_visa`) |
-| A node's core visas (J5a, J5b, J9), ingress-last delivery, the by-ID fetch | `vs/src/core_visas.rs`, `visa_mgr.rs` (`deliverable_visas_for_node`, `visas_for_node_by_ids`) |
+| A node's core visas (J5a, J5b, J9), none for the relay (`visa_bootstrap::is_relay`), ingress-last delivery, the by-ID fetch | `vs/src/core_visas.rs`, `visa_mgr.rs` (`deliverable_visas_for_node`, `visas_for_node_by_ids`) |
 | The atomic grant, the commit check and the grant horizon (zl-zipline#248) | `vs/src/visa_mgr.rs` (`grant_copy`, `create_visa`, `check_commit_generation`, `revoke_uncommitted_visas`, `GrantHorizons`, `revoke_acked`), `revocation.rs` (`Pass`, `no_pass_overlapped`), `db/visa.rs` (`CommitState`), `main.rs` (`revoke_uncommitted_visas` at startup), `vsapi_worker.rs` (`visa_request`, `register_vss`), `vss_worker.rs` (`push_queued_visas`, `send_pending_revokes`), `config.rs` (`GRANT_HORIZON`) |
 | Removing a departed Zode (`schedule_departure_check`, `remove_if_departed`; the pending checks in `LinkStateTable`) | `vs/src/vsapi_worker.rs`, `link_state.rs`, `topology_mgr.rs` |
 | Policy-pass pushes to nodes | `vs/src/event_mgr.rs` (`push_policy_to_nodes`, `nodes_cut_off`) |
