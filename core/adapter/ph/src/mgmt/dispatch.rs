@@ -31,7 +31,7 @@ pub fn dispatch_mgmt_packet_with_addr(
             // marks its first handshake message (zl-zipline#250). That
             // message is answered by the return-address check
             // (zl-zipline#291) and never goes to a link already there.
-            if let Some(first) = FirstMessage::parse(pkt.body()) {
+            if let Some(first) = FirstMessage::parse(pkt.body(), asm.config.get().km_impl) {
                 let on_link = asm
                     .peer_table
                     .lookup_peer(&peer_sa, &interface_addr)
@@ -116,14 +116,20 @@ struct FirstMessage {
 
 impl FirstMessage {
     /// Read `km_body` (KM header first) as a first Zode handshake message:
-    /// an optional handshake check, then a Noise (or null) KM message that
-    /// [crate::km_noise::starts_zode_handshake]. `None` if it is not one.
-    fn parse(km_body: &[u8]) -> Option<FirstMessage> {
+    /// an optional handshake check, then a KM message of this Zode's type
+    /// `km_impl` (Noise or null) that
+    /// [crate::km_noise::starts_zode_handshake]. `None` if it is not one, so
+    /// a message of another type starts no link (zl-zipline#291).
+    fn parse(km_body: &[u8], km_impl: KmId) -> Option<FirstMessage> {
         let check = leading_handshake_check(km_body);
         let after_check = match check {
             Some(_) => &km_body[HANDSHAKE_CHECK_MSG_LEN..],
             None => km_body,
         };
+        let (hdr, _) = zdp::ZdpKeyManagementHeader::ref_from_prefix(after_check).ok()?;
+        if hdr.message_type.get() != km_impl {
+            return None;
+        }
         let noise = km_noise_message(after_check);
         if !crate::km_noise::starts_zode_handshake(noise) {
             return None;
@@ -281,7 +287,7 @@ fn dispatch_km_on_link(asm: &Arc<Assembly>, pkt: &mut Packet) {
             .then_some((p.substrate_addr, p.interface_addr))
     });
     if let Some(Some((sa, iface))) = zode_link {
-        if let Some(first) = FirstMessage::parse(pkt.body()) {
+        if let Some(first) = FirstMessage::parse(pkt.body(), asm.config.get().km_impl) {
             return answer_first_message(asm, &sa, &iface, Some(link_id), first, pkt);
         }
         pkt.metadata_mut().ingress_link_id = zode_handshake_link(asm, link_id, &sa, &iface);
@@ -1381,6 +1387,30 @@ mod test {
             .await
     }
 
+    /// p90 (zl-zipline#291): a checked first message under another key
+    /// management type than this Zode's (`--km-impl`) starts no link, so it
+    /// takes no slot under the per-source cap.
+    #[tokio::test(start_paused = true)]
+    async fn test_first_message_of_another_km_type_starts_no_link() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = zode_a();
+                let sa = SubstrateAddr::from(([127, 0, 0, 1], 4001));
+                let iface = net_defs::ScopedIpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+                let (msg0, _) = first_messages();
+                let ephemeral = msg0[..crate::pki::NOISE_KEY_LEN].try_into().unwrap();
+                let check = zdp::ZdpHandshakeCheck {
+                    check: asm.zode_check.make(&sa, &iface, &ephemeral),
+                    echo: crate::zode_check::echo(&ephemeral),
+                };
+                let null_km =
+                    crate::mgmt::requests::checked_first_message_packet(KM_ID_NULL, &check, &msg0);
+                deliver_packet_from(&asm, sa, iface, null_km);
+                assert_eq!(asm.peer_table.len(), 0);
+            })
+            .await
+    }
+
     /// p90 (zl-zipline#291): a checked first message whose Noise message is
     /// shorter than its header declares starts no link, so the message
     /// sent again whole from the same address still does.
@@ -1581,7 +1611,7 @@ mod test {
                 let resent = drain(&mut dialer.egress);
                 assert_eq!(resent.len(), 1);
                 let km_body = &resent[0].body()[size_of::<zdp::ZdpBaseHeader>()..];
-                let first = FirstMessage::parse(km_body).expect("a first message");
+                let first = FirstMessage::parse(km_body, KM_ID_NOISE).expect("a first message");
                 assert_eq!(first.check.map(|c| c.check), Some(reply.check));
                 assert_eq!(
                     km_noise_message(&km_body[HANDSHAKE_CHECK_MSG_LEN..]),
