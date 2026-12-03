@@ -2360,11 +2360,18 @@ impl ConnectionControl {
             //   pools -- static addresses live in a separate address space, so
             //   the allocator can never double-allocate one and there is
             //   nothing to reserve or undo.
+            //
+            // A proven renewal does not read the holder again: the caller
+            // loaded it under the node commit lock, and its commit-time recheck
+            // proves under that lock that it is still there and unchanged. A
+            // read here would run without the lock and could see another
+            // writer's update half done (zl-zipline#247).
             let addr = *addr;
+            if renewal_of == Some(addr) {
+                info!(target: CC, "re-authorizing {actor_role:?} cn {} at its live ZPR addr {} (proven session renewal)", endpoint_cn, addr);
+                return Ok(authd_actor);
+            }
             match asm.actor_mgr.get_actor_by_zpr_addr(&addr).await? {
-                Some(_) if renewal_of == Some(addr) => {
-                    info!(target: CC, "re-authorizing {actor_role:?} cn {} at its live ZPR addr {} (proven session renewal)", endpoint_cn, addr);
-                }
                 Some(holder)
                     if holder.is_node()
                         && authd_actor.is_node()
@@ -10471,6 +10478,44 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("the renewal completes");
+    }
+
+    /// zl-zipline#247 (local Codex review, P2): a proven self-renewal does not
+    /// read the holder of its address again during the unlocked preparation.
+    /// An unlocked read can see another writer's update half done; the
+    /// commit-time recheck, under the node commit lock, is what proves the
+    /// actor is still there and unchanged. Here every read of the actor's
+    /// record fails while the renewal prepares, and succeeds again before it
+    /// can commit: the renewal must still commit.
+    #[tokio::test]
+    async fn test_self_renewal_does_not_reread_holder_while_preparing() {
+        let cn = "zode-247k.zpr";
+        let (asm, event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        std::mem::forget(event_rx);
+        let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+        let cc = Arc::new(cc);
+        let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
+        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+
+        // The actor record key: an IPv6 address with its colons as dashes.
+        let actor_key = format!("actor:{}", addr.to_string().replace(':', "-"));
+        db.set_key_fault(&actor_key, crate::db::FaultMode::Reject);
+        let guard = asm.policy_mgr.node_commit_lock.lock().await;
+        resume.notify_one();
+        let mut renewal = renewal;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut renewal)
+                .await
+                .is_err(),
+            "the renewal must reach its commit, not fail on an unlocked holder read"
+        );
+        db.set_key_fault(&actor_key, crate::db::FaultMode::None);
+        drop(guard);
+        completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect("the renewal commits");
     }
 
     /// zl-zipline#247 (local Codex review, P3): a logout forgets the anchors of
