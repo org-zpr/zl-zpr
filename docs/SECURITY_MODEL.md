@@ -745,12 +745,20 @@ its identity to the visa service at the application layer (`authenticate`,
 an RSA challenge), but nothing proves the visa service's identity to the
 node, or the node's to the visa service on VSS, beyond the ZPR path itself:
 Noise-keyed Zode links with CA-checked CNs, and visas the visa service
-issued. Authenticating both ends with ZIPLINE-provisioned per-customer
-certificates is [#259](https://github.com/org-zpr/zl-zipline/issues/259).
+issued. A node's VSS listener accepts a connection only from `vs.zpr`
+(`VISA_SERVICE_ADDR`) and closes any other before the TLS handshake, because
+a connection from the node's own host is not visa-enforced. This holds on the
+relay too: the visa service's VSS dial binds `vs.zpr` (#228, below). A failed
+TLS handshake is logged and the listener keeps accepting
+(`core/libnode2/src/vss.rs`, `serve_vss`). Still open in
+[#259](https://github.com/org-zpr/zl-zipline/issues/259): authentication of
+both ends, end to end, which is needed once a node's path to the visa service
+can cross a host other than the visa service's own (the visa service off the
+relay, several relays, or transit paths). How to provision it is not decided.
 ZIPLINE registration
 ([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251)) issues
-only the link certificate; #259 will reuse its per-network CA-key store and
-signing helper for those TLS certificates (gate g113 q2).
+only the link certificate; its per-network CA-key store and signing helper
+could be reused for TLS certificates (gate g113 q2).
 Rejected: letting the rebind cross a key change for node-to-VS flows only (a
 special case in J11's guard).
 ([#252](https://github.com/org-zpr/zl-zipline/issues/252))
@@ -1223,8 +1231,9 @@ not read the RFCs as a description of current guarantees.
   neither client verifies the server's certificate and neither presents one.
   Since the core visas carry no A2A keys (*Design decisions*, above), this is
   the only end-to-end protection of a node's control traffic with the visa
-  service. ZIPLINE-provisioned per-customer certificates are
-  [#259](https://github.com/org-zpr/zl-zipline/issues/259).
+  service. A node's VSS listener accepts only `vs.zpr` as the source, and a
+  failed handshake does not stop it. End-to-end authentication of both ends
+  is still open in [#259](https://github.com/org-zpr/zl-zipline/issues/259).
 
 ---
 

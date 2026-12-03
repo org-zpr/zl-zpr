@@ -638,9 +638,10 @@ fn main() -> ExitCode {
 
     let vss_addr = std::net::SocketAddr::new(asm.get_local_dock_addr(), config::DEFAULT_VSS_PORT);
 
-    // Launch VSS server (requires local set). This expects an inbound connection from the VS.
+    // Launch VSS server (requires local set). It accepts connections only from the
+    // visa service, `vs.zpr`: a connection from this node's own host is not visa-enforced.
     js.spawn_local(async move {
-        if let Err(e) = libnode::vss::launch_vss(&vss_addr, vss_inq).await {
+        if let Err(e) = libnode::vss::launch_vss(&vss_addr, VISA_SERVICE_ADDR, vss_inq).await {
             error!(target: STARTUP, "VSS server terminated: {e:?}");
             // TODO: If the VSS goes down we would normally want to restart it.
         }

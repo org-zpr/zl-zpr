@@ -16,6 +16,8 @@
 #     and receives its topology, and its own VS-API visa supersedes the
 #     forward bootstrap visa with no failed rebind (J5a, J11);
 #   - it pings the visa service from its own ZPR address (W4).
+# zb's VSS accepts a connection only from the visa service
+# (org-zpr/zl-zipline#259).
 # Every Stream ID Request in the run crosses a Zode link, so at the end no
 # Zode has refused one, as not from the visa's previous hop (gap 7) or for
 # any other reason.
@@ -90,6 +92,21 @@ if [[ "$PASS" == 0 ]]; then
   HANDOFF_ZC=""
   check_join zb || PASS=1
   check_join zc || PASS=1
+
+  echo "== zb's VSS accepts only the visa service"
+  # A connection to zb's VSS from any other source, here zb's own address,
+  # is closed before the TLS handshake and logged. The real visa service
+  # still reaches it: check_join saw zb register its VSS and get its topology.
+  VSS_REFUSED="refusing connection from \\[$ZB_ZPR_ADDR\\]"
+  REFUSED_BEFORE=$(log_count zb.log "$VSS_REFUSED")
+  if in_ns zpr-zb setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs \
+      timeout 10 openssl s_client -brief -connect "[$ZB_ZPR_ADDR]:8183" < /dev/null > /dev/null 2>&1; then
+    echo "ASSERTION FAILED: zb's VSS completed a TLS handshake with a client at zb's own address"
+    PASS=1
+  else
+    echo "assertion OK: zb's VSS refuses a TLS handshake from zb's own address"
+  fi
+  wait_log_after 5 zb.log "$VSS_REFUSED" "$REFUSED_BEFORE" "zb logs the refused VSS connection" || PASS=1
 
   echo "== each joiner got its own hand-off"
   assert_new_ids "$HANDOFF_ZC" "$HANDOFF_ZB" "zc's hand-off (the other is zb's)" || PASS=1
