@@ -1,3 +1,4 @@
+use crate::counters::ManagementCounterType;
 use crate::km::*;
 use crate::km_cert_exchange::KmCertExchange;
 use crate::km_noise::{KmNoise, NoiseKeypair};
@@ -76,6 +77,11 @@ pub async fn launch_signal_worker(
     asm: Arc<Assembly>,
     mut sig_queue: mpsc::Receiver<KmLinkMsg<KmSignal>>,
 ) {
+    // A sender on the network can cause an unreadable message at will, so
+    // it is counted every time and logged at a limited rate (zl-zipline#291).
+    static UNREADABLE_LOG: crate::logging::LogLimiter =
+        crate::logging::LogLimiter::new(time::Duration::from_secs(1));
+
     let sp_ctok = asm.km_state.ctok.clone();
 
     let mut status: HashMap<LinkId, ErrorStatus> = HashMap::new();
@@ -160,6 +166,12 @@ pub async fn launch_signal_worker(
                         stat.error_count += 1;
                         stat.last_error_t = time::Instant::now();
                         warn!(target: KEY_MGMT, "multiplexor: Error signal on {}", asm.formatted_link_id(linkmsg.link_id));
+                    }
+                    KmSignal::UnreadableMessage => {
+                        asm.counters.management[ManagementCounterType::KmMessageUnreadable].increment();
+                        if UNREADABLE_LOG.allow() {
+                            warn!(target: KEY_MGMT, "multiplexor: dropped a handshake message that could not be read on {}; the handshake continues (logged at most once per second, counted in KmMessageUnreadable)", asm.formatted_link_id(linkmsg.link_id));
+                        }
                     }
                     KmSignal::Termination => {
                         let _ = status.remove(&linkmsg.link_id);

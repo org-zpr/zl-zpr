@@ -685,8 +685,13 @@ impl FastpathWorker {
     }
 
     /// Egress a ZDP packet on the given link ID, according to the given ZPI.
-    /// The ZPI header will be added to the packet.
+    /// The ZPI header will be added to the packet. A packet marked
+    /// `TO_ADDR` goes to the address it names instead
+    /// ([Self::substrate_egress_to_addr]).
     pub fn substrate_egress(&mut self, mut pkt: Packet) {
+        if pkt.metadata().flags & crate::packet::flags::TO_ADDR != 0 {
+            return self.substrate_egress_to_addr(pkt);
+        }
         let link_id = pkt.metadata().egress_link_id;
 
         let (dest_sa, src_intf) = match substrate_egress_common(
@@ -715,6 +720,36 @@ impl FastpathWorker {
             pkt,
             dst: dest_sa,
             src: src_intf,
+        });
+    }
+
+    /// Egress a key-management packet that names its own destination in an
+    /// [crate::queues::EgressAddrs] header and belongs to no link
+    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_to_addr]). It goes
+    /// out under ZPI 0 with the null checksum, as key management on a link
+    /// does. Anything but key management is dropped: ZPI 0 carries nothing
+    /// else.
+    fn substrate_egress_to_addr(&mut self, mut pkt: Packet) {
+        let Ok(addrs) = crate::queues::EgressAddrs::read_from_buf(&mut pkt) else {
+            return self.drop_and_count(pkt, FastpathCounterType::BadStructure);
+        };
+        let is_km = matches!(zdp::ZdpBaseHeader::ref_from_prefix(pkt.body()),
+            Ok((hdr, _)) if hdr.packet_type == zdp::ZdpPacketType::KeyManagement);
+        if !is_km {
+            return self.drop_and_count(pkt, FastpathCounterType::BadStructure);
+        }
+        encap_zpi(&self.asm, LINK_ID_UNKNOWN, ZPI_0, &mut pkt);
+        maybe_capture(
+            &self.asm,
+            Direction::Outbound,
+            &mut pkt,
+            &self.batch_counters,
+        );
+        encrypt_null(&mut pkt);
+        self.substrate_egress_q.push(QueuedEgressPacket {
+            pkt,
+            dst: addrs.dst(),
+            src: addrs.src(),
         });
     }
 
@@ -1345,6 +1380,53 @@ mod test {
             ),
             "nothing is sent upstream"
         );
+    }
+
+    /// p90 (zl-zipline#291): a key-management packet enqueued to an address
+    /// goes out to that address, from the given interface, under ZPI 0 with
+    /// the null checksum, though no link exists. Anything else enqueued so
+    /// is dropped: ZPI 0 carries key management only.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_packet_to_an_address_goes_out_under_zpi_0() {
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let (mgmt_tx, mut mgmt_rx) = crate::packet_queue::packet_queue(8);
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+            mgmt_substrate_egress: Some(crate::queues::MgmtSubstrateEgress::new(mgmt_tx)),
+            ..TestAssemblyBuilder::new()
+        }));
+        let mut worker = test_worker(asm.clone());
+        let dst = SubstrateAddr::from(([192, 0, 2, 9], 5000));
+        let src = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
+        let reply = zdp::ZdpHandshakeCheck {
+            check: [1; 16],
+            echo: [2; 16],
+        };
+        let mut recv = || {
+            mgmt_rx
+                .try_recv(vec![0u8; PACKET_BUFFER_SIZE].into_boxed_slice())
+                .unwrap()
+        };
+
+        crate::mgmt::requests::send_check_reply(&asm, &dst, &src, &reply);
+        let sent = crate::mgmt::requests::check_reply_packet(&reply);
+        worker.substrate_egress(recv());
+        let out = worker.substrate_egress_q.pop().expect("sent");
+        assert_eq!((out.dst, out.src), (dst, src));
+        let mut pkt = out.pkt;
+        assert_eq!(pkt.body()[0], ZPI_0);
+        assert!(decrypt_null(&mut pkt).is_ok(), "the null checksum is valid");
+        assert_eq!(&pkt.body()[1..], sent.body());
+
+        let mut not_km = crate::mgmt::core::new_heap_packet();
+        not_km
+            .alloc_zeroed_header::<zdp::ZdpBaseHeader>()
+            .packet_type = zdp::ZdpPacketType::Echo;
+        assert!(
+            asm.mgmt_substrate_egress
+                .try_enqueue_to_addr(&dst, &src, &mut not_km)
+        );
+        worker.substrate_egress(recv());
+        assert!(worker.substrate_egress_q.is_empty());
     }
 
     /// A fastpath worker on `asm` with a few buffers and no security

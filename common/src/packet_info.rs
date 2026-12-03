@@ -71,6 +71,13 @@ pub const KM_ID_NOISE: KmId = 2;
 /// Key Management Identifier indicating Null algorithm.
 pub const KM_ID_NULL: KmId = 0;
 
+/// Key Management message type of a Zode handshake check (zl-zipline#291,
+/// #286). Not a keying algorithm: an answering Zode sends one as its only
+/// reply to a first handshake message without a valid check, and the dialer
+/// puts the one it received in front of its first handshake message when it
+/// sends that again. See docs/ZDP.md, "Keying".
+pub const KM_ID_HANDSHAKE_CHECK: KmId = 3;
+
 /// ZPR actor packet L3 type (RFC 6.5 § 6.3.11)
 #[open_enum]
 #[derive(

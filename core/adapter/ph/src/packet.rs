@@ -194,6 +194,12 @@ pub mod flags {
 
     #[allow(dead_code)]
     pub const CONFIRM: PacketFlags = 2; // 10b
+
+    /// A management packet sent to a substrate address rather than on a
+    /// link: an [crate::queues::EgressAddrs] header in front of the ZDP
+    /// packet names the destination
+    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_to_addr]).
+    pub const TO_ADDR: PacketFlags = 4; // 100b
 }
 
 #[allow(dead_code)]
