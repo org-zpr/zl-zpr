@@ -117,7 +117,11 @@ pub async fn launch_signal_worker(
             }
 
             Some(linkmsg) = sig_queue.recv() => {
-                debug!(target: KEY_MGMT, "multiplexor: {}, signal {:?}", asm.formatted_link_id(linkmsg.link_id), linkmsg.msg);
+                // An unreadable message is logged only through its own rate
+                // limit (UNREADABLE_LOG, below), at every log level.
+                if !matches!(linkmsg.msg, KmSignal::UnreadableMessage) {
+                    debug!(target: KEY_MGMT, "multiplexor: {}, signal {:?}", asm.formatted_link_id(linkmsg.link_id), linkmsg.msg);
+                }
                 match linkmsg.msg {
                     KmSignal::SaIdChange { old, new } => {
                         debug!(target: KEY_MGMT, "multiplexor: SA ID change on {}: {} -> {}", asm.formatted_link_id(linkmsg.link_id), old, new);
