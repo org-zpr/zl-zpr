@@ -913,9 +913,8 @@ pub(crate) async fn proposed_links(
 
 /// The known substrate address of `node` (plan p37 rule 3): `policy_addr`, its
 /// DNS-resolved policy address, if policy declares one; else the `SUBSTRATE_ADDR` claim
-/// on its stored node actor ([crate::connection_control::substrate_claim]), but only
-/// while it has a live VS-API session, that is a live VSS worker. Nothing else: `None`
-/// means unknown.
+/// on its stored node actor ([crate::connection_control::substrate_claim]), that is
+/// while the node is registered. Nothing else: `None` means unknown.
 ///
 /// The claim is policy's address or the relay's observation of the node's initial link,
 /// never the node's own word (`connection_control::substrate_addr_for`, zl-zipline#264).
@@ -923,6 +922,27 @@ pub(crate) async fn proposed_links(
 /// rejoining may have lost that IP to someone else (DHCP or CGNAT reassignment), and
 /// peers must not be pointed at the new holder. A rejoin replaces the claim when the
 /// relay asks for the joiner's bootstrap visas, before its next session starts.
+///
+/// "Registered" means a stored node actor, the same notion of a live session as the
+/// departure check and `core_visas::require_current_session` use. The node's VSS worker
+/// plays no part (zl-zipline#287, pd plan p89): it exits on its own after missed VSS
+/// pings while the VS-API session stays up, and gating on it dropped healthy direct
+/// links from every topology built in that window.
+///
+/// Accepted trade-off (operator, 2026-12-03). A Zode that vanishes without a disconnect
+/// keeps its observation known until its actor is removed: by `notify_disconnect`, by
+/// the departure removal ([crate::config::ZODE_DEPARTURE_GRACE] after a peer reports a
+/// link of it `down`, zl-zipline#284), or by the startup cull
+/// (`ActorMgr::refresh_state`, last seen more than 4 h ago). The longer window: a Zode
+/// that left while the visa service was down has its actor restored at startup; a
+/// peer's dial to its old address ends `failed`, not `down`, and `failed` schedules no
+/// departure check, so the actor stays until the 4 h cull. The pair is marked failed
+/// (R13a) and left out, so the cost is one wasted dial per pair until a session start
+/// clears it. The window is safe because a dial that reaches whoever holds the address
+/// now is refused by the dialer's CN check (`check_keyed_peer`, `Refusal::WrongCn`, in
+/// the core's `zode_links`): a peer is never linked to the wrong Zode. Upgrade path, if
+/// the window ever matters: gate on VS-API liveness instead (for example the node's
+/// last-seen time from its VS-API pings, every 5 s).
 async fn known_substrate_addr(
     asm: &Assembly,
     policy_addr: Option<SocketAddr>,
@@ -930,9 +950,6 @@ async fn known_substrate_addr(
 ) -> Result<Option<SocketAddr>, ServiceError> {
     if policy_addr.is_some() {
         return Ok(policy_addr);
-    }
-    if !asm.vss_mgr.has_live_worker(node) {
-        return Ok(None);
     }
     Ok(match asm.actor_mgr.get_actor_by_zpr_addr(node).await? {
         Some(actor) if actor.is_node() => crate::connection_control::substrate_claim(&actor),
@@ -1294,11 +1311,22 @@ mod tests {
             std::mem::forget(rx);
         }
 
-        /// `node`'s VS-API session ends without a rejoin: its VSS worker exits (its
-        /// command channel closes), and its node actor stays stored.
-        fn end_session(asm: &Assembly, node: &str) {
+        /// `node`'s VSS worker exits on its own (its command channel closes), as after
+        /// missed VSS pings; its VS-API session and its node actor stay.
+        fn stop_vss_worker(asm: &Assembly, node: &str) {
             let (tx, _closed) = tokio::sync::mpsc::channel(1);
             asm.vss_mgr.insert_test_handle(ip(node), tx);
+        }
+
+        /// `node`'s VS-API session ends without a rejoin: its VSS worker exits and its
+        /// node actor is removed, as the disconnect teardown
+        /// (`ConnectionControl::disconnect_locked`) removes it.
+        async fn end_session(asm: &Assembly, node: &str) {
+            stop_vss_worker(asm, node);
+            asm.actor_mgr
+                .remove_actor_by_zpr_addr(&ip(node))
+                .await
+                .unwrap();
         }
 
         /// `node`'s proposed links, by peer ZPR address: `peer -> Link.peer`.
@@ -1424,7 +1452,7 @@ mod tests {
         }
 
         /// No stale observations (zl-zipline#264): once a node's session ends without a
-        /// rejoin, its stored address is no longer known. Its peer may hold that IP now
+        /// rejoin (its node actor is removed), its stored address is no longer known. Its peer may hold that IP now
         /// (DHCP, CGNAT), so the direct link is left out and the relay link has no `peer`.
         /// A policy address is unaffected.
         #[tokio::test]
@@ -1433,14 +1461,37 @@ mod tests {
             connect(&asm, A, "192.0.2.10:7000").await;
             connect(&asm, B, "198.51.100.20:7001").await;
             connect(&asm, C, "192.0.2.99:1").await;
-            end_session(&asm, A);
-            end_session(&asm, C);
+            end_session(&asm, A).await;
+            end_session(&asm, C).await;
             let b = links_of(&asm, B).await;
             assert!(!b.contains_key(&ip(A)), "{b:?}");
             assert_eq!(links_of(&asm, R).await.get(&ip(A)), Some(&None));
             assert_eq!(
                 links_of(&asm, R).await.get(&ip(C)),
                 Some(&Some(sa("[fd5a:5052:3000::c]:7003")))
+            );
+        }
+
+        /// zl-zipline#287: a VSS-only outage keeps the direct link. A's VSS worker exits
+        /// while A stays registered (its node actor is stored), so A's stored address is
+        /// still known: B is still proposed the healthy A-B link at it, and the relay's
+        /// link to A still names it.
+        #[tokio::test]
+        async fn a_vss_only_outage_keeps_the_direct_link() {
+            let (asm, _db) = build().await;
+            connect(&asm, A, "192.0.2.10:7000").await;
+            connect(&asm, B, "198.51.100.20:7001").await;
+            stop_vss_worker(&asm, A);
+            assert!(!asm.vss_mgr.has_live_worker(&ip(A)));
+            assert_eq!(
+                links_of(&asm, B).await.get(&ip(A)),
+                Some(&Some(sa("192.0.2.10:7000"))),
+                "B's topology keeps the A-B link"
+            );
+            assert_eq!(
+                links_of(&asm, R).await.get(&ip(A)),
+                Some(&Some(sa("192.0.2.10:7000"))),
+                "the relay's link to A keeps A's address"
             );
         }
 
