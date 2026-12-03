@@ -212,33 +212,40 @@ actor (the `reauthorize` target is the calling node's address):
 - **One commit-time recheck.** Every writer of a node's own actor commits
   under the node commit lock (`PolicyMgr::node_commit_lock`) and calls one
   shared helper, `recheck_before_commit`, just before the write. It checks
-  that the stored `zpr.session` is the one expected (else `authError`) and
-  reports whether the policy generation moved since the write was prepared.
-  Two kinds of writer differ in what the lock covers. `reauthorize` of the
-  node's own actor, `open`, `getLoginNonce` and `disconnect` hold it from
-  the read their write is based on until the write, so their preparation is
-  serialized too. The node `authenticate` persist and the attribute refresh
-  prepare *outside* the lock (authentication, the network fetch of trusted
-  attributes) and take it only to commit; there, the recheck -- plus, for a
-  refresh, the identity token -- rejects a preparation that went stale, so
-  their reads and fetches are not serialized with a login or logout, but a
-  stale result is never written:
+  that the stored `zpr.session` is the one expected (else `authError`), for
+  `reauthorize` also that the stored actor is otherwise unchanged since it
+  was loaded, and reports whether the policy generation moved since the
+  write was prepared. Two kinds of writer differ in what the lock covers.
+  `open`, `getLoginNonce` and `disconnect` hold it from the read their write
+  is based on until the write, so their preparation is serialized too; none
+  of them does network work. `reauthorize` of the node's own actor, the node
+  `authenticate` persist and the attribute refresh prepare *outside* the
+  lock (blob validation, which may fetch a JWKS; authentication; the policy
+  re-run and its network fetch of trusted attributes) and take it to commit
+  (`reauthorize` also briefly to load the actor, so it never reads a write
+  half done); there, the recheck -- plus, for a refresh, the identity token --
+  rejects a preparation that went stale, so their reads and fetches are not
+  serialized with a login, logout or policy install, but a stale result is
+  never written
+  ([zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247)):
 
-  | Writer | Session checked | On a moved generation |
+  | Writer | Session checked | On a moved generation or a changed actor |
   |---|---|---|
-  | `reauthorize` login or renewal of the node's own actor | the calling handle's, at load and at commit | refused, `temporarilyUnavailable` |
-  | `reauthorize` logout (and its outage fallback) | the calling handle's, at load and at commit | the reduced actor is persisted (above) |
+  | `reauthorize` login or renewal of the node's own actor | the calling handle's, at load; at commit, the whole loaded actor | refused, `temporarilyUnavailable` |
+  | `reauthorize` logout (and its outage fallback) | the calling handle's, at load; at commit, the whole loaded actor | the reduced actor is persisted (above); for a changed actor, the stored actor reduced |
   | node `authenticate` persist (a `Reset` connect's teardown of the old node state runs only after the recheck, in the same locked commit) | — (it writes the new session) | refused, `temporarilyUnavailable`; the node authenticates again, its old state untouched |
   | `open` (session resume) | load and write both under the lock | — (no re-authorization) |
   | `getLoginNonce` mint | the handle's | — |
-  | attribute refresh of a node | the copy's (and its identity token) | discarded, `AttributesIndeterminate` (denied, retried) |
+  | attribute refresh of a node | none: it merges only the attributes it changed into the actor stored at commit (a reconnect of the same identity is merged into), and is discarded if the node was re-authorized since its read (the identity token differs) | discarded, `AttributesIndeterminate` (that request is denied); a visa request's refresh also while the node's own login or renewal is in progress |
   | `disconnect` | the actor record is removed under the lock | — |
   | policy install | — | publication itself takes the lock |
 
-  So two concurrent logins cannot both classify as a gain; a stale handle
-  cannot act on, or mint for, a newer session; a reconnect, refresh or
-  disconnect cannot land between a self-renewal's check and its write; and
-  nothing prepared under a superseded policy is committed. Because policy
+  So of two concurrent logins only the first to commit succeeds (the other
+  finds the actor changed and retries); a renewal prepared before a logout
+  committed cannot put the user back; a stale handle cannot act on, or mint
+  for, a newer session; a reconnect, refresh or disconnect cannot land
+  between a self-renewal's check and its write; and nothing prepared under a
+  superseded policy or from a superseded actor is committed. Because policy
   publication takes the same lock, an install lands either before a commit's
   recheck (which then sees the new generation) or after its write (which the
   install's reconciliation and re-authentication obligation then cover). The
@@ -1036,12 +1043,63 @@ renewal or node authentication under a moved generation is refused and
 retried. A valid logout from the current session instead commits a reduced
 actor, because refusing it would leave the user's login in place; a stale
 handle's logout is still refused by the session check. Policy publication takes the same lock, so
-an install can never land between a commit's recheck and its write. The
-trade-off is that an install waits behind any in-flight login or logout,
-including its attribute fetch from a possibly slow, networked attribute
-service ([org-zpr/zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247)).
+an install can never land between a commit's recheck and its write.
 ([visaservice#63](https://github.com/org-zpr/zl-zpr-visaservice/pull/63),
 [zl-zipline#232](https://github.com/org-zpr/zl-zipline/issues/232))
+
+**No network work under the node commit lock.** `reauthorize` first held the
+lock from loading the node's actor to its write, so an install waited behind
+an in-flight login or logout, including its OIDC validation and its fetch from
+a possibly slow, networked attribute service. Now it prepares without the lock,
+as the node `authenticate` persist and the attribute refresh already did, and
+takes it only for local steps: loading the actor (whose attributes and
+identity keys are stored separately, so an unlocked read could see a write
+half done), and the recheck and the write. With the lock gone during
+preparation, session and generation no longer suffice: a logout could commit
+between a renewal's load and its write, and the renewal would put the user
+back. So the recheck also requires the stored actor to equal the loaded one.
+If it does not, a login or renewal is refused and retried, and a logout
+reduces the actor now stored, which can only remove privilege, and forgets
+the removed login's session anchors in the OIDC store current at the commit.
+A login or renewal whose policy re-run fails after an install landed is
+refused the same way, since the failure may be the superseded policy's (a
+trusted service the install replaced). A retry costs the node one more round
+trip; a lost race costs nothing else.
+A Zode answering a policy install's `requestAuthentication` with a silent
+renewal retries a `temporarilyUnavailable` refusal a bounded number of times,
+while the same login is current, before it falls back to re-authenticating
+the node, which would drop the user.
+
+The renewal's own OIDC validation admits the fresh token's claims to the
+provider's store and moves its revision, so a refresh of the node's
+attributes -- run by any visa request from the Zode -- would commit those
+claims and make the renewal's recheck refuse it, again on every retry. So a
+visa request's refresh of a node gives way to a login or renewal of the
+node's own actor in progress (a logout admits nothing):
+`PolicyMgr::self_renewals` marks the node, under the node session the
+request was made from, from the request's load until it returns or is
+cancelled. At most one is marked per node session: a node's overlapping
+OIDC renewals are serialized, a second one refused with a retry before its
+blobs are validated. A renewal made under a session since replaced (a
+reconnect) can no longer commit, so it holds up neither the refresh nor the
+new session's renewals. A refresh that finds the node's current session
+marked under the lock writes nothing and is `AttributesIndeterminate`
+(that visa request is denied; the visa service does not retry it), as
+before #247, when the refresh waited for the renewal's lock and was then
+discarded. The reconciler's
+refreshes (the revocation sweep, the policy pass) do not give way: they wait
+for the lock like any commit, so a node's renewals can never defer them, and
+a renewal that then finds its actor changed is refused and retried. The
+full-actor recheck stays as the backstop.
+
+Rejected: a bounded wait in the install (its latency would still depend on
+the attribute service, up to the bound), and splitting the lock into a short
+commit lock and a per-actor guard held across the fetch (one more lock to
+keep in order with the topology lock, for what the unchanged-actor recheck
+already gives). The renewal mark is not that guard: it is not a lock, nothing
+waits on it, policy publication and the reconciler never read it; only a
+visa request's refresh of the node consults it, and gives way.
+([zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247))
 
 **Login and logout re-check every live visa.** Dropping the user namespace
 must revoke visas that needed it (unless device-keyed re-enrichment restores
@@ -1789,8 +1847,9 @@ no adapter docks on a Zode.
 - **Refresh vs reauthorize for adapters.** For a node, an attribute refresh
   fetches outside `PolicyMgr::node_commit_lock` and takes it only to commit,
   discarding its write if the node was re-authorized since its copy was
-  loaded (the `zpr.vs.bootstrap.ident` token differs) or the session or
-  policy generation moved, so a refresh cannot undo a Zode's logout. Adapters keep the older
+  loaded (the `zpr.vs.bootstrap.ident` token differs) or the policy
+  generation moved (a reconnect of the same identity is merged into), so a
+  refresh cannot undo a Zode's logout. Adapters keep the older
   race: `refresh_and_persist_actor` can write back an adapter copy loaded
   before a concurrent renewal. The fix is a shared per-actor lock or a
   revision-checked update.

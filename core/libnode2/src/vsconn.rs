@@ -827,8 +827,15 @@ impl VSConn {
                 Ok(())
             }
 
-            VS2Command::ReauthorizeOwnActor(zpr_addr, oidc, resp_tx) => {
+            VS2Command::ReauthorizeOwnActor(zpr_addr, oidc, mut resp_tx) => {
                 debug!(target: VS_RPC, "VSConn: reauthorize own actor (with OIDC: {})", oidc.is_some());
+                if resp_tx.is_closed() {
+                    // Its caller gave up while it was queued (a policy renewal
+                    // retry past its deadline, zl-zipline#247): sending it now
+                    // would change the actor for an answer nobody reads.
+                    debug!(target: VS_RPC, "VSConn: reauthorize own actor abandoned by its caller; not sent");
+                    return Ok(());
+                }
                 let resp = match cmd_state.vs_handle.as_ref() {
                     None => Err(VSApiError::CommandFailed(
                         "not connected to VS-API".to_string(),
@@ -836,8 +843,18 @@ impl VSConn {
                     Some(vs_h) => {
                         let mut blobs = vec![AuthBlob::SS(self.device_leg())];
                         blobs.extend(oidc.map(AuthBlob::Oidc));
-                        self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs })
-                            .await
+                        // Commands run one at a time: a caller that gave up
+                        // (a policy renewal retry past its deadline,
+                        // zl-zipline#247) must not hold up the next command,
+                        // e.g. its K2 re-authentication, for the rest of the
+                        // RPC timeout. Its answer has nowhere to go.
+                        tokio::select! {
+                            resp = self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs }) => resp,
+                            _ = resp_tx.closed() => {
+                                debug!(target: VS_RPC, "VSConn: reauthorize own actor abandoned: its caller gave up");
+                                return Ok(());
+                            }
+                        }
                     }
                 };
                 if let Err(e) = resp_tx.send(resp) {
@@ -2716,6 +2733,34 @@ mod tests {
                     "bounded by BOOTSTRAP_VISAS_TIMEOUT, took {:?}",
                     started.elapsed()
                 );
+
+                handle.stop().await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            })
+            .await;
+    }
+
+    /// zl-zipline#247: a `reauthorize` of the node's own actor whose caller
+    /// has already given up (a policy renewal retry past its deadline) is
+    /// not sent: it would change the actor for an answer nobody reads.
+    #[tokio::test]
+    async fn reauthorize_own_actor_skips_an_abandoned_request() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (handle, state, task) = connected_vsconn_against_fake_vs().await;
+                let addr: IpAddr = "10.1.1.1".parse().unwrap();
+
+                let (resp_tx, resp_rx) = oneshot::channel();
+                drop(resp_rx);
+                handle
+                    .send_command(VS2Command::ReauthorizeOwnActor(addr, None, resp_tx))
+                    .await
+                    .unwrap();
+                handle
+                    .reauthorize_own_actor(addr, None)
+                    .await
+                    .expect("the request behind the abandoned one is answered");
+                assert_eq!(state.borrow().reauth_requests.len(), 1);
 
                 handle.stop().await.unwrap();
                 let _ = tokio::time::timeout(Duration::from_secs(2), task).await;

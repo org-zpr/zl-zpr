@@ -37,7 +37,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, warn};
 use zpr::vsapi_types::{DenyCode, PacketDesc, Visa};
 
-use crate::actor_attributes::refresh_and_persist_actor;
+use crate::actor_attributes::{DuringRenewal, refresh_and_persist_actor};
 use crate::assembly::Assembly;
 use crate::counters::CounterType;
 use crate::deny_log::deny_code_name;
@@ -286,11 +286,12 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     }
 
     // If necessary, refresh any expired or about-to-expire attributes
-    if let Err(e) = refresh_and_persist_actor(&asm, &mut source_actor).await {
+    if let Err(e) = refresh_and_persist_actor(&asm, &mut source_actor, DuringRenewal::GiveWay).await
+    {
         error!(target: VREQ, "failed to update source actor after refreshing attributes: {}", e);
         return Ok(VisaDecision::Deny(DenyCode::NoReason));
     }
-    if let Err(e) = refresh_and_persist_actor(&asm, &mut dest_actor).await {
+    if let Err(e) = refresh_and_persist_actor(&asm, &mut dest_actor, DuringRenewal::GiveWay).await {
         error!(target: VREQ, "failed to update dest actor after refreshing attributes: {}", e);
         return Ok(VisaDecision::Deny(DenyCode::NoReason));
     }
@@ -847,6 +848,12 @@ pub(crate) mod race_gate {
         /// `VisaMgr::visas_for_node_by_ids`, after a copy passed the fetch check and
         /// before it is built.
         AfterFetchCheck,
+        /// `reauthorize_actor`, right before it validates an OIDC blob, which
+        /// runs without the node commit lock (zl-zipline#247).
+        BeforeReauthValidation,
+        /// `reauthorize_actor`, right before its policy re-run (the trusted-service
+        /// fetch), which runs without the node commit lock (zl-zipline#247).
+        BeforeReauthEnrichment,
         /// `reauthorize_actor`, right after the actor write.
         AfterActorWrite,
         /// A disconnect, between recording its obligation and removing the actor.
@@ -870,17 +877,31 @@ pub(crate) mod race_gate {
     /// `parked.notified()` to learn the code has reached the gate, then
     /// `resume.notify_one()` to let it continue. Single-permit `Notify`
     /// semantics make both directions race-free regardless of arrival order.
+    ///
+    /// Panics if a gate is already armed for `node`: gates are keyed by
+    /// address only and shared by every test in the process, so two tests
+    /// whose nodes had the same address would otherwise park or resume each
+    /// other's requests. The panic comes after the map's lock is released, so
+    /// it does not poison the map for the other tests.
     pub(crate) fn arm(node: IpAddr, point: Point) -> (Arc<Notify>, Arc<Notify>) {
         let parked = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
-        gates().lock().unwrap().insert(
-            node,
-            Gate {
-                point,
-                parked: parked.clone(),
-                resume: resume.clone(),
-            },
-        );
+        let armed = {
+            let mut map = gates().lock().unwrap();
+            let free = !map.contains_key(&node);
+            if free {
+                map.insert(
+                    node,
+                    Gate {
+                        point,
+                        parked: parked.clone(),
+                        resume: resume.clone(),
+                    },
+                );
+            }
+            free
+        };
+        assert!(armed, "a race gate is already armed for {node}");
         (parked, resume)
     }
 
@@ -921,6 +942,23 @@ mod tests {
     use libeval::route::LinkId;
     use std::time::{Duration, SystemTime};
     use zpr::policy_types::{JoinPolicy, PFlags, Scope, Service, ServiceType};
+
+    /// zl-zipline#247 (PR review): arming a second gate for an address that
+    /// already has one panics, so two tests whose gates would collide fail
+    /// loudly instead of parking or resuming each other's requests. The
+    /// panic leaves the gate map usable (it is not poisoned).
+    #[test]
+    fn test_race_gate_refuses_a_second_gate_for_an_address() {
+        let node: IpAddr = "fd5a:5052::247".parse().unwrap();
+        let _first = race_gate::arm(node, race_gate::Point::AfterEval);
+        let second = std::panic::catch_unwind(|| {
+            race_gate::arm(node, race_gate::Point::AfterRefresh);
+        });
+        race_gate::disarm(&node);
+        assert!(second.is_err(), "a second gate for the address must panic");
+        let _again = race_gate::arm(node, race_gate::Point::AfterEval);
+        race_gate::disarm(&node);
+    }
     use zpr::write_to::WriteTo;
 
     /// Builds a Policy that declares one Authentication service with the given id.
