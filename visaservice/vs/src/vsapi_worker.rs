@@ -23,8 +23,8 @@ use zpr::write_to::WriteTo;
 use crate::assembly::Assembly;
 use crate::config;
 use crate::connection_control::{
-    CommitRecheck, ConnectionControl, actor_prepared_vinst, attributes_dropped, policy_moved_error,
-    recheck_before_commit,
+    CommitRecheck, ConnectionControl, Expect, actor_prepared_vinst, attributes_dropped,
+    policy_moved_error, recheck_before_commit,
 };
 use crate::counters::CounterType;
 use crate::db::Obligation;
@@ -694,7 +694,7 @@ async fn mint_login_nonce_for_handle(
     session: &str,
 ) -> Result<(String, SystemTime), MintError> {
     let _guard = asm.policy_mgr.node_commit_lock.lock().await;
-    if recheck_before_commit(asm, &node_addr, Some(session), None)
+    if recheck_before_commit(asm, &node_addr, Expect::Session(session), None)
         .await
         .is_err()
     {
@@ -707,10 +707,11 @@ async fn mint_login_nonce_for_handle(
 
 /// Persist an authenticated node (its fresh `zpr.session` included) while
 /// holding the self-renewal lock (`PolicyMgr::node_commit_lock`). A
-/// node's reauthorization of its own actor holds the same lock from loading the
-/// actor to persisting it, so this write can never land between that renewal's
-/// session check and its write and be overwritten with the old session (#63
-/// review). The lock is held only for the write, not for authentication.
+/// node's reauthorization of its own actor rechecks the stored session under
+/// the same lock right before its write, so this write can never land between
+/// that recheck and the renewal's write and be overwritten with the old
+/// session (#63 review, zl-zipline#247). The lock is held only for the write,
+/// not for authentication.
 ///
 /// Before the write, the shared commit-time recheck (#63 review audit): the
 /// actor was authorized under the policy generation stamped in its
@@ -743,7 +744,7 @@ async fn add_node_serialized(
 ) -> Result<(), ServiceError> {
     let _guard = asm.policy_mgr.node_commit_lock.lock().await;
     if let Some(addr) = node_actor.get_zpr_addr()
-        && recheck_before_commit(asm, addr, None, actor_prepared_vinst(node_actor)).await?
+        && recheck_before_commit(asm, addr, Expect::None, actor_prepared_vinst(node_actor)).await?
             == CommitRecheck::PolicyMoved
     {
         return Err(policy_moved_error());

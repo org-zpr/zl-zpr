@@ -212,22 +212,26 @@ actor (the `reauthorize` target is the calling node's address):
 - **One commit-time recheck.** Every writer of a node's own actor commits
   under the node commit lock (`PolicyMgr::node_commit_lock`) and calls one
   shared helper, `recheck_before_commit`, just before the write. It checks
-  that the stored `zpr.session` is the one expected (else `authError`) and
-  reports whether the policy generation moved since the write was prepared.
-  Two kinds of writer differ in what the lock covers. `reauthorize` of the
-  node's own actor, `open`, `getLoginNonce` and `disconnect` hold it from
-  the read their write is based on until the write, so their preparation is
-  serialized too. The node `authenticate` persist and the attribute refresh
-  prepare *outside* the lock (authentication, the network fetch of trusted
-  attributes) and take it only to commit; there, the recheck -- plus, for a
-  refresh, the identity token -- rejects a preparation that went stale, so
-  their reads and fetches are not serialized with a login or logout, but a
-  stale result is never written:
+  that the stored `zpr.session` is the one expected (else `authError`), for
+  `reauthorize` also that the stored actor is otherwise unchanged since it
+  was loaded, and reports whether the policy generation moved since the
+  write was prepared. Two kinds of writer differ in what the lock covers.
+  `open`, `getLoginNonce` and `disconnect` hold it from the read their write
+  is based on until the write, so their preparation is serialized too; none
+  of them does network work. `reauthorize` of the node's own actor, the node
+  `authenticate` persist and the attribute refresh prepare *outside* the
+  lock (blob validation, which may fetch a JWKS; authentication; the policy
+  re-run and its network fetch of trusted attributes) and take it only to
+  commit; there, the recheck -- plus, for a refresh, the identity token --
+  rejects a preparation that went stale, so their reads and fetches are not
+  serialized with a login, logout or policy install, but a stale result is
+  never written
+  ([zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247)):
 
-  | Writer | Session checked | On a moved generation |
+  | Writer | Session checked | On a moved generation or a changed actor |
   |---|---|---|
-  | `reauthorize` login or renewal of the node's own actor | the calling handle's, at load and at commit | refused, `temporarilyUnavailable` |
-  | `reauthorize` logout (and its outage fallback) | the calling handle's, at load and at commit | the reduced actor is persisted (above) |
+  | `reauthorize` login or renewal of the node's own actor | the calling handle's, at load; at commit, the whole loaded actor | refused, `temporarilyUnavailable` |
+  | `reauthorize` logout (and its outage fallback) | the calling handle's, at load; at commit, the whole loaded actor | the reduced actor is persisted (above); for a changed actor, the stored actor reduced |
   | node `authenticate` persist (a `Reset` connect's teardown of the old node state runs only after the recheck, in the same locked commit) | — (it writes the new session) | refused, `temporarilyUnavailable`; the node authenticates again, its old state untouched |
   | `open` (session resume) | load and write both under the lock | — (no re-authorization) |
   | `getLoginNonce` mint | the handle's | — |
@@ -235,10 +239,12 @@ actor (the `reauthorize` target is the calling node's address):
   | `disconnect` | the actor record is removed under the lock | — |
   | policy install | — | publication itself takes the lock |
 
-  So two concurrent logins cannot both classify as a gain; a stale handle
-  cannot act on, or mint for, a newer session; a reconnect, refresh or
-  disconnect cannot land between a self-renewal's check and its write; and
-  nothing prepared under a superseded policy is committed. Because policy
+  So of two concurrent logins only the first to commit succeeds (the other
+  finds the actor changed and retries); a renewal prepared before a logout
+  committed cannot put the user back; a stale handle cannot act on, or mint
+  for, a newer session; a reconnect, refresh or disconnect cannot land
+  between a self-renewal's check and its write; and nothing prepared under a
+  superseded policy or from a superseded actor is committed. Because policy
   publication takes the same lock, an install lands either before a commit's
   recheck (which then sees the new generation) or after its write (which the
   install's reconciliation and re-authentication obligation then cover). The
@@ -1036,12 +1042,27 @@ renewal or node authentication under a moved generation is refused and
 retried. A valid logout from the current session instead commits a reduced
 actor, because refusing it would leave the user's login in place; a stale
 handle's logout is still refused by the session check. Policy publication takes the same lock, so
-an install can never land between a commit's recheck and its write. The
-trade-off is that an install waits behind any in-flight login or logout,
-including its attribute fetch from a possibly slow, networked attribute
-service ([org-zpr/zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247)).
+an install can never land between a commit's recheck and its write.
 ([visaservice#63](https://github.com/org-zpr/zl-zpr-visaservice/pull/63),
 [zl-zipline#232](https://github.com/org-zpr/zl-zipline/issues/232))
+
+**No network work under the node commit lock.** `reauthorize` first held the
+lock from loading the node's actor to its write, so an install waited behind
+an in-flight login or logout, including its OIDC validation and its fetch from
+a possibly slow, networked attribute service. Now it prepares without the lock,
+as the node `authenticate` persist and the attribute refresh already did, and
+takes it only for the recheck and the write. With the lock gone during
+preparation, session and generation no longer suffice: a logout could commit
+between a renewal's load and its write, and the renewal would put the user
+back. So the recheck also requires the stored actor to equal the loaded one.
+If it does not, a login or renewal is refused and retried, and a logout
+reduces the actor now stored, which can only remove privilege. A retry costs
+the node one more round trip; a lost race costs nothing else. Rejected: a
+bounded wait in the install (its latency would still depend on the attribute
+service, up to the bound), and splitting the lock into a short commit lock and
+a per-actor guard held across the fetch (one more lock to keep in order with
+the topology lock, for what the unchanged-actor recheck already gives).
+([zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247))
 
 **Login and logout re-check every live visa.** Dropping the user namespace
 must revoke visas that needed it (unless device-keyed re-enrichment restores

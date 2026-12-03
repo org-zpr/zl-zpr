@@ -164,23 +164,25 @@ pub struct PolicyMgr {
     /// node's own actor -- `reauthorize` of its own actor, the node
     /// `authenticate` persist, `open`, the login-nonce mint, a node's
     /// attribute-refresh write and a disconnect's actor removal -- holds it
-    /// from the read its write is based on through the write, and calls
-    /// `connection_control::recheck_before_commit` just before committing.
-    /// Policy publication takes it too, so an install is serialized with that
-    /// recheck and write: it lands either before the recheck (which then sees
-    /// the new generation) or after the write (which the install's own
-    /// reconciliation then sees). The cost is that an install waits behind an
-    /// in-flight login or logout, including its attribute fetch
-    /// (org-zpr/zl-zipline#247).
+    /// through its write, and calls `connection_control::recheck_before_commit`
+    /// just before committing. `open`, the mint and a disconnect also hold it
+    /// from the read their write is based on; the others prepare without it
+    /// (authentication, blob validation, the trusted-service fetch) and take it
+    /// only to commit, where the recheck rejects a preparation that went stale
+    /// (zl-zipline#247). No holder does network work under it. Policy
+    /// publication takes it too, so an install is serialized with that recheck
+    /// and write: it lands either before the recheck (which then sees the new
+    /// generation) or after the write (which the install's own reconciliation
+    /// then sees).
     ///
     /// **Lock order (with #224's topology operation lock, [crate::topology_mgr::TopoOps]):**
     /// `update_lock` -> topology lock -> `node_commit_lock`. A path that holds
     /// the topology guard may take this lock (policy publication, the node
     /// `authenticate` persist, `open`, a disconnect's actor removal, a node's
     /// refresh commit); a path that holds this lock must never wait for the
-    /// topology guard -- so `reauthorize`, which holds it across its attribute
-    /// fetch, releases it before any disconnect -- otherwise each could wait for
-    /// the other forever.
+    /// topology guard -- so `reauthorize`, which holds it from its recheck
+    /// through its write, releases it before any disconnect -- otherwise each
+    /// could wait for the other forever.
     /// ponytail: one global lock; per-address locks if node commits become
     /// frequent (today: Zode logins/logouts, node authentications, refreshes).
     pub(crate) node_commit_lock: tokio::sync::Mutex<()>,

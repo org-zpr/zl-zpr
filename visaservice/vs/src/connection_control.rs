@@ -138,14 +138,40 @@ impl OidcSessionRecord {
     }
 }
 
-/// What [recheck_before_commit] found about the policy generation.
+/// What [recheck_before_commit] found.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CommitRecheck {
-    /// The live generation is the one the write was prepared under.
+    /// The stored actor and the live generation are the ones the write was
+    /// prepared from.
     Current,
     /// A policy install landed since the write was prepared; the caller
     /// refuses, or (a logout) commits a reduced actor instead.
     PolicyMoved,
+    /// The stored actor (carried here) is no longer the one the write was
+    /// prepared from, though its session is: another commit landed since --
+    /// a logout, a login, a renewal or an attribute refresh (zl-zipline#247).
+    /// The caller refuses, or (a logout) reduces this stored actor instead.
+    ActorChanged(Actor),
+}
+
+/// What [recheck_before_commit] requires of the stored actor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Expect<'a> {
+    /// Nothing: the write replaces whatever is stored (a node authenticate
+    /// persist writes a new session).
+    None,
+    /// The stored actor exists and carries exactly this `zpr.session`.
+    Session(&'a str),
+    /// The stored actor exists, carries this loaded actor's `zpr.session`, and
+    /// is otherwise unchanged too (a reauthorize prepared without the lock).
+    Unchanged(&'a Actor),
+}
+
+/// The `zpr.session` an actor carries, if any.
+fn actor_session(actor: &Actor) -> Option<&str> {
+    actor
+        .get_attribute(key::SESSION)
+        .and_then(|a| a.get_single_value().ok())
 }
 
 /// The one commit-time recheck for every write to a node's own actor that was
@@ -155,33 +181,48 @@ pub(crate) enum CommitRecheck {
 /// [crate::policy_mgr::PolicyMgr::node_commit_lock] -- which every writer of a node's own
 /// actor takes -- and calls this right before it commits:
 ///
-/// - `expected_session`: when `Some`, the stored actor must still exist and
-///   carry exactly that `zpr.session`; otherwise the node re-authenticated (or
-///   was disconnected) since the write was prepared, and committing would
-///   write an old session or a removed actor back. Generic `AuthError`.
+/// - `expect`: with [Expect::Session] or [Expect::Unchanged], the stored actor
+///   must still exist and carry exactly the expected `zpr.session`; otherwise
+///   the node re-authenticated (or was disconnected) since the write was
+///   prepared, and committing would write an old session or a removed actor
+///   back. Generic `AuthError`. With [Expect::Unchanged], a stored actor that
+///   has the session but differs from the loaded one in any other way is
+///   [CommitRecheck::ActorChanged]: a reauthorize prepares without the lock
+///   (zl-zipline#247), so another commit may have landed meanwhile.
 /// - `prepared_vinst`: when `Some`, the policy generation the write was
 ///   prepared (validated, authorized, enriched) under. A different live
 ///   generation is [CommitRecheck::PolicyMoved]: that install's reconciliation
 ///   may already have looked at the pre-write actor.
+///
+/// A changed actor is reported before a moved generation; the callers that
+/// distinguish them treat both the same way, except that a logout reduces the
+/// stored actor rather than the loaded one.
 pub(crate) async fn recheck_before_commit(
     asm: &Assembly,
     zpr_addr: &IpAddr,
-    expected_session: Option<&str>,
+    expect: Expect<'_>,
     prepared_vinst: Option<u64>,
 ) -> Result<CommitRecheck, ServiceError> {
+    let expected_session = match expect {
+        Expect::None => None,
+        Expect::Session(session) => Some(session),
+        Expect::Unchanged(loaded) => Some(actor_session(loaded).unwrap_or_default()),
+    };
     if let Some(expected) = expected_session {
         let stored = asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await?;
-        let stored_session = stored
-            .as_ref()
-            .and_then(|a| a.get_attribute(key::SESSION))
-            .and_then(|a| a.get_single_value().ok());
-        if stored_session.as_deref() != Some(expected) {
+        if stored.as_ref().and_then(actor_session) != Some(expected) {
             info!(target: CC, "write to {zpr_addr} refused: the node re-authenticated or left while it was prepared");
             return Err(ApiResponseError::new_code_msg(
                 ErrorCode::AuthError,
                 "authentication rejected",
             )
             .into());
+        }
+        if let (Expect::Unchanged(loaded), Some(stored)) = (expect, stored)
+            && stored != *loaded
+        {
+            info!(target: CC, "write to {zpr_addr}: the actor changed while it was prepared");
+            return Ok(CommitRecheck::ActorChanged(stored));
         }
     }
     if let Some(vinst) = prepared_vinst
@@ -193,14 +234,16 @@ pub(crate) async fn recheck_before_commit(
     Ok(CommitRecheck::Current)
 }
 
-/// The refusal for a write whose policy generation moved before it committed:
-/// `temporarilyUnavailable` with a short retry, so the node repeats the
-/// operation under the new policy (#63 review). A login also needs a fresh
-/// nonce, since the old one is spent.
+/// The refusal for a write whose policy generation, or stored actor, moved
+/// before it committed ([CommitRecheck::PolicyMoved],
+/// [CommitRecheck::ActorChanged]): `temporarilyUnavailable` with a short
+/// retry, so the node repeats the operation under the new policy and state
+/// (#63 review, zl-zipline#247). A login also needs a fresh nonce, since the
+/// old one is spent.
 pub(crate) fn policy_moved_error() -> ServiceError {
     ApiResponseError::new(
         ErrorCode::TemporarilyUnavailable,
-        "policy changed; retry",
+        "state changed; retry",
         config::LOGIN_POLICY_CHANGED_RETRY_SECS,
     )
     .into()
@@ -1307,15 +1350,14 @@ impl ConnectionControl {
             }
         }
 
-        // A node renewing its own actor holds the self-renewal lock for the
-        // whole operation, from loading the actor to recording the OIDC
-        // anchors (#63 review): the namespace classification below must still
-        // describe the actor that gets persisted.
-        let self_reauth_guard = if zpr_addr == *connect_via {
-            Some(asm.policy_mgr.node_commit_lock.lock().await)
-        } else {
-            None
-        };
+        // Everything up to the commit -- loading the actor, classifying the
+        // request, validating the blobs and the policy re-run with its
+        // trusted-service fetch -- runs WITHOUT the node commit lock, so a
+        // policy install never waits on an attribute service
+        // (zl-zipline#247). A node renewing its own actor takes the lock only
+        // to commit; its recheck there refuses to commit over an actor that
+        // changed meanwhile, so the classification below still describes the
+        // actor that gets replaced.
 
         // The renewal target must be a live actor admitted through the
         // calling node. An unknown address or one behind a different node is
@@ -1563,34 +1605,49 @@ impl ConnectionControl {
             ));
         }
 
-        // The commit-time recheck (#63 review audit), under the self-renewal
-        // lock: the node's session must be the one loaded, and the policy
-        // generation the one this renewal was authorized under. A login or
-        // renewal under a moved generation is refused (retry under the new
-        // policy); a logout is never refused -- that would leave the login in
-        // place -- so it commits the reduced actor under the current policy,
-        // with no attribute enriched under the superseded snapshot.
-        if self_renewal {
-            let loaded_session = actor
-                .get_attribute(key::SESSION)
-                .and_then(|a| a.get_single_value().ok());
+        // The commit (#63 review audit, zl-zipline#247): a node renewing its
+        // own actor takes the node commit lock only now, and holds it through
+        // the write, the denylist re-check and the OIDC anchors. The recheck
+        // under it requires the stored actor to be the one loaded (same
+        // session, nothing else changed) and the policy generation to be the
+        // one this renewal was authorized under. A login or renewal over a
+        // changed actor or a moved generation is refused (retry under the new
+        // state); a logout is never refused -- that would leave the login in
+        // place -- so it reduces the actor now stored and commits that under
+        // the current policy, with no attribute enriched under a superseded
+        // snapshot or from a superseded actor.
+        let mut changed_meanwhile: Option<Actor> = None;
+        let self_reauth_guard = if self_renewal {
+            let guard = asm.policy_mgr.node_commit_lock.lock().await;
             let recheck = recheck_before_commit(
                 &asm,
                 &zpr_addr,
-                Some(loaded_session.as_deref().unwrap_or_default()),
+                Expect::Unchanged(&actor),
                 Some(psnap.vinst()),
             )
             .await?;
-            if recheck == CommitRecheck::PolicyMoved {
+            if recheck != CommitRecheck::Current {
                 if !dropping_user {
                     return Err(policy_moved_error());
                 }
-                info!(target: CC, "logout of {zpr_addr}: policy changed; persisting it without re-enrichment");
+                info!(target: CC, "logout of {zpr_addr}: policy or actor changed; persisting it without re-enrichment");
+                if let CommitRecheck::ActorChanged(stored) = recheck {
+                    changed_meanwhile = Some(stored);
+                }
                 let current = asm.policy_mgr.get_current_snapshot();
-                renewed = logout_without_reauthorization(&actor, current.policy());
+                renewed = logout_without_reauthorization(
+                    changed_meanwhile.as_ref().unwrap_or(&actor),
+                    current.policy(),
+                );
                 logout_without_enrichment = true;
             }
-        }
+            Some(guard)
+        } else {
+            None
+        };
+        // The actor this write replaces: the stored one when a logout found it
+        // changed, otherwise the one loaded (the recheck proved them equal).
+        let replaced = changed_meanwhile.as_ref().unwrap_or(&actor);
         // Re-mint the VS identity token with a fresh expiration (PR #19
         // review): the connect-time token rode through as an authenticated
         // claim, but keeping it would cap the renewed actor at the ORIGINAL
@@ -1628,7 +1685,7 @@ impl ConnectionControl {
         // renewal that keeps the namespaces but lost an attribute value
         // (zl-zipline#265), e.g. a claim missing from the renewed token.
         let needs_visa_sweep =
-            user_change != UserNamespaceChange::Keep || attributes_dropped(&actor, &renewed);
+            user_change != UserNamespaceChange::Keep || attributes_dropped(replaced, &renewed);
 
         // Visas follow the namespace change (g27 q4): a logout must revoke visas
         // that needed user attributes, and a login can invalidate visas through a
@@ -1756,7 +1813,7 @@ impl ConnectionControl {
         // A logout also forgets the dropped login's session anchors, so a
         // later silent renewal can never bind to them.
         if dropping_user {
-            let dropped_authority = actor
+            let dropped_authority = replaced
                 .get_attribute(key::USER_AUTHORITY)
                 .and_then(|a| a.get_single_value().ok());
             if let Some(svc) = dropped_authority.and_then(|id| psnap.oidc_service_by_id(&id)) {
@@ -9562,8 +9619,10 @@ pub(crate) mod tests {
     }
 
     /// Review fix (#63, Codex P1), deterministic half: a node's
-    /// self-renewal does not start while another one holds the
-    /// self-renewal lock, and completes once it is released.
+    /// self-renewal does not commit while another one holds the node commit
+    /// lock, and completes once it is released. It prepares (validates its
+    /// blobs, re-runs policy) without the lock; only its write waits
+    /// (zl-zipline#247).
     #[tokio::test]
     async fn test_self_reauth_waits_for_serialization_lock() {
         let cn = "zode-s.zpr";
@@ -9579,7 +9638,10 @@ pub(crate) mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!task.is_finished(), "a self-renewal must wait for the lock");
+        assert!(
+            !task.is_finished(),
+            "a self-renewal's commit must wait for the lock"
+        );
         drop(guard);
         task.await
             .unwrap()
@@ -9616,7 +9678,7 @@ pub(crate) mod tests {
         let cn = "zode-u.zpr";
         let (asm, _cc, addr, _privkey) = zode_fixture(cn).await;
         assert_eq!(
-            recheck_before_commit(&asm, &addr, Some(ZODE_SESSION), None)
+            recheck_before_commit(&asm, &addr, Expect::Session(ZODE_SESSION), None)
                 .await
                 .unwrap(),
             CommitRecheck::Current
@@ -9635,7 +9697,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_auth_rejected(api_err(
-            recheck_before_commit(&asm, &addr, Some(ZODE_SESSION), None).await,
+            recheck_before_commit(&asm, &addr, Expect::Session(ZODE_SESSION), None).await,
         ));
     }
 
@@ -9848,9 +9910,14 @@ pub(crate) mod tests {
         let (asm, _cc, addr, privkey) = zode_fixture(cn).await;
         let psnap = asm.policy_mgr.get_current_snapshot();
         assert_eq!(
-            recheck_before_commit(&asm, &addr, Some(ZODE_SESSION), Some(psnap.vinst()))
-                .await
-                .unwrap(),
+            recheck_before_commit(
+                &asm,
+                &addr,
+                Expect::Session(ZODE_SESSION),
+                Some(psnap.vinst())
+            )
+            .await
+            .unwrap(),
             CommitRecheck::Current
         );
         let pubkey_der = privkey.public_key_to_der().unwrap();
@@ -9859,9 +9926,14 @@ pub(crate) mod tests {
             .await
             .expect("a new policy installs");
         assert_eq!(
-            recheck_before_commit(&asm, &addr, Some(ZODE_SESSION), Some(psnap.vinst()))
-                .await
-                .unwrap(),
+            recheck_before_commit(
+                &asm,
+                &addr,
+                Expect::Session(ZODE_SESSION),
+                Some(psnap.vinst())
+            )
+            .await
+            .unwrap(),
             CommitRecheck::PolicyMoved
         );
         let api = api_err::<()>(Err(policy_moved_error()));
@@ -10200,6 +10272,63 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(5), op)
             .await
             .expect("must not wait for a reauthorize's trusted-service fetch")
+    }
+
+    /// zl-zipline#247: the recheck for a write prepared from a loaded actor
+    /// ([Expect::Unchanged]) reports a stored actor that changed in anything
+    /// but its session, carrying the stored actor; a changed session is still
+    /// the generic `AuthError`.
+    #[tokio::test]
+    async fn test_recheck_before_commit_reports_changed_actor() {
+        let cn = "zode-247d.zpr";
+        let (asm, _cc, addr, _privkey) = zode_fixture(cn).await;
+        let loaded = stored_actor(&asm, addr).await;
+        assert_eq!(
+            recheck_before_commit(&asm, &addr, Expect::Unchanged(&loaded), None)
+                .await
+                .unwrap(),
+            CommitRecheck::Current
+        );
+
+        let mut changed = loaded.clone();
+        changed
+            .add_attribute(
+                AttributeSource::new("hr")
+                    .builder("device.clearance")
+                    .expires_in(Duration::from_secs(600))
+                    .value("secret"),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&changed, &Default::default())
+            .await
+            .unwrap();
+        let stored = stored_actor(&asm, addr).await;
+        assert_eq!(
+            recheck_before_commit(&asm, &addr, Expect::Unchanged(&loaded), None)
+                .await
+                .unwrap(),
+            CommitRecheck::ActorChanged(stored.clone())
+        );
+        assert_eq!(
+            recheck_before_commit(&asm, &addr, Expect::Session(ZODE_SESSION), None)
+                .await
+                .unwrap(),
+            CommitRecheck::Current,
+            "a session-only recheck ignores the other attributes"
+        );
+
+        let mut new_session = stored;
+        new_session
+            .add_attribute(Attribute::builder(key::SESSION).value("a-newer-session"))
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&new_session, &Default::default())
+            .await
+            .unwrap();
+        assert_auth_rejected(api_err(
+            recheck_before_commit(&asm, &addr, Expect::Unchanged(&loaded), None).await,
+        ));
     }
 
     /// zl-zipline#247 acceptance: a policy install does not wait for a Zode
