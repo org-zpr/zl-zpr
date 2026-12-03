@@ -1190,12 +1190,14 @@ decide whether a topology can be sent, a different question.
 - **The trade-off.** A Zode that vanishes without a disconnect keeps its
   observation known until its actor is removed: by `notifyDisconnect`, by the
   departure removal (`ZODE_DEPARTURE_GRACE`, 10 s after a peer reports a link
-  of it `down`), or by the startup cull (`ActorMgr::refresh_state`, last seen
-  more than 4 h ago).
+  of it `down`), or by the startup cull (`ActorMgr::refresh_state`, which runs
+  only when the visa service starts and removes a node last seen more than 4 h
+  before).
 - **The longer window.** A Zode that left while the visa service was down has
   its actor restored at startup. A peer's dial to its old address ends in
   `failed`, not `down`, and `failed` schedules no departure check, so the
-  actor stays until the 4 h cull. The pair is marked failed (rule 13a) and
+  actor stays until a later visa-service start finds it stale, which may be
+  never. The pair is marked failed (rule 13a) and
   left out, so the cost is one wasted dial per pair until a session start
   clears it.
 - **Why that is acceptable.** A dial to an address that now belongs to someone

@@ -826,8 +826,9 @@ J2 and *Design decisions*):
   node actor, zl-zipline#287), so once the visa service removes a vanished
   Zode's actor, its IP, perhaps reassigned by DHCP or CGNAT, is no longer
   proposed. Until then a topology built meanwhile may still carry it: up to
-  the departure grace after a peer reports the link `down`, and up to the 4 h
-  startup cull for a Zode that left while the visa service was down. A dial
+  the departure grace after a peer reports the link `down`, and, for a Zode
+  that left while the visa service was down, until a later visa-service start
+  culls it as last seen more than 4 h before. A dial
   that reaches the IP's new holder is refused by the dialer's CN check, so a
   peer is never linked to the wrong Zode (ZODE_LINKS.md, *Design decisions*,
   "An observation is known while its Zode is registered").

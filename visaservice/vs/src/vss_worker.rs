@@ -932,11 +932,12 @@ pub(crate) async fn proposed_links(
 /// Accepted trade-off (operator, 2026-12-03). A Zode that vanishes without a disconnect
 /// keeps its observation known until its actor is removed: by `notify_disconnect`, by
 /// the departure removal ([crate::config::ZODE_DEPARTURE_GRACE] after a peer reports a
-/// link of it `down`, zl-zipline#284), or by the startup cull
-/// (`ActorMgr::refresh_state`, last seen more than 4 h ago). The longer window: a Zode
-/// that left while the visa service was down has its actor restored at startup; a
-/// peer's dial to its old address ends `failed`, not `down`, and `failed` schedules no
-/// departure check, so the actor stays until the 4 h cull. The pair is marked failed
+/// link of it `down`, zl-zipline#284), or by the startup cull (`ActorMgr::refresh_state`,
+/// which runs only when the visa service starts and removes a node last seen more than
+/// 4 h before). The longer window: a Zode that left while the visa service was down has
+/// its actor restored at startup; a peer's dial to its old address ends `failed`, not
+/// `down`, and `failed` schedules no departure check, so the actor stays until a later
+/// visa-service start finds it stale, which may be never. The pair is marked failed
 /// (R13a) and left out, so the cost is one wasted dial per pair until a session start
 /// clears it. The window is safe because a dial that reaches whoever holds the address
 /// now is refused by the dialer's CN check (`check_keyed_peer`, `Refusal::WrongCn`, in
