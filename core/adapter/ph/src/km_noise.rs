@@ -111,7 +111,8 @@ pub struct KmNoise {
     /// result of key exchange
     peer_cert: Option<PeerCertificate>,
     /// The initiator's first handshake message, kept so it can be sent
-    /// again unchanged in answer to a check reply (zl-zipline#291).
+    /// again unchanged in answer to a check reply (zl-zipline#291). A copy
+    /// of its own bytes, released once the reply is read.
     first_msg: Option<Bytes>,
     /// How many check replies this attempt has answered
     /// ([config::MAX_CHECK_REPLIES_PER_ATTEMPT]).
@@ -541,7 +542,7 @@ impl KeyManagerStateMachine for KmNoise {
             };
             self.hs_state = Some(initiator);
             self.hs_sent_t = Some(Instant::now());
-            self.first_msg = Some(hs_msg.clone());
+            self.first_msg = Some(Bytes::copy_from_slice(&hs_msg));
             Ok(Some(hs_msg))
         } else {
             let responder = match snow::Builder::new(np)
@@ -620,8 +621,10 @@ impl KeyManagerStateMachine for KmNoise {
                 return Err(KmError::UnreadableMessage);
             }
             Ok(len) => {
-                // message read; clear timeout
+                // message read; clear timeout, and the first message is
+                // never sent again
                 self.hs_sent_t = None;
+                self.first_msg = None;
                 let msg_nr = self.msg_nr;
                 self.msg_nr += 1;
                 if msg_carries_zpi_payload(msg_nr) {
@@ -1776,6 +1779,36 @@ mod test {
                 .is_none()
         );
         assert_transport_interoperates(&initiator, &responder);
+    }
+
+    /// p90 (zl-zipline#291): the dialer keeps its first message only while
+    /// it may need to send it again, and then only its own bytes.
+    #[test]
+    fn test_initiator_keeps_its_first_message_only_until_the_reply() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        let kept = initiator
+            .first_msg
+            .as_ref()
+            .expect("kept for check replies");
+        assert_eq!(kept, &msg0);
+        assert!(
+            kept.is_unique(),
+            "a copy, not a view of the handshake buffer"
+        );
+
+        responder.reset().unwrap();
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        initiator.handle_message(&msg1, KM_ID_NOISE).unwrap();
+        assert!(
+            initiator.first_msg.is_none(),
+            "released once the reply is read"
+        );
     }
 
     /// p90 (zl-zipline#291): a dropped message leaves the dialer's
