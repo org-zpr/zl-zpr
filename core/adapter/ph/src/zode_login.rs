@@ -945,16 +945,17 @@ pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
                             // logout), and K2 must not wait for them. A
                             // renewal still asking its agent does not hold the
                             // lock and is not waited for.
-                            let serial = tokio::time::timeout(
+                            // Whether or not the lock was had in time, a
+                            // renewal recorded meanwhile answers the request.
+                            let _serial = tokio::time::timeout(
                                 POLICY_RENEWAL_RETRY_WINDOW,
                                 asm.zode_login.reauth_lock.lock(),
                             )
                             .await;
-                            if serial.is_ok()
-                                && asm
-                                    .zode_login
-                                    .last_user_reauth()
-                                    .is_some_and(|submitted| submitted >= asked)
+                            if asm
+                                .zode_login
+                                .last_user_reauth()
+                                .is_some_and(|submitted| submitted >= asked)
                             {
                                 break Ok(());
                             }
@@ -1821,6 +1822,43 @@ pub(crate) mod tests {
                     "K2 although the lock is never released"
                 );
                 assert!(asked.elapsed() < POLICY_RENEWAL_RETRY_WINDOW * 2 + Duration::from_secs(3));
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a renewal that lands during the
+    /// wait after the deadline answers the request even when the
+    /// `reauthorize` lock is still taken at the end of that wait (here held
+    /// by the test throughout).
+    #[tokio::test]
+    async fn policy_reauth_renewal_during_the_bounded_wait_answers_it() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                fake.borrow_mut()
+                    .reauth_errors
+                    .push_back(ErrorCode::TemporarilyUnavailable);
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await
+                );
+                let _held = asm.zode_login.reauth_lock.lock().await;
+                // Past the retry deadline, a renewal lands.
+                tokio::time::sleep(POLICY_RENEWAL_RETRY_WINDOW + Duration::from_secs(2)).await;
+                let generation = asm.zode_login.current_generation().expect("logged in");
+                asm.zode_login.renewed(
+                    generation,
+                    SystemTime::now(),
+                    SystemTime::now() + Duration::from_secs(3600),
+                );
+
+                tokio::time::sleep(POLICY_RENEWAL_RETRY_WINDOW).await;
+                assert_eq!(fake.borrow().connects.len(), 1, "no K2");
+                assert!(asm.zode_login.is_logged_in());
             })
             .await;
     }
