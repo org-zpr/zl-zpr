@@ -556,8 +556,8 @@ function last_handoff_ids() {
 }
 
 # Succeed when $1 is exactly two different visa IDs, both from the visa
-# service: at least MIN_VISA_ID (config.rs), so never ph's self-granted
-# VS-API pair, IDs 1 and 2. $2 is the assertion message.
+# service: at least MIN_VISA_ID (config.rs), the visa service's lowest ID.
+# $2 is the assertion message.
 function assert_issued_ids() {
   local IDS
   read -r -a IDS <<< "$1"
@@ -589,7 +589,8 @@ function assert_new_ids() {
 # Check the joiner's visa table as it starts (J1, J4), from its log $1:
 # every visa inserted into its table (visa_table.rs logs each insert) up to
 # the first installed hand-off is exactly the hand-off $2, and the log never
-# shows ph's self-granted VS-API pair, IDs 1 and 2.
+# shows a visa with ID 1 or 2, below any the visa service issues (ph granted
+# itself those before zl-zipline#279).
 function assert_joiner_table() {
   local INSERTED
   INSERTED=$(sed -nE '/installed bootstrap visas/q; s/.*Visa inserted into VisaTable ID: ([0-9]+),.*/\1/p' "$1" \
@@ -600,7 +601,7 @@ function assert_joiner_table() {
     echo "ASSERTION FAILED: the joiner's table holds [$INSERTED], not only its bootstrap visas ($2)"
     return 1
   fi
-  assert_no_log "$1" 'Visa inserted into VisaTable ID: [12],' "the joiner never grants itself VS-API visas 1 and 2"
+  assert_no_log "$1" 'Visa inserted into VisaTable ID: [12],' "the joiner holds no visa with ID 1 or 2"
 }
 
 # J11 after a join of Zode $2 with the hand-off $3 ("FORWARD REVERSE"): wait

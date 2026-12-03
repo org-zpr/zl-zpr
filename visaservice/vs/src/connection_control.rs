@@ -8010,7 +8010,6 @@ pub(crate) mod tests {
         use crate::assembly::tests::new_assembly_for_tests;
         use crate::test_helpers::{make_actor_with_services_defexp, make_adapter_actor_defexp};
         use libeval::attribute::ROLE_NODE;
-        use std::net::SocketAddr;
         use tokio::sync::mpsc;
 
         const NODE: &str = "fd5a:5052:3000::2";
@@ -8195,20 +8194,16 @@ pub(crate) mod tests {
                 }
             }
 
-            // ... and registers its VSS before any VS-adapter re-dock.
-            let vss_sockaddr = SocketAddr::new(node_addr, VSS_PORT);
-            let visas = asm
-                .visa_mgr
-                .post_register_vss_visas_for_node(asm.clone(), &node_addr, &vss_sockaddr, None)
+            // ... and registers its VSS before any VS-adapter re-dock. This node is the
+            // one the visa service docks on, which gets no VSS visa in its reply
+            // (zl-zipline#279), so mint the VS→VSS visa directly: that mint, with the
+            // visa service as its source, is what failed with SourceNotFound.
+            crate::core_visas::issue_vss_visa(&asm, &node_addr, VSS_PORT, None)
                 .await
                 .expect(
-                    "register_vss must not depend on the VS adapter's re-auth \
+                    "the VS→VSS mint must not depend on the VS adapter's re-auth \
                      winning the race against the restarted node",
                 );
-            assert!(
-                !visas.is_empty(),
-                "the VS→VSS visa must be minted for the re-registering node"
-            );
 
             arena.abort();
         }

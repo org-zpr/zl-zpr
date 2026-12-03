@@ -280,6 +280,9 @@ impl VisaMgr {
     /// its VSS at `vss_addr`: only the node's copy of a NEW VS->VSS visa (J5b, see
     /// [crate::core_visas::issue_vss_visa]).
     ///
+    /// The relay, the node the visa service docks on, gets an empty reply: the visa service
+    /// reaches its VSS over `lo` ([crate::core_visas::hosts_visa_service], zl-zipline#279).
+    ///
     /// That copy has to ride in the reply: it is what lets the visa service open the VSS
     /// connection, so it cannot be pushed over it. Everything else pending for the node --
     /// its J5a VSAPI pair included -- is pushed over VSS once that connection is up, in
@@ -291,6 +294,10 @@ impl VisaMgr {
         vss_addr: &SocketAddr,
         session: Option<&str>,
     ) -> Result<Vec<Visa>, ServiceError> {
+        if crate::core_visas::hosts_visa_service(&asm, node_addr) {
+            info!(target: VISA, "node {node_addr} hosts the visa service: its VSS is reached over lo, so no VSS visa (J5b)");
+            return Ok(Vec::new());
+        }
         let visa_id =
             crate::core_visas::issue_vss_visa(&asm, node_addr, vss_addr.port(), session).await?;
         let visa = self.repo.get_visa_by_id(visa_id)?;
