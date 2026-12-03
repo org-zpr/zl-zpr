@@ -13,7 +13,7 @@
 //! `DockPep` or `KeySet` with `Debug`, which would print the keys. Of the
 //! key set only its format is shown.
 
-use crate::visa_table::{StreamBinding, Visa, expiry_as_utc};
+use crate::visa_table::{StreamBinding, Visa, VisaTable, expiry_as_utc};
 use chrono::SecondsFormat;
 use std::fmt::Write;
 use std::net::IpAddr;
@@ -49,6 +49,30 @@ impl VisaRole {
             VisaRole::Ingress => "ingress",
             VisaRole::Egress => "egress",
             VisaRole::Full => "full",
+        }
+    }
+}
+
+/// Where a visa stands for its flow (J11), as the detail prints it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlowStatus {
+    /// A newer visa for the same flow supersedes it.
+    SupersededBy(VisaId),
+    /// The lookup answers this visa for its flow.
+    Current,
+    /// Neither: the lookup does not answer it (its successor was revoked,
+    /// or it is the newest visa and its predecessor still holds the place),
+    /// or it is forward-only and has no flow.
+    NotCurrent,
+}
+
+impl FlowStatus {
+    /// The status of the held visa `visa_id` in `table`.
+    pub(crate) fn of(table: &VisaTable, visa_id: VisaId) -> Self {
+        match table.successor_of(visa_id) {
+            Some(successor) => FlowStatus::SupersededBy(successor),
+            None if table.is_current(visa_id) => FlowStatus::Current,
+            None => FlowStatus::NotCurrent,
         }
     }
 }
@@ -117,8 +141,9 @@ pub(crate) fn visa_summary_line(
     line
 }
 
-/// `visa` in detail, one field per line, ending in a newline. `role`,
-/// `bindings` and `successor` are as for [visa_summary_line]; `now` is the
+/// `visa` in detail, one field per line, ending in a newline. `role` is as
+/// for [visa_summary_line], `bindings` the streams bound under the visa,
+/// and `status` where it stands for its flow; `now` is the
 /// visa service's clock and `vs_offset_ms` its offset from this Zode's
 /// clock ([libnode::vs_clock::VsClock::offset_ms]). `link_name` names a
 /// link ID for the stream bindings.
@@ -126,7 +151,7 @@ pub(crate) fn visa_detail(
     visa: &Visa,
     role: VisaRole,
     bindings: &[StreamBinding],
-    successor: Option<VisaId>,
+    status: FlowStatus,
     now: SystemTime,
     vs_offset_ms: Option<i64>,
     link_name: impl Fn(LinkId) -> String,
@@ -174,13 +199,15 @@ pub(crate) fn visa_detail(
             binding.egress.1
         );
     }
-    match successor {
-        Some(successor) => {
-            let _ = writeln!(text, "Superseded by {successor}");
+    // A forward-only visa has no flow to stand for.
+    if granted.dock_pep.is_some() {
+        match status {
+            FlowStatus::SupersededBy(successor) => {
+                let _ = writeln!(text, "Superseded by {successor}");
+            }
+            FlowStatus::Current => text.push_str("Current for its flow\n"),
+            FlowStatus::NotCurrent => text.push_str("Not current for its flow\n"),
         }
-        // A forward-only visa has no flow to be current for.
-        None if granted.dock_pep.is_some() => text.push_str("Current for its flow\n"),
-        None => {}
     }
     text
 }
@@ -261,6 +288,11 @@ fn expires_text(visa: &Visa, now: SystemTime) -> String {
 
 /// The detail lines for a visa's constraints, each ending in a newline:
 /// the bandwidth limit, the data cap and its affinity address.
+///
+/// `Visa::try_from` does not decode `config` or the constraints from
+/// VS-API yet (the TODO in `common/src/vsapi_types/visa.rs`), so today a
+/// visa shows `Config: 0` and `Constraints: none`. Both are printed anyway,
+/// so the output is right once the decoder fills them.
 fn constraints_text(cons: Option<&Constraints>) -> String {
     let Some(cons) = cons else {
         return "Constraints: none\n".to_string();
@@ -547,19 +579,48 @@ pub(crate) mod tests {
         );
         let text = visa_summary_line(&visa, VisaRole::Ingress, 1, Some(7001), now());
         assert!(text.ends_with("  superseded by 7001"), "{text}");
-        let detail = |visa: &Visa, successor| {
-            visa_detail(visa, VisaRole::Ingress, &[], successor, now(), None, |l| {
+        let detail = |visa: &Visa, status| {
+            visa_detail(visa, VisaRole::Ingress, &[], status, now(), None, |l| {
                 l.to_string()
             })
         };
-        assert!(detail(&visa, Some(7001)).contains("\nSuperseded by 7001\n"));
-        assert!(detail(&visa, None).ends_with("\nCurrent for its flow\n"));
+        assert!(detail(&visa, FlowStatus::SupersededBy(7001)).ends_with("\nSuperseded by 7001\n"));
+        assert!(detail(&visa, FlowStatus::Current).ends_with("\nCurrent for its flow\n"));
+        assert!(detail(&visa, FlowStatus::NotCurrent).ends_with("\nNot current for its flow\n"));
         let transit = Visa::new(new_vsapi_visa_forward_only(5, never_expires(), zc())).unwrap();
-        let text = detail(&transit, None);
+        let text = detail(&transit, FlowStatus::NotCurrent);
         assert!(
-            !text.contains("Current") && !text.contains("Superseded"),
+            !text.contains("urrent") && !text.contains("Superseded"),
             "{text}"
         );
+    }
+
+    /// `FlowStatus::of` through J11: the first visa for a flow is current;
+    /// a second one supersedes it; and when the second is revoked, the
+    /// first has no successor but is not current either (the table state
+    /// of test_successor_of_an_unbound_visa_takes_over_at_once).
+    #[test]
+    fn flow_status_of_a_superseded_visa_whose_successor_is_revoked() {
+        let tcp = |id| {
+            port_visa(
+                id,
+                DockPepType::TCP,
+                (zb(), 0),
+                (zc(), 80),
+                EndpointT::Any,
+                never_expires(),
+            )
+        };
+        let mut table = VisaTable::new();
+        table.insert_visa(tcp(7200).visa().clone()).unwrap();
+        assert_eq!(FlowStatus::of(&table, 7200), FlowStatus::Current);
+        table.insert_visa(tcp(7201).visa().clone()).unwrap();
+        assert_eq!(FlowStatus::of(&table, 7200), FlowStatus::SupersededBy(7201));
+        assert_eq!(FlowStatus::of(&table, 7201), FlowStatus::Current);
+        table
+            .revoke(&crate::peer_table::PeerTable::new(), 7201)
+            .unwrap();
+        assert_eq!(FlowStatus::of(&table, 7200), FlowStatus::NotCurrent);
     }
 
     /// The detail of a transit visa with a previous hop, constraints and
@@ -595,7 +656,7 @@ pub(crate) mod tests {
             &visa,
             VisaRole::Transit,
             &bindings,
-            None,
+            FlowStatus::NotCurrent,
             now(),
             Some(-1_500),
             |link| format!("link {link}"),
@@ -634,9 +695,15 @@ pub(crate) mod tests {
             EndpointT::Any,
             now() - Duration::from_secs(1),
         );
-        let text = visa_detail(&visa, VisaRole::Ingress, &[], None, now(), None, |l| {
-            l.to_string()
-        });
+        let text = visa_detail(
+            &visa,
+            VisaRole::Ingress,
+            &[],
+            FlowStatus::Current,
+            now(),
+            None,
+            |l| l.to_string(),
+        );
         for want in [
             "\nType: full\n",
             "\nFlow: tcp [fd5a:5052::2]:* -> [fd5a:5052::3]:80\n",
@@ -676,7 +743,7 @@ pub(crate) mod tests {
             &visa,
             VisaRole::Ingress,
             &[],
-            None,
+            FlowStatus::Current,
             now(),
             Some(5),
             |l| l.to_string(),

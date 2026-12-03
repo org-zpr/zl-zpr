@@ -685,13 +685,13 @@ impl svc::Server for AdminServiceImpl {
                 (
                     visa.clone(),
                     table.bindings(id).to_vec(),
-                    table.successor_of(id),
+                    visa_show::FlowStatus::of(&table, id),
                 )
             })
         };
 
         let text = match held {
-            Some((visa, bindings, successor)) => {
+            Some((visa, bindings, status)) => {
                 let role = visa_show::visa_role(
                     &visa,
                     &self.asm.get_local_dock_addr(),
@@ -701,7 +701,7 @@ impl svc::Server for AdminServiceImpl {
                     &visa,
                     role,
                     &bindings,
-                    successor,
+                    status,
                     self.asm.vs_clock.now(),
                     self.asm.vs_clock.offset_ms(),
                     |link| self.asm.formatted_link_id(link).to_string(),

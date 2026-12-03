@@ -104,7 +104,8 @@ Which visas does this Zode hold?
                             forwarding style, constraints, key format,
                             absolute expiry and the visa service clock
                             offset, each bound stream, and whether it is
-                            superseded
+                            superseded, current for its flow (new traffic
+                            of the flow matches it), or neither
 
 Key material is never shown: of a visa's A2A session key set, only the
 key format is printed, never the keys (zl-zipline#321).

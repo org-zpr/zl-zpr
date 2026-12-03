@@ -485,6 +485,16 @@ impl VisaTable {
         (newest != old).then_some(newest)
     }
 
+    /// J11: whether the five-tuple lookup answers the visa `visa_id` for
+    /// its flow, so new traffic of that flow matches it. False for a visa
+    /// that is not held, a forward-only visa (it has no flow), a superseded
+    /// visa, and a newest visa whose predecessor still holds the place
+    /// until its live streams have moved.
+    pub fn is_current(&self, visa_id: VisaId) -> bool {
+        self.flow_key(visa_id)
+            .is_some_and(|key| self.current.get(&key) == Some(&visa_id))
+    }
+
     /// J11: if `new` is the newest visa for its five-tuple, every live
     /// stream of the visas it supersedes, as `(old visa, ingress entry)`:
     /// the streams to rebind onto `new`. A scan of every bound visa:
@@ -2491,6 +2501,45 @@ pub mod tests {
                 )
                 .0,
             None
+        );
+    }
+
+    /// zl-zipline#321: `is_current` names the visa the lookup answers for
+    /// its flow. A superseded visa is not current, and stays so when its
+    /// successor is revoked (the table state of
+    /// test_successor_of_an_unbound_visa_takes_over_at_once), though it then
+    /// has no successor either.
+    #[test]
+    fn test_is_current_follows_the_lookup() {
+        let mut visa_table = VisaTable::new();
+        visa_table
+            .insert_visa(tcp_visa(7200, CLIENT, 0, SERVICE, 80))
+            .unwrap();
+        assert!(visa_table.is_current(7200));
+        visa_table
+            .insert_visa(tcp_visa(7201, CLIENT, 0, SERVICE, 80))
+            .unwrap();
+        assert!(visa_table.is_current(7201));
+        assert!(!visa_table.is_current(7200));
+
+        visa_table.revoke(&asm_less_peer_table(), 7201).unwrap();
+        assert_eq!(visa_table.successor_of(7200), None);
+        assert!(
+            !visa_table.is_current(7200),
+            "a superseded visa never returns"
+        );
+        assert!(!visa_table.is_current(7201), "not held");
+
+        visa_table
+            .insert_visa(new_vsapi_visa_forward_only(
+                7202,
+                never_expires(),
+                next_hop_addr(),
+            ))
+            .unwrap();
+        assert!(
+            !visa_table.is_current(7202),
+            "a forward-only visa has no flow"
         );
     }
 
