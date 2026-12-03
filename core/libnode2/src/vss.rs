@@ -53,15 +53,20 @@ pub enum VSSMessage {
     RequestAuthentication(Vec<IpAddr>, oneshot::Sender<ListProcessingResponse>),
 }
 
-/// Launch the VSS. Pings are responded to internally. Other VSS messages are sent
-/// over the provided channel.
+/// Launch the VSS on `saddr`. Pings are responded to internally. Other VSS
+/// messages are sent over the provided channel.
+///
+/// Only `allowed_peer`, the visa service's address, may connect: a
+/// connection from any other source is closed before the TLS handshake. See
+/// [`serve_vss`].
 ///
 /// This needs to run in a LocalSet (uses spawn_local).
 pub async fn launch_vss(
     saddr: &SocketAddr,
+    allowed_peer: IpAddr,
     from_vs: mpsc::Sender<VSSMessage>,
 ) -> Result<(), VSApiError> {
-    info!(target: VSS_RPC, "VSS starts on {}", saddr);
+    info!(target: VSS_RPC, "VSS starts on {}, accepting only {}", saddr, allowed_peer);
 
     let acceptor = match tls_acceptor(*saddr) {
         Ok(l) => l,
@@ -72,43 +77,105 @@ pub async fn launch_vss(
     let listener = tokio::net::TcpListener::bind(*saddr).await?;
     debug!(target: VSS_RPC, "TCP listener on {}", saddr);
 
+    serve_vss(
+        listener,
+        acceptor,
+        allowed_peer,
+        VSS_TLS_HANDSHAKE_TIMEOUT,
+        from_vs,
+    )
+    .await
+}
+
+/// How long a VSS connection may take to complete its TLS handshake before
+/// it is closed. Without a bound, a connection that never finishes its
+/// handshake holds a socket and a task for ever. The visa service needs one
+/// round trip plus key exchange; 10 s, as for the visa service's own VS-API
+/// listener, leaves a wide margin for a loaded host or a slow link.
+const VSS_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Accept VSS connections on `listener` until accepting on the listener
+/// itself fails, which is returned as the error.
+///
+/// A connection whose source address is not `allowed_peer` is logged and
+/// closed before the TLS handshake. Each accepted connection then runs its
+/// TLS handshake and its Cap'n Proto RPC system in its own local task, so a
+/// failed or slow handshake is logged and does not stop the listener. A
+/// handshake that does not finish within `handshake_timeout` is closed
+/// (production passes [`VSS_TLS_HANDSHAKE_TIMEOUT`]; tests a shorter one).
+///
+/// This needs to run in a LocalSet (uses spawn_local).
+async fn serve_vss(
+    listener: tokio::net::TcpListener,
+    acceptor: TlsAcceptor,
+    allowed_peer: IpAddr,
+    handshake_timeout: std::time::Duration,
+    from_vs: mpsc::Sender<VSSMessage>,
+) -> Result<(), VSApiError> {
     loop {
         let (sock, addr) = listener.accept().await?;
+        if addr.ip() != allowed_peer {
+            warn!(target: VSS_RPC, "refusing connection from {}: only {} may connect", addr, allowed_peer);
+            continue; // `sock` is dropped here, which closes it.
+        }
         info!(target: VSS_RPC, "connection from {}", addr);
         if let Err(e) = sock.set_nodelay(true) {
             warn!(target: VSS_RPC, "set_nodelay failed: {}", e);
         }
 
-        let tls = acceptor.accept(sock).await?;
-        info!(target: VSS_RPC, "TLS connection");
-        let (reader, writer) = tokio::io::split(tls);
-        // let (reader, writer) = sock.into_split();
-
-        let network = capnp_rpc::twoparty::VatNetwork::new(
-            tokio::io::BufReader::new(reader).compat(),
-            tokio::io::BufWriter::new(writer).compat_write(),
-            capnp_rpc::rpc_twoparty_capnp::Side::Server,
-            capnp::message::ReaderOptions::new(),
-        );
-
-        let vs_service: v1::visa_support_service::Client =
-            capnp_rpc::new_client(VisaSupportServiceImpl {
-                msg_tx: from_vs.clone(),
-                remote: addr,
-            });
-
-        let rpc_system = capnp_rpc::RpcSystem::new(Box::new(network), Some(vs_service.client));
-
+        let acceptor = acceptor.clone();
+        let from_vs = from_vs.clone();
         tokio::task::spawn_local(async move {
-            let err = rpc_system.await;
-            err
+            // On timeout the handshake future is dropped, and with it `sock`,
+            // which closes the connection.
+            let tls = match tokio::time::timeout(handshake_timeout, acceptor.accept(sock)).await {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => {
+                    warn!(target: VSS_RPC, "TLS handshake with {} failed: {}", addr, e);
+                    return;
+                }
+                Err(_) => {
+                    warn!(target: VSS_RPC, "no TLS handshake from {} within {:?}; closed", addr, handshake_timeout);
+                    return;
+                }
+            };
+            info!(target: VSS_RPC, "TLS connection from {}", addr);
+            serve_vss_connection(tls, addr, from_vs).await;
         });
     }
-    // TODO: Some way to cancel this loop?
 }
 
-// This function creates a certificate, and the clients will not require verification of the
-// cert. In the future, we may actually want to share a cert between the VSAPI and VSS in VS/VSConn in Libnode2
+/// Run the VSS Cap'n Proto RPC system on one TLS connection from `remote`
+/// until the connection ends. An RPC system error is logged.
+async fn serve_vss_connection(
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    remote: SocketAddr,
+    from_vs: mpsc::Sender<VSSMessage>,
+) {
+    let (reader, writer) = tokio::io::split(tls);
+
+    let network = capnp_rpc::twoparty::VatNetwork::new(
+        tokio::io::BufReader::new(reader).compat(),
+        tokio::io::BufWriter::new(writer).compat_write(),
+        capnp_rpc::rpc_twoparty_capnp::Side::Server,
+        capnp::message::ReaderOptions::new(),
+    );
+
+    let vs_service: v1::visa_support_service::Client =
+        capnp_rpc::new_client(VisaSupportServiceImpl {
+            msg_tx: from_vs,
+            remote,
+        });
+
+    let rpc_system = capnp_rpc::RpcSystem::new(Box::new(network), Some(vs_service.client));
+    if let Err(e) = rpc_system.await {
+        debug!(target: VSS_RPC, "VSS connection from {} ended: {}", remote, e);
+    }
+}
+
+/// Build the VSS TLS acceptor: a fresh self-signed certificate for `listen`
+/// and no client authentication. The visa service does not verify this
+/// certificate; [`serve_vss`] decides who may connect by source address.
 fn tls_acceptor(listen: SocketAddr) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
     let self_signed_cert = rcgen::generate_simple_self_signed(vec![listen.to_string()])?;
     // Create self signed certificate that does not require client authentication
@@ -693,5 +760,135 @@ mod tests {
     #[test]
     fn set_topology_with_only_bad_links_is_empty() {
         assert!(decode(&[("l1", None, "a"), ("l2", Some("fd5a::2"), "")]).is_empty());
+    }
+
+    /// The address every VSS test client connects from.
+    const CLIENT_ADDR: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    /// A loopback address no test client uses, as an `allowed_peer` that
+    /// refuses every test client.
+    const OTHER_ADDR: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+
+    /// How long a test waits for a handshake before failing.
+    const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// A short VSS handshake deadline, well inside [`TEST_TIMEOUT`], for the
+    /// deadline test.
+    const SHORT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// A VSS handshake deadline well beyond [`TEST_TIMEOUT`], so that a
+    /// close the test sees cannot come from the deadline.
+    const LONG_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Start `serve_vss` on a fresh `127.0.0.1:0` listener that accepts only
+    /// `allowed_peer`, with the TLS handshake deadline `handshake_timeout`.
+    /// Returns the listener's address and the receiving end
+    /// of the channel the VSS writes messages to. Call inside a `LocalSet`.
+    async fn start_vss(
+        allowed_peer: IpAddr,
+        handshake_timeout: std::time::Duration,
+    ) -> (SocketAddr, mpsc::Receiver<VSSMessage>) {
+        let listener = tokio::net::TcpListener::bind((CLIENT_ADDR, 0))
+            .await
+            .expect("bind test listener");
+        let saddr = listener.local_addr().expect("listener address");
+        let acceptor = tls_acceptor(saddr).expect("TLS acceptor");
+        let (tx, rx) = mpsc::channel(8);
+        tokio::task::spawn_local(serve_vss(
+            listener,
+            acceptor,
+            allowed_peer,
+            handshake_timeout,
+            tx,
+        ));
+        (saddr, rx)
+    }
+
+    /// Connect to the VSS at `saddr` and run the TLS handshake the way the
+    /// visa service does (no server certificate check). Returns the
+    /// handshake result.
+    async fn tls_handshake(saddr: SocketAddr) -> std::io::Result<()> {
+        let sock = tokio::net::TcpStream::connect(saddr).await?;
+        let connector = crate::vsconn::tls_connect();
+        tokio::time::timeout(TEST_TIMEOUT, connector.connect(saddr.ip().into(), sock))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake"))?
+            .map(|_| ())
+    }
+
+    /// Read from `sock` until the VSS closes it. Fails the test if the
+    /// VSS sends anything or keeps the connection open for `wait`.
+    async fn assert_closed_by_vss(mut sock: tokio::net::TcpStream, wait: std::time::Duration) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 64];
+        match tokio::time::timeout(wait, sock.read(&mut buf)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => panic!("the VSS sent {n} bytes instead of closing"),
+            Ok(Err(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+            Err(_) => panic!("the VSS kept the connection open for {wait:?}"),
+        }
+    }
+
+    /// A connection from a source other than `allowed_peer` is closed
+    /// before the TLS handshake, and nothing reaches the node.
+    #[tokio::test]
+    async fn vss_refuses_a_connection_from_another_source() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (saddr, mut rx) = start_vss(OTHER_ADDR, LONG_HANDSHAKE_TIMEOUT).await;
+                let sock = tokio::net::TcpStream::connect(saddr)
+                    .await
+                    .expect("TCP connect");
+                assert_closed_by_vss(sock, TEST_TIMEOUT).await;
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+            })
+            .await;
+    }
+
+    /// A connection from `allowed_peer` that never starts its TLS handshake
+    /// is closed once the handshake deadline passes.
+    #[tokio::test]
+    async fn vss_closes_a_connection_with_no_handshake_in_time() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (saddr, _rx) = start_vss(CLIENT_ADDR, SHORT_HANDSHAKE_TIMEOUT).await;
+                let sock = tokio::net::TcpStream::connect(saddr)
+                    .await
+                    .expect("TCP connect");
+                assert_closed_by_vss(sock, TEST_TIMEOUT).await;
+            })
+            .await;
+    }
+
+    /// A connection from `allowed_peer` completes the TLS handshake.
+    #[tokio::test]
+    async fn vss_accepts_a_connection_from_the_allowed_peer() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (saddr, _rx) = start_vss(CLIENT_ADDR, LONG_HANDSHAKE_TIMEOUT).await;
+                tls_handshake(saddr).await.expect("TLS handshake");
+            })
+            .await;
+    }
+
+    /// A connection that closes without a TLS handshake does not stop the
+    /// listener: the next connection still completes its handshake.
+    #[tokio::test]
+    async fn vss_keeps_listening_after_a_failed_handshake() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (saddr, _rx) = start_vss(CLIENT_ADDR, LONG_HANDSHAKE_TIMEOUT).await;
+                let plain = tokio::net::TcpStream::connect(saddr)
+                    .await
+                    .expect("plain TCP connect");
+                drop(plain);
+                tls_handshake(saddr)
+                    .await
+                    .expect("TLS handshake after a failed one");
+            })
+            .await;
     }
 }

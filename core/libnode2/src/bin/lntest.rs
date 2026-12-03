@@ -55,10 +55,13 @@ async fn main() {
         let vss_saddr = SocketAddr::new(node_zpr_addr, 8183);
         info!("launching VSS server on {}", vss_saddr);
         js.spawn_local(async move {
-            launch_vss(&vss_saddr, vss_tx).await.map_err(|e| {
-                error!("VSS server exited with error: {:?}", e);
-                e
-            })
+            // Only the visa service this node talks to may connect to its VSS.
+            launch_vss(&vss_saddr, vs_sa.ip(), vss_tx)
+                .await
+                .map_err(|e| {
+                    error!("VSS server exited with error: {:?}", e);
+                    e
+                })
         })
     };
 
