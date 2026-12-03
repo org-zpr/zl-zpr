@@ -877,17 +877,31 @@ pub(crate) mod race_gate {
     /// `parked.notified()` to learn the code has reached the gate, then
     /// `resume.notify_one()` to let it continue. Single-permit `Notify`
     /// semantics make both directions race-free regardless of arrival order.
+    ///
+    /// Panics if a gate is already armed for `node`: gates are keyed by
+    /// address only and shared by every test in the process, so two tests
+    /// whose nodes had the same address would otherwise park or resume each
+    /// other's requests. The panic comes after the map's lock is released, so
+    /// it does not poison the map for the other tests.
     pub(crate) fn arm(node: IpAddr, point: Point) -> (Arc<Notify>, Arc<Notify>) {
         let parked = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
-        gates().lock().unwrap().insert(
-            node,
-            Gate {
-                point,
-                parked: parked.clone(),
-                resume: resume.clone(),
-            },
-        );
+        let armed = {
+            let mut map = gates().lock().unwrap();
+            let free = !map.contains_key(&node);
+            if free {
+                map.insert(
+                    node,
+                    Gate {
+                        point,
+                        parked: parked.clone(),
+                        resume: resume.clone(),
+                    },
+                );
+            }
+            free
+        };
+        assert!(armed, "a race gate is already armed for {node}");
         (parked, resume)
     }
 
@@ -928,6 +942,23 @@ mod tests {
     use libeval::route::LinkId;
     use std::time::{Duration, SystemTime};
     use zpr::policy_types::{JoinPolicy, PFlags, Scope, Service, ServiceType};
+
+    /// zl-zipline#247 (PR review): arming a second gate for an address that
+    /// already has one panics, so two tests whose gates would collide fail
+    /// loudly instead of parking or resuming each other's requests. The
+    /// panic leaves the gate map usable (it is not poisoned).
+    #[test]
+    fn test_race_gate_refuses_a_second_gate_for_an_address() {
+        let node: IpAddr = "fd5a:5052::247".parse().unwrap();
+        let _first = race_gate::arm(node, race_gate::Point::AfterEval);
+        let second = std::panic::catch_unwind(|| {
+            race_gate::arm(node, race_gate::Point::AfterRefresh);
+        });
+        race_gate::disarm(&node);
+        assert!(second.is_err(), "a second gate for the address must panic");
+        let _again = race_gate::arm(node, race_gate::Point::AfterEval);
+        race_gate::disarm(&node);
+    }
     use zpr::write_to::WriteTo;
 
     /// Builds a Policy that declares one Authentication service with the given id.

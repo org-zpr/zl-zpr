@@ -8516,6 +8516,20 @@ pub(crate) mod tests {
         zode_fixture_on(asm, cn).await
     }
 
+    /// zl-zipline#247 (PR review): every [zode_fixture] gets its own ZPR
+    /// address from the node pool -- the requested [ZODE_ADDR] is not
+    /// honoured -- so the address-keyed test gates
+    /// (`visareq_worker::race_gate`) of tests running in parallel never meet.
+    #[tokio::test]
+    async fn test_zode_fixtures_get_distinct_addresses() {
+        let (_, _, first, _) = zode_fixture("zode-addr-a.zpr").await;
+        let (_, _, second, _) = zode_fixture("zode-addr-b.zpr").await;
+        let requested: IpAddr = ZODE_ADDR.parse().unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, requested);
+        assert_ne!(second, requested);
+    }
+
     /// As [zode_fixture], on a caller-built assembly (e.g. one whose fake DB
     /// and event queue the test holds).
     pub(crate) async fn zode_fixture_on(
