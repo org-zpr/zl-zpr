@@ -56,9 +56,10 @@ impl VisaRole {
 /// Where a visa stands for its flow (J11), as the detail prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlowStatus {
-    /// A newer visa for the same flow, `successor`, supersedes it. During
-    /// a J11 handover the lookup still serves it (`still_current`) until
-    /// its live streams have moved onto the successor.
+    /// A newer visa for the same flow, `successor`, supersedes it, and
+    /// `still_current` says whether the lookup still serves it: at the
+    /// ingress until the first rebind onto the successor commits, at other
+    /// hops (which bind the successor beside it) until it is removed.
     SupersededBy {
         successor: VisaId,
         still_current: bool,
@@ -222,7 +223,7 @@ pub(crate) fn visa_detail(
                 still_current,
             } => {
                 let note = if still_current {
-                    " (still current until its streams move)"
+                    " (still current in the lookup)"
                 } else {
                     ""
                 };
@@ -617,7 +618,7 @@ pub(crate) mod tests {
         assert!(detail(&visa, superseded(false)).ends_with("\nSuperseded by 7001\n"));
         assert!(
             detail(&visa, superseded(true))
-                .ends_with("\nSuperseded by 7001 (still current until its streams move)\n")
+                .ends_with("\nSuperseded by 7001 (still current in the lookup)\n")
         );
         assert!(detail(&visa, FlowStatus::Current).ends_with("\nCurrent for its flow\n"));
         assert!(detail(&visa, FlowStatus::NotCurrent).ends_with("\nNot current for its flow\n"));
@@ -664,9 +665,9 @@ pub(crate) mod tests {
     }
 
     /// Mid-J11 handover: the old visa has a live stream when its successor
-    /// arrives, so the lookup keeps serving it until the stream moves. It
-    /// is superseded and still current, and the detail says both
-    /// (operator, PR #17 review).
+    /// arrives, so the lookup keeps serving it for now. It is superseded
+    /// and still current, and the detail says both (operator, PR #17
+    /// review).
     #[test]
     fn flow_status_of_a_superseded_visa_that_still_serves_its_flow() {
         let tcp = |id| {
@@ -707,7 +708,7 @@ pub(crate) mod tests {
             |l| l.to_string(),
         );
         assert!(
-            text.ends_with("\nSuperseded by 7201 (still current until its streams move)\n"),
+            text.ends_with("\nSuperseded by 7201 (still current in the lookup)\n"),
             "{text}"
         );
     }
