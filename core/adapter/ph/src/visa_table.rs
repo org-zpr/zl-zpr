@@ -485,11 +485,14 @@ impl VisaTable {
         (newest != old).then_some(newest)
     }
 
-    /// J11: whether the five-tuple lookup answers the visa `visa_id` for
-    /// its flow, so new traffic of that flow matches it. False for a visa
-    /// that is not held, a forward-only visa (it has no flow), a superseded
-    /// visa, and a newest visa whose predecessor still holds the place
-    /// until its live streams have moved.
+    /// J11: whether the five-tuple lookup holds the visa `visa_id` for its
+    /// exact dock-PEP five-tuple. Where visas with wildcard ports overlap,
+    /// several can be current, and the lookup picks one of them for traffic
+    /// in the overlap. False for a visa that is not held, a forward-only
+    /// visa (it has no flow), and a visa whose place another visa for its
+    /// five-tuple holds. A superseded visa can still be current during a
+    /// handover: at the ingress until the first rebind onto its successor
+    /// commits, at other hops until it is removed.
     pub fn is_current(&self, visa_id: VisaId) -> bool {
         self.flow_key(visa_id)
             .is_some_and(|key| self.current.get(&key) == Some(&visa_id))

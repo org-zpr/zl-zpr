@@ -64,7 +64,8 @@ pub(crate) enum FlowStatus {
         successor: VisaId,
         still_current: bool,
     },
-    /// The lookup answers this visa for its flow.
+    /// The lookup holds this visa for its exact five-tuple (see
+    /// [VisaTable::is_current]).
     Current,
     /// Neither: the lookup does not answer it (its successor was revoked,
     /// or it is the newest visa and its predecessor still holds the place),
