@@ -155,8 +155,8 @@ impl CandidateState {
     }
 }
 
-/// The nodes whose `reauthorize` of their own actor is in progress
-/// (zl-zipline#247), counted per node address. A visa request's refresh of a
+/// The nodes whose login or renewal of their own actor (a `reauthorize` with
+/// an OIDC blob) is in progress (zl-zipline#247), counted per node address. A visa request's refresh of a
 /// node's attributes reads it under [PolicyMgr::node_commit_lock] and gives
 /// way, writing nothing, while a renewal of that node prepares: otherwise the
 /// refresh could commit what the renewal's own OIDC admission changed, and the

@@ -1061,7 +1061,10 @@ back. So the recheck also requires the stored actor to equal the loaded one.
 If it does not, a login or renewal is refused and retried, and a logout
 reduces the actor now stored, which can only remove privilege, and forgets
 the removed login's session anchors in the OIDC store current at the commit.
-A retry costs the node one more round trip; a lost race costs nothing else.
+A login or renewal whose policy re-run fails after an install landed is
+refused the same way, since the failure may be the superseded policy's (a
+trusted service the install replaced). A retry costs the node one more round
+trip; a lost race costs nothing else.
 A Zode answering a policy install's `requestAuthentication` with a silent
 renewal retries a `temporarilyUnavailable` refusal a bounded number of times,
 while the same login is current, before it falls back to re-authenticating
@@ -1071,9 +1074,10 @@ The renewal's own OIDC validation admits the fresh token's claims to the
 provider's store and moves its revision, so a refresh of the node's
 attributes -- run by any visa request from the Zode -- would commit those
 claims and make the renewal's recheck refuse it, again on every retry. So a
-visa request's refresh of a node gives way to a renewal of the node's own
-actor in progress: `PolicyMgr::self_renewals` marks the node from the
-renewal's load until it returns or is cancelled, and such a refresh that
+visa request's refresh of a node gives way to a login or renewal of the
+node's own actor in progress (a logout admits nothing):
+`PolicyMgr::self_renewals` marks the node from the request's load until it
+returns or is cancelled, and such a refresh that
 finds the mark under the lock writes nothing and is `AttributesIndeterminate`
 (the visa request is denied and retried), as before #247, when the refresh
 waited for the renewal's lock and was then discarded. The reconciler's
