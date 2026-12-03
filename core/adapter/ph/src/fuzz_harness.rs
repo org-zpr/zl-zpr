@@ -23,6 +23,11 @@ pub struct FuzzContext {
     /// synchronously (see `dispatch_pending_mgmt_packets`) so that fuzzer
     /// crashes can be attributed to a specific input.
     pub mgmt_dispatch_receiver: two_way_queue::Receiver<MgmtDispatchMessage, PacketBuffer>,
+    /// The consumer half of the management egress queue, which the
+    /// fastpath reads in production. Dispatch answers some inputs on it (a
+    /// Zode handshake check reply, zl-zipline#291); it is drained after
+    /// each input so it never fills.
+    pub mgmt_egress_receiver: crate::packet_queue::Receiver<{ crate::config::PACKET_BUFFER_SIZE }>,
 }
 
 /// Create a fuzz context with a `FastpathWorker` and the receiving end of the
@@ -34,11 +39,13 @@ pub fn make_fuzz_context() -> FuzzContext {
     // can synchronously pull packets off of it and dispatch them ourselves.
     let (md_inq_factory, mgmt_dispatch_receiver) = two_way_queue::two_way_queue(64);
     let (mhd_inq, _mhd_outq) = mpsc::channel(64);
+    let (mgmt_egress_inq, mgmt_egress_receiver) = crate::packet_queue::packet_queue(64);
 
     // Build Assembly with proper queue factories
     let mut builder = TestAssemblyBuilder::new();
     builder.mgmt_dispatch_factory = Some(MgmtDispatchFactory::new(md_inq_factory));
     builder.mgmt_hairpin_dispatch = Some(MgmtHairpinDispatch::new(mhd_inq));
+    builder.mgmt_substrate_egress = Some(crate::queues::MgmtSubstrateEgress::new(mgmt_egress_inq));
 
     let asm = Arc::new(create_assembly(builder));
 
@@ -57,6 +64,7 @@ pub fn make_fuzz_context() -> FuzzContext {
         worker,
         asm,
         mgmt_dispatch_receiver,
+        mgmt_egress_receiver,
     }
 }
 
@@ -88,6 +96,10 @@ pub fn dispatch_pending_mgmt_packets(ctx: &mut FuzzContext) {
         // `mgmt_dispatch_worker` finishes processing a message.
         drop(msg);
     }
+
+    // Drop whatever dispatch queued for the substrate.
+    let fresh = || Box::new([0u8; crate::config::PACKET_BUFFER_SIZE]);
+    while ctx.mgmt_egress_receiver.try_recv(fresh()).is_ok() {}
 
     // Reclaim any buffers that have made their way back to the worker's pool.
     ctx.worker
@@ -134,4 +146,46 @@ pub fn build_packet_params(data: &[u8]) -> (SubstrateAddr, ScopedIpAddr) {
 pub fn fill_packet_from_bytes(pkt: &mut Packet, data: &[u8]) {
     let n = std::cmp::min(data.len(), pkt.remaining_mut());
     pkt.put_slice(&data[..n]);
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::counters::ManagementCounterType;
+    use crate::km::KeyManagerStateMachine;
+    use zpr::packet_info::KM_ID_NOISE;
+
+    /// A marked first Zode handshake message, as a ZDP packet (base header
+    /// first).
+    fn first_message_packet() -> Packet {
+        let ca = crate::pki::TestCa::new("zode-ca");
+        let (kp, certx) = crate::assembly::test::zode_link_keys(&ca, "a.zpr");
+        let mut dialer =
+            crate::km_noise::KmNoise::new_zode(true, kp, crate::km::ZPIPair::new(1, 2), certx)
+                .unwrap();
+        let msg0 = dialer.reset().unwrap().unwrap();
+        let mut pkt = crate::mgmt::core::new_heap_packet();
+        let km_hdr = pkt.alloc_zeroed_header::<crate::zdp::ZdpKeyManagementHeader>();
+        km_hdr.message_type = KM_ID_NOISE.into();
+        km_hdr.message_length = (msg0.len() as u16).into();
+        pkt.put(&msg0[..]);
+        pkt.alloc_zeroed_header::<crate::zdp::ZdpBaseHeader>()
+            .packet_type = crate::zdp::ZdpPacketType::KeyManagement;
+        pkt
+    }
+
+    /// p90 (zl-zipline#291): first handshake messages, which the dispatcher
+    /// answers with a check reply, keep going through the harness: their
+    /// replies are queued and drained like any other egress.
+    #[test]
+    fn test_check_replies_are_drained() {
+        let mut ctx = make_fuzz_context();
+        let (peer, iface) = build_packet_params(&[7u8; PARAMS_SIZE]);
+        for _ in 0..200 {
+            dispatch_mgmt_packet_with_addr(&ctx.asm, peer, iface, &mut first_message_packet());
+            dispatch_pending_mgmt_packets(&mut ctx);
+        }
+        let sent = ManagementCounterType::ZodeCheckReplySent;
+        assert_eq!(ctx.asm.counters.management[sent].get_count(), 200);
+    }
 }
