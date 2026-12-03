@@ -713,6 +713,9 @@ impl VisaTable {
     /// their DLT entries ([crate::assembly::Assembly::withdraw_streams])
     /// once it has released the visa-table lock.
     ///
+    /// `now` is the visa service's clock as this Zode estimates it
+    /// (`Assembly::vs_clock`, zl-zipline#281): a visa's expiry is on it.
+    ///
     /// Security: a visa is the visa service's permission for a flow, and
     /// only for its lifetime. Matching an expired one would admit a new
     /// flow the policy may no longer allow. It also breaks the flow: the
@@ -723,6 +726,7 @@ impl VisaTable {
         &mut self,
         peer_table: &peer_table::PeerTable,
         five_tuple: &FiveTuple,
+        now: SystemTime,
     ) -> (Option<VisaId>, Vec<StreamBinding>) {
         let five_tuple = VsapiFiveTuple::from(*five_tuple);
         let mut withdrawn = Vec::new();
@@ -731,21 +735,22 @@ impl VisaTable {
             let Some(visa_id) = self.lookup_table.find_match(five_tuple) else {
                 return (None, withdrawn);
             };
-            match self.eject_if_expired(peer_table, visa_id) {
+            match self.eject_if_expired(peer_table, visa_id, now) {
                 Some(bindings) => withdrawn.extend(bindings),
                 None => return (Some(visa_id), withdrawn),
             }
         }
     }
 
-    /// If this Zode holds the visa `visa_id` and it has expired, eject it,
+    /// If this Zode holds the visa `visa_id` and it has expired at `now`,
+    /// the visa service's clock as this Zode estimates it, eject it,
     /// with its bindings and their PFT entries, through the one removal
     /// path ([VisaTable::revoke]). Returns its bindings if it did, for the
     /// caller to tear down at this Zode's own actor and adapter: on expiry
     /// a node tears down the tethers to its adapters, so their next packet
     /// binds afresh (VISA_SERVICE.md). Zode links get nothing (F5): every
     /// Zode on the path stops the stream at the same expiry, on its own
-    /// clock.
+    /// estimate of the visa service's clock (zl-zipline#281).
     ///
     /// A match ejects at once, so a new flow never waits for the expiry
     /// sweep ([VisaTable::handle_expirations], zl-zipline#274), which frees
@@ -754,8 +759,8 @@ impl VisaTable {
         &mut self,
         peer_table: &peer_table::PeerTable,
         visa_id: VisaId,
+        now: SystemTime,
     ) -> Option<Vec<StreamBinding>> {
-        let now = SystemTime::now();
         let expired = self
             .table
             .get(&visa_id)
@@ -813,7 +818,8 @@ impl VisaTable {
     ///
     /// Returns the removed bindings. Expiry notifies no peer over a Zode
     /// link: every Zode on the path holds the same expiry and stops on its
-    /// own clock ([crate::assembly::Assembly::withdraw_streams] sends only
+    /// own estimate of the visa service's clock, `now` (zl-zipline#281)
+    /// ([crate::assembly::Assembly::withdraw_streams] sends only
     /// to this Zode's own actor and adapter). At a destination Zode the
     /// stream enters over a Zode link, so its DLT entry is unbound when the
     /// grace ends and the visa is freed (zl-zipline#283).
@@ -1255,7 +1261,11 @@ pub mod tests {
         );
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &FiveTuple::default())
+                .match_traffic(
+                    &asm_less_peer_table(),
+                    &FiveTuple::default(),
+                    SystemTime::now()
+                )
                 .0,
             None
         );
@@ -1263,7 +1273,8 @@ pub mod tests {
             visa_table
                 .match_traffic(
                     &asm_less_peer_table(),
-                    &tcp_tuple("fd5a:5052:8::1", "fd5a:5052:8::99", 80)
+                    &tcp_tuple("fd5a:5052:8::1", "fd5a:5052:8::99", 80),
+                    SystemTime::now()
                 )
                 .0,
             None
@@ -1316,7 +1327,9 @@ pub mod tests {
         assert!(withdrawn == vec![ForwardingEntry(link_a, tether_revoked)]);
         assert!(!visa_table.table.contains_key(&5001));
         assert_eq!(
-            visa_table.match_traffic(&asm.peer_table, &full_tuple).0,
+            visa_table
+                .match_traffic(&asm.peer_table, &full_tuple, SystemTime::now())
+                .0,
             Some(4000)
         );
 
@@ -1324,7 +1337,9 @@ pub mod tests {
         visa_table.handle_expirations(&asm.peer_table, SystemTime::now());
         assert!(!visa_table.table.contains_key(&5002));
         assert_eq!(
-            visa_table.match_traffic(&asm.peer_table, &full_tuple).0,
+            visa_table
+                .match_traffic(&asm.peer_table, &full_tuple, SystemTime::now())
+                .0,
             Some(4000)
         );
 
@@ -1332,7 +1347,9 @@ pub mod tests {
         visa_table.revoke_for_link(link_a, &asm.peer_table);
         assert!(!visa_table.table.contains_key(&5003));
         assert_eq!(
-            visa_table.match_traffic(&asm.peer_table, &full_tuple).0,
+            visa_table
+                .match_traffic(&asm.peer_table, &full_tuple, SystemTime::now())
+                .0,
             Some(4000)
         );
         assert_eq!(peer_a.pft.len(), 0);
@@ -1759,11 +1776,15 @@ pub mod tests {
         };
 
         assert_eq!(
-            visa_table.match_traffic(&asm.peer_table, &visa1_tuple).0,
+            visa_table
+                .match_traffic(&asm.peer_table, &visa1_tuple, SystemTime::now())
+                .0,
             None
         );
         assert_eq!(
-            visa_table.match_traffic(&asm.peer_table, &visa2_tuple).0,
+            visa_table
+                .match_traffic(&asm.peer_table, &visa2_tuple, SystemTime::now())
+                .0,
             Some(visa2_id)
         );
     }
@@ -1841,7 +1862,7 @@ pub mod tests {
         assert_eq!(visa_table.timeout_queue.len(), 1);
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &full_tuple)
+                .match_traffic(&asm_less_peer_table(), &full_tuple, SystemTime::now())
                 .0,
             Some(5200)
         );
@@ -1901,7 +1922,11 @@ pub mod tests {
         assert!(visa_table.contains(1500) && visa_table.contains(1501));
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &vs_api_packet(&addr))
+                .match_traffic(
+                    &asm_less_peer_table(),
+                    &vs_api_packet(&addr),
+                    SystemTime::now()
+                )
                 .0,
             Some(1500)
         );
@@ -2080,7 +2105,11 @@ pub mod tests {
 
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &client_to_service())
+                .match_traffic(
+                    &asm_less_peer_table(),
+                    &client_to_service(),
+                    SystemTime::now()
+                )
                 .0,
             None
         );
@@ -2099,7 +2128,8 @@ pub mod tests {
         let (asm, link_a, _link_b, tether) = bound_visa(expired);
 
         let mut visa_table = asm.visa_table.write().unwrap();
-        let (matched, withdrawn) = visa_table.match_traffic(&asm.peer_table, &client_to_service());
+        let (matched, withdrawn) =
+            visa_table.match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now());
         assert_eq!(matched, None);
         assert!(
             ingresses(withdrawn) == vec![ForwardingEntry(link_a, tether)],
@@ -2118,7 +2148,7 @@ pub mod tests {
         assert!(superseded.is_empty(), "nothing is left to supersede");
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             Some(fresh)
         );
@@ -2352,7 +2382,7 @@ pub mod tests {
         // Before the commit: everything still on the old visa.
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             Some(7100)
         );
@@ -2375,7 +2405,7 @@ pub mod tests {
         };
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             Some(7101)
         );
@@ -2403,7 +2433,7 @@ pub mod tests {
         assert!(pft_entry(&asm, link_a, tether) == Some((ForwardingEntry(link_b, 43), 7101)));
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             Some(7101)
         );
@@ -2425,7 +2455,11 @@ pub mod tests {
 
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &client_to_service())
+                .match_traffic(
+                    &asm_less_peer_table(),
+                    &client_to_service(),
+                    SystemTime::now()
+                )
                 .0,
             Some(7201)
         );
@@ -2441,7 +2475,11 @@ pub mod tests {
         visa_table.revoke(&asm_less_peer_table(), 7201).unwrap();
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &client_to_service())
+                .match_traffic(
+                    &asm_less_peer_table(),
+                    &client_to_service(),
+                    SystemTime::now()
+                )
                 .0,
             None
         );
@@ -2470,7 +2508,7 @@ pub mod tests {
             assert!(pft_entry(&asm, link_a, tether) == Some((ForwardingEntry(link_b, 42), 7300)));
             assert_eq!(
                 visa_table
-                    .match_traffic(&asm.peer_table, &client_to_service())
+                    .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                     .0,
                 Some(7300)
             );
@@ -2543,7 +2581,7 @@ pub mod tests {
 
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             None
         );
@@ -2560,7 +2598,7 @@ pub mod tests {
         );
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             Some(7401)
         );
@@ -2638,7 +2676,7 @@ pub mod tests {
 
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             Some(7502)
         );
@@ -2736,7 +2774,7 @@ pub mod tests {
         );
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             None
         );
@@ -2791,7 +2829,11 @@ pub mod tests {
         );
         assert_eq!(
             visa_table
-                .match_traffic(&asm_less_peer_table(), &client_to_service())
+                .match_traffic(
+                    &asm_less_peer_table(),
+                    &client_to_service(),
+                    SystemTime::now()
+                )
                 .0,
             None
         );
@@ -2924,7 +2966,7 @@ pub mod tests {
         assert!(pft_entry(&asm, link_a, tether).is_none());
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             None,
             "the lookup no longer answers it"
@@ -3021,7 +3063,7 @@ pub mod tests {
         assert!(pft_entry(&asm, link_a, tether) == Some((ForwardingEntry(link_b, 43), 7821)));
         assert_eq!(
             visa_table
-                .match_traffic(&asm.peer_table, &client_to_service())
+                .match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now())
                 .0,
             Some(7821)
         );
@@ -3065,7 +3107,8 @@ pub mod tests {
         let (asm, link_a, _link_b, tether) = bound_visa(expired);
         let mut visa_table = asm.visa_table.write().unwrap();
 
-        let (matched, _withdrawn) = visa_table.match_traffic(&asm.peer_table, &client_to_service());
+        let (matched, _withdrawn) =
+            visa_table.match_traffic(&asm.peer_table, &client_to_service(), SystemTime::now());
 
         assert_eq!(matched, None);
         assert_quarantined(&asm, link_a, tether);
@@ -3158,7 +3201,9 @@ pub mod tests {
             src_port: 20345,
             dst_port: 80,
         };
-        let matched = visa_table.match_traffic(&asm.peer_table, &traffic).0;
+        let matched = visa_table
+            .match_traffic(&asm.peer_table, &traffic, SystemTime::now())
+            .0;
         assert!(matched.is_some());
         assert_eq!(matched.unwrap(), 1000);
     }

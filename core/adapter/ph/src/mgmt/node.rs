@@ -19,7 +19,6 @@ use crate::visa_table::{StreamBinding, VisaTable, VisaTableError};
 
 use dashmap::DashMap;
 use std::num::NonZero;
-use std::time::SystemTime;
 use zpr::vsapi_types::{CommFlag, PacketDesc, VisaRequest, VsapiFiveTuple, vsapi_ip_number};
 use zpr_utils::net_defs::IpAddress;
 
@@ -181,7 +180,7 @@ pub fn bind_actor_address(
     // write lock: the match ejects an expired visa (zl-zipline#271).
 
     let matched = asm.update_visa_table_and_withdraw(|visa_table, peer_table| {
-        visa_table.match_traffic(peer_table, &five_tuple)
+        visa_table.match_traffic(peer_table, &five_tuple, asm.vs_clock.now())
     });
 
     if let Some(matched_visa_id) = matched {
@@ -386,7 +385,7 @@ pub fn request_stream(
         .read()
         .unwrap()
         .get(visa_id)
-        .map(|visa| visa.has_expired_at(SystemTime::now()));
+        .map(|visa| visa.has_expired_at(asm.vs_clock.now()));
     match held_visa_expired {
         // Visa found.
         Some(false) => return requested_visa_granted(asm, ingress_link_id, txn_id, visa_id),
@@ -854,7 +853,7 @@ fn rebind_granted(
         new,
         ingress.clone(),
         new_egress,
-        SystemTime::now(),
+        asm.vs_clock.now(),
     );
     // Read under the same lock as the refusal, so the two agree.
     let newer = visa_table.successor_of(old);
@@ -977,7 +976,7 @@ fn requested_tether_granted(
                 };
                 // A visa that has expired since the request came in binds
                 // nothing (zl-zipline#274).
-                match visa_table.bind(visa_id, binding.clone(), SystemTime::now()) {
+                match visa_table.bind(visa_id, binding.clone(), asm.vs_clock.now()) {
                     Err(_) => Err("policy error"),
                     Ok(successor) => {
                         // The entry carries the visa's expiry, which the
@@ -1449,6 +1448,7 @@ mod tests {
     };
     use crate::zdp;
     use std::net::{IpAddr, Ipv4Addr};
+    use std::time::SystemTime;
     use zerocopy::FromBytes;
     use zpr::packet_info::SubstrateAddr;
     use zpr_utils::net_defs;
@@ -3334,6 +3334,123 @@ mod tests {
                 insert_expired(VISA_ID + 311);
                 crate::visa_mgmt::sweep_expired_visas_if_due(&asm);
                 assert!(held(VISA_ID + 311), "not due again yet");
+            })
+            .await
+    }
+
+    // ---- Visa expiry on the visa service's clock (zl-zipline#281) ----
+
+    /// zl-zipline#281, a fast Zode: its clock runs 60 s ahead of the visa
+    /// service's. A transit visa with 30 s left by the visa service's clock,
+    /// which by the Zode's own clock expired 30 s ago, is live: the expiry
+    /// sweep keeps it, and a Stream ID Request for it is granted and bound.
+    #[tokio::test]
+    async fn test_a_fast_zode_keeps_and_binds_a_visa_live_by_the_vs_clock() {
+        let (asm, mut egress_rx, link_a, link_b) = middle_node();
+        crate::assembly::test::skew_vs_clock(&asm, -60);
+        let visa_id: VisaId = VISA_ID + 400;
+        let expires = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+        asm.visa_table
+            .write()
+            .unwrap()
+            .insert_visa(new_vsapi_visa_forward_only_from(
+                visa_id,
+                expires,
+                Some(prev_hop()),
+                next_hop(),
+            ))
+            .unwrap();
+
+        crate::visa_mgmt::sweep_expired_visas_if_due(&asm);
+        assert!(
+            asm.visa_table.read().unwrap().contains(visa_id),
+            "the sweep keeps the visa"
+        );
+
+        request_stream(&asm, NonZero::new(link_a).unwrap(), 7, visa_id);
+        try_recv_packet(&mut egress_rx).expect("a StreamIdRequest to the next hop");
+        let egress_txn = outstanding_next_hop_txn(&asm, link_b);
+        install_tether(&asm, NonZero::new(link_b).unwrap(), &egress_txn, 42).unwrap();
+        assert_eq!(
+            asm.visa_table.read().unwrap().bindings(visa_id).len(),
+            1,
+            "the stream is bound"
+        );
+    }
+
+    /// zl-zipline#281, a slow Zode: its clock runs 60 s behind the visa
+    /// service's. A visa that expired 10 s ago by the visa service's clock,
+    /// with 50 s left by the Zode's own, is swept.
+    #[tokio::test]
+    async fn test_a_slow_zode_sweeps_a_visa_expired_by_the_vs_clock() {
+        let (asm, _egress_rx) = node_with_visa();
+        crate::assembly::test::skew_vs_clock(&asm, 60);
+        let visa_id: VisaId = VISA_ID + 410;
+        let expires = std::time::SystemTime::now() + std::time::Duration::from_secs(50);
+        asm.visa_table
+            .write()
+            .unwrap()
+            .insert_visa(client_visa(visa_id, expires))
+            .unwrap();
+
+        crate::visa_mgmt::sweep_expired_visas_if_due(&asm);
+
+        assert!(
+            !asm.visa_table.read().unwrap().contains(visa_id),
+            "the sweep ejects the visa"
+        );
+    }
+
+    /// zl-zipline#281, a slow Zode, as above: a visa that expired 10 s ago by
+    /// the visa service's clock is refused at a Stream ID Request, and a bind
+    /// whose first packet matches it ejects it and asks for a new visa.
+    #[tokio::test]
+    async fn test_a_slow_zode_refuses_and_ejects_a_visa_expired_by_the_vs_clock() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (asm, mut egress_rx, _hairpin_rx) = node_with_visa_and_no_vs_session();
+                crate::assembly::test::skew_vs_clock(&asm, 60);
+                let link_a =
+                    NonZero::new(insert_up_zode_link(&asm, "prev-hop.zpr", prev_hop())).unwrap();
+                let _link_b = insert_up_zode_link(&asm, "next-hop.zpr", next_hop());
+                let (actor, _dock) = asm
+                    .peer_table
+                    .insert_internal_peer_pair(|_, _| std::future::pending::<()>());
+                asm.peer_table
+                    .get(actor.get())
+                    .unwrap()
+                    .actor_auth
+                    .test_set_addresses(vec![IpAddress::new_from_std(
+                        &EXPIRED_CLIENT.parse().unwrap(),
+                    )]);
+                let expires = std::time::SystemTime::now() + std::time::Duration::from_secs(50);
+                let transit: VisaId = VISA_ID + 420;
+                let client: VisaId = VISA_ID + 421;
+                {
+                    let mut visa_table = asm.visa_table.write().unwrap();
+                    visa_table
+                        .insert_visa(new_vsapi_visa_forward_only_from(
+                            transit,
+                            expires,
+                            Some(prev_hop()),
+                            next_hop(),
+                        ))
+                        .unwrap();
+                    visa_table
+                        .insert_visa(client_visa(client, expires))
+                        .unwrap();
+                }
+
+                request_stream(&asm, link_a, 7, transit);
+                assert_only_stream_id_error_response(&mut egress_rx, link_a.get());
+
+                let requested = &asm.counters.management[ManagementCounterType::VisaRequested];
+                bind_actor_address(&asm, actor, 8, L3Type::Ipv6, &client_syn());
+                assert!(
+                    !asm.visa_table.read().unwrap().contains(client),
+                    "the match ejects the visa"
+                );
+                assert_eq!(requested.get_count(), 1, "a new visa is requested");
             })
             .await
     }
