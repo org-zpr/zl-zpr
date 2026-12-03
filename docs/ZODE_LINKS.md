@@ -1270,7 +1270,10 @@ question.
   then re-proposes the node's links to its peers
   (`repropose_links_to_peers`). A failed send is retried at the next
   heartbeat without clearing again, and keeps the cleared peers for the
-  re-proposal. The bound is in rule 13a: one more try per VSS worker start,
+  re-proposal. A send for a `SetTopology` command that succeeds first
+  completes the first sync the same way. If the clear after the send finds a
+  pair, the topology just delivered lacks its link, so the node is sent its
+  topology again at the next heartbeat. The bound is in rule 13a: one more try per VSS worker start,
   and a link's outcome never starts a worker. The session start's
   clear-and-re-propose is unchanged.
 

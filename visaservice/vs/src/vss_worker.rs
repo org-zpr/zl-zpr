@@ -97,6 +97,11 @@ impl VssState {
     fn mark_topology_synced(&mut self) {
         self.topology_state.mark_synced();
     }
+
+    /// The topology last sent may be out of date: housekeeping sends it again.
+    fn mark_topology_stale(&mut self) {
+        self.topology_state.last_sync = None;
+    }
 }
 
 #[derive(Debug)]
@@ -203,7 +208,7 @@ pub async fn vss_worker_loop(
                         }
                         VssCmd::SetTopology(psnap, resp_tx) => {
                             state.mark_topology_updated();
-                            if let Err(e) = resp_tx.send(vss_do_set_topology(&vss_handle, asm.clone(), &node_addr.ip(), psnap).await) {
+                            if let Err(e) = resp_tx.send(set_topology_on_command(&mut state, &asm, &node_addr.ip(), &vss_handle, psnap).await) {
                                 error!(target: VSS, "failed to send response for set-topology command: {:?}", e);
                                 asm.counters.incr(CounterType::VssErrors);
                             }
@@ -530,10 +535,10 @@ async fn send_auth_services(
 /// ZODE_LINKS.md rule 13a; zl-zipline#287, pd plan p89). Its first attempt clears the
 /// node's failed pairs, so the topology it sends already holds those links. A failed
 /// attempt is retried at the next heartbeat without clearing again. Once a send
-/// succeeds, the node's failed pairs are cleared once more (a peer whose dial window
-/// ended while the node could not yet accept it may have reported `failed` meanwhile),
-/// and the node's links are re-proposed to its peers
-/// (`vsapi_worker::repropose_links_to_peers`). This covers two windows the session
+/// succeeds, here or for a `SetTopology` command, [complete_first_sync] clears the
+/// node's failed pairs once more (a peer whose dial window ended while the node could
+/// not yet accept it may have reported `failed` meanwhile) and re-proposes the node's
+/// links to its peers (`vsapi_worker::repropose_links_to_peers`). This covers two windows the session
 /// start cannot:
 /// - a joiner known only by its observation is named to its peers at its session
 ///   start, before its own topology arrives over VSS. An owner whose rule-6 window
@@ -565,12 +570,40 @@ async fn send_topology(
     }
     debug!(target: VSS, "initial topology sent to VSS at {}", node_addr);
     state.mark_topology_synced();
-    if let FirstSync::Pending(mut cleared) =
-        std::mem::replace(&mut state.first_sync, FirstSync::Done)
-    {
-        cleared.extend(clear_failed_pairs(asm, node_addr).await);
-        crate::vsapi_worker::repropose_links_to_peers(asm, node_addr, cleared);
+    complete_first_sync(state, asm, node_addr).await;
+}
+
+/// A `SetTopology` command: send `node_addr` the topology of `psnap` at once. A send
+/// that succeeds while the first sync is pending completes it ([complete_first_sync]),
+/// as a housekeeping send would.
+async fn set_topology_on_command(
+    state: &mut VssState,
+    asm: &Arc<Assembly>,
+    node_addr: &IpAddr,
+    vss_handle: &v1::v_s_s_handle::Client,
+    psnap: PolicySnapshot,
+) -> Result<(), VssSyncError> {
+    vss_do_set_topology(vss_handle, asm.clone(), node_addr, psnap).await?;
+    complete_first_sync(state, asm, node_addr).await;
+    Ok(())
+}
+
+/// Called after a topology reached `node_addr`. If the first sync is pending, clear the
+/// node's failed pairs once more, re-propose its links to its peers, and mark the first
+/// sync done. A pair that clear found was marked while the delivered topology was
+/// built, so that topology lacks its link: housekeeping sends the node its topology
+/// again at the next heartbeat.
+async fn complete_first_sync(state: &mut VssState, asm: &Arc<Assembly>, node_addr: &IpAddr) {
+    let FirstSync::Pending(mut cleared) = std::mem::replace(&mut state.first_sync, FirstSync::Done)
+    else {
+        return;
+    };
+    let cleared_again = clear_failed_pairs(asm, node_addr).await;
+    if !cleared_again.is_empty() {
+        state.mark_topology_stale();
     }
+    cleared.extend(cleared_again);
+    crate::vsapi_worker::repropose_links_to_peers(asm, node_addr, cleared);
 }
 
 /// Clear `node_addr`'s failed pairs (R13a) under the topology guard, and drop it before
@@ -1762,7 +1795,9 @@ mod tests {
                     connect(&asm, A, "192.0.2.10:7000").await;
                     connect(&asm, B, "198.51.100.20:7001").await;
                     a_reports_b_failed(&asm).await;
+                    let topologies = Rc::new(RefCell::new(Vec::new()));
                     let stub = start_stub(StubVss {
+                        topologies: topologies.clone(),
                         topology_failures: std::cell::Cell::new(2),
                         ..Default::default()
                     });
@@ -1778,6 +1813,45 @@ mod tests {
                     );
                     send_topology(&mut state, &asm, &ip(A), &stub).await;
                     assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
+
+                    // The retry was built while the pair was marked, so A's delivered
+                    // topology lacks B; the success's clear makes the next heartbeat send
+                    // A its topology again, now with B (Codex pass 4).
+                    assert!(!topologies.borrow().last().unwrap().contains(&ip(B)));
+                    assert!(state.needs_set_topology(), "A's topology is sent again");
+                    send_topology(&mut state, &asm, &ip(A), &stub).await;
+                    assert!(topologies.borrow().last().unwrap().contains(&ip(B)));
+                })
+                .await;
+        }
+
+        /// Codex pass 4: a `SetTopology` command whose send succeeds while the first sync
+        /// is pending completes it, so the node's peers are told even if no later
+        /// housekeeping send succeeds.
+        #[tokio::test]
+        async fn a_topology_command_completes_a_pending_first_sync() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, _db) = build().await;
+                    connect(&asm, A, "192.0.2.10:7000").await;
+                    connect(&asm, B, "198.51.100.20:7001").await;
+                    let mut b_vss = capture_vss(&asm, B);
+                    let stub = start_stub(StubVss {
+                        topology_failures: std::cell::Cell::new(1),
+                        ..Default::default()
+                    });
+                    let mut state = VssState::default();
+                    send_topology(&mut state, &asm, &ip(A), &stub).await;
+                    assert!(next_topology_of(&asm, B, &mut b_vss).await.is_none());
+
+                    let psnap = asm.policy_mgr.get_current_snapshot();
+                    set_topology_on_command(&mut state, &asm, &ip(A), &stub, psnap)
+                        .await
+                        .unwrap();
+                    assert!(
+                        next_topology_of(&asm, B, &mut b_vss).await.is_some(),
+                        "B is re-proposed after the command's send"
+                    );
                 })
                 .await;
         }
