@@ -403,7 +403,8 @@ the observation, else the claim already stored on the node's actor, else none
 is logged at `info`. `connect` refuses any parameter it does not know, and
 `open` takes none. A rejoin's bootstrap request updates the stored claim at
 once, and a node's observation is forgotten when it disconnects. The stored
-claim counts as known only while the node has a live VSS worker. It decides
+claim counts as known while the node is registered, that is while its node
+actor is stored (zl-zipline#287). It decides
 which links the node's peers are offered and what they dial (ZODE_LINKS.md
 rule 13b; ROUTING.md, "Substrate address changes"). So the
 `zpr.substrate_addr` claim, which policy can read, is now policy's or the
