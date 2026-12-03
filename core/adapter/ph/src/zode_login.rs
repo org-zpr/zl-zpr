@@ -933,6 +933,24 @@ pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
                         Ok(result) => result,
                         Err(_) => {
                             info!(target: RPC, "Zode login: the policy renewal retry did not finish in {}s", POLICY_RENEWAL_RETRY_WINDOW.as_secs());
+                            // Another renewal may be sending its `reauthorize`
+                            // (the timer's, another policy request's): K2 would
+                            // queue behind it in the VS-API connection anyway,
+                            // so wait for its answer, and if it renewed the
+                            // login after this request was made, that answers
+                            // this request too and no K2 drops the user.
+                            // Every holder of this lock holds it across one
+                            // VS-API call only, so the wait is bounded by that
+                            // call's timeout; a renewal still asking its agent
+                            // does not hold it and is not waited for.
+                            let _serial = asm.zode_login.reauth_lock.lock().await;
+                            if asm
+                                .zode_login
+                                .last_user_reauth()
+                                .is_some_and(|submitted| submitted >= asked)
+                            {
+                                break Ok(());
+                            }
                             break Err(reason);
                         }
                     };
@@ -1716,6 +1734,50 @@ pub(crate) mod tests {
                     "K2 at the end of the retry window, not after {:?}",
                     asked.elapsed()
                 );
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a retry cut off at the deadline
+    /// while another renewal (here a second policy request's) is sending its
+    /// `reauthorize` waits for that one's answer: when it renews the login,
+    /// it answers this request too, and no K2 drops the user.
+    #[tokio::test]
+    async fn policy_reauth_deadline_yields_to_a_renewal_in_flight() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                let window = POLICY_RENEWAL_RETRY_WINDOW;
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_delay = Some(window * 4 / 10);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                // The first request's renewal is refused at 0.4 x window.
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await
+                );
+                // A second request's renewal then holds the renewal lock
+                // through the first one's deadline, and renews the login
+                // after it, inside the RPC timeout.
+                fake.borrow_mut().reauth_delay = Some(window * 8 / 10);
+                tokio::time::sleep(window * 4 / 10 + Duration::from_millis(100)).await;
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                tokio::time::sleep(window * 13 / 10).await;
+                assert_eq!(fake.borrow().connects.len(), 1, "no K2");
+                assert_eq!(
+                    fake.borrow().reauths.len(),
+                    3,
+                    "the second renewal was sent"
+                );
+                assert!(asm.zode_login.is_logged_in());
             })
             .await;
     }
