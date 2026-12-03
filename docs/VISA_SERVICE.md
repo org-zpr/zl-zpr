@@ -221,8 +221,9 @@ actor (the `reauthorize` target is the calling node's address):
   of them does network work. `reauthorize` of the node's own actor, the node
   `authenticate` persist and the attribute refresh prepare *outside* the
   lock (blob validation, which may fetch a JWKS; authentication; the policy
-  re-run and its network fetch of trusted attributes) and take it only to
-  commit; there, the recheck -- plus, for a refresh, the identity token --
+  re-run and its network fetch of trusted attributes) and take it to commit
+  (`reauthorize` also briefly to load the actor, so it never reads a write
+  half done); there, the recheck -- plus, for a refresh, the identity token --
   rejects a preparation that went stale, so their reads and fetches are not
   serialized with a login, logout or policy install, but a stale result is
   never written
@@ -1051,12 +1052,15 @@ lock from loading the node's actor to its write, so an install waited behind
 an in-flight login or logout, including its OIDC validation and its fetch from
 a possibly slow, networked attribute service. Now it prepares without the lock,
 as the node `authenticate` persist and the attribute refresh already did, and
-takes it only for the recheck and the write. With the lock gone during
+takes it only for local steps: loading the actor (whose attributes and
+identity keys are stored separately, so an unlocked read could see a write
+half done), and the recheck and the write. With the lock gone during
 preparation, session and generation no longer suffice: a logout could commit
 between a renewal's load and its write, and the renewal would put the user
 back. So the recheck also requires the stored actor to equal the loaded one.
 If it does not, a login or renewal is refused and retried, and a logout
-reduces the actor now stored, which can only remove privilege. A retry costs
+reduces the actor now stored, which can only remove privilege, and forgets
+the removed login's session anchors in the OIDC store current at the commit. A retry costs
 the node one more round trip; a lost race costs nothing else. Rejected: a
 bounded wait in the install (its latency would still depend on the attribute
 service, up to the bound), and splitting the lock into a short commit lock and

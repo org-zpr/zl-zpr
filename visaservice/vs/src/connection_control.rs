@@ -1350,19 +1350,29 @@ impl ConnectionControl {
             }
         }
 
-        // Everything up to the commit -- loading the actor, classifying the
-        // request, validating the blobs and the policy re-run with its
-        // trusted-service fetch -- runs WITHOUT the node commit lock, so a
-        // policy install never waits on an attribute service
-        // (zl-zipline#247). A node renewing its own actor takes the lock only
-        // to commit; its recheck there refuses to commit over an actor that
-        // changed meanwhile, so the classification below still describes the
-        // actor that gets replaced.
+        // The preparation -- classifying the request, validating the blobs
+        // and the policy re-run with its trusted-service fetch -- runs WITHOUT
+        // the node commit lock, so a policy install never waits on an
+        // attribute service (zl-zipline#247). A node renewing its own actor
+        // takes the lock only for two local steps: loading its actor (every
+        // writer of a node's own actor writes under the lock, and an actor's
+        // attributes and identity keys are stored separately, so an unlocked
+        // read could see a write half done), and the commit, whose recheck
+        // refuses to commit over an actor that changed meanwhile -- so the
+        // classification below still describes the actor that gets replaced.
+        let loaded = {
+            let _load_guard = if zpr_addr == *connect_via {
+                Some(asm.policy_mgr.node_commit_lock.lock().await)
+            } else {
+                None
+            };
+            asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?
+        };
 
         // The renewal target must be a live actor admitted through the
         // calling node. An unknown address or one behind a different node is
         // a protocol error, not a credential rejection.
-        let Some(actor) = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await? else {
+        let Some(actor) = loaded else {
             return Err(ApiResponseError::new_code_msg(
                 ErrorCode::ParamError,
                 "no live actor at the given zpr address",
@@ -1811,12 +1821,15 @@ impl ConnectionControl {
         }
 
         // A logout also forgets the dropped login's session anchors, so a
-        // later silent renewal can never bind to them.
+        // later silent renewal can never bind to them. They live in the OIDC
+        // store of the policy current now (stable under the node commit lock),
+        // which an install since the preparation may have rebuilt.
         if dropping_user {
             let dropped_authority = replaced
                 .get_attribute(key::USER_AUTHORITY)
                 .and_then(|a| a.get_single_value().ok());
-            if let Some(svc) = dropped_authority.and_then(|id| psnap.oidc_service_by_id(&id)) {
+            let current = asm.policy_mgr.get_current_snapshot();
+            if let Some(svc) = dropped_authority.and_then(|id| current.oidc_service_by_id(&id)) {
                 svc.forget_session(&zpr_addr.to_string());
             }
         }
@@ -8298,15 +8311,18 @@ pub(crate) mod tests {
     /// client must carry `user.domain = example.com` -- a rule that requires a
     /// user attribute.
     fn make_zode_oidc_policy(cn: &str, pubkey_der: &[u8]) -> Vec<u8> {
-        make_zode_oidc_policy_with_join(cn, pubkey_der, None)
+        make_zode_oidc_policy_with_join(cn, pubkey_der, None, OIDC_LIFETIME_SECS)
     }
 
     /// As [make_zode_oidc_policy], but the node join policy may require one
-    /// `(key, value)` attribute.
+    /// `(key, value)` attribute, and the `google` OIDC service declares
+    /// `oidc_lifetime_secs` (a different value changes its declaration, so an
+    /// install builds a new store for it).
     fn make_zode_oidc_policy_with_join(
         cn: &str,
         pubkey_der: &[u8],
         join_condition: Option<(&str, &str)>,
+        oidc_lifetime_secs: u32,
     ) -> Vec<u8> {
         use zpr::policy::v1 as capnp_policy;
         use zpr::policy_types::{JoinPolicy, PFlags, Scope, Service, ServiceType, TrustedService};
@@ -8347,7 +8363,7 @@ pub(crate) mod tests {
         };
         let record = TrustedService {
             service_id: "google".to_string(),
-            expiration_seconds: OIDC_LIFETIME_SECS,
+            expiration_seconds: oidc_lifetime_secs,
             returns_attrs: OIDC_MAPPINGS
                 .iter()
                 .map(|m| zpr::policy_types::parse_attribute_mapping(m).unwrap())
@@ -9619,10 +9635,10 @@ pub(crate) mod tests {
     }
 
     /// Review fix (#63, Codex P1), deterministic half: a node's
-    /// self-renewal does not commit while another one holds the node commit
-    /// lock, and completes once it is released. It prepares (validates its
-    /// blobs, re-runs policy) without the lock; only its write waits
-    /// (zl-zipline#247).
+    /// self-renewal does not go ahead while another one holds the node commit
+    /// lock, and completes once it is released. Its load and its commit wait
+    /// for the lock; the preparation between them (blob validation, the
+    /// policy re-run) does not hold it (zl-zipline#247).
     #[tokio::test]
     async fn test_self_reauth_waits_for_serialization_lock() {
         let cn = "zode-s.zpr";
@@ -9638,10 +9654,7 @@ pub(crate) mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !task.is_finished(),
-            "a self-renewal's commit must wait for the lock"
-        );
+        assert!(!task.is_finished(), "a self-renewal must wait for the lock");
         drop(guard);
         task.await
             .unwrap()
@@ -9716,6 +9729,7 @@ pub(crate) mod tests {
                 cn,
                 &pubkey_der,
                 Some(("user.domain", "example.com")),
+                OIDC_LIFETIME_SECS,
             ))
             .await
             .expect("policy whose node join needs a user attribute installs");
@@ -10309,6 +10323,91 @@ pub(crate) mod tests {
         assert_auth_rejected(api_err(
             recheck_before_commit(&asm, &addr, Expect::Unchanged(&loaded), None).await,
         ));
+    }
+
+    /// zl-zipline#247 (local Codex review, P2): a self-renewal loads the node's
+    /// actor under the node commit lock -- every writer of a node's own actor
+    /// writes under it, and an actor's attributes and identity keys are stored
+    /// separately, so an unlocked load could read a write half done. Only the
+    /// preparation after the load runs without the lock.
+    #[tokio::test]
+    async fn test_self_renewal_loads_actor_under_node_commit_lock() {
+        use crate::visareq_worker::race_gate;
+        let cn = "zode-247e.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthEnrichment);
+        let guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let renewal = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
+            async move {
+                cc.reauthorize_actor(asm, addr, blobs, &addr, Some(ZODE_SESSION))
+                    .await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), parked.notified())
+                .await
+                .is_err(),
+            "the renewal must not load the actor while the lock is held"
+        );
+        drop(guard);
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&addr);
+        resume.notify_one();
+        completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect("the renewal completes");
+    }
+
+    /// zl-zipline#247 (local Codex review, P3): a logout forgets the anchors of
+    /// the login it removes in the OIDC store of the policy current at its
+    /// commit. Here an install rebuilt the `google` store while the logout was
+    /// parked, and a logout and a new login committed meanwhile, the login
+    /// recording its anchors in the new store.
+    #[tokio::test]
+    async fn test_logout_forgets_anchors_in_current_store() {
+        let cn = "zode-247f.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
+        let (logout, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+
+        let pubkey_der = privkey.public_key_to_der().unwrap();
+        let old_store = asm
+            .policy_mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_zode_oidc_policy_with_join(
+                cn,
+                &pubkey_der,
+                None,
+                OIDC_LIFETIME_SECS + 1,
+            ))
+            .await
+            .expect("a policy changing the google declaration installs");
+        let new_store = asm
+            .policy_mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old_store, &new_store), "the store is rebuilt");
+        zode_logout(&asm, &cc, addr, &privkey, cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        assert!(new_store.session_anchors(&addr.to_string()).is_some());
+
+        resume.notify_one();
+        let reduced = logout.await.unwrap().expect("the logout commits");
+        assert!(!has_user_attrs(&reduced));
+        assert!(
+            new_store.session_anchors(&addr.to_string()).is_none(),
+            "the logout forgets the removed login's anchors"
+        );
     }
 
     /// zl-zipline#247 acceptance: a policy install does not wait for a Zode

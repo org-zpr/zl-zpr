@@ -168,8 +168,10 @@ pub struct PolicyMgr {
     /// just before committing. `open`, the mint and a disconnect also hold it
     /// from the read their write is based on; the others prepare without it
     /// (authentication, blob validation, the trusted-service fetch) and take it
-    /// only to commit, where the recheck rejects a preparation that went stale
-    /// (zl-zipline#247). No holder does network work under it. Policy
+    /// to commit, where the recheck rejects a preparation that went stale
+    /// (zl-zipline#247) -- `reauthorize` also takes it briefly to load the
+    /// actor, so it never reads a write half done. No holder does network work
+    /// under it. Policy
     /// publication takes it too, so an install is serialized with that recheck
     /// and write: it lands either before the recheck (which then sees the new
     /// generation) or after the write (which the install's own reconciliation
