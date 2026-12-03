@@ -514,9 +514,12 @@ Stream ID in the header determine the outbound link and the Stream ID to write.
 Nothing else is consulted for the next hop; the substrate's own IP routing is
 invisible to ZDP. The forwarding entry also carries the expiry of the visa it is bound to, and
 at every hop a packet is dropped silently and counted (`Visa Expired`) when the
-fast-path worker's wall-clock sample, taken once per wakeup, is at or past that
-expiry. A J11 rebind moves the entry onto its new visa's expiry. So the cutoff
-is only as exact as that sample and the Zode's clock
+fast-path worker's clock sample, taken once per wakeup, is at or past that
+expiry. The sample is of the visa service's clock as the Zode estimates it
+over VS-API ([zl-zipline#281](https://github.com/org-zpr/zl-zipline/issues/281)),
+never behind it and at most one VS-API ping round trip ahead. A J11 rebind
+moves the entry onto its new visa's expiry. So the cutoff is early by at most
+that round trip, and late by at most one wakeup
 ([zl-zipline#274](https://github.com/org-zpr/zl-zipline/issues/274);
 ZODE_LINKS.md, "Visa expiry on every use (#274)").
 Stream ID 0 goes to the control plane. An unknown Stream ID is dropped

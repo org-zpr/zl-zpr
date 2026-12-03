@@ -108,7 +108,10 @@ own actor needs no entry: see the next section.
 
 The protocol: a Zode connects over VS-API, signs the visa service's challenge
 with its RSA private key (`--auth-private-key`), and the visa service verifies
-the signature against the configured public key. The visa service still
+the signature against the configured public key. A successful `authenticate`
+reply, and every `ping` reply after it, carries `vsNowMs`, the visa service's
+wall clock, from which the Zode estimates that clock for every expiry check
+([zl-zipline#281](https://github.com/org-zpr/zl-zipline/issues/281)). The visa service still
 implements the adapter form too, where a node forwarded a docked adapter's CN
 and signature, but since zl-zipline#234 no adapter docks on a Zode.
 
@@ -509,7 +512,11 @@ to re-request before expiry.
 
 *Built* ([#271](https://github.com/org-zpr/zl-zipline/issues/271),
 [#274](https://github.com/org-zpr/zl-zipline/issues/274)): as designed, on
-expiry every Zode on the path stops forwarding, by its own clock: each
+expiry every Zode on the path stops forwarding, by its estimate of the visa
+service's clock
+([#281](https://github.com/org-zpr/zl-zipline/issues/281)), which it
+measures over VS-API from the `vsNowMs` of every `authenticate` and `ping`
+reply, so Zode clock sync does not matter to expiry: each
 forwarding entry carries the bound visa's expiry, and every packet is
 checked against it. A new flow that matches an expired visa at its ingress
 Zode ejects that visa and looks again, and a `Stream ID Request`, a bind or
@@ -521,9 +528,10 @@ triggers a fresh request unless the lookup finds another live visa.
 (A joiner's check of its bootstrap hand-off, J4, is separate and older.)
 Two differences remain. A hop whose stream enters over a Zode link holds
 the expired visa, and its stream ID, for a 60 s grace before freeing it,
-so the ID is not reused while an upstream Zode with a lagging clock may
-still send on it (the skew it tolerates; a larger lag is not caught); its
-packets are dropped meanwhile. And no Zode
+so the ID is not reused while an upstream Zode may still send on it (an
+adapter's withdrawal is asynchronous, and two Zodes' estimates of the
+visa service's clock differ by up to a ping round trip); its packets are
+dropped meanwhile. And no Zode
 re-requests a visa before it expires: a Zode's core visas are renewed by
 the visa service (J9), and other flows ask again after the expiry. The visa
 service forgets a visa when it expires, so it never revokes an expired one;
@@ -750,7 +758,11 @@ Other operational bounds: 4-hour default authentication lifetime (the
 fallback where no authority sets one — bootstrap authentication itself does
 not expire, see *Authenticating actors*), a 300-second default
 `reauth_deadline` for re-authentication after a policy install, 180-second
-maximum clock skew during node authentication, 20 visas per request, 1024
+maximum clock skew during node authentication (unchanged by
+[#281](https://github.com/org-zpr/zl-zipline/issues/281): visa and login
+expiry do not depend on Zode clock sync, because every Zode compares them
+with the visa service's clock, measured from the `vsNowMs` of its
+`authenticate` and `ping` replies; NTP is recommended, not required), 20 visas per request, 1024
 request workers and queue depth, a 7-second VSS ping with 3 failures before the
 VSS worker exits (each ping times out after 1 s plus 1 s per earlier failure,
 tighter than the Zode's VS-API ping, which is sized to the link keep-alive:

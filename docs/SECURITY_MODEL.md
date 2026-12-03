@@ -789,9 +789,10 @@ visa's expiry and the fast path checks it per packet, so access ends at the
 visa's expiry on flows that were already open too, which the login's
 expiry bounds from above. A packet is dropped once the fast-path worker's
 clock sample reaches the expiry: the clock is read once per wakeup, so a
-batch that began just before the expiry still passes, and a skewed clock
-moves the cutoff
-([#281](https://github.com/org-zpr/zl-zipline/issues/281)) (operator, gate g184;
+batch that began just before the expiry still passes. The clock is the
+visa service's as the Zode estimates it, never behind it and at most one
+VS-API ping round trip ahead, so a skewed Zode clock no longer moves the
+cutoff ([#281](https://github.com/org-zpr/zl-zipline/issues/281)) (operator, gate g184;
 [#274](https://github.com/org-zpr/zl-zipline/issues/274)). The sweep that
 frees expired visas reclaims memory and enforces nothing. Rationale and the
 rejected options: ZODE_LINKS.md, "Design decisions" (pd plan p53).
@@ -966,7 +967,8 @@ not read the RFCs as a description of current guarantees.
   (or a later one) is published and its pass has run; one whose write never
   landed is dropped with no pass. See [VISA_SERVICE.md](VISA_SERVICE.md).
 - **Visa expiry on every use of a visa** — every Zode on a stream's path
-  drops its packets from the visa's expiry on, by its own clock: each
+  drops its packets from the visa's expiry on, by its estimate of the visa
+  service's clock (#281): each
   forwarding entry carries a copy of the bound visa's expiry, checked on
   every packet at the ingress, at transit and at egress delivery, and
   counted as `Visa Expired`. A J11 rebind moves the next hop and the
@@ -980,14 +982,18 @@ not read the RFCs as a description of current guarantees.
   traffic is matched afresh (a new visa request, unless the lookup finds
   another live visa); at a hop a stream enters over a Zode link, only
   60 s later (`STREAM_ID_REUSE_GRACE`), so its stream ID is not reused
-  while an upstream Zode may still send on it. That grace is the clock
-  skew between Zodes it is designed to tolerate, not a bound the code
-  enforces. Since #282 (core `90d9205`) the freed ID then spends another
-  60 s in quarantine before reuse, so an upstream lagging by more than
-  120 s could still send on a reused ID. On a core with #274 but not #282,
-  such as the `d0f6121` that ZIPLINE 2.0.9 pins, it is 60 s. Expiry is an
-  absolute instant compared with each Zode's clock, so a skewed clock stops a stream early or late
-  ([#281](https://github.com/org-zpr/zl-zipline/issues/281)). See
+  while an upstream Zode may still send on it. Since #282 (core `90d9205`)
+  the freed ID then spends another 60 s in quarantine before reuse. Expiry
+  is an absolute instant on the visa service's clock, and since
+  [#281](https://github.com/org-zpr/zl-zipline/issues/281) every Zode
+  compares it with its estimate of that clock: each Zode measures its
+  offset from the visa service over VS-API (`vsNowMs` on `authenticate`
+  and on every 5 s `ping`), on its own request, so the estimate is never
+  behind and at most one round trip ahead. A visa can expire early by that
+  much, never late, and Zode clock sync no longer matters to expiry (NTP is
+  recommended, not required). The grace thus covers the asynchronous
+  withdrawal and the estimate's error, no longer raw skew between Zodes.
+  See
   [#271](https://github.com/org-zpr/zl-zipline/issues/271),
   [#274](https://github.com/org-zpr/zl-zipline/issues/274), and
   ZODE_LINKS.md, "Visa expiry on every use (#274)". Before #271 `ph` never
@@ -1143,16 +1149,18 @@ not read the RFCs as a description of current guarantees.
 
 **Not yet, or verify before relying on it:**
 
-- **A backward clock step can reopen an expired stream.** The fast path
-  compares each packet with the Zode's current wall clock and records
-  nothing once an entry has expired, so if the clock steps back before
-  the sweep frees the visa, its streams forward again until the clock
-  passes the expiry once more. Skew between Zodes moves the cutoff, and an
-  upstream lagging by more than the stream-ID grace (at a hop the stream
-  entered over a Zode link, 60 s after the expiry, plus 60 s of quarantine
-  since #282; see *Visa expiry on every use*, above) can still send on an
-  ID the downstream Zode has freed and reused
-  ([#281](https://github.com/org-zpr/zl-zipline/issues/281)).
+- **A backward clock step can reopen an expired stream, briefly.** The fast
+  path compares each packet with the Zode's estimate of the visa service's
+  clock, its wall clock plus the offset of the last VS-API sample, and
+  records nothing once an entry has expired. So if the Zode's wall clock
+  steps back before the sweep frees the visa, its streams forward again
+  until the next ping corrects the offset, within 5 s
+  ([#281](https://github.com/org-zpr/zl-zipline/issues/281)). The
+  stream-ID grace (at a hop the stream entered over a Zode link, 60 s
+  after the expiry, plus 60 s of quarantine since #282; see *Visa expiry
+  on every use*, above) is far larger than that, and than the estimate's
+  round-trip error, so an upstream Zode no longer sends on an ID the
+  downstream Zode has freed and reused because of clock skew.
 - **Attribute lifetimes near their end.** A visa that would live under 30
   seconds is denied. The visa service refreshes trusted-service attributes
   within 45 seconds of expiry, so they no longer cause it

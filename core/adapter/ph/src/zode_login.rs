@@ -84,9 +84,12 @@ pub enum LoginState {
         /// the visa service ignores the nonce on a renewal, and a
         /// refresh-grant id_token carries no new one (OIDC Core §12.2).
         nonce: String,
-        /// When the visa service granted the current authentication.
+        /// When the visa service granted the current authentication, on
+        /// the visa service's clock as this Zode estimates it
+        /// (`Assembly::vs_clock`, zl-zipline#281), like `expires`.
         granted_at: SystemTime,
-        /// When the current authentication expires.
+        /// When the current authentication expires, on the visa service's
+        /// clock.
         expires: SystemTime,
     },
 }
@@ -209,10 +212,11 @@ impl ZodeLogin {
         false
     }
 
-    /// The `ph-cli login-status` text for the current state.
-    pub fn status_text(&self) -> String {
+    /// The `ph-cli login-status` text for the current state at `now`, the
+    /// visa service's clock as this Zode estimates it.
+    pub fn status_text(&self, now: SystemTime) -> String {
         let data = self.data.lock().unwrap();
-        format_status(&data.state, data.agent.is_some(), SystemTime::now())
+        format_status(&data.state, data.agent.is_some(), now)
     }
 
     /// Start a login with `agent`: refused while logging in or logged in.
@@ -235,7 +239,8 @@ impl ZodeLogin {
     }
 
     /// Record a successful login of session epoch `epoch`, whose
-    /// `reauthorize` was submitted at `submitted`, and return its
+    /// `reauthorize` was submitted at `submitted` and answered at
+    /// `granted_at` (on the visa service's clock), and return its
     /// generation. `None`, recording nothing, when the session was replaced
     /// since `epoch`: the visa service may have dropped the login. The
     /// check and the record share the lock with [ZodeLogin::drop_login], so
@@ -246,6 +251,7 @@ impl ZodeLogin {
         idp: OidcIdpInfo,
         nonce: String,
         submitted: SystemTime,
+        granted_at: SystemTime,
         expires: SystemTime,
     ) -> Option<u64> {
         let mut data = self.data.lock().unwrap();
@@ -253,17 +259,19 @@ impl ZodeLogin {
             return None;
         }
         Some(Self::record_login(
-            &mut data, idp, nonce, submitted, expires,
+            &mut data, idp, nonce, submitted, granted_at, expires,
         ))
     }
 
-    /// Record a login, whose `reauthorize` was submitted at `submitted`,
-    /// whatever the session, and return its generation.
+    /// Record a login, whose `reauthorize` was submitted at `submitted`
+    /// and answered at `granted_at` (on the visa service's clock), whatever
+    /// the session, and return its generation.
     fn logged_in(
         &self,
         idp: OidcIdpInfo,
         nonce: String,
         submitted: SystemTime,
+        granted_at: SystemTime,
         expires: SystemTime,
     ) -> u64 {
         Self::record_login(
@@ -271,6 +279,7 @@ impl ZodeLogin {
             idp,
             nonce,
             submitted,
+            granted_at,
             expires,
         )
     }
@@ -281,11 +290,11 @@ impl ZodeLogin {
         idp: OidcIdpInfo,
         nonce: String,
         submitted: SystemTime,
+        granted_at: SystemTime,
         expires: SystemTime,
     ) -> u64 {
         data.generation += 1;
         data.last_user_reauth = Some(submitted);
-        let granted_at = SystemTime::now();
         data.state = LoginState::LoggedIn {
             idp,
             nonce,
@@ -325,15 +334,20 @@ impl ZodeLogin {
     }
 
     /// Record a renewal of the login of `generation`, submitted at
-    /// `submitted`: a new grant time and expiry. Ignored if that login has
-    /// ended meanwhile.
-    fn renewed(&self, generation: u64, submitted: SystemTime, expires: SystemTime) {
+    /// `submitted`: a new grant time and expiry, both on the visa service's
+    /// clock. Ignored if that login has ended meanwhile.
+    fn renewed(
+        &self,
+        generation: u64,
+        submitted: SystemTime,
+        granted_at: SystemTime,
+        expires: SystemTime,
+    ) {
         let mut data = self.data.lock().unwrap();
         if data.generation != generation {
             return;
         }
         data.last_user_reauth = Some(submitted);
-        let granted_at = SystemTime::now();
         if let LoginState::LoggedIn {
             granted_at: g,
             expires: e,
@@ -513,6 +527,7 @@ async fn attempt_login(asm: &Arc<Assembly>, agent: AuthAgentHandle) -> Result<()
                 idp.clone(),
                 nonce.clone(),
                 submitted,
+                asm.vs_clock.now(),
                 expires,
             ) else {
                 // The session was replaced while the login ran, before or
@@ -529,7 +544,7 @@ async fn attempt_login(asm: &Arc<Assembly>, agent: AuthAgentHandle) -> Result<()
             };
             info!(target: RPC, "Zode login: logged in with {}; expires in {}s",
                 idp.issuer,
-                expires.duration_since(SystemTime::now()).unwrap_or_default().as_secs());
+                expires.duration_since(asm.vs_clock.now()).unwrap_or_default().as_secs());
             spawn_renewal(asm, generation);
             Ok(())
         }
@@ -561,9 +576,9 @@ fn clean_up_uncertain_login(
     nonce: String,
     submitted: SystemTime,
 ) -> LoginError {
-    let generation = asm
-        .zode_login
-        .logged_in(idp, nonce, submitted, SystemTime::now());
+    // Already expired by the visa service's clock, which the timer reads.
+    let now = asm.vs_clock.now();
+    let generation = asm.zode_login.logged_in(idp, nonce, submitted, now, now);
     spawn_renewal(asm, generation);
     LoginError::Failed(reason)
 }
@@ -611,9 +626,10 @@ async fn obtain_login(
     loop {
         let login_nonce = vsconn.get_login_nonce().await.map_err(vs_failure)?;
         // A token that arrives after the nonce expired would be refused.
+        // The nonce's expiry is on the visa service's clock.
         let left = login_nonce
             .expires_at
-            .duration_since(SystemTime::now())
+            .duration_since(asm.vs_clock.now())
             .unwrap_or(Duration::ZERO);
         let wait = left.min(config::OIDC_USER_INTERACTION_TIMEOUT);
         let id_token =
@@ -731,8 +747,8 @@ async fn renew(
     let agent = asm.zode_login.agent().ok_or(AuthFailureReason::NoAgent)?;
     let vsconn = vsconn(asm)?;
     // Never past the expiry: the timer logs out then, and must not wait on
-    // a silent agent to do so.
-    let now = SystemTime::now();
+    // a silent agent to do so. The expiry is on the visa service's clock.
+    let now = asm.vs_clock.now();
     let timeout = renewal_attempt_timeout(now, expires)
         .min(expires.duration_since(now).unwrap_or(Duration::ZERO));
     // Give up if the login ends while its agent is asked: a stuck agent of
@@ -758,9 +774,11 @@ async fn renew(
         .reauthorize_own_actor(actor_addr(asm), Some(blob))
         .await?;
     let expires = auth_expiry(&conn);
-    asm.zode_login.renewed(generation, submitted, expires);
+    let granted_at = asm.vs_clock.now();
+    asm.zode_login
+        .renewed(generation, submitted, granted_at, expires);
     info!(target: RPC, "Zode login: renewed; expires in {}s",
-        expires.duration_since(SystemTime::now()).unwrap_or_default().as_secs());
+        expires.duration_since(granted_at).unwrap_or_default().as_secs());
     Ok(())
 }
 
@@ -772,6 +790,8 @@ fn spawn_renewal(asm: &Arc<Assembly>, generation: u64) {
 
 /// The renewal timer: sleep until renewal is due, renew silently, and
 /// retry a failed renewal every [RENEWAL_RETRY_INTERVAL] until the expiry.
+/// Every deadline is on the visa service's clock as this Zode estimates it
+/// (`Assembly::vs_clock`, zl-zipline#281), as the expiry is.
 /// At the expiry with no renewal, log the user out
 /// ([AuthFailureReason::LoginExpired]): otherwise a stale user authority
 /// stays on the actor, and a later login would look like a renewal to the
@@ -785,7 +805,7 @@ async fn renewal_loop(asm: &Arc<Assembly>, generation: u64) {
         let Some((_, _, granted_at, expires)) = asm.zode_login.current(generation) else {
             return;
         };
-        let now = SystemTime::now();
+        let now = asm.vs_clock.now();
         if now >= expires {
             match expire(asm, generation).await {
                 Expiry::Ended => return,
@@ -813,7 +833,7 @@ async fn renewal_loop(asm: &Arc<Assembly>, generation: u64) {
             Ok(()) => next_attempt = None,
             Err(RenewFailure { reason, .. }) => {
                 warn!(target: RPC, "Zode login: silent renewal failed: {reason:?}; retrying until the login expires");
-                next_attempt = Some(SystemTime::now() + RENEWAL_RETRY_INTERVAL);
+                next_attempt = Some(asm.vs_clock.now() + RENEWAL_RETRY_INTERVAL);
             }
         }
     }
@@ -839,7 +859,7 @@ async fn expire(asm: &Arc<Assembly>, generation: u64) -> Expiry {
     let _serial = asm.zode_login.reauth_lock.lock().await;
     match asm.zode_login.current(generation) {
         None => return Expiry::Ended,
-        Some((_, _, _, expires)) if expires > SystemTime::now() => return Expiry::Renewed,
+        Some((_, _, _, expires)) if expires > asm.vs_clock.now() => return Expiry::Renewed,
         Some(_) => {}
     }
     warn!(target: RPC, "Zode login: expired without a renewal; logging out");
@@ -1032,6 +1052,9 @@ pub(crate) mod tests {
         let addr: IpAddr = NODE_ADDR.parse().unwrap();
         let (fake, vs_handle) = connected_vsconn(state, addr).await;
         let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+            // As in `main`, the Zode shares the VS-API connection's estimate
+            // of the visa service's clock (zl-zipline#281).
+            vs_clock: Some(vs_handle.vs_clock()),
             vsconn: Some(Some(vs_handle)),
             config: Some(rcu::RcuBox::new(config::Config {
                 zpr_addr: vec![addr],
@@ -1453,6 +1476,65 @@ pub(crate) mod tests {
             .await;
     }
 
+    /// zl-zipline#281, a slow Zode: its clock runs 60 s behind the visa
+    /// service's, which grants a 4 s login. The renewal deadline
+    /// (`actor_renewal::renewal_deadline`) is on the visa service's clock:
+    /// the grant time is read from it, so the lifetime is 4 s and renewal
+    /// comes due 2 s in, not 60 s later, past the expiry.
+    #[tokio::test]
+    async fn renewal_comes_due_by_the_vs_clock() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(
+                    FakeVsState {
+                        auth_lifetime: Some(Duration::from_secs(4)),
+                        vs_clock_ahead: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await;
+                login(&asm, ok_agent().0).await.expect("login");
+
+                assert!(
+                    eventually(Duration::from_secs(4), || fake.borrow().reauths.len() >= 2).await,
+                    "the renewal must come before the expiry by the visa service's clock"
+                );
+                assert_eq!(reauth_shapes(&fake)[1], with_user("vs-nonce-1"));
+            })
+            .await;
+    }
+
+    /// zl-zipline#281, a slow Zode, as above, with no renewal: the login
+    /// expires by the visa service's clock, 3 s in, and ph logs the user
+    /// out then, not 60 s later.
+    #[tokio::test]
+    async fn the_login_expires_by_the_vs_clock() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(
+                    FakeVsState {
+                        auth_lifetime: Some(Duration::from_secs(3)),
+                        vs_clock_ahead: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await;
+                login(&asm, interactive_only_agent().0)
+                    .await
+                    .expect("login");
+
+                assert!(
+                    eventually(Duration::from_secs(10), || !asm.zode_login.is_logged_in()).await,
+                    "ph must log out at the expiry by the visa service's clock"
+                );
+                assert_eq!(last_failure(&asm), Some(AuthFailureReason::LoginExpired));
+                assert_eq!(reauth_shapes(&fake).last(), Some(&device_only()));
+            })
+            .await;
+    }
+
     /// When the VS-API session is replaced the visa service has dropped the
     /// login: ph marks it logged out (`SessionReplaced`) and, with a
     /// resident agent registered, asks it for a new interactive login (q2).
@@ -1612,6 +1694,7 @@ pub(crate) mod tests {
                 let generation = asm.zode_login.current_generation().expect("logged in");
                 asm.zode_login.renewed(
                     generation,
+                    SystemTime::now(),
                     SystemTime::now(),
                     SystemTime::now() + Duration::from_secs(3600),
                 );
@@ -1852,6 +1935,7 @@ pub(crate) mod tests {
                 let generation = asm.zode_login.current_generation().expect("logged in");
                 asm.zode_login.renewed(
                     generation,
+                    SystemTime::now(),
                     SystemTime::now(),
                     SystemTime::now() + Duration::from_secs(3600),
                 );
