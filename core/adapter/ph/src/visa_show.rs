@@ -56,8 +56,13 @@ impl VisaRole {
 /// Where a visa stands for its flow (J11), as the detail prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlowStatus {
-    /// A newer visa for the same flow supersedes it.
-    SupersededBy(VisaId),
+    /// A newer visa for the same flow, `successor`, supersedes it. During
+    /// a J11 handover the lookup still serves it (`still_current`) until
+    /// its live streams have moved onto the successor.
+    SupersededBy {
+        successor: VisaId,
+        still_current: bool,
+    },
     /// The lookup answers this visa for its flow.
     Current,
     /// Neither: the lookup does not answer it (its successor was revoked,
@@ -75,9 +80,13 @@ impl FlowStatus {
         let expired = table
             .get(visa_id)
             .is_none_or(|visa| visa.has_expired_at(now));
+        let serves_its_flow = table.is_current(visa_id) && !expired;
         match table.successor_of(visa_id) {
-            Some(successor) => FlowStatus::SupersededBy(successor),
-            None if table.is_current(visa_id) && !expired => FlowStatus::Current,
+            Some(successor) => FlowStatus::SupersededBy {
+                successor,
+                still_current: serves_its_flow,
+            },
+            None if serves_its_flow => FlowStatus::Current,
             None => FlowStatus::NotCurrent,
         }
     }
@@ -208,8 +217,16 @@ pub(crate) fn visa_detail(
     // A forward-only visa has no flow to stand for.
     if granted.dock_pep.is_some() {
         match status {
-            FlowStatus::SupersededBy(successor) => {
-                let _ = writeln!(text, "Superseded by {successor}");
+            FlowStatus::SupersededBy {
+                successor,
+                still_current,
+            } => {
+                let note = if still_current {
+                    " (still current until its streams move)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(text, "Superseded by {successor}{note}");
             }
             FlowStatus::Current => text.push_str("Current for its flow\n"),
             FlowStatus::NotCurrent => text.push_str("Not current for its flow\n"),
@@ -329,7 +346,7 @@ fn constraints_text(cons: Option<&Constraints>) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::visa_table::tests::{
-        never_expires, new_vsapi_visa_forward_only, new_vsapi_visa_forward_only_from,
+        binding_on, never_expires, new_vsapi_visa_forward_only, new_vsapi_visa_forward_only_from,
         new_vsapi_visa_tcp_default,
     };
     use std::time::{Duration, UNIX_EPOCH};
@@ -593,7 +610,15 @@ pub(crate) mod tests {
                 l.to_string()
             })
         };
-        assert!(detail(&visa, FlowStatus::SupersededBy(7001)).ends_with("\nSuperseded by 7001\n"));
+        let superseded = |still_current| FlowStatus::SupersededBy {
+            successor: 7001,
+            still_current,
+        };
+        assert!(detail(&visa, superseded(false)).ends_with("\nSuperseded by 7001\n"));
+        assert!(
+            detail(&visa, superseded(true))
+                .ends_with("\nSuperseded by 7001 (still current until its streams move)\n")
+        );
         assert!(detail(&visa, FlowStatus::Current).ends_with("\nCurrent for its flow\n"));
         assert!(detail(&visa, FlowStatus::NotCurrent).ends_with("\nNot current for its flow\n"));
         let transit = Visa::new(new_vsapi_visa_forward_only(5, never_expires(), zc())).unwrap();
@@ -626,13 +651,65 @@ pub(crate) mod tests {
         table.insert_visa(tcp(7201).visa().clone()).unwrap();
         assert_eq!(
             FlowStatus::of(&table, 7200, now()),
-            FlowStatus::SupersededBy(7201)
+            FlowStatus::SupersededBy {
+                successor: 7201,
+                still_current: false
+            }
         );
         assert_eq!(FlowStatus::of(&table, 7201, now()), FlowStatus::Current);
         table
             .revoke(&crate::peer_table::PeerTable::new(), 7201)
             .unwrap();
         assert_eq!(FlowStatus::of(&table, 7200, now()), FlowStatus::NotCurrent);
+    }
+
+    /// Mid-J11 handover: the old visa has a live stream when its successor
+    /// arrives, so the lookup keeps serving it until the stream moves. It
+    /// is superseded and still current, and the detail says both
+    /// (operator, PR #17 review).
+    #[test]
+    fn flow_status_of_a_superseded_visa_that_still_serves_its_flow() {
+        let tcp = |id| {
+            port_visa(
+                id,
+                DockPepType::TCP,
+                (zb(), 0),
+                (zc(), 80),
+                EndpointT::Any,
+                never_expires(),
+            )
+        };
+        let mut table = VisaTable::new();
+        table.insert_visa(tcp(7200).visa().clone()).unwrap();
+        table
+            .bind(7200, binding_on(5, 17), SystemTime::now())
+            .unwrap();
+        table.insert_visa(tcp(7201).visa().clone()).unwrap();
+        assert_eq!(table.successor_of(7200), Some(7201));
+        assert!(table.is_current(7200), "the handover has not committed");
+
+        let status = FlowStatus::of(&table, 7200, now());
+        assert_eq!(
+            status,
+            FlowStatus::SupersededBy {
+                successor: 7201,
+                still_current: true
+            }
+        );
+        assert_eq!(FlowStatus::of(&table, 7201, now()), FlowStatus::NotCurrent);
+        let text = visa_detail(
+            table.get(7200).unwrap(),
+            VisaRole::Ingress,
+            table.bindings(7200),
+            status,
+            now(),
+            None,
+            |l| l.to_string(),
+        );
+        assert!(
+            text.ends_with("\nSuperseded by 7201 (still current until its streams move)\n"),
+            "{text}"
+        );
     }
 
     /// An expired visa the sweep has not removed yet is still in the
