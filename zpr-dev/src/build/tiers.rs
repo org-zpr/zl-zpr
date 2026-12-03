@@ -990,12 +990,12 @@ pub fn run_netns(plan: &NetnsPlan, logs: &Path, quiet: bool) -> TierOutcome {
 /// clean one does not. A missing `dist/ph` passes — there is nothing to
 /// guard, and the staging verification reports the absence separately.
 ///
-/// The run subcommand is read from `ph --help` (zl-zipline#234, gate g167
-/// q12): `zode` on a `feature/zodes` core, `node` on a `zipline` core until
-/// zl-zipline#237 merges the two. The check fails closed: a `ph` that lists
-/// neither, or a `--help` that exits non-zero, is not clean, because its
-/// help text proves nothing. (Before #234 it ran `node --help` and ignored
-/// the exit status, so a `ph` without `node` passed silently.)
+/// The flag lives on the `zode` run subcommand, so the check first confirms
+/// that `ph --help` lists `zode` (zl-zipline#234, #295). It fails closed: a
+/// `ph` that does not list `zode`, or a `--help` that exits non-zero, is not
+/// clean, because its help text proves nothing. (Before #234 it ran
+/// `node --help` and ignored the exit status, so a `ph` without that
+/// subcommand passed silently.)
 pub fn dist_ph_is_clean(dist: &Path) -> Result<()> {
     let ph = dist.join("ph");
     if !ph.is_file() {
@@ -1003,19 +1003,16 @@ pub fn dist_ph_is_clean(dist: &Path) -> Result<()> {
     }
     let top_help = ph_help_text(&ph, None)?;
     let listed = ph_subcommands(&top_help);
-    let Some(sub) = ["zode", "node"]
-        .into_iter()
-        .find(|sub| listed.contains(sub))
-    else {
+    if !listed.contains(&"zode") {
         bail!(
-            "{} lists neither a `zode` nor a `node` subcommand (it lists: {}), \
-             so it cannot be checked for the enable-security-testing build; \
-             refusing it rather than passing it unchecked",
+            "{} lists no `zode` subcommand (it lists: {}), so it cannot be \
+             checked for the enable-security-testing build; refusing it \
+             rather than passing it unchecked",
             ph.display(),
             listed.join(", ")
         );
-    };
-    if ph_help_text(&ph, Some(sub))?.contains("--security-testing-mangle-forwarded-pings") {
+    }
+    if ph_help_text(&ph, Some("zode"))?.contains("--security-testing-mangle-forwarded-pings") {
         bail!(
             "{} is an enable-security-testing build; that ph is for \
              a2a-pubkey-test.sh only and must never be staged into dist/",
@@ -1055,7 +1052,7 @@ fn ph_help_text(ph: &Path, sub: Option<&str>) -> Result<String> {
 /// The subcommand names in clap's top-level help: the first word of each
 /// indented line of the `Commands:` section, up to the first line that is
 /// blank or not indented. Prose elsewhere in the help (`ph`'s doc comment
-/// says `sudo ./ph node ...`) is ignored.
+/// says `sudo ./ph zode ...`) is ignored.
 fn ph_subcommands(help: &str) -> Vec<&str> {
     help.lines()
         .skip_while(|line| line.trim() != "Commands:")
@@ -2414,10 +2411,10 @@ mod tests {
         }
     }
 
-    /// The runtime guard on a `zipline` core's `ph`, whose only run
-    /// subcommands are `node` and `adapter`: a `dist/ph` that advertises the
-    /// security-testing flag under `node --help` fails the check; one that
-    /// does not passes; a missing `ph` passes (nothing to guard).
+    /// The runtime guard on the staged `ph`, whose run subcommand is `zode`
+    /// (zl-zipline#234): the check reads `zode --help`. A missing `ph`
+    /// passes (nothing to guard), a clean `ph` passes, and one that
+    /// advertises the security-testing flag fails with an error naming it.
     #[test]
     fn dist_ph_clean_check_rejects_a_security_testing_build() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2426,37 +2423,7 @@ mod tests {
         // No ph staged: nothing to guard.
         assert!(dist_ph_is_clean(dist).is_ok());
 
-        // A clean ph: `node --help` does not mention the mangle flag.
-        write_fake_ph(
-            dist,
-            &ph_help(&["adapter", "node"]),
-            0,
-            "node",
-            "usage: ph node [--config PATH]\n",
-            0,
-        );
-        assert!(dist_ph_is_clean(dist).is_ok());
-
-        // A security-testing ph: the check names the problem.
-        write_fake_ph(
-            dist,
-            &ph_help(&["adapter", "node"]),
-            0,
-            "node",
-            "usage: ph node [--security-testing-mangle-forwarded-pings]\n",
-            0,
-        );
-        let error = dist_ph_is_clean(dist).unwrap_err().to_string();
-        assert!(error.contains("enable-security-testing"), "{error}");
-    }
-
-    /// zl-zipline#234: on a `feature/zodes` core `ph zode` is the only run
-    /// subcommand, so the check reads `zode --help`. A clean `ph` passes; a
-    /// security-testing one fails.
-    #[test]
-    fn dist_ph_clean_check_reads_zode_help_when_ph_has_zode() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dist = tmp.path();
+        // A clean ph: `zode --help` does not mention the mangle flag.
         write_fake_ph(
             dist,
             &ph_help(&["zode"]),
@@ -2467,6 +2434,7 @@ mod tests {
         );
         dist_ph_is_clean(dist).expect("a clean ph zode must pass");
 
+        // A security-testing ph: the check names the problem.
         write_fake_ph(
             dist,
             &ph_help(&["zode"]),
@@ -2479,29 +2447,43 @@ mod tests {
         assert!(error.contains("enable-security-testing"), "{error}");
     }
 
-    /// zl-zipline#234: the check fails closed. A `ph` that lists neither
-    /// `zode` nor `node` cannot be checked, so it is not clean — even when
-    /// its prose still says `ph node`, as the old help text does. Before
-    /// this, `node --help` failed silently and the check passed.
+    /// zl-zipline#234: the check fails closed. A `ph` that lists no `zode`
+    /// subcommand cannot be checked, so it is not clean — even when its
+    /// prose says `ph zode`, as `ph`'s doc comment does. Before #234, the
+    /// `--help` of a missing subcommand failed silently and the check passed.
     #[test]
     fn dist_ph_clean_check_fails_when_ph_lists_no_run_subcommand() {
         let tmp = tempfile::tempdir().unwrap();
         let dist = tmp.path();
+        write_fake_ph(dist, &ph_help(&[]), 0, "zode", "usage: ph zode\n", 0);
+        let error = dist_ph_is_clean(dist)
+            .expect_err("a ph without zode must not pass")
+            .to_string();
+        assert!(
+            error.contains("`zode`"),
+            "must say which subcommand it looked for: {error}"
+        );
+    }
+
+    /// zl-zipline#295: `zode` is the only run subcommand the check accepts.
+    /// A `ph` that lists only the pre-Zodes `node` cannot be checked, so it
+    /// is refused, even though `node --help` prints no mangle flag.
+    #[test]
+    fn dist_ph_clean_check_refuses_a_ph_that_lists_only_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dist = tmp.path();
         write_fake_ph(
             dist,
-            &ph_help(&["adapter"]),
+            &ph_help(&["adapter", "node"]),
             0,
             "node",
-            "usage: ph node\n",
+            "usage: ph node [--config PATH]\n",
             0,
         );
         let error = dist_ph_is_clean(dist)
-            .expect_err("a ph without zode or node must not pass")
+            .expect_err("a ph that lists only node must not pass")
             .to_string();
-        assert!(
-            error.contains("zode") && error.contains("node"),
-            "must say which subcommands it looked for: {error}"
-        );
+        assert!(error.contains("`zode`"), "must name `zode`: {error}");
     }
 
     /// zl-zipline#234: a non-zero exit from `ph --help` or from
@@ -2538,18 +2520,18 @@ mod tests {
     #[test]
     fn ph_subcommands_reads_only_the_commands_section() {
         assert_eq!(
-            ph_subcommands(&ph_help(&["adapter", "node"])),
-            ["adapter", "node", "help"]
+            ph_subcommands(&ph_help(&["zode", "gen-config"])),
+            ["zode", "gen-config", "help"]
         );
-        assert!(ph_subcommands("usage: sudo ./ph node -c node.toml\n").is_empty());
+        assert!(ph_subcommands("usage: sudo ./ph zode -c zode.toml\n").is_empty());
     }
 
     /// Top-level help shaped like clap's for `ph`: prose that mentions
-    /// `ph node` (as the pre-#234 doc comment does), then a `Commands:`
+    /// `ph zode` (as `ph`'s doc comment does), then a `Commands:`
     /// section listing `subcommands` and clap's `help`, then `Options:`.
     fn ph_help(subcommands: &[&str]) -> String {
         let mut text = String::from(
-            "ZPR Packet Handler\n\nEg, start a node:\n   sudo ./ph node -c node_config.toml\n\n\
+            "ZPR Packet Handler\n\nEg, start a relay Zode:\n   sudo ./ph zode -c relay_config.toml\n\n\
              Usage: ph <COMMAND>\n\nCommands:\n",
         );
         for sub in subcommands {

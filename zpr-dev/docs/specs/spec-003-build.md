@@ -289,11 +289,11 @@ risk.
 - `a2a-pubkey-test.sh` needs a `ph` built with `enable-security-testing`;
   the tier builds it in the `zl-zpr` worktree, at `target/debug/ph`, and
   that binary must never be staged into `dist/`. After the tiers, the build
-  checks the staged `ph`: it reads the run subcommand from `ph --help`
-  (`zode`, or `node` on a core from before zl-zipline#234), and fails when
-  `ph <sub> --help` advertises `--security-testing-mangle-forwarded-pings`.
-  It fails closed: a `ph` that lists neither subcommand, or a `--help` that
-  exits non-zero, is not clean (§9.4).
+  checks the staged `ph`: it confirms that `ph --help` lists `zode`, and
+  fails when `ph zode --help` advertises
+  `--security-testing-mangle-forwarded-pings`. It fails closed: a `ph` that
+  does not list `zode`, or a `--help` that exits non-zero, is not clean
+  (§9.4).
 - The `docker` tier stages `dist/` into `<zl-zpr worktree>/demo/dns-demo/bin`,
   so the DNS test exercises the build's own binaries, deploys, runs
   `test-dns.sh`, and always runs `docker compose down -v`, pass or fail.
@@ -597,14 +597,16 @@ that hides lost coverage.
 **The `dist/` `ph` check fails closed.** It ran `ph node --help`, ignored
 the exit status and grepped for the mangle flag. Once `ph node` is gone that
 command fails with clap's "unrecognized subcommand", the flag is absent,
-and the check passed whatever `ph` was staged. Now it takes the run
-subcommand from the `Commands:` section of `ph --help` — `zode` if listed,
-else `node` — and treats a `ph` that lists neither, or any `--help` that
-exits non-zero, as not clean, saying why: a check that cannot run must not
-report a pass. Supporting `node` as well was a dev-tool concession to cores
-from before the Zodes merge, not backwards compatibility in `ph` itself
-(operator, gate g167 q12).
-([zl-zipline#234](https://github.com/org-zpr/zl-zipline/issues/234))
+and the check passed whatever `ph` was staged. Now it requires `zode` in
+the `Commands:` section of `ph --help` and reads `ph zode --help`; a `ph`
+that does not list `zode`, or any `--help` that exits non-zero, is not
+clean, and the error says why: a check that cannot run must not report a
+pass. For a while it also accepted `node`, a dev-tool concession to cores
+from before the Zodes merge (operator, gate g167 q12); that was dropped once
+no buildable commit had `ph node`, and a `ph` that lists only `node` is now
+refused.
+([zl-zipline#234](https://github.com/org-zpr/zl-zipline/issues/234),
+[zl-zipline#295](https://github.com/org-zpr/zl-zipline/issues/295))
 
 **dns-demo runs Zodes (zl-zipline#235).** Once `ph node` and `ph adapter`
 were gone, the `docker` tier could not pass on a Zodes core: `dns-demo`
