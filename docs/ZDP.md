@@ -322,7 +322,11 @@ HelloVerifyRequest and QUIC's Retry do
   carrying the check and the echo: 82 bytes on the wire. The answerer
   verifies the check, strips it, and keys as before. Only then does it send
   Noise message 2, which carries its certificate (about 382 bytes with the
-  test CA).
+  test CA). The dialer reads message 2 only after it has sent its checked
+  first message: one that comes before is dropped and counted (`Unreadable
+  Handshake Messages Dropped`), the handshake stays as it was, and the
+  attempt goes on. An answerer without the check cannot complete a link
+  with it, in either direction.
 - **Per-source cap.** After the check, an answerer keeps at most
   `MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE` (4) Zode links in `Keying` for one
   source: one IPv4 address, or one IPv6 /64. A checked first message beyond
@@ -339,7 +343,9 @@ HelloVerifyRequest and QUIC's Retry do
   N such messages; the attempt is bounded by `ZODE_KEYING_TIMEOUT`.
 
 A real handshake takes two round trips, the check and then Noise XX, inside
-the 2-second keying timeout.
+the 2-second keying timeout. The timeout now covers the check round trip as
+well, so a path with a round-trip time above about 1 s depends on the
+owner's redial.
 
 ---
 

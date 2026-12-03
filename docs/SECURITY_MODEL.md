@@ -937,9 +937,13 @@ mechanism is in ZDP.md, "Keying").
   ephemeral key, under a secret that rotates every 120 s, so the answerer
   stores nothing per source. It runs on every answerer, relay and Zodes
   alike, on every link setup including the initial link: one extra round
-  trip, well inside the keying timeout, and no load trigger whose two modes
-  would both need testing. The check reply is no larger than the message
-  that caused it, and the certificate goes only to a checked source.
+  trip inside the unchanged 2-second keying timeout, so a path with a
+  round-trip time above about 1 s depends on the owner's redial, and no load
+  trigger whose two modes would both need testing. The check reply is no
+  larger than the message that caused it, and the certificate goes only to a
+  checked source. A dialer reads the answerer's reply only after it has sent
+  a checked first message, so a Zode without the check links in neither
+  direction: legacy behaviour is rejected, not tolerated.
 - **The per-source cap.** After the check an answerer keeps at most 4 Zode
   links keying per source, so one host cannot hold the peer table's slots
   through many ports. A source is an IPv4 address or an IPv6 /64, because one

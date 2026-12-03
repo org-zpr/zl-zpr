@@ -1372,9 +1372,11 @@ And in `core/adapter/ph/src/config.rs`, `SHUTDOWN_DEREGISTER_TIMEOUT`
   handshake. See [ZDP.md](ZDP.md), "Keying" and "Zode links".
 - **Return-address check.** Key Management type 3 (`KM_ID_HANDSHAKE_CHECK`),
   32 bytes: a check reply sent alone to an unverified source, then the same
-  32 bytes in front of the dialer's unchanged first message. After the check,
-  the answerer keeps at most 4 links keying per IPv4 address or IPv6 /64.
-  See [ZDP.md](ZDP.md), "Keying".
+  32 bytes in front of the dialer's unchanged first message. The dialer reads
+  the answerer's Noise reply only after that; one that comes earlier is
+  dropped and counted, and the attempt goes on. After the check, the
+  answerer keeps at most 4 links keying per IPv4 address or IPv6 /64. See
+  [ZDP.md](ZDP.md), "Keying".
 - **Hello.** The dialer sends the HelloRequest. The answerer replies with none
   of the old adapter-dock TLVs (`AAA`, `OIDC_IDP`, `VS_BOOTSTRAP_LINK`; no code
   sends them in v1), and a Zode
