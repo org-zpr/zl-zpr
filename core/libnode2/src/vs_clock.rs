@@ -183,6 +183,42 @@ mod tests {
         assert_eq!(clock.now_at(at_ms(200_000)), at_ms(260_001));
     }
 
+    /// Overlapping samples (a ping in flight while `authenticate` runs): the
+    /// reply recorded last wins even if its request went out first, and the
+    /// estimate is still never behind the visa service's clock, because
+    /// every sample on its own is never behind.
+    #[test]
+    fn overlapping_samples_keep_the_estimate_from_falling_behind() {
+        // The visa service runs 60 s ahead of this node.
+        let truth_at = |local: u64| at_ms(local + 60_000);
+        let clock = VsClock::default();
+        // Request A goes out at 100_000, request B at 100_500. B's reply
+        // (the VS read its clock at local 100_600) lands first, A's (read at
+        // local 100_900) last.
+        clock.record(at_ms(100_500), 160_600);
+        clock.record(at_ms(100_000), 160_900);
+        let estimate = clock.now_at(at_ms(200_000));
+        assert_eq!(estimate, at_ms(260_901), "the last recorded sample wins");
+        assert!(estimate >= truth_at(200_000));
+        assert!(estimate <= truth_at(200_000) + Duration::from_millis(900 + 1));
+    }
+
+    /// A step of the local wall clock moves the estimate with it until the
+    /// next sample, which corrects it: after the step, the visa service's
+    /// clock is 60 s ahead of a local clock that jumped back 30 s, so 90 s.
+    #[test]
+    fn a_wall_clock_step_is_corrected_by_the_next_sample() {
+        let clock = VsClock::default();
+        clock.record(at_ms(100_000), 160_000);
+        // The local clock steps back 30 s: when it reads 160_000, the visa
+        // service reads 250_000. Until the next sample the estimate is 30 s
+        // behind (220_001), so visas expire late for up to one ping interval.
+        assert_eq!(clock.now_at(at_ms(160_000)), at_ms(220_001));
+        // The next ping, sent at local 165_000, read by the VS at 255_000.
+        clock.record(at_ms(165_000), 255_000);
+        assert_eq!(clock.now_at(at_ms(170_000)), at_ms(260_001));
+    }
+
     /// A `vsNowMs` of 0 means the visa service did not send one: no sample,
     /// and an earlier sample stands.
     #[test]
