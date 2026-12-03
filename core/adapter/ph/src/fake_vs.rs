@@ -73,6 +73,25 @@ pub struct FakeVsState {
     pub reauth_delay: Option<Duration>,
     /// The `retryIn` seconds a refused `reauthorize` carries (zl-zipline#247).
     pub reauth_retry_in: u32,
+    /// How far the fake's clock runs ahead of the local wall clock
+    /// (zl-zipline#281). Nonce and authentication expiries are on it, and
+    /// `authenticate` and `ping` reply with it as `vsNowMs`.
+    pub vs_clock_ahead: Duration,
+}
+
+impl FakeVsState {
+    /// The fake's clock now: the local wall clock plus `vs_clock_ahead`.
+    fn vs_now(&self) -> SystemTime {
+        SystemTime::now() + self.vs_clock_ahead
+    }
+
+    /// [FakeVsState::vs_now] in Unix milliseconds, as `vsNowMs`.
+    fn vs_now_ms(&self) -> u64 {
+        self.vs_now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_millis() as u64
+    }
 }
 
 struct FakeVs {
@@ -142,6 +161,7 @@ impl vsapi2::v_s_gate::Server for FakeVsGate {
             state: self.state.clone(),
         });
         results.get().init_res().set_ok(handle)?;
+        results.get().set_vs_now_ms(self.state.borrow().vs_now_ms());
         Ok(())
     }
 }
@@ -204,6 +224,7 @@ impl vsapi2::v_s_handle::Server for FakeVsHandle {
         mut results: vsapi2::v_s_handle::PingResults,
     ) -> Result<(), capnp::Error> {
         results.get().init_res().set_ok(());
+        results.get().set_vs_now_ms(self.state.borrow().vs_now_ms());
         Ok(())
     }
 
@@ -218,7 +239,7 @@ impl vsapi2::v_s_handle::Server for FakeVsHandle {
             st.login_nonces += 1;
             LoginNonce {
                 nonce: format!("vs-nonce-{}", st.login_nonces),
-                expires_at: SystemTime::now() + st.nonce_lifetime.unwrap_or(DEFAULT_NONCE_LIFETIME),
+                expires_at: st.vs_now() + st.nonce_lifetime.unwrap_or(DEFAULT_NONCE_LIFETIME),
             }
         };
         nonce.write_to(&mut results.get().init_res().init_ok());
@@ -243,11 +264,11 @@ impl vsapi2::v_s_handle::Server for FakeVsHandle {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        let (refusal, lifetime, retry_in) = {
+        let (refusal, auth_expires, retry_in) = {
             let mut st = self.state.borrow_mut();
             (
                 st.reauth_errors.pop_front(),
-                st.auth_lifetime.unwrap_or(DEFAULT_AUTH_LIFETIME),
+                st.vs_now() + st.auth_lifetime.unwrap_or(DEFAULT_AUTH_LIFETIME),
                 st.reauth_retry_in,
             )
         };
@@ -256,7 +277,7 @@ impl vsapi2::v_s_handle::Server for FakeVsHandle {
             ApiResponseError::new(code, "fake reauthorize refusal", retry_in).write_to(&mut err);
             return Ok(());
         }
-        let auth_expires = (SystemTime::now() + lifetime)
+        let auth_expires = auth_expires
             .duration_since(UNIX_EPOCH)
             .expect("after the epoch")
             .as_secs();

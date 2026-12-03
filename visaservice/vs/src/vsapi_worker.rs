@@ -431,6 +431,14 @@ impl VSGateImpl {
     }
 }
 
+/// This visa service's wall clock in Unix milliseconds: the `vsNowMs` of an
+/// `authenticate` or `ping` reply (zl-zipline#281).
+fn vs_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Mint a fresh session id and stamp it on `actor` (zipline#123, PR #41
 /// review). The authenticate and reconnect paths call this BEFORE
 /// persisting the actor and before building its handle: the persisted
@@ -1862,6 +1870,8 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
             capnp_rpc::new_client(VSHandleImpl::new(self.asm.clone(), node_actor));
         let mut res_builder = results.get().init_res();
         res_builder.set_ok(vs_handle)?;
+        // Our clock, so the node can measure its offset from it (zl-zipline#281).
+        results.get().set_vs_now_ms(vs_now_ms());
 
         Ok(())
     }
@@ -2735,6 +2745,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     ) -> Result<(), capnp::Error> {
         let node_cn = self.node.get_cn().unwrap_or("<unknown>");
         trace!(target: API, "ping from {node_cn}");
+        // Our clock, on every reply, so the node can keep its offset from it
+        // current (zl-zipline#281).
+        results.get().set_vs_now_ms(vs_now_ms());
         if !self.node_is_live().await {
             warn!(target: API, "ping from disconnected node {node_cn}: refused");
             let res_builder = results.get().init_res();
@@ -3479,6 +3492,114 @@ mod tests {
             tuples, want,
             "one new visa per direction of the VSAPI session"
         );
+    }
+
+    /// zl-zipline#281: the `authenticate` and `ping` replies carry
+    /// `vsNowMs`, the visa service's wall clock read while it handled the
+    /// call, so a Zode can measure its offset from it.
+    mod vs_now {
+        use super::*;
+        use crate::connection_control::tests::{
+            install_zode_policy, sign_node_challenge, zode_fixture,
+        };
+
+        /// The local wall clock in Unix milliseconds.
+        fn unix_ms_now() -> u64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        }
+
+        /// A `ping` reply carries the visa service's clock, read during the
+        /// call.
+        #[tokio::test]
+        async fn a_ping_reply_carries_vs_now() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, _cc, addr, _key) = zode_fixture("zode-281-ping.zpr").await;
+                    let node = asm
+                        .actor_mgr
+                        .get_actor_by_zpr_addr(&addr)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let handle: vsapi::v_s_handle::Client =
+                        capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node));
+
+                    let before = unix_ms_now();
+                    let resp = handle.ping_request().send().promise.await.unwrap();
+                    let after = unix_ms_now();
+
+                    let reply = resp.get().unwrap();
+                    assert!(matches!(
+                        reply.get_res().unwrap().which().unwrap(),
+                        vsapi::ok_or_error::Which::Ok(_)
+                    ));
+                    let vs_now = reply.get_vs_now_ms();
+                    assert!(
+                        (before..=after).contains(&vs_now),
+                        "vsNowMs {vs_now} not in [{before}, {after}]"
+                    );
+                })
+                .await;
+        }
+
+        /// A successful `authenticate` reply carries the visa service's
+        /// clock, read during the call.
+        #[tokio::test]
+        async fn a_successful_authenticate_reply_carries_vs_now() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let cn = "zode-281-auth.zpr";
+                    let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+                    let privkey = install_zode_policy(&asm, cn).await;
+                    let gate: vsapi::v_s_gate::Client = capnp_rpc::new_client(VSGateImpl::new(
+                        asm.clone(),
+                        "192.0.2.1:4000".parse().unwrap(),
+                        cn.to_string(),
+                        "fd5a:5052::10".parse().unwrap(),
+                        None,
+                        false,
+                    ));
+                    let challenge_resp = gate.challenge_request().send().promise.await.unwrap();
+                    let challenge = challenge_resp
+                        .get()
+                        .unwrap()
+                        .get_challenge()
+                        .unwrap()
+                        .get_bytes()
+                        .unwrap()
+                        .to_vec();
+                    let timestamp = unix_ms_now() / 1000;
+                    let mut req = gate.authenticate_request();
+                    {
+                        let mut cresp = req.get().init_cresp();
+                        cresp.set_challenge(&challenge);
+                        cresp.set_timestamp(timestamp);
+                        cresp.set_bytes(&sign_node_challenge(&privkey, timestamp, cn, &challenge));
+                    }
+
+                    let before = unix_ms_now();
+                    let resp = req.send().promise.await.unwrap();
+                    let after = unix_ms_now();
+
+                    let reply = resp.get().unwrap();
+                    assert!(
+                        matches!(
+                            reply.get_res().unwrap().which().unwrap(),
+                            vsapi::result::Which::Ok(_)
+                        ),
+                        "authenticate succeeds"
+                    );
+                    let vs_now = reply.get_vs_now_ms();
+                    assert!(
+                        (before..=after).contains(&vs_now),
+                        "vsNowMs {vs_now} not in [{before}, {after}]"
+                    );
+                })
+                .await;
+        }
     }
 
     mod authenticate_undo {

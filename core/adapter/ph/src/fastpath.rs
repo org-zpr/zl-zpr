@@ -72,11 +72,13 @@ pub struct FastpathWorker {
     pub actor_input_q: Vec<Packet>,
     pub substrate_egress_q: Vec<QueuedEgressPacket>,
 
-    /// The wall clock in milliseconds since the UNIX epoch
+    /// The visa service's clock as this Zode estimates it
+    /// (`Assembly::vs_clock`), in milliseconds since the UNIX epoch
     /// ([forwarding_tables::unix_ms]), read once per wakeup
     /// ([FastpathWorker::refresh_clock]) for the per-packet visa-expiry
-    /// check (zl-zipline#274). The wall clock, as a visa's expiry is an
-    /// absolute time from the visa service.
+    /// check (zl-zipline#274). A visa's expiry is an absolute time on the
+    /// visa service's clock, so it is compared with that clock, not this
+    /// Zode's own (zl-zipline#281).
     pub now_ms: u64,
 }
 
@@ -89,6 +91,7 @@ impl FastpathWorker {
         let adapter_manager = asm.adapter_manager_factory.make(&return_q);
         let mgmt_dispatch = asm.mgmt_dispatch_factory.make(&return_q);
         let batch_counters = Default::default();
+        let now_ms = forwarding_tables::unix_ms(asm.vs_clock.now());
 
         {
             let mut fastpaths_vec = asm.counters.fastpaths.lock().unwrap();
@@ -111,15 +114,17 @@ impl FastpathWorker {
             actor_input_q: Vec::with_capacity(config.buffer_count),
             substrate_egress_q: Vec::with_capacity(config.buffer_count),
 
-            now_ms: forwarding_tables::unix_ms(SystemTime::now()),
+            now_ms,
         }
     }
 
-    /// Read the wall clock into [FastpathWorker::now_ms]. Called once per
-    /// wakeup, so the clock is read once per batch, not once per packet;
-    /// the expiry check is late by at most one loop iteration.
+    /// Read the visa service's clock, as this Zode estimates it
+    /// (`Assembly::vs_clock`, zl-zipline#281), into
+    /// [FastpathWorker::now_ms]. Called once per wakeup, so the clock is
+    /// read once per batch, not once per packet; the expiry check is late
+    /// by at most one loop iteration.
     pub fn refresh_clock(&mut self) {
-        self.now_ms = forwarding_tables::unix_ms(SystemTime::now());
+        self.now_ms = forwarding_tables::unix_ms(self.asm.vs_clock.now());
     }
 
     /// Drop a packet and count the drop with the given reason.
@@ -1515,6 +1520,46 @@ mod test {
             0
         );
         assert_eq!(worker.substrate_egress_q.len(), 1, "forwarded to link B");
+    }
+
+    /// zl-zipline#281, a fast Zode: its clock runs 60 s ahead of the visa
+    /// service's. After `refresh_clock`, a packet on a stream whose visa has
+    /// 30 s left by the visa service's clock, though by the Zode's own clock
+    /// it expired 30 s ago, is forwarded.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_fast_zode_forwards_on_a_stream_live_by_the_vs_clock() {
+        let expires = SystemTime::now() - Duration::from_secs(30);
+        let (mut worker, link_a, stream) = worker_with_transit_stream(expires);
+        crate::assembly::test::skew_vs_clock(&worker.asm, -60);
+        worker.refresh_clock();
+
+        worker.forward(transit_packet(link_a, stream));
+
+        assert_eq!(
+            worker.batch_counters[FastpathCounterType::VisaExpired].get_count(),
+            0
+        );
+        assert_eq!(worker.substrate_egress_q.len(), 1, "forwarded to link B");
+    }
+
+    /// zl-zipline#281, a slow Zode: its clock runs 60 s behind the visa
+    /// service's. After `refresh_clock`, a packet on a stream whose visa
+    /// expired 10 s ago by the visa service's clock, with 50 s left by the
+    /// Zode's own, is dropped as `VisaExpired`.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_slow_zode_drops_on_a_stream_expired_by_the_vs_clock() {
+        let expires = SystemTime::now() + Duration::from_secs(50);
+        let (mut worker, link_a, stream) = worker_with_transit_stream(expires);
+        crate::assembly::test::skew_vs_clock(&worker.asm, 60);
+        worker.refresh_clock();
+
+        worker.forward(transit_packet(link_a, stream));
+
+        assert_eq!(
+            worker.batch_counters[FastpathCounterType::VisaExpired].get_count(),
+            1
+        );
+        assert!(worker.substrate_egress_q.is_empty(), "nothing is forwarded");
     }
 
     /// zl-zipline#282: a packet on a stream ID in quarantine (its stream

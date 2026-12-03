@@ -369,7 +369,13 @@ interface VisaService {
 
 interface VSGate {
   challenge    @0 () -> (challenge :Challenge);
-  authenticate @1 (cresp :ChallengeResponse) -> (res :Result(VSHandle));
+
+  # vsNowMs: the visa service's wall clock, in Unix milliseconds, read while
+  # it handled this call; set on success, 0 otherwise. The node measures its
+  # offset from the visa service's clock with it, and compares every time the
+  # visa service issued (a visa's expiry, an authentication's expiry) with that
+  # corrected clock, not its own (zl-zipline#281, ZODE_LINKS.md).
+  authenticate @1 (cresp :ChallengeResponse) -> (res :Result(VSHandle), vsNowMs :UInt64);
 }
 
 # The operations available to a node once it holds a VS-API session.
@@ -400,7 +406,11 @@ interface VSHandle {
 
   visaRequest       @4 (req :VisaRequest) -> (resp :VisaResponse);
 
-  ping              @5 () -> (res :OkOrError);
+  # vsNowMs: the visa service's wall clock, in Unix milliseconds, read while
+  # it handled this call, whatever `res` says (see `VSGate.authenticate`).
+  # The node pings every 5 s, so its estimate of the visa service's clock
+  # follows a step of either clock within one ping (zl-zipline#281).
+  ping              @5 () -> (res :OkOrError, vsNowMs :UInt64);
 
   # VS may or may not return all the visas that the node requests, if it does not
   # return a visa, it means that the visa does not exist for that node

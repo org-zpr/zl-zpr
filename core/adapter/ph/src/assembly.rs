@@ -59,6 +59,11 @@ pub struct Assembly {
     pub actor_output_requeue: ActorOutputRequeue,
 
     pub vsconn: Option<libnode::vsconn::VSConnHandle>, // present only on nodes
+    /// The visa service's clock as this Zode estimates it (zl-zipline#281):
+    /// the VS-API connection's, shared. Every comparison of a time the visa
+    /// service issued (a visa's expiry, a login's expiry) with "now" uses
+    /// its `now()`, never the local wall clock.
+    pub vs_clock: Arc<libnode::vs_clock::VsClock>,
     pub vs_auth_services: std::sync::RwLock<AuthServicesList>, // present only on nodes, may be empty, managed by visa service
     /// Node only (zipline#121): true while an in-place self re-authentication
     /// against the visa service is in flight. A VSS `requestAuthentication`
@@ -788,6 +793,7 @@ pub mod test {
         pub mgmt_substrate_egress: Option<MgmtSubstrateEgress>,
         pub actor_output_requeue: Option<ActorOutputRequeue>,
         pub vsconn: Option<Option<libnode::vsconn::VSConnHandle>>,
+        pub vs_clock: Option<Arc<libnode::vs_clock::VsClock>>,
         pub visa_table: Option<visa_table::VisaTable>,
         pub capture_queue: Option<Capture>,
         pub capture_worker: Option<CaptureWorker>,
@@ -1195,6 +1201,20 @@ pub mod test {
         );
     }
 
+    /// Give `asm` a sample of the visa service's clock that puts it
+    /// `vs_ahead_secs` seconds ahead of the local wall clock (negative:
+    /// behind), as a VS-API reply with no round trip would (zl-zipline#281).
+    #[cfg(test)]
+    pub fn skew_vs_clock(asm: &Assembly, vs_ahead_secs: i64) {
+        let now = std::time::SystemTime::now();
+        let local_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        asm.vs_clock
+            .record(now, (local_ms + vs_ahead_secs * 1000) as u64);
+    }
+
     #[allow(dead_code)] // unused by the `ph` bin, which compiles this module but not the fuzz harness
     pub fn create_assembly(builder: TestAssemblyBuilder) -> Assembly {
         let topology_config = builder.topology_config.unwrap_or_default();
@@ -1264,6 +1284,7 @@ pub mod test {
             mgmt_substrate_egress,
             actor_output_requeue,
             vsconn,
+            vs_clock: builder.vs_clock.unwrap_or_default(),
             visa_table,
             last_visa_sweep: Mutex::new(None),
             topology: Default::default(),
@@ -1652,7 +1673,7 @@ pub mod test {
             };
 
             let matched = asm.update_visa_table_and_withdraw(|visa_table, peer_table| {
-                visa_table.match_traffic(peer_table, &flow)
+                visa_table.match_traffic(peer_table, &flow, SystemTime::now())
             });
 
             assert_eq!(matched, None);
