@@ -510,16 +510,19 @@ fn handle_check_reply(asm: &Assembly, link_id: LinkId, body: &[u8]) {
             let first = km.answer_handshake_check(&reply.echo)?;
             Some((reply, first))
         });
-    match resend {
-        Some((reply, first)) => super::requests::send_checked_first_message(
-            asm,
-            link_id,
-            asm.config.get().km_impl,
-            &reply,
-            &first,
-        ),
-        None => core::count_event(asm, ManagementCounterType::ZodeCheckReplyIgnored),
-    }
+    let km_impl = asm.config.get().km_impl;
+    let event = match resend {
+        Some((reply, first)) => {
+            if super::requests::send_checked_first_message(asm, link_id, km_impl, &reply, &first) {
+                return;
+            }
+            // ponytail: the reply is spent; the attempt ends at the keying
+            // timeout and the owner redials.
+            ManagementCounterType::QueueBackpressure
+        }
+        None => ManagementCounterType::ZodeCheckReplyIgnored,
+    };
+    core::count_event(asm, event);
 }
 
 /// Maps a `zdpr::SenderStat` to a `CounterType`.
@@ -1485,6 +1488,46 @@ mod test {
 
                 let next_64 = SubstrateAddr::from(([0x2001, 0xdb8, 1, 3, 0, 0, 0, 1], 5000));
                 assert_eq!(checked_dials(&asm, iface, &[next_64]).len(), 1);
+            })
+            .await
+    }
+
+    /// p90 (zl-zipline#291): a dialer's checked first message that finds
+    /// its egress queue full counts as backpressure.
+    #[tokio::test(start_paused = true)]
+    async fn test_checked_first_message_dropped_by_a_full_queue_is_counted() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut dialer, answerer) = zode_pair();
+                let end = ZodeEnd::Dialer {
+                    peer_cn: answerer.cn.to_owned(),
+                };
+                dialer
+                    .asm
+                    .start_zode_link(&answerer.sa, &dialer.iface(), end)
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                let sent = drain(&mut dialer.egress);
+                let msg0 = km_noise_message(&sent[0].body()[size_of::<zdp::ZdpBaseHeader>()..]);
+                let ephemeral = msg0[..crate::pki::NOISE_KEY_LEN].try_into().unwrap();
+
+                let egress = &dialer.asm.mgmt_substrate_egress;
+                while egress.try_enqueue_packet(LINK_ID_UNKNOWN, &mut core::new_heap_packet()) {}
+                let backpressure = count(&dialer.asm, ManagementCounterType::QueueBackpressure);
+                let reply = zdp::ZdpHandshakeCheck {
+                    check: [1; 16],
+                    echo: crate::zode_check::echo(&ephemeral),
+                };
+                deliver_packet_from(
+                    &dialer.asm,
+                    answerer.sa,
+                    dialer.iface(),
+                    crate::mgmt::requests::check_reply_packet(&reply),
+                );
+                assert_eq!(
+                    count(&dialer.asm, ManagementCounterType::QueueBackpressure),
+                    backpressure + 1
+                );
             })
             .await
     }

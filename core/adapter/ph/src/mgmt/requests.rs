@@ -29,20 +29,20 @@ pub fn send_key_management(asm: &Assembly, link_id: LinkId, km_id: KmId, payload
 
 /// send a dialing Zode's first handshake message `first_msg` again, with the
 /// handshake check `check` from the answerer's check reply in front of it
-/// in the same packet (zl-zipline#291; docs/ZDP.md, "Keying")
+/// in the same packet (zl-zipline#291; docs/ZDP.md, "Keying"). Returns
+/// `false` if the egress queue had no room and the message was dropped.
 pub fn send_checked_first_message(
     asm: &Assembly,
     link_id: LinkId,
     km_id: KmId,
     check: &zdp::ZdpHandshakeCheck,
     first_msg: &[u8],
-) {
+) -> bool {
     let mut pkt = checked_first_message_packet(km_id, check, first_msg);
 
     // bypass ZDPR, as all key management does
-    let _ = asm
-        .mgmt_substrate_egress
-        .try_enqueue_packet(link_id, &mut pkt);
+    asm.mgmt_substrate_egress
+        .try_enqueue_packet(link_id, &mut pkt)
 }
 
 /// send a check reply, alone in its packet, to substrate address `dst` from
