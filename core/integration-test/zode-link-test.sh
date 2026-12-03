@@ -18,8 +18,8 @@
 #      peer address unset (ZODE_LINKS.md rule 13b). zb joins (J1-J5, J11):
 #      one Active link at each end. The relay requests
 #      zb's bootstrap visas and hands them off; zb starts with an empty visa
-#      table, so it holds exactly those two (IDs from the visa service, not
-#      the self-granted 1 and 2). zb authenticates, reports its link up,
+#      table, so it holds exactly those two (IDs from the visa service).
+#      zb authenticates, reports its link up,
 #      registers its VSS and receives its topology. Its own VS-API visas
 #      (J5a) supersede the bootstrap pair and its live session moves onto
 #      them with no failed rebind. The relay's request carries zb's
@@ -114,6 +114,14 @@ TOPOLOGY_ZB_UNSET="\\]-> peer unset, zpr addr $(ere_escape "$ZB_ZPR_ADDR"), peer
 TOPOLOGY_ZB_OBSERVED="\\]-> peer $(ere_escape "$ZB_SUBSTRATE_ADDR:$ZODE_PORT"), zpr addr $(ere_escape "$ZB_ZPR_ADDR"), peer cn \"zb\""
 REPORT_RELAY_UP='reported Zode link states to the visa service: \[.*relay=Up'
 REJOIN='rejoining \(J10\)'
+# A visa with ID 1 or 2 inserted into a Zode's table (visa_table.rs): the
+# VS-API pair ph granted itself before zl-zipline#279.
+INSERTED_ID_1_OR_2='Visa inserted into VisaTable ID: [12],'
+# The visa service's J5a / J5b line for node $1 (core_visas.rs: `node ADDR:
+# new VSAPI visas` / `new VSS visa`); $2 is VSAPI or VSS.
+function vs_core_visa_line() {
+  echo "node $(ere_escape "$1"): new $2 visa"
+}
 # J11: a failed rebind (mgmt/node.rs rebind_failed).
 REBIND_FAILED='its rebind onto visa [0-9]+ failed'
 # Gap 7's refusal, PREV_HOP_REFUSED, is in lib/zode_funcs.sh.
@@ -254,6 +262,15 @@ if [[ "$PASS" == 0 ]]; then
 
   echo "== 7. the relay never dials"
   assert_no_log relay.log "$DIAL" "the relay started no link as the dialer" || PASS=1
+  # zl-zipline#279, over the whole run: the relay's VS-API session and the
+  # visa service's VSS connection to it run over lo, so it holds no visa for
+  # either. It grants itself none, and the visa service mints it neither a
+  # VSAPI pair (J5a) nor a VSS visa (J5b), while zb gets both.
+  assert_no_log relay.log "$INSERTED_ID_1_OR_2" "the relay holds no VS-API visas: it grants itself none" || PASS=1
+  assert_no_log vs.log "$(vs_core_visa_line "$RELAY_ZPR_ADDR" VSAPI)" "the relay holds no VS-API visas: no J5a pair" || PASS=1
+  assert_no_log vs.log "$(vs_core_visa_line "$RELAY_ZPR_ADDR" VSS)" "the relay holds no VSS visa: no J5b visa" || PASS=1
+  wait_log_after 1 vs.log "$(vs_core_visa_line "$ZB_ZPR_ADDR" VSAPI)" 0 "zb gets its J5a pair" || PASS=1
+  wait_log_after 1 vs.log "$(vs_core_visa_line "$ZB_ZPR_ADDR" VSS)" 0 "zb gets its J5b visa" || PASS=1
   assert_no_log relay.log "$REBIND_FAILED" "no rebind failed at the relay (J11)" || PASS=1
   assert_counter_zero relay "Rebind Failed" || PASS=1
   # Gap 7, over the whole run (zb.log spans every zb process).

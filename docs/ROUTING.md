@@ -770,8 +770,9 @@ circularity, on demand
   and a policy sweep rechecks the visas against the peering, not the route
   (gate g94).
 - **Short-lived.** They live 5 minutes. Once the joiner has authenticated, the
-  visa service issues its own VS-API visas, which are routed like any visa and
-  supersede the bootstrap pair (ZODE_LINKS.md J5a, J11).
+  visa service issues the joiner its own VS-API visas, which are routed like
+  any visa and supersede the bootstrap pair (ZODE_LINKS.md J5a, J11). The
+  relay gets none: it reaches the visa service over `lo` (#279).
 - **Every request is a join** and mints new visas, after revoking every visa
   between the joiner and the visa service. Nothing is minted ahead of time or
   from the joiner's traffic, and topology carries no visas (`Link.visas` is

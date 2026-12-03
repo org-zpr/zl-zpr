@@ -11,9 +11,9 @@
 //! not refused as `SessionUp` (J4).
 //!
 //! **The relay** (a Zode without an initial link, which hosts the visa
-//! service) reaches its visa service over its self-granted VS-API pair. When
-//! its session is lost it grants itself that pair again, its equivalent of
-//! J10 (gate question 7).
+//! service) reaches its visa service over `lo`, so it needs no visa for its
+//! session (zl-zipline#279). When its session is lost it just connects
+//! again.
 
 use std::net::{IpAddr, SocketAddr};
 use tokio::sync::{broadcast, watch};
@@ -54,7 +54,7 @@ pub async fn launch(
 
     loop {
         // This acts as a gate -- waiting for runloop to start.
-        if !wait_for_runloop_start(&asm, node_zpr_addr, joiner, &mut lifecycle_rx).await {
+        if !wait_for_runloop_start(&asm, &mut lifecycle_rx).await {
             return; // ABORT entire worker
         }
 
@@ -64,7 +64,7 @@ pub async fn launch(
                 match wait_for_handoff(&mut handoff_rx, &mut lifecycle_rx, after_rejoin).await {
                     Wait::Done => after_rejoin = false,
                     Wait::RunLoopExited => {
-                        session_lost(&asm, node_zpr_addr, joiner);
+                        session_lost(&asm);
                         break; // re-gate on RunLoopStarts
                     }
                     Wait::Abort => return,
@@ -123,7 +123,7 @@ pub async fn launch(
                 }
 
                 () = initial_link_lost(joiner, &mut handoff_rx) => {
-                    session_lost(&asm, node_zpr_addr, joiner);
+                    session_lost(&asm);
                     rejoin(&asm, &vs_handle, &mut handoff_rx, "the initial link was lost", true).await;
                     after_rejoin = true;
                     break; // re-gate on RunLoopStarts
@@ -132,7 +132,7 @@ pub async fn launch(
                 evt = lifecycle_rx.recv() => {
                     match evt {
                         Ok(VSConnLifecycleEvent::RunLoopExits) => {
-                            session_lost(&asm, node_zpr_addr, joiner);
+                            session_lost(&asm);
                             info!(target: STARTUP, "VSConn runloop exited; aborting connect attempts and re-gating");
                             if joiner {
                                 rejoin(&asm, &vs_handle, &mut handoff_rx, "the VS-API run loop exited", false).await;
@@ -182,7 +182,7 @@ pub async fn launch(
                     () = initial_link_lost(joiner, &mut handoff_rx) => None,
                 };
                 let Some(registered) = registered else {
-                    session_lost(&asm, node_zpr_addr, joiner);
+                    session_lost(&asm);
                     rejoin(
                         &asm,
                         &vs_handle,
@@ -207,14 +207,7 @@ pub async fn launch(
                         state = StateFlag::HasState;
                         if joiner {
                             // J10: stay with the session until it breaks.
-                            match watch_session(
-                                &asm,
-                                node_zpr_addr,
-                                &mut handoff_rx,
-                                &mut lifecycle_rx,
-                            )
-                            .await
-                            {
+                            match watch_session(&asm, &mut handoff_rx, &mut lifecycle_rx).await {
                                 Wait::Done => {
                                     rejoin(
                                         &asm,
@@ -326,23 +319,10 @@ async fn register_vss(
 }
 
 /// This node's VS-API session is gone (its run loop exited). From here a
-/// bootstrap-visa hand-off is accepted again (J4). A node without an initial
-/// link (the relay) grants itself its VS-API pair again, so it can always
-/// reach its own visa service (gate question 7).
-fn session_lost(asm: &Assembly, node_zpr_addr: IpAddr, joiner: bool) {
+/// bootstrap-visa hand-off is accepted again (J4).
+fn session_lost(asm: &Assembly) {
     asm.vs_session_up
         .store(false, std::sync::atomic::Ordering::Release);
-    if joiner {
-        return;
-    }
-    let withdrawn = asm
-        .visa_table
-        .write()
-        .unwrap()
-        .regrant_vs_visas(&asm.peer_table, &node_zpr_addr);
-    // Outside the visa-table lock (zipline#9).
-    asm.withdraw_streams(withdrawn, None);
-    info!(target: STARTUP, "VS-API session lost; granted this node its VS-API visas again");
 }
 
 /// J10: the joiner's VS-API session broke (`why`), so it rejoins. It ends
@@ -412,7 +392,6 @@ async fn wait_for_handoff(
 /// handle, so pings fail and the run loop exits.
 async fn watch_session(
     asm: &Assembly,
-    node_zpr_addr: IpAddr,
     handoff_rx: &mut watch::Receiver<Option<LinkId>>,
     lifecycle_rx: &mut broadcast::Receiver<VSConnLifecycleEvent>,
 ) -> Wait {
@@ -421,7 +400,7 @@ async fn watch_session(
         wait = wait_for_run_loop_exit(lifecycle_rx) => wait,
     };
     if !matches!(wait, Wait::Abort) {
-        session_lost(asm, node_zpr_addr, true);
+        session_lost(asm);
     }
     wait
 }
@@ -462,14 +441,12 @@ async fn wait_for_run_loop_exit(
 /// if the lifecycle channel closed.
 async fn wait_for_runloop_start(
     asm: &Assembly,
-    node_zpr_addr: IpAddr,
-    joiner: bool,
     lifecycle_rx: &mut broadcast::Receiver<VSConnLifecycleEvent>,
 ) -> bool {
     loop {
         match lifecycle_rx.recv().await {
             Ok(VSConnLifecycleEvent::RunLoopStarts) => return true,
-            Ok(VSConnLifecycleEvent::RunLoopExits) => session_lost(asm, node_zpr_addr, joiner),
+            Ok(VSConnLifecycleEvent::RunLoopExits) => session_lost(asm),
             Ok(_) => {
                 // ignored
             }
@@ -648,7 +625,7 @@ mod tests {
 
     // ------------------------------------------------------------------
     // zl-zipline#252 (t207): the joiner's session over its initial link
-    // (J1, J5, J10, R16) and the relay's self-granted pair.
+    // (J1, J5, J10, R16).
     // ------------------------------------------------------------------
 
     /// A joiner at [NODE_ADDR] whose initial link to its relay is up, with
@@ -726,7 +703,9 @@ mod tests {
 
     /// R16: a `reconnect` the visa service refuses with `outOfSync` or
     /// `invalidOperation` is followed by a `reset`, and the node then holds
-    /// no visa from before but those for its VS-API flows (hosted review).
+    /// no visa from before but those for its VS-API flows (hosted review;
+    /// `test_a_reset_keeps_only_the_vs_api_visas` in `visa_table.rs` covers
+    /// the ones it keeps). This node is a relay, which holds none.
     #[tokio::test]
     async fn test_a_refused_reconnect_connects_as_reset() {
         for code in [
@@ -768,7 +747,6 @@ mod tests {
                     assert_eq!(state.borrow().connects, vec![false, true, false]);
                     let visa_table = asm.visa_table.read().unwrap();
                     assert!(!visa_table.contains(5000), "the reset dropped the old visa");
-                    assert!(visa_table.contains(1) && visa_table.contains(2));
                 })
                 .await;
         }
@@ -944,35 +922,6 @@ mod tests {
                     "the hand-off link is closed while ending the session waits"
                 );
                 drop(vsconn);
-            })
-            .await;
-    }
-
-    /// The relay's equivalent of J10 (gate question 7): a node without an
-    /// initial link that loses its VS-API session grants itself the VS-API
-    /// pair again.
-    #[tokio::test]
-    async fn test_a_relay_that_loses_its_session_regrants_its_vs_visas() {
-        LocalSet::new()
-            .run_until(async {
-                let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
-                let (state, vs_handle, _worker) = start_worker(&asm, FakeVsState::default()).await;
-                assert!(
-                    eventually(Duration::from_secs(10), || state
-                        .borrow()
-                        .register_succeeded)
-                    .await
-                );
-                assert!(!asm.visa_table.read().unwrap().contains(1));
-
-                vs_handle.restart().await.unwrap();
-                assert!(
-                    eventually(Duration::from_secs(5), || {
-                        let visa_table = asm.visa_table.read().unwrap();
-                        visa_table.contains(1) && visa_table.contains(2)
-                    })
-                    .await
-                );
             })
             .await;
     }
