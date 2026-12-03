@@ -63,6 +63,7 @@ mod tlv;
 mod tun_ctl;
 mod two_way_queue;
 mod visa_mgmt;
+mod visa_show;
 mod visa_table;
 mod vs_worker;
 mod vss_worker;

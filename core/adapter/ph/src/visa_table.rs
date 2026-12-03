@@ -194,6 +194,14 @@ impl Visa {
         self.visa.prev_hop
     }
 
+    /// Whether this visa carries one of the two VS-API flows of the node at
+    /// `node_addr` ([vs_api_flow_keys]): its bootstrap and J5a visas.
+    pub fn carries_vs_api(&self, node_addr: &IpAddr) -> bool {
+        self.ftuple
+            .as_ref()
+            .is_some_and(|ftuple| vs_api_flow_keys(node_addr).contains(&FlowKey::from(ftuple)))
+    }
+
     /// Whether this visa and `other` carry the same A2A session keys (J11):
     /// a stream rebound from one onto the other keeps the keys its
     /// requestor and the far adapter got at bind time, so they must match.
@@ -332,16 +340,11 @@ impl VisaTable {
         peer_table: &peer_table::PeerTable,
         node_addr: &IpAddr,
     ) -> Vec<StreamBinding> {
-        let vs_api_flows = vs_api_flow_keys(node_addr);
         let doomed: Vec<VisaId> = self
             .table
-            .keys()
-            .copied()
-            .filter(|id| {
-                !self
-                    .flow_key(*id)
-                    .is_some_and(|key| vs_api_flows.contains(&key))
-            })
+            .iter()
+            .filter(|(_, visa)| !visa.carries_vs_api(node_addr))
+            .map(|(id, _)| *id)
             .collect();
         let mut withdrawn = Vec::new();
         for visa_id in doomed {
@@ -482,6 +485,19 @@ impl VisaTable {
         (newest != old).then_some(newest)
     }
 
+    /// J11: whether the five-tuple lookup holds the visa `visa_id` for its
+    /// exact dock-PEP five-tuple. Where visas with wildcard ports overlap,
+    /// several can be current, and the lookup picks one of them for traffic
+    /// in the overlap. False for a visa that is not held, a forward-only
+    /// visa (it has no flow), and a visa whose place another visa for its
+    /// five-tuple holds. A superseded visa can still be current during a
+    /// handover: at the ingress until the first rebind onto its successor
+    /// commits, at other hops until it is removed.
+    pub fn is_current(&self, visa_id: VisaId) -> bool {
+        self.flow_key(visa_id)
+            .is_some_and(|key| self.current.get(&key) == Some(&visa_id))
+    }
+
     /// J11: if `new` is the newest visa for its five-tuple, every live
     /// stream of the visas it supersedes, as `(old visa, ingress entry)`:
     /// the streams to rebind onto `new`. A scan of every bound visa:
@@ -609,6 +625,12 @@ impl VisaTable {
     /// granted visa is never changed.
     pub fn get(&self, visa_id: VisaId) -> Option<&Visa> {
         self.table.get(&visa_id)
+    }
+
+    /// Every held visa with its ID, in no particular order. Read-only, like
+    /// [VisaTable::get].
+    pub fn iter(&self) -> impl Iterator<Item = (VisaId, &Visa)> {
+        self.table.iter().map(|(visa_id, visa)| (*visa_id, visa))
     }
 
     /// Whether this Zode holds the visa `visa_id`.
@@ -1040,7 +1062,7 @@ fn vs_api_flow_keys(node_addr: &IpAddr) -> [FlowKey; 2] {
 
 /// `expires` as a chrono timestamp, or `None` if chrono cannot represent it
 /// or it lies before the Unix epoch (no visa service issues either).
-fn expiry_as_utc(expires: SystemTime) -> Option<DateTime<Utc>> {
+pub(crate) fn expiry_as_utc(expires: SystemTime) -> Option<DateTime<Utc>> {
     let since_epoch = expires.duration_since(UNIX_EPOCH).ok()?;
     let secs = i64::try_from(since_epoch.as_secs()).ok()?;
     DateTime::from_timestamp(secs, since_epoch.subsec_nanos())
@@ -2482,6 +2504,45 @@ pub mod tests {
                 )
                 .0,
             None
+        );
+    }
+
+    /// zl-zipline#321: `is_current` names the visa the lookup answers for
+    /// its flow. A superseded visa is not current, and stays so when its
+    /// successor is revoked (the table state of
+    /// test_successor_of_an_unbound_visa_takes_over_at_once), though it then
+    /// has no successor either.
+    #[test]
+    fn test_is_current_follows_the_lookup() {
+        let mut visa_table = VisaTable::new();
+        visa_table
+            .insert_visa(tcp_visa(7200, CLIENT, 0, SERVICE, 80))
+            .unwrap();
+        assert!(visa_table.is_current(7200));
+        visa_table
+            .insert_visa(tcp_visa(7201, CLIENT, 0, SERVICE, 80))
+            .unwrap();
+        assert!(visa_table.is_current(7201));
+        assert!(!visa_table.is_current(7200));
+
+        visa_table.revoke(&asm_less_peer_table(), 7201).unwrap();
+        assert_eq!(visa_table.successor_of(7200), None);
+        assert!(
+            !visa_table.is_current(7200),
+            "a superseded visa never returns"
+        );
+        assert!(!visa_table.is_current(7201), "not held");
+
+        visa_table
+            .insert_visa(new_vsapi_visa_forward_only(
+                7202,
+                never_expires(),
+                next_hop_addr(),
+            ))
+            .unwrap();
+        assert!(
+            !visa_table.is_current(7202),
+            "a forward-only visa has no flow"
         );
     }
 

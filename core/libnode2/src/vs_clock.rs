@@ -91,6 +91,14 @@ impl VsClock {
         self.now_at(SystemTime::now())
     }
 
+    /// The offset of the newest sample, the visa service's clock minus this
+    /// node's, in milliseconds; `None` before the first sample. For display
+    /// (`ph-cli visa show`, zl-zipline#321): comparisons use [VsClock::now].
+    pub fn offset_ms(&self) -> Option<i64> {
+        let offset = self.offset_ms.load(Ordering::Relaxed);
+        (offset != NO_SAMPLE).then_some(offset)
+    }
+
     /// [VsClock::now] at the local wall-clock time `local`.
     fn now_at(&self, local: SystemTime) -> SystemTime {
         let offset = self.offset_ms.load(Ordering::Relaxed);
@@ -129,6 +137,18 @@ mod tests {
     fn no_sample_reads_the_local_clock() {
         let clock = VsClock::default();
         assert_eq!(clock.now_at(at_ms(5_000)), at_ms(5_000));
+    }
+
+    /// `offset_ms` is `None` before the first sample, then the newest
+    /// sample's offset, 1 ms of rounding included (zl-zipline#321).
+    #[test]
+    fn offset_ms_is_none_until_the_first_sample() {
+        let clock = VsClock::default();
+        assert_eq!(clock.offset_ms(), None);
+        clock.record(at_ms(100_000), 160_000);
+        assert_eq!(clock.offset_ms(), Some(60_001));
+        clock.record(at_ms(100_000), 40_000);
+        assert_eq!(clock.offset_ms(), Some(-59_999));
     }
 
     /// The one-sided error: whenever, between the send and the reply, the
