@@ -28,6 +28,10 @@ interface CmdLineInter @0xb4710198e6a4bf99 {
     login                @16 (authAgent: AuthAgent) -> (result: SuccessOrError);
     logout               @17 () -> (result: SuccessOrError);
     showLogin            @18 () -> (result: Text);
+    # zl-zipline#321: `ph-cli visa show [id]`, read-only. The text never
+    # holds the visas' A2A session keys.
+    showVisaSummary      @19 () -> (summary: Text);
+    showVisa             @20 (id: UInt64) -> (result: Text);
 }
 
 # The TUN interface ph opened (zipline#202). `zprAddrs` lists only the

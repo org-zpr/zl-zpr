@@ -7,7 +7,9 @@ mod main_args;
 mod oidc;
 mod rusty_helper;
 
-use crate::main_args::{CaptureCommands, CliCommand, CmdlineArgs, Commands, LinkCommands};
+use crate::main_args::{
+    CaptureCommands, CliCommand, CmdlineArgs, Commands, LinkCommands, VisaCommands,
+};
 use admin_api::v1 as cli;
 use clap::Parser;
 use cli::cmd_line_inter as svc;
@@ -278,6 +280,9 @@ async fn process_command(command: Commands, socket: &PathBuf) -> Result<bool, Cl
                     LinkCommands::Stop { id } => stop_link_task(service, id).await?,
                     LinkCommands::Reset { id } => reset_link_task(service, id).await?,
                 },
+                Commands::Visa(visa) => match visa.command {
+                    VisaCommands::Show { id } => show_visa_task(service, id).await?,
+                },
                 Commands::Logging { logs } => change_logging_task(service, logs).await?,
                 Commands::Tun => get_tun_info_task(service).await?,
                 // zl-zipline#233: `connect` and `auth-agent` log the Zode in.
@@ -377,12 +382,36 @@ async fn logout_task(service: svc::Client) -> Result<(), CliError> {
 /// `login-status` (zl-zipline#233): print ph's login status text as is.
 async fn login_status_task(service: svc::Client) -> Result<(), CliError> {
     let response = service.show_login_request().send().promise.await?;
-    let text = response.get()?.get_result()?.to_string()?;
+    print_text(&response.get()?.get_result()?.to_string()?);
+    Ok(())
+}
+
+/// `visa show [id]` (zl-zipline#321): print ph's visa summary, or one
+/// visa in detail, as is.
+async fn show_visa_task(service: svc::Client, id: Option<u64>) -> Result<(), CliError> {
+    let text = match id {
+        None => {
+            let response = service.show_visa_summary_request().send().promise.await?;
+            response.get()?.get_summary()?.to_string()?
+        }
+        Some(id) => {
+            let mut request = service.show_visa_request();
+            request.get().set_id(id);
+            let response = request.send().promise.await?;
+            response.get()?.get_result()?.to_string()?
+        }
+    };
+    print_text(&text);
+    Ok(())
+}
+
+/// Print a text ph formatted, as is, ending it with a newline if it has
+/// none.
+fn print_text(text: &str) {
     print!("{text}");
     if !text.ends_with('\n') {
         println!();
     }
-    Ok(())
 }
 
 // TODO combine no arg tasks into one func w/ closure

@@ -52,6 +52,8 @@ pub enum Commands {
     Capture(CaptureArgs),
     /// Change link state
     Link(LinkArgs),
+    /// Show the visas this Zode holds (never their key material)
+    Visa(VisaArgs),
     /// Change the log level of a Zode
     /// Format: logging [<level>=<target>]*
     /// There must be at least level, target pair
@@ -194,6 +196,19 @@ pub enum LinkCommands {
     Reset { id: u32 },
 }
 
+#[derive(Debug, Args)]
+#[command(flatten_help = true)]
+pub struct VisaArgs {
+    #[command(subcommand)]
+    pub command: VisaCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum VisaCommands {
+    /// Show one line per held visa, or one visa in detail
+    Show { id: Option<u64> },
+}
+
 fn parse_key_val(s: &str) -> Result<(String, String), String> {
     let key_val: Vec<&str> = s.split("=").collect();
     match key_val.len() {
@@ -302,5 +317,22 @@ mod tests {
                 .command,
             Some(Commands::LoginStatus)
         ));
+    }
+
+    /// zl-zipline#321: `visa show` parses with and without a visa ID.
+    #[test]
+    fn visa_show_parses_with_and_without_an_id() {
+        for (args, want) in [
+            (vec!["ph-cli", "visa", "show"], None),
+            (vec!["ph-cli", "visa", "show", "7000"], Some(7000)),
+        ] {
+            match CmdlineArgs::try_parse_from(&args).map(|parsed| parsed.command) {
+                Ok(Some(Commands::Visa(VisaArgs {
+                    command: VisaCommands::Show { id },
+                }))) => assert_eq!(id, want, "{args:?}"),
+                other => panic!("{args:?} should parse to visa show: {other:?}"),
+            }
+        }
+        assert!(CmdlineArgs::try_parse_from(["ph-cli", "visa", "show", "x"]).is_err());
     }
 }

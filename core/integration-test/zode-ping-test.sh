@@ -14,6 +14,8 @@
 #     the relay (forward-only visas there), and the visa service;
 #   - `ph-cli tun` on a Zode prints its TUN, then each of its --zpr-addr
 #     addresses (zipline#202);
+#   - `ph-cli visa show` on a Zode lists the ingress visa of its ping to
+#     another endpoint (zl-zipline#321);
 #   - no Zode counts an actor packet out of order;
 #   - no Zode refused a Stream ID Request.
 #
@@ -56,6 +58,24 @@ function assert_ph_cli_tun() {
     echo "assertion OK: ph-cli tun on $NAME prints" "$@"
   else
     echo "ASSERTION FAILED: ph-cli tun on $NAME: expected" "$@" "; got:"
+    echo "$OUT"
+    return 1
+  fi
+}
+
+# Assert that `ph-cli visa show` on Zode $1 lists an ingress visa for a
+# flow to ZPR address $2 (zl-zipline#321): a summary line whose ROLE column
+# is `ingress` and whose FLOW column ends at $2, with or without a port.
+function assert_visa_show_ingress() {
+  local NAME=$1 TO=$2 OUT
+  if ! OUT=$("$PH_DEBUG_BIN" -p "$NAME.sock" visa show); then
+    echo "ASSERTION FAILED: ph-cli visa show on $NAME exited non-zero"
+    return 1
+  fi
+  if awk -v to="$TO" '$2 == "ingress" && (index($0, "-> " to " ") || index($0, "-> [" to "]:"))' <<< "$OUT" | grep -q .; then
+    echo "assertion OK: ph-cli visa show on $NAME lists an ingress visa to $TO"
+  else
+    echo "ASSERTION FAILED: ph-cli visa show on $NAME lists no ingress visa to $TO; got:"
     echo "$OUT"
     return 1
   fi
@@ -142,6 +162,9 @@ if [[ "$PASS" == 0 ]]; then
   echo "== ph-cli tun"
   assert_ph_cli_tun zb tun0 "$ZB_ZPR_ADDR" || PASS=1
   assert_ph_cli_tun relay tun0 "$RELAY_ZPR_ADDR" "$VS_ZPR_ADDR" || PASS=1
+
+  echo "== ph-cli visa show"
+  assert_visa_show_ingress zb "$ZC_ZPR_ADDR" || PASS=1
 
   echo "== no actor packet out of order"
   for NAME in relay "${ENDPOINTS[@]}"

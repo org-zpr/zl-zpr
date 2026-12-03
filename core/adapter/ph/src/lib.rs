@@ -52,6 +52,7 @@ pub mod tlv;
 pub mod tun_ctl;
 pub mod two_way_queue;
 pub mod visa_mgmt;
+pub mod visa_show;
 pub mod visa_table;
 pub mod vs_worker;
 pub mod vss_worker;

@@ -13,6 +13,8 @@ use crate::prelude::*;
 use crate::sys;
 use crate::sys::control::ControlListener;
 use crate::test_packet::TestPacketMetrics;
+use crate::visa_show;
+use crate::visa_table::Visa;
 use crate::zdp::TerminateReason;
 use admin_api::v1 as cli;
 use cbpf_rs;
@@ -623,6 +625,91 @@ impl svc::Server for AdminServiceImpl {
         results
             .get()
             .set_result(self.asm.zode_login.status_text(self.asm.vs_clock.now()));
+        Ok(())
+    }
+
+    /// `ph-cli visa show` (zl-zipline#321): the header, then one line per
+    /// held visa, sorted by ID. Collected under the visa-table read lock,
+    /// formatted after it is released (zipline#9).
+    async fn show_visa_summary(
+        self: Rc<Self>,
+        _: svc::ShowVisaSummaryParams,
+        mut results: svc::ShowVisaSummaryResults,
+    ) -> Result<(), capnp::Error> {
+        debug!(target: RPC, "Show visa summary procedure initiated");
+        let mut held: Vec<(VisaId, Visa, usize, Option<VisaId>)> = {
+            let table = self.asm.visa_table.read().unwrap();
+            table
+                .iter()
+                .map(|(id, visa)| {
+                    (
+                        id,
+                        visa.clone(),
+                        table.bindings(id).len(),
+                        table.successor_of(id),
+                    )
+                })
+                .collect()
+        };
+        held.sort_by_key(|(id, ..)| *id);
+
+        let now = self.asm.vs_clock.now();
+        let dock_addr = self.asm.get_local_dock_addr();
+        let local_addrs = self.asm.get_local_zpr_addrs_std();
+        let mut text = visa_show::summary_header();
+        text.push('\n');
+        for (_, visa, streams, successor) in &held {
+            let role = visa_show::visa_role(visa, &dock_addr, &local_addrs);
+            text.push_str(&visa_show::visa_summary_line(
+                visa, role, *streams, *successor, now,
+            ));
+            text.push('\n');
+        }
+        results.get().set_summary(text);
+        Ok(())
+    }
+
+    /// `ph-cli visa show <id>` (zl-zipline#321): one visa in detail, or
+    /// `No such visa <id>`. Collected under the visa-table read lock,
+    /// formatted after it is released (zipline#9).
+    async fn show_visa(
+        self: Rc<Self>,
+        params: svc::ShowVisaParams,
+        mut results: svc::ShowVisaResults,
+    ) -> Result<(), capnp::Error> {
+        debug!(target: RPC, "Show visa procedure initiated");
+        let id = params.get()?.get_id();
+        let held = {
+            let table = self.asm.visa_table.read().unwrap();
+            table.get(id).map(|visa| {
+                (
+                    visa.clone(),
+                    table.bindings(id).to_vec(),
+                    table.successor_of(id),
+                )
+            })
+        };
+
+        let text = match held {
+            Some((visa, bindings, successor)) => {
+                let role = visa_show::visa_role(
+                    &visa,
+                    &self.asm.get_local_dock_addr(),
+                    &self.asm.get_local_zpr_addrs_std(),
+                );
+                visa_show::visa_detail(
+                    &visa,
+                    role,
+                    &bindings,
+                    successor,
+                    self.asm.vs_clock.now(),
+                    self.asm.vs_clock.offset_ms(),
+                    |link| self.asm.formatted_link_id(link).to_string(),
+                )
+            }
+            None => format!("No such visa {id}\n"),
+        };
+        results.get().set_result(text);
         Ok(())
     }
 }
@@ -1947,6 +2034,90 @@ mod test {
                     asm.zode_login.is_logged_in(),
                     "the login is kept until expiry"
                 );
+            })
+            .await
+    }
+
+    /// zl-zipline#321: `showVisaSummary` and `showVisa` over the RPC, for a
+    /// held ingress visa with a bound stream, and `No such visa` for an ID
+    /// this Zode does not hold. Neither answer carries key material.
+    #[tokio::test]
+    async fn test_show_visa_summary_and_detail() {
+        use crate::visa_show::tests::{assert_no_key_material, port_visa, zb, zc};
+        use crate::visa_table::tests::{binding_on, never_expires};
+        use zpr::vsapi_types::{DockPepType, EndpointT};
+
+        let mut table = crate::visa_table::VisaTable::new();
+        let visa = port_visa(
+            7000,
+            DockPepType::TCP,
+            (zb(), 0),
+            (zc(), 80),
+            EndpointT::Any,
+            never_expires(),
+        );
+        table.insert_visa(visa.visa().clone()).unwrap();
+        table
+            .bind(7000, binding_on(5, 17), std::time::SystemTime::now())
+            .unwrap();
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+            config: Some(rcu::RcuBox::new(crate::config::Config {
+                zpr_addr: vec![zb()],
+                ..Default::default()
+            })),
+            visa_table: Some(table),
+            ..TestAssemblyBuilder::new()
+        }));
+
+        LocalSet::new()
+            .run_until(async {
+                let (service, _client) = duplex_admin_client(asm);
+
+                let response = service
+                    .show_visa_summary_request()
+                    .send()
+                    .promise
+                    .await
+                    .unwrap();
+                let summary = response
+                    .get()
+                    .unwrap()
+                    .get_summary()
+                    .unwrap()
+                    .to_string()
+                    .unwrap();
+                let lines: Vec<&str> = summary.lines().collect();
+                assert_eq!(lines.len(), 2, "{summary}");
+                assert!(lines[0].starts_with("ID "), "{summary}");
+                let columns: Vec<&str> = lines[1].split_whitespace().collect();
+                assert_eq!(columns[..3], ["7000", "ingress", "tcp"], "{summary}");
+                assert_eq!(columns[7], "1", "one stream: {summary}");
+                assert_no_key_material(&summary);
+
+                let show = |id| {
+                    let mut request = service.show_visa_request();
+                    request.get().set_id(id);
+                    async move {
+                        let response = request.send().promise.await.unwrap();
+                        response
+                            .get()
+                            .unwrap()
+                            .get_result()
+                            .unwrap()
+                            .to_string()
+                            .unwrap()
+                    }
+                };
+                let detail = show(7000).await;
+                assert!(detail.starts_with("Visa 7000\nRole: ingress\n"), "{detail}");
+                assert!(
+                    detail.contains("\nStreams: 1\n  link 5 stream 17 -> link 5 stream 1\n"),
+                    "{detail}"
+                );
+                assert!(detail.ends_with("Current for its flow\n"), "{detail}");
+                assert_no_key_material(&detail);
+
+                assert_eq!(show(7001).await, "No such visa 7001\n");
             })
             .await
     }
