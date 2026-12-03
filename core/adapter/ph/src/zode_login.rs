@@ -58,8 +58,9 @@ const MIN_RENEWAL_SPACING: Duration = Duration::from_secs(1);
 /// (zl-zipline#247) -- before it falls back to K2, which drops the user.
 const POLICY_RENEWAL_RETRIES: u32 = 3;
 
-/// The most a policy re-authentication waits in total across those retries.
-/// A retry whose wait would go past it is not taken: K2 follows at once, so
+/// How long after a policy re-authentication's first renewal attempt it may
+/// still retry, counting the attempts as well as the waits between them. A
+/// retry whose wait would end past it is not taken: K2 follows at once, so
 /// it still lands well before the visa service's re-authentication deadline
 /// (300 s by default) even when the refusal asks for a long wait, e.g. while
 /// an identity provider's keys are unavailable (zl-zipline#247).
@@ -901,19 +902,18 @@ pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
         // Retries keep the time of the request, so a renewal that lands
         // elsewhere meanwhile (the timer, another policy request) answers it.
         let asked = SystemTime::now();
+        let started = tokio::time::Instant::now();
         let mut retries = 0;
-        let mut waited = Duration::ZERO;
         let outcome = loop {
             match renew(&asm, generation, asked).await {
                 Err(RenewFailure {
                     retry_in: Some(wait),
                     ..
                 }) if retries < POLICY_RENEWAL_RETRIES
-                    && waited + wait <= POLICY_RENEWAL_RETRY_WINDOW
+                    && started.elapsed() + wait <= POLICY_RENEWAL_RETRY_WINDOW
                     && asm.zode_login.current(generation).is_some() =>
                 {
                     retries += 1;
-                    waited += wait;
                     info!(target: RPC, "Zode login: the policy renewal was refused for now; retrying in {}s", wait.as_secs());
                     tokio::time::sleep(wait).await;
                 }
@@ -1609,6 +1609,46 @@ pub(crate) mod tests {
                     .filter(|shape| *shape == with_user("vs-nonce-1"))
                     .count();
                 assert_eq!(first_login, 2, "the login and the renewal, no retry");
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): the retry window counts the
+    /// attempts themselves, not only the waits between them, so slow refused
+    /// renewals fall back to K2 within it too.
+    #[tokio::test]
+    async fn policy_reauth_retry_window_counts_slow_attempts() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    for _ in 0..=POLICY_RENEWAL_RETRIES {
+                        st.reauth_errors
+                            .push_back(ErrorCode::TemporarilyUnavailable);
+                    }
+                    st.reauth_delay = Some(POLICY_RENEWAL_RETRY_WINDOW * 6 / 10);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(POLICY_RENEWAL_RETRY_WINDOW * 3, || fake
+                        .borrow()
+                        .connects
+                        .len()
+                        == 2)
+                    .await,
+                    "K2 once the window has passed"
+                );
+                let first_login = reauth_shapes(&fake)
+                    .into_iter()
+                    .filter(|shape| *shape == with_user("vs-nonce-1"))
+                    .count();
+                assert_eq!(first_login, 3, "the login, the renewal and one retry");
             })
             .await;
     }
