@@ -242,6 +242,10 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
     segment therefore no longer costs a Zode its VS-API session; a TCP stall
     that outlasts all three pings still does, even if the link's echoes get
     through. See "VS-API liveness (#292)" under *Implementation status*.
+    *Built (#281):* every ping reply, and a successful `authenticate` reply, carries
+    `vsNowMs`, the visa service's wall clock, from which the Zode keeps its
+    estimate of that clock ("Visa expiry is on the visa service's clock",
+    under *Design decisions*).
 
 ## Walkthroughs
 
@@ -389,9 +393,9 @@ F3. **Both sides of a binding are recorded.** Each binding remembers its ingress
     its binding. So at the Zode where a flow starts, the next packet finds no visa
     and F6 applies. *(Coordinator call, builder check.)*
 F4. **Teardown has exactly three causes.**
-    - The visa **expires**. *Built (#271, #274):* every Zode on the path
-      stops forwarding a stream at its visa's expiry, by its own clock, on
-      every packet; a sweep then frees the visa. See "Visa expiry on every
+    - The visa **expires**. *Built (#271, #274, #281):* every Zode on the path
+      stops forwarding a stream at its visa's expiry, by its estimate of the
+      visa service's clock, on every packet; a sweep then frees the visa. See "Visa expiry on every
       use (#274)" under "Implementation status".
     - The visa service **revokes** it. Only the visa service tears a binding down
       administratively, and it tells every Zode on the path directly with a VSS
@@ -1039,9 +1043,10 @@ new `ping` reused the bound stream). Now:
   copy of the bound visa's expiry; the visa itself is never edited.
   `FastpathWorker::forward`, the one choke point for ingress, transit and
   egress delivery, drops a packet at or after that expiry and counts it as
-  `Visa Expired`, silently, like F7's unknown Stream ID. The clock is the
-  wall clock, because a visa's expiry is an absolute instant from the visa
-  service; it is read once per fast-path wakeup, not per packet.
+  `Visa Expired`, silently, like F7's unknown Stream ID. A visa's expiry
+  is an absolute instant on the visa service's clock, so the clock is the
+  visa service's, as the Zode estimates it since #281; it is read once per
+  fast-path wakeup, not per packet.
 - **A J11 rebind moves the next hop and the expiry together** (D5). The
   entry holds them under a sequence lock, so the fast path never pairs one
   binding's next hop with another's expiry. A committed rebind carries the
@@ -1062,15 +1067,16 @@ new `ping` reused the bound stream). Now:
 - **A transit hop keeps the stream-ID slot for a grace** (D4). A visa with
   a stream entering over a Zode link is freed only
   `STREAM_ID_REUSE_GRACE` (60 s) after its expiry, so its stream ID is not
-  handed to a new stream while an upstream Zode whose clock lags may still
-  send on it. The grace is the clock skew between Zodes it is designed to
-  tolerate, not a bound the code enforces: the sweep checks only this
-  Zode's clock, so an upstream lagging by more than 60 s could still send
-  on a reused ID (g184 q6). Since #282 (core `90d9205`) the freed ID then
-  waits another 60 s in quarantine, which makes that bound 120 s. Every hop compares an absolute instant with its own clock, so a
-  Zode whose clock is off stops a stream early or late; sending a TTL
-  instead, or detecting skew, is
-  [#281](https://github.com/org-zpr/zl-zipline/issues/281) (g184 q11).
+  handed to a new stream while an upstream Zode may still send on it
+  (g184 q6). Since #282 (core `90d9205`) the freed ID then waits another
+  60 s in quarantine. The grace was first sized as the clock skew between
+  Zodes it tolerated. Since
+  [#281](https://github.com/org-zpr/zl-zipline/issues/281) every Zode
+  compares the expiry with its estimate of the visa service's clock, so
+  the grace no longer stands in for skew: it covers the asynchronous
+  withdrawal and the estimate's error, at most one ping round trip (3 s)
+  plus a wall-clock step until the next ping (5 s). See "Visa expiry is
+  on the visa service's clock", below.
 - **No new timer** (operator, g184 q7). The sweep runs on the first link
   keep-alive tick (every 3 s per active Zode link) at least
   `VISA_EXPIRY_SWEEP_INTERVAL` (10 s) after the last sweep, outside the
@@ -1160,6 +1166,51 @@ notice a visa service that stopped answering, and the keep-alive's budget,
 keep-alive constants, so the two cannot drift apart. Carrying the host's own
 control flows ahead of bulk traffic in the Windows fast path was the larger
 alternative, and was not taken (g248 q3).
+
+**Visa expiry is on the visa service's clock** (pd plan p88,
+[zl-zipline#281](https://github.com/org-zpr/zl-zipline/issues/281),
+operator 2026-12-03). A visa's expiry, an authentication's expiry and a
+login nonce's expiry are absolute times on the visa service's wall clock,
+and since #274 every Zode compared them with its own wall clock on every
+packet, so a Zode whose clock was off dropped traffic early or forwarded it
+late: renewal gaps, a bind loop at the end of a login, and stream-ID reuse
+past the grace. Now `VSGate.authenticate` and `VSHandle.ping` (every 5 s)
+return `vsNowMs`, the visa service's wall clock in Unix ms, read while it
+handles the call. The Zode keeps `offset = vsNowMs - sent_at`, where
+`sent_at` is its own wall clock read just before it sent the request, and
+compares every time the visa service issued with its wall clock plus that
+offset (`VsClock`, shared as `Assembly::vs_clock`): the per-packet check,
+bind, the J11 commit, the match eject, the sweep, the J4 hand-off check,
+and its own login's expiry, renewal deadline and nonce.
+
+- **An offset measured on the Zode's own request, not a TTL.** The visa
+  service read its clock no earlier than `sent_at`, so the estimate is never
+  behind it: a delayed request or reply only makes a visa expire earlier,
+  by at most one round trip (3 s for a ping), never later. A TTL taken at
+  receipt would be extended by every delay and every re-send. Visas stay
+  immutable, with an absolute expiry, and the `Visa` struct is unchanged.
+- **Against the wall clock, not a monotonic clock.** A monotonic clock
+  stops while the machine is suspended, so after a resume visas would expire
+  late. The wall clock stays right across a suspend; a step of it between
+  two pings skews the estimate until the next ping corrects it, within 5 s.
+- **The newest sample wins.** Keeping the sample with the shortest round
+  trip of a window would tighten the estimate under jitter; not needed yet.
+  The offset is kept when the VS-API session ends; the rejoin's
+  `authenticate` refreshes it.
+- **J4 uses the local clock before the first sample.** A joiner checks its
+  bootstrap hand-off before it has any VS-API session; a rejoin uses the
+  last offset.
+- **`MAX_CLOCK_SKEW_SECS` (180 s) is unchanged**, with its checks of the
+  node's `authenticate` timestamp and of self-signed blobs. Visa and login
+  expiry no longer depend on Zode clock sync: NTP is recommended, not
+  required.
+
+This supersedes the 2026-11-19 decision on #281, which would have held
+Zode skew to 10 s at `authenticate` and required NTP: a Zode whose clock
+syncs rarely (Windows' default syncs once a week) could drift past 10 s and
+be cut off at its next authentication, a K2 re-authentication after a
+policy install included. With `vs.capnp` in this repository the schema
+change is one PR, which removed the reason it was deferred.
 
 ### Deferred
 
@@ -1792,7 +1843,8 @@ answered 20 s after its visas expired.
 **The per-packet check.** `forward` reads the PFT entry's expiry and next hop
 with `PftPep::target()` and drops the packet if the cached clock
 (`FastpathWorker::now_ms`, refreshed by `refresh_clock` once per wakeup in
-`fastpath_main`) is at or past the expiry. Its cost is two version loads
+`fastpath_main`; since #281 the visa service's clock as the Zode estimates
+it, `Assembly::vs_clock`) is at or past the expiry. Its cost is two version loads
 and an acquire fence beside the reads `forward` already did, plus a
 compare: free on x86, and far below the per-packet MAC and crypto. The
 clock read (about 20 ns) is paid once per wakeup, and is stale by at most
@@ -1824,10 +1876,11 @@ is `PeerState::is_zode_link`, shared with `withdraw_streams` and
 sweep, about 13 s with a fast keep-alive echo and longer when the echo
 reply is slow (the keep-alive period runs from the reply), before it binds
 again; its packets are dropped meanwhile. The cutoff itself is per packet,
-at the Zode's wall clock sampled once per fast-path wakeup, so it is as
-exact as that Zode's clock (#281). A backward clock step before the sweep
-frees a visa makes its streams forward again: nothing records that an
-entry has already expired.
+at the Zode's estimate of the visa service's clock sampled once per
+fast-path wakeup (#281): never late, and early by at most one ping round
+trip. A backward step of the Zode's wall clock before the sweep frees a
+visa makes its streams forward again until the next ping corrects the
+estimate, within 5 s: nothing records that an entry has already expired.
 
 **Constants** (`adapter/ph/src/config.rs`): `VISA_EXPIRY_SWEEP_INTERVAL` =
 10 s; `STREAM_ID_REUSE_GRACE` = 60 s.
@@ -1850,6 +1903,28 @@ processed its withdrawal: since core `90d9205`
 path quarantines the stream ID for `STREAM_ID_REUSE_GRACE` before reuse.
 The destination's DLT entry was never reclaimed: see "DLT reclaimed on
 visa removal (#283)".
+
+### Visa expiry on the visa service's clock (#281)
+
+pd plan p88. The design decision is "Visa expiry is on the visa service's
+clock" above. The visa service sets `vsNowMs` on every `ping` reply and on
+a successful `authenticate` reply (a refusal leaves it 0, which the Zode
+ignores). The Zode records `vsNowMs + 1 - sent_at` in milliseconds (the
+1 ms because `vsNowMs` is truncated), in an atomic the fast path reads
+without a lock. `VSConn` samples in `do_connect`, so K2 re-authentication
+too, and in `do_ping`, for the liveness probe and the ping command alike.
+`MAX_CLOCK_SKEW_SECS` and the node's own `authenticate` timestamp are
+unchanged: the visa service still refuses a Zode more than 180 s off.
+
+| Concern | Location |
+|---|---|
+| `vsNowMs` on `VSGate.authenticate` and `VSHandle.ping` | `vsapi/vs.capnp` |
+| Setting it (`vs_now_ms`) | `visaservice/vs/src/vsapi_worker.rs` |
+| The estimate (`VsClock`: `record`, `now`) | `core/libnode2/src/vs_clock.rs` |
+| Sampling it (`do_connect`, `do_ping`); one instance per process, shared through `VSConnHandle::vs_clock` | `core/libnode2/src/vsconn.rs` |
+| `Assembly::vs_clock`, set from the VS-API connection in `main` | `core/adapter/ph/src/assembly.rs`, `main.rs` |
+| Its users: `refresh_clock`; `match_traffic`/`eject_if_expired`, `request_stream`, bind, the J11 commit; the sweep; the J4 check; the Zode login's grant time, expiry, renewal and nonce | `core/adapter/ph/src/fastpath.rs`, `visa_table.rs`, `mgmt/node.rs`, `visa_mgmt.rs`, `bootstrap_handoff.rs`, `zode_login.rs` |
+| Unit tests: `VsClock` (the estimate is never behind and at most a round trip ahead, for either sign of offset; the newest sample wins; 0 is ignored); `the_vs_clock_follows_vs_now_from_authenticate_and_ping`; `a_ping_reply_carries_vs_now`, `a_successful_authenticate_reply_carries_vs_now`; a Zode 60 s fast and one 60 s slow through the sweep, the Stream ID Request, bind, the match eject and the fast path (`test_a_fast_zode_*`, `test_a_slow_zode_*`); `renewal_comes_due_by_the_vs_clock`, `the_login_expires_by_the_vs_clock` | `core/libnode2/src/vs_clock.rs`, `vsconn.rs`, `visaservice/vs/src/vsapi_worker.rs`, `core/adapter/ph/src/mgmt/node.rs`, `fastpath.rs`, `zode_login.rs` |
 
 ### Zode departure (#284)
 
@@ -2102,9 +2177,6 @@ between answered pings.
 - **#287** (visa service) an observed address is gated on the Zode's VSS
   worker, not its registration, so a VSS-only outage during a policy push
   flaps a healthy direct link (see "Observed substrate addresses (#264)").
-- **#281** every Zode compares a visa's absolute expiry with its own clock,
-  so clock skew moves the instant a stream stops; send a TTL or detect
-  skew instead (see "Visa expiry on every use (#274)").
 - **org-zpr/zipline#278** the generated policy allows DNS on UDP 53 only, so
   a resolver's TCP fallback is denied.
 - **v2**: dialing a Zode that can't be reached (ZBOLT, rendezvous), unbounded
