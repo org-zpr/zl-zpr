@@ -292,7 +292,11 @@ its links up, and what it reports when, is
   set and clear no mark. `TopologyMgr::clear_failed_pairs_for` is the one entry
   point that clears a node's marks, when something about its pairs changed.
   Today that is the node (re)connecting its VS-API session (`authenticate` and
-  `open`), and the other end of each cleared pair is sent `setTopology` again.
+  `open`), or its VSS worker's first topology sync (`vss_worker::send_topology`,
+  [#287](https://github.com/org-zpr/zl-zipline/issues/287)), and the other end
+  of each cleared pair is sent `setTopology` again. A failed pair so gets one
+  more try per VSS worker start; a link's outcome never starts a worker, so
+  this cannot loop.
   A changed substrate address also arrives only that way (see "Substrate
   address changes"). A policy install keeps the marks. The marks live in
   memory: a restart forgets them, so every link is proposed again.
@@ -310,8 +314,9 @@ its links up, and what it reports when, is
   (5 s, `vs/src/config.rs`) holding no lock. It then takes the guard, clears the
   mark (`take_repropose`), and sends nothing if the pair is failed (rule 13a),
   the link is up again, or policy no longer declares it. It drops the guard
-  before it sends, and sends nothing unless both ends have a live VSS worker.
-  Otherwise it calls `send_topology_to` for both ends, and the owner makes one
+  before it sends, and sends nothing unless both ends have a live VSS worker:
+  an end without one proposes its links again at its next worker's first
+  topology sync. Otherwise it calls `send_topology_to` for both ends, and the owner makes one
   more attempt (ZODE_LINKS.md rule 13). A link with the relay at either end is
   never scheduled: its endpoint redials the initial link itself, and the rejoin
   proposes its links again. Each re-proposal needs a new `down`, and a new
@@ -478,8 +483,9 @@ to propose (ZODE_LINKS.md rule 13b, `vss_worker::proposed_links`). A relay
 link is always proposed, with `peer` unset when the address is unknown. A
 direct link is proposed only when both ends' addresses are known. If a lookup
 fails, the send fails and the topology is sent again later: no address is
-guessed. When a node's session starts, its policy peers that have a live VSS
-connection get a new `setTopology`
+guessed. When a node's session starts, and again at its VSS worker's first
+topology sync (`vss_worker::send_topology`), its policy peers that have a live
+VSS connection get a new `setTopology`
 (`vsapi_worker::repropose_links_to_peers`), which names the node at its known
 address.
 
@@ -1159,7 +1165,7 @@ distributes next hops **per visa** instead. Nodes hold no routing table at all.
 | Graph, Dijkstra, all-paths DFS, route cache, link up/down flag, transit set | `visaservice/vs/src/router.rs` |
 | `Policy.transitNodes` loaded (`is_transit_node`) | `visaservice/libeval/src/policy.rs` |
 | Transit in a policy pass (`withdraw_policy_transit`, `apply_policy_transit`) and at startup (`restore_topology`); revoking visas through a non-transit node | `vs/src/event_mgr.rs`, `vs/src/main.rs`, `vs/src/visa_reconciler.rs` (`revoke_visas_through_non_transit`) |
-| A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); re-proposal on session start | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/vsapi_worker.rs` (`repropose_links_to_peers`) |
+| A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); re-proposal on session start and on a VSS worker's first topology sync (`send_topology`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/vsapi_worker.rs` (`repropose_links_to_peers`) |
 | Link-state snapshots, the both-ends rule, failed pairs (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, handled in `vs/src/vsapi_worker.rs` (`report_link_states`), revocation in `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
 | Live graph, persistence, policy revalidation | `vs/src/topology_mgr.rs`, `vs/src/db/link.rs` |
 | DNS resolution of substrate hostnames | `vs/src/policy_mgr.rs` (`PolicyResolver`) |

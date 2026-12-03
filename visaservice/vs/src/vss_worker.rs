@@ -531,8 +531,8 @@ async fn send_auth_services(
 ///   tells its peers.
 ///
 /// The bound: a failed pair gets one more try per VSS worker start. A link's outcome
-/// never starts a worker (workers start on `registerVss`, a VS-API `ping` that finds
-/// none, or an admin restart), so link outcomes and retries cannot loop.
+/// never starts a worker (workers start only on `registerVss` and on a VS-API `ping`
+/// that finds none), so link outcomes and retries cannot loop.
 async fn send_topology(
     state: &mut VssState,
     asm: &Arc<Assembly>,
