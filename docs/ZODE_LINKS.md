@@ -2092,10 +2092,13 @@ between answered pings.
   finds the bindings to move in O(1). Today an insert skips the scan in O(1)
   when this Zode holds no other visa for the five-tuple (gate g98), and scans
   the bindings otherwise.
-- **#259** TLS on the VS-API and VSS connections that authenticates both ends,
-  with ZIPLINE-provisioned per-customer certificates. Since gate g100 that TLS
-  is the only end-to-end protection of a node's traffic to and from the visa
-  service: its core visas carry no A2A keys.
+- **#259** end-to-end authentication of both ends of the VS-API and VSS
+  connections, needed once a node's path to the visa service can cross a host
+  other than the visa service's own. Since gate g100 their TLS is the only
+  end-to-end protection of a node's traffic to and from the visa service: its
+  core visas carry no A2A keys. Done already: a node's VSS listener accepts
+  only `vs.zpr` as the source, and a failed TLS handshake no longer stops it
+  (SECURITY_MODEL.md, "Design decisions").
 - **#287** (visa service) an observed address is gated on the Zode's VSS
   worker, not its registration, so a VSS-only outage during a policy push
   flaps a healthy direct link (see "Observed substrate addresses (#264)").

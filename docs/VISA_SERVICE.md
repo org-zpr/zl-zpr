@@ -1093,8 +1093,9 @@ exist only once a node has connected over VS-API, and the VS-API listener binds
 `vs_addr`. If that bind fails, the listener task ends while the process keeps
 running (see "Configuration" above), and with no VS-API there are no VSS
 connections to bind. The fix is on the visa service side because the node's
-VSS listener does not check the peer address; only the relay's visa table
-would drop the traffic.
+VSS listener did not check the peer address then; since
+[zl-zipline#259](https://github.com/org-zpr/zl-zipline/issues/259) it accepts
+only `vs.zpr`, so the bind is also what lets the dial through.
 ([zl-zipline#228](https://github.com/org-zpr/zl-zipline/issues/228))
 
 **Attribute-store clients stay unbound** (operator decision on the plan). No
