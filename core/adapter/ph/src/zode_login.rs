@@ -52,6 +52,22 @@ const RENEWAL_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// requires it to increase.
 const MIN_RENEWAL_SPACING: Duration = Duration::from_secs(1);
 
+/// How many times a policy re-authentication retries a silent renewal the
+/// visa service refused as `temporarilyUnavailable` -- another install, or a
+/// write to the node's actor, landed while the renewal was prepared
+/// (zl-zipline#247) -- before it falls back to K2, which drops the user.
+const POLICY_RENEWAL_RETRIES: u32 = 3;
+
+/// How long after a policy re-authentication starts its first renewal
+/// attempt it may still retry: one absolute deadline for everything a retry
+/// awaits. A retry whose wait would end past it is not taken, and one still
+/// running at it is abandoned. K2 then follows, after at most one more
+/// window spent waiting for another renewal's call in flight, so it still
+/// lands well before the visa service's re-authentication deadline
+/// (300 s by default) even when the refusal asks for a long wait, e.g. while
+/// an identity provider's keys are unavailable (zl-zipline#247).
+const POLICY_RENEWAL_RETRY_WINDOW: Duration = Duration::from_secs(10);
+
 /// Where a Zode's own login stands.
 #[derive(Clone, Debug)]
 pub enum LoginState {
@@ -422,6 +438,42 @@ fn is_temporarily_unavailable(err: &VSApiError) -> bool {
     matches!(err, VSApiError::CodedError(e) if e.code == ErrorCode::TemporarilyUnavailable)
 }
 
+/// Why a silent renewal ([renew]) failed. `retry_in` is set when the visa
+/// service refused it as `temporarilyUnavailable`: the wait it asked for
+/// (vs.capnp `retryIn`), at least [MIN_RENEWAL_SPACING].
+#[derive(Debug)]
+struct RenewFailure {
+    reason: AuthFailureReason,
+    retry_in: Option<Duration>,
+}
+
+impl From<AuthFailureReason> for RenewFailure {
+    /// A failure before the visa service answered: nothing to retry soon.
+    fn from(reason: AuthFailureReason) -> Self {
+        RenewFailure {
+            reason,
+            retry_in: None,
+        }
+    }
+}
+
+impl From<VSApiError> for RenewFailure {
+    /// The visa service's answer, keeping the retry wait of a
+    /// `temporarilyUnavailable`.
+    fn from(err: VSApiError) -> Self {
+        let retry_in = match &err {
+            VSApiError::CodedError(e) if e.code == ErrorCode::TemporarilyUnavailable => {
+                Some(Duration::from_secs(u64::from(e.retry_in)).max(MIN_RENEWAL_SPACING))
+            }
+            _ => None,
+        };
+        RenewFailure {
+            reason: vs_failure(err),
+            retry_in,
+        }
+    }
+}
+
 /// A `Connection.authExpires` (unix seconds) as a [SystemTime].
 fn auth_expiry(conn: &Connection) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(conn.auth_expires)
@@ -655,11 +707,14 @@ async fn logout_locked(asm: &Arc<Assembly>) -> Result<(), AuthFailureReason> {
 /// expiry forward. `Ok` without sending anything if that login has ended.
 ///
 /// Overlapping renewals share one: a renewal returns `Ok` at once if the
-/// login or another renewal was submitted after it was asked for. A
-/// renewal is also spaced at least [MIN_RENEWAL_SPACING] from the last
-/// login or renewal.
-async fn renew(asm: &Arc<Assembly>, generation: u64) -> Result<(), AuthFailureReason> {
-    let asked = SystemTime::now();
+/// login or another renewal was submitted after it was `asked` for (a retry
+/// passes the time of the original request). A renewal is also spaced at
+/// least [MIN_RENEWAL_SPACING] from the last login or renewal.
+async fn renew(
+    asm: &Arc<Assembly>,
+    generation: u64,
+    asked: SystemTime,
+) -> Result<(), RenewFailure> {
     let _renewing = asm.zode_login.renew_lock.lock().await;
     let last = asm.zode_login.last_user_reauth();
     if last.is_some_and(|submitted| submitted >= asked) {
@@ -701,8 +756,7 @@ async fn renew(asm: &Arc<Assembly>, generation: u64) -> Result<(), AuthFailureRe
     let submitted = SystemTime::now();
     let conn = vsconn
         .reauthorize_own_actor(actor_addr(asm), Some(blob))
-        .await
-        .map_err(vs_failure)?;
+        .await?;
     let expires = auth_expiry(&conn);
     asm.zode_login.renewed(generation, submitted, expires);
     info!(target: RPC, "Zode login: renewed; expires in {}s",
@@ -755,9 +809,9 @@ async fn renewal_loop(asm: &Arc<Assembly>, generation: u64) {
             }
             continue;
         }
-        match renew(asm, generation).await {
+        match renew(asm, generation, SystemTime::now()).await {
             Ok(()) => next_attempt = None,
-            Err(reason) => {
+            Err(RenewFailure { reason, .. }) => {
                 warn!(target: RPC, "Zode login: silent renewal failed: {reason:?}; retrying until the login expires");
                 next_attempt = Some(SystemTime::now() + RENEWAL_RETRY_INTERVAL);
             }
@@ -834,8 +888,11 @@ pub fn session_replaced(asm: &Arc<Assembly>) {
 /// silent renewal re-runs authorization and keeps the user, where the K2
 /// re-authentication would drop it. Only when no renewal can be had does it
 /// fall back to K2 ([crate::vss_worker::spawn_self_reauth]), which replaces
-/// the session ([session_replaced]). Returns false, doing nothing, when
-/// nobody is logged in.
+/// the session ([session_replaced]). A renewal refused as
+/// `temporarilyUnavailable` is retried first, up to [POLICY_RENEWAL_RETRIES]
+/// times within [POLICY_RENEWAL_RETRY_WINDOW], and only while the same login
+/// is current (zl-zipline#247). Returns
+/// false, doing nothing, when nobody is logged in.
 pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
     use std::sync::atomic::Ordering;
 
@@ -844,7 +901,72 @@ pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
     };
     let asm = asm.clone();
     tokio::task::spawn_local(async move {
-        match renew(&asm, generation).await {
+        // Retries keep the time of the request, so a renewal that lands
+        // elsewhere meanwhile (the timer, another policy request) answers it.
+        let asked = SystemTime::now();
+        // The first attempt is bounded as any renewal is (the agent's
+        // timeout, the RPC's). Every retry after it -- its wait, the renewal
+        // lock, the renewal spacing, the auth agent, the `reauthorize` lock
+        // and the RPC -- runs under this one absolute deadline, so K2 still
+        // lands before the visa service's re-authentication deadline. A retry
+        // cut off after its `reauthorize` was sent is safe to abandon: K2
+        // replaces the node's session, and the visa service refuses a
+        // renewal made under a replaced session.
+        let deadline = tokio::time::Instant::now() + POLICY_RENEWAL_RETRY_WINDOW;
+        let mut attempt = renew(&asm, generation, asked).await;
+        let mut retries = 0;
+        let outcome = loop {
+            match attempt {
+                Err(RenewFailure {
+                    reason,
+                    retry_in: Some(wait),
+                }) if retries < POLICY_RENEWAL_RETRIES
+                    && tokio::time::Instant::now() + wait <= deadline
+                    && asm.zode_login.current(generation).is_some() =>
+                {
+                    retries += 1;
+                    info!(target: RPC, "Zode login: the policy renewal was refused for now; retrying in {}s", wait.as_secs());
+                    let retry = async {
+                        tokio::time::sleep(wait).await;
+                        renew(&asm, generation, asked).await
+                    };
+                    attempt = match tokio::time::timeout_at(deadline, retry).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            info!(target: RPC, "Zode login: the policy renewal retry did not finish in {}s", POLICY_RENEWAL_RETRY_WINDOW.as_secs());
+                            // Another renewal may be sending its `reauthorize`
+                            // (the timer's, another policy request's): K2 would
+                            // queue behind it in the VS-API connection anyway,
+                            // so wait for its answer, and if it renewed the
+                            // login after this request was made, that answers
+                            // this request too and no K2 drops the user. The
+                            // wait is bounded by one more window: the lock's
+                            // queue may hold other calls behind that one (a
+                            // logout), and K2 must not wait for them. A
+                            // renewal still asking its agent does not hold the
+                            // lock and is not waited for.
+                            // Whether or not the lock was had in time, a
+                            // renewal recorded meanwhile answers the request.
+                            let _serial = tokio::time::timeout(
+                                POLICY_RENEWAL_RETRY_WINDOW,
+                                asm.zode_login.reauth_lock.lock(),
+                            )
+                            .await;
+                            if asm
+                                .zode_login
+                                .last_user_reauth()
+                                .is_some_and(|submitted| submitted >= asked)
+                            {
+                                break Ok(());
+                            }
+                            break Err(reason);
+                        }
+                    };
+                }
+                outcome => break outcome.map_err(|f| f.reason),
+            }
+        };
+        match outcome {
             Ok(()) => {
                 info!(target: RPC, "Zode login: policy re-authentication answered with a renewal")
             }
@@ -1428,6 +1550,394 @@ pub(crate) mod tests {
                 assert_eq!(seen.borrow()[1], ("vs-nonce-1".to_string(), false));
                 assert_eq!(seen.borrow()[2], ("vs-nonce-2".to_string(), true));
                 assert!(eventually(Duration::from_secs(5), || asm.zode_login.is_logged_in()).await);
+            })
+            .await;
+    }
+
+    /// zl-zipline#247: a policy renewal the visa service refuses as
+    /// `temporarilyUnavailable` (a node write or another install raced it) is
+    /// retried, not answered with the K2 re-authentication that drops the
+    /// user.
+    #[tokio::test]
+    async fn policy_reauth_retries_a_temporarily_unavailable_renewal() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                fake.borrow_mut()
+                    .reauth_errors
+                    .push_back(ErrorCode::TemporarilyUnavailable);
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(Duration::from_secs(10), || fake.borrow().reauths.len() == 3).await,
+                    "the login, the refused renewal and its retry"
+                );
+                assert_eq!(reauth_shapes(&fake)[2], with_user("vs-nonce-1"));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(fake.borrow().connects.len(), 1, "no re-authentication");
+                assert!(asm.zode_login.is_logged_in());
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a retry of a refused policy
+    /// renewal is answered by a renewal that landed during its wait (here,
+    /// the timer's), so it sends nothing -- a redundant renewal that failed
+    /// would fall back to K2 and drop a login that renewed.
+    #[tokio::test]
+    async fn policy_reauth_retry_is_answered_by_a_renewal_meanwhile() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_errors.push_back(ErrorCode::AuthError);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await,
+                    "the login and the refused renewal"
+                );
+                // A renewal lands while the policy renewal waits to retry.
+                let generation = asm.zode_login.current_generation().expect("logged in");
+                asm.zode_login.renewed(
+                    generation,
+                    SystemTime::now(),
+                    SystemTime::now() + Duration::from_secs(3600),
+                );
+
+                tokio::time::sleep(MIN_RENEWAL_SPACING * 3).await;
+                assert_eq!(fake.borrow().reauths.len(), 2, "the retry sends nothing");
+                assert_eq!(fake.borrow().connects.len(), 1, "no re-authentication");
+                assert!(asm.zode_login.is_logged_in());
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a refused policy renewal is not
+    /// retried when the visa service asks for a long wait (e.g. an identity
+    /// provider's keys are unavailable): the K2 re-authentication must still
+    /// land before the visa service's re-authentication deadline, so it
+    /// follows at once, as before the retries.
+    #[tokio::test]
+    async fn policy_reauth_does_not_wait_long_before_k2() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_retry_in = 3600;
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().connects.len() == 2).await,
+                    "K2 without waiting out the long retry"
+                );
+                let first_login = reauth_shapes(&fake)
+                    .into_iter()
+                    .filter(|shape| *shape == with_user("vs-nonce-1"))
+                    .count();
+                assert_eq!(first_login, 2, "the login and the renewal, no retry");
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): the retry window counts the
+    /// attempts themselves, not only the waits between them, so slow refused
+    /// renewals fall back to K2 within it too.
+    #[tokio::test]
+    async fn policy_reauth_retry_window_counts_slow_attempts() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    for _ in 0..=POLICY_RENEWAL_RETRIES {
+                        st.reauth_errors
+                            .push_back(ErrorCode::TemporarilyUnavailable);
+                    }
+                    st.reauth_delay = Some(POLICY_RENEWAL_RETRY_WINDOW * 6 / 10);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(POLICY_RENEWAL_RETRY_WINDOW * 3, || fake
+                        .borrow()
+                        .connects
+                        .len()
+                        == 2)
+                    .await,
+                    "K2 once the window has passed"
+                );
+                let first_login = reauth_shapes(&fake)
+                    .into_iter()
+                    .filter(|shape| *shape == with_user("vs-nonce-1"))
+                    .count();
+                assert_eq!(first_login, 3, "the login, the renewal and one retry");
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (PR review): a retry of a refused policy renewal whose
+    /// `reauthorize` stalls is given up at the end of the retry window, and
+    /// K2 follows, before the visa service's re-authentication deadline. The
+    /// refusal comes late in the window, so the RPC's own timeout would end
+    /// the retry well past it.
+    #[tokio::test]
+    async fn policy_reauth_retry_stalled_in_the_visa_service_falls_back_to_k2() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_delay = Some(POLICY_RENEWAL_RETRY_WINDOW * 6 / 10);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                let asked = tokio::time::Instant::now();
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await,
+                    "the login and the renewal"
+                );
+                // The retry's `reauthorize` stalls well past the window.
+                fake.borrow_mut().reauth_delay = Some(POLICY_RENEWAL_RETRY_WINDOW * 10);
+
+                assert!(
+                    eventually(POLICY_RENEWAL_RETRY_WINDOW * 2, || fake
+                        .borrow()
+                        .connects
+                        .len()
+                        == 2)
+                    .await,
+                    "K2 after the stalled retry"
+                );
+                assert!(
+                    asked.elapsed() < POLICY_RENEWAL_RETRY_WINDOW + Duration::from_secs(3),
+                    "K2 at the end of the retry window, not after {:?}",
+                    asked.elapsed()
+                );
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a retry cut off at the deadline
+    /// while another renewal (here a second policy request's) is sending its
+    /// `reauthorize` waits for that one's answer: when it renews the login,
+    /// it answers this request too, and no K2 drops the user.
+    #[tokio::test]
+    async fn policy_reauth_deadline_yields_to_a_renewal_in_flight() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                let window = POLICY_RENEWAL_RETRY_WINDOW;
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_delay = Some(window * 4 / 10);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                // The first request's renewal is refused at 0.4 x window.
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await
+                );
+                // A second request's renewal then holds the renewal lock
+                // through the first one's deadline, and renews the login
+                // after it, inside the RPC timeout.
+                fake.borrow_mut().reauth_delay = Some(window * 8 / 10);
+                tokio::time::sleep(window * 4 / 10 + Duration::from_millis(100)).await;
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                tokio::time::sleep(window * 13 / 10).await;
+                assert_eq!(fake.borrow().connects.len(), 1, "no K2");
+                assert_eq!(
+                    fake.borrow().reauths.len(),
+                    3,
+                    "the second renewal was sent"
+                );
+                assert!(asm.zode_login.is_logged_in());
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): the wait after the deadline for
+    /// a renewal in flight is bounded too: with the `reauthorize` lock held
+    /// throughout (here by the test), K2 still follows.
+    #[tokio::test]
+    async fn policy_reauth_wait_for_a_renewal_in_flight_is_bounded() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                fake.borrow_mut()
+                    .reauth_errors
+                    .push_back(ErrorCode::TemporarilyUnavailable);
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                let asked = tokio::time::Instant::now();
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await
+                );
+                let _held = asm.zode_login.reauth_lock.lock().await;
+
+                assert!(
+                    eventually(POLICY_RENEWAL_RETRY_WINDOW * 3, || fake
+                        .borrow()
+                        .connects
+                        .len()
+                        == 2)
+                    .await,
+                    "K2 although the lock is never released"
+                );
+                assert!(asked.elapsed() < POLICY_RENEWAL_RETRY_WINDOW * 2 + Duration::from_secs(3));
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a renewal that lands during the
+    /// wait after the deadline answers the request even when the
+    /// `reauthorize` lock is still taken at the end of that wait (here held
+    /// by the test throughout).
+    #[tokio::test]
+    async fn policy_reauth_renewal_during_the_bounded_wait_answers_it() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                fake.borrow_mut()
+                    .reauth_errors
+                    .push_back(ErrorCode::TemporarilyUnavailable);
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await
+                );
+                let _held = asm.zode_login.reauth_lock.lock().await;
+                // Past the retry deadline, a renewal lands.
+                tokio::time::sleep(POLICY_RENEWAL_RETRY_WINDOW + Duration::from_secs(2)).await;
+                let generation = asm.zode_login.current_generation().expect("logged in");
+                asm.zode_login.renewed(
+                    generation,
+                    SystemTime::now(),
+                    SystemTime::now() + Duration::from_secs(3600),
+                );
+
+                tokio::time::sleep(POLICY_RENEWAL_RETRY_WINDOW).await;
+                assert_eq!(fake.borrow().connects.len(), 1, "no K2");
+                assert!(asm.zode_login.is_logged_in());
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (PR review): as above, with the retry stalled in the
+    /// auth agent instead: it never answers the retry's token request.
+    #[tokio::test]
+    async fn policy_reauth_retry_stalled_in_the_agent_falls_back_to_k2() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let silent_requests = std::cell::Cell::new(0);
+                let (agent, _seen) = agent(move |interactive| {
+                    if interactive {
+                        return Some(Ok(ID_TOKEN.to_string()));
+                    }
+                    silent_requests.set(silent_requests.get() + 1);
+                    // The first renewal is answered; the retry's never is.
+                    (silent_requests.get() == 1).then(|| Ok(ID_TOKEN.to_string()))
+                });
+                login(&asm, agent).await.expect("login");
+                fake.borrow_mut()
+                    .reauth_errors
+                    .push_back(ErrorCode::TemporarilyUnavailable);
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(POLICY_RENEWAL_RETRY_WINDOW * 2, || fake
+                        .borrow()
+                        .connects
+                        .len()
+                        == 2)
+                    .await,
+                    "K2 at the end of the retry window"
+                );
+                let first_login = reauth_shapes(&fake)
+                    .into_iter()
+                    .filter(|shape| *shape == with_user("vs-nonce-1"))
+                    .count();
+                assert_eq!(first_login, 2, "the retry never reached the visa service");
+            })
+            .await;
+    }
+
+    /// zl-zipline#247: the retries of a refused policy renewal are bounded;
+    /// past them the policy request falls back to K2 as before.
+    #[tokio::test]
+    async fn policy_reauth_retries_are_bounded() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                for _ in 0..=POLICY_RENEWAL_RETRIES {
+                    fake.borrow_mut()
+                        .reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+
+                assert!(
+                    eventually(Duration::from_secs(20), || fake.borrow().connects.len()
+                        == 2)
+                    .await,
+                    "K2 after the last refused retry"
+                );
+                let first_login = reauth_shapes(&fake)
+                    .into_iter()
+                    .filter(|shape| *shape == with_user("vs-nonce-1"))
+                    .count();
+                assert_eq!(
+                    first_login,
+                    2 + POLICY_RENEWAL_RETRIES as usize,
+                    "the login, the renewal and its retries, then no more"
+                );
             })
             .await;
     }

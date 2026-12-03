@@ -13,7 +13,7 @@
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -155,6 +155,68 @@ impl CandidateState {
     }
 }
 
+/// The nodes whose login or renewal of their own actor (a `reauthorize` with
+/// an OIDC blob) is in progress (zl-zipline#247), each under the node session
+/// the renewal was made from; at most one per node session, so a node's
+/// overlapping OIDC renewals are serialized. A visa request's refresh of a
+/// node's attributes reads it under [PolicyMgr::node_commit_lock] and gives
+/// way, writing nothing, while a renewal of the node's current session
+/// prepares: otherwise the refresh could commit what the renewal's own OIDC
+/// admission changed, and the renewal's commit-time recheck would then find
+/// the actor changed and refuse it. A renewal made under a session since
+/// replaced (a reconnect) can no longer commit, so it holds up neither the
+/// refresh nor the new session's renewals. It is a marker, not a lock:
+/// nothing waits on it, policy publication never reads it, and the
+/// reconciler's refreshes ignore it (`actor_attributes::DuringRenewal`).
+#[derive(Default)]
+pub(crate) struct SelfRenewals {
+    in_progress: std::sync::Mutex<HashSet<(IpAddr, String)>>,
+}
+
+impl SelfRenewals {
+    /// Mark a renewal of `node`'s own actor under node session `session` in
+    /// progress until the returned marker is dropped -- also when the
+    /// renewal's future is cancelled. `None` when one is in progress already.
+    pub(crate) fn try_begin(&self, node: IpAddr, session: &str) -> Option<SelfRenewalMarker<'_>> {
+        let key = (node, session.to_string());
+        // Lazily built: a marker dropped here would unmark the node, and its
+        // drop takes the lock this statement still holds.
+        let inserted = self.marked().insert(key.clone());
+        inserted.then(|| SelfRenewalMarker {
+            renewals: self,
+            key,
+        })
+    }
+
+    /// Whether a renewal of `node`'s own actor under node session `session`
+    /// is in progress.
+    pub(crate) fn in_progress(&self, node: IpAddr, session: &str) -> bool {
+        self.marked().contains(&(node, session.to_string()))
+    }
+
+    /// The marked node sessions. A poisoned lock is recovered: the set is only
+    /// changed by single inserts and removes, and a marker's drop must not
+    /// panic.
+    fn marked(&self) -> std::sync::MutexGuard<'_, HashSet<(IpAddr, String)>> {
+        self.in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One renewal in progress ([SelfRenewals::try_begin]); dropping it ends it.
+pub(crate) struct SelfRenewalMarker<'a> {
+    renewals: &'a SelfRenewals,
+    key: (IpAddr, String),
+}
+
+impl Drop for SelfRenewalMarker<'_> {
+    /// Unmark the node session; another session's mark is left alone.
+    fn drop(&mut self) {
+        self.renewals.marked().remove(&self.key);
+    }
+}
+
 pub struct PolicyMgr {
     state: ArcSwap<PolicyState>,
     repo: db::PolicyRepo,
@@ -164,26 +226,34 @@ pub struct PolicyMgr {
     /// node's own actor -- `reauthorize` of its own actor, the node
     /// `authenticate` persist, `open`, the login-nonce mint, a node's
     /// attribute-refresh write and a disconnect's actor removal -- holds it
-    /// from the read its write is based on through the write, and calls
-    /// `connection_control::recheck_before_commit` just before committing.
-    /// Policy publication takes it too, so an install is serialized with that
-    /// recheck and write: it lands either before the recheck (which then sees
-    /// the new generation) or after the write (which the install's own
-    /// reconciliation then sees). The cost is that an install waits behind an
-    /// in-flight login or logout, including its attribute fetch
-    /// (org-zpr/zl-zipline#247).
+    /// through its write, and calls `connection_control::recheck_before_commit`
+    /// just before committing. `open`, the mint and a disconnect also hold it
+    /// from the read their write is based on; the others prepare without it
+    /// (authentication, blob validation, the trusted-service fetch) and take it
+    /// to commit, where the recheck rejects a preparation that went stale
+    /// (zl-zipline#247) -- `reauthorize` also takes it briefly to load the
+    /// actor, so it never reads a write half done. No holder does network work
+    /// under it. Policy
+    /// publication takes it too, so an install is serialized with that recheck
+    /// and write: it lands either before the recheck (which then sees the new
+    /// generation) or after the write (which the install's own reconciliation
+    /// then sees).
     ///
     /// **Lock order (with #224's topology operation lock, [crate::topology_mgr::TopoOps]):**
     /// `update_lock` -> topology lock -> `node_commit_lock`. A path that holds
     /// the topology guard may take this lock (policy publication, the node
     /// `authenticate` persist, `open`, a disconnect's actor removal, a node's
     /// refresh commit); a path that holds this lock must never wait for the
-    /// topology guard -- so `reauthorize`, which holds it across its attribute
-    /// fetch, releases it before any disconnect -- otherwise each could wait for
-    /// the other forever.
+    /// topology guard -- so `reauthorize`, which holds it from its recheck
+    /// through its write, releases it before any disconnect -- otherwise each
+    /// could wait for the other forever.
     /// ponytail: one global lock; per-address locks if node commits become
     /// frequent (today: Zode logins/logouts, node authentications, refreshes).
     pub(crate) node_commit_lock: tokio::sync::Mutex<()>,
+    /// The nodes whose renewal of their own actor is in progress; a visa
+    /// request's refresh of the node gives way to it (zl-zipline#247). Never
+    /// read by policy publication or the reconciler.
+    pub(crate) self_renewals: SelfRenewals,
     /// The topology operation lock ([crate::topology_mgr::TopoOps]), bound once the
     /// Assembly exists. An install commits under it, so the current policy cannot
     /// change while a topology operation that read it is still running.
@@ -649,6 +719,7 @@ impl PolicyMgr {
             repo,
             update_lock: tokio::sync::Mutex::new(()),
             node_commit_lock: tokio::sync::Mutex::new(()),
+            self_renewals: SelfRenewals::default(),
             topology_lock: std::sync::OnceLock::new(),
             revocations: std::sync::OnceLock::new(),
             resolver,
@@ -1013,6 +1084,34 @@ async fn resolve_netaddr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// zl-zipline#247: a node session holds at most one renewal marker; a
+    /// refused second one leaves the first in place, dropping the first
+    /// unmarks it, and another session of the node is marked independently.
+    #[test]
+    fn test_self_renewals_one_marker_per_node_session() {
+        let renewals = SelfRenewals::default();
+        let node: IpAddr = "fd5a:5052::1".parse().unwrap();
+        let first = renewals
+            .try_begin(node, "s1")
+            .expect("the first renewal is marked");
+        assert!(
+            renewals.try_begin(node, "s1").is_none(),
+            "a second one is refused"
+        );
+        assert!(
+            renewals.in_progress(node, "s1"),
+            "the refusal keeps the first mark"
+        );
+        let other = renewals
+            .try_begin(node, "s2")
+            .expect("another session is marked independently");
+        drop(first);
+        assert!(!renewals.in_progress(node, "s1"));
+        assert!(renewals.in_progress(node, "s2"), "its mark is left alone");
+        drop(other);
+        assert!(renewals.try_begin(node, "s1").is_some());
+    }
 
     use crate::test_helpers::{make_peering, make_trusted_service_policy, policy_with_peerings};
     use std::sync::Arc;

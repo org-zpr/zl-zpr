@@ -27,7 +27,11 @@ pub enum Role {
 /// From the perspective of the evaluator, and actor is just a bunch of
 /// attributes and provided services.  The provided services is stored
 /// under the [Key::SERVICES] attribute key.
-#[derive(Debug, Default, Clone, Serialize)]
+///
+/// Equality compares attributes (by key, order-independent), identity keys (in
+/// order) and the address, consistent with the [Hash] below. The visa service
+/// uses it to tell whether a stored actor changed since it was loaded.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Actor {
     // Attributes associated with this actor, keyed by attribute key.
     attrs: HashMap<String, Attribute>,
@@ -887,5 +891,27 @@ mod tests {
         assert_eq!(identity[0], "value_b");
         assert_eq!(identity[1], "value_c");
         assert_eq!(identity[2], "value_a");
+    }
+
+    /// Equality ignores the order attributes were added in, and sees any
+    /// changed attribute value (zl-zipline#247: the visa service's
+    /// unchanged-actor recheck).
+    #[test]
+    fn test_equality_ignores_insertion_order_and_sees_value_changes() {
+        let attr = |key: &str, value: &str| {
+            Attribute::builder(key)
+                .expires(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
+                .value(value)
+        };
+        let mut a = Actor::new();
+        a.add_attribute(attr("attr.a", "1")).unwrap();
+        a.add_attribute(attr("attr.b", "2")).unwrap();
+        let mut b = Actor::new();
+        b.add_attribute(attr("attr.b", "2")).unwrap();
+        b.add_attribute(attr("attr.a", "1")).unwrap();
+        assert_eq!(a, b);
+
+        b.add_attribute(attr("attr.b", "3")).unwrap();
+        assert_ne!(a, b);
     }
 }
