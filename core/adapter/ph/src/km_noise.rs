@@ -583,6 +583,16 @@ impl KeyManagerStateMachine for KmNoise {
         }
         assert!(self.hs_state.is_some()); // or a programming error has occurred
 
+        // A dialer reads the answerer's reply only after the return-address
+        // check: an answerer sends it only for a checked first message, so
+        // one that comes before this dialer sent one is not from such an
+        // answerer (zl-zipline#291). It is dropped like an unreadable
+        // message, before Noise sees it: the handshake stays as it was and
+        // the attempt goes on.
+        if self.initiate && self.msg_nr == 1 && self.check_replies == 0 {
+            return Err(KmError::UnreadableMessage);
+        }
+
         let mut hs = self.hs_state.take().unwrap();
         let mut payload = BytesMut::zeroed(MSG_BUF_SIZE);
         match hs.read_message(&message[..], &mut payload) {
@@ -841,6 +851,7 @@ mod test {
             "unexpected handshake message-0 length",
         );
         assert!(initiator.get_state() == KmSMState::Configuring);
+        km::pass_check(|e| initiator.answer_handshake_check(e), &handshake_msg_0);
 
         match responder.reset() {
             Ok(Some(_m)) => panic!("unexpected message from responder.reset!"),
@@ -1027,6 +1038,7 @@ mod test {
         .unwrap();
 
         let handshake_msg_0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &handshake_msg_0);
         assert!(responder.reset().unwrap().is_none());
 
         let handshake_msg_1 = responder
@@ -1076,6 +1088,7 @@ mod test {
             KmNoise::new(false, false, None, ZPIPair::new(3, 4), responder_exchanger).unwrap();
 
         let handshake_msg_0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &handshake_msg_0);
         assert!(responder.reset().unwrap().is_none());
 
         let handshake_msg_1 = responder
@@ -1224,6 +1237,7 @@ mod test {
         match timeout(Duration::from_secs(2), a_km_rx.recv()).await {
             Ok(resp) => match resp {
                 Some(linkmsg) => {
+                    km::pass_check(|e| adapter.answer_handshake_check(e), &linkmsg.msg);
                     // Node will process message and then should generate a handshake reply on its output channel.
                     n_km_payload_tx.send(linkmsg.msg).await.unwrap();
                 }
@@ -1484,6 +1498,7 @@ mod test {
         responder: &mut KmNoise,
     ) -> ZodeHandshakeOutcome {
         let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         assert!(responder.reset().unwrap().is_none());
         let msg1 = responder
             .handle_message(&msg0, KM_ID_NOISE)
@@ -1571,6 +1586,7 @@ mod test {
         let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
         let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
         let mut msg0 = initiator.reset().unwrap().unwrap().to_vec();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         *msg0.last_mut().unwrap() ^= 0x01;
         assert!(responder.reset().unwrap().is_none());
         let msg1 = responder
@@ -1703,6 +1719,7 @@ mod test {
         let mut initiator = zode_end(true, ca, ca, "c.zpr", valid_now());
         let mut responder = zode_end(false, ca, ca, "d.zpr", valid_now());
         let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         responder.reset().unwrap();
         let msg1 = responder
             .handle_message(&msg0, KM_ID_NOISE)
@@ -1725,6 +1742,7 @@ mod test {
         let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
         let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
         let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         responder.reset().unwrap();
         let msg1 = responder
             .handle_message(&msg0, KM_ID_NOISE)
@@ -1758,6 +1776,7 @@ mod test {
         let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
         let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
         let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         responder.reset().unwrap();
         let msg1 = responder
             .handle_message(&msg0, KM_ID_NOISE)
@@ -1789,6 +1808,7 @@ mod test {
         let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
         let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
         let msg0 = initiator.reset().unwrap().unwrap();
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
         let kept = initiator
             .first_msg
             .as_ref()
@@ -1859,6 +1879,38 @@ mod test {
         let msg0 = initiator.reset().unwrap().unwrap();
         let echo = crate::zode_check::echo(msg0[..NOISE_KEY_LEN].try_into().unwrap());
         assert_eq!(initiator.answer_handshake_check(&echo), Some(msg0));
+    }
+
+    /// p90 (zl-zipline#291): a dialer reads the answerer's reply only after
+    /// it has sent its first message with a check. One that comes straight
+    /// after the unchecked first message is dropped, leaving the handshake
+    /// as it was, and the reply after the check round trip completes it.
+    #[test]
+    fn test_reply_before_the_check_round_trip_is_dropped() {
+        let ca = pki::TestCa::new("zode-ca");
+        let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+        let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+        let msg0 = initiator.reset().unwrap().unwrap();
+        responder.reset().unwrap();
+        let msg1 = responder
+            .handle_message(&msg0, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+
+        assert_dropped(&mut initiator, &msg1);
+
+        km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+        let msg2 = initiator
+            .handle_message(&msg1, KM_ID_NOISE)
+            .unwrap()
+            .unwrap();
+        assert!(
+            responder
+                .handle_message(&msg2, KM_ID_NOISE)
+                .unwrap()
+                .is_none()
+        );
+        assert_transport_interoperates(&initiator, &responder);
     }
 
     /// A Zode without a CA certificate cannot start a Zode link at all.

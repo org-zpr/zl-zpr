@@ -997,6 +997,19 @@ pub trait KeyManagerStateMachine: Send + Sync {
     }
 }
 
+/// Take a dialer whose first handshake message was `first_msg` through the
+/// return-address check, as an answerer's check reply does
+/// (zl-zipline#291): `answer` is the dialer's `answer_handshake_check`, and
+/// it must answer with `first_msg`, unchanged. A dialer reads the answerer's
+/// reply only after this, so every test that runs a handshake past its
+/// first message goes through it.
+#[cfg(test)]
+pub(crate) fn pass_check(answer: impl FnOnce(&[u8]) -> Option<Bytes>, first_msg: &[u8]) {
+    let ephemeral = first_msg[..crate::pki::NOISE_KEY_LEN].try_into().unwrap();
+    let echo = crate::zode_check::echo(ephemeral);
+    assert_eq!(answer(&echo).as_deref(), Some(first_msg));
+}
+
 #[cfg(test)]
 mod test {
     use crate::config::PACKET_BUFFER_SIZE;

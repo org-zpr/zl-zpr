@@ -416,6 +416,10 @@ mod test {
                     )
                 }
 
+                // The dialer goes through the answering Zode's check.
+                let dialer_km = asm.peer_table.clone_km_manager(dialer_link_id).unwrap();
+                crate::km::pass_check(|e| dialer_km.answer_handshake_check(e), &handshake_req);
+
                 // Pretend to be the answering Zode and send back a valid reply.
                 let mut responder =
                     KmNoise::new_zode(false, node_kp, ZPIPair::new(3, 4), node_exchanger).unwrap();
