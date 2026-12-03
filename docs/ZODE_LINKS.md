@@ -1215,7 +1215,7 @@ handshake. The visa service runs behind the relay, never as a docked adapter.
 | The per-peer link record and its state machine (rules 6–8, 10, 11, 13): kind, owner, dial address, current connection, state, timers | `core/adapter/ph/src/zode_link_record.rs` |
 | Driving the records: connection events, `setTopology` (rules 12, 13), dials, closes and timers; the link-state snapshot builder (`ZodeLinkTable::snapshot`) and reporter (`run_link_state_reporter`) | `core/adapter/ph/src/zode_links.rs` |
 | The per-connection state machine (`LinkType::NodeToNode`, `ZodeEnd::Dialer`/`Answerer`) | `core/adapter/ph/src/link_state.rs` |
-| Recognising an inbound Zode handshake | `core/adapter/ph/src/mgmt/dispatch.rs`, `km_noise.rs` (`ZODE_HANDSHAKE_MARKER`) |
+| Recognising an inbound Zode handshake; the return-address check and per-source cap before keying (#291, #286) | `core/adapter/ph/src/mgmt/dispatch.rs` (`answer_first_message`, `handle_check_reply`), `km_noise.rs` (`ZODE_HANDSHAKE_MARKER`), `zode_check.rs` |
 | `reportLinkStates` RPC; per-link `setTopology` decoding | `core/libnode2/src/vsconn.rs`, `libnode2/src/vss.rs` (`decode_topology_links`) |
 | Rule 14 (`end_agrees`), rule 13a (failed pairs, `record_failures`, `clear_failed_pairs_for`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs` |
 | The re-proposal after a `down` report (rules 10, 13 and 13a; zl-zipline#268, visaservice#71): newly-down detection and the pending marks (`LinkStateTable::newly_down`, `mark_repropose`, `take_repropose`), `TopologyMgr::record_link_states`; scheduling and the delayed send (`schedule_link_repropose`, `repropose_link_after_down`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs` |
@@ -1243,7 +1243,11 @@ All in `core/adapter/ph/src/`, each with a comment:
 - `ZODE_KEYING_TIMEOUT` = 2 s and `ZODE_HELLO_TIMEOUT` = 2 s, `config.rs`. Together
   they fit inside the window, which a compile-time assertion checks, so an
   attempt ends on its own before the window does. When the window ends, the
-  owner also closes any attempt still in flight.
+  owner also closes any attempt still in flight. Keying covers two round
+  trips: the return-address check, then Noise XX.
+- `ZODE_CHECK_SECRET_LIFETIME` = 120 s, `MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE` =
+  4 and `MAX_CHECK_REPLIES_PER_ATTEMPT` = 3, `config.rs`: the return-address
+  check before keying ([ZDP.md](ZDP.md), "Keying"; #291, #286).
 - `REPORT_COALESCE` = 100 ms: report requests that close together go out as one
   snapshot, `zode_links.rs`.
 
@@ -1309,10 +1313,17 @@ And in `core/adapter/ph/src/config.rs`, `SHUTDOWN_DEREGISTER_TIMEOUT`
 
 - **Handshake marker.** A dialing Zode puts `ZODE1` in the plaintext payload of
   the first Noise XX message. The node it reaches reads the marker before any
-  link exists, and creates a Zode link. A first message without it is refused
+  link exists. It first answers with a return-address check, and creates a
+  Zode link only when the first message comes back carrying that check
+  (#291, #286). A first message without the marker is refused
   and counted: there are no adapter docks (#234). Noise mixes
   the payload into the handshake hash, so a marker changed in transit breaks the
-  handshake. See [ZDP.md](ZDP.md), "Zode links".
+  handshake. See [ZDP.md](ZDP.md), "Keying" and "Zode links".
+- **Return-address check.** Key Management type 3 (`KM_ID_HANDSHAKE_CHECK`),
+  32 bytes: a check reply sent alone to an unverified source, then the same
+  32 bytes in front of the dialer's unchanged first message. After the check,
+  the answerer keeps at most 4 links keying per IPv4 address or IPv6 /64.
+  See [ZDP.md](ZDP.md), "Keying".
 - **Hello.** The dialer sends the HelloRequest. The answerer replies with none
   of the old adapter-dock TLVs (`AAA`, `OIDC_IDP`, `VS_BOOTSTRAP_LINK`; no code
   sends them in v1), and a Zode

@@ -286,7 +286,58 @@ and [SECURITY_MODEL.md](SECURITY_MODEL.md), *Design decisions*;
 [zipline#220](https://github.com/org-zpr/zl-zipline/issues/220)).
 `KM_ID_IKEV2 = 1` exists as a constant and a predicate; there is no IKEv2
 implementation.
-RFC 8019 anti-DDoS measures for the responder are not implemented.
+
+**Return-address check before keying.** An answering Zode does no keying
+work for a source until that source has shown it receives packets at its
+address, as IKEv2's COOKIE (RFC 7296 §2.6, the RFC 8019 approach), DTLS's
+HelloVerifyRequest and QUIC's Retry do
+([zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291),
+[zl-zipline#286](https://github.com/org-zpr/zl-zipline/issues/286)):
+
+- **The check reply.** A first Zode handshake message (below, "Zode links")
+  without a valid check gets a check reply and nothing else: no peer-table
+  entry, no Diffie-Hellman, no certificate, no timer. The reply is a Key
+  Management message of type `KM_ID_HANDSHAKE_CHECK = 3` whose 32-byte body
+  (`zdp.rs`, `ZdpHandshakeCheck`) is the check (16 bytes) and the echo
+  (16 bytes). It goes back to the message's source address and port from the
+  interface address it arrived on, under ZPI 0 with the null checksum, on no
+  link (`queues.rs`, `try_enqueue_to_addr`; `fastpath.rs`,
+  `substrate_egress_to_addr`). It is never larger than the message that caused
+  it: 41 bytes on the wire against the first message's 46.
+- **The check.** A BLAKE3 keyed MAC (`zode_check.rs`), truncated to 16 bytes,
+  over the source IP address, port and scope, the receiving interface's
+  address and scope, and the dialer's ephemeral public key. The key is a
+  random 32-byte secret that is replaced every `ZODE_CHECK_SECRET_LIFETIME`
+  (120 s); a check made with the current or the previous secret is accepted,
+  so a check is honoured for under 240 s. The answerer stores nothing per
+  source, and compares in constant time.
+- **The echo.** `blake3::derive_key("ZPR ZDP Zode handshake check echo v1",
+  ephemeral)`, truncated to 16 bytes. The dialer answers a check reply only
+  if its echo matches the first message it sent, only while it waits for
+  the second Noise message, and at most `MAX_CHECK_REPLIES_PER_ATTEMPT` (3)
+  times per attempt; after that the attempt ends at `ZODE_KEYING_TIMEOUT`.
+  Other check replies are counted (`Zode Check Replies Ignored`).
+- **The checked first message.** The dialer sends its first Noise message
+  again, unchanged, in one ZDP packet behind a type-3 Key Management message
+  carrying the check and the echo: 82 bytes on the wire. The answerer
+  verifies the check, strips it, and keys as before. Only then does it send
+  Noise message 2, which carries its certificate (about 382 bytes with the
+  test CA).
+- **Per-source cap.** After the check, an answerer keeps at most
+  `MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE` (4) Zode links in `Keying` for one
+  source: one IPv4 address, or one IPv6 /64. A checked first message beyond
+  it is refused and counted (`Zode Handshakes Refused by Per-Source Cap`), as
+  is one from an address whose handshake is already keying (`Zode Handshakes
+  Already Keying`).
+- **Unreadable handshake messages are dropped.** A handshake message that
+  fails to read is dropped and counted (`Unreadable Handshake Messages
+  Dropped`), and the handshake continues: snow 0.10 restores the handshake
+  hash and chaining key on a failed read, and the real message rewrites the
+  rest. There is no give-up after N such messages; the attempt is bounded by
+  `ZODE_KEYING_TIMEOUT`.
+
+A real handshake takes two round trips, the check and then Noise XX, inside
+the 2-second keying timeout.
 
 ---
 
@@ -372,8 +423,11 @@ lower ZPR address, and a relay never dials.
   (`km_noise.rs`, `ZODE_HANDSHAKE_MARKER`) in the plaintext payload of the
   first Noise XX message. A node that receives a Key Management packet from an
   unknown substrate address reads that payload before any link exists
-  (`mgmt/dispatch.rs`): with the marker it starts a Zode link as the answerer,
-  without it the packet is refused and counted as `UnknownPeer`. Noise mixes the payload into the handshake hash,
+  (`mgmt/dispatch.rs`): with the marker it answers with the return-address
+  check ("Keying", above), and once the message comes back with a valid
+  check it starts a Zode link as the answerer; without the marker the packet
+  is refused and counted as `UnknownPeer`. A first message on an existing
+  Zode link, a redial from the same address, needs the check too. Noise mixes the payload into the handshake hash,
   so a marker changed in transit breaks the handshake. Adding the marker gains
   an attacker nothing: a Zode link demands a CA-signed certificate whose CN
   passes the acceptance rules.
@@ -650,6 +704,7 @@ All paths under `core/adapter/ph/src/` unless noted.
 | Zode links: owner, acceptance, per-link record and lifecycle, link-state reports | `zode_links.rs`, `zode_link_record.rs` |
 | `Bootstrap Visas` (146): codec, the joiner's checks, the relay's hand-off | `bootstrap_handoff.rs`, `mgmt/handlers.rs` (`handle_bootstrap_visas`), `tlv.rs` (`pack_visa`, `unpack_visa`) |
 | Keying | `km.rs`, `km_noise.rs`, `km_cert_exchange.rs`, `km_multiplexor.rs`, `pki.rs` |
+| Return-address check before keying: the check and echo; sending and answering it | `zode_check.rs`; `mgmt/dispatch.rs` (`answer_first_message`, `handle_check_reply`); `mgmt/requests.rs` |
 | Visa and forwarding tables | `visa_table.rs`, `forwarding_tables.rs`, `adapter_tables.rs` |
 | Visa service connection | `visa_mgmt.rs`, `libnode2/src/vsconn.rs` |
 | Receive-queue steering (cBPF over ZDP headers) | `packet_steering.rs` |
