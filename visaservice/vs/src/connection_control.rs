@@ -249,6 +249,15 @@ pub(crate) fn policy_moved_error() -> ServiceError {
     .into()
 }
 
+/// Whether a policy install has superseded `psnap` since it was taken. A
+/// reauthorize prepares without the node commit lock (zl-zipline#247), so a
+/// failure it meets may be the superseded policy's -- a trusted service or an
+/// identity provider the install replaced -- and is retried under the new
+/// policy ([policy_moved_error]) rather than reported.
+fn policy_superseded(asm: &Assembly, psnap: &PolicySnapshot) -> bool {
+    asm.policy_mgr.get_current_snapshot().vinst() != psnap.vinst()
+}
+
 /// The `zpr.vinst` an actor was last authorized under, if stamped.
 pub(crate) fn actor_prepared_vinst(actor: &Actor) -> Option<u64> {
     actor
@@ -1497,13 +1506,28 @@ impl ConnectionControl {
             outcomes.push(self.reauthenticate_ss_blob(&psnap, &actor, ssb)?);
         }
         if let Some(ob) = &oidc_blob {
-            if user_change == UserNamespaceChange::Gain {
+            // Test seam (zl-zipline#247): a gated test parks here, before the
+            // OIDC validation, and installs a policy meanwhile. Compiled out
+            // of release.
+            #[cfg(test)]
+            crate::visareq_worker::race_gate::pause_if_gated(
+                &zpr_addr,
+                crate::visareq_worker::race_gate::Point::BeforeReauthValidation,
+            )
+            .await;
+            let validated = if user_change == UserNamespaceChange::Gain {
                 // A login (its nonce already spent above): validate exactly as
                 // the connect arm does; its nonce check binds the token to the
                 // visa-service nonce.
-                outcomes.push(self.authenticate_oidc_blob(&psnap, ob).await?);
+                self.authenticate_oidc_blob(&psnap, ob).await
             } else {
-                outcomes.push(self.reauthenticate_oidc_blob(&psnap, &actor, ob).await?);
+                self.reauthenticate_oidc_blob(&psnap, &actor, ob).await
+            };
+            match validated {
+                Ok(outcome) => outcomes.push(outcome),
+                // Validated against a superseded provider configuration.
+                Err(_) if policy_superseded(&asm, &psnap) => return Err(policy_moved_error()),
+                Err(e) => return Err(e),
             }
         }
 
@@ -1608,9 +1632,7 @@ impl ConnectionControl {
             // holds no lock), so its failure may be the superseded policy's,
             // e.g. a trusted service the install replaced: retry under the
             // new policy, as the commit-time recheck would have asked.
-            Err(_) if asm.policy_mgr.get_current_snapshot().vinst() != psnap.vinst() => {
-                return Err(policy_moved_error());
-            }
+            Err(_) if policy_superseded(&asm, &psnap) => return Err(policy_moved_error()),
             Err(e) => return Err(Self::classify_reauth_policy_error(e)),
         };
 
@@ -10489,7 +10511,7 @@ pub(crate) mod tests {
     /// can commit: the renewal must still commit.
     #[tokio::test]
     async fn test_self_renewal_does_not_reread_holder_while_preparing() {
-        let cn = "zode-247k.zpr";
+        let cn = "zode-247l.zpr";
         let (asm, event_rx, db) =
             crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
         std::mem::forget(event_rx);
@@ -10516,6 +10538,65 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("the renewal commits");
+    }
+
+    /// zl-zipline#247 (local Codex review, P2): an OIDC token that fails
+    /// validation under a policy an install superseded while the renewal
+    /// prepared is refused with a retry, as a failed policy re-run is, so the
+    /// node renews again under the current policy. Under the current policy
+    /// the failure stands.
+    #[tokio::test]
+    async fn test_oidc_validation_failing_under_a_superseded_policy_is_retried() {
+        use crate::visareq_worker::race_gate;
+        let cn = "zode-247m.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let bad_blobs = || {
+            vec![
+                make_fresh_ss_blob(&privkey, cn),
+                AuthBlob::Oidc(OidcBlob {
+                    issuer: OIDC_ISSUER.to_string(),
+                    id_token: "not.a.token".to_string(),
+                    nonce: String::new(),
+                }),
+            ]
+        };
+        let api = api_err(
+            cc.reauthorize_actor(asm.clone(), addr, bad_blobs(), &addr, Some(ZODE_SESSION))
+                .await,
+        );
+        assert!(
+            !matches!(api.code, ErrorCode::TemporarilyUnavailable),
+            "under the current policy the validation failure stands, got {api:?}"
+        );
+
+        let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthValidation);
+        let renewal = tokio::spawn({
+            let (asm, cc, blobs) = (asm.clone(), cc.clone(), bad_blobs());
+            async move {
+                cc.reauthorize_actor(asm, addr, blobs, &addr, Some(ZODE_SESSION))
+                    .await
+            }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&addr);
+        let pubkey_der = privkey.public_key_to_der().unwrap();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_zode_oidc_policy_with_join(
+                cn,
+                &pubkey_der,
+                None,
+                OIDC_LIFETIME_SECS + 1,
+            ))
+            .await
+            .expect("a new policy installs");
+        resume.notify_one();
+        let api = api_err(completes_promptly(renewal).await.unwrap());
+        assert!(
+            matches!(api.code, ErrorCode::TemporarilyUnavailable),
+            "the renewal is refused with a retry, got {api:?}"
+        );
     }
 
     /// zl-zipline#247 (local Codex review, P3): a logout forgets the anchors of
