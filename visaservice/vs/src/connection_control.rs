@@ -3088,7 +3088,7 @@ pub(crate) mod tests {
         (privkey, pubkey_der)
     }
 
-    fn sign_node_challenge(
+    pub(crate) fn sign_node_challenge(
         privkey: &PKey<Private>,
         timestamp: u64,
         cn: &str,
@@ -8536,11 +8536,7 @@ pub(crate) mod tests {
         asm: Arc<Assembly>,
         cn: &str,
     ) -> (Arc<Assembly>, ConnectionControl, IpAddr, PKey<Private>) {
-        let (privkey, pubkey_der) = gen_rsa_test_keypair();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(make_zode_oidc_policy(cn, &pubkey_der))
-            .await
-            .expect("zode policy should install");
+        let privkey = install_zode_policy(&asm, cn).await;
         let cc = make_cc("test-vs");
         let actor = authenticate_zode(&asm, &cc, &privkey, cn, ZODE_SESSION).await;
         let addr = *actor.get_zpr_addr().expect("node has an address");
@@ -8559,6 +8555,18 @@ pub(crate) mod tests {
             .await
             .expect("files provider must persist");
         (asm, cc, addr, privkey)
+    }
+
+    /// Install on `asm` the policy for a Zode with OIDC login
+    /// ([make_zode_oidc_policy]) whose bootstrap key is a fresh one for `cn`,
+    /// and return that key.
+    pub(crate) async fn install_zode_policy(asm: &Assembly, cn: &str) -> PKey<Private> {
+        let (privkey, pubkey_der) = gen_rsa_test_keypair();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_zode_oidc_policy(cn, &pubkey_der))
+            .await
+            .expect("zode policy should install");
+        privkey
     }
 
     /// Login blobs for the Zode: a fresh device blob plus an OIDC blob whose

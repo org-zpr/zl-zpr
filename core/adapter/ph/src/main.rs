@@ -421,6 +421,9 @@ fn main() -> ExitCode {
         mgmt_substrate_egress: MgmtSubstrateEgress::new(mgmt_substrate_inq),
         actor_output_requeue: ActorOutputRequeue::new(actor_requeue_inqs),
         vsconn: Some(vsconn.handle()),
+        // One estimate of the visa service's clock per process: the one the
+        // VS-API connection samples (zl-zipline#281).
+        vs_clock: vsconn.handle().vs_clock(),
         // J1 (zl-zipline#252): a joiner starts with no visas at all.
         visa_table: std::sync::RwLock::new(visa_table::VisaTable::initial_for_node(
             &node_zpr_addr,

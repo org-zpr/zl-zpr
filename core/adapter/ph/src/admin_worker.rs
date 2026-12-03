@@ -620,7 +620,9 @@ impl svc::Server for AdminServiceImpl {
         _: svc::ShowLoginParams,
         mut results: svc::ShowLoginResults,
     ) -> Result<(), capnp::Error> {
-        results.get().set_result(self.asm.zode_login.status_text());
+        results
+            .get()
+            .set_result(self.asm.zode_login.status_text(self.asm.vs_clock.now()));
         Ok(())
     }
 }

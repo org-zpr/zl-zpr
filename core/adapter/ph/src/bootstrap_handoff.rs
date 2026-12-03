@@ -184,7 +184,9 @@ pub struct HandoffContext<'a> {
     /// This Zode's own ZPR address (`zpr_addr[0]`), the one the visa
     /// service mints its VS-API visas for.
     pub own_addr: Option<IpAddr>,
-    /// The time to judge expiry against.
+    /// The time to judge expiry against: the visa service's clock as this
+    /// Zode estimates it, which is its own clock before the first VS-API
+    /// sample (zl-zipline#281).
     pub now: SystemTime,
 }
 
@@ -569,7 +571,9 @@ pub fn accept(asm: &Assembly, link_id: LinkId, body: &[u8]) -> Result<(), Handof
             initial_link_cn: config.initial_link.as_ref().map(|link| link.cn.as_str()),
             vs_session_up: asm.vs_session_up.load(std::sync::atomic::Ordering::Acquire),
             own_addr: config.zpr_addr.first().copied(),
-            now: SystemTime::now(),
+            // The local clock until the first VS-API sample (J4 runs before
+            // any VS-API session), then the visa service's (zl-zipline#281).
+            now: asm.vs_clock.now(),
         };
         check_handoff(&ctx, visas)?
     };
@@ -1210,7 +1214,9 @@ mod tests {
                     let mut visa_table = asm.visa_table.write().unwrap();
                     assert_eq!(visa_table.successor_of(FWD_ID), Some(J5A_ID));
                     assert_eq!(
-                        visa_table.match_traffic(&asm.peer_table, &vs_api_packet).0,
+                        visa_table
+                            .match_traffic(&asm.peer_table, &vs_api_packet, SystemTime::now())
+                            .0,
                         Some(J5A_ID)
                     );
                 }
@@ -1222,7 +1228,7 @@ mod tests {
                     asm.visa_table
                         .write()
                         .unwrap()
-                        .match_traffic(&asm.peer_table, &vs_api_packet)
+                        .match_traffic(&asm.peer_table, &vs_api_packet, SystemTime::now())
                         .0,
                     Some(J5A_ID)
                 );

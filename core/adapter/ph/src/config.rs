@@ -130,13 +130,19 @@ pub const VISA_EXPIRY_SWEEP_INTERVAL: std::time::Duration = std::time::Duration:
 /// eject, link loss), on every link, puts its PFT slot into quarantine
 /// for this long ([crate::forwarding_tables::PeerForwardingTable::quarantine]):
 /// the peer may still send on the old ID, because an adapter processes a
-/// withdrawal asynchronously and an upstream Zode's clock may lag, so the
-/// ID is not handed to a new stream before the grace has passed. A transit
-/// visa's stream thus stays out of use for twice this long after its
-/// expiry: the visa is kept for the grace (it forwards nothing from the
-/// expiry on), then its slot is quarantined for the grace again.
-/// ponytail: a fixed bound on clock skew between Zodes; raise it if Zode
-/// clocks are not NTP-synced.
+/// withdrawal asynchronously and an upstream Zode's estimate of the visa
+/// service's clock may lag this Zode's, so the ID is not handed to a new
+/// stream before the grace has passed. A transit visa's stream thus stays
+/// out of use for twice this long after its expiry: the visa is kept for
+/// the grace (it forwards nothing from the expiry on), then its slot is
+/// quarantined for the grace again.
+///
+/// Every Zode compares expiries with the visa service's clock as it
+/// estimates it (`Assembly::vs_clock`, zl-zipline#281), not its own, so the
+/// grace no longer has to cover raw clock skew between Zodes. It covers the
+/// asynchronous withdrawal plus the estimate's error: one ping round trip
+/// (at most 3 s, always early) plus a step of the wall clock until the next
+/// ping corrects it (at most 5 s).
 pub const STREAM_ID_REUSE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Maximum length of payload to include in a Bind Request.

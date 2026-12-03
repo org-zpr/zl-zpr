@@ -118,7 +118,8 @@ pub fn sweep_expired_visas_if_due(asm: &Assembly) {
         }
         *last = Some(std::time::Instant::now());
     }
-    sweep_expired_visas(asm, std::time::SystemTime::now());
+    // Expiries are on the visa service's clock (zl-zipline#281).
+    sweep_expired_visas(asm, asm.vs_clock.now());
 }
 
 /// Sweep the visas that have expired at `now` out of the visa table
