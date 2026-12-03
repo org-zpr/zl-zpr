@@ -2279,6 +2279,6 @@ mod version_tests {
             VERSION.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
             "VERSION is not '<ph version> (<suffix>)': {VERSION}"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.7.2");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.0");
     }
 }
