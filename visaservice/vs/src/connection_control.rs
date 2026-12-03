@@ -168,7 +168,7 @@ pub(crate) enum Expect<'a> {
 }
 
 /// The `zpr.session` an actor carries, if any.
-fn actor_session(actor: &Actor) -> Option<&str> {
+pub(crate) fn actor_session(actor: &Actor) -> Option<&str> {
     actor
         .get_attribute(key::SESSION)
         .and_then(|a| a.get_single_value().ok())
@@ -1370,14 +1370,15 @@ impl ConnectionControl {
         // refuses to commit over an actor that changed meanwhile -- so the
         // classification below still describes the actor that gets replaced.
         // A request with an OIDC blob (a login or renewal) marks the node as
-        // renewing with the load, until this returns or is cancelled, so a
+        // renewing under the caller's node session with the load, until this
+        // returns or is cancelled, so a
         // visa request's refresh of the node gives way meanwhile instead of
         // committing what this request's own OIDC admission changed, which the
         // recheck would then refuse it for (`PolicyMgr::self_renewals`). A
         // logout admits nothing, and never refuses on a changed actor. A
-        // node's OIDC renewals are serialized: while one is in progress,
-        // another is refused with a retry before its blobs are validated (and
-        // before a login's nonce is spent).
+        // node's OIDC renewals are serialized: while one is in progress under
+        // a session, another under it is refused with a retry before its blobs
+        // are validated (and before a login's nonce is spent).
         let (loaded, _renewal_marker) = {
             let load_guard = if zpr_addr == *connect_via {
                 Some(asm.policy_mgr.node_commit_lock.lock().await)
@@ -1385,7 +1386,8 @@ impl ConnectionControl {
                 None
             };
             let marker = if load_guard.is_some() && oidc_blob.is_some() {
-                let Some(marker) = asm.policy_mgr.self_renewals.try_begin(zpr_addr) else {
+                let session = caller_session.unwrap_or_default();
+                let Some(marker) = asm.policy_mgr.self_renewals.try_begin(zpr_addr, session) else {
                     info!(target: CC, "reauthorize of {zpr_addr} refused for now: another login or renewal of it is in progress");
                     return Err(policy_moved_error());
                 };
@@ -10596,6 +10598,62 @@ pub(crate) mod tests {
         assert!(
             matches!(api.code, ErrorCode::TemporarilyUnavailable),
             "the renewal is refused with a retry, got {api:?}"
+        );
+    }
+
+    /// zl-zipline#247 (local Codex review, P2): a renewal marks its node only
+    /// for the node session it was made under. After a reconnect (a new
+    /// session) while an earlier session's renewal is still preparing, the
+    /// node's attribute refresh does not give way to that renewal, which can
+    /// no longer commit, and the new session's renewal is not refused for it.
+    #[tokio::test]
+    async fn test_renewal_of_a_replaced_session_does_not_hold_the_node() {
+        let cn = "zode-247n.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let (old_renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+
+        // A reconnect stamps a new session on the node's actor.
+        const NEW_SESSION: &str = "a-newer-session";
+        let mut reconnected = stored_actor(&asm, addr).await;
+        reconnected
+            .add_attribute(Attribute::builder(key::SESSION).value(NEW_SESSION))
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&reconnected, &Default::default())
+            .await
+            .unwrap();
+
+        let _ts = crate::test_helpers::register_ts(&asm, &[("device.clearance", "secret")]);
+        let mut copy = stored_actor(&asm, addr).await;
+        let result = completes_promptly(crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut copy,
+            crate::actor_attributes::DuringRenewal::GiveWay,
+        ))
+        .await;
+        assert!(
+            matches!(result, Ok(true)),
+            "the refresh does not give way to the replaced session's renewal, got {result:?}"
+        );
+
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        completes_promptly(cc.reauthorize_actor(
+            asm.clone(),
+            addr,
+            blobs,
+            &addr,
+            Some(NEW_SESSION),
+        ))
+        .await
+        .expect("the new session's renewal is not refused for the old one");
+
+        resume.notify_one();
+        assert!(
+            completes_promptly(old_renewal).await.unwrap().is_err(),
+            "the replaced session's renewal does not commit"
         );
     }
 

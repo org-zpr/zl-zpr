@@ -1076,11 +1076,14 @@ attributes -- run by any visa request from the Zode -- would commit those
 claims and make the renewal's recheck refuse it, again on every retry. So a
 visa request's refresh of a node gives way to a login or renewal of the
 node's own actor in progress (a logout admits nothing):
-`PolicyMgr::self_renewals` marks the node from the request's load until it
-returns or is cancelled. At most one is marked per node: a node's overlapping
+`PolicyMgr::self_renewals` marks the node, under the node session the
+request was made from, from the request's load until it returns or is
+cancelled. At most one is marked per node session: a node's overlapping
 OIDC renewals are serialized, a second one refused with a retry before its
-blobs are validated. Such a refresh that
-finds the mark under the lock writes nothing and is `AttributesIndeterminate`
+blobs are validated. A renewal made under a session since replaced (a
+reconnect) can no longer commit, so it holds up neither the refresh nor the
+new session's renewals. A refresh that finds the node's current session
+marked under the lock writes nothing and is `AttributesIndeterminate`
 (that visa request is denied; the visa service does not retry it), as
 before #247, when the refresh waited for the renewal's lock and was then
 discarded. The reconciler's

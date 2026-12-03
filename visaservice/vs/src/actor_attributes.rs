@@ -171,8 +171,9 @@ pub(crate) enum DuringRenewal {
 /// `prepared_vinst` writes nothing and fails `AttributesIndeterminate` if an
 /// install landed since: its fetch asked the trusted services of the
 /// superseded policy (zl-zipline#247 audit). While a `reauthorize` of the
-/// node's own actor is in progress (`PolicyMgr::self_renewals`), a refresh with
-/// [DuringRenewal::GiveWay] does the same ([DuringRenewal]).
+/// node's own actor under its current session is in progress
+/// (`PolicyMgr::self_renewals`), a refresh with [DuringRenewal::GiveWay] does
+/// the same ([DuringRenewal]).
 pub(crate) async fn commit_refresh(
     asm: &Assembly,
     read_before: &Actor,
@@ -195,18 +196,21 @@ pub(crate) async fn commit_refresh(
             "attribute refresh of node {zpr_addr} was fetched under a superseded policy"
         )));
     }
+    let Some(mut stored) = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await? else {
+        return Ok(false);
+    };
     if node_commit.is_some()
         && during_renewal == DuringRenewal::GiveWay
-        && asm.policy_mgr.self_renewals.in_progress(&zpr_addr)
+        && asm.policy_mgr.self_renewals.in_progress(
+            zpr_addr,
+            crate::connection_control::actor_session(&stored).unwrap_or_default(),
+        )
     {
         debug!(target: VREQ, "not committing attribute refresh for node {zpr_addr}: its re-authorization is in progress");
         return Err(ServiceError::AttributesIndeterminate(format!(
             "attribute refresh of node {zpr_addr} gave way to its re-authorization in progress"
         )));
     }
-    let Some(mut stored) = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await? else {
-        return Ok(false);
-    };
     if !same_actor(read_before, &stored) {
         debug!(target: VREQ, "not committing attribute refresh for {zpr_addr}: the address now holds a different actor");
         return Ok(false);
