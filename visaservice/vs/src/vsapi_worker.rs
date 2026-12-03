@@ -1035,7 +1035,7 @@ const CORE_VISA_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// reconnect), so issue the node its own VSAPI pair ([crate::core_visas::issue_vsapi_visas]).
 ///
 /// The relay, the node the visa service docks on, gets none: its session runs over `lo`
-/// ([crate::core_visas::hosts_visa_service], zl-zipline#279). `authenticate` records that
+/// ([crate::visa_bootstrap::is_relay], zl-zipline#279). `authenticate` records that
 /// docking node before it calls this, so the relay's first session is recognised too.
 ///
 /// The first try runs inline. On a first join it usually fails: the joiner has not yet
@@ -1049,7 +1049,7 @@ pub(crate) async fn start_session_core_visas(asm: &Arc<Assembly>, node_actor: &A
     let Some(node) = node_actor.get_zpr_addr().copied() else {
         return; // every authenticated node has one; nothing to issue for without it
     };
-    if crate::core_visas::hosts_visa_service(asm, &node) {
+    if crate::visa_bootstrap::is_relay(asm, &node) {
         info!(target: API, "node {node} hosts the visa service: its VS-API session runs over lo, so no VSAPI visas (J5a)");
         return;
     }

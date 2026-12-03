@@ -7,7 +7,7 @@
 //! **Not the relay** (zl-zipline#279). The node the visa service docks on hosts it: its
 //! VS-API session and the visa service's VSS connection to it run over `lo` and never reach
 //! its dataplane. So it gets no core visas at all: no J5a, no J5b, no J9
-//! ([hosts_visa_service]).
+//! ([crate::visa_bootstrap::is_relay]).
 //!
 //! **Visas are immutable** (core tenet). Everything here issues *new* visas. A granted visa
 //! is never edited. A live stream moves onto a new visa for the same five-tuple by
@@ -76,16 +76,6 @@ fn vss_five_tuple(
     vss_port: u16,
 ) -> Result<VsapiFiveTuple, ServiceError> {
     make_fivetuple_tcp(asm.config.get_vs_addr(), *node, 0, vss_port)
-}
-
-/// Whether `node` is the node the visa service docks on: the relay, which hosts it
-/// (`vs.zpr` is on the relay's TUN). That node's VS-API session and the visa service's VSS
-/// connection to it both run over `lo` and never reach its dataplane, so a core visa for it
-/// would match no packet. It gets none: no J5a, no J5b, no J9 (zl-zipline#279).
-pub(crate) fn hosts_visa_service(asm: &Assembly, node: &IpAddr) -> bool {
-    asm.actor_mgr
-        .get_docking_node_for_adapter(&asm.config.get_vs_addr())
-        == Some(*node)
 }
 
 /// Serializes core-visa issuance, so the session check and the mint run as one step: a call
@@ -247,7 +237,7 @@ pub(crate) async fn renew_core_visas(
 /// The core visas of `node` due for renewal at `now` (see [renew_core_visas]): for each of
 /// the VSAPI pair and the VSS visa on `vss_port`, the five-tuple and the ID of its newest
 /// visa still grantable to the node, if that one has reached [RENEW_AT]. Empty for a node
-/// with no VS-API session, and for the relay ([hosts_visa_service]): it gets no core visas,
+/// with no VS-API session, and for the relay ([crate::visa_bootstrap::is_relay]): it gets no core visas,
 /// so any it still holds (a store from before zl-zipline#279) are left to expire.
 async fn due_renewals(
     asm: &Assembly,
@@ -255,7 +245,7 @@ async fn due_renewals(
     vss_port: u16,
     now: SystemTime,
 ) -> Result<Vec<(VsapiFiveTuple, u64)>, ServiceError> {
-    if hosts_visa_service(asm, node) {
+    if crate::visa_bootstrap::is_relay(asm, node) {
         debug!(target: VISA, "node {node} hosts the visa service: no core-visa renewal");
         return Ok(Vec::new());
     }
@@ -803,8 +793,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_session_start_mints_no_vsapi_visas_for_the_relay() {
         let (asm, relay, zode) = build_net().await;
-        assert!(hosts_visa_service(&asm, &relay));
-        assert!(!hosts_visa_service(&asm, &zode));
+        assert!(crate::visa_bootstrap::is_relay(&asm, &relay));
+        assert!(!crate::visa_bootstrap::is_relay(&asm, &zode));
         tokio::task::LocalSet::new()
             .run_until(async {
                 for node in [relay, zode] {

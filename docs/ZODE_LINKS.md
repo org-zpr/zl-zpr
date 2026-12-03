@@ -772,7 +772,7 @@ one TUN. `vs.zpr` has no adapter of its own.
   itself at startup. With no adapter, the first node to authenticate becomes
   the node the `vs.zpr` actor docks on (VISA_SERVICE.md), and that is always
   the relay. That node is the one it issues no core visas
-  (`core_visas::hosts_visa_service`).
+  (`visa_bootstrap::is_relay`).
 
 ## Left to the builder
 
@@ -1460,7 +1460,7 @@ merge set C, which merges together with this document.
 | J11 rebind at the ingress (`rebind_stream`, counted `RebindFailed`), started by `visa_mgmt.rs::insert_visa`; the in-place PFT swap | `core/adapter/ph/src/mgmt/node.rs`, `forwarding_tables.rs` |
 | `requestBootstrapVisas`: the handler, the rule (`request_bootstrap_visas`), the rejoin teardown (`end_previous_join`), the sweep recheck (`bootstrap_visa_authorized`) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/visa_bootstrap.rs` |
 | The bootstrap mint (`mint_bootstrap_visa`), ingress-last delivery (`deliverable_visas_for_node`), the by-ID fetch (`visas_for_node_by_ids`), no keys on node-to-VS flows (`session_key_for`, `is_node_vs_flow`), a rejoin's re-push (`forget_installs_on_node`) | `visaservice/vs/src/visa_mgr.rs` |
-| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`hosts_visa_service`, #279); the issuance lock and its lock order (`lock_issuance`); a join's core-visa revocation (`revoke_previous_join`) | `visaservice/vs/src/core_visas.rs` |
+| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); the issuance lock and its lock order (`lock_issuance`); a join's core-visa revocation (`revoke_previous_join`) | `visaservice/vs/src/core_visas.rs` |
 | The policy pass's pushes (`push_policy_to_nodes`) and the cut-off rule (`nodes_cut_off`); stopping a VSS worker without waiting (`ConnectionControl::stop_vss_worker`) | `visaservice/vs/src/event_mgr.rs`, `vs/src/connection_control.rs` |
 | Topology without visas (`topology_links`) | `visaservice/vs/src/vss_worker.rs` |
 

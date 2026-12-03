@@ -705,7 +705,9 @@ mod tests {
     /// `invalidOperation` is followed by a `reset`, and the node then holds
     /// no visa from before but those for its VS-API flows (hosted review;
     /// `test_a_reset_keeps_only_the_vs_api_visas` in `visa_table.rs` covers
-    /// the ones it keeps). This node is a relay, which holds none.
+    /// the ones it keeps). This node is a relay: losing its session and
+    /// reconnecting grants it no VS-API visas of its own, IDs 1 and 2
+    /// (zl-zipline#279).
     #[tokio::test]
     async fn test_a_refused_reconnect_connects_as_reset() {
         for code in [
@@ -747,6 +749,10 @@ mod tests {
                     assert_eq!(state.borrow().connects, vec![false, true, false]);
                     let visa_table = asm.visa_table.read().unwrap();
                     assert!(!visa_table.contains(5000), "the reset dropped the old visa");
+                    assert!(
+                        !visa_table.contains(1) && !visa_table.contains(2),
+                        "the relay granted itself no VS-API visas on reconnect"
+                    );
                 })
                 .await;
         }

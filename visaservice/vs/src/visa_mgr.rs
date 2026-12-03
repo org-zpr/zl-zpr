@@ -281,7 +281,7 @@ impl VisaMgr {
     /// [crate::core_visas::issue_vss_visa]).
     ///
     /// The relay, the node the visa service docks on, gets an empty reply: the visa service
-    /// reaches its VSS over `lo` ([crate::core_visas::hosts_visa_service], zl-zipline#279).
+    /// reaches its VSS over `lo` ([crate::visa_bootstrap::is_relay], zl-zipline#279).
     ///
     /// That copy has to ride in the reply: it is what lets the visa service open the VSS
     /// connection, so it cannot be pushed over it. Everything else pending for the node --
@@ -294,7 +294,7 @@ impl VisaMgr {
         vss_addr: &SocketAddr,
         session: Option<&str>,
     ) -> Result<Vec<Visa>, ServiceError> {
-        if crate::core_visas::hosts_visa_service(&asm, node_addr) {
+        if crate::visa_bootstrap::is_relay(&asm, node_addr) {
             info!(target: VISA, "node {node_addr} hosts the visa service: its VSS is reached over lo, so no VSS visa (J5b)");
             return Ok(Vec::new());
         }
