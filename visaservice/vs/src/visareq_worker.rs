@@ -37,7 +37,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, warn};
 use zpr::vsapi_types::{DenyCode, PacketDesc, Visa};
 
-use crate::actor_attributes::refresh_and_persist_actor;
+use crate::actor_attributes::{DuringRenewal, refresh_and_persist_actor};
 use crate::assembly::Assembly;
 use crate::counters::CounterType;
 use crate::deny_log::deny_code_name;
@@ -286,11 +286,12 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     }
 
     // If necessary, refresh any expired or about-to-expire attributes
-    if let Err(e) = refresh_and_persist_actor(&asm, &mut source_actor).await {
+    if let Err(e) = refresh_and_persist_actor(&asm, &mut source_actor, DuringRenewal::GiveWay).await
+    {
         error!(target: VREQ, "failed to update source actor after refreshing attributes: {}", e);
         return Ok(VisaDecision::Deny(DenyCode::NoReason));
     }
-    if let Err(e) = refresh_and_persist_actor(&asm, &mut dest_actor).await {
+    if let Err(e) = refresh_and_persist_actor(&asm, &mut dest_actor, DuringRenewal::GiveWay).await {
         error!(target: VREQ, "failed to update dest actor after refreshing attributes: {}", e);
         return Ok(VisaDecision::Deny(DenyCode::NoReason));
     }

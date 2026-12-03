@@ -236,7 +236,7 @@ actor (the `reauthorize` target is the calling node's address):
   | node `authenticate` persist (a `Reset` connect's teardown of the old node state runs only after the recheck, in the same locked commit) | — (it writes the new session) | refused, `temporarilyUnavailable`; the node authenticates again, its old state untouched |
   | `open` (session resume) | load and write both under the lock | — (no re-authorization) |
   | `getLoginNonce` mint | the handle's | — |
-  | attribute refresh of a node | the copy's (and its identity token) | discarded, `AttributesIndeterminate` (denied, retried); also while the node's own `reauthorize` is in progress |
+  | attribute refresh of a node | the copy's (and its identity token) | discarded, `AttributesIndeterminate` (denied, retried); a visa request's refresh also while the node's own `reauthorize` is in progress |
   | `disconnect` | the actor record is removed under the lock | — |
   | policy install | — | publication itself takes the lock |
 
@@ -1071,20 +1071,24 @@ The renewal's own OIDC validation admits the fresh token's claims to the
 provider's store and moves its revision, so a refresh of the node's
 attributes -- run by any visa request from the Zode -- would commit those
 claims and make the renewal's recheck refuse it, again on every retry. So a
-node's refresh gives way to a renewal of the node's own actor in progress:
-`PolicyMgr::self_renewals` marks the node from the renewal's load until it
-returns or is cancelled, and a refresh that finds the mark under the lock
-writes nothing and is `AttributesIndeterminate` (the visa request is denied
-and retried), as before #247, when the refresh waited for the renewal's lock
-and was then discarded. The full-actor recheck stays as the backstop.
+visa request's refresh of a node gives way to a renewal of the node's own
+actor in progress: `PolicyMgr::self_renewals` marks the node from the
+renewal's load until it returns or is cancelled, and such a refresh that
+finds the mark under the lock writes nothing and is `AttributesIndeterminate`
+(the visa request is denied and retried), as before #247, when the refresh
+waited for the renewal's lock and was then discarded. The reconciler's
+refreshes (the revocation sweep, the policy pass) do not give way: they wait
+for the lock like any commit, so a node's renewals can never defer them, and
+a renewal that then finds its actor changed is refused and retried. The
+full-actor recheck stays as the backstop.
 
 Rejected: a bounded wait in the install (its latency would still depend on
 the attribute service, up to the bound), and splitting the lock into a short
 commit lock and a per-actor guard held across the fetch (one more lock to
 keep in order with the topology lock, for what the unchanged-actor recheck
 already gives). The renewal mark is not that guard: it is not a lock, nothing
-waits on it, and policy publication never reads it; only a node's refresh
-consults it, and gives way.
+waits on it, policy publication and the reconciler never read it; only a
+visa request's refresh of the node consults it, and gives way.
 ([zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247))
 
 **Login and logout re-check every live visa.** Dropping the user namespace

@@ -429,8 +429,8 @@ fn is_temporarily_unavailable(err: &VSApiError) -> bool {
 }
 
 /// Why a silent renewal ([renew]) failed. `retry_in` is set when the visa
-/// service refused it as `temporarilyUnavailable`: the wait it asked for,
-/// at least [MIN_RENEWAL_SPACING] and at most [RENEWAL_RETRY_INTERVAL].
+/// service refused it as `temporarilyUnavailable`: the wait it asked for
+/// (vs.capnp `retryIn`), at least [MIN_RENEWAL_SPACING].
 #[derive(Debug)]
 struct RenewFailure {
     reason: AuthFailureReason,
@@ -452,10 +452,9 @@ impl From<VSApiError> for RenewFailure {
     /// `temporarilyUnavailable`.
     fn from(err: VSApiError) -> Self {
         let retry_in = match &err {
-            VSApiError::CodedError(e) if e.code == ErrorCode::TemporarilyUnavailable => Some(
-                Duration::from_secs(u64::from(e.retry_in))
-                    .clamp(MIN_RENEWAL_SPACING, RENEWAL_RETRY_INTERVAL),
-            ),
+            VSApiError::CodedError(e) if e.code == ErrorCode::TemporarilyUnavailable => {
+                Some(Duration::from_secs(u64::from(e.retry_in)).max(MIN_RENEWAL_SPACING))
+            }
             _ => None,
         };
         RenewFailure {
@@ -698,11 +697,14 @@ async fn logout_locked(asm: &Arc<Assembly>) -> Result<(), AuthFailureReason> {
 /// expiry forward. `Ok` without sending anything if that login has ended.
 ///
 /// Overlapping renewals share one: a renewal returns `Ok` at once if the
-/// login or another renewal was submitted after it was asked for. A
-/// renewal is also spaced at least [MIN_RENEWAL_SPACING] from the last
-/// login or renewal.
-async fn renew(asm: &Arc<Assembly>, generation: u64) -> Result<(), RenewFailure> {
-    let asked = SystemTime::now();
+/// login or another renewal was submitted after it was `asked` for (a retry
+/// passes the time of the original request). A renewal is also spaced at
+/// least [MIN_RENEWAL_SPACING] from the last login or renewal.
+async fn renew(
+    asm: &Arc<Assembly>,
+    generation: u64,
+    asked: SystemTime,
+) -> Result<(), RenewFailure> {
     let _renewing = asm.zode_login.renew_lock.lock().await;
     let last = asm.zode_login.last_user_reauth();
     if last.is_some_and(|submitted| submitted >= asked) {
@@ -797,7 +799,7 @@ async fn renewal_loop(asm: &Arc<Assembly>, generation: u64) {
             }
             continue;
         }
-        match renew(asm, generation).await {
+        match renew(asm, generation, SystemTime::now()).await {
             Ok(()) => next_attempt = None,
             Err(RenewFailure { reason, .. }) => {
                 warn!(target: RPC, "Zode login: silent renewal failed: {reason:?}; retrying until the login expires");
@@ -888,9 +890,12 @@ pub fn answer_policy_reauth(asm: &Arc<Assembly>) -> bool {
     };
     let asm = asm.clone();
     tokio::task::spawn_local(async move {
+        // Retries keep the time of the request, so a renewal that lands
+        // elsewhere meanwhile (the timer, another policy request) answers it.
+        let asked = SystemTime::now();
         let mut retries = 0;
         let outcome = loop {
-            match renew(&asm, generation).await {
+            match renew(&asm, generation, asked).await {
                 Err(RenewFailure {
                     retry_in: Some(wait),
                     ..
@@ -1516,6 +1521,46 @@ pub(crate) mod tests {
                 );
                 assert_eq!(reauth_shapes(&fake)[2], with_user("vs-nonce-1"));
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(fake.borrow().connects.len(), 1, "no re-authentication");
+                assert!(asm.zode_login.is_logged_in());
+            })
+            .await;
+    }
+
+    /// zl-zipline#247 (local Codex review): a retry of a refused policy
+    /// renewal is answered by a renewal that landed during its wait (here,
+    /// the timer's), so it sends nothing -- a redundant renewal that failed
+    /// would fall back to K2 and drop a login that renewed.
+    #[tokio::test]
+    async fn policy_reauth_retry_is_answered_by_a_renewal_meanwhile() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, fake) = zode(FakeVsState::default(), true).await;
+                let (agent, _seen) = ok_agent();
+                login(&asm, agent).await.expect("login");
+                {
+                    let mut st = fake.borrow_mut();
+                    st.reauth_errors
+                        .push_back(ErrorCode::TemporarilyUnavailable);
+                    st.reauth_errors.push_back(ErrorCode::AuthError);
+                }
+                let own: IpAddr = NODE_ADDR.parse().unwrap();
+
+                crate::vss_worker::process_request_authentication(&asm, &[own]);
+                assert!(
+                    eventually(Duration::from_secs(5), || fake.borrow().reauths.len() == 2).await,
+                    "the login and the refused renewal"
+                );
+                // A renewal lands while the policy renewal waits to retry.
+                let generation = asm.zode_login.current_generation().expect("logged in");
+                asm.zode_login.renewed(
+                    generation,
+                    SystemTime::now(),
+                    SystemTime::now() + Duration::from_secs(3600),
+                );
+
+                tokio::time::sleep(MIN_RENEWAL_SPACING * 3).await;
+                assert_eq!(fake.borrow().reauths.len(), 2, "the retry sends nothing");
                 assert_eq!(fake.borrow().connects.len(), 1, "no re-authentication");
                 assert!(asm.zode_login.is_logged_in());
             })

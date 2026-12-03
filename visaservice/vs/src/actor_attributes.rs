@@ -70,7 +70,9 @@ impl RefreshOutcome {
 /// then record the source revisions. Used by the request path and by the
 /// attribute-change reconciliation in `event_mgr`.
 ///
-/// Returns TRUE if the actor was changed and written back.
+/// Returns TRUE if the actor was changed and written back. `during_renewal` says
+/// whether a node's refresh gives way to a renewal of its own actor in progress
+/// ([commit_refresh]).
 ///
 /// ### Errors
 /// - `StoreError` if the write back fails. No revision is recorded, so the next request
@@ -83,6 +85,7 @@ impl RefreshOutcome {
 pub(crate) async fn refresh_and_persist_actor(
     asm: &Assembly,
     actor: &mut Actor,
+    during_renewal: DuringRenewal,
 ) -> Result<bool, ServiceError> {
     let policy = asm.policy_mgr.get_current();
     // The actor as read, before the refresh: its trusted services are queried outside
@@ -93,7 +96,7 @@ pub(crate) async fn refresh_and_persist_actor(
     if outcome.changed {
         // The attributes moved, so the services they grant may have too: the commit
         // recomputes them under the policy current then.
-        if !commit_refresh(asm, &read_before, actor).await? {
+        if !commit_refresh(asm, &read_before, actor, during_renewal).await? {
             // The actor left while the refresh was in flight: nothing to write back,
             // and no revision to record against a departed actor.
             return Err(ServiceError::Internal(format!(
@@ -119,6 +122,23 @@ pub(crate) async fn refresh_and_persist_actor(
         )));
     }
     Ok(outcome.changed)
+}
+
+/// What a node's attribute refresh does while a `reauthorize` of the node's own
+/// actor is in progress (`PolicyMgr::self_renewals`, zl-zipline#247).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DuringRenewal {
+    /// Give way: write nothing and fail `AttributesIndeterminate`, so the visa
+    /// request is denied and retried and no source revision is recorded. A
+    /// visa request's refresh does this: the renewal's own OIDC admission
+    /// changes what it fetches, and committing that would make the renewal's
+    /// recheck refuse the renewal.
+    GiveWay,
+    /// Commit as usual. The reconciler's refreshes (the revocation sweep, the
+    /// policy pass) do this, so a node's renewals never defer them: they wait
+    /// for the node commit lock like any commit, and a renewal that then
+    /// finds its actor changed is refused and retried.
+    Commit,
 }
 
 /// Write a refreshed actor back under the topology operation lock
@@ -147,15 +167,13 @@ pub(crate) async fn refresh_and_persist_actor(
 /// `user.*` attribute of a pre-logout copy is never put back.
 ///
 /// While a `reauthorize` of the node's own actor is in progress
-/// (`PolicyMgr::self_renewals`), the refresh gives way: it writes nothing and
-/// fails `AttributesIndeterminate`, so the visa request is denied and retried
-/// and no source revision is recorded. Committing could store what the
-/// renewal's own OIDC admission changed, and the renewal's recheck would then
-/// refuse it (zl-zipline#247).
+/// (`PolicyMgr::self_renewals`), a refresh with [DuringRenewal::GiveWay] writes
+/// nothing and fails `AttributesIndeterminate` ([DuringRenewal]).
 pub(crate) async fn commit_refresh(
     asm: &Assembly,
     read_before: &Actor,
     refreshed: &mut Actor,
+    during_renewal: DuringRenewal,
 ) -> Result<bool, ServiceError> {
     let Some(zpr_addr) = refreshed.get_zpr_addr().copied() else {
         return Ok(false);
@@ -166,7 +184,10 @@ pub(crate) async fn commit_refresh(
     } else {
         None
     };
-    if node_commit.is_some() && asm.policy_mgr.self_renewals.in_progress(&zpr_addr) {
+    if node_commit.is_some()
+        && during_renewal == DuringRenewal::GiveWay
+        && asm.policy_mgr.self_renewals.in_progress(&zpr_addr)
+    {
         debug!(target: VREQ, "not committing attribute refresh for node {zpr_addr}: its re-authorization is in progress");
         return Err(ServiceError::AttributesIndeterminate(format!(
             "attribute refresh of node {zpr_addr} gave way to its re-authorization in progress"
@@ -511,14 +532,16 @@ pub(crate) async fn refresh_actors(
     // Sequential for now, join_all it if sweeps ever get slow.
     for zpr_addr in zpr_addrs {
         match asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
-            Ok(Some(mut actor)) => match refresh_and_persist_actor(asm, &mut actor).await {
-                Ok(true) => refreshed += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    warn!(target: VREQ, "attribute reconcile: failed to refresh actor {zpr_addr}: {e}");
-                    failed.insert(zpr_addr);
+            Ok(Some(mut actor)) => {
+                match refresh_and_persist_actor(asm, &mut actor, DuringRenewal::Commit).await {
+                    Ok(true) => refreshed += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(target: VREQ, "attribute reconcile: failed to refresh actor {zpr_addr}: {e}");
+                        failed.insert(zpr_addr);
+                    }
                 }
-            },
+            }
             Ok(None) => unresolved += 1,
             Err(e) => {
                 warn!(target: VREQ, "attribute reconcile: failed to load actor {zpr_addr}: {e}");
@@ -1524,7 +1547,7 @@ mod refresh_commit {
             .unwrap();
 
         assert!(
-            refresh_and_persist_actor(&asm, &mut read_before)
+            refresh_and_persist_actor(&asm, &mut read_before, DuringRenewal::Commit)
                 .await
                 .unwrap()
         );
@@ -1571,7 +1594,7 @@ mod refresh_commit {
             .unwrap();
 
         assert!(
-            !commit_refresh(&asm, &read_before, &mut refreshed)
+            !commit_refresh(&asm, &read_before, &mut refreshed, DuringRenewal::Commit)
                 .await
                 .unwrap()
         );
@@ -1625,7 +1648,7 @@ mod refresh_commit {
             .await
             .unwrap();
         assert!(
-            commit_refresh(&asm, &read_before, &mut refreshed)
+            commit_refresh(&asm, &read_before, &mut refreshed, DuringRenewal::Commit)
                 .await
                 .unwrap()
         );
@@ -1657,7 +1680,7 @@ mod refresh_commit {
             .unwrap();
         asm.actor_mgr.remove_actor_by_zpr_addr(&addr).await.unwrap();
 
-        let _ = refresh_and_persist_actor(&asm, &mut read_before).await;
+        let _ = refresh_and_persist_actor(&asm, &mut read_before, DuringRenewal::Commit).await;
 
         assert!(
             asm.actor_mgr

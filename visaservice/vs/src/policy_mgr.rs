@@ -156,13 +156,14 @@ impl CandidateState {
 }
 
 /// The nodes whose `reauthorize` of their own actor is in progress
-/// (zl-zipline#247), counted per node address. A node's attribute refresh
-/// reads it under [PolicyMgr::node_commit_lock] and gives way, writing
-/// nothing, while a renewal of that node prepares: otherwise the refresh
-/// could commit what the renewal's own OIDC admission changed, and the
+/// (zl-zipline#247), counted per node address. A visa request's refresh of a
+/// node's attributes reads it under [PolicyMgr::node_commit_lock] and gives
+/// way, writing nothing, while a renewal of that node prepares: otherwise the
+/// refresh could commit what the renewal's own OIDC admission changed, and the
 /// renewal's commit-time recheck would then find the actor changed and refuse
-/// it. It is a marker, not a lock: nothing waits on it, and policy
-/// publication never reads it.
+/// it. It is a marker, not a lock: nothing waits on it, policy publication
+/// never reads it, and the reconciler's refreshes ignore it
+/// (`actor_attributes::DuringRenewal`).
 #[derive(Default)]
 pub(crate) struct SelfRenewals {
     in_progress: std::sync::Mutex<HashMap<IpAddr, usize>>,
@@ -246,9 +247,9 @@ pub struct PolicyMgr {
     /// ponytail: one global lock; per-address locks if node commits become
     /// frequent (today: Zode logins/logouts, node authentications, refreshes).
     pub(crate) node_commit_lock: tokio::sync::Mutex<()>,
-    /// The nodes whose renewal of their own actor is in progress; a node's
-    /// attribute refresh gives way to it (zl-zipline#247). Never read by
-    /// policy publication.
+    /// The nodes whose renewal of their own actor is in progress; a visa
+    /// request's refresh of the node gives way to it (zl-zipline#247). Never
+    /// read by policy publication or the reconciler.
     pub(crate) self_renewals: SelfRenewals,
     /// The topology operation lock ([crate::topology_mgr::TopoOps]), bound once the
     /// Assembly exists. An install commits under it, so the current policy cannot

@@ -9818,7 +9818,13 @@ pub(crate) mod tests {
                     .value("engineering"),
             )
             .unwrap();
-        let result = crate::actor_attributes::commit_refresh(&asm, &stale, &mut refreshed).await;
+        let result = crate::actor_attributes::commit_refresh(
+            &asm,
+            &stale,
+            &mut refreshed,
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await;
         assert!(
             matches!(result, Ok(false)),
             "a stale refresh must not commit (the node was re-authorized), got {result:?}"
@@ -9843,9 +9849,14 @@ pub(crate) mod tests {
             .unwrap();
         let mut refreshed = current.clone();
         assert!(
-            crate::actor_attributes::commit_refresh(&asm, &current, &mut refreshed)
-                .await
-                .expect("a refresh of the current copy persists"),
+            crate::actor_attributes::commit_refresh(
+                &asm,
+                &current,
+                &mut refreshed,
+                crate::actor_attributes::DuringRenewal::Commit
+            )
+            .await
+            .expect("a refresh of the current copy persists"),
             "the current copy commits"
         );
     }
@@ -10440,7 +10451,9 @@ pub(crate) mod tests {
         let before = stored_actor(&asm, addr).await;
         let mut copy = before.clone();
         let result = completes_promptly(crate::actor_attributes::refresh_and_persist_actor(
-            &asm, &mut copy,
+            &asm,
+            &mut copy,
+            crate::actor_attributes::DuringRenewal::GiveWay,
         ))
         .await;
         assert!(
@@ -10456,6 +10469,39 @@ pub(crate) mod tests {
         resume.notify_one();
         let renewed = renewal.await.unwrap().expect("the renewal commits");
         assert!(has_user_attrs(&renewed));
+    }
+
+    /// zl-zipline#247: only a visa request's refresh gives way to a renewal in
+    /// progress. The reconciler's refreshes (the revocation sweep, the policy
+    /// pass) commit regardless, so a node's renewals never defer them; the
+    /// renewal then finds the actor changed and is refused with a retry.
+    #[tokio::test]
+    async fn test_reconciler_refresh_does_not_give_way_to_a_renewal() {
+        let cn = "zode-247i.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+
+        let mut copy = stored_actor(&asm, addr).await;
+        let result = completes_promptly(crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut copy,
+            crate::actor_attributes::DuringRenewal::Commit,
+        ))
+        .await;
+        assert!(
+            matches!(result, Ok(true)),
+            "the reconciler's refresh commits, got {result:?}"
+        );
+
+        resume.notify_one();
+        let api = api_err(renewal.await.unwrap());
+        assert!(
+            matches!(api.code, ErrorCode::TemporarilyUnavailable),
+            "the renewal is refused with a retry, got {api:?}"
+        );
     }
 
     /// zl-zipline#247: the renewal-in-progress marker clears when the renewal
@@ -10474,7 +10520,12 @@ pub(crate) mod tests {
         // The cancelled renewal's OIDC admission changed what the refresh
         // fetches, so with no renewal in progress the refresh commits.
         let mut copy = stored_actor(&asm, addr).await;
-        let result = crate::actor_attributes::refresh_and_persist_actor(&asm, &mut copy).await;
+        let result = crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut copy,
+            crate::actor_attributes::DuringRenewal::GiveWay,
+        )
+        .await;
         assert!(
             matches!(result, Ok(true)),
             "the refresh commits once the renewal is gone, got {result:?}"
@@ -10644,9 +10695,13 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        crate::actor_attributes::refresh_and_persist_actor(&asm, &mut stored)
-            .await
-            .expect("a healthy refresh records the source revision");
+        crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut stored,
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await
+        .expect("a healthy refresh records the source revision");
 
         ts.fail.store(true, Ordering::SeqCst);
         let current = asm.policy_mgr.get_current_snapshot();
@@ -10666,7 +10721,12 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let result = crate::actor_attributes::refresh_and_persist_actor(&asm, &mut after).await;
+        let result = crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut after,
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await;
         assert!(
             matches!(result, Err(ServiceError::AttributesIndeterminate(_))),
             "with the source still down the next request must be indeterminate, got {result:?}"
@@ -10702,9 +10762,14 @@ pub(crate) mod tests {
             .unwrap();
         let mut refreshed = copy.clone();
         assert!(
-            crate::actor_attributes::commit_refresh(&asm, &copy, &mut refreshed)
-                .await
-                .expect("a reconnect is merged into")
+            crate::actor_attributes::commit_refresh(
+                &asm,
+                &copy,
+                &mut refreshed,
+                crate::actor_attributes::DuringRenewal::Commit
+            )
+            .await
+            .expect("a reconnect is merged into")
         );
         let session = |a: &Actor| {
             a.get_attribute(key::SESSION)
@@ -10737,7 +10802,13 @@ pub(crate) mod tests {
         .await
         .expect("a device-only renewal");
         let mut refreshed = ss.clone();
-        let result = crate::actor_attributes::commit_refresh(&asm, &ss, &mut refreshed).await;
+        let result = crate::actor_attributes::commit_refresh(
+            &asm,
+            &ss,
+            &mut refreshed,
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await;
         assert!(
             matches!(result, Ok(false)),
             "a refresh read before a re-authorization must not commit, got {result:?}"
@@ -10760,9 +10831,13 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        crate::actor_attributes::refresh_and_persist_actor(&asm, &mut stored)
-            .await
-            .expect("a healthy refresh records the source revision");
+        crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut stored,
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await
+        .expect("a healthy refresh records the source revision");
         // An in-flight refresh pass captures its generation now ...
         let captured = asm.ts_mgr.invalidation_generation(&addr, "hr");
 
@@ -10885,7 +10960,10 @@ pub(crate) mod tests {
                     .await
             }
         });
-        parked.notified().await; // written, still under the node commit lock
+        // Written, still under the node commit lock.
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the renewal must reach its write");
         race_gate::disarm(&addr);
         crate::db::BootstrapDenylist::new(asm.state_db.clone())
             .add(cn)
@@ -10941,7 +11019,13 @@ pub(crate) mod tests {
             let asm = asm.clone();
             async move {
                 let mut refreshed = copy.clone();
-                crate::actor_attributes::commit_refresh(&asm, &copy, &mut refreshed).await
+                crate::actor_attributes::commit_refresh(
+                    &asm,
+                    &copy,
+                    &mut refreshed,
+                    crate::actor_attributes::DuringRenewal::Commit,
+                )
+                .await
             }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
