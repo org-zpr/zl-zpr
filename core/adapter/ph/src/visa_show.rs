@@ -62,16 +62,22 @@ pub(crate) enum FlowStatus {
     Current,
     /// Neither: the lookup does not answer it (its successor was revoked,
     /// or it is the newest visa and its predecessor still holds the place),
-    /// or it is forward-only and has no flow.
+    /// it has expired, or it is forward-only and has no flow.
     NotCurrent,
 }
 
 impl FlowStatus {
-    /// The status of the held visa `visa_id` in `table`.
-    pub(crate) fn of(table: &VisaTable, visa_id: VisaId) -> Self {
+    /// The status at `now`, on the visa service's clock, of the held visa
+    /// `visa_id` in `table`. An expired visa is never current: the lookup
+    /// may still hold it until the expiry sweep, but new traffic no longer
+    /// matches it.
+    pub(crate) fn of(table: &VisaTable, visa_id: VisaId, now: SystemTime) -> Self {
+        let expired = table
+            .get(visa_id)
+            .is_none_or(|visa| visa.has_expired_at(now));
         match table.successor_of(visa_id) {
             Some(successor) => FlowStatus::SupersededBy(successor),
-            None if table.is_current(visa_id) => FlowStatus::Current,
+            None if table.is_current(visa_id) && !expired => FlowStatus::Current,
             None => FlowStatus::NotCurrent,
         }
     }
@@ -222,7 +228,8 @@ fn visa_type_text(visa_type: &VisaType) -> &'static str {
 
 /// The flow a visa admits, from its dock PEP: `tcp|udp src -> dst`, each
 /// end `addr:port` with `*` for a wildcard port, and `(server)` or
-/// `(client)` when the PEP names the destination's endpoint role; `icmp src
+/// `(client)` after the source when the PEP names its endpoint role (the
+/// visa service grants `Client` for client-to-server traffic); `icmp src
 /// -> dst type T code C`; `-` for a forward-only visa, which has no flow.
 fn flow_text(dock: Option<&DockPep>) -> String {
     let Some(dock) = dock else {
@@ -246,7 +253,7 @@ fn tcp_udp_flow_text(protocol: &str, dock: &DockPep, pep: &TcpUdpPep) -> String 
         EndpointT::Client => " (client)",
     };
     format!(
-        "{protocol} {} -> {}{endpoint}",
+        "{protocol} {}{endpoint} -> {}",
         socket_text(dock.source_addr, pep.source_port),
         socket_text(dock.dest_addr, pep.dest_port)
     )
@@ -484,7 +491,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// UDP, IPv4, the endpoint role, and both ports set.
+    /// UDP, IPv4, the endpoint role, and both ports set. The role is the
+    /// source's: the visa service grants `Client` for client-to-server
+    /// traffic and `Server` for its replies (`ep_from_dir`).
     #[test]
     fn flow_endpoint_role_and_ipv4() {
         let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -497,7 +506,7 @@ pub(crate) mod tests {
             never_expires(),
         );
         assert!(
-            line(&server).contains("udp 10.0.0.1:5000 -> 10.0.0.2:53 (server)"),
+            line(&server).contains("udp 10.0.0.1:5000 (server) -> 10.0.0.2:53"),
             "{}",
             line(&server)
         );
@@ -510,7 +519,7 @@ pub(crate) mod tests {
             never_expires(),
         );
         assert!(
-            line(&client).contains("tcp [fd5a:5052::2]:443 -> [fd5a:5052::3]:* (client)"),
+            line(&client).contains("tcp [fd5a:5052::2]:443 (client) -> [fd5a:5052::3]:*"),
             "{}",
             line(&client)
         );
@@ -613,14 +622,38 @@ pub(crate) mod tests {
         };
         let mut table = VisaTable::new();
         table.insert_visa(tcp(7200).visa().clone()).unwrap();
-        assert_eq!(FlowStatus::of(&table, 7200), FlowStatus::Current);
+        assert_eq!(FlowStatus::of(&table, 7200, now()), FlowStatus::Current);
         table.insert_visa(tcp(7201).visa().clone()).unwrap();
-        assert_eq!(FlowStatus::of(&table, 7200), FlowStatus::SupersededBy(7201));
-        assert_eq!(FlowStatus::of(&table, 7201), FlowStatus::Current);
+        assert_eq!(
+            FlowStatus::of(&table, 7200, now()),
+            FlowStatus::SupersededBy(7201)
+        );
+        assert_eq!(FlowStatus::of(&table, 7201, now()), FlowStatus::Current);
         table
             .revoke(&crate::peer_table::PeerTable::new(), 7201)
             .unwrap();
-        assert_eq!(FlowStatus::of(&table, 7200), FlowStatus::NotCurrent);
+        assert_eq!(FlowStatus::of(&table, 7200, now()), FlowStatus::NotCurrent);
+    }
+
+    /// An expired visa the sweep has not removed yet is still in the
+    /// lookup, but new traffic does not match it (`match_traffic` ejects
+    /// it), so it is not current.
+    #[test]
+    fn flow_status_of_an_expired_visa_is_not_current() {
+        let visa = port_visa(
+            7300,
+            DockPepType::TCP,
+            (zb(), 0),
+            (zc(), 80),
+            EndpointT::Any,
+            now(),
+        );
+        let mut table = VisaTable::new();
+        table.insert_visa(visa.visa().clone()).unwrap();
+        assert!(table.is_current(7300));
+        let before = now() - Duration::from_secs(1);
+        assert_eq!(FlowStatus::of(&table, 7300, before), FlowStatus::Current);
+        assert_eq!(FlowStatus::of(&table, 7300, now()), FlowStatus::NotCurrent);
     }
 
     /// The detail of a transit visa with a previous hop, constraints and

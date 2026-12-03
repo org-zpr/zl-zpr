@@ -679,13 +679,16 @@ impl svc::Server for AdminServiceImpl {
     ) -> Result<(), capnp::Error> {
         debug!(target: RPC, "Show visa procedure initiated");
         let id = params.get()?.get_id();
+        // One sample of the visa service's clock, for the visa's status and
+        // its time left alike.
+        let now = self.asm.vs_clock.now();
         let held = {
             let table = self.asm.visa_table.read().unwrap();
             table.get(id).map(|visa| {
                 (
                     visa.clone(),
                     table.bindings(id).to_vec(),
-                    visa_show::FlowStatus::of(&table, id),
+                    visa_show::FlowStatus::of(&table, id, now),
                 )
             })
         };
@@ -702,7 +705,7 @@ impl svc::Server for AdminServiceImpl {
                     role,
                     &bindings,
                     status,
-                    self.asm.vs_clock.now(),
+                    now,
                     self.asm.vs_clock.offset_ms(),
                     |link| self.asm.formatted_link_id(link).to_string(),
                 )
