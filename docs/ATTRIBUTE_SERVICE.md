@@ -604,6 +604,9 @@ these version floors:
   ([#79](https://github.com/org-zpr/zl-zipline/issues/79)).
 - Reference server `zpr-attr-server`, staged by `make release`
   ([#80](https://github.com/org-zpr/zl-zipline/issues/80)).
+  It serves HTTP/1.1 only, drops a connection that has not finished its TLS
+  handshake within 10 s or sent a request's headers within 30 s, and has no
+  connection cap ([#267](https://github.com/org-zpr/zl-zipline/issues/267)).
 - Netns end-to-end test `core/integration-test/attr-query-test.sh`
   ([#81](https://github.com/org-zpr/zl-zipline/issues/81)).
 

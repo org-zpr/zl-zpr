@@ -20,7 +20,7 @@ use axum::{
 };
 
 use hyper::body::Incoming;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tower_service::Service;
 
 use zpr::policy_types::{NetAddr, NetworkHost, PolicyBundle, Scope};
@@ -30,8 +30,9 @@ use libeval::attribute::{Attribute, ROLE_NODE, key};
 use rustls::ServerConfig;
 use rustls::pki_types::PrivateKeyDer;
 use serde::Deserialize;
-use std::time::SystemTime;
-use tokio::net::TcpListener;
+use std::time::{Duration, SystemTime};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
@@ -41,6 +42,9 @@ use crate::assembly::Assembly;
 use crate::counters::CounterType;
 use crate::db::{Obligation, Role};
 use crate::error::ServiceError;
+use crate::listeners::{
+    ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
+};
 use crate::logging::targets::ADMIN;
 use crate::policy_mgr::DEFAULT_POLICY_ID;
 use crate::visa_mgr::VisaMgr;
@@ -88,24 +92,26 @@ struct ProtocolDetails {
     dest_port: Option<u16>,
 }
 
-/// Blocking start of the admin server on `listener`, which the caller has
-/// already bound and put into the listening state (zl-zipline#266: `main`
-/// binds it at startup so a bad `vs_addr` stops the process at once).
-/// TODO: Do I need a handle or something to stop this cleanly?
+/// Run the admin server on `listener`, which the caller has already bound
+/// and put into the listening state (zl-zipline#266: `main` binds it at
+/// startup so a bad `vs_addr` stops the process at once). Returns only when
+/// the listener breaks, with the error, so that `main` can stop the service.
+/// Panics if the TLS key or certificate cannot be loaded.
 pub async fn start_admin_server(
     key_file: &Path,
     cert_file: &Path,
     listener: TcpListener,
     asm: &Arc<Assembly>,
-) {
+) -> Result<(), ListenerError> {
     debug!(target: ADMIN, "admin service starting");
     let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
     serve(
         rustls_tls_acceptor(key_file, cert_file),
         listener,
         shared_state,
+        AdminLimits::default(),
     )
-    .await;
+    .await
 }
 
 impl AdminState {
@@ -224,9 +230,53 @@ fn admin_app(state: SharedState) -> Router {
         .with_state(state.clone())
 }
 
+/// How long the admin server waits for a request's headers: the first
+/// request after the TLS handshake, and every later one on a kept-alive
+/// connection (zl-zipline#267). 30 s is hyper's default, set explicitly so
+/// the code says what bounds a connection.
+const ADMIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many admin connections may be open at once (zl-zipline#267). The
+/// admin and VS-API listeners share the process's file descriptor limit;
+/// the cap keeps admin clients from using up the descriptors the VS-API
+/// needs. A handful of operators and tools use the admin API, so 64 leaves
+/// plenty of room.
+const ADMIN_MAX_CONNECTIONS: usize = 64;
+
+/// The bounds on admin connections. Production always uses the
+/// [Default]; tests pass short ones.
+struct AdminLimits {
+    /// Deadline for the TLS handshake.
+    handshake: Duration,
+    /// Deadline for each request's headers.
+    header_read: Duration,
+    /// Connections open at once; one more is closed at once.
+    max_connections: usize,
+}
+
+impl Default for AdminLimits {
+    /// The production limits.
+    fn default() -> Self {
+        AdminLimits {
+            handshake: TLS_HANDSHAKE_TIMEOUT,
+            header_read: ADMIN_HEADER_READ_TIMEOUT,
+            max_connections: ADMIN_MAX_CONNECTIONS,
+        }
+    }
+}
+
 /// Accept admin HTTPS connections on `listener` and serve each one in its own
-/// task. An accept error is logged and retried after a short pause.
-async fn serve(tls_acceptor: TlsAcceptor, listener: TcpListener, state: SharedState) {
+/// task, within `limits` (zl-zipline#267). Returns only when the accept loop
+/// stops on a broken listener ([accept_loop]).
+///
+/// A connection over `limits.max_connections` is closed at once rather than
+/// queued: a queued socket would still hold a file descriptor.
+async fn serve(
+    tls_acceptor: TlsAcceptor,
+    listener: TcpListener,
+    state: SharedState,
+    limits: AdminLimits,
+) -> Result<(), ListenerError> {
     let app = admin_app(state);
     match listener.local_addr() {
         Ok(listen) => info!(target: ADMIN, "admin https service listening on {listen} (TLS)"),
@@ -234,41 +284,73 @@ async fn serve(tls_acceptor: TlsAcceptor, listener: TcpListener, state: SharedSt
             info!(target: ADMIN, "admin https service listening (TLS); local address unknown: {e}")
         }
     }
+    let slots = Arc::new(Semaphore::new(limits.max_connections));
 
-    loop {
-        let tower_service = app.clone();
-        let tls_acceptor = tls_acceptor.clone();
-        let (cnx, addr) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                // Exponential backoff saved for later.
-                error!(target: ADMIN, "admin accept failed: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                continue;
-            }
+    accept_loop(listener, ListenerRole::Admin, |cnx, addr| {
+        // Dropping `cnx` here closes the connection.
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            warn!(
+                target: ADMIN,
+                "admin connection from {addr}: {} connections already open; closed",
+                limits.max_connections
+            );
+            return;
         };
-        tokio::spawn(async move {
-            let stream = match tls_acceptor.accept(cnx).await {
-                Ok(stream) => stream,
-                Err(e) => {
-                    error!(target: ADMIN, "error during TLS handshake from {addr}, Error {e}");
-                    return;
-                }
-            };
+        tokio::spawn(serve_admin_connection(
+            app.clone(),
+            tls_acceptor.clone(),
+            cnx,
+            addr,
+            limits.handshake,
+            limits.header_read,
+            slot,
+        ));
+    })
+    .await
+}
 
-            let stream = TokioIo::new(stream);
-            let hyper_service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                tower_service.clone().call(req)
-            });
-
-            let ret = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(stream, hyper_service)
-                .await;
-
-            if let Err(e) = ret {
-                warn!(target: ADMIN, "error serving admin connection from {addr}: {}", e);
-            }
-        });
+/// Serve one admin connection: the TLS handshake within `handshake`, then
+/// HTTP/1 with `header_read` as the deadline for each request's headers.
+/// `slot` is this connection's place under the connection cap; it is
+/// released when the connection ends.
+///
+/// HTTP/1 only, on purpose: hyper-util's `auto::Builder` first reads a few
+/// bytes to tell HTTP/1 from HTTP/2, and that read has no timeout, so a
+/// client that finishes the handshake and sends nothing would hold the
+/// connection for ever. No admin client speaks HTTP/2 (the TLS config
+/// advertises no ALPN `h2`) or needs an upgrade.
+///
+/// ponytail: a client that sends its headers and then dribbles a body, or
+/// never reads the response, keeps its slot. The cap bounds that to
+/// [ADMIN_MAX_CONNECTIONS] descriptors, so the VS-API is unaffected; only
+/// admin availability suffers, and only to clients that can reach the admin
+/// port. Upgrade path: a per-request deadline around the service call.
+async fn serve_admin_connection(
+    app: Router,
+    tls_acceptor: TlsAcceptor,
+    cnx: TcpStream,
+    addr: SocketAddr,
+    handshake: Duration,
+    header_read: Duration,
+    slot: OwnedSemaphorePermit,
+) {
+    let _slot = slot;
+    let Some(stream) =
+        accept_tls_within(&tls_acceptor, cnx, addr, handshake, ListenerRole::Admin).await
+    else {
+        return;
+    };
+    let hyper_service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        // Clone per request: Router::call needs &mut self.
+        app.clone().call(req)
+    });
+    let ret = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read)
+        .serve_connection(TokioIo::new(stream), hyper_service)
+        .await;
+    if let Err(e) = ret {
+        warn!(target: ADMIN, "error serving admin connection from {addr}: {e}");
     }
 }
 
@@ -4468,6 +4550,231 @@ mod tests {
             assert_eq!(response.status(), expected, "for {method} {path}");
         }
     }
+
+    /// zl-zipline#267: the admin listener's deadlines and connection cap,
+    /// tested on the real accept loop ([serve]) over TLS, with short limits.
+    mod listener_limits {
+        use super::*;
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::time::{Duration, Instant};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+
+        /// A deadline short enough to wait for in a test.
+        const SHORT: Duration = Duration::from_millis(300);
+        /// A deadline no test waits for.
+        const LONG: Duration = Duration::from_secs(60);
+        /// Upper bound on any wait in a test, so that a connection the
+        /// server never closes fails the test instead of hanging it.
+        const OUTER: Duration = Duration::from_secs(5);
+
+        /// An admin server running on 127.0.0.1 with a fresh self-signed
+        /// certificate, and what a test needs to talk to it.
+        struct TestServer {
+            addr: SocketAddr,
+            /// A raw TLS client that trusts the server's certificate.
+            connector: tokio_rustls::TlsConnector,
+            /// An HTTPS client that trusts the server's certificate.
+            client: reqwest::Client,
+            /// A read key for the `X-API-Key` header.
+            api_key: String,
+        }
+
+        impl TestServer {
+            /// `GET /admin/stats` with the read key.
+            async fn get_stats(&self) -> reqwest::Result<reqwest::Response> {
+                self.client
+                    .get(format!("https://{}/admin/stats", self.addr))
+                    .header("X-API-Key", &self.api_key)
+                    .send()
+                    .await
+            }
+        }
+
+        /// Start [serve] with `limits` on a fresh listener.
+        async fn start(limits: AdminLimits) -> TestServer {
+            let asm = Arc::new(new_assembly_for_tests(None).await);
+            let api_key = setup_test_api_r_key(&asm);
+
+            let ck = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+            let key =
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+            let cfg = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![ck.cert.der().clone()], key)
+                .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(cfg));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm)));
+            tokio::spawn(serve(acceptor, listener, state, limits));
+
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ck.cert.der().clone()).unwrap();
+            let client_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let client = reqwest::Client::builder()
+                .add_root_certificate(reqwest::Certificate::from_der(ck.cert.der()).unwrap())
+                // Straight to the loopback listener, whatever the environment's proxy.
+                .no_proxy()
+                .timeout(OUTER)
+                .build()
+                .unwrap();
+            TestServer {
+                addr,
+                connector: tokio_rustls::TlsConnector::from(Arc::new(client_cfg)),
+                client,
+                api_key,
+            }
+        }
+
+        /// Wait until the server closes `stream`: a read returns EOF or an
+        /// error (a reset, or a TLS stream cut without close_notify).
+        /// Panics if the server keeps the connection open past [OUTER], or
+        /// sends data.
+        async fn assert_closed_by_server<S: tokio::io::AsyncRead + Unpin>(mut stream: S) {
+            let mut buf = [0u8; 64];
+            let read = tokio::time::timeout(OUTER, stream.read(&mut buf))
+                .await
+                .expect("the server must close the connection, not keep it open");
+            assert!(
+                matches!(read, Ok(0) | Err(_)),
+                "expected EOF or an error on the closed connection, got {read:?}"
+            );
+        }
+
+        /// A client that connects and never starts the TLS handshake is
+        /// dropped at the handshake deadline.
+        #[tokio::test]
+        async fn silent_client_is_dropped_at_the_handshake_deadline() {
+            let server = start(AdminLimits {
+                handshake: SHORT,
+                header_read: LONG,
+                max_connections: 4,
+            })
+            .await;
+            // Started before the connect, so it is no later than the server's timer.
+            let started = Instant::now();
+            let silent = TcpStream::connect(server.addr).await.unwrap();
+            assert_closed_by_server(silent).await;
+            assert!(started.elapsed() >= SHORT, "closed before the deadline");
+        }
+
+        /// A client that completes the TLS handshake and then sends nothing
+        /// is dropped at the header-read deadline. This is the case that a
+        /// timer on hyper-util's `auto::Builder` does not cover: its
+        /// HTTP/1-or-2 version sniff reads with no timeout.
+        #[tokio::test]
+        async fn client_silent_after_tls_is_dropped_at_the_header_read_deadline() {
+            let server = start(AdminLimits {
+                handshake: LONG,
+                header_read: SHORT,
+                max_connections: 4,
+            })
+            .await;
+            // Started before the connect, so it is no later than the server's timer.
+            let started = Instant::now();
+            let tcp = TcpStream::connect(server.addr).await.unwrap();
+            let tls = server
+                .connector
+                .connect("127.0.0.1".try_into().unwrap(), tcp)
+                .await
+                .expect("the TLS handshake must succeed");
+            assert_closed_by_server(tls).await;
+            assert!(started.elapsed() >= SHORT, "closed before the deadline");
+        }
+
+        /// With every connection slot taken, a new connection is closed at
+        /// once (well before any deadline); once a slot frees up, a new
+        /// connection is served.
+        #[tokio::test]
+        async fn connection_over_the_cap_is_closed_at_once() {
+            let server = start(AdminLimits {
+                handshake: LONG,
+                header_read: LONG,
+                max_connections: 2,
+            })
+            .await;
+            // Two silent clients take both slots and keep them: the
+            // handshake deadline is LONG.
+            let held_1 = TcpStream::connect(server.addr).await.unwrap();
+            let _held_2 = TcpStream::connect(server.addr).await.unwrap();
+
+            // The third is closed within OUTER, far below LONG: not by a
+            // deadline but by the cap.
+            let third = TcpStream::connect(server.addr).await.unwrap();
+            assert_closed_by_server(third).await;
+
+            // Closing a held client frees its slot once the server sees the
+            // close; retry until then.
+            drop(held_1);
+            let give_up = Instant::now() + OUTER;
+            loop {
+                match server.get_stats().await {
+                    Ok(resp) => {
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        break;
+                    }
+                    Err(e) if Instant::now() < give_up => {
+                        debug!("slot not free yet: {e}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(e) => panic!("a freed slot must serve a new connection: {e}"),
+                }
+            }
+        }
+
+        /// A prompt client is served under short deadlines, twice on one
+        /// kept-alive connection; once that connection is idle, the
+        /// header-read deadline closes it.
+        #[tokio::test]
+        async fn prompt_client_is_served_under_the_deadlines() {
+            let server = start(AdminLimits {
+                handshake: SHORT,
+                header_read: SHORT,
+                max_connections: 1,
+            })
+            .await;
+            let tcp = TcpStream::connect(server.addr).await.unwrap();
+            let tls = server
+                .connector
+                .connect("127.0.0.1".try_into().unwrap(), tcp)
+                .await
+                .expect("a prompt TLS handshake must succeed");
+            // One explicit HTTP/1.1 client connection: both requests go over
+            // this TLS stream.
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            let conn = tokio::spawn(conn);
+
+            let mut idle_since = Instant::now();
+            for _ in 0..2 {
+                // Started before the request, so it is no later than the
+                // server's timer for the next request's headers.
+                idle_since = Instant::now();
+                let req = Request::get("/admin/stats")
+                    .header("host", "127.0.0.1")
+                    .header("X-API-Key", &server.api_key)
+                    .body(http_body_util::Empty::<bytes::Bytes>::new())
+                    .unwrap();
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .expect("a prompt request must be served");
+                assert_eq!(resp.status(), StatusCode::OK);
+                resp.into_body().collect().await.unwrap();
+            }
+
+            // The connection is now idle; the server closes it.
+            let _ = tokio::time::timeout(OUTER, conn)
+                .await
+                .expect("the server must close an idle kept-alive connection");
+            assert!(idle_since.elapsed() >= SHORT, "closed before the deadline");
+        }
+    }
 }
 
 /// End-to-end guard on the admin actor surface (zipline#33, A4 — final
@@ -4668,7 +4975,9 @@ mod e2e_actor_guard {
         let port = listener.local_addr().unwrap().port();
         let asm = asm.clone();
         let handle = tokio::spawn(async move {
-            start_admin_server(&key_path, &cert_path, listener, &asm).await;
+            start_admin_server(&key_path, &cert_path, listener, &asm)
+                .await
+                .expect("the test admin listener stopped");
         });
 
         let base = format!("https://127.0.0.1:{port}");

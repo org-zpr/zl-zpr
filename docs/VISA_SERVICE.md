@@ -812,6 +812,14 @@ DEBUG on target `vreq`, with the requesting node, the deny code and the flow.
 Note that unless you are on the same host, reaching the admin API requires
 **policy permission** like any other service on the ZPRnet.
 
+The admin listener speaks HTTP/1.1 only. A connection must finish its TLS
+handshake within 10 s (`TLS_HANDSHAKE_TIMEOUT`, shared with the VS-API) and
+send each request's headers within 30 s (`ADMIN_HEADER_READ_TIMEOUT`, which
+also bounds an idle kept-alive connection), or it is closed. At most 64
+admin connections are open at once (`ADMIN_MAX_CONNECTIONS`); one more is
+closed at once, not queued. An `accept` error that means the listener is
+broken stops the visa service, as on the VS-API.
+
 ### Building and testing
 
 ```bash
@@ -1851,6 +1859,33 @@ approach A):
   authentication expiry. A source that keeps vending a short expiry (a
   `zpr-attr/1` `expires_at`) is re-queried on every request in its last 45 s;
   there is no per-source back-off or coalescing of concurrent lookups.
+
+### Admin listener deadlines and connection cap (#267)
+
+From pd plan p94,
+[zl-zipline#267](https://github.com/org-zpr/zl-zipline/issues/267). Before
+it, an admin connection had no time limit at any stage and there was no cap
+on how many could be open, so idle connections could hold file descriptors
+that the VS-API, in the same process, needs. The decisions:
+
+- **One accept loop and one bounded handshake for both listeners.**
+  `accept_loop` and `accept_tls_within` in `vs/src/listeners.rs` serve the
+  VS-API and the admin API, so the admin loop got the VS-API's accept-error
+  rules (zl-zipline#266): skip a per-connection error, pause on a resource
+  shortage, stop on a broken listener. `zpr-attr-server` is a test tool and
+  got its own small fix instead of a dependency on `vs` code.
+- **HTTP/1 only.** hyper-util's `auto::Builder` reads a few bytes to tell
+  HTTP/1 from HTTP/2 before hyper's header-read timer starts, and that read
+  has no timeout, so a timer alone would not close a client that goes silent
+  after the TLS handshake. Nothing used HTTP/2 (no ALPN `h2`) or upgrades.
+- **A cap of 64, closed rather than queued.** Deadlines free a stalled
+  socket only after a delay; the cap bounds how many the admin API can hold
+  meanwhile. A queued socket would still hold a descriptor.
+- **Known ceiling.** A client that sends its headers and then dribbles a
+  body, or never reads the response, keeps its slot. The cap bounds that to
+  64 descriptors, so only admin availability suffers, and only to clients
+  that can reach the admin port. The fix would be a per-request deadline
+  around the service call.
 
 ### Deferred
 
