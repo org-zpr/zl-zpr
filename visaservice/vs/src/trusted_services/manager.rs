@@ -213,10 +213,13 @@ impl TrustedServicesMgr {
             .cloned()
     }
 
-    /// Query every given trusted service concurrently for an actor's attributes.
+    /// Query every given trusted service that can be queried
+    /// ([TrustedServiceInterface::lookup]) concurrently for an actor's attributes.
+    /// A source whose attributes arrive with a credential is not asked and has no
+    /// entry in the result.
     ///
     /// `identities` is the actor's lookup-identity (key, value) set; see
-    /// [TrustedServiceInterface::get_attributes_for_actor]. Takes an explicit
+    /// [super::AttributeLookup::get_attributes_for_actor]. Takes an explicit
     /// store list — the connect path passes the stores captured in a
     /// [crate::policy_mgr::PolicySnapshot] rather than this manager's live
     /// list, pinning the whole authentication to one policy revision
@@ -229,22 +232,24 @@ impl TrustedServicesMgr {
         services: &[Arc<dyn TrustedServiceInterface>],
         identities: &[(String, String)],
     ) -> Vec<(String, Result<Vec<Attribute>, ServiceError>)> {
-        let futures = services.iter().map(|service| {
-            let service = service.clone();
-            async move {
+        let futures = services.iter().filter_map(|service| {
+            let lookup = service.lookup()?;
+            Some(async move {
                 (
                     service.get_source_id().to_string(),
-                    service.get_attributes_for_actor(identities).await,
+                    lookup.get_attributes_for_actor(identities).await,
                 )
-            }
+            })
         });
         join_all(futures).await
     }
 
-    /// Query one named trusted service for an actor's attributes.
+    /// Query one named trusted service for an actor's attributes. A source that
+    /// cannot be queried ([TrustedServiceInterface::lookup] is `None`) is not
+    /// asked: the result is empty.
     ///
     /// `identities` is the actor's lookup-identity (key, value) set; see
-    /// [TrustedServiceInterface::get_attributes_for_actor].
+    /// [super::AttributeLookup::get_attributes_for_actor].
     pub async fn get_attributes_from_source_for_actor(
         &self,
         source_ident: &str,
@@ -256,7 +261,10 @@ impl TrustedServicesMgr {
             .find(|service| service.get_source_id() == source_ident)
         {
             let service = service.clone();
-            return vec![service.get_attributes_for_actor(identities).await];
+            return match service.lookup() {
+                Some(lookup) => vec![lookup.get_attributes_for_actor(identities).await],
+                None => Vec::new(),
+            };
         }
 
         vec![Err(ServiceError::TrustedServiceNotFound(
@@ -305,6 +313,7 @@ impl TrustedServicesMgr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trusted_services::AttributeLookup;
     use crate::trusted_services::file_attribute_store::FileAttributeStore;
     use crate::trusted_services::test_support::{test_mapper, write_fixture};
     use std::fs;
@@ -334,6 +343,75 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(results[0].is_ok());
         assert!(store.current_revision() > revision_before);
+
+        fs::remove_file(&fp).unwrap();
+    }
+
+    /// A trusted service whose attributes arrive with a credential: it has the
+    /// base contract but no [AttributeLookup].
+    struct CredentialBorneService;
+
+    #[async_trait::async_trait]
+    impl TrustedServiceInterface for CredentialBorneService {
+        async fn flush(&self) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        fn current_revision(&self) -> u64 {
+            1
+        }
+
+        fn get_source_id(&self) -> &str {
+            "credential"
+        }
+
+        fn lookup(&self) -> Option<&dyn AttributeLookup> {
+            None
+        }
+    }
+
+    /// A source without a lookup is never asked: the concurrent query over a
+    /// store list skips it, and a query naming it returns no result at all,
+    /// while a queryable store beside it answers as before.
+    #[tokio::test]
+    async fn test_source_without_lookup_is_never_asked() {
+        let fp = write_fixture(
+            "vs-fas-no-lookup.json",
+            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
+        );
+        let file_store: Arc<dyn TrustedServiceInterface> = Arc::new(
+            FileAttributeStore::new(
+                "test".to_string(),
+                test_mapper(),
+                Duration::from_secs(3600),
+                &fp,
+            )
+            .unwrap(),
+        );
+        let services: Vec<Arc<dyn TrustedServiceInterface>> =
+            vec![file_store, Arc::new(CredentialBorneService)];
+        let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
+
+        let results = TrustedServicesMgr::get_attributes_for_actor_from(&services, &alice).await;
+        assert_eq!(results.len(), 1, "only the queryable store is asked");
+        assert_eq!(results[0].0, "test");
+        assert_eq!(results[0].1.as_ref().unwrap().len(), 1);
+
+        let manager = TrustedServicesMgr::new();
+        manager.update_services(services);
+        assert!(
+            manager
+                .get_attributes_from_source_for_actor("credential", &alice)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            manager
+                .get_attributes_from_source_for_actor("test", &alice)
+                .await
+                .len(),
+            1
+        );
 
         fs::remove_file(&fp).unwrap();
     }

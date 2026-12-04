@@ -3160,14 +3160,17 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for FlushCountingService {
+    impl crate::trusted_services::AttributeLookup for FlushCountingService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for FlushCountingService {
         async fn flush(&self) -> Result<(), ServiceError> {
             self.flushes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3181,6 +3184,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             FLUSH_TS_ID
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 

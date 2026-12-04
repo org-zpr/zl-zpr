@@ -3149,14 +3149,17 @@ pub(crate) mod tests {
     struct FailingTrustedService;
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
+    impl crate::trusted_services::AttributeLookup for FailingTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
             Err(ServiceError::Internal("service is down".to_string()))
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -3167,6 +3170,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             "failing"
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -3749,7 +3756,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for CapturingTrustedService {
+    impl crate::trusted_services::AttributeLookup for CapturingTrustedService {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -3780,7 +3787,10 @@ pub(crate) mod tests {
             }
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for CapturingTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -3792,6 +3802,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             "capture"
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -3941,7 +3955,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for NamedTrustedService {
+    impl crate::trusted_services::AttributeLookup for NamedTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
@@ -3957,7 +3971,10 @@ pub(crate) mod tests {
                 })
                 .collect())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for NamedTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -3969,6 +3986,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             &self.source_id
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -5410,7 +5431,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for KeyedNamedTrustedService {
+    impl crate::trusted_services::AttributeLookup for KeyedNamedTrustedService {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -5429,7 +5450,10 @@ pub(crate) mod tests {
             }
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for KeyedNamedTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -5441,6 +5465,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             &self.source_id
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -10136,7 +10164,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for PolicyInstallingTs {
+    impl crate::trusted_services::AttributeLookup for PolicyInstallingTs {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
@@ -10160,7 +10188,10 @@ pub(crate) mod tests {
                     .value("secret"),
             ])
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for PolicyInstallingTs {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -10171,6 +10202,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             "installer"
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 

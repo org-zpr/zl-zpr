@@ -1028,7 +1028,7 @@ pub struct MutableTrustedService {
 }
 
 #[async_trait::async_trait]
-impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService {
+impl crate::trusted_services::AttributeLookup for MutableTrustedService {
     async fn get_attributes_for_actor(
         &self,
         _identities: &[(String, String)],
@@ -1049,7 +1049,10 @@ impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService 
             })
             .collect())
     }
+}
 
+#[async_trait::async_trait]
+impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService {
     async fn flush(&self) -> Result<(), ServiceError> {
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1062,6 +1065,10 @@ impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService 
 
     fn get_source_id(&self) -> &str {
         TS_SOURCE
+    }
+
+    fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+        Some(self)
     }
 }
 

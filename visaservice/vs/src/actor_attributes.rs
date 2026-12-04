@@ -591,7 +591,7 @@ mod tests {
     const FAKE_ATTR_KEY: &str = "user.dept";
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for FakeTrustedService {
+    impl crate::trusted_services::AttributeLookup for FakeTrustedService {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -609,7 +609,10 @@ mod tests {
                     .value("engineering"),
             ])
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for FakeTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             self.revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -622,6 +625,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             FAKE_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -830,14 +837,17 @@ mod tests {
     struct EmptyTrustedService;
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for EmptyTrustedService {
+    impl crate::trusted_services::AttributeLookup for EmptyTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for EmptyTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -849,6 +859,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             FAKE_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1063,7 +1077,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
+    impl crate::trusted_services::AttributeLookup for FailingTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
@@ -1071,7 +1085,10 @@ mod tests {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(ServiceError::Internal("service is down".to_string()))
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1083,6 +1100,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             FAKE_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1227,7 +1248,7 @@ mod tests {
     const USER_SUB_VALUE: &str = "google-sub-12345";
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for VouchedOidcFake {
+    impl crate::trusted_services::AttributeLookup for VouchedOidcFake {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -1245,7 +1266,10 @@ mod tests {
                     .value(USER_SUB_VALUE),
             ])
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for VouchedOidcFake {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1257,6 +1281,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             GOOGLE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1270,7 +1298,7 @@ mod tests {
     const LAZY_TAG_KEY: &str = "user.zpr.tag.lazy";
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for HappyfileFake {
+    impl crate::trusted_services::AttributeLookup for HappyfileFake {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -1288,7 +1316,10 @@ mod tests {
             }
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for HappyfileFake {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1300,6 +1331,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             HAPPYFILE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1455,14 +1490,17 @@ mod tests {
     struct GoneOidcFake;
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for GoneOidcFake {
+    impl crate::trusted_services::AttributeLookup for GoneOidcFake {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for GoneOidcFake {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1474,6 +1512,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             GOOGLE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 

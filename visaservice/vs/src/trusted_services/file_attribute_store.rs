@@ -16,7 +16,7 @@ use crate::error::ServiceError;
 use crate::logging::targets::TS;
 
 use super::attribute_mapper::{AttrHint, AttributeMapper};
-use super::{MIN_ATTRIBUTE_TTL, TrustedServiceInterface, next_revision};
+use super::{AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface, next_revision};
 
 /// File-based attributes encoded in JSON.
 #[derive(Debug)]
@@ -137,7 +137,7 @@ impl FileAttributeStore {
 }
 
 #[async_trait]
-impl TrustedServiceInterface for FileAttributeStore {
+impl AttributeLookup for FileAttributeStore {
     /// Look up every identity the actor presented and return the UNION of the mapped
     /// attributes of every entry that matched. Two entries supplying the same
     /// attribute with differing values is a store misconfiguration; the lookup fails
@@ -228,7 +228,10 @@ impl TrustedServiceInterface for FileAttributeStore {
         }
         Ok(result)
     }
+}
 
+#[async_trait]
+impl TrustedServiceInterface for FileAttributeStore {
     /// Reload the file and atomically install a fresh snapshot.
     async fn flush(&self) -> Result<(), ServiceError> {
         info!(target: TS, "TS {} flushing cached actor attributes", self.id);
@@ -250,6 +253,10 @@ impl TrustedServiceInterface for FileAttributeStore {
     /// Return the configured trusted-service identifier.
     fn get_source_id(&self) -> &str {
         &self.id
+    }
+
+    fn lookup(&self) -> Option<&dyn AttributeLookup> {
+        Some(self)
     }
 }
 

@@ -3,7 +3,7 @@
 //! Unlike file/network trusted services an OIDC provider cannot be *queried*
 //! for an arbitrary identity: the claims arrive with the validated `id_token`.
 //! The connect path (zipline#11) calls [`OidcTrustedService::admit`] after validation;
-//! [`crate::trusted_services::TrustedServiceInterface::get_attributes_for_actor`]
+//! [`crate::trusted_services::AttributeLookup::get_attributes_for_actor`]
 //! then serves those cached claims, so the normal ts_mgr union/conflict/refresh
 //! machinery applies unchanged.
 
@@ -18,7 +18,9 @@ use libeval::attribute::{Attribute, AttributeSource, key};
 use zpr::policy_types::{OidcConfig, TrustedService};
 
 use crate::error::ServiceError;
-use crate::trusted_services::{AttrHint, AttributeMapper, TrustedServiceInterface, next_revision};
+use crate::trusted_services::{
+    AttrHint, AttributeLookup, AttributeMapper, TrustedServiceInterface, next_revision,
+};
 
 use super::jwks::KeySource;
 use super::validate::{IdpParams, ValidatedToken};
@@ -180,7 +182,7 @@ impl OidcTrustedService {
     /// expiry and this source, cache the result under `sub`, and bump the
     /// revision. Returns the mapped attributes. Two claims mapping to the same
     /// ZPR key with differing values fail closed, mirroring the
-    /// [`TrustedServiceInterface`] conflict contract.
+    /// [`AttributeLookup`] conflict contract.
     pub fn admit(
         &self,
         token: &ValidatedToken,
@@ -301,7 +303,7 @@ impl OidcTrustedService {
 // store keeps its own copy (see `lifetime`).
 
 #[async_trait]
-impl TrustedServiceInterface for OidcTrustedService {
+impl AttributeLookup for OidcTrustedService {
     /// Serve the cached claims of every admitted `sub` among `identities`
     /// (matched under the mapped sub key). OIDC subjects are unique only
     /// within their issuer, so the lookup set must also carry a
@@ -361,7 +363,10 @@ impl TrustedServiceInterface for OidcTrustedService {
         }
         Ok(merged.into_values().collect())
     }
+}
 
+#[async_trait]
+impl TrustedServiceInterface for OidcTrustedService {
     /// Drop every admitted record and recorded session. The next lookup finds
     /// nothing until the connect path re-admits, which is the OIDC analogue
     /// of a data reload.
@@ -378,6 +383,10 @@ impl TrustedServiceInterface for OidcTrustedService {
 
     fn get_source_id(&self) -> &str {
         &self.id
+    }
+
+    fn lookup(&self) -> Option<&dyn AttributeLookup> {
+        Some(self)
     }
 }
 

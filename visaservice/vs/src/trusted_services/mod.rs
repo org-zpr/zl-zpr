@@ -126,9 +126,35 @@ pub(crate) fn derive_user_authority(
     )
 }
 
-/// Interface for trusted services that can provide attributes for actors.
+/// The base contract of every trusted service: it stamps its source id on what it
+/// vouches for, carries a revision, and withdraws everything it vouched for when the
+/// revision moves.
+///
+/// Whether the service can also be asked for an arbitrary actor's attributes is a
+/// separate capability, [AttributeLookup], offered through [Self::lookup].
 #[async_trait]
 pub trait TrustedServiceInterface: Send + Sync {
+    /// Drop cached attribute data so the next lookup fetches fresh data.
+    async fn flush(&self) -> Result<(), ServiceError>;
+
+    /// Return the revision of the data the service currently serves.
+    fn current_revision(&self) -> u64;
+
+    /// Return the stable source identifier stamped on this service's attributes.
+    fn get_source_id(&self) -> &str;
+
+    /// The by-identity lookup, for a source that can be queried; `None` for a
+    /// source whose attributes arrive with a credential.
+    ///
+    /// Deliberately has no default: every implementer states which kind it is,
+    /// so a queryable store cannot silently vend nothing by forgetting it.
+    fn lookup(&self) -> Option<&dyn AttributeLookup>;
+}
+
+/// The capability of a trusted service that can be queried for an actor's
+/// attributes by identity (a file store, a `zpr-attr/1` service).
+#[async_trait]
+pub trait AttributeLookup: Send + Sync {
     /// Return attributes for the actor identified by `identities`, or an empty vector
     /// when none of the identities are known.
     ///
@@ -142,15 +168,6 @@ pub trait TrustedServiceInterface: Send + Sync {
         &self,
         identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError>;
-
-    /// Drop cached attribute data so the next lookup fetches fresh data.
-    async fn flush(&self) -> Result<(), ServiceError>;
-
-    /// Return the revision of the data the service currently serves.
-    fn current_revision(&self) -> u64;
-
-    /// Return the stable source identifier stamped on this service's attributes.
-    fn get_source_id(&self) -> &str;
 }
 
 #[cfg(test)]
