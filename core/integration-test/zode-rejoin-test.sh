@@ -59,8 +59,6 @@ cp "$PREGEN/zodes-rejoin-hostnames.json" hostnames.json
 
 UDP_ECHO=$(realpath "$(dirname "$0")/lib/udp_echo.py")
 # What the logs say (vss_rpc.rs, visa_table.rs).
-TOPOLOGY='received topology update with [1-9][0-9]* links'
-REGISTERED='registered VSS'
 EJECTED='visa [0-9]+ has expired: ejecting it'
 RESULT=0
 
@@ -85,36 +83,16 @@ function wait_past_expiry() {
   sleep $((ATTR_LIFETIME + 5))
 }
 
-# What the visa service logs (vsapi_worker.rs remove_if_departed,
-# connection_control.rs disconnect_locked) when it removes the Zode at
-# ZPR address $1: for a departure, or for a disconnect with reason $2.
+# What the visa service logs (vsapi_worker.rs remove_if_departed) when it
+# removes the departed Zode at ZPR address $1 (`disconnected`, for a
+# disconnect, is in lib/zode_funcs.sh).
 function departed() { echo "Zode $(ere_escape "$1"): every link down for"; }
-function disconnected() { echo "disconnect actor at $(ere_escape "$1") for reason $2"; }
 # What a removed Zode logs when it comes back (vs_worker.rs, R16).
 CONNECT_AS_RESET='visa service refused a reconnect \(OutOfSync\).*connecting as reset'
-
-# Succeed when the visa service has no actor at ZPR address $1: its admin
-# API answers 404. A failed lookup of any other kind does not count.
-function actor_gone() {
-  local OUT
-  OUT=$(vs_admin actors --addr "$1" 2>&1) && return 1
-  grep -q 'status code: 404' <<< "$OUT"
-}
 
 # Succeed when the visa service has an actor at ZPR address $1.
 function actor_present() {
   vs_admin actors --addr "$1" > /dev/null 2>&1
-}
-
-# Assert ($3) that within $1 seconds the visa service has no actor at ZPR
-# address $2.
-function assert_actor_gone() {
-  if wait_for "$1" actor_gone "$2"; then
-    echo "assertion OK: $3"
-  else
-    echo "ASSERTION FAILED: $3 (the visa service still has an actor at $2)"
-    return 1
-  fi
 }
 
 # Assert ($2) that the visa service has an actor at ZPR address $1.
@@ -125,21 +103,6 @@ function assert_actor_present() {
     echo "ASSERTION FAILED: $2 (the visa service has no actor at $1)"
     return 1
   fi
-}
-
-# Send signal $2 to Zode NAME ($1) without waiting for it to exit. Prints
-# its PID, for wait_zode_exit.
-function signal_zode() {
-  local PID
-  PID=$(ph_pid_for_socket "$1.sock")
-  kill "-$2" "$PID"
-  echo "$PID"
-}
-
-# Wait until Zode NAME ($1, with PID $2) has exited, and remove its socket.
-function wait_zode_exit() {
-  wait_for 15 process_exited "$2"
-  rm -f "$1.sock"
 }
 
 # Start the stopped Zode NAME ($1, with substrate address $2, ZPR address

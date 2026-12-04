@@ -77,16 +77,15 @@ launch_zode_vs || PASS=1
 
 # What the logs say (vss_rpc.rs, link_state.rs, zode_links.rs,
 # visa_table.rs; the visa service's topology_mgr.rs).
-TOPOLOGY='received topology update with [1-9][0-9]* links'
 FORWARD_ONLY='Visa inserted into VisaTable ID: [0-9]+, Type: ForwardOnly'
 KEEPALIVE_LOST='failed to respond to keep-alive messages'
-REPORT_ZC_UP='reported Zode link states to the visa service: \[.*zc=Up'
-REPORT_ZB_UP='reported Zode link states to the visa service: \[.*zb=Up'
-REPORT_ZC_DOWN='reported Zode link states to the visa service: \[.*zc=Down'
-REPORT_ZB_DOWN='reported Zode link states to the visa service: \[.*zb=Down'
+REPORT_ZC_UP=$(link_report zc Up)
+REPORT_ZB_UP=$(link_report zb Up)
+REPORT_ZC_DOWN=$(link_report zc Down)
+REPORT_ZB_DOWN=$(link_report zb Down)
 VS_LINK_UP='link zb-zc between .* is now up'
 VS_LINK_DOWN='link zb-zc between .* is now down'
-REPORT_ZC_FAILED='reported Zode link states to the visa service: \[.*zc=Failed'
+REPORT_ZC_FAILED=$(link_report zc Failed)
 # The visa service's two lines for a down direct link (vsapi_worker.rs
 # repropose_link_after_down) and its rule-13a mark (topology_mgr.rs).
 VS_REPROPOSED='proposing link .* again after a down report'

@@ -770,7 +770,11 @@ one TUN. `vs.zpr` has no adapter of its own.
   harness waits for `vs.zpr` on `tun0` before it starts the visa service.
   ZIPLINE's relay container (`zipline-relay-<id>`, [org-zpr/zipline#252](https://github.com/org-zpr/zipline/issues/252))
   pre-creates a persistent TUN with both addresses, so restarting `ph` never
-  takes `vs.zpr` away from a running visa service. Then it starts `ph zode
+  takes `vs.zpr` away from a running visa service. The netns test
+  `zode-relay-restart-test.sh` checks this
+  ([zl-zipline#276](https://github.com/org-zpr/zl-zipline/issues/276)): it
+  kills and stops the relay's `ph` and starts it again while the visa service
+  keeps running. Then the container starts `ph zode
   --relay true --forwarding true`, valkey (127.0.0.1 only) and, once valkey
   answers PING, the visa service. If the visa service is not listening on
   `vs.zpr` (VS-API 5002, admin 8182) within 30 s, the container exits and
@@ -1403,6 +1407,7 @@ handshake. The visa service runs behind the relay, never as a docked adapter.
 | netns test: a relay, a Zode with an initial link to it, and a Zode outside the relay's topology; since #252 also the join, restart and rejoin (see "Relay join (#252)"); since #229 the relay hosts the visa service, with §7 check 1 asserted at the end of scenario 1 | `core/integration-test/zode-link-test.sh`, `integration-test/lib/zode_funcs.sh` |
 | The relay hosts the visa service (#229): the relay's `zpr_addr` rules (`check_node_zpr_addrs`); the VS-API connection binds `zpr_addr[0]` (`VSConn::new`, `connect_from`); any first handshake that is not a Zode handshake is refused (since #234) | `core/adapter/ph/src/config.rs`, `libnode2/src/vsconn.rs`, `adapter/ph/src/mgmt/dispatch.rs` |
 | netns tests (#254): two joiners at once; zb - relay - zc with the relay's forwarding on and off; a direct link that drops and re-routes through the relay; a Zode in the policy with a certificate from another CA | `core/integration-test/zode-join-test.sh`, `zode-line-test.sh`, `zode-reroute-test.sh`, `zode-wrong-ca-test.sh` |
+| netns test (#276): the relay's `ph` restarts (three SIGKILLs and one SIGINT) while the visa service it hosts keeps running; `vs.zpr` stays on the TUN, the links, VSS registrations and pings recover, and no Zode refuses a Stream ID Request | `core/integration-test/zode-relay-restart-test.sh` |
 
 Everything scoped to one connection hangs off that connection's peer-table
 entry, so dropping the entry clears it (rule 9). A record holds only the

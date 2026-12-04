@@ -46,7 +46,6 @@ DIAL='Started Zode link with .* as the dialer'
 REQUEST_ZC='requesting bootstrap visas for "zc"'
 HANDED_ZB='handed bootstrap visas \[[0-9]+, [0-9]+\] to "zb"'
 INSTALLED='installed bootstrap visas'
-REGISTERED='registered VSS'
 
 if [[ "$PASS" == 0 ]]; then
   echo "TEST STARTING"
