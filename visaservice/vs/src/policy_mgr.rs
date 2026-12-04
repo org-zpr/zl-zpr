@@ -1304,6 +1304,13 @@ mod tests {
             ts_mgr.record_revision(&addr, &source, revision);
         }
         assert!(ts_mgr.stale_sources_for_actor(&addr).is_empty());
+        // The OIDC store has no per-actor revision records (its claims carry
+        // their own stamp), so its instance and revision are compared directly.
+        let oidc_before = mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap();
+        let oidc_revision = oidc_before.current_revision();
 
         // Change only the FILE declaration: the oidc store must be carried
         // over (same instance, same revision), only attrfile is stale.
@@ -1321,6 +1328,15 @@ mod tests {
             vec!["attrfile".to_string()],
             "only the changed declaration's store may be rebuilt"
         );
+        let oidc_after = mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&oidc_before, &oidc_after),
+            "the unchanged OIDC store is carried over"
+        );
+        assert_eq!(oidc_after.current_revision(), oidc_revision);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

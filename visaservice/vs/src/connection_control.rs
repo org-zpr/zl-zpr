@@ -1816,8 +1816,8 @@ impl ConnectionControl {
             // - a login or renewal is rolled back to the loaded actor (the
             //   recheck proved it is the one stored), so no half-written login
             //   stays active and a renewal's session anchors do not advance
-            //   (zl-zipline#322: the same token can renew again); if a login's
-            //   rollback fails too, the node is disconnected (fail closed) and
+            //   (zl-zipline#322: the same token can renew again); if the
+            //   rollback fails too, the actor is disconnected (fail closed) and
             //   must re-authenticate;
             // - the revisions a reduced logout dropped are invalidated;
             // - the visa re-check is the obligation recorded above.
@@ -1828,12 +1828,8 @@ impl ConnectionControl {
                     .update_actor(&actor, &asm.policy_service_names())
                     .await
             {
-                if user_change == UserNamespaceChange::Gain {
-                    error!(target: CC, "rollback of {zpr_addr}'s failed login failed ({re}); disconnecting the node");
-                    disconnect_node = true;
-                } else {
-                    warn!(target: CC, "rollback of {zpr_addr}'s failed renewal failed ({re}); it renews with a newer token");
-                }
+                error!(target: CC, "rollback of {zpr_addr}'s failed {user_change:?} write failed ({re}); disconnecting it");
+                disconnect_node = true;
             }
             // The rollback is a write too: release the obligation guard only now.
             if obligation.is_some() {
@@ -1852,7 +1848,7 @@ impl ConnectionControl {
                     .disconnect(asm.clone(), zpr_addr, vsapi::DisconnectReason::Admin)
                     .await
             {
-                error!(target: CC, "failed to disconnect {zpr_addr} after a failed login rollback: {de}");
+                error!(target: CC, "failed to disconnect {zpr_addr} after a failed rollback: {de}");
             }
             return Err(e);
         }
@@ -11440,6 +11436,34 @@ pub(crate) mod tests {
         cc.reauthorize_actor(asm.clone(), addr, retry, &addr, Some(ZODE_SESSION))
             .await
             .expect("the same token renews once the store recovers");
+    }
+
+    /// zl-zipline#322: a renewal whose actor write fails part-way and whose
+    /// rollback fails too leaves no session it cannot account for: the actor
+    /// is disconnected, as after a failed login rollback, and must
+    /// authenticate again.
+    #[tokio::test]
+    async fn test_failed_renewal_rollback_disconnects() {
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let cn = "zode-322y.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+
+        db.set_hset_fault(crate::db::FaultMode::ApplyThenError);
+        cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("the failed write is reported");
+        db.set_hset_fault(crate::db::FaultMode::None);
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&addr)
+                .await
+                .unwrap()
+                .is_none(),
+            "the actor whose renewal could not be rolled back is disconnected"
+        );
     }
 
     /// #224 merge: the lock order is topology lock, then node commit lock. A
