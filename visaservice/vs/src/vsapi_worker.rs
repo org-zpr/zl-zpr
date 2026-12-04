@@ -2011,7 +2011,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             if !self.asm.topo_mgr.has_node(&actor_addr)
                 && self.asm.net_mgr.is_managed_address(&actor_addr)
             {
-                if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
+                if let Err(e) = release_refused_addr(&self.asm, actor_addr) {
                     warn!(target: API, "failed to release address, actor={}: {}", actor_addr, e);
                 }
             }
@@ -2044,7 +2044,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 if matches!(add_err, AddLinkedNodeError::NewNodeFailed(_))
                     && self.asm.net_mgr.is_managed_address(&actor_addr)
                 {
-                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
+                    if let Err(e) = release_refused_addr(&self.asm, actor_addr) {
                         warn!(target: API, "failed to release node address in error handler, actor={}: {}", actor_addr, e);
                     }
                 }
@@ -2069,7 +2069,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 error!(target: API, "failed to add authenticated adapter {:?} to actor db: {}", actor.get_cn(), e);
 
                 if self.asm.net_mgr.is_managed_address(&actor_addr) {
-                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
+                    if let Err(e) = release_refused_addr(&self.asm, actor_addr) {
                         warn!(target: API, "failed to release adapter address {}: {}", actor_addr, e);
                     }
                 }
@@ -2937,6 +2937,15 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 /// lease here (previous behaviour of `authorize_connect`) told the node its
 /// authentication lasted ~100 years, so it never scheduled silent OIDC
 /// renewal.
+/// Return the address a refused `authorize_connect` allocated to the pool,
+/// first purging the trusted-service revision records the authentication
+/// recorded for it (an OIDC connect records its provider's revision,
+/// zl-zipline#322): a recycled address must not inherit them.
+fn release_refused_addr(asm: &Assembly, addr: IpAddr) -> Result<(), ServiceError> {
+    asm.ts_mgr.forget_actor_revisions(&addr);
+    asm.net_mgr.release_zpr_addr(addr)
+}
+
 fn connect_auth_expires(actor: &Actor) -> SystemTime {
     actor.get_authentication_expiration().unwrap_or_else(|| {
         actor
@@ -3137,6 +3146,28 @@ mod tests {
     /// expiry as authExpires. Since zipline#119 the bootstrap stamp is
     /// far-future, so a bootstrap-only endpoint's authExpires is far-future
     /// too — it never needs to schedule renewal.
+    /// zl-zipline#322: an address a refused `authorize_connect` returns to
+    /// the pool carries no trusted-service revision record the refused
+    /// authentication made for it.
+    #[tokio::test]
+    async fn test_refused_connect_address_released_without_revision_records() {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let addr = asm
+            .net_mgr
+            .get_next_zpr_addr(&libeval::actor::Role::Adapter)
+            .unwrap();
+        // A record with a non-zero generation, as an authentication leaves.
+        asm.ts_mgr.forget_source_revision(&addr, "google");
+        assert_eq!(asm.ts_mgr.invalidation_generation(&addr, "google"), 1);
+
+        release_refused_addr(&asm, addr).unwrap();
+        assert_eq!(
+            asm.ts_mgr.invalidation_generation(&addr, "google"),
+            0,
+            "the released address keeps no revision record"
+        );
+    }
+
     #[test]
     fn test_connect_auth_expires_device_only_uses_device_authority() {
         let mut actor = Actor::new();
