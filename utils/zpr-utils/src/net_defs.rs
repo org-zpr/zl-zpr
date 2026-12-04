@@ -3,6 +3,18 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+// `ip4sum` 0.1.0 computes the wrong Internet checksum for odd-length input
+// on big-endian targets: it adds the trailing byte as the low byte of the
+// native word, which is only correct on little-endian. The checksum helpers
+// below, and `ph`'s direct `ip4sum` calls, would then produce and accept
+// bad L4 and ZDP checksums. `ph` depends on this crate, so this one guard
+// stops every affected build. Remove it once `ip4sum` is fixed or replaced.
+#[cfg(target_endian = "big")]
+compile_error!(
+    "big-endian targets are not supported: ip4sum 0.1.0 computes wrong \
+     odd-length checksums on big-endian (see org-zpr/zl-zipline#319)"
+);
+
 pub mod ethertype {
     //! Ethertype / IEEE 802 numbers
 
