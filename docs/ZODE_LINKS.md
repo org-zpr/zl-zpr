@@ -116,8 +116,10 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
 ### Loss
 
 9. When any link is lost or closed, **both sides clear all state tied to that
-   link**: streams bound over it, visas learned over it (including VS-API and
-   bootstrap visas carried over an initial link), and pending requests.
+   link**: streams bound over it, the visas with a stream bound over it (on
+   either side: it is the binding's ingress or egress link), the bootstrap visas
+   installed for it, bound or not, and pending requests (a bind waiting on the
+   link as its next hop is refused and its visa revoked too).
    Re-requesting visas afterwards is harmless. Nothing about the old link survives.
 10. For a topology link, each side reports `down`. The owner does **not** redial:
     the Zode keeps no retry logic. Instead, the visa service sends `setTopology`
@@ -597,7 +599,8 @@ J8. **`Link.visas` is removed from the schema.** Topology no longer carries
 - **`reconnect` after a link wipe.** A rejoin may still be `reconnect`: the
   Zode's identity and local actors survive. But the visa service treats every
   visa it pushed to that Zode as **not installed** and pushes them again,
-  including the VSS visa. Rule 9 cleared them on the Zode. *Built differently
+  including the VSS visa. Rule 9 cleared those bound over the lost links on the
+  Zode. *Built differently
   for the core visas:* the previous join's VS-API visas and VSS visas are
   revoked, not pushed again. The rejoin brings new ones (J5a, and J5b on the
   next `registerVss`). Every other visa is marked not installed and pushed

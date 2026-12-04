@@ -2256,6 +2256,32 @@ mod tests {
         assert_eq!(revoke_ids, vec![800]);
     }
 
+    /// forget_installs_on_node moves only the node's `Installed` visas back to
+    /// `PendingInstall` and returns just those ids; a visa pending revocation on the
+    /// same node stays `PendingRevoke`, so its revoke is still sent.
+    #[tokio::test]
+    async fn test_forget_installs_on_node_leaves_pending_revoke_alone() {
+        let mgr = make_mgr().await;
+        let node: IpAddr = NODE_ADDR.parse().unwrap();
+        store_node_visa(&mgr, 840, node, db::NodeVisaState::Installed).await;
+        store_node_visa(&mgr, 841, node, db::NodeVisaState::PendingRevoke).await;
+
+        let forgotten = mgr.forget_installs_on_node(&node).await.unwrap();
+
+        assert_eq!(forgotten, vec![840], "only the installed visa is forgotten");
+        assert_eq!(
+            mgr.repo.get_node_visa_state(840, &node),
+            Some(db::NodeVisaState::PendingInstall)
+        );
+        assert_eq!(
+            mgr.get_pending_revoke_visa_ids_for_node(&node)
+                .await
+                .unwrap(),
+            vec![841],
+            "the pending revoke is left as it is"
+        );
+    }
+
     /// grant_copy (zl-zipline#248): a copy staged `PendingInstall` is granted (and becomes
     /// `Installed`); one already `Installed` -- a VSS push delivered it first -- is granted
     /// too (codex P2); a revoked copy, a quarantined visa or an unstaged node is refused.
