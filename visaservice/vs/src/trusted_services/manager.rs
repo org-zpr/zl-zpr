@@ -6,7 +6,6 @@ use futures::future::join_all;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use libeval::attribute::Attribute;
 
@@ -19,28 +18,27 @@ use super::TrustedServiceInterface;
 pub struct TrustedServicesMgr {
     services: ArcSwap<Vec<Arc<dyn TrustedServiceInterface>>>,
     /// The OIDC subset of `services`, kept typed so the connect path (C5) can
-    /// reach provider-specific state (`params`, `keys`, `admit`) that the
+    /// reach provider-specific state (`params`, `keys`, `map_claims`) that the
     /// `dyn` interface deliberately does not expose. Every store in here is
     /// also in `services`; both lists are replaced together on policy install.
     oidc_services: ArcSwap<Vec<Arc<OidcTrustedService>>>,
-    /// Per actor (keyed by ZPR address) and source, the revision from which attributes
+    /// Per actor (keyed by ZPR address) and queryable source
+    /// ([TrustedServiceInterface::lookup]), the revision from which attributes
     /// were last refreshed plus its invalidation generation ([RevisionRecord]). ZPR
     /// addresses are recycled from a pool, so entries MUST be
     /// purged on disconnect ([TrustedServicesMgr::forget_actor_revisions]) before the
     /// address can be reassigned.
+    ///
+    /// A source whose attributes arrive with a credential has no records here:
+    /// an actor copy carries the revision its claims were validated under
+    /// itself, in a claims stamp ([super::claims_stamp_key]), written in the
+    /// same actor write as the claims ([Self::credential_sources]).
     actor_revisions: DashMap<IpAddr, HashMap<String, RevisionRecord>>,
-    /// Source of invalidation generations: every invalidation of a record
-    /// stamps it with the next value, so generations grow across all records
-    /// and a value read from here ([Self::invalidation_mark]) orders every
-    /// later invalidation of any record after it.
-    invalidations: AtomicU64,
 }
 
 /// Per-source refresh record for one actor: the source revision the actor's
 /// attributes were last refreshed from (`None` after a targeted invalidation),
-/// and the invalidation generation it was last invalidated at (PR #29 review,
-/// P1), drawn from a manager-wide counter so generations also order
-/// invalidations against an [TrustedServicesMgr::invalidation_mark]. A refresh pass
+/// and a monotonic invalidation generation (PR #29 review, P1). A refresh pass
 /// captures the generation BEFORE it queries the source
 /// ([TrustedServicesMgr::invalidation_generation]) and commits conditionally on
 /// it ([TrustedServicesMgr::record_revision]), so a pass that read the
@@ -61,25 +59,11 @@ impl TrustedServicesMgr {
             services: ArcSwap::new(Arc::new(Vec::new())),
             oidc_services: ArcSwap::new(Arc::new(Vec::new())),
             actor_revisions: DashMap::new(),
-            invalidations: AtomicU64::new(0),
         }
     }
 
-    /// The next invalidation generation (see `invalidations`).
-    fn next_invalidation(&self) -> u64 {
-        self.invalidations.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    /// A mark ordering every later invalidation of any (actor, source) record
-    /// after it. A request that commits a credential's claims (zl-zipline#322)
-    /// reads it when it is prepared, before the address it commits at may even
-    /// be known, and records with [Self::record_revision_unless_invalidated_since].
-    pub fn invalidation_mark(&self) -> u64 {
-        self.invalidations.load(Ordering::SeqCst)
-    }
-
-    /// Return sources whose current revision differs from the record for the actor at
-    /// `zpr_addr`. A source with no record at all is stale: the actor has never been
+    /// Return the queryable sources whose current revision differs from the record for
+    /// the actor at `zpr_addr`. A source with no record at all is stale: the actor has never been
     /// refreshed from it (or the last attempt failed), so it must be consulted even
     /// when the actor holds no attribute from it -- otherwise a source that vended
     /// nothing on the first lookup would be skipped forever, including after a flush
@@ -89,6 +73,7 @@ impl TrustedServicesMgr {
         let recorded = self.actor_revisions.get(zpr_addr);
         services
             .iter()
+            .filter(|service| service.lookup().is_some())
             .filter_map(|service| {
                 let source_id = service.get_source_id();
                 let recorded_revision = recorded
@@ -149,28 +134,6 @@ impl TrustedServicesMgr {
         true
     }
 
-    /// Record the source revision for the actor at `zpr_addr` only if the
-    /// (actor, source) record has not been invalidated since `mark` was read
-    /// ([Self::invalidation_mark]). Returns whether the record landed. The
-    /// commit of a credential's claims uses this: a targeted change
-    /// notification naming the actor after the request was prepared refuses
-    /// the record, whether or not the request knew the address then.
-    pub fn record_revision_unless_invalidated_since(
-        &self,
-        zpr_addr: &IpAddr,
-        source: &str,
-        revision: u64,
-        mark: u64,
-    ) -> bool {
-        let mut revisions = self.actor_revisions.entry(*zpr_addr).or_default();
-        let record = revisions.entry(source.to_string()).or_default();
-        if record.generation > mark {
-            return false;
-        }
-        record.revision = Some(revision);
-        true
-    }
-
     /// Drop all recorded per-source revisions for the actor at `zpr_addr`. Call before
     /// the address returns to the pool, so a recycled address cannot inherit them.
     pub fn forget_actor_revisions(&self, zpr_addr: &IpAddr) {
@@ -179,7 +142,7 @@ impl TrustedServicesMgr {
 
     /// Invalidate every recorded source revision of the actor at `zpr_addr`
     /// without resetting its invalidation generation (#63 review): each current
-    /// source's record has its revision cleared (stale) and its generation
+    /// queryable source's record has its revision cleared (stale) and its generation
     /// bumped, created when absent. A refresh pass already in flight captured
     /// the old generation, so its commit ([Self::record_revision_at_generation])
     /// is refused and cannot mark data read before this point as current.
@@ -191,14 +154,14 @@ impl TrustedServicesMgr {
         let mut revisions = self.actor_revisions.entry(*zpr_addr).or_default();
         for record in revisions.values_mut() {
             record.revision = None;
-            record.generation = self.next_invalidation();
+            record.generation += 1;
         }
-        for service in services.iter() {
+        for service in services.iter().filter(|service| service.lookup().is_some()) {
             revisions
                 .entry(service.get_source_id().to_string())
-                .or_insert_with(|| RevisionRecord {
+                .or_insert(RevisionRecord {
                     revision: None,
-                    generation: self.next_invalidation(),
+                    generation: 1,
                 });
         }
     }
@@ -211,8 +174,7 @@ impl TrustedServicesMgr {
     /// ([Self::stale_sources_for_actor]), forcing a re-query on the next
     /// refresh pass.
     ///
-    /// Also advances the pair's invalidation generation to the next
-    /// manager-wide value, and creates the record
+    /// Also bumps the pair's invalidation generation, and creates the record
     /// when none exists, so a refresh pass already in flight cannot commit
     /// state it read before this notification (PR #29 review, P1; see
     /// [Self::record_revision_at_generation]). Callers pass only connected
@@ -222,7 +184,7 @@ impl TrustedServicesMgr {
         let mut revisions = self.actor_revisions.entry(*zpr_addr).or_default();
         let record = revisions.entry(source.to_string()).or_default();
         record.revision = None;
-        record.generation = self.next_invalidation();
+        record.generation += 1;
     }
 
     /// Atomically replace the entire trusted-service list. The typed OIDC list
@@ -338,6 +300,24 @@ impl TrustedServicesMgr {
             .any(|service| service.get_source_id() == source_ident)
     }
 
+    /// The configured sources whose attributes arrive with a credential
+    /// ([TrustedServiceInterface::lookup] is `None`), each with its current
+    /// revision. An actor's claims from such a source are current only while
+    /// its claims stamp ([super::claims_stamp_key]) holds that revision.
+    pub fn credential_sources(&self) -> Vec<(String, u64)> {
+        self.services
+            .load()
+            .iter()
+            .filter(|service| service.lookup().is_none())
+            .map(|service| {
+                (
+                    service.get_source_id().to_string(),
+                    service.current_revision(),
+                )
+            })
+            .collect()
+    }
+
     /// Whether the configured trusted service with this source id can be
     /// queried ([TrustedServiceInterface::lookup]): `Some(true)` for a
     /// queryable store, `Some(false)` for a service whose attributes arrive
@@ -370,8 +350,8 @@ impl TrustedServicesMgr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trusted_services::AttributeLookup;
     use crate::trusted_services::file_attribute_store::FileAttributeStore;
+    use crate::trusted_services::test_support::CredentialBorneService;
     use crate::trusted_services::test_support::{test_mapper, write_fixture};
     use std::fs;
     use std::time::Duration;
@@ -404,29 +384,6 @@ mod tests {
         fs::remove_file(&fp).unwrap();
     }
 
-    /// A trusted service whose attributes arrive with a credential: it has the
-    /// base contract but no [AttributeLookup].
-    struct CredentialBorneService;
-
-    #[async_trait::async_trait]
-    impl TrustedServiceInterface for CredentialBorneService {
-        async fn flush(&self) -> Result<(), ServiceError> {
-            Ok(())
-        }
-
-        fn current_revision(&self) -> u64 {
-            1
-        }
-
-        fn get_source_id(&self) -> &str {
-            "credential"
-        }
-
-        fn lookup(&self) -> Option<&dyn AttributeLookup> {
-            None
-        }
-    }
-
     /// A source without a lookup is never asked: the concurrent query over a
     /// store list skips it, and a query naming it returns no result at all,
     /// while a queryable store beside it answers as before.
@@ -446,7 +403,7 @@ mod tests {
             .unwrap(),
         );
         let services: Vec<Arc<dyn TrustedServiceInterface>> =
-            vec![file_store, Arc::new(CredentialBorneService)];
+            vec![file_store, CredentialBorneService::new("credential", 1)];
         let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
 
         let results = TrustedServicesMgr::get_attributes_for_actor_from(&services, &alice).await;

@@ -1966,7 +1966,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
         let connect_via = self.node.get_zpr_addr().unwrap();
         self.update_last_seen_time(connect_via).await;
-        let (actor, oidc_commit) = match self
+        let (actor, oidc_session) = match self
             .asm
             .cc
             .authenticate_adapter_or_node(self.asm.clone(), creq, connect_via)
@@ -2007,32 +2007,16 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // Whether this connect persists the actor's claims: an adapter's
         // always does, a node's only when the node is new. A node already in
         // the topology only gains a link; its stored actor keeps its claims,
-        // so this connect records nothing for them (zl-zipline#322).
+        // so this connect records no session anchors for them (zl-zipline#322).
         let persists_claims = !actor.is_node() || !self.asm.topo_mgr.has_node(&actor_addr);
-        // Under the lock, immediately before the write: record the validated
-        // OIDC claims as current. A targeted change notification that named
-        // the actor since the request was prepared refuses the record, and
-        // the connect is refused before it writes.
-        let admitted = match self.admit_under_guard(&ops, &actor).await {
-            Ok(())
-                if persists_claims
-                    && !oidc_commit.record_revision(&self.asm.ts_mgr, &actor_addr) =>
-            {
-                Err((
-                    vsapi::ErrorCode::TemporarilyUnavailable,
-                    "state changed during authorization; retry",
-                ))
-            }
-            admitted => admitted,
-        };
-        if let Err((code, msg)) = admitted {
+        if let Err((code, msg)) = self.admit_under_guard(&ops, &actor).await {
             warn!(target: API, "authorize_connect for {:?} via {:?} refused under lock: {msg}", actor.get_cn(), connect_via);
             // Release the address only if it is not live elsewhere (a node already in
             // the router keeps it).
             if !self.asm.topo_mgr.has_node(&actor_addr)
                 && self.asm.net_mgr.is_managed_address(&actor_addr)
             {
-                if let Err(e) = release_refused_addr(&self.asm, actor_addr) {
+                if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
                     warn!(target: API, "failed to release address, actor={}: {}", actor_addr, e);
                 }
             }
@@ -2058,9 +2042,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 .await
             {
                 warn!(target: API, "failed to add connecting node {:?} to during authorize_connect: {}", actor.get_cn(), add_err);
-                if persists_claims {
-                    oidc_commit.withdraw(&self.asm.ts_mgr, &actor_addr);
-                }
 
                 // Only release the address if THIS call created the node. For a
                 // pre-existing node the address is still live in actor/router state, so
@@ -2068,7 +2049,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 if matches!(add_err, AddLinkedNodeError::NewNodeFailed(_))
                     && self.asm.net_mgr.is_managed_address(&actor_addr)
                 {
-                    if let Err(e) = release_refused_addr(&self.asm, actor_addr) {
+                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
                         warn!(target: API, "failed to release node address in error handler, actor={}: {}", actor_addr, e);
                     }
                 }
@@ -2091,10 +2072,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 .await
             {
                 error!(target: API, "failed to add authenticated adapter {:?} to actor db: {}", actor.get_cn(), e);
-                oidc_commit.withdraw(&self.asm.ts_mgr, &actor_addr);
 
                 if self.asm.net_mgr.is_managed_address(&actor_addr) {
-                    if let Err(e) = release_refused_addr(&self.asm, actor_addr) {
+                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
                         warn!(target: API, "failed to release adapter address {}: {}", actor_addr, e);
                     }
                 }
@@ -2112,8 +2092,8 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
         // The claims are persisted: record the OIDC session anchors for the
         // new actor session (per actor session, PR #19 review).
-        if persists_claims {
-            oidc_commit.record_anchors(&actor_addr);
+        if persists_claims && let Some(session) = &oidc_session {
+            session.record(&actor_addr);
         }
 
         // Released before the denylist re-check, which may disconnect (and so take
@@ -2968,15 +2948,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 /// lease here (previous behaviour of `authorize_connect`) told the node its
 /// authentication lasted ~100 years, so it never scheduled silent OIDC
 /// renewal.
-/// Return the address a refused `authorize_connect` allocated to the pool,
-/// first purging the trusted-service revision records the authentication
-/// recorded for it (an OIDC connect records its provider's revision,
-/// zl-zipline#322): a recycled address must not inherit them.
-fn release_refused_addr(asm: &Assembly, addr: IpAddr) -> Result<(), ServiceError> {
-    asm.ts_mgr.forget_actor_revisions(&addr);
-    asm.net_mgr.release_zpr_addr(addr)
-}
-
 fn connect_auth_expires(actor: &Actor) -> SystemTime {
     actor.get_authentication_expiration().unwrap_or_else(|| {
         actor
@@ -3043,6 +3014,73 @@ mod tests {
                 resume.notify_one();
 
                 assert_eq!(call.await.unwrap(), "error Internal");
+            })
+            .await;
+    }
+
+    /// Behaviour 15 (zl-zipline#322): a node reconnecting at its live address
+    /// through `authorize_connect` only gains a link. Its stored actor --
+    /// OIDC claims and their stamp included -- and its OIDC session anchors
+    /// are left exactly as they were.
+    #[tokio::test]
+    async fn link_only_reconnect_changes_no_claims_stamp_or_anchors() {
+        use crate::connection_control::tests::{
+            oidc_base_claims, pinned_node_connect_request, pinned_oidc_node_fixture,
+        };
+        use crate::test_helpers::make_node_actor_defexp;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cn = "zode-322o.zpr";
+                let via = "fd5a:5052::3215";
+                let pinned = "fd5a:5052:90de::3215";
+                let (asm, _cc, privkey, addr) =
+                    pinned_oidc_node_fixture(cn, pinned, via.parse().unwrap()).await;
+                // The node is live in the topology: a connect at its address
+                // only adds a link.
+                asm.topo_mgr.add_node(addr).unwrap();
+                let stored = || async {
+                    asm.actor_mgr
+                        .get_actor_by_zpr_addr(&addr)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                };
+                let before = stored().await;
+                assert!(
+                    before
+                        .get_attribute(&crate::trusted_services::claims_stamp_key("google"))
+                        .is_some(),
+                    "the node's claims are stamped"
+                );
+                let store = asm
+                    .policy_mgr
+                    .get_current_snapshot()
+                    .oidc_service_by_id("google")
+                    .unwrap();
+                let anchored_iat = store.session_anchors(&addr.to_string()).unwrap().iat;
+
+                // The calling node, live under its current session.
+                let mut caller = make_node_actor_defexp(via, "via.zpr", "[fd5a:5052::1215]:1234");
+                stamp_new_session(&mut caller);
+                asm.actor_mgr
+                    .add_node(&caller, false, &Default::default())
+                    .await
+                    .unwrap();
+                let handle: vsapi::v_s_handle::Client =
+                    capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), caller));
+                let mut claims = oidc_base_claims();
+                claims["email"] = serde_json::json!("other@example.com");
+                let mut req = handle.authorize_connect_request();
+                pinned_node_connect_request(&privkey, cn, pinned, claims)
+                    .write_to(&mut req.get().init_req());
+                req.send().promise.await.unwrap();
+
+                assert_eq!(stored().await, before, "the stored node is unchanged");
+                assert_eq!(
+                    store.session_anchors(&addr.to_string()).unwrap().iat,
+                    anchored_iat,
+                    "the session anchors are unchanged"
+                );
             })
             .await;
     }
@@ -3177,28 +3215,6 @@ mod tests {
     /// expiry as authExpires. Since zipline#119 the bootstrap stamp is
     /// far-future, so a bootstrap-only endpoint's authExpires is far-future
     /// too — it never needs to schedule renewal.
-    /// zl-zipline#322: an address a refused `authorize_connect` returns to
-    /// the pool carries no trusted-service revision record the refused
-    /// authentication made for it.
-    #[tokio::test]
-    async fn test_refused_connect_address_released_without_revision_records() {
-        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
-        let addr = asm
-            .net_mgr
-            .get_next_zpr_addr(&libeval::actor::Role::Adapter)
-            .unwrap();
-        // A record with a non-zero generation, as an authentication leaves.
-        asm.ts_mgr.forget_source_revision(&addr, "google");
-        assert_eq!(asm.ts_mgr.invalidation_generation(&addr, "google"), 1);
-
-        release_refused_addr(&asm, addr).unwrap();
-        assert_eq!(
-            asm.ts_mgr.invalidation_generation(&addr, "google"),
-            0,
-            "the released address keeps no revision record"
-        );
-    }
-
     #[test]
     fn test_connect_auth_expires_device_only_uses_device_authority() {
         let mut actor = Actor::new();

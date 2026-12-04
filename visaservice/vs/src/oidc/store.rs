@@ -8,9 +8,11 @@
 //! actor as authenticated claims; the actor write is the only place they live,
 //! so a credential's claims reach an actor only through a committed
 //! authentication. The store keeps the provider configuration, its signing
-//! keys, the per-session renewal anchors and a revision: a flush (or a
-//! rebuilt store) moves the revision, and the attribute refresh then strips
-//! every claim this service vouched for.
+//! keys, the per-session renewal anchors and a revision. Each commit of the
+//! claims writes beside them a claims stamp holding the revision the token
+//! was validated under: a flush (or a rebuilt store, or a restart) moves the
+//! revision, and the attribute refresh then strips every claim this service
+//! vouched for from each actor copy whose stamp is behind.
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -70,9 +72,10 @@ pub struct OidcTrustedService {
     sessions: DashMap<String, SessionAnchors>,
     /// How long mapped attributes live, from the policy record.
     expiration_seconds: u32,
-    /// Snapshot revision, from the process-wide trusted-service counter so the
-    /// ts_mgr staleness machinery treats this store like any other. Moves only
-    /// on a flush; a rebuilt store starts with a fresh one.
+    /// Snapshot revision, from the process-wide trusted-service counter, which
+    /// an actor's claims stamp is compared with
+    /// ([crate::trusted_services::claims_stamp_key]). Moves only on a flush; a
+    /// rebuilt store starts with a fresh one.
     revision: AtomicU64,
 }
 

@@ -227,7 +227,10 @@ pub struct PolicyMgr {
     /// `authenticate` persist, `open`, the login-nonce mint, a node's
     /// attribute-refresh write and a disconnect's actor removal -- holds it
     /// through its write, and calls `connection_control::recheck_before_commit`
-    /// just before committing. `open`, the mint and a disconnect also hold it
+    /// just before committing. So do the two writes of any actor computed from
+    /// an earlier read of it (zl-zipline#322): a docked actor's `reauthorize`
+    /// and every attribute-refresh write, which commit only over the actor
+    /// they read. `open`, the mint and a disconnect also hold it
     /// from the read their write is based on; the others prepare without it
     /// (authentication, blob validation, the trusted-service fetch) and take it
     /// to commit, where the recheck rejects a preparation that went stale

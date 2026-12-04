@@ -1186,7 +1186,9 @@ where
 /// carrying a listed identity pair changed — forget those actors' recorded
 /// revision for this source ([crate::trusted_services::TrustedServicesMgr::forget_source_revision])
 /// and queue the reconcile; the service's own snapshot is NOT flushed (an
-/// attribute service pushing a notification vends current data already).
+/// attribute service pushing a notification vends current data already). A
+/// service that cannot be queried (OIDC) refuses this form with 400: it can
+/// only be flushed as a whole (zl-zipline#322).
 ///
 /// Auth: `can_notify()` (notify and readwrite). A notify key is bound to one
 /// service id; a mismatch is 403 checked BEFORE the 404 existence check, so a
@@ -1197,14 +1199,14 @@ async fn service_changed(
     State(state): State<SharedState>,
     EPath(svc_id): EPath<String>,
     body: axum::body::Bytes,
-) -> StatusCode {
+) -> Response {
     if !perm.can_notify() {
-        return StatusCode::FORBIDDEN;
+        return StatusCode::FORBIDDEN.into_response();
     }
     // The notify key's service binding gates BEFORE existence: a key bound to
     // `a` posting to any other id — real or not — sees the same 403.
     if perm == Permission::Notify && binding.0.as_deref() != Some(svc_id.as_str()) {
-        return StatusCode::FORBIDDEN;
+        return StatusCode::FORBIDDEN.into_response();
     }
     debug!(target: ADMIN, "POST /admin/services/{}/changed", svc_id);
 
@@ -1212,7 +1214,7 @@ async fn service_changed(
         Ok(b) => b,
         Err(e) => {
             debug!(target: ADMIN, "malformed change notification for {}: {}", svc_id, e);
-            return StatusCode::BAD_REQUEST;
+            return StatusCode::BAD_REQUEST.into_response();
         }
     };
     let identities = match body.identities {
@@ -1223,13 +1225,13 @@ async fn service_changed(
         // an unavailable target list must not trigger a global flush.
         Some(None) => {
             debug!(target: ADMIN, "explicit null identities in change notification for {}", svc_id);
-            return StatusCode::BAD_REQUEST;
+            return StatusCode::BAD_REQUEST.into_response();
         }
         Some(Some(identities)) => {
             // An empty identity object matches nothing it could mean; reject it
             // rather than guess.
             if identities.iter().any(|pairs| pairs.is_empty()) {
-                return StatusCode::BAD_REQUEST;
+                return StatusCode::BAD_REQUEST.into_response();
             }
             Some(identities)
         }
@@ -1247,7 +1249,20 @@ async fn service_changed(
     };
 
     if !ts_mgr.has_source(&svc_id) {
-        return StatusCode::NOT_FOUND;
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // A source whose attributes arrive with a credential (OIDC) keeps nothing
+    // per identity: an actor's claims from it carry the revision they were
+    // validated under, so it can be invalidated only as a whole (a flush moves
+    // its revision for every actor at once). A targeted notification is
+    // refused and changes nothing (zl-zipline#322).
+    if identities.is_some() && ts_mgr.source_is_queryable(&svc_id) == Some(false) {
+        debug!(target: ADMIN, "targeted change notification for {} refused: the source can only be flushed as a whole", svc_id);
+        return (
+            StatusCode::BAD_REQUEST,
+            "this trusted service can only be flushed as a whole: omit identities",
+        )
+            .into_response();
     }
 
     // The changed data can make live visas unacceptable: record the obligation
@@ -1257,7 +1272,7 @@ async fn service_changed(
         Ok(guard) => guard,
         Err(e) => {
             error!(target: ADMIN, "could not record the revocation obligation for the change to {}: {}", svc_id, e);
-            return StatusCode::INTERNAL_SERVER_ERROR;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
 
@@ -1267,10 +1282,12 @@ async fn service_changed(
             Ok(()) => {
                 info!(target: ADMIN, "trusted service {} reported change, flushed, queueing revalidation", svc_id);
             }
-            Err(ServiceError::TrustedServiceNotFound(_)) => return StatusCode::NOT_FOUND,
+            Err(ServiceError::TrustedServiceNotFound(_)) => {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             Err(e) => {
                 error!(target: ADMIN, "error flushing trusted service {}: {}", svc_id, e);
-                return StatusCode::INTERNAL_SERVER_ERROR;
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         },
         // Targeted: forget the revision for each connected actor carrying a
@@ -1280,7 +1297,7 @@ async fn service_changed(
                 Ok(actors) => actors,
                 Err(e) => {
                     error!(target: ADMIN, "error listing actors for change notification: {}", e);
-                    return StatusCode::INTERNAL_SERVER_ERROR;
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
             };
             let mut forgotten = 0usize;
@@ -1321,7 +1338,7 @@ async fn service_changed(
 
     drop(obligation);
     event_mgr.kick_reconcile();
-    StatusCode::ACCEPTED
+    StatusCode::ACCEPTED.into_response()
 }
 
 fn service_endpoints_to_string(endpoints: &[Scope]) -> String {
@@ -3280,6 +3297,18 @@ mod tests {
         svc_id: &str,
         body: &str,
     ) -> StatusCode {
+        post_service_changed_with_reply(app, api_key, svc_id, body)
+            .await
+            .0
+    }
+
+    /// As [post_service_changed], returning the response body too.
+    async fn post_service_changed_with_reply(
+        app: Router,
+        api_key: &str,
+        svc_id: &str,
+        body: &str,
+    ) -> (StatusCode, String) {
         let response = app
             .oneshot(
                 Request::builder()
@@ -3292,7 +3321,11 @@ mod tests {
             )
             .await
             .unwrap();
-        response.status()
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// The notification endpoint's permission matrix (zipline#79):
@@ -3422,6 +3455,39 @@ mod tests {
         // Targeted notification does NOT flush the whole service.
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_obligation_recorded_and_kicked(&asm, &mut event_rx).await;
+    }
+
+    /// Behaviour 12: a targeted change notification for a trusted service
+    /// whose attributes arrive with a credential (OIDC) is refused with 400:
+    /// such a source can only be flushed as a whole. Nothing changes: no
+    /// revision moves, no actor is marked, no obligation or event is queued.
+    #[tokio::test]
+    async fn test_service_changed_targeted_refused_for_credential_borne_source() {
+        use crate::trusted_services::TrustedServiceInterface;
+        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
+        let asm = Arc::new(asm);
+        let svc = crate::trusted_services::test_support::CredentialBorneService::new("google", 3);
+        asm.ts_mgr.update_services(vec![svc.clone()]);
+        let api_key = setup_test_api_rw_key(&asm);
+        let alice = make_node_actor_defexp("fd5a:5052::63", "alice", "[fd5a:5052::163]:1234");
+        asm.actor_mgr
+            .add_node(&alice, false, &Default::default())
+            .await
+            .unwrap();
+        let alice_addr: IpAddr = "fd5a:5052::63".parse().unwrap();
+
+        let app = admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(
+            asm.clone(),
+        ))));
+        let body = r#"{"identities":[{"device.zpr.adapter.cn":"alice"}]}"#;
+        let (status, reply) = post_service_changed_with_reply(app, &api_key, "google", body).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(reply.contains("flushed as a whole"), "reply: {reply}");
+        assert_eq!(svc.current_revision(), 3, "nothing is flushed");
+        assert_eq!(asm.ts_mgr.invalidation_generation(&alice_addr, "google"), 0);
+        assert!(asm.revocations.start_pass().await.unwrap().is_empty());
+        assert!(event_rx.try_recv().is_err(), "no reconcile is queued");
     }
 
     /// Malformed bodies are 400 (zipline#79): non-JSON, an unknown field, and
