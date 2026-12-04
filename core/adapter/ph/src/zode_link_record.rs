@@ -23,6 +23,10 @@
 //! Every connection-scoped thing hangs off the connection's peer-table
 //! entry, so dropping that entry clears it (rule 9). The record only holds
 //! the connection's id, and forgets it on [Event::Closed].
+//!
+//! For `ph-cli link show` (zl-zipline#321) the record also keeps when its
+//! state last changed and when and why the link last failed. Both come from
+//! the events and the `now` the driver passes in, so the record stays pure.
 
 use crate::zode_links::Owner;
 use std::net::SocketAddr;
@@ -35,6 +39,10 @@ use zpr::packet_info::LinkId;
 /// (the visa service's VSS start delay plus a NoRoute retry), and the
 /// owner's redials must keep going past that.
 pub const LINK_UP_WINDOW: Duration = Duration::from_secs(10);
+
+/// The failure an owner's link-up window ending records, and the close
+/// reason of an attempt the record closes because it no longer wants it.
+pub const WINDOW_ENDED: &str = "the link-up window ended";
 
 /// How soon the owner redials a topology link after an attempt fails inside
 /// the link-up window (rule 6: "about once a second"). This covers the
@@ -103,19 +111,22 @@ pub enum Timer {
 }
 
 /// What happened to a link, fed to [LinkRecord::handle].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Bring the link up: at startup for the initial link, and on every
     /// `setTopology` that contains a topology link (rule 13).
     Start,
     /// The driver started an attempt; `LinkId` is its connection.
     Dialed(LinkId),
-    /// The driver could not start an attempt (for example, no route).
-    DialFailed,
+    /// The driver could not start an attempt; the text says why (for
+    /// example, no route).
+    DialFailed(String),
     /// The connection `LinkId` went Active with the peer's CN verified.
     Up(LinkId),
-    /// The connection `LinkId` closed and its peer entry was dropped.
-    Closed(LinkId),
+    /// The connection `LinkId` closed and its peer entry was dropped. The
+    /// text names the stage it closed at
+    /// ([crate::link_state::LinkStateWrapper::close_reason]).
+    Closed(LinkId, String),
     /// A timer fired, armed when the record's logical clock was `clock`.
     Timer { timer: Timer, clock: u64 },
 }
@@ -153,23 +164,37 @@ pub struct LinkRecord {
     pub state: RecordState,
     /// What the link-state report says about the link.
     pub outcome: Option<Outcome>,
+    /// When `state` last changed, or the record was made.
+    pub since: Instant,
+    /// When and why the link last failed: an owner's attempt that ended
+    /// without the link coming up, or an up link that was lost. Kept until
+    /// the link is next up.
+    pub last_failure: Option<(Instant, String)>,
     /// The base delay before the next initial-link redial.
     backoff: Duration,
     /// Logical clock: bumped on every state change, so timers armed in an
     /// earlier state are recognised as stale.
     clock: u64,
+    /// The attempt the window's end aborted, until its connection closes:
+    /// if it was refused just before the end, that refusal is the window's
+    /// last attempt.
+    aborted: Option<LinkId>,
+    /// The logical clock when `last_failure` was set: equal to `clock` when
+    /// it failed in the current state (an attempt in this window).
+    failure_clock: u64,
     /// Jitter source: a uniform number in [0, 1).
     jitter: fn() -> f64,
 }
 
 impl LinkRecord {
-    /// A new, idle record. `jitter` returns a uniform number in [0, 1) and
-    /// spreads initial-link redials; see [jittered].
+    /// A new record, idle since `now`. `jitter` returns a uniform number in
+    /// [0, 1) and spreads initial-link redials; see [jittered].
     pub fn new(
         kind: Kind,
         owner: Owner,
         dial_addr: Option<SocketAddr>,
         jitter: fn() -> f64,
+        now: Instant,
     ) -> Self {
         LinkRecord {
             kind,
@@ -178,8 +203,12 @@ impl LinkRecord {
             link_id: None,
             state: RecordState::Idle,
             outcome: None,
+            since: now,
+            last_failure: None,
             backoff: INITIAL_LINK_BACKOFF_MIN,
             clock: 0,
+            failure_clock: 0,
+            aborted: None,
             jitter,
         }
     }
@@ -198,28 +227,49 @@ impl LinkRecord {
                     vec![Action::Close(link_id)]
                 }
             }
-            Event::DialFailed => self.attempt_failed(now),
-            Event::Up(link_id) => self.up(link_id),
-            Event::Closed(link_id) if self.link_id == Some(link_id) => {
+            Event::DialFailed(reason) => self.attempt_failed(now, reason),
+            Event::Up(link_id) => self.up(link_id, now),
+            Event::Closed(link_id, reason) if self.link_id == Some(link_id) => {
                 self.link_id = None;
                 if self.state == RecordState::Up {
-                    self.lost()
+                    self.lost(now, reason)
                 } else {
-                    self.attempt_failed(now)
+                    self.attempt_failed(now, reason)
                 }
             }
+            // The attempt the window's end aborted has closed. If it was
+            // already closing for its own reason (say, refused just before
+            // the end), that reason names the window's last attempt, unless
+            // a retry has started since. If the window's close was its
+            // first, its reason is [WINDOW_ENDED] and the failure stands.
+            Event::Closed(link_id, reason) if self.aborted == Some(link_id) => {
+                self.aborted = None;
+                if self.state == RecordState::Failed
+                    && reason != WINDOW_ENDED
+                    && let Some((_, why)) = self.last_failure.as_mut()
+                {
+                    *why = format!("{WINDOW_ENDED}; last attempt: {reason}");
+                }
+                Vec::new()
+            }
             // A connection this record no longer tracks.
-            Event::Closed(_) => Vec::new(),
+            Event::Closed(..) => Vec::new(),
             Event::Timer { clock, .. } if clock != self.clock => Vec::new(),
             Event::Timer {
                 timer: Timer::WindowEnd,
                 ..
-            } => self.window_ended(),
+            } => self.window_ended(now),
             Event::Timer {
                 timer: Timer::Redial,
                 ..
             } => self.redial(),
         }
+    }
+
+    /// Whether the connection `link_id` is this record's: the one serving
+    /// it, or the attempt the window's end aborted, until it closes.
+    pub fn tracks(&self, link_id: LinkId) -> bool {
+        self.link_id == Some(link_id) || self.aborted == Some(link_id)
     }
 
     /// Whether this record is trying to bring its link up: it may dial.
@@ -248,9 +298,12 @@ impl LinkRecord {
                     self.outcome = None;
                 }
                 let window_ends = now + LINK_UP_WINDOW;
-                self.enter(RecordState::Dialing {
-                    window_ends: Some(window_ends),
-                });
+                self.enter(
+                    RecordState::Dialing {
+                        window_ends: Some(window_ends),
+                    },
+                    now,
+                );
                 vec![
                     Action::Dial,
                     Action::Arm {
@@ -261,20 +314,22 @@ impl LinkRecord {
                 ]
             }
             (Kind::Initial, RecordState::Idle) => {
-                self.enter(RecordState::Dialing { window_ends: None });
+                self.enter(RecordState::Dialing { window_ends: None }, now);
                 vec![Action::Dial]
             }
             _ => Vec::new(),
         }
     }
 
-    /// An attempt failed before the link came up (or could not start).
-    /// Inside the window the owner redials after [OWNER_REDIAL_INTERVAL]
-    /// (rule 6); the initial link redials with backoff (rule 11).
-    fn attempt_failed(&mut self, now: Instant) -> Vec<Action> {
+    /// An attempt failed before the link came up (or could not start), for
+    /// `reason`, which the record keeps as its last failure. Inside the
+    /// window the owner redials after [OWNER_REDIAL_INTERVAL] (rule 6); the
+    /// initial link redials with backoff (rule 11).
+    fn attempt_failed(&mut self, now: Instant, reason: String) -> Vec<Action> {
         if !self.is_retrying() {
             return Vec::new();
         }
+        self.fail(now, reason);
         match (self.kind, self.state) {
             (
                 Kind::Topology,
@@ -310,8 +365,9 @@ impl LinkRecord {
 
     /// The owner's window ended without the link up: abort any attempt in
     /// flight, report failed and stop (rule 6). Only a later `setTopology`
-    /// tries again (rule 13).
-    fn window_ended(&mut self) -> Vec<Action> {
+    /// tries again (rule 13). The last failure says so, and names the last
+    /// attempt's failure if it was in this window.
+    fn window_ended(&mut self, now: Instant) -> Vec<Action> {
         if !matches!(
             self.state,
             RecordState::Dialing {
@@ -320,14 +376,25 @@ impl LinkRecord {
         ) {
             return Vec::new();
         }
-        self.enter(RecordState::Failed);
+        let reason = match &self.last_failure {
+            Some((_, attempt)) if self.failure_clock == self.clock => {
+                format!("{WINDOW_ENDED}; last attempt: {attempt}")
+            }
+            _ => WINDOW_ENDED.to_owned(),
+        };
+        self.fail(now, reason);
+        self.enter(RecordState::Failed, now);
         self.outcome = Some(Outcome::Failed);
-        self.link_id.take().map(Action::Close).into_iter().collect()
+        // The aborted attempt may already be closing (refused just before
+        // the end); its close reason completes this failure when it comes.
+        self.aborted = self.link_id.take();
+        self.aborted.map(Action::Close).into_iter().collect()
     }
 
     /// The connection `link_id` went Active with the CN verified (rules 7
-    /// and 8). A replacement connection (rule 5) takes over the record.
-    fn up(&mut self, link_id: LinkId) -> Vec<Action> {
+    /// and 8). A replacement connection (rule 5) takes over the record. The
+    /// last failure is forgotten.
+    fn up(&mut self, link_id: LinkId, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
         if let Some(previous) = self.link_id.filter(|id| *id != link_id) {
             // An attempt of ours that the up link made redundant.
@@ -336,7 +403,8 @@ impl LinkRecord {
             }
         }
         self.link_id = Some(link_id);
-        self.enter(RecordState::Up);
+        self.last_failure = None;
+        self.enter(RecordState::Up, now);
         self.outcome = Some(Outcome::Up);
         if self.kind == Kind::Initial {
             self.backoff = INITIAL_LINK_BACKOFF_MIN;
@@ -344,11 +412,13 @@ impl LinkRecord {
         actions
     }
 
-    /// The up link was lost (rules 10 and 11). A topology link goes down
-    /// and stays down: nobody redials it. The initial link goes down and
-    /// redials with backoff.
-    fn lost(&mut self) -> Vec<Action> {
-        self.enter(RecordState::Down);
+    /// The up link was lost for `reason` (rules 10 and 11), which the
+    /// record keeps as its last failure. A topology link goes down and stays
+    /// down: nobody redials it. The initial link goes down and redials with
+    /// backoff.
+    fn lost(&mut self, now: Instant, reason: String) -> Vec<Action> {
+        self.fail(now, reason);
+        self.enter(RecordState::Down, now);
         self.outcome = Some(Outcome::Down);
         if self.kind == Kind::Initial {
             let after = jittered(self.backoff, (self.jitter)());
@@ -358,8 +428,19 @@ impl LinkRecord {
         Vec::new()
     }
 
-    /// Change state, bumping the logical clock so older timers go stale.
-    fn enter(&mut self, state: RecordState) {
+    /// Keep `reason` as the link's last failure, at `now`, in the current
+    /// state.
+    fn fail(&mut self, now: Instant, reason: String) {
+        self.last_failure = Some((now, reason));
+        self.failure_clock = self.clock;
+    }
+
+    /// Change state at `now`, bumping the logical clock so older timers go
+    /// stale. `since` moves only when the state actually changes.
+    fn enter(&mut self, state: RecordState, now: Instant) {
+        if state != self.state {
+            self.since = now;
+        }
         self.state = state;
         self.clock = self.clock.wrapping_add(1);
     }
@@ -404,7 +485,18 @@ mod tests {
             owner,
             Some("10.0.0.9:5000".parse().unwrap()),
             mid_jitter,
+            Instant::now(),
         )
+    }
+
+    /// The connection `link_id` closed, for a reason no test checks.
+    fn closed(link_id: LinkId) -> Event {
+        Event::Closed(link_id, "closed".to_owned())
+    }
+
+    /// An attempt could not start, for a reason no test checks.
+    fn dial_failed() -> Event {
+        Event::DialFailed("cannot dial".to_owned())
     }
 
     /// The clock carried by the first `Arm` of `timer` in `actions`.
@@ -474,7 +566,7 @@ mod tests {
         let mut r = record(Kind::Topology, Owner::ThisZode);
         r.handle(Event::Start, now);
         r.handle(Event::Dialed(7), now);
-        let actions = r.handle(Event::Closed(7), now + Duration::from_millis(300));
+        let actions = r.handle(closed(7), now + Duration::from_millis(300));
         let (after, clock) = armed(&actions, Timer::Redial);
         assert_eq!(after, OWNER_REDIAL_INTERVAL);
         assert_eq!(r.link_id, None);
@@ -497,7 +589,7 @@ mod tests {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
         r.handle(Event::Start, now);
-        let actions = r.handle(Event::DialFailed, now);
+        let actions = r.handle(dial_failed(), now);
         assert_eq!(armed(&actions, Timer::Redial).0, OWNER_REDIAL_INTERVAL);
     }
 
@@ -509,11 +601,8 @@ mod tests {
         r.handle(Event::Start, now);
         r.handle(Event::Dialed(7), now);
         assert!(
-            r.handle(
-                Event::Closed(7),
-                now + LINK_UP_WINDOW - OWNER_REDIAL_INTERVAL / 2
-            )
-            .is_empty()
+            r.handle(closed(7), now + LINK_UP_WINDOW - OWNER_REDIAL_INTERVAL / 2)
+                .is_empty()
         );
     }
 
@@ -532,7 +621,7 @@ mod tests {
         let mut r = record(Kind::Topology, Owner::ThisZode);
         r.handle(Event::Start, now);
         r.handle(Event::Dialed(7), now);
-        let actions = r.handle(Event::Closed(7), now + NON_OWNER_TOPOLOGY_LAG);
+        let actions = r.handle(closed(7), now + NON_OWNER_TOPOLOGY_LAG);
         assert_eq!(armed(&actions, Timer::Redial).0, OWNER_REDIAL_INTERVAL);
     }
 
@@ -558,7 +647,7 @@ mod tests {
         assert_eq!(r.link_id, None);
         // The aborted connection's close changes nothing, and a late
         // redial timer is stale.
-        assert!(r.handle(Event::Closed(7), now + LINK_UP_WINDOW).is_empty());
+        assert!(r.handle(closed(7), now + LINK_UP_WINDOW).is_empty());
         assert!(
             r.handle(
                 Event::Timer {
@@ -622,7 +711,7 @@ mod tests {
         r.handle(Event::Start, now);
         r.handle(Event::Dialed(7), now);
         r.handle(Event::Up(7), now);
-        assert!(r.handle(Event::Closed(7), now).is_empty());
+        assert!(r.handle(closed(7), now).is_empty());
         assert_eq!(r.state, RecordState::Down);
         assert_eq!(r.outcome, Some(Outcome::Down));
         assert_eq!(r.link_id, None);
@@ -698,7 +787,7 @@ mod tests {
         r.handle(Event::Start, now);
         r.handle(Event::Dialed(7), now);
         r.handle(Event::Up(7), now);
-        assert!(r.handle(Event::Closed(99), now).is_empty());
+        assert!(r.handle(closed(99), now).is_empty());
         assert_eq!(r.state, RecordState::Up);
     }
 
@@ -711,7 +800,7 @@ mod tests {
         let mut r = record(Kind::Topology, Owner::Peer);
         assert!(r.handle(Event::Start, now).is_empty());
         assert_eq!(r.state, RecordState::Idle);
-        assert!(r.handle(Event::DialFailed, now).is_empty());
+        assert!(r.handle(dial_failed(), now).is_empty());
     }
 
     /// Non-owner: Idle -> Up when the owner's link is accepted.
@@ -731,10 +820,7 @@ mod tests {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::Peer);
         r.handle(Event::Up(4), now);
-        assert!(
-            r.handle(Event::Closed(4), now + LINK_UP_WINDOW * 2)
-                .is_empty()
-        );
+        assert!(r.handle(closed(4), now + LINK_UP_WINDOW * 2).is_empty());
         assert_eq!(r.state, RecordState::Down);
         assert!(
             r.handle(Event::Start, now).is_empty(),
@@ -754,7 +840,7 @@ mod tests {
         r.handle(Event::Up(4), now);
         assert!(r.handle(Event::Up(5), now).is_empty());
         assert_eq!(r.link_id, Some(5));
-        assert!(r.handle(Event::Closed(4), now).is_empty());
+        assert!(r.handle(closed(4), now).is_empty());
         assert_eq!(r.state, RecordState::Up);
     }
 
@@ -779,7 +865,7 @@ mod tests {
         let mut delays = Vec::new();
         for id in 1..=8 {
             r.handle(Event::Dialed(id), now);
-            let actions = r.handle(Event::Closed(id), now);
+            let actions = r.handle(closed(id), now);
             let (after, clock) = armed(&actions, Timer::Redial);
             delays.push(after);
             assert_eq!(
@@ -821,12 +907,12 @@ mod tests {
         r.handle(Event::Start, now);
         for id in 1..=3 {
             r.handle(Event::Dialed(id), now);
-            r.handle(Event::Closed(id), now);
+            r.handle(closed(id), now);
         }
         r.handle(Event::Dialed(9), now);
         r.handle(Event::Up(9), now);
         assert_eq!(r.state, RecordState::Up);
-        let actions = r.handle(Event::Closed(9), now);
+        let actions = r.handle(closed(9), now);
         assert_eq!(
             armed(&actions, Timer::Redial).0,
             INITIAL_LINK_BACKOFF_MIN.mul_f64(0.75)
@@ -842,7 +928,7 @@ mod tests {
         r.handle(Event::Start, now);
         r.handle(Event::Dialed(1), now);
         r.handle(Event::Up(1), now);
-        let actions = r.handle(Event::Closed(1), now);
+        let actions = r.handle(closed(1), now);
         assert_eq!(r.state, RecordState::Down);
         assert_eq!(r.outcome, Some(Outcome::Down));
         let (_, clock) = armed(&actions, Timer::Redial);
@@ -857,7 +943,7 @@ mod tests {
             vec![Action::Dial]
         );
         r.handle(Event::Dialed(2), now);
-        let actions = r.handle(Event::Closed(2), now);
+        let actions = r.handle(closed(2), now);
         assert_eq!(r.state, RecordState::Down);
         armed(&actions, Timer::Redial);
         assert!(
@@ -891,7 +977,7 @@ mod tests {
         let mut r = record(Kind::Initial, Owner::ThisZode);
         r.handle(Event::Start, now);
         r.handle(Event::Dialed(1), now);
-        let actions = r.handle(Event::Closed(1), now);
+        let actions = r.handle(closed(1), now);
         let (_, clock) = armed(&actions, Timer::Redial);
         r.handle(
             Event::Timer {
@@ -911,5 +997,256 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    // ---- what `ph-cli link show` reads (zl-zipline#321) ----
+
+    /// The record's last failure, as `(time, reason)`.
+    fn last_failure(r: &LinkRecord) -> Option<(Instant, &str)> {
+        r.last_failure.as_ref().map(|(at, why)| (*at, why.as_str()))
+    }
+
+    /// `since` is set when the record is made and moves only when `state`
+    /// changes: not on a dial, a failed attempt or a replacement connection.
+    #[test]
+    fn since_moves_only_when_state_changes() {
+        let made = Instant::now();
+        let mut r = LinkRecord::new(Kind::Topology, Owner::ThisZode, None, mid_jitter, made);
+        assert_eq!(r.since, made);
+        let t1 = made + Duration::from_secs(1);
+        r.handle(Event::Start, t1);
+        assert_eq!(r.since, t1, "Idle -> Dialing");
+        r.handle(Event::Dialed(7), t1 + Duration::from_secs(1));
+        r.handle(closed(7), t1 + Duration::from_secs(2));
+        assert_eq!(r.since, t1, "still dialing");
+        let t2 = t1 + Duration::from_secs(3);
+        r.handle(Event::Up(8), t2);
+        assert_eq!(r.since, t2, "Dialing -> Up");
+        r.handle(Event::Up(9), t2 + Duration::from_secs(1));
+        assert_eq!(r.since, t2, "a replacement connection keeps it Up");
+        let t3 = t2 + Duration::from_secs(5);
+        r.handle(Event::Closed(9, "lost".to_owned()), t3);
+        assert_eq!(r.since, t3, "Up -> Down");
+    }
+
+    /// An owner's attempt that cannot start keeps the driver's reason.
+    #[test]
+    fn dial_failure_is_the_last_failure() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        r.handle(Event::Start, now);
+        let at = now + Duration::from_millis(5);
+        r.handle(Event::DialFailed("cannot dial: no route".to_owned()), at);
+        assert_eq!(last_failure(&r), Some((at, "cannot dial: no route")));
+    }
+
+    /// An owner's attempt that closes while dialing keeps the stage the
+    /// connection closed at, on a topology link and on the initial link.
+    #[test]
+    fn closed_while_dialing_is_the_last_failure() {
+        for kind in [Kind::Topology, Kind::Initial] {
+            let now = Instant::now();
+            let mut r = record(kind, Owner::ThisZode);
+            r.handle(Event::Start, now);
+            r.handle(Event::Dialed(7), now);
+            let at = now + Duration::from_secs(2);
+            r.handle(
+                Event::Closed(7, "closed before keying finished".to_owned()),
+                at,
+            );
+            assert_eq!(
+                last_failure(&r),
+                Some((at, "closed before keying finished")),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// The window's end is the last failure, naming the last attempt's
+    /// failure when that came in this window.
+    #[test]
+    fn window_end_is_the_last_failure() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(7), now);
+        r.handle(
+            Event::Closed(7, "refused: unknown CN".to_owned()),
+            now + Duration::from_secs(1),
+        );
+        let ends = now + LINK_UP_WINDOW;
+        let window_end = Event::Timer {
+            timer: Timer::WindowEnd,
+            clock,
+        };
+        r.handle(window_end.clone(), ends);
+        assert_eq!(
+            last_failure(&r),
+            Some((
+                ends,
+                "the link-up window ended; last attempt: refused: unknown CN"
+            ))
+        );
+
+        // A retry whose window ends without an attempt failing in it.
+        let start = r.handle(Event::Start, ends);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        let ends = ends + LINK_UP_WINDOW;
+        r.handle(
+            Event::Timer {
+                timer: Timer::WindowEnd,
+                clock,
+            },
+            ends,
+        );
+        assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
+    }
+
+    /// An attempt still closing when the window ends (refused just before)
+    /// names the window's last attempt once its connection closes, keeping
+    /// the window's end as the time, unless a retry has started by then.
+    #[test]
+    fn aborted_attempt_closing_after_the_window_names_the_last_attempt() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(7), now);
+        let ends = now + LINK_UP_WINDOW;
+        let window_end = Event::Timer {
+            timer: Timer::WindowEnd,
+            clock,
+        };
+        assert_eq!(r.handle(window_end, ends), vec![Action::Close(7)]);
+        assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
+        let closed_at = ends + Duration::from_millis(500);
+        assert!(
+            r.handle(
+                Event::Closed(7, "refused: unknown CN".to_owned()),
+                closed_at
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            last_failure(&r),
+            Some((
+                ends,
+                "the link-up window ended; last attempt: refused: unknown CN"
+            ))
+        );
+
+        // Aborted again, but a retry starts before the close arrives.
+        let start = r.handle(Event::Start, closed_at);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(8), closed_at);
+        let ends = closed_at + LINK_UP_WINDOW;
+        r.handle(
+            Event::Timer {
+                timer: Timer::WindowEnd,
+                clock,
+            },
+            ends,
+        );
+        r.handle(Event::Start, ends);
+        r.handle(Event::Closed(8, "refused: unknown CN".to_owned()), ends);
+        assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
+    }
+
+    /// An attempt that timed out during Hello just before the window ended,
+    /// and finished closing after, names the window's last attempt.
+    #[test]
+    fn aborted_attempt_closed_during_hello_names_the_last_attempt() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(7), now);
+        let ends = now + LINK_UP_WINDOW;
+        r.handle(
+            Event::Timer {
+                timer: Timer::WindowEnd,
+                clock,
+            },
+            ends,
+        );
+        r.handle(Event::Closed(7, "closed during hello".to_owned()), ends);
+        assert_eq!(
+            last_failure(&r),
+            Some((
+                ends,
+                "the link-up window ended; last attempt: closed during hello"
+            ))
+        );
+    }
+
+    /// An attempt the window's end itself closed (its close reason is
+    /// [WINDOW_ENDED]) does not replace an earlier failure in the window.
+    #[test]
+    fn window_close_of_a_keying_attempt_keeps_the_earlier_failure() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(7), now);
+        r.handle(
+            Event::Closed(7, "refused: unknown CN".to_owned()),
+            now + Duration::from_secs(1),
+        );
+        r.handle(Event::Dialed(8), now + Duration::from_secs(2));
+        let ends = now + LINK_UP_WINDOW;
+        r.handle(
+            Event::Timer {
+                timer: Timer::WindowEnd,
+                clock,
+            },
+            ends,
+        );
+        r.handle(
+            Event::Closed(8, WINDOW_ENDED.to_owned()),
+            ends + Duration::from_secs(1),
+        );
+        assert_eq!(
+            last_failure(&r),
+            Some((
+                ends,
+                "the link-up window ended; last attempt: refused: unknown CN"
+            ))
+        );
+    }
+
+    /// Losing an up link is the last failure, for an owner and a non-owner,
+    /// and the next Up clears it.
+    #[test]
+    fn lost_is_the_last_failure_until_up() {
+        for owner in [Owner::ThisZode, Owner::Peer] {
+            let now = Instant::now();
+            let mut r = record(Kind::Topology, owner);
+            r.handle(Event::Start, now);
+            r.handle(Event::Up(4), now);
+            assert_eq!(last_failure(&r), None, "{owner:?}");
+            let at = now + Duration::from_secs(9);
+            r.handle(Event::Closed(4, "lost".to_owned()), at);
+            assert_eq!(last_failure(&r), Some((at, "lost")), "{owner:?}");
+            r.handle(Event::Start, at);
+            assert_eq!(
+                last_failure(&r),
+                Some((at, "lost")),
+                "{owner:?}: kept until up"
+            );
+            r.handle(Event::Up(5), at + Duration::from_secs(1));
+            assert_eq!(last_failure(&r), None, "{owner:?}: Up clears it");
+        }
+    }
+
+    /// A non-owner never fails an attempt: a dial failure it cannot have
+    /// does not set a last failure.
+    #[test]
+    fn non_owner_has_no_attempt_failures() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::Peer);
+        r.handle(Event::Start, now);
+        r.handle(dial_failed(), now);
+        assert_eq!(last_failure(&r), None);
     }
 }

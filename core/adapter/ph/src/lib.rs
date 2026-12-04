@@ -31,6 +31,7 @@ pub mod km;
 pub mod km_cert_exchange;
 pub mod km_multiplexor;
 pub mod km_noise;
+pub mod link_show;
 pub mod link_state;
 pub mod logging;
 pub mod main_args;

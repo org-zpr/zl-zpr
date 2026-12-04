@@ -450,11 +450,11 @@ function check_registered() {
 }
 
 # The number of Active links Zode NAME ($1) has to substrate address $2,
-# from `ph-cli link show`. Prints "query-failed" and fails when ph-cli does,
-# so a dead control socket never reads as zero links.
+# from `ph-cli link show --connections`. Prints "query-failed" and fails
+# when ph-cli does, so a dead control socket never reads as zero links.
 function active_links_to() {
   local OUT
-  if ! OUT=$("$PH_DEBUG_BIN" -p "$1.sock" link show 2> /dev/null); then
+  if ! OUT=$("$PH_DEBUG_BIN" -p "$1.sock" link show --connections 2> /dev/null); then
     echo "query-failed"
     return 1
   fi
@@ -473,9 +473,43 @@ function assert_active_links() {
     echo "assertion OK: $5"
   else
     echo "ASSERTION FAILED: $5 (expected $4 Active links from $2 to $3, got $(active_links_to "$2" "$3"))"
+    "$PH_DEBUG_BIN" -p "$2.sock" link show --connections || true
+    return 1
+  fi
+}
+
+# The KIND, DIALS and STATE columns of Zode NAME's ($1) `ph-cli link show`
+# row for peer CN $2 (zl-zipline#321), e.g. "topology peer up"; nothing
+# when it has no such row.
+function zode_link_columns() {
+  "$PH_DEBUG_BIN" -p "$1.sock" link show 2> /dev/null |
+    awk -v cn="$2" '$1 == cn { print $2, $3, $4; exit }'
+}
+
+# Succeed when Zode $1 lists its link to peer CN $2 with KIND, DIALS and
+# STATE $3.
+function has_zode_link() {
+  [[ "$(zode_link_columns "$1" "$2")" == "$3" ]]
+}
+
+# Wait up to $1 seconds for Zode $2's `ph-cli link show` to list its link
+# to peer CN $3 as $4 (KIND DIALS STATE); $5 is the assertion message.
+function assert_zode_link() {
+  if wait_for "$1" has_zode_link "$2" "$3" "$4"; then
+    echo "assertion OK: $5"
+  else
+    echo "ASSERTION FAILED: $5 (expected \"$4\", got \"$(zode_link_columns "$2" "$3")\")"
     "$PH_DEBUG_BIN" -p "$2.sock" link show || true
     return 1
   fi
+}
+
+# Succeed when Zode $1's `ph-cli link show` lists a refused link from peer
+# CN $2, with this Zode at end $3, for reason $4 (zl-zipline#321).
+function lists_refusal() {
+  "$PH_DEBUG_BIN" -p "$1.sock" link show 2> /dev/null |
+    sed -n '/^Refused (last [0-9]*):$/,$p' |
+    grep -qE -- " $(ere_escape "$2") +$3 +$(ere_escape "$4")\$"
 }
 
 # Succeed when log $1 matches the extended regex $2 more than $3 times.

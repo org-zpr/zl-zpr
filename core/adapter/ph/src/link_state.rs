@@ -105,6 +105,17 @@ pub enum LinkStatus {
     Down,
 }
 
+/// Why a link closed when it left `state`, the stage it had reached: the
+/// text a Zode link's record shows as its last failure (zl-zipline#321).
+fn closed_at(state: LinkState) -> &'static str {
+    match state {
+        LinkState::Inactive | LinkState::Keying => "closed before keying finished",
+        LinkState::Helloing => "closed during hello",
+        LinkState::Active => "lost",
+        LinkState::Closing | LinkState::Resetting | LinkState::Error => "closed",
+    }
+}
+
 /// Lives in a [LinkStateWrapper]
 pub struct LinkData {
     echo_success: u64, // Echo requests received response
@@ -124,6 +135,12 @@ impl LinkData {
             latency_data: SampleRing::new(Duration::ZERO),
             installed_aaa: false,
         }
+    }
+
+    /// The average keep-alive round trip, or `None` before the first.
+    fn average_rtt(&self) -> Option<Duration> {
+        let (total, count) = self.latency_data.get_total_and_count();
+        (count > 0).then(|| total.div_f64(count as f64))
     }
 }
 
@@ -150,6 +167,10 @@ pub struct LinkStateMachine {
     /// reaches [config::KEEP_ALIVE_MAX_MISSES].
     keep_alive_misses: u32,
     shutting_down: bool, // only ever goes from False -> True once
+    /// Why the link closed, set once, when it first leaves a running state
+    /// (zl-zipline#321). A Zode link's record keeps it as its last failure;
+    /// see [LinkStateWrapper::close_reason].
+    close_reason: Option<String>,
 }
 
 impl LinkStateMachine {
@@ -167,12 +188,23 @@ impl LinkStateMachine {
             echo_handle: None,
             keep_alive_misses: 0,
             shutting_down: false,
+            close_reason: None,
         }
     }
 
     pub fn set_state(&mut self, new_state: LinkState) {
         if new_state != self.state {
             debug!(target: LINK_STATE, "Link {} state transition {:?} => {:?}", self.id, self.state, new_state);
+        }
+        // The one place a close reason is set from: every close, timeout,
+        // terminate or reset passes through here. A refusal sets its own
+        // reason first ([LinkStateWrapper::process_keying_done]).
+        if matches!(
+            new_state,
+            LinkState::Closing | LinkState::Resetting | LinkState::Error
+        ) && self.close_reason.is_none()
+        {
+            self.close_reason = Some(closed_at(self.state).to_owned());
         }
         self.state = new_state;
         self.ready.store(
@@ -301,6 +333,30 @@ impl LinkStateWrapper {
     /// Which end of this Zode link this Zode is; `None` for other link types.
     pub fn zode_end(&self) -> Option<&ZodeEnd> {
         self.zode_end.get()
+    }
+
+    /// Why this link closed, once it has begun to: the stage it had
+    /// reached (`closed before keying finished`, `closed during hello`,
+    /// `lost`), or `refused: <why>` for a Zode link refused at
+    /// `KeyingDone`. `None` while it has not.
+    pub fn close_reason(&self) -> Option<String> {
+        self.locked_fsm.lock().unwrap().close_reason.clone()
+    }
+
+    /// Set this link's close reason to `reason`, unless it has begun to
+    /// close already and has one: then that earlier reason stands.
+    pub fn set_close_reason_if_unset(&self, reason: &str) {
+        self.locked_fsm
+            .lock()
+            .unwrap()
+            .close_reason
+            .get_or_insert_with(|| reason.to_owned());
+    }
+
+    /// The average keep-alive round trip of this link, or `None` before
+    /// the first.
+    pub fn average_rtt(&self) -> Option<Duration> {
+        self.locked_data.lock().unwrap().average_rtt()
     }
 
     /// Whether this is a Zode link this Zode dialed.
@@ -610,11 +666,22 @@ impl LinkStateWrapper {
             let peer_cn = peer_state.verified_peer_cn();
             let verdict = match self.zode_end() {
                 Some(end) => crate::zode_links::check_keyed_peer(asm, end, peer_cn.as_deref())
-                    .map_err(|refusal| refusal.to_string()),
+                    .map_err(|refusal| {
+                        // Kept for `ph-cli link show` (zl-zipline#321).
+                        let reason = refusal.to_string();
+                        asm.zode_links.record_refusal(
+                            peer_state.substrate_addr,
+                            peer_cn.clone(),
+                            end.clone(),
+                            reason.clone(),
+                        );
+                        reason
+                    }),
                 None => Err("Zode end not set".to_string()),
             };
             if let Err(reason) = verdict {
                 warn!(target: LINK_STATE, "{} refusing Zode link with peer CN {peer_cn:?}: {reason}; closing", asm.formatted_link_id(link_id));
+                locked_fsm.close_reason = Some(format!("refused: {reason}"));
                 drop(sa);
                 drop(peer_state);
                 drop(locked_fsm);
@@ -1137,12 +1204,7 @@ impl Display for LinkStateMachine {
 
 impl Display for LinkData {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let (total, count) = self.latency_data.get_total_and_count();
-        let average = if count > 0 {
-            total.div_f64(count as f64)
-        } else {
-            Duration::ZERO
-        };
+        let average = self.average_rtt().unwrap_or(Duration::ZERO);
 
         write!(f, "  Echo stats:\n")?;
         write!(f, "    Successes: {}\n", self.echo_success)?;
@@ -1371,6 +1433,13 @@ mod tests {
                 asm.process_link_state_event(link_id, LinkEvent::KeyingDone)
                     .unwrap();
                 assert_eq!(link_state_of(&asm, link_id), LinkState::Closing);
+                assert_refused_once(
+                    &asm,
+                    link_id,
+                    "stranger.zpr",
+                    ZodeEnd::Answerer,
+                    "unknown CN",
+                );
             })
             .await
     }
@@ -1682,6 +1751,11 @@ mod tests {
                         Some(LinkState::Keying),
                         "a Zode link must not outlive its keying bound"
                     );
+                    // zl-zipline#321: the stage it closed at.
+                    assert_eq!(
+                        close_reason_of(&asm, link_id).as_deref(),
+                        Some("closed before keying finished")
+                    );
                 }
             })
             .await
@@ -1704,6 +1778,11 @@ mod tests {
                     assert_eq!(link_state_of(&asm, link_id), LinkState::Helloing);
                     fire_current_timeout(&asm, link_id);
                     assert_eq!(link_state_of(&asm, link_id), LinkState::Closing);
+                    // zl-zipline#321: the stage it closed at.
+                    assert_eq!(
+                        close_reason_of(&asm, link_id).as_deref(),
+                        Some("closed during hello")
+                    );
                 }
             })
             .await
@@ -1830,6 +1909,13 @@ mod tests {
                 asm.process_link_state_event(link_id, LinkEvent::KeyingDone)
                     .unwrap();
                 assert_eq!(link_state_of(&asm, link_id), LinkState::Closing);
+                assert_refused_once(
+                    &asm,
+                    link_id,
+                    "b.zpr",
+                    ZodeEnd::Answerer,
+                    "peer is not the owner",
+                );
             })
             .await
     }
@@ -1844,6 +1930,70 @@ mod tests {
                 asm.process_link_state_event(link_id, LinkEvent::KeyingDone)
                     .unwrap();
                 assert_eq!(link_state_of(&asm, link_id), LinkState::Closing);
+                assert_refused_once(
+                    &asm,
+                    link_id,
+                    "impostor.zpr",
+                    dialer("relay.zpr"),
+                    "dialed for CN \"relay.zpr\", got another",
+                );
+            })
+            .await
+    }
+
+    /// zl-zipline#321: the refused link `link_id`, whose peer presented
+    /// `cn`, with this Zode at `end`, is the one refusal kept, for
+    /// `reason`; and its close reason says it was refused.
+    fn assert_refused_once(
+        asm: &Arc<Assembly>,
+        link_id: LinkId,
+        cn: &str,
+        end: ZodeEnd,
+        reason: &str,
+    ) {
+        let refusals = asm.zode_links.refusals();
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        let refused = &refusals[0];
+        assert_eq!(
+            refused.substrate_addr,
+            asm.peer_table.get(link_id).unwrap().substrate_addr
+        );
+        assert_eq!(refused.peer_cn.as_deref(), Some(cn));
+        assert_eq!(refused.end, end);
+        assert_eq!(refused.reason, reason);
+        assert_eq!(
+            close_reason_of(asm, link_id).as_deref(),
+            Some(format!("refused: {reason}").as_str())
+        );
+    }
+
+    /// The close reason of `link_id` (zl-zipline#321).
+    fn close_reason_of(asm: &Arc<Assembly>, link_id: LinkId) -> Option<String> {
+        asm.peer_table
+            .get(link_id)
+            .unwrap()
+            .link_state_machine
+            .close_reason()
+    }
+
+    /// zl-zipline#321: a link that is not closing has no close reason, and
+    /// one closed from Active was lost.
+    #[tokio::test(start_paused = true)]
+    async fn test_close_reason_of_an_active_link_is_lost() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = zode_keys_assembly("a.zpr");
+                let link_id = zode_link_keyed(&asm, ZodeEnd::Answerer, "b.zpr");
+                assert_eq!(close_reason_of(&asm, link_id), None);
+                asm.peer_table
+                    .get(link_id)
+                    .unwrap()
+                    .link_state_machine
+                    .test_set_active();
+                asm.process_link_state_event(link_id, LinkEvent::Close(TerminateReason::Reset))
+                    .unwrap();
+                assert_eq!(close_reason_of(&asm, link_id).as_deref(), Some("lost"));
+                assert!(asm.zode_links.refusals().is_empty(), "nothing was refused");
             })
             .await
     }

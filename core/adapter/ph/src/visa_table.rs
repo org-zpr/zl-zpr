@@ -73,6 +73,13 @@ pub struct StreamBinding {
     pub egress: ForwardingEntry,
 }
 
+impl StreamBinding {
+    /// Whether the stream enters or leaves this Zode over `link_id`.
+    pub fn runs_over(&self, link_id: LinkId) -> bool {
+        self.ingress.0 == link_id || self.egress.0 == link_id
+    }
+}
+
 impl std::fmt::Debug for StreamBinding {
     /// `link:stream -> link:stream`, ingress first.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -712,13 +719,23 @@ impl VisaTable {
     pub fn visas_bound_over(&self, link_id: LinkId) -> Vec<VisaId> {
         self.bindings
             .iter()
-            .filter(|(_, bindings)| {
-                bindings
-                    .iter()
-                    .any(|b| b.ingress.0 == link_id || b.egress.0 == link_id)
-            })
+            .filter(|(_, bindings)| bindings.iter().any(|b| b.runs_over(link_id)))
             .map(|(visa_id, _)| *visa_id)
             .collect()
+    }
+
+    /// How many streams are bound over each link, on either side, in one
+    /// pass over every binding. A stream that enters and leaves over the
+    /// same link counts once for it.
+    pub fn streams_by_link(&self) -> HashMap<LinkId, usize> {
+        let mut counts = HashMap::new();
+        for binding in self.bindings.values().flatten() {
+            *counts.entry(binding.ingress.0).or_insert(0) += 1;
+            if binding.egress.0 != binding.ingress.0 {
+                *counts.entry(binding.egress.0).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// The visa a new flow, whose first packet has `five_tuple`, may be
@@ -1202,6 +1219,29 @@ pub mod tests {
             ingress: ForwardingEntry(link, tether),
             egress: ForwardingEntry(link, 1),
         }
+    }
+
+    /// zl-zipline#321: streams are counted per link in one pass, on either
+    /// side, and a stream in and out over the same link counts once.
+    #[test]
+    fn test_streams_by_link() {
+        let mut table = VisaTable::new();
+        for (visa_id, bindings) in [
+            (7000, vec![binding_on(5, 17), binding_on(5, 18)]),
+            (
+                7001,
+                vec![StreamBinding {
+                    ingress: ForwardingEntry(5, 19),
+                    egress: ForwardingEntry(6, 2),
+                }],
+            ),
+        ] {
+            table.bindings.insert(visa_id, bindings);
+        }
+        let counts = table.streams_by_link();
+        assert_eq!(counts.get(&5), Some(&3));
+        assert_eq!(counts.get(&6), Some(&1));
+        assert_eq!(counts.len(), 2);
     }
 
     /// The ingress entries of the removed `bindings`: the streams a

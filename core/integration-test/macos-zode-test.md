@@ -203,8 +203,8 @@ Leave it running and open a **second terminal** for the checks. Run
 * `ifconfig utun9` shows `fd5a:5052::3 prefixlen 32`;
   `netstat -rn -f inet6 | grep fd5a:5052` shows `fd5a:5052::/32` on
   `utun9`.
-* `netstat -an -p udp` shows `*.5000`; `./ph-cli link show` shows one link,
-  `<relay-ip>:5000 (Active)`; `./ph-cli counters` answers.
+* `netstat -an -p udp` shows `*.5000`; `./ph-cli link show --connections`
+  shows one link, `<relay-ip>:5000 (Active)`; `./ph-cli counters` answers.
 * relay.log: `Started Zode link with <Mac IP>:5000 as the answerer`, then
   `handed bootstrap visas [...] to "zb"`. The relay's topology goes from
   `peer unset, ... peer cn "zb"` to `peer <Mac IP>:5000, ... peer cn "zb"`:

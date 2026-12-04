@@ -408,7 +408,9 @@ it was about the adapter or node role, the entry says what replaced it.
   caller switches by replacing the word `node` with `zode`. `ph-cli counters`,
   `link show [id]` and `tun` keep their output formats, except that
   `link show` no longer prints `Actor state:` or `Last auth failure:` (no
-  actor is authorized over a link). **Upgrade `ph` and `ph-cli` together:**
+  actor is authorized over a link). Since zl-zipline#321 the per-connection
+  list is `link show --connections`; plain `link show` lists the Zode links
+  by peer (`docs/ZODE_LINKS.md`, *Design decisions*). **Upgrade `ph` and `ph-cli` together:**
   `adapter/admin-api/cli.capnp` changed the `CmdLineInter` interface ID and
   renumbered its methods, so an older `ph-cli` cannot call a new `ph`, not
   even for `counters` or `tun`. Command-line options override the config

@@ -32,6 +32,10 @@ interface CmdLineInter @0xb4710198e6a4bf99 {
     # holds the visas' A2A session keys.
     showVisaSummary      @19 () -> (summary: Text);
     showVisa             @20 (id: UInt64) -> (result: Text);
+    # zl-zipline#321: `ph-cli link show`, read-only: one row per Zode link
+    # by peer, then the refused links. `showLinkSummary` still serves
+    # `link show --connections`.
+    showZodeLinks        @21 () -> (result: Text);
 }
 
 # The TUN interface ph opened (zipline#202). `zprAddrs` lists only the

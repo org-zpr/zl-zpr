@@ -320,8 +320,8 @@ the `web` and `laptop` hosts:
     sudo ./ph zode -c /path/to/laptop-conf.toml
 
 Each dials the relay, receives bootstrap visas from it, connects to the visa
-service, and logs `registered VSS`. `ph-cli link show` on each shows its
-link to the relay `(Active)`. Now start the web service on `web`, and
+service, and logs `registered VSS`. `ph-cli link show` on each lists its
+link to the relay `up`. Now start the web service on `web`, and
 `laptop` can reach it at `http://[fd5a:5052::3]/`.
 
 

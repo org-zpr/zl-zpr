@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use crate::auth_agent::{AuthAgentHandle, AuthFailureReason, OidcCredentialRequest};
+use crate::link_show;
 use crate::link_state::{LinkEvent, LinkState};
 use crate::logging;
 use crate::logging::{levels, targets};
@@ -14,7 +15,7 @@ use crate::sys;
 use crate::sys::control::ControlListener;
 use crate::test_packet::TestPacketMetrics;
 use crate::visa_show;
-use crate::visa_table::Visa;
+use crate::visa_table::{Visa, VisaTable};
 use crate::zdp::TerminateReason;
 use admin_api::v1 as cli;
 use cbpf_rs;
@@ -22,6 +23,7 @@ use cli::cmd_line_inter as svc;
 use core::future::Future;
 use hdrhistogram::Histogram;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::SQRT_2;
 use std::fmt::Write;
 use std::net::IpAddr;
@@ -151,6 +153,62 @@ struct AdminServiceImpl {
     /// ([sys::capture_supported]; injected so tests can exercise the
     /// unsupported path on unix).
     capture_supported: bool,
+}
+
+impl AdminServiceImpl {
+    /// What the connection `link_id` says about its link for `link show`
+    /// (zl-zipline#321): its peer's substrate address, its average round
+    /// trip, and the streams bound over it from `streams_by_link`
+    /// ([VisaTable::streams_by_link]). `None` if it is gone. The peer-table
+    /// entry is released before this returns.
+    fn connection_facts(
+        &self,
+        link_id: LinkId,
+        streams_by_link: &HashMap<LinkId, usize>,
+    ) -> Option<link_show::ConnectionFacts> {
+        let (substrate_addr, rtt) = self
+            .asm
+            .peer_table
+            .get(link_id)
+            .map(|peer| (peer.substrate_addr, peer.link_state_machine.average_rtt()))?;
+        Some(link_show::ConnectionFacts {
+            substrate_addr,
+            rtt,
+            streams: streams_by_link.get(&link_id).copied().unwrap_or(0),
+        })
+    }
+
+    /// The `visa show` summary table (zl-zipline#321) of the held visas
+    /// `select` picks from the visa table: the header, then one line per
+    /// visa, sorted by ID; and how many visas that is. Collected under the
+    /// visa-table read lock, formatted after it is released (zipline#9).
+    fn visa_summary_table(&self, select: impl Fn(&VisaTable) -> Vec<VisaId>) -> (usize, String) {
+        let mut held: Vec<(VisaId, Visa, usize, Option<VisaId>)> = {
+            let table = self.asm.visa_table.read().unwrap();
+            select(&table)
+                .into_iter()
+                .filter_map(|id| {
+                    let visa = table.get(id)?.clone();
+                    Some((id, visa, table.bindings(id).len(), table.successor_of(id)))
+                })
+                .collect()
+        };
+        held.sort_by_key(|(id, ..)| *id);
+
+        let now = self.asm.vs_clock.now();
+        let dock_addr = self.asm.get_local_dock_addr();
+        let local_addrs = self.asm.get_local_zpr_addrs_std();
+        let mut text = visa_show::summary_header();
+        text.push('\n');
+        for (_, visa, streams, successor) in &held {
+            let role = visa_show::visa_role(visa, &dock_addr, &local_addrs);
+            text.push_str(&visa_show::visa_summary_line(
+                visa, role, *streams, *successor, now,
+            ));
+            text.push('\n');
+        }
+        (held.len(), text)
+    }
 }
 
 impl svc::Server for AdminServiceImpl {
@@ -410,6 +468,9 @@ impl svc::Server for AdminServiceImpl {
         Ok(())
     }
 
+    /// `ph-cli link show <id>`: one connection. A Zode link adds its peer's
+    /// CN, which end this Zode is, and the visas with a stream bound over it
+    /// (zl-zipline#321). Each lock is released before formatting.
     async fn show_link(
         self: Rc<Self>,
         params: svc::ShowLinkParams,
@@ -419,21 +480,65 @@ impl svc::Server for AdminServiceImpl {
         let id = params.get()?.get_id();
         debug!(target: RPC, "Show {} requested", self.asm.formatted_link_id(id));
 
-        let mut results_builder = results.get();
-        let response = match self.asm.peer_table.get(id) {
-            Some(peer) => {
-                let lsm = &peer.link_state_machine;
-
-                format!(
-                    "Link {id} info:\nSubstrate Address: {}\n{}{}",
-                    peer.substrate_addr, lsm, peer.actor_auth,
-                )
+        let link = self.asm.peer_table.get(id).map(|peer| {
+            let lsm = &peer.link_state_machine;
+            let text = format!(
+                "Link {id} info:\nSubstrate Address: {}\n{}{}",
+                peer.substrate_addr, lsm, peer.actor_auth,
+            );
+            let zode_end = lsm.zode_end().cloned();
+            (text, zode_end, peer.verified_peer_cn())
+        });
+        let response = match link {
+            Some((mut text, Some(end), peer_cn)) => {
+                let _ = writeln!(
+                    text,
+                    "  Peer CN: {}",
+                    link_show::cn_text(peer_cn.as_deref())
+                );
+                let _ = writeln!(text, "  End: {}", link_show::end_text(&end));
+                let (count, table) = self.visa_summary_table(|visas| visas.visas_bound_over(id));
+                let _ = writeln!(text, "  Visas bound over it: {count}");
+                if count > 0 {
+                    text.push_str(&table);
+                }
+                text
             }
+            Some((text, None, _)) => text,
             None => format!("No such link {id}\n"),
         };
 
-        results_builder.set_result(response);
+        results.get().set_result(response);
 
+        Ok(())
+    }
+
+    /// `ph-cli link show` (zl-zipline#321): one row per Zode link, by peer
+    /// CN, then the refused links. The records are copied, and each
+    /// connection read, with every lock released before formatting.
+    async fn show_zode_links(
+        self: Rc<Self>,
+        _: svc::ShowZodeLinksParams,
+        mut results: svc::ShowZodeLinksResults,
+    ) -> Result<(), capnp::Error> {
+        debug!(target: RPC, "Show Zode links procedure initiated");
+        // One pass over the visa table, under its read lock alone.
+        let streams_by_link = self.asm.visa_table.read().unwrap().streams_by_link();
+        let links: Vec<_> = self
+            .asm
+            .zode_links
+            .records()
+            .into_iter()
+            .map(|(peer_cn, record)| {
+                let facts = record
+                    .link_id
+                    .and_then(|id| self.connection_facts(id, &streams_by_link));
+                (peer_cn, record, facts)
+            })
+            .collect();
+        let refusals = self.asm.zode_links.refusals();
+        let text = link_show::zode_links_text(&links, &refusals, crate::zode_links::now());
+        results.get().set_result(text);
         Ok(())
     }
 
@@ -637,34 +742,7 @@ impl svc::Server for AdminServiceImpl {
         mut results: svc::ShowVisaSummaryResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: RPC, "Show visa summary procedure initiated");
-        let mut held: Vec<(VisaId, Visa, usize, Option<VisaId>)> = {
-            let table = self.asm.visa_table.read().unwrap();
-            table
-                .iter()
-                .map(|(id, visa)| {
-                    (
-                        id,
-                        visa.clone(),
-                        table.bindings(id).len(),
-                        table.successor_of(id),
-                    )
-                })
-                .collect()
-        };
-        held.sort_by_key(|(id, ..)| *id);
-
-        let now = self.asm.vs_clock.now();
-        let dock_addr = self.asm.get_local_dock_addr();
-        let local_addrs = self.asm.get_local_zpr_addrs_std();
-        let mut text = visa_show::summary_header();
-        text.push('\n');
-        for (_, visa, streams, successor) in &held {
-            let role = visa_show::visa_role(visa, &dock_addr, &local_addrs);
-            text.push_str(&visa_show::visa_summary_line(
-                visa, role, *streams, *successor, now,
-            ));
-            text.push('\n');
-        }
+        let (_, text) = self.visa_summary_table(|table| table.iter().map(|(id, _)| id).collect());
         results.get().set_summary(text);
         Ok(())
     }
@@ -2121,6 +2199,139 @@ mod test {
                 assert_no_key_material(&detail);
 
                 assert_eq!(show(7001).await, "No such visa 7001\n");
+            })
+            .await
+    }
+
+    /// zl-zipline#321: `showZodeLinks` lists the Zode links by peer, with
+    /// the refused ones under them; `showLinkSummary` (`link show
+    /// --connections`) keeps the format the integration helpers match; and
+    /// `showLink` on a Zode link adds its peer CN, its end and the visas
+    /// bound over it.
+    #[tokio::test]
+    async fn test_show_zode_links_connections_and_one_link() {
+        use crate::visa_show::tests::{port_visa, zb, zc};
+        use crate::visa_table::tests::{binding_on, never_expires};
+        use crate::zode_links::tests::{answered_up, driven_zode, set_topology};
+        use zpr::vsapi_types::{DockPepType, EndpointT};
+
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                // b has the lower address, so it owns the link and dials in.
+                set_topology(
+                    &asm,
+                    vec![peer_table::test::topology_link_at(
+                        "b",
+                        "fd5a::9".parse().unwrap(),
+                    )],
+                );
+                let link = answered_up(&asm, "b", 7400);
+                {
+                    let mut table = asm.visa_table.write().unwrap();
+                    let visa = port_visa(
+                        7000,
+                        DockPepType::TCP,
+                        (zb(), 0),
+                        (zc(), 80),
+                        EndpointT::Any,
+                        never_expires(),
+                    );
+                    table.insert_visa(visa.visa().clone()).unwrap();
+                    table
+                        .bind(7000, binding_on(link, 17), std::time::SystemTime::now())
+                        .unwrap();
+                }
+                asm.zode_links.record_refusal(
+                    "127.0.0.1:7401".parse().unwrap(),
+                    Some("zc".to_owned()),
+                    crate::link_state::ZodeEnd::Answerer,
+                    "unknown CN".to_owned(),
+                );
+                let (service, _client) = duplex_admin_client(asm);
+
+                let response = service
+                    .show_zode_links_request()
+                    .send()
+                    .promise
+                    .await
+                    .unwrap();
+                let text = response
+                    .get()
+                    .unwrap()
+                    .get_result()
+                    .unwrap()
+                    .to_string()
+                    .unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(lines[0], link_show::header(), "{text}");
+                let link_text = link.to_string();
+                let mut row = lines[1].split_whitespace().collect::<Vec<_>>();
+                // SINCE runs on the real clock: only its form is fixed.
+                let since = row.remove(6);
+                assert!(
+                    since.ends_with('s') && since[..since.len() - 1].parse::<u64>().is_ok(),
+                    "{text}"
+                );
+                assert_eq!(
+                    row,
+                    [
+                        "b",
+                        "topology",
+                        "peer",
+                        "up",
+                        link_text.as_str(),
+                        "127.0.0.1:7400",
+                        "-",
+                        "1"
+                    ],
+                    "{text}"
+                );
+                assert_eq!(lines[2..4], ["", "Refused (last 1):"], "{text}");
+                assert!(
+                    lines[4].contains(" 127.0.0.1:7401 ")
+                        && lines[4].ends_with("answerer unknown CN"),
+                    "{text}"
+                );
+                assert_eq!(lines.len(), 5, "{text}");
+
+                let response = service
+                    .show_link_summary_request()
+                    .send()
+                    .promise
+                    .await
+                    .unwrap();
+                let summary = response.get().unwrap().get_summary().unwrap();
+                assert_eq!(summary.len(), 1);
+                let connection = summary.get(0).unwrap().to_string().unwrap();
+                assert!(
+                    connection.starts_with(&format!("  {link}: 127.0.0.1:7400 (Active)\n")),
+                    "the format active_links_to matches: {connection:?}"
+                );
+
+                let mut request = service.show_link_request();
+                request.get().set_id(link);
+                let response = request.send().promise.await.unwrap();
+                let detail = response
+                    .get()
+                    .unwrap()
+                    .get_result()
+                    .unwrap()
+                    .to_string()
+                    .unwrap();
+                assert!(
+                    detail.starts_with(&format!(
+                        "Link {link} info:\nSubstrate Address: 127.0.0.1:7400\n"
+                    )),
+                    "{detail}"
+                );
+                assert!(
+                    detail.contains("\n  Peer CN: b\n  End: answerer\n  Visas bound over it: 1\n"),
+                    "{detail}"
+                );
+                let visa_lines: Vec<&str> = detail.lines().rev().take(2).collect();
+                assert!(visa_lines[0].starts_with("7000 "), "{detail}");
+                assert_eq!(visa_lines[1], visa_show::summary_header(), "{detail}");
             })
             .await
     }

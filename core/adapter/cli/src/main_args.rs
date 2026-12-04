@@ -186,8 +186,14 @@ pub struct LinkArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LinkCommands {
-    /// Show a link's status
-    Show { id: Option<u32> },
+    /// Show the Zode links by peer, then the refused ones; `--connections`
+    /// lists every connection, and an ID shows one connection
+    Show {
+        id: Option<u32>,
+        /// List every connection by link ID instead
+        #[arg(long, conflicts_with = "id")]
+        connections: bool,
+    },
     /// Start a link
     Start { id: u32 },
     /// Stop a link
@@ -317,6 +323,30 @@ mod tests {
                 .command,
             Some(Commands::LoginStatus)
         ));
+    }
+
+    /// zl-zipline#321: `link show` parses by peer (no argument), with
+    /// `--connections`, and with a link ID; `--connections` takes no ID.
+    #[test]
+    fn link_show_parses_by_peer_connections_and_id() {
+        for (args, want_id, want_connections) in [
+            (vec!["ph-cli", "link", "show"], None, false),
+            (vec!["ph-cli", "link", "show", "--connections"], None, true),
+            (vec!["ph-cli", "link", "show", "3"], Some(3), false),
+        ] {
+            match CmdlineArgs::try_parse_from(&args).map(|parsed| parsed.command) {
+                Ok(Some(Commands::Link(LinkArgs {
+                    command: LinkCommands::Show { id, connections },
+                }))) => {
+                    assert_eq!(id, want_id, "{args:?}");
+                    assert_eq!(connections, want_connections, "{args:?}");
+                }
+                other => panic!("{args:?} should parse to link show: {other:?}"),
+            }
+        }
+        assert!(
+            CmdlineArgs::try_parse_from(["ph-cli", "link", "show", "3", "--connections"]).is_err()
+        );
     }
 
     /// zl-zipline#321: `visa show` parses with and without a visa ID.

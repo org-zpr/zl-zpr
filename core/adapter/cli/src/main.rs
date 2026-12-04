@@ -274,8 +274,15 @@ async fn process_command(command: Commands, socket: &PathBuf) -> Result<bool, Cl
                     frequency,
                 } => perf_sample_task(service, duration, frequency).await?,
                 Commands::Link(link) => match link.command {
-                    LinkCommands::Show { id: None } => show_link_summary_task(service).await?,
-                    LinkCommands::Show { id: Some(id) } => show_link_task(service, id).await?,
+                    LinkCommands::Show {
+                        id: None,
+                        connections: false,
+                    } => show_zode_links_task(service).await?,
+                    LinkCommands::Show {
+                        id: None,
+                        connections: true,
+                    } => show_link_summary_task(service).await?,
+                    LinkCommands::Show { id: Some(id), .. } => show_link_task(service, id).await?,
                     LinkCommands::Start { id } => start_link_task(service, id).await?,
                     LinkCommands::Stop { id } => stop_link_task(service, id).await?,
                     LinkCommands::Reset { id } => reset_link_task(service, id).await?,
@@ -631,6 +638,14 @@ async fn perf_sample_task(
     Ok(())
 }
 
+/// `link show` (zl-zipline#321): print ph's Zode links by peer, as is.
+async fn show_zode_links_task(service: svc::Client) -> Result<(), CliError> {
+    let response = service.show_zode_links_request().send().promise.await?;
+    print_text(&response.get()?.get_result()?.to_string()?);
+    Ok(())
+}
+
+/// `link show --connections`: every connection, by link ID.
 async fn show_link_summary_task(service: svc::Client) -> Result<(), CliError> {
     let request = service.show_link_summary_request();
 
