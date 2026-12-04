@@ -116,15 +116,6 @@ fn closed_at(state: LinkState) -> &'static str {
     }
 }
 
-/// How a Zode link refused at `KeyingDone` starts its close reason.
-const REFUSED_PREFIX: &str = "refused: ";
-
-/// Whether the close reason `reason` says the link was refused at
-/// `KeyingDone`, rather than closed at a stage ([closed_at]).
-pub fn is_refusal(reason: &str) -> bool {
-    reason.starts_with(REFUSED_PREFIX)
-}
-
 /// Lives in a [LinkStateWrapper]
 pub struct LinkData {
     echo_success: u64, // Echo requests received response
@@ -350,6 +341,16 @@ impl LinkStateWrapper {
     /// `KeyingDone`. `None` while it has not.
     pub fn close_reason(&self) -> Option<String> {
         self.locked_fsm.lock().unwrap().close_reason.clone()
+    }
+
+    /// Set this link's close reason to `reason`, unless it has begun to
+    /// close already and has one: then that earlier reason stands.
+    pub fn set_close_reason_if_unset(&self, reason: &str) {
+        self.locked_fsm
+            .lock()
+            .unwrap()
+            .close_reason
+            .get_or_insert_with(|| reason.to_owned());
     }
 
     /// The average keep-alive round trip of this link, or `None` before
@@ -680,7 +681,7 @@ impl LinkStateWrapper {
             };
             if let Err(reason) = verdict {
                 warn!(target: LINK_STATE, "{} refusing Zode link with peer CN {peer_cn:?}: {reason}; closing", asm.formatted_link_id(link_id));
-                locked_fsm.close_reason = Some(format!("{REFUSED_PREFIX}{reason}"));
+                locked_fsm.close_reason = Some(format!("refused: {reason}"));
                 drop(sa);
                 drop(peer_state);
                 drop(locked_fsm);

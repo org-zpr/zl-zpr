@@ -32,7 +32,9 @@ use crate::config::Config;
 use crate::link_state::{LinkEvent, LinkType, ZodeEnd};
 use crate::prelude::*;
 use crate::zdp::TerminateReason;
-use crate::zode_link_record::{Action, Event, Kind, LinkRecord, Timer, system_jitter};
+use crate::zode_link_record::{
+    Action, Event, Kind, LinkRecord, Timer, WINDOW_ENDED, system_jitter,
+};
 use libnode::error::VSApiError;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -511,7 +513,15 @@ fn drive(asm: &Arc<Assembly>, peer_cn: &str, serial: Option<u64>, event: Event) 
                         }
                     });
                 }
-                Action::Close(link_id) => close_link(asm, link_id, "the link-up window ended"),
+                Action::Close(link_id) => {
+                    // An attempt already closing keeps its own reason, which
+                    // then names the window's last attempt (zl-zipline#321).
+                    if let Some(peer) = asm.peer_table.get(link_id) {
+                        peer.link_state_machine
+                            .set_close_reason_if_unset(WINDOW_ENDED);
+                    }
+                    close_link(asm, link_id, WINDOW_ENDED)
+                }
                 Action::Arm {
                     timer,
                     after,
