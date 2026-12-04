@@ -6492,6 +6492,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "rcgen",
  "reqwest",
  "rustls",
  "rustls-pemfile",
