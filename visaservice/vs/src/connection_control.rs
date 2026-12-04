@@ -337,6 +337,8 @@ fn unix_secs(t: SystemTime) -> u64 {
 /// The session anchors of an OIDC login, as read back from an actor
 /// ([current_oidc_session]).
 struct OidcSessionAnchors {
+    /// The provider subject the login authenticated.
+    sub: String,
     /// The login's authentication moment: fixed for the session.
     auth_time: SystemTime,
     /// The mint moment of the latest token the session was renewed with.
@@ -345,7 +347,7 @@ struct OidcSessionAnchors {
 
 /// The session of the OIDC provider `source` that `actor` carries, if the
 /// provider still stands behind it at `revision` (zl-zipline#322): the claims
-/// stamp equals `revision`, and the stamp and both session anchors are
+/// stamp equals `revision`, and the stamp and every session anchor are
 /// vouched for by `source` and unexpired at `now`. `None` otherwise -- a copy
 /// established under an earlier revision (before a flush, a rebuilt store or a
 /// restart), one whose session state is missing or was not written by that
@@ -371,6 +373,7 @@ fn current_oidc_session(
         return None;
     }
     Some(OidcSessionAnchors {
+        sub: vouched(crate::trusted_services::session_sub_key(source))?.to_string(),
         auth_time: anchor(crate::trusted_services::session_auth_time_key(source))?,
         iat: anchor(crate::trusted_services::session_iat_key(source))?,
     })
@@ -1013,8 +1016,9 @@ impl ConnectionControl {
     /// revision it was established under (zl-zipline#322). The claims stamp
     /// ([crate::trusted_services::claims_stamp_key]) holds `revision`, the
     /// provider's revision captured before the token was validated. The
-    /// session anchors ([crate::trusted_services::session_auth_time_key],
-    /// [crate::trusted_services::session_iat_key]) hold the token's
+    /// session anchors ([crate::trusted_services::session_sub_key],
+    /// [crate::trusted_services::session_auth_time_key],
+    /// [crate::trusted_services::session_iat_key]) hold the token's `sub`,
     /// `auth_time` and `iat`, which a renewal is bound to. All of it reaches
     /// the actor in the same write, and is replaced or withdrawn together.
     /// Every reader rejects a copy whose stamp does not equal the provider's
@@ -1036,6 +1040,10 @@ impl ConnectionControl {
                 .builder(crate::trusted_services::claims_stamp_key(svc.id()))
                 .expires(expires)
                 .value(revision.to_string()),
+            source
+                .builder(crate::trusted_services::session_sub_key(svc.id()))
+                .expires(expires)
+                .value(token.sub.clone()),
             source
                 .builder(crate::trusted_services::session_auth_time_key(svc.id()))
                 .expires(expires)
@@ -1173,20 +1181,24 @@ impl ConnectionControl {
         };
 
         // Session binding: the token's subject must be the admitted subject
-        // this actor carries (its mapped sub attribute, vouched for by this
-        // provider), and the token must continue the session whose anchors
-        // the actor carries.
+        // this actor carries (its mapped sub attribute), and the token must
+        // continue the session whose anchors the actor carries: the same
+        // subject as the session's subject anchor (an attribute enrichment
+        // cannot replace), the same `auth_time`, a newer `iat`.
         let Some(sub_key) = svc.mapped_sub_key() else {
             info!(target: CC, "reauth rejected: provider '{}' maps no sub claim", svc.id());
             return Err(reject());
         };
         let sub_matches_actor = actor
             .get_attribute(&sub_key)
-            .filter(|a| a.get_source() == svc.id())
             .and_then(|a| a.get_single_value().ok())
             .is_some_and(|actor_sub| actor_sub == token.sub);
         if !sub_matches_actor {
             info!(target: CC, "reauth rejected: token sub does not match the actor's admitted sub");
+            return Err(reject());
+        }
+        if anchors.sub != token.sub {
+            info!(target: CC, "reauth rejected: token sub does not match the session's subject");
             return Err(reject());
         }
         let (admitted_auth_time, admitted_iat) = (anchors.auth_time, anchors.iat);
@@ -12443,6 +12455,30 @@ pub(crate) mod tests {
         cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
             .await
             .expect_err("expired anchors: refused");
+    }
+
+    /// zl-zipline#322 (local Codex review): the renewal is bound to the
+    /// subject recorded in the session anchors, not to the mapped subject
+    /// attribute, which enrichment from a queryable source may replace with the
+    /// same value under its own source: such an actor still renews.
+    #[tokio::test]
+    async fn test_renewal_binds_to_the_session_subject_anchor() {
+        let (asm, cc, actor, via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        edit_stored(&asm, addr, |a| {
+            let sub = a.get_attribute("user.oidc-subject").cloned().unwrap();
+            a.add_attribute(
+                AttributeSource::new("files")
+                    .builder(sub.get_key())
+                    .expires(sub.get_expires())
+                    .values(sub.get_value().to_vec()),
+            )
+            .unwrap();
+        })
+        .await;
+        cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
+            .await
+            .expect("the session's subject anchor binds the renewal");
     }
 
     /// Behaviour 25: the session anchors are attributes of the provider, not

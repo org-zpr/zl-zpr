@@ -73,6 +73,14 @@ pub(crate) fn claims_stamp_key(source: &str) -> String {
     format!("zpr.claims_revision.{source}")
 }
 
+/// The key of the session anchor holding the provider subject (`sub`) the
+/// login whose claims from the OIDC provider `source` the actor carries
+/// authenticated: a renewal must present the same. Written, sourced and
+/// expiring with the claims and the claims stamp ([claims_stamp_key]).
+pub(crate) fn session_sub_key(source: &str) -> String {
+    format!("zpr.session_sub.{source}")
+}
+
 /// The key of the session anchor holding the `auth_time` (UNIX seconds) of the
 /// login whose claims from the OIDC provider `source` the actor carries: fixed
 /// for the session, a renewal must present the same. Written, sourced and

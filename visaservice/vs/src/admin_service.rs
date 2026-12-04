@@ -1248,15 +1248,17 @@ async fn service_changed(
         )
     };
 
-    if !ts_mgr.has_source(&svc_id) {
+    // One read of the configured services answers both whether the source
+    // exists and whether it can be queried, so a concurrent policy install
+    // cannot fall between the two. A source whose attributes arrive with a
+    // credential (OIDC) keeps nothing per identity: an actor's claims from it
+    // carry the revision they were validated under, so it can be invalidated
+    // only as a whole (a flush moves its revision for every actor at once). A
+    // targeted notification is refused and changes nothing (zl-zipline#322).
+    let Some(queryable) = ts_mgr.source_is_queryable(&svc_id) else {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    // A source whose attributes arrive with a credential (OIDC) keeps nothing
-    // per identity: an actor's claims from it carry the revision they were
-    // validated under, so it can be invalidated only as a whole (a flush moves
-    // its revision for every actor at once). A targeted notification is
-    // refused and changes nothing (zl-zipline#322).
-    if identities.is_some() && ts_mgr.source_is_queryable(&svc_id) == Some(false) {
+    };
+    if identities.is_some() && !queryable {
         debug!(target: ADMIN, "targeted change notification for {} refused: the source can only be flushed as a whole", svc_id);
         return (
             StatusCode::BAD_REQUEST,

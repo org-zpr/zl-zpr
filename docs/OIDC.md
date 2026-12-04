@@ -1078,7 +1078,7 @@ a credential's claims reach an actor only through a committed authentication,
 and each session keeps its own. All OIDC session state lives on the actor
 and carries the provider revision it was established under; every reader
 rejects a mismatch. The claims, and the session anchors a renewal is bound to
-(`auth_time` and `iat`), carry in the same actor write a stamp holding the
+(`sub`, `auth_time` and `iat`), carry in the same actor write a stamp holding the
 provider revision captured before the token was validated. The store keeps
 only the provider configuration, keys and that revision, and offers no
 attribute lookup (trusted services split into a base contract and an
@@ -1286,7 +1286,7 @@ restart that drops the login and prompts the resident agent again.
   `max_auth_age_seconds >= expiration_seconds` (zipline#41). `compiler/`
   0.18.0.
 - **The dual clock** — `ValidatedToken` carries `iat`, each actor session's
-  anchors on the actor record `auth_time` and `iat`, `user.zpr.authority` expires at
+  anchors on the actor record `sub`, `auth_time` and `iat`, `user.zpr.authority` expires at
   `min(iat + expiration_seconds, auth_time + max_auth_age_seconds)`, and the
   `auth_time`-to-`iat` fallback is a hard rejection when the provider allows
   offline access (zipline#42). `POLICY_MIN_COMPILER_MINOR` raised to 18.

@@ -1971,9 +1971,10 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
   cannot renew; it logs in again.
 - **All OIDC session state lives on the actor and carries the provider
   revision it was established under; every reader rejects a mismatch.** The
-  session anchors a renewal is bound to, the login's `auth_time` and the
-  latest token's `iat`, are internal attributes
-  `zpr.session_auth_time.<source>` and `zpr.session_iat.<source>`, vouched
+  session anchors a renewal is bound to, the login's `sub` and `auth_time`
+  and the latest token's `iat`, are internal attributes
+  `zpr.session_sub.<source>`, `zpr.session_auth_time.<source>` and
+  `zpr.session_iat.<source>`, vouched
   for by the provider and written in the same actor write as the claims and
   the stamp, expiring with them; the OIDC store keeps no session state. The
   only state outside the actor is the provider's revision (and the login
