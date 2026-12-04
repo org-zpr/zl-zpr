@@ -73,6 +73,22 @@ pub(crate) fn claims_stamp_key(source: &str) -> String {
     format!("zpr.claims_revision.{source}")
 }
 
+/// The key of the session anchor holding the `auth_time` (UNIX seconds) of the
+/// login whose claims from the OIDC provider `source` the actor carries: fixed
+/// for the session, a renewal must present the same. Written, sourced and
+/// expiring with the claims and the claims stamp ([claims_stamp_key]).
+pub(crate) fn session_auth_time_key(source: &str) -> String {
+    format!("zpr.session_auth_time.{source}")
+}
+
+/// The key of the session anchor holding the `iat` (UNIX seconds) of the latest
+/// token from the OIDC provider `source` whose claims the actor carries: a
+/// renewal must present a strictly newer one. Written, sourced and expiring
+/// with the claims and the claims stamp ([claims_stamp_key]).
+pub(crate) fn session_iat_key(source: &str) -> String {
+    format!("zpr.session_iat.{source}")
+}
+
 /// Intersect the policy's lookup-identity keys (see `Policy::lookup_identity_keys`)
 /// with a set of attributes -- authenticated claims at connect time, the actor's
 /// attributes at refresh time -- producing the (key, value) pairs to send to trusted

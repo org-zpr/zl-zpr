@@ -5009,7 +5009,7 @@ mod e2e_actor_guard {
             .await
             .expect("OIDC-only connect must authorize");
         assert!(
-            authenticated.0.get_attribute(key::CN).is_none(),
+            authenticated.get_attribute(key::CN).is_none(),
             "fixture must be CN-less; the defect class is a CN-less actor"
         );
         // Store it exactly the way vsapi_worker::authorize_connect does.

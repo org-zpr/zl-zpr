@@ -77,6 +77,8 @@ impl RefreshOutcome {
 /// ### Errors
 /// - `StoreError` if the write back fails. No revision is recorded, so the next request
 ///   retries the whole refresh.
+/// - `WriteConflict` if the actor changed or left while the refresh was in flight
+///   ([commit_refresh]): nothing was written, and the refresh may start over.
 /// - `AttributesIndeterminate` if a revision-stale source could not be reached. The
 ///   actor has been stripped of that source's attributes and persisted in that state,
 ///   but callers must treat the result as a denial rather than evaluate it: absence is
@@ -97,14 +99,9 @@ pub(crate) async fn refresh_and_persist_actor(
     if outcome.changed {
         // The attributes moved, so the services they grant may have too: the commit
         // recomputes them under the policy current then.
-        if !commit_refresh(asm, &read_before, actor, psnap.vinst(), during_renewal).await? {
-            // The actor changed or left while the refresh was in flight: nothing to
-            // write back, and no revision to record against an actor not written.
-            return Err(ServiceError::Internal(format!(
-                "actor {:?} changed or left during attribute refresh",
-                actor.get_zpr_addr()
-            )));
-        }
+        // A write conflict (the actor changed or left while the refresh was in
+        // flight) returns here: no revision to record against an actor not written.
+        commit_refresh(asm, &read_before, actor, psnap.vinst(), during_renewal).await?;
     }
 
     // No ZPR address means refresh_expired_attributes did nothing at all (an actor
@@ -149,7 +146,7 @@ pub(crate) enum DuringRenewal {
 /// actor stored now is not exactly `read_before` -- a renewal, a login or
 /// logout, a reconnect, another refresh or any other write landed while the
 /// refresh was in flight, or the address now holds another actor -- nothing is
-/// written and this returns false (zl-zipline#322). The refresh was computed
+/// written and this fails `WriteConflict` (zl-zipline#322). The refresh was computed
 /// from `read_before`, so writing it over a newer actor would put back what
 /// that write replaced. Every writer of an actor's credential claims commits
 /// under the same lock, and a renewal rechecks its own read under it too, so
@@ -172,9 +169,16 @@ pub(crate) async fn commit_refresh(
     refreshed: &mut Actor,
     prepared_vinst: u64,
     during_renewal: DuringRenewal,
-) -> Result<bool, ServiceError> {
+) -> Result<(), ServiceError> {
+    /// The refresh of the actor at `addr` was not written: the actor stored is not
+    /// the one it read.
+    fn conflict(addr: impl std::fmt::Debug) -> ServiceError {
+        ServiceError::WriteConflict(format!(
+            "actor {addr:?} changed or left during attribute refresh"
+        ))
+    }
     let Some(zpr_addr) = refreshed.get_zpr_addr().copied() else {
-        return Ok(false);
+        return Err(conflict(None::<IpAddr>));
     };
     let ops = asm.topo_mgr.ops().await;
     let commit_guard = asm.policy_mgr.node_commit_lock.lock().await;
@@ -186,7 +190,7 @@ pub(crate) async fn commit_refresh(
         )));
     }
     let Some(stored) = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await? else {
-        return Ok(false);
+        return Err(conflict(zpr_addr));
     };
     if is_node
         && during_renewal == DuringRenewal::GiveWay
@@ -202,7 +206,7 @@ pub(crate) async fn commit_refresh(
     }
     if stored != *read_before {
         debug!(target: VREQ, "not committing attribute refresh for {zpr_addr}: the actor changed while it was refreshed");
-        return Ok(false);
+        return Err(conflict(zpr_addr));
     }
     restamp_services(&asm.policy_mgr.get_current(), refreshed);
     asm.actor_mgr
@@ -210,7 +214,7 @@ pub(crate) async fn commit_refresh(
         .await?;
     drop(commit_guard);
     drop(ops);
-    Ok(true)
+    Ok(())
 }
 
 /// Recompute the services the actor provides ([key::SERVICES]) from its current
@@ -540,9 +544,12 @@ fn prune_from_source(actor: &mut Actor, source: &str, pred: impl Fn(&Attribute) 
 /// an unreachable trusted service (`AttributesIndeterminate`).
 ///
 /// A refresh whose commit found the actor changed meanwhile (a session resume, a
-/// renewal: [commit_refresh] writes only over the actor it read) is started over
-/// from the actor as stored now, up to [RECONCILE_REFRESH_ATTEMPTS] times, so the
-/// policy pass still judges a node on services recalculated from fresh claims.
+/// renewal: [commit_refresh] writes only over the actor it read, and fails
+/// `WriteConflict` otherwise) is started over from the actor as stored now, up to
+/// [RECONCILE_REFRESH_ATTEMPTS] times, so the policy pass still judges a node on
+/// services recalculated from fresh claims. No other failure is retried: in
+/// particular a refresh that persisted its own strip of an unreachable source
+/// (`AttributesIndeterminate`) is reported failed, not asked again.
 ///
 /// Returns `(refreshed, unresolved, failed)`: the refreshed and unresolved counts for
 /// logging, and the addresses whose refresh failed. A caller that evaluates the stored
@@ -560,7 +567,7 @@ pub(crate) async fn refresh_actors(
     for zpr_addr in zpr_addrs {
         let mut attempt = 1;
         loop {
-            let read = match asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
+            let mut actor = match asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
                 Ok(Some(actor)) => actor,
                 Ok(None) => {
                     unresolved += 1;
@@ -572,14 +579,10 @@ pub(crate) async fn refresh_actors(
                     break;
                 }
             };
-            let mut actor = read.clone();
             match refresh_and_persist_actor(asm, &mut actor, DuringRenewal::Commit).await {
                 Ok(true) => refreshed += 1,
                 Ok(false) => {}
-                Err(_)
-                    if attempt < RECONCILE_REFRESH_ATTEMPTS
-                        && changed_since(asm, &zpr_addr, &read).await =>
-                {
+                Err(ServiceError::WriteConflict(_)) if attempt < RECONCILE_REFRESH_ATTEMPTS => {
                     debug!(target: VREQ, "attribute reconcile: actor {zpr_addr} changed during its refresh, refreshing it again");
                     attempt += 1;
                     continue;
@@ -598,15 +601,6 @@ pub(crate) async fn refresh_actors(
 /// How many times [refresh_actors] refreshes an actor that keeps changing while it
 /// is refreshed before it reports the refresh failed.
 const RECONCILE_REFRESH_ATTEMPTS: u32 = 3;
-
-/// Whether an actor is still stored at `zpr_addr` and differs from `read`: another
-/// write landed since `read` was loaded.
-async fn changed_since(asm: &Assembly, zpr_addr: &IpAddr, read: &Actor) -> bool {
-    matches!(
-        asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await,
-        Ok(Some(stored)) if stored != *read
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -1860,6 +1854,32 @@ mod refresh_commit {
         );
     }
 
+    /// zl-zipline#322: the reconciler starts a refresh over only when its commit
+    /// found the actor changed by another write. A refresh that persisted its own
+    /// strip of an unreachable source, and so failed indeterminate, is not
+    /// retried: the source is asked once.
+    #[tokio::test]
+    async fn test_reconciler_does_not_retry_its_own_persisted_strip() {
+        let (asm, _node) = build_sweep_asm(false).await;
+        let svc = register_ts(&asm, &[(TS_KEY, "engineering")]);
+        seed_source_attr(&asm, ACTOR, TS_KEY, "sales").await;
+        svc.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let addr: IpAddr = ACTOR.parse().unwrap();
+
+        let (_refreshed, _unresolved, failed) = refresh_actors(&asm, HashSet::from([addr])).await;
+        assert!(failed.contains(&addr), "the refresh is indeterminate");
+        assert_eq!(
+            stored_attr(&asm, ACTOR, TS_KEY).await,
+            None,
+            "the strip is persisted"
+        );
+        assert_eq!(
+            svc.lookups.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the unreachable source is asked once"
+        );
+    }
+
     /// Round 16 (Codex P1): if the address was recycled to a different actor while
     /// the refresh was in flight, the commit applies nothing to the newcomer: the
     /// attributes were queried with the old actor's identities.
@@ -1884,17 +1904,17 @@ mod refresh_commit {
             .await
             .unwrap();
 
-        assert!(
-            !commit_refresh(
+        assert!(matches!(
+            commit_refresh(
                 &asm,
                 &read_before,
                 &mut refreshed,
                 asm.policy_mgr.get_current_snapshot().vinst(),
                 DuringRenewal::Commit
             )
-            .await
-            .unwrap()
-        );
+            .await,
+            Err(ServiceError::WriteConflict(_))
+        ));
         assert_eq!(stored_attr(&asm, ACTOR, TS_KEY).await, None);
     }
 
@@ -1944,17 +1964,15 @@ mod refresh_commit {
             ))
             .await
             .unwrap();
-        assert!(
-            commit_refresh(
-                &asm,
-                &read_before,
-                &mut refreshed,
-                asm.policy_mgr.get_current_snapshot().vinst(),
-                DuringRenewal::Commit
-            )
-            .await
-            .unwrap()
-        );
+        commit_refresh(
+            &asm,
+            &read_before,
+            &mut refreshed,
+            asm.policy_mgr.get_current_snapshot().vinst(),
+            DuringRenewal::Commit,
+        )
+        .await
+        .expect("the refresh commits");
 
         let stored = asm
             .actor_mgr

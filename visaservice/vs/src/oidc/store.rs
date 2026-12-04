@@ -8,14 +8,15 @@
 //! actor as authenticated claims; the actor write is the only place they live,
 //! so a credential's claims reach an actor only through a committed
 //! authentication. The store keeps the provider configuration, its signing
-//! keys, the per-session renewal anchors and a revision. Each commit of the
-//! claims writes beside them a claims stamp holding the revision the token
-//! was validated under: a flush (or a rebuilt store, or a restart) moves the
-//! revision, and the attribute refresh then strips every claim this service
-//! vouched for from each actor copy whose stamp is behind.
+//! keys and a revision, and no session state: all OIDC session state (the
+//! claims, the session anchors a renewal is bound to) lives on the actor, and
+//! each commit of it writes beside it a claims stamp holding the revision the
+//! token was validated under. A flush (or a rebuilt store, or a restart)
+//! moves the revision; every reader then rejects a copy whose stamp is
+//! behind: the attribute refresh strips every claim this service vouched for,
+//! and a renewal is refused.
 
 use async_trait::async_trait;
-use dashmap::DashMap;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,26 +37,10 @@ use super::validate::{IdpParams, ValidatedToken};
 /// claim a renewal is bound to (see [`OidcTrustedService::mapped_sub_key`]).
 const SUB_CLAIM: &str = "sub";
 
-/// One live actor session's dual-clock renewal anchors (zipline#43),
-/// keyed by the actor's session id (its ZPR address): `auth_time` (fixed per
-/// login: the session ceiling) and `iat` (advances on refresh: the renewal
-/// window), plus the admitted subject and the admission expiry the anchors
-/// were recorded under.
-pub(crate) struct SessionAnchors {
-    /// The provider subject this session authenticated as.
-    pub sub: String,
-    /// The login's authentication moment (`auth_time`) — fixed per session.
-    pub auth_time: SystemTime,
-    /// The latest admitted token's mint moment (`iat`).
-    pub iat: SystemTime,
-    /// The admission expiry the anchors were recorded under.
-    pub expires: SystemTime,
-}
-
 /// An `api = "oidc"` trusted service: the pinned provider configuration, its
-/// signing keys and claim mapping, and the renewal anchors of the live actor
-/// sessions it authenticated. Its attributes arrive with a credential, so it
-/// has no [`AttributeLookup`] (see the module documentation).
+/// signing keys and claim mapping, and its revision. Its attributes arrive
+/// with a credential, so it has no [`AttributeLookup`] (see the module
+/// documentation).
 pub struct OidcTrustedService {
     /// Trusted-service id (e.g. `"google"`); also the source id stamped on
     /// every vended attribute, and thereby the derived `user.zpr.authority`.
@@ -66,10 +51,6 @@ pub struct OidcTrustedService {
     mapper: AttributeMapper,
     /// Cached signing keys for this provider (zipline#9).
     keys: Arc<KeySource>,
-    /// Live actor sessions' renewal anchors, keyed by the actor's session id
-    /// (its ZPR address), so two live actors authenticating as the same
-    /// account cannot clobber each other's anchors (PR #19 review).
-    sessions: DashMap<String, SessionAnchors>,
     /// How long mapped attributes live, from the policy record.
     expiration_seconds: u32,
     /// Snapshot revision, from the process-wide trusted-service counter, which
@@ -97,7 +78,6 @@ impl OidcTrustedService {
                 mappings: record.returns_attrs.clone(),
             },
             keys,
-            sessions: DashMap::new(),
             expiration_seconds: record.expiration_seconds,
             revision: AtomicU64::new(next_revision()),
         })
@@ -224,56 +204,6 @@ impl OidcTrustedService {
     pub(crate) fn mapped_sub_key(&self) -> Option<String> {
         self.mapper.map_attribute(SUB_CLAIM).map(|(key, _)| key)
     }
-
-    /// Record (or advance) the dual-clock renewal anchors for one live actor
-    /// session (zipline#43, scoped per session — PR #19 review). The
-    /// session id is the actor's ZPR address: unique per live actor and
-    /// stable across renewals, so two actors authenticated as the same
-    /// provider account keep independent anchors. Expired records are swept
-    /// on every call, so a session that ends without a logout does not stay
-    /// recorded forever.
-    pub(crate) fn record_session(
-        &self,
-        session_id: &str,
-        sub: &str,
-        auth_time: SystemTime,
-        iat: SystemTime,
-        expires: SystemTime,
-    ) {
-        let now = SystemTime::now();
-        self.sessions.retain(|_, s| s.expires > now);
-        self.sessions.insert(
-            session_id.to_string(),
-            SessionAnchors {
-                sub: sub.to_string(),
-                auth_time,
-                iat,
-                expires,
-            },
-        );
-    }
-
-    /// Forget the anchors of one actor session. A node's logout
-    /// (zl-zipline#232) drops its user namespace; without this a stale record
-    /// would outlive the login it described until its expiry swept it.
-    pub(crate) fn forget_session(&self, session_id: &str) {
-        self.sessions.remove(session_id);
-    }
-
-    /// The recorded dual-clock anchors of one live actor session, or `None`
-    /// when this store never recorded that session (or it was swept). zipline#43
-    /// (zipline#43) reads these on re-admission to bind a refreshed token to
-    /// the same login session: same `sub`, unchanged `auth_time`, strictly
-    /// greater `iat`. In-memory only — after a VS restart there is no
-    /// recorded session and reauth fails, so the node reconnects.
-    pub(crate) fn session_anchors(&self, session_id: &str) -> Option<SessionAnchors> {
-        self.sessions.get(session_id).map(|s| SessionAnchors {
-            sub: s.sub.clone(),
-            auth_time: s.auth_time,
-            iat: s.iat,
-            expires: s.expires,
-        })
-    }
 }
 
 // `expiration_seconds` lives on the policy record, not `OidcConfig`, so the
@@ -281,12 +211,12 @@ impl OidcTrustedService {
 
 #[async_trait]
 impl TrustedServiceInterface for OidcTrustedService {
-    /// Drop every recorded session and move the revision: the attribute
-    /// refresh then strips every claim this service vouched for from every
-    /// actor, and no session can renew; the endpoint authenticates again.
-    /// The OIDC analogue of a data reload.
+    /// Move the revision: every actor's claims stamp from this service is then
+    /// behind, so the attribute refresh strips every claim this service
+    /// vouched for, and no session can renew (a renewal requires the stamp to
+    /// equal the current revision); the endpoint authenticates again. The OIDC
+    /// analogue of a data reload.
     async fn flush(&self) -> Result<(), ServiceError> {
-        self.sessions.clear();
         self.revision.store(next_revision(), Ordering::SeqCst);
         Ok(())
     }
@@ -444,8 +374,7 @@ mod tests {
     }
 
     /// The store cannot be queried, and mapping a token changes nothing in
-    /// it: the revision moves only on a flush, which also drops every
-    /// recorded session.
+    /// it: the revision moves only on a flush.
     #[tokio::test]
     async fn test_store_has_no_lookup_and_moves_revision_only_on_flush() {
         let store = make_store(MAPPINGS).await;
@@ -463,50 +392,8 @@ mod tests {
             "mapping is side-effect free"
         );
 
-        let now = SystemTime::now();
-        store.record_session("fd5a::1", "s-123", now, now, now + Duration::from_secs(300));
         store.flush().await.unwrap();
         assert!(store.current_revision() > before);
-        assert!(store.session_anchors("fd5a::1").is_none());
-    }
-
-    /// zipline#43 (per-session — PR #19 review): `session_anchors`
-    /// returns what `record_session` recorded for that session id, `None`
-    /// for an unknown session, and two sessions for the SAME subject keep
-    /// independent anchors.
-    #[tokio::test]
-    async fn test_session_anchors_scoped_per_session() {
-        let store = make_store(MAPPINGS).await;
-        let auth_time1 = SystemTime::now() - Duration::from_secs(3600);
-        let iat1 = SystemTime::now() - Duration::from_secs(60);
-        let auth_time2 = SystemTime::now() - Duration::from_secs(120);
-        let iat2 = SystemTime::now();
-        let expires = SystemTime::now() + Duration::from_secs(300);
-
-        store.record_session("fd5a::1", "s-123", auth_time1, iat1, expires);
-        store.record_session("fd5a::2", "s-123", auth_time2, iat2, expires);
-
-        let a1 = store
-            .session_anchors("fd5a::1")
-            .expect("session 1 recorded");
-        assert_eq!(a1.sub, "s-123");
-        assert_eq!(a1.auth_time, auth_time1);
-        assert_eq!(a1.iat, iat1);
-        assert_eq!(a1.expires, expires);
-
-        let a2 = store
-            .session_anchors("fd5a::2")
-            .expect("session 2 recorded");
-        assert_eq!((a2.auth_time, a2.iat), (auth_time2, iat2));
-
-        assert!(
-            store.session_anchors("fd5a::dead").is_none(),
-            "an unknown session has no recorded anchors"
-        );
-
-        // flush drops recorded sessions too.
-        store.flush().await.unwrap();
-        assert!(store.session_anchors("fd5a::1").is_none());
     }
 
     /// T3 (zipline#42): `session_ceiling` is `auth_time + max_auth_age_seconds

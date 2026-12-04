@@ -1966,13 +1966,13 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
         let connect_via = self.node.get_zpr_addr().unwrap();
         self.update_last_seen_time(connect_via).await;
-        let (actor, oidc_session) = match self
+        let actor = match self
             .asm
             .cc
             .authenticate_adapter_or_node(self.asm.clone(), creq, connect_via)
             .await
         {
-            Ok(authenticated) => authenticated,
+            Ok(actor) => actor,
             Err(e) => {
                 warn!(target: API, "connection authorization failed for node {:?}: {}", connect_via, e);
                 let mut err_builder = results.get().init_resp().init_error();
@@ -2004,11 +2004,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // calling session is still live and the policy is still the one `actor` was
         // approved under; a superseded handle must not mutate the new session's state.
         let ops = self.asm.topo_mgr.ops().await;
-        // Whether this connect persists the actor's claims: an adapter's
-        // always does, a node's only when the node is new. A node already in
-        // the topology only gains a link; its stored actor keeps its claims,
-        // so this connect records no session anchors for them (zl-zipline#322).
-        let persists_claims = !actor.is_node() || !self.asm.topo_mgr.has_node(&actor_addr);
         if let Err((code, msg)) = self.admit_under_guard(&ops, &actor).await {
             warn!(target: API, "authorize_connect for {:?} via {:?} refused under lock: {msg}", actor.get_cn(), connect_via);
             // Release the address only if it is not live elsewhere (a node already in
@@ -2088,12 +2083,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
                 return Ok(());
             }
-        }
-
-        // The claims are persisted: record the OIDC session anchors for the
-        // new actor session (per actor session, PR #19 review).
-        if persists_claims && let Some(session) = &oidc_session {
-            session.record(&actor_addr);
         }
 
         // Released before the denylist re-check, which may disconnect (and so take
@@ -3020,8 +3009,8 @@ mod tests {
 
     /// Behaviour 15 (zl-zipline#322): a node reconnecting at its live address
     /// through `authorize_connect` only gains a link. Its stored actor --
-    /// OIDC claims and their stamp included -- and its OIDC session anchors
-    /// are left exactly as they were.
+    /// OIDC claims, their stamp and the session anchors included -- is left
+    /// exactly as it was.
     #[tokio::test]
     async fn link_only_reconnect_changes_no_claims_stamp_or_anchors() {
         use crate::connection_control::tests::{
@@ -3053,12 +3042,12 @@ mod tests {
                         .is_some(),
                     "the node's claims are stamped"
                 );
-                let store = asm
-                    .policy_mgr
-                    .get_current_snapshot()
-                    .oidc_service_by_id("google")
-                    .unwrap();
-                let anchored_iat = store.session_anchors(&addr.to_string()).unwrap().iat;
+                assert!(
+                    before
+                        .get_attribute(&crate::trusted_services::session_iat_key("google"))
+                        .is_some(),
+                    "the node carries its session anchors"
+                );
 
                 // The calling node, live under its current session.
                 let mut caller = make_node_actor_defexp(via, "via.zpr", "[fd5a:5052::1215]:1234");
@@ -3087,11 +3076,10 @@ mod tests {
                     }
                 }
 
-                assert_eq!(stored().await, before, "the stored node is unchanged");
                 assert_eq!(
-                    store.session_anchors(&addr.to_string()).unwrap().iat,
-                    anchored_iat,
-                    "the session anchors are unchanged"
+                    stored().await,
+                    before,
+                    "the stored node, its claims, stamp and anchors included, is unchanged"
                 );
             })
             .await;

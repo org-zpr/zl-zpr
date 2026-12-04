@@ -354,8 +354,7 @@ impl PolicySnapshot {
     }
 
     /// The OIDC trusted service with id `id` in this snapshot, if its policy
-    /// declares one. A node's logout (zl-zipline#232) uses it to forget the
-    /// session anchors the dropped `user.zpr.authority` named.
+    /// declares one.
     pub fn oidc_service_by_id(&self, id: &str) -> Option<Arc<OidcTrustedService>> {
         self.0
             .oidc_services

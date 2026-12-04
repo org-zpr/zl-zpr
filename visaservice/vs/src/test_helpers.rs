@@ -1025,6 +1025,8 @@ pub struct MutableTrustedService {
     pub attrs: std::sync::Mutex<Vec<(String, String)>>,
     pub fail: std::sync::atomic::AtomicBool,
     pub revision: std::sync::atomic::AtomicU64,
+    /// How many lookups were asked of it, failed ones included.
+    pub lookups: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -1033,6 +1035,8 @@ impl crate::trusted_services::AttributeLookup for MutableTrustedService {
         &self,
         _identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ServiceError::TrustedServiceInit("down".into()));
         }
@@ -1084,6 +1088,7 @@ pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTr
         ),
         fail: std::sync::atomic::AtomicBool::new(false),
         revision: std::sync::atomic::AtomicU64::new(1),
+        lookups: std::sync::atomic::AtomicUsize::new(0),
     });
     asm.ts_mgr.update_services(vec![svc.clone()]);
     svc
