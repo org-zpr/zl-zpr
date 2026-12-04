@@ -725,10 +725,13 @@ fn check_ok_or_error(r: v1::ok_or_error::Reader<'_>) -> Result<(), VssSyncError>
 
 /// Send a batch of visa ops (grants and/or revokes) via the VSS `push_visa_op`
 /// call. Returns the number of ops positively ack'd by the node. Treats zero
-/// ops processed as an error.
+/// ops processed as an error. `label` names the RPC in a timeout error and in
+/// the partial-success log (`"push-visas"` or `"revoke-visas"`), so a failed
+/// revoke does not read as a failed push.
 async fn vss_do_visa_ops(
     vss_handle: &v1::v_s_s_handle::Client,
     ops: &[VisaOp],
+    label: &'static str,
 ) -> Result<usize, VssSyncError> {
     let mut req = vss_handle.push_visa_op_request();
     let req_builder = req.get();
@@ -741,7 +744,7 @@ async fn vss_do_visa_ops(
     }
 
     let push_response_rdr =
-        rpc_with_timeout("push-visas", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
+        rpc_with_timeout(label, DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
 
     // Response is an Ack struct (TODO: Add this to the vsapi types in the `zpr` crate, common/)
     let ack_response = push_response_rdr.get()?.get_ack()?;
@@ -752,7 +755,7 @@ async fn vss_do_visa_ops(
         if processed < ops.len() {
             let err_rdr = ack_response.get_error()?;
             let err_obj = ApiResponseError::try_from(err_rdr)?;
-            error!(target: VSS, "visa-ops partially succeeded: {} of {} processed, error code={:?} msg={}",
+            error!(target: VSS, "{label} partially succeeded: {} of {} processed, error code={:?} msg={}",
             processed, ops.len(), err_obj.code, err_obj.message);
         }
         return Ok(processed);
@@ -793,7 +796,7 @@ async fn vss_do_push_visas(
     visas: &[Visa],
 ) -> Result<usize, VssSyncError> {
     let ops: Vec<VisaOp> = visas.iter().cloned().map(VisaOp::Grant).collect();
-    vss_do_visa_ops(vss_handle, &ops).await
+    vss_do_visa_ops(vss_handle, &ops, "push-visas").await
 }
 
 /// Revoke visas on the node by ID, returning the number positively ack'd.
@@ -802,7 +805,7 @@ async fn vss_do_revoke_visas(
     ids: &[u64],
 ) -> Result<usize, VssSyncError> {
     let ops: Vec<VisaOp> = ids.iter().map(|id| VisaOp::RevokeVisaId(*id)).collect();
-    vss_do_visa_ops(vss_handle, &ops).await
+    vss_do_visa_ops(vss_handle, &ops, "revoke-visas").await
 }
 
 /// Revoke authentications on the node for the given ZPR addresses via the
@@ -1249,6 +1252,39 @@ mod tests {
                 let pushed = push_queued_visas(&asm, &addr, &handle, vec![visa]).await;
 
                 assert_eq!(pushed.ok(), Some(0), "nothing is sent for a revoked copy");
+            })
+            .await;
+    }
+
+    /// A failed revoke RPC leaves the ids pending revocation, so the next pass sends
+    /// them again, and tears nothing down. The stub VSS implements no visa ops, so the
+    /// revoke RPC fails.
+    #[tokio::test]
+    async fn test_failed_revoke_rpc_leaves_ids_pending_revoke() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let cn = "zode-revoke-fails.zpr";
+                let (asm, _cc, addr, _privkey) =
+                    crate::connection_control::tests::zode_fixture(cn).await;
+                let id = crate::connection_control::tests::create_zode_files_visa(&asm, addr).await;
+                assert!(asm.visa_mgr.mark_visa_revoked(id).await.unwrap());
+                let handle = start_stub(StubVss::default());
+
+                send_pending_revokes(&asm, &addr, &handle).await;
+
+                assert_eq!(
+                    asm.visa_mgr
+                        .get_pending_revoke_visa_ids_for_node(&addr)
+                        .await
+                        .unwrap(),
+                    vec![id],
+                    "the id stays pending revocation"
+                );
+                assert!(
+                    asm.visa_mgr.get_visa_by_id(id).await.unwrap().is_some(),
+                    "the visa is not torn down"
+                );
             })
             .await;
     }
