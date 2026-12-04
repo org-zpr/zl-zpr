@@ -2262,8 +2262,15 @@ mod test {
                 let lines: Vec<&str> = text.lines().collect();
                 assert_eq!(lines[0], link_show::header(), "{text}");
                 let link_text = link.to_string();
+                let mut row = lines[1].split_whitespace().collect::<Vec<_>>();
+                // SINCE runs on the real clock: only its form is fixed.
+                let since = row.remove(6);
+                assert!(
+                    since.ends_with('s') && since[..since.len() - 1].parse::<u64>().is_ok(),
+                    "{text}"
+                );
                 assert_eq!(
-                    lines[1].split_whitespace().collect::<Vec<_>>(),
+                    row,
                     [
                         "b",
                         "topology",
@@ -2271,7 +2278,6 @@ mod test {
                         "up",
                         link_text.as_str(),
                         "127.0.0.1:7400",
-                        "0s",
                         "-",
                         "1"
                     ],

@@ -171,6 +171,9 @@ pub struct LinkRecord {
     /// Logical clock: bumped on every state change, so timers armed in an
     /// earlier state are recognised as stale.
     clock: u64,
+    /// The attempt the window's end aborted, until its connection closes:
+    /// its close reason (say, a refusal) is then the window's last attempt.
+    aborted: Option<LinkId>,
     /// The logical clock when `last_failure` was set: equal to `clock` when
     /// it failed in the current state (an attempt in this window).
     failure_clock: u64,
@@ -200,6 +203,7 @@ impl LinkRecord {
             backoff: INITIAL_LINK_BACKOFF_MIN,
             clock: 0,
             failure_clock: 0,
+            aborted: None,
             jitter,
         }
     }
@@ -227,6 +231,18 @@ impl LinkRecord {
                 } else {
                     self.attempt_failed(now, reason)
                 }
+            }
+            // The attempt the window's end aborted has closed: it names the
+            // window's last attempt, unless a retry has started since.
+            Event::Closed(link_id, reason) if self.aborted == Some(link_id) => {
+                self.aborted = None;
+                if self.state == RecordState::Failed {
+                    self.fail(
+                        now,
+                        format!("the link-up window ended; last attempt: {reason}"),
+                    );
+                }
+                Vec::new()
             }
             // A connection this record no longer tracks.
             Event::Closed(..) => Vec::new(),
@@ -355,7 +371,10 @@ impl LinkRecord {
         self.fail(now, reason);
         self.enter(RecordState::Failed, now);
         self.outcome = Some(Outcome::Failed);
-        self.link_id.take().map(Action::Close).into_iter().collect()
+        // The aborted attempt may already be closing (refused just before
+        // the end); its close reason completes this failure when it comes.
+        self.aborted = self.link_id.take();
+        self.aborted.map(Action::Close).into_iter().collect()
     }
 
     /// The connection `link_id` went Active with the CN verified (rules 7
@@ -1067,6 +1086,56 @@ mod tests {
             },
             ends,
         );
+        assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
+    }
+
+    /// An attempt still closing when the window ends (refused just before)
+    /// names the window's last attempt once its connection closes, unless a
+    /// retry has started by then.
+    #[test]
+    fn aborted_attempt_closing_after_the_window_names_the_last_attempt() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(7), now);
+        let ends = now + LINK_UP_WINDOW;
+        let window_end = Event::Timer {
+            timer: Timer::WindowEnd,
+            clock,
+        };
+        assert_eq!(r.handle(window_end, ends), vec![Action::Close(7)]);
+        assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
+        let closed_at = ends + Duration::from_millis(500);
+        assert!(
+            r.handle(
+                Event::Closed(7, "refused: unknown CN".to_owned()),
+                closed_at
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            last_failure(&r),
+            Some((
+                closed_at,
+                "the link-up window ended; last attempt: refused: unknown CN"
+            ))
+        );
+
+        // Aborted again, but a retry starts before the close arrives.
+        let start = r.handle(Event::Start, closed_at);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(8), closed_at);
+        let ends = closed_at + LINK_UP_WINDOW;
+        r.handle(
+            Event::Timer {
+                timer: Timer::WindowEnd,
+                clock,
+            },
+            ends,
+        );
+        r.handle(Event::Start, ends);
+        r.handle(Event::Closed(8, "lost".to_owned()), ends);
         assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
     }
 
