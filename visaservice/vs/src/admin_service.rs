@@ -4653,8 +4653,9 @@ mod tests {
                 max_connections: 4,
             })
             .await;
-            let silent = TcpStream::connect(server.addr).await.unwrap();
+            // Started before the connect, so it is no later than the server's timer.
             let started = Instant::now();
+            let silent = TcpStream::connect(server.addr).await.unwrap();
             assert_closed_by_server(silent).await;
             assert!(started.elapsed() >= SHORT, "closed before the deadline");
         }
@@ -4671,13 +4672,14 @@ mod tests {
                 max_connections: 4,
             })
             .await;
+            // Started before the connect, so it is no later than the server's timer.
+            let started = Instant::now();
             let tcp = TcpStream::connect(server.addr).await.unwrap();
             let tls = server
                 .connector
                 .connect("127.0.0.1".try_into().unwrap(), tcp)
                 .await
                 .expect("the TLS handshake must succeed");
-            let started = Instant::now();
             assert_closed_by_server(tls).await;
             assert!(started.elapsed() >= SHORT, "closed before the deadline");
         }
@@ -4723,7 +4725,9 @@ mod tests {
         }
 
         /// A prompt client is served under short deadlines, twice on the
-        /// same kept-alive connection.
+        /// same kept-alive connection. With a cap of one connection, a
+        /// second socket would be closed at once, so the second request
+        /// succeeds only on the first connection.
         #[tokio::test]
         async fn prompt_client_is_served_under_the_deadlines() {
             let server = start(AdminLimits {
@@ -4738,6 +4742,8 @@ mod tests {
                     .await
                     .expect("a prompt request must be served");
                 assert_eq!(resp.status(), StatusCode::OK);
+                // Read the whole body, so the client can reuse the connection.
+                resp.bytes().await.expect("the response body must arrive");
             }
         }
     }

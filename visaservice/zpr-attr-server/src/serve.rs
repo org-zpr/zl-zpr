@@ -194,8 +194,9 @@ mod tests {
     #[tokio::test]
     async fn silent_client_is_dropped_at_the_handshake_deadline() {
         let (addr, _) = start_server().await;
-        let silent = TcpStream::connect(addr).await.unwrap();
+        // Started before the connect, so it is no later than the server's timer.
         let started = std::time::Instant::now();
+        let silent = TcpStream::connect(addr).await.unwrap();
         assert_closed_by_server(silent).await;
         assert!(started.elapsed() >= HANDSHAKE, "closed before the deadline");
     }
@@ -205,12 +206,13 @@ mod tests {
     #[tokio::test]
     async fn client_silent_after_tls_is_dropped_at_the_header_read_deadline() {
         let (addr, connector) = start_server().await;
+        // Started before the connect, so it is no later than the server's timer.
+        let started = std::time::Instant::now();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let tls = connector
             .connect("127.0.0.1".try_into().unwrap(), tcp)
             .await
             .expect("the TLS handshake must succeed");
-        let started = std::time::Instant::now();
         assert_closed_by_server(tls).await;
         assert!(
             started.elapsed() >= HEADER_READ,
