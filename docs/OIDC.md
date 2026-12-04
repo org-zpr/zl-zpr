@@ -1080,9 +1080,11 @@ keys, session anchors and a revision, and offers no attribute lookup
 (trusted services split into a base contract and an optional
 `AttributeLookup` capability). The attribute refresh never asks it: it prunes
 expired claims, and strips all of them when a flush or a rebuilt store moves
-the revision or a targeted `/changed` names the actor. A committed
-authentication records the revision captured before validation, so a flush
-landing meanwhile still strips it. Details in `docs/VISA_SERVICE.md`,
+the revision or a targeted `/changed` names the actor, and records nothing.
+Only the commit that persists a credential's claims records the revision,
+captured before validation: a flush landing meanwhile still strips them, and
+a targeted `/changed` naming the actor meanwhile refuses the request with a
+retry before it writes. Details in `docs/VISA_SERVICE.md`,
 *Design decisions*, *OIDC claims live on the actor*. (pd plan p96,
 [zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322))
 

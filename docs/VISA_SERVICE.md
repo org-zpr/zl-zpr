@@ -1930,7 +1930,8 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
   keeps its expiry.** For a source that cannot be queried the refresh never
   asks: an expired claim is pruned, a claim due for refresh is kept until it
   expires (the client renews it), and when the source is revision-stale every
-  claim it vouched for is withdrawn and the revision recorded. Connect-time
+  claim it vouched for is withdrawn. The refresh records nothing for such a
+  source: it stays stale until a committed authentication records it. Connect-time
   enrichment asks only queryable sources; the admin endpoints still cover
   every source.
 - **Invalidation stays immediate.** An admin flush (`DELETE
@@ -1940,17 +1941,27 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
   refresh, and the revocation obligation they record re-checks the visas. A
   targeted `/changed` naming a subject now strips that subject's OIDC claims
   too, and the Zode logs in again (it used to re-read the same claims).
-- **A committed authentication records the provider's revision.** Otherwise
-  the actor's first refresh would find the source stale and strip the claims
-  it just got. The revision is captured when the request is prepared, before
-  the token is validated, and recorded for the actor, conditional on the
-  (actor, provider) invalidation generation read then, before the write makes
-  the actor visible to a refresh. A flush or targeted change landing in
-  between leaves the actor stale, so its next refresh strips the claims (fail
-  closed). On connect the address does not exist at preparation, so the
-  generation is read once it is allocated (an address's records are purged
-  before it returns to the pool). A renewal write that fails marks the
-  provider stale for the actor.
+- **The commit that persists a credential's claims is the only writer of
+  the actor's record for the provider.** Otherwise the actor's first refresh
+  would find the source stale and strip the claims it just got. The revision
+  is captured when the request is prepared, before the token is validated,
+  and recorded immediately before the write that persists the claims, and
+  only on a path that persists them: a connect that writes an adapter or a
+  new node, and a login or renewal. A node reconnecting while it is already in
+  the topology only gains a link; its stored actor keeps its claims, so that
+  connect records neither the revision nor the session anchors. A write that
+  fails marks the provider stale for the actor again.
+- **The record is guarded by the request's preparation.** The request reads
+  an invalidation mark (`TrustedServicesMgr::invalidation_mark`) before it
+  validates anything, and the record lands only if no targeted change
+  notification invalidated the actor's record for the provider since. If one
+  did, the connect or renewal is refused with a `temporarilyUnavailable`
+  retry before it writes. Invalidation generations come from one
+  manager-wide counter, so the mark works the same whether the address was
+  live at preparation or is allocated later (an address's records are purged
+  before it returns to the pool). A flush or a rebuilt store moves the
+  provider's revision instead: the recorded, older revision still reads as
+  stale, so the actor's next refresh strips the claims (fail closed).
 - **A visa-service restart still strips OIDC claims** at the actor's first
   refresh (revision records and anchors are in memory), and the node logs in
   again, as before.
