@@ -93,8 +93,8 @@ launch_zode_vs || PASS=1
 ZB_ACCEPTED='accepted Zode link with peer CN Some\("zb"\)'
 ZC_REFUSED='refusing Zode link with peer CN Some\("zc"\): unknown CN'
 ZB_REFUSED='refusing Zode link with peer CN Some\("zb"\): unknown CN'
-REPORT_ZB_UP='reported Zode link states to the visa service: \[.*zb=Up'
-REPORT_ZB_DOWN='reported Zode link states to the visa service: \[.*zb=Down'
+REPORT_ZB_UP=$(link_report zb Up)
+REPORT_ZB_DOWN=$(link_report zb Down)
 REPORT_WITHOUT_ZB='reported Zode link states to the visa service: \[\]'
 DIAL='Started Zode link with .* as the dialer'
 KEEPALIVE_LOST='failed to respond to keep-alive messages'
@@ -108,13 +108,11 @@ HANDED_ZB='handed bootstrap visas \[[0-9]+, [0-9]+\] to "zb"'
 REFUSED_ZB_J7='no bootstrap visas for "zb": .*closing the link \(J7\)'
 INSTALLED='installed bootstrap visas \[[0-9]+, [0-9]+\] bound to the link'
 GRANTED='node access granted to visa service'
-REGISTERED='registered VSS'
-TOPOLOGY='received topology update with [1-9][0-9]* links'
 # One topology link (vss_worker.rs process_topology): the relay's link to zb
 # with no peer address, and with the address the relay observed for zb.
 TOPOLOGY_ZB_UNSET="\\]-> peer unset, zpr addr $(ere_escape "$ZB_ZPR_ADDR"), peer cn \"zb\""
 TOPOLOGY_ZB_OBSERVED="\\]-> peer $(ere_escape "$ZB_SUBSTRATE_ADDR:$ZODE_PORT"), zpr addr $(ere_escape "$ZB_ZPR_ADDR"), peer cn \"zb\""
-REPORT_RELAY_UP='reported Zode link states to the visa service: \[.*relay=Up'
+REPORT_RELAY_UP=$(link_report relay Up)
 REJOIN='rejoining \(J10\)'
 # A visa with ID 1 or 2 inserted into a Zode's table (visa_table.rs): the
 # VS-API pair ph granted itself before zl-zipline#279.
