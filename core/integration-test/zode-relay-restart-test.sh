@@ -25,9 +25,10 @@
 #   - zb and zc ping each other and the visa service again;
 #   - the visa service is the same process throughout;
 #   - no Zode refused a Stream ID Request. The relay's counter is per
-#     process, so it covers the new relay; zb's and zc's counters, and
-#     every log, cover the whole run. No traffic is in flight when the
-#     relay goes down, so no refusal is expected.
+#     process, so it is read before each signal and after each relaunch;
+#     zb's and zc's counters, and every log, cover the whole run. No
+#     traffic is in flight when the relay goes down, so no refusal is
+#     expected.
 #
 # Takes about two and a half minutes: about 30 s to set up and about 30 s
 # per round.
@@ -88,6 +89,10 @@ function restart_relay() {
   ZB_REG=$(log_count zb.log "$REGISTERED")
   ZC_REG=$(log_count zc.log "$REGISTERED")
   SHUTDOWNS=$(log_count vs.log "$SHUTDOWN")
+
+  # The relay's counter is per process: read the outgoing one's first, so a
+  # refusal its log does not show (DEBUG_TARGETS can hide it) is not lost.
+  assert_counter_zero relay "$REJECTED" || RESULT=1
 
   PID=$(signal_zode relay "$SIGNAL") || return 1
   if [[ "$SIGNAL" == INT ]]; then
