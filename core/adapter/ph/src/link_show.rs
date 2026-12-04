@@ -100,9 +100,11 @@ pub(crate) fn link_lines(
     let link = record
         .link_id
         .map_or_else(|| "-".to_owned(), |id| id.to_string());
-    let address = record
-        .dial_addr
-        .or(facts.map(|f| f.substrate_addr))
+    // The live connection's address first: a topology update leaves an up
+    // link alone even when it moves the dial address.
+    let address = facts
+        .map(|f| f.substrate_addr)
+        .or(record.dial_addr)
         .map_or_else(|| "-".to_owned(), |addr| addr.to_string());
     let rtt = facts
         .and_then(|f| f.rtt)
@@ -303,10 +305,10 @@ mod tests {
         assert_eq!(columns(&link_lines("zc", &owned, None, now))[3], "idle");
     }
 
-    /// A link the peer dials shows the connection's substrate address, and
-    /// RTT only while it is up.
+    /// A link with a connection shows the connection's substrate address,
+    /// even when the topology names another, and RTT only while it is up.
     #[test]
-    fn peer_dialed_link_shows_the_connection_address() {
+    fn a_connection_shows_its_own_address() {
         let now = Instant::now();
         let facts = ConnectionFacts {
             substrate_addr: "10.0.0.7:41000".parse().unwrap(),
@@ -317,7 +319,7 @@ mod tests {
             Kind::Topology,
             Owner::Peer,
             RecordState::Up,
-            None,
+            Some("10.0.0.8:5000"),
             Some(5),
             now,
         );
@@ -336,7 +338,7 @@ mod tests {
             now,
         );
         let cols = link_lines("zd", &dialing, Some(&facts), now);
-        assert_eq!(columns(&cols)[5..], ["10.0.0.7:5000", "0s", "-", "0"]);
+        assert_eq!(columns(&cols)[5..], ["10.0.0.7:41000", "0s", "-", "0"]);
     }
 
     /// Failed and down links print their last failure under the row, with

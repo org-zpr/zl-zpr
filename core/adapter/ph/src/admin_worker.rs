@@ -23,6 +23,7 @@ use cli::cmd_line_inter as svc;
 use core::future::Future;
 use hdrhistogram::Histogram;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::SQRT_2;
 use std::fmt::Write;
 use std::net::IpAddr;
@@ -157,25 +158,23 @@ struct AdminServiceImpl {
 impl AdminServiceImpl {
     /// What the connection `link_id` says about its link for `link show`
     /// (zl-zipline#321): its peer's substrate address, its average round
-    /// trip and the streams bound over it. `None` if it is gone. The
-    /// peer-table entry and the visa table are each released before this
-    /// returns.
-    fn connection_facts(&self, link_id: LinkId) -> Option<link_show::ConnectionFacts> {
+    /// trip, and the streams bound over it from `streams_by_link`
+    /// ([VisaTable::streams_by_link]). `None` if it is gone. The peer-table
+    /// entry is released before this returns.
+    fn connection_facts(
+        &self,
+        link_id: LinkId,
+        streams_by_link: &HashMap<LinkId, usize>,
+    ) -> Option<link_show::ConnectionFacts> {
         let (substrate_addr, rtt) = self
             .asm
             .peer_table
             .get(link_id)
             .map(|peer| (peer.substrate_addr, peer.link_state_machine.average_rtt()))?;
-        let streams = self
-            .asm
-            .visa_table
-            .read()
-            .unwrap()
-            .streams_bound_over(link_id);
         Some(link_show::ConnectionFacts {
             substrate_addr,
             rtt,
-            streams,
+            streams: streams_by_link.get(&link_id).copied().unwrap_or(0),
         })
     }
 
@@ -519,13 +518,17 @@ impl svc::Server for AdminServiceImpl {
         mut results: svc::ShowZodeLinksResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: RPC, "Show Zode links procedure initiated");
+        // One pass over the visa table, under its read lock alone.
+        let streams_by_link = self.asm.visa_table.read().unwrap().streams_by_link();
         let links: Vec<_> = self
             .asm
             .zode_links
             .records()
             .into_iter()
             .map(|(peer_cn, record)| {
-                let facts = record.link_id.and_then(|id| self.connection_facts(id));
+                let facts = record
+                    .link_id
+                    .and_then(|id| self.connection_facts(id, &streams_by_link));
                 (peer_cn, record, facts)
             })
             .collect();
@@ -2267,7 +2270,7 @@ mod test {
                         "peer",
                         "up",
                         link_text.as_str(),
-                        "127.0.0.9:5000",
+                        "127.0.0.1:7400",
                         "0s",
                         "-",
                         "1"

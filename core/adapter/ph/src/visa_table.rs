@@ -724,15 +724,18 @@ impl VisaTable {
             .collect()
     }
 
-    /// How many streams are bound over `link_id`, on either side.
-    ///
-    /// ponytail: a scan of every binding, as [VisaTable::visas_bound_over].
-    pub fn streams_bound_over(&self, link_id: LinkId) -> usize {
-        self.bindings
-            .values()
-            .flatten()
-            .filter(|b| b.runs_over(link_id))
-            .count()
+    /// How many streams are bound over each link, on either side, in one
+    /// pass over every binding. A stream that enters and leaves over the
+    /// same link counts once for it.
+    pub fn streams_by_link(&self) -> HashMap<LinkId, usize> {
+        let mut counts = HashMap::new();
+        for binding in self.bindings.values().flatten() {
+            *counts.entry(binding.ingress.0).or_insert(0) += 1;
+            if binding.egress.0 != binding.ingress.0 {
+                *counts.entry(binding.egress.0).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// The visa a new flow, whose first packet has `five_tuple`, may be
@@ -1216,6 +1219,29 @@ pub mod tests {
             ingress: ForwardingEntry(link, tether),
             egress: ForwardingEntry(link, 1),
         }
+    }
+
+    /// zl-zipline#321: streams are counted per link in one pass, on either
+    /// side, and a stream in and out over the same link counts once.
+    #[test]
+    fn test_streams_by_link() {
+        let mut table = VisaTable::new();
+        for (visa_id, bindings) in [
+            (7000, vec![binding_on(5, 17), binding_on(5, 18)]),
+            (
+                7001,
+                vec![StreamBinding {
+                    ingress: ForwardingEntry(5, 19),
+                    egress: ForwardingEntry(6, 2),
+                }],
+            ),
+        ] {
+            table.bindings.insert(visa_id, bindings);
+        }
+        let counts = table.streams_by_link();
+        assert_eq!(counts.get(&5), Some(&3));
+        assert_eq!(counts.get(&6), Some(&1));
+        assert_eq!(counts.len(), 2);
     }
 
     /// The ingress entries of the removed `bindings`: the streams a
