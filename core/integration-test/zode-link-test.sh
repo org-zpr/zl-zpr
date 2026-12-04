@@ -25,6 +25,7 @@
 #      them with no failed rebind. The relay's request carries zb's
 #      observed address, and once zb has connected, the visa service
 #      re-proposes the relay's topology with that address (zl-zipline#264).
+#      `ph-cli link show` lists the link up on both ends (zl-zipline#321).
 #      Section 7 check 1 (zl-zipline#229): the relay routes vs.zpr over lo,
 #      its VS-API session leaves from its own address, and the visa
 #      service's VSS session to zb leaves from vs.zpr.
@@ -32,7 +33,8 @@
 #      (rule 5) and reports it up again; the restarted zb joins again with
 #      fresh bootstrap visas (J6).
 #   3. zc dials the relay: refused after keying, logged, no link (rule 3),
-#      and the relay never asks the visa service for zc's visas.
+#      and the relay never asks the visa service for zc's visas. The
+#      relay's `ph-cli link show` lists the refusal (zl-zipline#321).
 #   4. The substrate between the relay and zb is blocked past the keep-alive
 #      tolerance: the relay clears the link and reports zb down (rules 9,
 #      10); zb's session breaks and it rejoins (J10), redialing with backoff
@@ -149,6 +151,8 @@ if [[ "$PASS" == 0 ]]; then
   launch_zode zb "$ZB_BIND" "$ZB_ZPR_ADDR" "$PREGEN/zb-rsa-key.pem"
   assert_active_links 20 relay "$ZB_SUBSTRATE_ADDR" 1 "the relay has one Active link to zb" || PASS=1
   assert_active_links 5 zb "$RELAY_SUBSTRATE_ADDR" 1 "zb has one Active link to the relay" || PASS=1
+  assert_zode_link 5 relay zb "topology peer up" "the relay's link show lists zb up, dialed by zb" || PASS=1
+  assert_zode_link 5 zb relay "initial us up" "zb's link show lists its initial link up, dialed by zb" || PASS=1
   wait_log_after 10 relay.log "$REPORT_ZB_UP" 0 "the relay reports zb up to the visa service" || PASS=1
   wait_log_after 10 relay.log "$REQUEST_ZB" 0 "the relay requests zb's bootstrap visas (J2)" || PASS=1
   assert_log_count relay.log "$REQUEST_ZB_OBSERVED" 1 "the request carries zb's observed address (zl-zipline#264)" || PASS=1
@@ -201,6 +205,13 @@ if [[ "$PASS" == 0 ]]; then
   launch_zode zc "$ZC_SUBSTRATE_ADDR" "$ZC_ZPR_ADDR" "$PREGEN/node-rsa-key.pem"
   wait_log_after 20 relay.log "$ZC_REFUSED" 0 "the relay refuses zc after keying: unknown CN" || PASS=1
   assert_active_links 0 relay "$ZC_SUBSTRATE_ADDR" 0 "the relay has no link to zc" || PASS=1
+  if lists_refusal relay zc answerer "unknown CN"; then
+    echo "assertion OK: the relay's link show lists zc's refused link"
+  else
+    echo "ASSERTION FAILED: the relay's link show lists zc's refused link"
+    "$PH_DEBUG_BIN" -p relay.sock link show || true
+    PASS=1
+  fi
   assert_no_log relay.log "$REQUEST_ZC" "the relay never requests visas for zc" || PASS=1
   kill_zode zc || PASS=1
 

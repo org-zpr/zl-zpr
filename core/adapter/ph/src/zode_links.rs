@@ -200,11 +200,38 @@ pub fn replace_established_links(asm: &Arc<Assembly>, link_id: LinkId, peer_cn: 
     asm.peer_table.map_substrate_addr(link_id);
 }
 
+/// How many refused Zode links [ZodeLinkTable] keeps for `ph-cli link show`.
+///
+/// ponytail: a fixed count of the newest; anything older is only in the
+/// log. A peer that redials about once a second (rule 6) fills it in 16 s,
+/// so raise it, or keep one entry per address, if operators need longer.
+pub const REFUSALS_KEPT: usize = 16;
+
+/// A Zode link refused at `KeyingDone` (rules 3 and 4), as `ph-cli link
+/// show` lists it (zl-zipline#321).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedLink {
+    /// When it was refused, on this Zode's wall clock (display only).
+    pub at: std::time::SystemTime,
+    /// The peer's substrate address.
+    pub substrate_addr: SocketAddr,
+    /// The peer's verified certificate CN, if keying produced one.
+    pub peer_cn: Option<String>,
+    /// Which end of the link this Zode was.
+    pub end: ZodeEnd,
+    /// Why: the [Refusal] text.
+    pub reason: String,
+}
+
 /// This Zode's link records, one per peer certificate CN: its initial link
-/// and every link in its current topology.
+/// and every link in its current topology. Beside them, the newest
+/// [REFUSALS_KEPT] refused links.
 #[derive(Default)]
 pub struct ZodeLinkTable {
     inner: Mutex<TableInner>,
+    /// The newest refused links, oldest first. A lock of its own, taken
+    /// with no other lock held inside it.
+    refusals: Mutex<VecDeque<RefusedLink>>,
     /// Set when the link-state report must be sent again; see
     /// [run_link_state_reporter].
     report_pending: std::sync::atomic::AtomicBool,
@@ -236,6 +263,47 @@ impl ZodeLinkTable {
     pub fn record(&self, peer_cn: &str) -> Option<LinkRecord> {
         let inner = self.inner.lock().unwrap();
         inner.records.get(peer_cn).map(|(_, r)| r.clone())
+    }
+
+    /// A copy of every record with its peer CN, sorted by CN.
+    pub fn records(&self) -> Vec<(String, LinkRecord)> {
+        let inner = self.inner.lock().unwrap();
+        let mut records: Vec<(String, LinkRecord)> = inner
+            .records
+            .iter()
+            .map(|(cn, (_, record))| (cn.clone(), record.clone()))
+            .collect();
+        drop(inner);
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+        records
+    }
+
+    /// Keep a Zode link refused now, from `substrate_addr`, whose peer
+    /// presented `peer_cn`, with this Zode at `end`, for `reason`. Only the
+    /// newest [REFUSALS_KEPT] are kept.
+    pub fn record_refusal(
+        &self,
+        substrate_addr: SocketAddr,
+        peer_cn: Option<String>,
+        end: ZodeEnd,
+        reason: String,
+    ) {
+        let mut refusals = self.refusals.lock().unwrap();
+        if refusals.len() == REFUSALS_KEPT {
+            refusals.pop_front();
+        }
+        refusals.push_back(RefusedLink {
+            at: std::time::SystemTime::now(),
+            substrate_addr,
+            peer_cn,
+            end,
+            reason,
+        });
+    }
+
+    /// A copy of the kept refused links, oldest first.
+    pub fn refusals(&self) -> Vec<RefusedLink> {
+        self.refusals.lock().unwrap().iter().cloned().collect()
     }
 
     /// Ask for a fresh link-state report: a reported state changed, or the
@@ -336,8 +404,13 @@ impl ZodeLinkTable {
         link_id: Option<LinkId>,
     ) {
         let dial_addr = SocketAddr::from(([127, 0, 0, 9], 5000));
-        let mut record =
-            LinkRecord::new(Kind::Topology, Owner::Peer, Some(dial_addr), system_jitter);
+        let mut record = LinkRecord::new(
+            Kind::Topology,
+            Owner::Peer,
+            Some(dial_addr),
+            system_jitter,
+            now(),
+        );
         record.state = state;
         record.link_id = link_id;
         self.insert(peer_cn, record);
@@ -377,9 +450,8 @@ impl ZodeLinkTable {
         if serial.is_some_and(|s| s != *record_serial) {
             return None;
         }
-        let now = tokio::time::Instant::now().into_std();
         let before = record.outcome;
-        let actions = record.handle(event, now);
+        let actions = record.handle(event, now());
         let (serial, dial_addr, changed) =
             (*record_serial, record.dial_addr, record.outcome != before);
         let loss = changed
@@ -402,6 +474,12 @@ impl ZodeLinkTable {
     }
 }
 
+/// The time the link records are kept in: the tokio clock, so tests with
+/// paused time move it.
+pub fn now() -> std::time::Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 /// Feed `event` to the record for `peer_cn` and perform what it asks, until
 /// nothing is left. The table lock is never held while acting, because a
 /// dial or close re-enters this module (a failed start drops a peer).
@@ -422,14 +500,14 @@ fn drive(asm: &Arc<Assembly>, peer_cn: &str, serial: Option<u64>, event: Event) 
                     // slip through, the dial fails rather than guess.
                     let dialed = match dial_addr {
                         Some(dial_addr) => dial(asm, peer_cn, dial_addr),
-                        None => {
-                            warn!(target: LINK_STATE, "cannot dial Zode {peer_cn:?}: no substrate address");
-                            None
-                        }
+                        None => Err("no substrate address".to_owned()),
                     };
                     pending.push_back(match dialed {
-                        Some(link_id) => Event::Dialed(link_id),
-                        None => Event::DialFailed,
+                        Ok(link_id) => Event::Dialed(link_id),
+                        Err(why) => {
+                            warn!(target: LINK_STATE, "cannot dial Zode {peer_cn:?}: {why}");
+                            Event::DialFailed(format!("cannot dial: {why}"))
+                        }
                     });
                 }
                 Action::Close(link_id) => close_link(asm, link_id, "the link-up window ended"),
@@ -444,32 +522,24 @@ fn drive(asm: &Arc<Assembly>, peer_cn: &str, serial: Option<u64>, event: Event) 
 }
 
 /// Dial the peer `peer_cn` at `dial_addr` as the owner. Returns the new
-/// connection, or `None` (logged) if no attempt could start.
-fn dial(asm: &Arc<Assembly>, peer_cn: &str, dial_addr: SocketAddr) -> Option<LinkId> {
-    let interface_addr =
-        match crate::assembly::dial_interface(asm.config.get().self_addr, dial_addr) {
-            Ok(interface_addr) => interface_addr,
-            Err(e) => {
-                warn!(target: LINK_STATE, "cannot route to Zode {peer_cn:?} at {dial_addr}: {e}");
-                return None;
-            }
-        };
+/// connection, or why no attempt could start.
+fn dial(asm: &Arc<Assembly>, peer_cn: &str, dial_addr: SocketAddr) -> Result<LinkId, String> {
+    let interface_addr = crate::assembly::dial_interface(asm.config.get().self_addr, dial_addr)
+        .map_err(|e| format!("no route to {dial_addr}: {e}"))?;
     // One connection per substrate address: an older connection there (one
     // still closing) must go first. The record retries.
     if let Some(other) = asm.peer_table.lookup_peer(&dial_addr, &interface_addr) {
-        warn!(target: LINK_STATE, "not dialing Zode {peer_cn:?} at {dial_addr}: {} still holds the address", asm.formatted_link_id(other.get()));
-        return None;
+        return Err(format!(
+            "{} still holds {dial_addr}",
+            asm.formatted_link_id(other.get())
+        ));
     }
     let end = ZodeEnd::Dialer {
         peer_cn: peer_cn.to_owned(),
     };
-    match asm.start_zode_link(&dial_addr, &interface_addr, end) {
-        Ok(link_id) => Some(link_id.get()),
-        Err(e) => {
-            warn!(target: LINK_STATE, "cannot dial Zode {peer_cn:?} at {dial_addr}: {e}");
-            None
-        }
-    }
+    asm.start_zode_link(&dial_addr, &interface_addr, end)
+        .map(|link_id| link_id.get())
+        .map_err(|e| format!("start at {dial_addr} failed: {e}"))
 }
 
 /// Close the connection `link_id`, logging `why`.
@@ -512,6 +582,7 @@ pub fn start_initial_link(asm: &Arc<Assembly>) {
             Owner::ThisZode,
             Some(link.addr),
             system_jitter,
+            now(),
         ),
     );
     drive(asm, &link.cn, None, Event::Start);
@@ -596,7 +667,7 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
         if asm.zode_links.record(&cn).is_none() {
             asm.zode_links.insert(
                 &cn,
-                LinkRecord::new(Kind::Topology, owner, dial_addr, system_jitter),
+                LinkRecord::new(Kind::Topology, owner, dial_addr, system_jitter, now()),
             );
         }
         drive(asm, &cn, None, Event::Start);
@@ -769,12 +840,12 @@ pub fn link_up(asm: &Arc<Assembly>, link_id: LinkId) {
     crate::bootstrap_handoff::start_relay_hand_off(asm, link_id, &peer_cn);
 }
 
-/// The Zode connection `link_id` closed and its peer entry was dropped
-/// (rules 9-11). Its record, if it still tracks it, goes down, fails or
-/// redials.
-pub fn link_dropped(asm: &Arc<Assembly>, link_id: LinkId) {
+/// The Zode connection `link_id` closed at the stage `reason` names and its
+/// peer entry was dropped (rules 9-11). Its record, if it still tracks it,
+/// goes down, fails or redials, and keeps `reason` as its last failure.
+pub fn link_dropped(asm: &Arc<Assembly>, link_id: LinkId, reason: String) {
     if let Some(peer_cn) = asm.zode_links.peer_cn_of_link(link_id) {
-        drive(asm, &peer_cn, None, Event::Closed(link_id));
+        drive(asm, &peer_cn, None, Event::Closed(link_id, reason));
     }
 }
 
@@ -1169,6 +1240,11 @@ pub(crate) mod tests {
         asm.zode_links.record(cn).expect("a record")
     }
 
+    /// Why `record`'s link last failed, if it has.
+    fn last_failure_of(record: &LinkRecord) -> Option<&str> {
+        record.last_failure.as_ref().map(|(_, why)| why.as_str())
+    }
+
     /// Rules 1 and 6: a new topology link this Zode owns is dialed once,
     /// as the dialer for the peer's CN.
     #[tokio::test(start_paused = true)]
@@ -1250,16 +1326,26 @@ pub(crate) mod tests {
                 // The first attempt times out keying (2 s) and closes; the
                 // owner redials inside the window.
                 tokio::time::sleep(Duration::from_millis(4200)).await;
-                let redialed = record_of(&asm, "b").link_id;
+                let record = record_of(&asm, "b");
                 assert!(
-                    redialed.is_some_and(|id| id != first),
+                    record.link_id.is_some_and(|id| id != first),
                     "redialed inside the window"
+                );
+                // zl-zipline#321: the stage the attempt closed at, from its
+                // connection.
+                assert_eq!(
+                    last_failure_of(&record),
+                    Some("closed before keying finished")
                 );
                 tokio::time::sleep(PAST_THE_WINDOW - Duration::from_millis(4200)).await;
                 let record = record_of(&asm, "b");
                 assert_eq!(record.state, RecordState::Failed);
                 assert_eq!(record.outcome, Some(Outcome::Failed));
                 assert_eq!(record.link_id, None);
+                assert_eq!(
+                    last_failure_of(&record),
+                    Some("the link-up window ended; last attempt: closed before keying finished")
+                );
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 assert!(
                     zode_connections(&asm).is_empty(),
@@ -1269,6 +1355,31 @@ pub(crate) mod tests {
                 assert!(
                     zode_connections(&asm).is_empty(),
                     "nothing redials a failed link"
+                );
+            })
+            .await
+    }
+
+    /// zl-zipline#321: an owner's attempt refused at `KeyingDone` (the
+    /// peer presented another CN) is the record's last failure, with the
+    /// refusal's text, once its connection is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn test_refused_attempt_is_the_last_failure() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::20", 7106)]);
+                let link_id = record_of(&asm, "b").link_id.unwrap();
+                crate::peer_table::test::set_verified_peer_cn(&asm, link_id, "impostor");
+                asm.process_link_state_event(link_id, LinkEvent::KeyingDone)
+                    .unwrap();
+                // The refused link closes within the terminate timeout; the
+                // redial comes a second after that.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                assert!(asm.peer_table.get(link_id).is_none());
+                assert_eq!(
+                    last_failure_of(&record_of(&asm, "b")),
+                    Some("refused: dialed for CN \"b\", got another")
                 );
             })
             .await
@@ -1301,6 +1412,8 @@ pub(crate) mod tests {
                     let record = record_of(asm, cn);
                     assert_eq!(record.state, RecordState::Down);
                     assert_eq!(record.outcome, Some(Outcome::Down));
+                    // zl-zipline#321: through drop_peer, from its connection.
+                    assert_eq!(last_failure_of(&record), Some("lost"));
                     assert_eq!(record.link_id, None);
                     assert!(asm.peer_table.get(link_id).is_none());
                     assert!(asm.peer_table.clone_km_manager(link_id).is_none());
@@ -1659,6 +1772,72 @@ pub(crate) mod tests {
             .into_iter()
             .map(|r| (r.peer_cn, r.state))
             .collect()
+    }
+
+    /// zl-zipline#321: what `link show` reads beside the outcome (`since`,
+    /// `last_failure`) never changes the snapshot. The same outcomes give
+    /// the same snapshot whatever those hold, and a failed attempt (no
+    /// outcome) stays unlisted.
+    #[test]
+    fn test_snapshot_ignores_since_and_last_failure() {
+        use crate::zode_link_record::Outcome;
+        let table = ZodeLinkTable::default();
+        let at = now();
+        for (cn, state, outcome) in [
+            ("dialing", RecordState::Dialing { window_ends: None }, None),
+            ("down", RecordState::Down, Some(Outcome::Down)),
+            ("failed", RecordState::Failed, Some(Outcome::Failed)),
+            ("up", RecordState::Up, Some(Outcome::Up)),
+        ] {
+            let mut record =
+                LinkRecord::new(Kind::Topology, Owner::ThisZode, None, system_jitter, at);
+            record.state = state;
+            record.outcome = outcome;
+            table.insert(cn, record);
+        }
+        let plain = table.snapshot();
+        {
+            let mut inner = table.inner.lock().unwrap();
+            for (_, record) in inner.records.values_mut() {
+                record.since = at + Duration::from_secs(60);
+                record.last_failure = Some((at, "lost".to_owned()));
+            }
+        }
+        assert_eq!(table.snapshot(), plain);
+        let listed: Vec<(String, Reported)> =
+            plain.into_iter().map(|r| (r.peer_cn, r.state)).collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("down".to_owned(), Reported::Down),
+                ("failed".to_owned(), Reported::Failed),
+                ("up".to_owned(), Reported::Up),
+            ]
+        );
+        let cns: Vec<String> = table.records().into_iter().map(|(cn, _)| cn).collect();
+        assert_eq!(cns, ["dialing", "down", "failed", "up"], "sorted by CN");
+    }
+
+    /// zl-zipline#321: the refusal ring keeps only the newest
+    /// [REFUSALS_KEPT], oldest first.
+    #[test]
+    fn test_refusal_ring_keeps_the_newest() {
+        let table = ZodeLinkTable::default();
+        for port in 0..(REFUSALS_KEPT as u16 + 5) {
+            table.record_refusal(
+                SocketAddr::from(([10, 0, 0, 3], port)),
+                Some("zc".to_owned()),
+                ZodeEnd::Answerer,
+                "unknown CN".to_owned(),
+            );
+        }
+        let ports: Vec<u16> = table
+            .refusals()
+            .iter()
+            .map(|r| r.substrate_addr.port())
+            .collect();
+        let newest: Vec<u16> = (5..REFUSALS_KEPT as u16 + 5).collect();
+        assert_eq!(ports, newest);
     }
 
     /// One case per row of the design's reporting summary: owner up,

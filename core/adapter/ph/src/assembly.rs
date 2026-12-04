@@ -413,10 +413,19 @@ impl Assembly {
     /// Also drops visas related to the peer.
     pub fn drop_peer(self: &Arc<Self>, link_id: LinkId) {
         debug!(target: PEER_MGMT, "Removing peer {}", self.formatted_link_id(link_id));
-        let zode_link = self
+        // For a Zode link: the stage it closed at, which its record keeps
+        // as its last failure (zl-zipline#321). A link dropped without
+        // closing (a failed start) has none.
+        let zode_link_close = self
             .peer_table
             .get(link_id)
-            .is_some_and(|p| p.is_zode_link());
+            .filter(|p| p.is_zode_link())
+            .map(|p| {
+                p.link_state_machine
+                    .close_reason()
+                    .unwrap_or_else(|| "closed".to_owned())
+            });
+        let zode_link = zode_link_close.is_some();
         if zode_link && self.zode_links.is_up_on(link_id) {
             // F6 (zl-zipline#251): register the loss with the reporter
             // FIRST, before any revocation, so a visa request that a
@@ -462,9 +471,9 @@ impl Assembly {
         mgmt::node::clear_pending_binds_for_lost_link(self, link_id);
         self.peer_table.remove(link_id);
         info!(target: PEER_MGMT, "Removed peer {}", self.formatted_link_id(link_id));
-        if zode_link {
+        if let Some(reason) = zode_link_close {
             // Its link record goes down, fails or redials (rules 9-11).
-            crate::zode_links::link_dropped(self, link_id);
+            crate::zode_links::link_dropped(self, link_id, reason);
         }
     }
 

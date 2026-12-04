@@ -73,6 +73,13 @@ pub struct StreamBinding {
     pub egress: ForwardingEntry,
 }
 
+impl StreamBinding {
+    /// Whether the stream enters or leaves this Zode over `link_id`.
+    pub fn runs_over(&self, link_id: LinkId) -> bool {
+        self.ingress.0 == link_id || self.egress.0 == link_id
+    }
+}
+
 impl std::fmt::Debug for StreamBinding {
     /// `link:stream -> link:stream`, ingress first.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -712,13 +719,20 @@ impl VisaTable {
     pub fn visas_bound_over(&self, link_id: LinkId) -> Vec<VisaId> {
         self.bindings
             .iter()
-            .filter(|(_, bindings)| {
-                bindings
-                    .iter()
-                    .any(|b| b.ingress.0 == link_id || b.egress.0 == link_id)
-            })
+            .filter(|(_, bindings)| bindings.iter().any(|b| b.runs_over(link_id)))
             .map(|(visa_id, _)| *visa_id)
             .collect()
+    }
+
+    /// How many streams are bound over `link_id`, on either side.
+    ///
+    /// ponytail: a scan of every binding, as [VisaTable::visas_bound_over].
+    pub fn streams_bound_over(&self, link_id: LinkId) -> usize {
+        self.bindings
+            .values()
+            .flatten()
+            .filter(|b| b.runs_over(link_id))
+            .count()
     }
 
     /// The visa a new flow, whose first packet has `five_tuple`, may be

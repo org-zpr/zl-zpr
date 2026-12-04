@@ -204,8 +204,8 @@ New-NetFirewallRule -DisplayName zpr-zode-vss -Direction Inbound `
   192.168.122.1:5000 as the dialer`; `installed bootstrap visas [...] bound
   to the link`; `node access granted to visa service`; `registered VSS`;
   `received topology update`. No startup error.
-* `netstat -ano -p UDP` shows `0.0.0.0:5000`. `.\ph-cli.exe link show`
-  shows one link, `192.168.122.1:5000 (Active)`; `.\ph-cli.exe counters`
+* `netstat -ano -p UDP` shows `0.0.0.0:5000`. `.\ph-cli.exe link show
+  --connections` shows one link, `192.168.122.1:5000 (Active)`; `.\ph-cli.exe counters`
   answers over the named pipe.
 * relay.log: `Started Zode link with <VM IP>:5000 as the answerer`, then
   `handed bootstrap visas [...] to "zb"`. The relay's topology goes from
