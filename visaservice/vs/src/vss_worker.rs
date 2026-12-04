@@ -1132,10 +1132,12 @@ mod tests {
     /// the peer ZPR addresses of each topology it accepts, after failing the first
     /// `topology_failures` calls. `during_topology`, if set, runs once inside the first
     /// `set_topology` call, before it answers: something that happens while the RPC is
-    /// in flight.
+    /// in flight. Its `push_visa_op` records the ids of the revokes it receives in
+    /// `revoked_ids` and then fails, so every visa-op RPC fails.
     #[derive(Default)]
     struct StubVss {
         seen: Rc<RefCell<Vec<IpAddr>>>,
+        revoked_ids: Rc<RefCell<Vec<u64>>>,
         ack_ok: bool,
         processed: u32,
         error_msg: Option<String>,
@@ -1145,6 +1147,21 @@ mod tests {
     }
 
     impl v1::v_s_s_handle::Server for StubVss {
+        async fn push_visa_op(
+            self: Rc<Self>,
+            params: v1::v_s_s_handle::PushVisaOpParams,
+            _results: v1::v_s_s_handle::PushVisaOpResults,
+        ) -> Result<(), capnp::Error> {
+            for op_rdr in params.get()?.get_ops()?.iter() {
+                let op = VisaOp::try_from(op_rdr)
+                    .map_err(|e| capnp::Error::failed(format!("bad visa op: {e}")))?;
+                if let VisaOp::RevokeVisaId(id) = op {
+                    self.revoked_ids.borrow_mut().push(id);
+                }
+            }
+            Err(capnp::Error::failed("stub: push_visa_op fails".into()))
+        }
+
         async fn revoke_authentication(
             self: Rc<Self>,
             params: v1::v_s_s_handle::RevokeAuthenticationParams,
@@ -1229,7 +1246,7 @@ mod tests {
     /// zl-zipline#248 (codex P1): a copy revoked while its push waited in the worker's
     /// queue is not sent. The worker sends revokes from the same task, so a revoke marked
     /// after this check goes out after the push and cannot overtake it. The stub VSS
-    /// implements no visa ops, so any push RPC would fail.
+    /// fails every visa-op RPC, so any push would fail.
     #[tokio::test]
     async fn test_queued_push_of_a_revoked_copy_is_not_sent() {
         let local = tokio::task::LocalSet::new();
@@ -1257,8 +1274,7 @@ mod tests {
     }
 
     /// A failed revoke RPC leaves the ids pending revocation, so the next pass sends
-    /// them again, and tears nothing down. The stub VSS implements no visa ops, so the
-    /// revoke RPC fails.
+    /// them again, and tears nothing down. The stub VSS fails the revoke RPC.
     #[tokio::test]
     async fn test_failed_revoke_rpc_leaves_ids_pending_revoke() {
         let local = tokio::task::LocalSet::new();
@@ -1269,9 +1285,15 @@ mod tests {
                     crate::connection_control::tests::zode_fixture(cn).await;
                 let id = crate::connection_control::tests::create_zode_files_visa(&asm, addr).await;
                 assert!(asm.visa_mgr.mark_visa_revoked(id).await.unwrap());
-                let handle = start_stub(StubVss::default());
+                let revoked_ids = Rc::new(RefCell::new(Vec::new()));
+                let handle = start_stub(StubVss {
+                    revoked_ids: revoked_ids.clone(),
+                    ..Default::default()
+                });
 
                 send_pending_revokes(&asm, &addr, &handle).await;
+
+                assert_eq!(*revoked_ids.borrow(), vec![id], "the revoke was sent");
 
                 assert_eq!(
                     asm.visa_mgr

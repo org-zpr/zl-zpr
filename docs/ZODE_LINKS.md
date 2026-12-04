@@ -118,7 +118,8 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
 9. When any link is lost or closed, **both sides clear all state tied to that
    link**: streams bound over it, the visas with a stream bound over it (on
    either side: it is the binding's ingress or egress link), the bootstrap visas
-   installed for it, bound or not, and pending requests.
+   installed for it, bound or not, and pending requests (a bind waiting on the
+   link as its next hop is refused and its visa revoked too).
    Re-requesting visas afterwards is harmless. Nothing about the old link survives.
 10. For a topology link, each side reports `down`. The owner does **not** redial:
     the Zode keeps no retry logic. Instead, the visa service sends `setTopology`
