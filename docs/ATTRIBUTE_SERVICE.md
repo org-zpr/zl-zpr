@@ -415,14 +415,16 @@ service refreshes one actor at a time today, so nothing would call it.
 `api = "zpr-attr/1"` is constructed by the factory
 (`vs/src/trusted_services/factory.rs`) into an `AttrQueryStore`
 (`vs/src/trusted_services/attr_query_store.rs`) implementing
-`TrustedServiceInterface`. The four trait methods map directly:
+`TrustedServiceInterface` and the `AttributeLookup` capability. The methods
+map directly:
 
 | Method | Behaviour |
 |---|---|
-| `get_attributes_for_actor(identities)` | One `POST {url}/query`; map, validate and clamp the response as described above. |
+| `AttributeLookup::get_attributes_for_actor(identities)` | One `POST {url}/query`; map, validate and clamp the response as described above. |
 | `flush()` | Bump the store's revision counter (an `AtomicU64`, as the OIDC store does). There is no cache to drop. |
 | `current_revision()` | The counter. |
 | `get_source_id()` | The trusted-service id. |
+| `lookup()` | `Some(self)`: the store can be queried. (The OIDC store returns `None`: its attributes arrive with a credential, zl-zipline#322.) |
 
 **The store holds no attribute cache.** The actor's own attribute expiry is the
 cache: `refresh_expired_attributes` (`vs/src/actor_attributes.rs`) re-queries a
@@ -572,7 +574,10 @@ service-side name to map to.
 `TrustedServicesMgr` already fit a networked source, so the store is one
 module plus one factory arm; refactoring bootstrap or the OIDC store onto
 something else was out of scope.
-([#78](https://github.com/org-zpr/zl-zipline/issues/78))
+([#78](https://github.com/org-zpr/zl-zipline/issues/78)) Later the trait was
+split into a base contract and an optional `AttributeLookup` capability, so
+that the OIDC store, which cannot be queried, no longer pretends to be
+([#322](https://github.com/org-zpr/zl-zipline/issues/322)).
 
 **A reference server before the first real implementer.** zipline had no code
 when the protocol was fixed, so the API is the contract zipline builds to, not

@@ -329,6 +329,16 @@ attributes policy asks for, some of which policy designates as **identity
 attributes**. The visa service then queries other trusted services with those
 identity attributes to complete the actor's profile.
 
+**OIDC claims are authenticated claims on the actor.** The OIDC arm puts every
+claim the provider's `returns_attributes` maps on the actor, beside the
+`user.zpr.authority` it stamps, and the actor write is the only place they
+live: a credential's claims reach an actor only through a committed
+authentication (connect, login or renewal). The OIDC trusted service cannot be
+queried, so connect-time enrichment and the attribute refresh never ask it;
+the refresh prunes its expired claims and withdraws all of them when its
+revision moves (a flush, a rebuilt store) or a targeted change notification
+names the actor (see "Design decisions", *OIDC claims live on the actor*).
+
 **Attribute stores are queried by identity attributes only — plus one reserved
 exception — and that is structural, not a policy choice.** The lookup set is
 computed from the authenticated claims *before* any store is queried
@@ -882,7 +892,9 @@ impossible anyway, because the lookup set is fixed before any store is queried.
 vending any `user.*` attribute used to derive a competing authority, and the
 last writer won in store order, which follows compiler emission order, not ids.
 The displaced authority made the OIDC store's `vouched_here` gate answer empty,
-pruning `user.sub` and with it the overlay's attributes mid-session. Join
+pruning `user.sub` and with it the overlay's attributes mid-session. (The OIDC
+store has since stopped being queryable, zl-zipline#322; the rule still governs
+a queryable store that owns the authority.) Join
 matching failed too: `JPolicy::matches` checks every value of a repeated key, so
 an `authority:google` join policy was vetoed and the connection was refused as
 `policyDenied`. Since the fix, `derive_user_authority` takes the existing
@@ -1097,12 +1109,12 @@ renewal retries a `temporarilyUnavailable` refusal a bounded number of times,
 while the same login is current, before it falls back to re-authenticating
 the node, which would drop the user.
 
-The renewal's own OIDC validation admits the fresh token's claims to the
-provider's store and moves its revision, so a refresh of the node's
-attributes -- run by any visa request from the Zode -- would commit those
-claims and make the renewal's recheck refuse it, again on every retry. So a
-visa request's refresh of a node gives way to a login or renewal of the
-node's own actor in progress (a logout admits nothing):
+A refresh of the node's attributes -- run by any visa request from the
+Zode -- that commits a change while a renewal prepares makes the renewal's
+recheck refuse it, again on every retry. (Until zl-zipline#322 the renewal's
+own OIDC validation moved the provider's revision, so the refresh always had
+such a change.) So a visa request's refresh of a node gives way to a login or
+renewal of the node's own actor in progress (a logout commits no OIDC claims):
 `PolicyMgr::self_renewals` marks the node, under the node session the
 request was made from, from the request's load until it returns or is
 cancelled. At most one is marked per node session: a node's overlapping
@@ -1825,7 +1837,9 @@ approach A):
 - **Refresh-ahead inside the request-path refresh.** `refresh_expired_attributes`
   (`vs/src/actor_attributes.rs`) treats a source as due once one of its
   attributes is expired, or is within `ATTRIBUTE_REFRESH_AHEAD` of expiry
-  (`due_for_refresh`) and the source is a configured trusted service. A
+  (`due_for_refresh`) and the source is a configured trusted service that
+  can be queried (since zl-zipline#322; an OIDC source's claims are renewed
+  by the client). A
   background refresher (B) was rejected: it would refresh idle actors, cost
   grows with the actor count, and it is more code. A refresh-and-retry on the
   deny (C) was rejected: it acts only at deny time and adds a second path next
@@ -1842,8 +1856,7 @@ approach A):
   up would log a warning on every request in the window. The expired path is
   unchanged for every source.
 - **"Changed" means a real difference.** A source that re-vends exactly what
-  the actor holds (an OIDC store's cached admission, a file snapshot not yet
-  reloaded) causes no actor write, so a repeated early lookup is cheap. The
+  the actor holds (a file snapshot not yet reloaded) causes no actor write, so a repeated early lookup is cheap. The
   revision is still recorded on the revision path.
 - **Pruning on a TTL refresh.** A near-expiry attribute the source stopped
   vending is dropped now; one it did return is kept even with a short expiry
@@ -1886,6 +1899,64 @@ that the VS-API, in the same process, needs. The decisions:
   64 descriptors, so only admin availability suffers, and only to clients
   that can reach the admin port. The fix would be a per-request deadline
   around the service call.
+
+### OIDC claims live on the actor (#322)
+
+From pd plan p96,
+[zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322), a
+follow-up of zl-zipline#247. A file or `zpr-attr/1` store holds per-identity
+data the visa service can ask for at any time; an OIDC provider cannot be
+asked, and its claims are per login session. Before it, the OIDC store kept
+the mapped claims of each admitted token by subject and served them through
+the same lookup as a queryable store. The decisions (operator, 2026-12-04):
+
+- **The claims live on the actor.** The connect, login and renewal arms put
+  every mapped claim on the actor as an authenticated claim, as the
+  self-signed arm does, and the store keeps no claims: its provider
+  configuration, keys, session anchors and revision remain. A credential's
+  claims reach an actor only through a committed authentication, and each
+  session keeps its own claims. Staging the admission until commit, or keying
+  it by `(iss, sub, auth_time)`, was rejected: it would keep a cache that
+  only re-serves what the actor already holds.
+- **Trusted services split into a base contract and an optional lookup
+  capability.** `TrustedServiceInterface` (flush, revision, source id) is
+  every service's contract; `AttributeLookup` (`get_attributes_for_actor`) is
+  offered through `lookup()`, which has no default, so a queryable store
+  cannot vend nothing by forgetting it. The file store and `AttrQueryStore`
+  return `Some`, OIDC `None`. A stub lookup plus a "can refresh ahead" flag
+  was rejected: two meanings of an empty answer, chosen by a flag, would be
+  copied by the next credential-borne source.
+- **What a refresh may ask follows from the capability; every attribute
+  keeps its expiry.** For a source that cannot be queried the refresh never
+  asks: an expired claim is pruned, a claim due for refresh is kept until it
+  expires (the client renews it), and when the source is revision-stale every
+  claim it vouched for is withdrawn and the revision recorded. Connect-time
+  enrichment asks only queryable sources; the admin endpoints still cover
+  every source.
+- **Invalidation stays immediate.** An admin flush (`DELETE
+  /admin/services/{id}/cache`, or `/changed` with no identities) and a policy
+  install that changes the provider's declaration (a new store) strip every
+  live session's OIDC claims, `user.zpr.authority` included, at its next
+  refresh, and the revocation obligation they record re-checks the visas. A
+  targeted `/changed` naming a subject now strips that subject's OIDC claims
+  too, and the Zode logs in again (it used to re-read the same claims).
+- **A committed authentication records the provider's revision.** Otherwise
+  the actor's first refresh would find the source stale and strip the claims
+  it just got. The revision is captured when the request is prepared, before
+  the token is validated, and recorded for the actor, conditional on the
+  (actor, provider) invalidation generation read then, before the write makes
+  the actor visible to a refresh. A flush or targeted change landing in
+  between leaves the actor stale, so its next refresh strips the claims (fail
+  closed). On connect the address does not exist at preparation, so the
+  generation is read once it is allocated (an address's records are purged
+  before it returns to the pool). A renewal write that fails marks the
+  provider stale for the actor.
+- **A visa-service restart still strips OIDC claims** at the actor's first
+  refresh (revision records and anchors are in memory), and the node logs in
+  again, as before.
+- **Not decided here.** Which value wins when an OIDC claim and a queryable
+  source map to the same ZPR key is still undefined (the refresh's source
+  order is a `HashSet`).
 
 ### Deferred
 
