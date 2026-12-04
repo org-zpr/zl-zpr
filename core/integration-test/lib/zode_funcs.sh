@@ -77,6 +77,9 @@ function disconnected() { echo "disconnect actor at $(ere_escape "$1") for reaso
 
 PREV_HOP_REFUSED="refusing Stream ID Request from .*: not the visa's previous hop"
 REJECTED='Stream ID Request Rejected'
+# What ph logs each time it counts a refusal in REJECTED, for any reason
+# (mgmt/node.rs).
+REFUSED='refused Stream ID Request [0-9]+ from'
 
 # The bulk transfer of the demo test (zl-zipline#231): BULK_COUNT echo
 # requests of BULK_SIZE payload bytes, BULK_INTERVAL seconds apart (about
@@ -461,7 +464,7 @@ function signal_zode() {
     echo "no running Zode $1" >&2
     return 1
   fi
-  kill "-$2" "$PID"
+  kill "-$2" "$PID" || return 1
   echo "$PID"
 }
 
@@ -719,15 +722,18 @@ function assert_counter_zero() {
   fi
 }
 
-# Assert that no Zode named in the arguments refused a Stream ID Request
-# as not from the visa's previous hop (gap 7), in its log, and that its
-# `Stream ID Request Rejected` counter, which counts every refusal for any
-# reason, is zero. Checks every Zode before failing.
+# Assert that no Zode named in the arguments refused a Stream ID Request:
+# none as not from the visa's previous hop (gap 7) and none for any other
+# reason in its log, and its `Stream ID Request Rejected` counter, which
+# counts every refusal, is zero. The log covers every process of a Zode
+# that restarted (launch_zode and launch_relay append to it), the counter
+# only the running one. Checks every Zode before failing.
 function assert_no_refusals() {
   local ZODE RESULT=0
   for ZODE in "$@"
   do
     assert_no_log "$ZODE.log" "$PREV_HOP_REFUSED" "$ZODE refused no request from a previous hop" || RESULT=1
+    assert_no_log "$ZODE.log" "$REFUSED" "$ZODE logged no refused Stream ID Request" || RESULT=1
     assert_counter_zero "$ZODE" "$REJECTED" || RESULT=1
   done
   return "$RESULT"
