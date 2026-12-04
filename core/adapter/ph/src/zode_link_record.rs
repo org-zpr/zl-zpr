@@ -172,7 +172,8 @@ pub struct LinkRecord {
     /// earlier state are recognised as stale.
     clock: u64,
     /// The attempt the window's end aborted, until its connection closes:
-    /// its close reason (say, a refusal) is then the window's last attempt.
+    /// if it was refused just before the end, that refusal is the window's
+    /// last attempt.
     aborted: Option<LinkId>,
     /// The logical clock when `last_failure` was set: equal to `clock` when
     /// it failed in the current state (an attempt in this window).
@@ -232,15 +233,17 @@ impl LinkRecord {
                     self.attempt_failed(now, reason)
                 }
             }
-            // The attempt the window's end aborted has closed: it names the
-            // window's last attempt, unless a retry has started since.
+            // The attempt the window's end aborted has closed. A refusal
+            // came before the end, so it names the window's last attempt,
+            // unless a retry has started since. Any other reason is the
+            // window's own close, and leaves the failure as it is.
             Event::Closed(link_id, reason) if self.aborted == Some(link_id) => {
                 self.aborted = None;
-                if self.state == RecordState::Failed {
-                    self.fail(
-                        now,
-                        format!("the link-up window ended; last attempt: {reason}"),
-                    );
+                if self.state == RecordState::Failed
+                    && crate::link_state::is_refusal(&reason)
+                    && let Some((_, why)) = self.last_failure.as_mut()
+                {
+                    *why = format!("the link-up window ended; last attempt: {reason}");
                 }
                 Vec::new()
             }
@@ -1096,8 +1099,8 @@ mod tests {
     }
 
     /// An attempt still closing when the window ends (refused just before)
-    /// names the window's last attempt once its connection closes, unless a
-    /// retry has started by then.
+    /// names the window's last attempt once its connection closes, keeping
+    /// the window's end as the time, unless a retry has started by then.
     #[test]
     fn aborted_attempt_closing_after_the_window_names_the_last_attempt() {
         let now = Instant::now();
@@ -1123,7 +1126,7 @@ mod tests {
         assert_eq!(
             last_failure(&r),
             Some((
-                closed_at,
+                ends,
                 "the link-up window ended; last attempt: refused: unknown CN"
             ))
         );
@@ -1141,8 +1144,43 @@ mod tests {
             ends,
         );
         r.handle(Event::Start, ends);
-        r.handle(Event::Closed(8, "lost".to_owned()), ends);
+        r.handle(Event::Closed(8, "refused: unknown CN".to_owned()), ends);
         assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
+    }
+
+    /// An attempt the window's end itself closed (still keying) does not
+    /// replace an earlier failure in the window.
+    #[test]
+    fn window_close_of_a_keying_attempt_keeps_the_earlier_failure() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::Dialed(7), now);
+        r.handle(
+            Event::Closed(7, "refused: unknown CN".to_owned()),
+            now + Duration::from_secs(1),
+        );
+        r.handle(Event::Dialed(8), now + Duration::from_secs(2));
+        let ends = now + LINK_UP_WINDOW;
+        r.handle(
+            Event::Timer {
+                timer: Timer::WindowEnd,
+                clock,
+            },
+            ends,
+        );
+        r.handle(
+            Event::Closed(8, "closed before keying finished".to_owned()),
+            ends + Duration::from_secs(1),
+        );
+        assert_eq!(
+            last_failure(&r),
+            Some((
+                ends,
+                "the link-up window ended; last attempt: refused: unknown CN"
+            ))
+        );
     }
 
     /// Losing an up link is the last failure, for an owner and a non-owner,

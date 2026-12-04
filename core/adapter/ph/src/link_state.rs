@@ -116,6 +116,15 @@ fn closed_at(state: LinkState) -> &'static str {
     }
 }
 
+/// How a Zode link refused at `KeyingDone` starts its close reason.
+const REFUSED_PREFIX: &str = "refused: ";
+
+/// Whether the close reason `reason` says the link was refused at
+/// `KeyingDone`, rather than closed at a stage ([closed_at]).
+pub fn is_refusal(reason: &str) -> bool {
+    reason.starts_with(REFUSED_PREFIX)
+}
+
 /// Lives in a [LinkStateWrapper]
 pub struct LinkData {
     echo_success: u64, // Echo requests received response
@@ -671,7 +680,7 @@ impl LinkStateWrapper {
             };
             if let Err(reason) = verdict {
                 warn!(target: LINK_STATE, "{} refusing Zode link with peer CN {peer_cn:?}: {reason}; closing", asm.formatted_link_id(link_id));
-                locked_fsm.close_reason = Some(format!("refused: {reason}"));
+                locked_fsm.close_reason = Some(format!("{REFUSED_PREFIX}{reason}"));
                 drop(sa);
                 drop(peer_state);
                 drop(locked_fsm);
