@@ -161,9 +161,9 @@ impl CandidateState {
 /// overlapping OIDC renewals are serialized. A visa request's refresh of a
 /// node's attributes reads it under [PolicyMgr::node_commit_lock] and gives
 /// way, writing nothing, while a renewal of the node's current session
-/// prepares: otherwise the refresh could commit what the renewal's own OIDC
-/// admission changed, and the renewal's commit-time recheck would then find
-/// the actor changed and refuse it. A renewal made under a session since
+/// prepares: otherwise the refresh could commit a change to the actor (a
+/// trusted-service attribute it re-fetched, say), and the renewal's
+/// commit-time recheck would then find the actor changed and refuse it. A renewal made under a session since
 /// replaced (a reconnect) can no longer commit, so it holds up neither the
 /// refresh nor the new session's renewals. It is a marker, not a lock:
 /// nothing waits on it, policy publication never reads it, and the
@@ -600,9 +600,9 @@ impl PolicyMgr {
         let resolved_peers_by_node = resolver.resolve_topology(&policy).await?;
         let ts_definitions = trusted_service_definitions(&policy)?;
         // Stores are matched per service definition: a declaration identical to
-        // the live one keeps its store (and revision, and any cached/admitted
-        // data — an OIDC store rebuilt with an empty admitted cache would strip
-        // connected users' attributes until reconnect), while changed or new
+        // the live one keeps its store (and revision, and any cached data — an
+        // OIDC store rebuilt with a fresh revision would strip connected users'
+        // OIDC claims until they log in again), while changed or new
         // declarations build fresh. Matching is keyed on the service id, never
         // on definition-vector equality: `Policy::list_services` iterates a
         // HashMap, so vector order is meaningless across installs. The
@@ -1257,8 +1257,8 @@ mod tests {
 
     /// Per-service store reuse (PR #5 review): changing ONE trusted-service
     /// declaration must rebuild only that store. Unchanged declarations — here
-    /// an OIDC store whose admitted cache would be emptied by a rebuild — keep
-    /// their live store and revision, so connected OIDC users are not pruned.
+    /// an OIDC store whose rebuild would move its revision — keep their live
+    /// store and revision, so connected OIDC users are not pruned.
     #[tokio::test]
     async fn test_policy_update_reuses_unchanged_stores_per_service() {
         use crate::test_helpers::{

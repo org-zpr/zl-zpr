@@ -2,10 +2,15 @@
 //!
 //! Unlike file/network trusted services an OIDC provider cannot be *queried*
 //! for an arbitrary identity: the claims arrive with the validated `id_token`.
-//! The connect path (zipline#11) calls [`OidcTrustedService::admit`] after validation;
-//! [`crate::trusted_services::AttributeLookup::get_attributes_for_actor`]
-//! then serves those cached claims, so the normal ts_mgr union/conflict/refresh
-//! machinery applies unchanged.
+//! So the store offers no [`crate::trusted_services::AttributeLookup`]
+//! (zl-zipline#322). The connect and re-authorization paths map a validated
+//! token's claims with [`OidcTrustedService::map_claims`] and put them on the
+//! actor as authenticated claims; the actor write is the only place they live,
+//! so a credential's claims reach an actor only through a committed
+//! authentication. The store keeps the provider configuration, its signing
+//! keys, the per-session renewal anchors and a revision: a flush (or a
+//! rebuilt store) moves the revision, and the attribute refresh then strips
+//! every claim this service vouched for.
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -14,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use libeval::attribute::{Attribute, AttributeSource, key};
+use libeval::attribute::{Attribute, AttributeSource};
 use zpr::policy_types::{OidcConfig, TrustedService};
 
 use crate::error::ServiceError;
@@ -25,21 +30,9 @@ use crate::trusted_services::{
 use super::jwks::KeySource;
 use super::validate::{IdpParams, ValidatedToken};
 
-/// The OIDC claim carrying the provider's stable subject identifier — the only
-/// identity claim this store admits and looks up under.
+/// The OIDC claim carrying the provider's stable subject identifier: the
+/// claim a renewal is bound to (see [`OidcTrustedService::mapped_sub_key`]).
 const SUB_CLAIM: &str = "sub";
-
-/// One admitted subject's cached record: the mapped attributes and when they
-/// expire (the stamped authority expiry). Renewal anchors do NOT live here —
-/// they are per actor session (see [`OidcTrustedService::record_session`]),
-/// not per subject, so concurrent actors for the same account cannot clobber
-/// each other (PR #19 review).
-pub(crate) struct AdmittedEntry {
-    /// The mapped attributes served to lookups.
-    pub attrs: Vec<Attribute>,
-    /// When this record stops being served (the stamped authority expiry).
-    pub expires: SystemTime,
-}
 
 /// One live actor session's dual-clock renewal anchors (zipline#43),
 /// keyed by the actor's session id (its ZPR address): `auth_time` (fixed per
@@ -57,9 +50,10 @@ pub(crate) struct SessionAnchors {
     pub expires: SystemTime,
 }
 
-/// An `api = "oidc"` trusted service: a claim cache keyed by the provider's
-/// `sub`, populated by [`OidcTrustedService::admit`] on the connect path and
-/// served through [`TrustedServiceInterface`].
+/// An `api = "oidc"` trusted service: the pinned provider configuration, its
+/// signing keys and claim mapping, and the renewal anchors of the live actor
+/// sessions it authenticated. Its attributes arrive with a credential, so it
+/// has no [`AttributeLookup`] (see the module documentation).
 pub struct OidcTrustedService {
     /// Trusted-service id (e.g. `"google"`); also the source id stamped on
     /// every vended attribute, and thereby the derived `user.zpr.authority`.
@@ -70,17 +64,15 @@ pub struct OidcTrustedService {
     mapper: AttributeMapper,
     /// Cached signing keys for this provider (zipline#9).
     keys: Arc<KeySource>,
-    /// Admitted claims, keyed by the provider's `sub`.
-    admitted: DashMap<String, AdmittedEntry>,
     /// Live actor sessions' renewal anchors, keyed by the actor's session id
-    /// (its ZPR address). Kept separate from `admitted` so two live actors
-    /// authenticating as the same account cannot clobber each other's
-    /// anchors (PR #19 review).
+    /// (its ZPR address), so two live actors authenticating as the same
+    /// account cannot clobber each other's anchors (PR #19 review).
     sessions: DashMap<String, SessionAnchors>,
-    /// How long admitted attributes live, from the policy record.
+    /// How long mapped attributes live, from the policy record.
     expiration_seconds: u32,
     /// Snapshot revision, from the process-wide trusted-service counter so the
-    /// ts_mgr staleness machinery treats this store like any other.
+    /// ts_mgr staleness machinery treats this store like any other. Moves only
+    /// on a flush; a rebuilt store starts with a fresh one.
     revision: AtomicU64,
 }
 
@@ -102,7 +94,6 @@ impl OidcTrustedService {
                 mappings: record.returns_attrs.clone(),
             },
             keys,
-            admitted: DashMap::new(),
             sessions: DashMap::new(),
             expiration_seconds: record.expiration_seconds,
             revision: AtomicU64::new(next_revision()),
@@ -160,7 +151,7 @@ impl OidcTrustedService {
         self.keys.clone()
     }
 
-    /// How long admitted attributes live (`expiration_seconds` from policy).
+    /// How long mapped attributes live (`expiration_seconds` from policy).
     #[allow(dead_code)] // consumed by the zipline#11 connect path
     pub fn lifetime(&self) -> Duration {
         Duration::from_secs(self.expiration_seconds as u64)
@@ -178,12 +169,12 @@ impl OidcTrustedService {
         &self.id
     }
 
-    /// Map `token.raw_claims` through `returns_attributes`, stamp the given
-    /// expiry and this source, cache the result under `sub`, and bump the
-    /// revision. Returns the mapped attributes. Two claims mapping to the same
-    /// ZPR key with differing values fail closed, mirroring the
+    /// Map `token.raw_claims` through `returns_attributes` and stamp each
+    /// result with the given expiry and this source. Side-effect free: the
+    /// caller puts the result on the actor it commits. Two claims mapping to
+    /// the same ZPR key with differing values fail closed, mirroring the
     /// [`AttributeLookup`] conflict contract.
-    pub fn admit(
+    pub fn map_claims(
         &self,
         token: &ValidatedToken,
         expires: SystemTime,
@@ -221,30 +212,12 @@ impl OidcTrustedService {
             mapped.insert(zpr_key, attr);
         }
 
-        let attrs: Vec<Attribute> = mapped.into_values().collect();
-        // Opportunistic eviction: a subject that disconnects and never returns
-        // would otherwise stay cached forever (expiry is only checked on lookup
-        // of that exact subject). Sweeping on every admission bounds the cache
-        // to subjects admitted within one expiration window; recorded session
-        // anchors are swept on the same trigger (see [Self::record_session]).
-        let now = SystemTime::now();
-        self.admitted.retain(|_, entry| entry.expires > now);
-        self.admitted.insert(
-            token.sub.clone(),
-            AdmittedEntry {
-                attrs: attrs.clone(),
-                expires,
-            },
-        );
-        self.revision.store(next_revision(), Ordering::SeqCst);
-        Ok(attrs)
+        Ok(mapped.into_values().collect())
     }
 
-    /// The ZPR key the `sub` claim maps to — the identity key admitted actors
-    /// are looked up under. `None` when policy does not map `sub` at all (the
-    /// store then never matches an identity). The connect path (zipline#11) uses this
-    /// to push the mapped subject as the user identity anchor, so the
-    /// trusted-service lookup can find the admission it just cached.
+    /// The ZPR key the `sub` claim maps to. `None` when policy does not map
+    /// `sub` at all. A renewal is bound to the subject the actor carries under
+    /// this key (zipline#43).
     pub(crate) fn mapped_sub_key(&self) -> Option<String> {
         self.mapper.map_attribute(SUB_CLAIM).map(|(key, _)| key)
     }
@@ -254,7 +227,8 @@ impl OidcTrustedService {
     /// session id is the actor's ZPR address: unique per live actor and
     /// stable across renewals, so two actors authenticated as the same
     /// provider account keep independent anchors. Expired records are swept
-    /// on the same opportunistic trigger as [Self::admit].
+    /// on every call, so a session that ends without a logout does not stay
+    /// recorded forever.
     pub(crate) fn record_session(
         &self,
         session_id: &str,
@@ -303,75 +277,12 @@ impl OidcTrustedService {
 // store keeps its own copy (see `lifetime`).
 
 #[async_trait]
-impl AttributeLookup for OidcTrustedService {
-    /// Serve the cached claims of every admitted `sub` among `identities`
-    /// (matched under the mapped sub key). OIDC subjects are unique only
-    /// within their issuer, so the lookup set must also carry a
-    /// `user.zpr.authority` pair naming THIS service — the service that
-    /// validated the actor's token. Without it (or with another service's
-    /// authority) nothing is served: two providers mapping `sub` to the same
-    /// ZPR key must never serve each other's admitted actors, even for a
-    /// colliding subject string. Expired records are dropped, not served.
-    /// Matching more than one admitted identity unions the results; a
-    /// same-key/different-value disagreement fails closed per the trait
-    /// contract.
-    async fn get_attributes_for_actor(
-        &self,
-        identities: &[(String, String)],
-    ) -> Result<Vec<Attribute>, ServiceError> {
-        let Some(sub_key) = self.mapped_sub_key() else {
-            return Ok(Vec::new());
-        };
-        // Bind cached admissions to the issuing service: only an actor this
-        // service vouched for (authority == this service id) may match.
-        let vouched_here = identities
-            .iter()
-            .any(|(k, v)| k == key::USER_AUTHORITY && *v == self.id);
-        if !vouched_here {
-            return Ok(Vec::new());
-        }
-        let now = SystemTime::now();
-        let mut merged: BTreeMap<String, Attribute> = BTreeMap::new();
-        for (ident_key, ident_value) in identities {
-            if *ident_key != sub_key {
-                continue;
-            }
-            let Some(entry) = self.admitted.get(ident_value) else {
-                continue;
-            };
-            if entry.expires <= now {
-                drop(entry);
-                self.admitted
-                    .remove_if(ident_value, |_, entry| entry.expires <= now);
-                continue;
-            }
-            for attr in &entry.attrs {
-                match merged.get(attr.get_key()) {
-                    None => {
-                        merged.insert(attr.get_key().to_string(), attr.clone());
-                    }
-                    Some(first) if first.get_value() != attr.get_value() => {
-                        return Err(ServiceError::Param(format!(
-                            "{}: two admitted identities disagree on attribute '{}'",
-                            self.id,
-                            attr.get_key()
-                        )));
-                    }
-                    Some(_) => {} // same key, same values: one attribute
-                }
-            }
-        }
-        Ok(merged.into_values().collect())
-    }
-}
-
-#[async_trait]
 impl TrustedServiceInterface for OidcTrustedService {
-    /// Drop every admitted record and recorded session. The next lookup finds
-    /// nothing until the connect path re-admits, which is the OIDC analogue
-    /// of a data reload.
+    /// Drop every recorded session and move the revision: the attribute
+    /// refresh then strips every claim this service vouched for from every
+    /// actor, and no session can renew; the endpoint authenticates again.
+    /// The OIDC analogue of a data reload.
     async fn flush(&self) -> Result<(), ServiceError> {
-        self.admitted.clear();
         self.sessions.clear();
         self.revision.store(next_revision(), Ordering::SeqCst);
         Ok(())
@@ -385,8 +296,9 @@ impl TrustedServiceInterface for OidcTrustedService {
         &self.id
     }
 
+    /// None: the claims arrive with a validated token, never by query.
     fn lookup(&self) -> Option<&dyn AttributeLookup> {
-        Some(self)
+        None
     }
 }
 
@@ -471,35 +383,16 @@ mod tests {
 
     const MAPPINGS: &[&str] = &["sub -> user.oidc-subject", "email -> user.email"];
 
-    /// The lookup-identity set an actor authenticated by the "google" service
-    /// carries: the vouching `user.zpr.authority` pair plus the mapped sub.
-    fn google_identities(sub: &str) -> Vec<(String, String)> {
-        vec![
-            (
-                libeval::attribute::key::USER_AUTHORITY.to_string(),
-                "google".to_string(),
-            ),
-            ("user.oidc-subject".to_string(), sub.to_string()),
-        ]
-    }
-
-    /// admit -> lookup round-trips: the mapped claims come back for the
-    /// `(mapped sub key, sub)` identity, stamped with the given expiry and the
-    /// service's source id.
+    /// map_claims maps the token's claims through `returns_attributes`,
+    /// stamped with the given expiry and the service's source id.
     #[tokio::test]
-    async fn test_admit_then_lookup_by_sub() {
+    async fn test_map_claims_stamps_expiry_and_source() {
         let store = make_store(MAPPINGS).await;
         assert_eq!(store.get_source_id(), "google");
         let expires = SystemTime::now() + Duration::from_secs(300);
 
-        let admitted = store
-            .admit(&make_token("s-123", Some("jane@example.com")), expires)
-            .unwrap();
-        assert!(!admitted.is_empty());
-
         let attrs = store
-            .get_attributes_for_actor(&google_identities("s-123"))
-            .await
+            .map_claims(&make_token("s-123", Some("jane@example.com")), expires)
             .unwrap();
         let sub_attr = attrs
             .iter()
@@ -515,30 +408,8 @@ mod tests {
             .expect("mapped email attribute");
         assert_eq!(email_attr.get_single_value().unwrap(), "jane@example.com");
         assert_eq!(email_attr.get_expires(), expires);
-    }
-
-    /// A sub never admitted yields no attributes, and a matching value under a
-    /// non-sub identity key never matches either.
-    #[tokio::test]
-    async fn test_lookup_unknown_sub_is_empty() {
-        let store = make_store(MAPPINGS).await;
-        let expires = SystemTime::now() + Duration::from_secs(300);
-        store
-            .admit(&make_token("s-123", Some("jane@example.com")), expires)
-            .unwrap();
-
-        let attrs = store
-            .get_attributes_for_actor(&google_identities("s-999"))
-            .await
-            .unwrap();
-        assert!(attrs.is_empty());
-
-        // The admitted value under the wrong identity key is not an identity match.
-        let attrs = store
-            .get_attributes_for_actor(&[("device.zpr.adapter.cn".to_string(), "s-123".to_string())])
-            .await
-            .unwrap();
-        assert!(attrs.is_empty());
+        // `hd` is not mapped, so it never becomes an attribute.
+        assert_eq!(attrs.len(), 2);
     }
 
     /// A token whose email was unverified (email == None, stripped from
@@ -548,129 +419,52 @@ mod tests {
         let store = make_store(MAPPINGS).await;
         let expires = SystemTime::now() + Duration::from_secs(300);
 
-        let admitted = store.admit(&make_token("s-123", None), expires).unwrap();
-        assert!(admitted.iter().all(|a| a.get_key() != "user.email"));
-
         let attrs = store
-            .get_attributes_for_actor(&google_identities("s-123"))
-            .await
+            .map_claims(&make_token("s-123", None), expires)
             .unwrap();
         assert!(attrs.iter().all(|a| a.get_key() != "user.email"));
         // The sub itself still maps.
         assert!(attrs.iter().any(|a| a.get_key() == "user.oidc-subject"));
     }
 
-    /// flush drops every admitted record: the next lookup finds nothing.
+    /// Two claims mapping to the same ZPR key with differing values fail
+    /// closed rather than pick a winner.
     #[tokio::test]
-    async fn test_flush_clears_admitted() {
-        let store = make_store(MAPPINGS).await;
+    async fn test_map_claims_conflict_fails_closed() {
+        let store = make_store(&["email -> user.contact", "hd -> user.contact"]).await;
         let expires = SystemTime::now() + Duration::from_secs(300);
-        store
-            .admit(&make_token("s-123", Some("jane@example.com")), expires)
-            .unwrap();
-
-        store.flush().await.unwrap();
-
-        let attrs = store
-            .get_attributes_for_actor(&google_identities("s-123"))
-            .await
-            .unwrap();
-        assert!(attrs.is_empty());
+        assert!(
+            store
+                .map_claims(&make_token("s-123", Some("jane@example.com")), expires)
+                .is_err()
+        );
     }
 
-    /// Admitting a token advances the store revision, so the ts_mgr refresh
-    /// machinery sees actors as stale against the new snapshot.
+    /// The store cannot be queried, and mapping a token changes nothing in
+    /// it: the revision moves only on a flush, which also drops every
+    /// recorded session.
     #[tokio::test]
-    async fn test_admit_bumps_revision() {
+    async fn test_store_has_no_lookup_and_moves_revision_only_on_flush() {
         let store = make_store(MAPPINGS).await;
+        assert!(store.lookup().is_none());
         let before = store.current_revision();
         store
-            .admit(
+            .map_claims(
                 &make_token("s-123", Some("jane@example.com")),
                 SystemTime::now() + Duration::from_secs(300),
             )
             .unwrap();
-        assert!(store.current_revision() > before);
-    }
-
-    /// Cross-issuer subject collision (PR #5 review): OIDC subjects are unique
-    /// per issuer only, so a lookup carrying an actor authority naming a
-    /// DIFFERENT service must not be served this store's cached claims, even
-    /// when the `(mapped sub key, sub)` pair matches an admitted record.
-    #[tokio::test]
-    async fn test_lookup_scoped_to_issuing_service_authority() {
-        let store = make_store(MAPPINGS).await;
-        let expires = SystemTime::now() + Duration::from_secs(300);
-        store
-            .admit(&make_token("s-123", Some("jane@example.com")), expires)
-            .unwrap();
-
-        // Actor authenticated by another provider that happens to have issued
-        // the same subject string: no attributes from this store.
-        let foreign = [
-            (
-                libeval::attribute::key::USER_AUTHORITY.to_string(),
-                "other-idp".to_string(),
-            ),
-            ("user.oidc-subject".to_string(), "s-123".to_string()),
-        ];
-        let attrs = store.get_attributes_for_actor(&foreign).await.unwrap();
-        assert!(
-            attrs.is_empty(),
-            "an actor vouched for by another service must not receive this store's cache"
-        );
-
-        // The actor this store admitted (authority == this service) is served.
-        let own = [
-            (
-                libeval::attribute::key::USER_AUTHORITY.to_string(),
-                "google".to_string(),
-            ),
-            ("user.oidc-subject".to_string(), "s-123".to_string()),
-        ];
-        let attrs = store.get_attributes_for_actor(&own).await.unwrap();
-        assert!(attrs.iter().any(|a| a.get_key() == "user.email"));
-    }
-
-    /// Admission purges expired records (PR #5 review): a subject that
-    /// disconnects and never returns must not stay cached forever — the next
-    /// admission sweeps it out, bounding the cache to subjects seen within one
-    /// expiration window.
-    #[tokio::test]
-    async fn test_admit_purges_expired_entries() {
-        let store = make_store(MAPPINGS).await;
-        let past = SystemTime::now() - Duration::from_secs(1);
-        store
-            .admit(&make_token("s-gone", Some("gone@example.com")), past)
-            .unwrap();
-        assert_eq!(store.admitted.len(), 1);
-
-        let future = SystemTime::now() + Duration::from_secs(300);
-        store
-            .admit(&make_token("s-new", Some("new@example.com")), future)
-            .unwrap();
         assert_eq!(
-            store.admitted.len(),
-            1,
-            "admission must sweep out expired records"
+            store.current_revision(),
+            before,
+            "mapping is side-effect free"
         );
-        assert!(store.admitted.contains_key("s-new"));
-    }
 
-    /// The admitted cache entry carries the attributes and expiry; renewal
-    /// anchors live in the per-session store instead (PR #19 review), so a
-    /// second admission for the same subject cannot clobber another live
-    /// session's anchors.
-    #[tokio::test]
-    async fn test_admitted_entry_carries_attrs_and_expiry() {
-        let store = make_store(MAPPINGS).await;
-        let expires = SystemTime::now() + Duration::from_secs(300);
-        let token = make_token("s-123", Some("jane@example.com"));
-        store.admit(&token, expires).unwrap();
-
-        let entry = store.admitted.get("s-123").expect("admitted entry");
-        assert_eq!(entry.expires, expires);
-        assert!(!entry.attrs.is_empty());
+        let now = SystemTime::now();
+        store.record_session("fd5a::1", "s-123", now, now, now + Duration::from_secs(300));
+        store.flush().await.unwrap();
+        assert!(store.current_revision() > before);
+        assert!(store.session_anchors("fd5a::1").is_none());
     }
 
     /// zipline#43 (per-session — PR #19 review): `session_anchors`

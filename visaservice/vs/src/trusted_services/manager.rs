@@ -293,6 +293,18 @@ impl TrustedServicesMgr {
             .any(|service| service.get_source_id() == source_ident)
     }
 
+    /// Whether the configured trusted service with this source id can be
+    /// queried ([TrustedServiceInterface::lookup]): `Some(true)` for a
+    /// queryable store, `Some(false)` for a service whose attributes arrive
+    /// with a credential (OIDC), `None` when no such service is configured.
+    pub fn source_is_queryable(&self, source_ident: &str) -> Option<bool> {
+        self.services
+            .load()
+            .iter()
+            .find(|service| service.get_source_id() == source_ident)
+            .map(|service| service.lookup().is_some())
+    }
+
     /// Flush one named trusted service.
     pub async fn flush_one(&self, source_ident: &str) -> Result<(), ServiceError> {
         let snapshot = self.services.load_full();
@@ -399,6 +411,9 @@ mod tests {
 
         let manager = TrustedServicesMgr::new();
         manager.update_services(services);
+        assert_eq!(manager.source_is_queryable("test"), Some(true));
+        assert_eq!(manager.source_is_queryable("credential"), Some(false));
+        assert_eq!(manager.source_is_queryable("absent"), None);
         assert!(
             manager
                 .get_attributes_from_source_for_actor("credential", &alice)

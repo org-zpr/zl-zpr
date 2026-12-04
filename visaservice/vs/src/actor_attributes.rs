@@ -131,9 +131,9 @@ pub(crate) async fn refresh_and_persist_actor(
 pub(crate) enum DuringRenewal {
     /// Give way: write nothing and fail `AttributesIndeterminate`, so the visa
     /// request is denied and no source revision is recorded. A
-    /// visa request's refresh does this: the renewal's own OIDC admission
-    /// changes what it fetches, and committing that would make the renewal's
-    /// recheck refuse the renewal.
+    /// visa request's refresh does this: committing a change to the actor
+    /// while the renewal prepares would make the renewal's recheck refuse
+    /// the renewal.
     GiveWay,
     /// Commit as usual. The reconciler's refreshes (the revocation sweep, the
     /// policy pass) do this, so a node's renewals never defer them: they wait
@@ -337,14 +337,20 @@ pub(crate) async fn restamp_node_services(
 /// (zl-zipline#275): refreshing only once expired would leave every visa granted
 /// on the attribute in its last [crate::config::MIN_VISA_LIFETIME] too short to
 /// issue. The early refresh applies only to sources that are configured trusted
-/// services: an internal (`zpr`) or no-longer-declared source has nobody to ask,
-/// and a lookup would only log a warning on every request in the window.
+/// services that can be queried: an internal (`zpr`) or no-longer-declared source
+/// has nobody to ask, and a lookup would only log a warning on every request in
+/// the window.
+///
+/// A configured source that cannot be queried (its attributes arrive with a
+/// credential: OIDC) is never asked. Its expired attributes are pruned, and all of
+/// them when its revision moved; its attributes due for refresh are kept until
+/// they expire, for the endpoint to renew (zl-zipline#322).
 ///
 /// A successful lookup is authoritative for that source: anything the service
 /// did not vend is dropped (on the TTL path, once it is itself due for refresh).
 /// The actor counts as changed only if the lookup actually changed an attribute,
-/// so a service that re-vends what the actor already holds (an OIDC cache, a
-/// file snapshot not yet reloaded) causes no write.
+/// so a service that re-vends what the actor already holds (a file snapshot not
+/// yet reloaded) causes no write.
 ///
 /// A failed TTL lookup changes nothing, so a service outage cannot strip
 /// attributes. The leftovers stay expired, and libeval already refuses to
@@ -383,8 +389,11 @@ async fn refresh_expired_attributes(
     let mut sources = HashSet::new();
     for attr in actor.attrs_iter() {
         // Expired: re-query whatever the source (unchanged from before refresh-ahead).
-        // Merely near expiry: only a configured trusted service is worth asking.
-        if attr.is_expired() || (due_for_refresh(attr, now) && ts_mgr.has_source(attr.get_source()))
+        // Merely near expiry: only a configured trusted service that can be queried
+        // is worth asking.
+        if attr.is_expired()
+            || (due_for_refresh(attr, now)
+                && ts_mgr.source_is_queryable(attr.get_source()) == Some(true))
         {
             sources.insert(attr.get_source().to_string());
         }
@@ -421,6 +430,22 @@ async fn refresh_expired_attributes(
 
     for source in &sources {
         let stale_rev = stale.get(source);
+        // A source whose attributes arrive with a credential (OIDC, zl-zipline#322)
+        // cannot be asked: what it vouched for reached the actor through a committed
+        // authentication, and only another one (a renewal) replaces it. So its
+        // expired attributes are pruned, and when its revision moved (a flush, a
+        // rebuilt store, a targeted change naming the actor) everything it vouched
+        // for is withdrawn and the revision recorded. Nothing is indeterminate: there
+        // was no lookup to fail.
+        if ts_mgr.source_is_queryable(source) == Some(false) {
+            if let Some(&(rev, generation)) = stale_rev {
+                outcome.changed |= prune_from_source(actor, source, |_| true);
+                outcome.revisions.push((source.clone(), rev, generation));
+            } else {
+                outcome.changed |= prune_from_source(actor, source, Attribute::is_expired);
+            }
+            continue;
+        }
         for ts_result in ts_mgr
             .get_attributes_from_source_for_actor(source, &identities)
             .await
@@ -940,8 +965,8 @@ mod tests {
         assert!(fake.calls.lock().unwrap().is_empty());
     }
 
-    /// A service that re-vends exactly what the actor already holds (an OIDC cache, a
-    /// file snapshot not yet reloaded) has changed nothing, so the actor is not written
+    /// A service that re-vends exactly what the actor already holds (a file
+    /// snapshot not yet reloaded) has changed nothing, so the actor is not written
     /// back. The revision is still queued, so a revision refresh returning identical
     /// data still records that the actor is current.
     #[tokio::test]
@@ -1236,11 +1261,12 @@ mod tests {
 
     // ---- user.zpr.authority displacement on the refresh path (zipline#24) ----
 
-    /// An OIDC-shaped fake (`google`): enforces the real store's `vouched_here` gate
-    /// (vs/src/oidc/store.rs) -- it vends its user record ONLY when the lookup set
-    /// carries `("user.zpr.authority", "google")`; with a competing authority (or
-    /// none) it answers with an empty, successful result, exactly like
-    /// [crate::oidc::OidcTrustedService::get_attributes_for_actor].
+    /// An authority-scoped queryable fake (`google`), a `vouched_here` gate: it
+    /// vends its user record ONLY when the lookup set carries
+    /// `("user.zpr.authority", "google")`; with a competing authority (or none) it
+    /// answers with an empty, successful result. (The OIDC store itself can no
+    /// longer be queried, zl-zipline#322; the displacement rules these tests pin
+    /// still hold for any queryable source that owns the authority.)
     struct VouchedOidcFake;
 
     const GOOGLE: &str = "google";

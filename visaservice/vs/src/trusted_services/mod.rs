@@ -60,9 +60,8 @@ pub(crate) fn next_revision() -> u64 {
 ///
 /// `user.zpr.authority` is always included when the actor carries it, whether or
 /// not policy names it: identities such as an OIDC `sub` are unique only within
-/// the service that vouched for them, so sources need the authority pair to scope
-/// per-issuer identities to the issuing service (see
-/// `crate::oidc::OidcTrustedService::get_attributes_for_actor`).
+/// the service that vouched for them, so a source keyed on such an identity needs
+/// the authority pair to scope it to the issuing service.
 pub(crate) fn lookup_identities<'a>(
     lookup_keys: &[&str],
     attrs: impl Iterator<Item = &'a Attribute>,
