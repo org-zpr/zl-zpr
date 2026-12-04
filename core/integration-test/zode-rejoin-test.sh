@@ -90,28 +90,9 @@ function departed() { echo "Zode $(ere_escape "$1"): every link down for"; }
 # What a removed Zode logs when it comes back (vs_worker.rs, R16).
 CONNECT_AS_RESET='visa service refused a reconnect \(OutOfSync\).*connecting as reset'
 
-# Succeed when the visa service has no actor at ZPR address $1: its admin
-# API answers 404. A failed lookup of any other kind does not count.
-function actor_gone() {
-  local OUT
-  OUT=$(vs_admin actors --addr "$1" 2>&1) && return 1
-  grep -q 'status code: 404' <<< "$OUT"
-}
-
 # Succeed when the visa service has an actor at ZPR address $1.
 function actor_present() {
   vs_admin actors --addr "$1" > /dev/null 2>&1
-}
-
-# Assert ($3) that within $1 seconds the visa service has no actor at ZPR
-# address $2.
-function assert_actor_gone() {
-  if wait_for "$1" actor_gone "$2"; then
-    echo "assertion OK: $3"
-  else
-    echo "ASSERTION FAILED: $3 (the visa service still has an actor at $2)"
-    return 1
-  fi
 }
 
 # Assert ($2) that the visa service has an actor at ZPR address $1.

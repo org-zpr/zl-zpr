@@ -14,7 +14,7 @@
 # three times and stopped gracefully (SIGINT) once, and started again each
 # time. The visa service is never touched. Each round checks:
 #   - on SIGINT, the relay deregisters (NodeShutdown) before it exits,
-#     and the visa service does not fail to remove its actor;
+#     and the visa service removes its actor;
 #   - while the relay is down, vs.zpr is still on its TUN and the visa
 #     service still runs. The TUN persists across a `ph` restart, as in
 #     ZIPLINE's relay container, and `ph` never removes its addresses, so
@@ -41,10 +41,6 @@ enter_test_namespace "$@"
 
 ZODE_POLICY_BIN=zodes-pair.bin2
 zode_begin
-
-# What the visa service logs (connection_control.rs teardown_actor) when it
-# cannot remove the relay's actor on a disconnect.
-REMOVE_FAILED="failed to remove disconnected actor with addr $(ere_escape "$RELAY_ZPR_ADDR") "
 
 # The first echoes after a restart wait for new visas.
 RECOVERY_WARMUP=10
@@ -100,8 +96,7 @@ function restart_relay() {
   fi
   wait_zode_exit relay "$PID" || return 1
   if [[ "$SIGNAL" == INT ]]; then
-    assert_no_log vs.log "$REMOVE_FAILED" \
-      "SIG$SIGNAL: the visa service removed the relay's actor" || RESULT=1
+    assert_actor_gone 5 "$RELAY_ZPR_ADDR" "SIG$SIGNAL: the visa service removed the relay's actor" || RESULT=1
   fi
 
   if relay_has_vs_addr; then

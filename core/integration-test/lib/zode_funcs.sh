@@ -1038,6 +1038,25 @@ function vs_admin() {
     --api-key-file vs-admin.key --format compact "$@"
 }
 
+# Succeed when the visa service has no actor at ZPR address $1: its admin
+# API answers 404. A failed lookup of any other kind does not count.
+function actor_gone() {
+  local OUT
+  OUT=$(vs_admin actors --addr "$1" 2>&1) && return 1
+  grep -q 'status code: 404' <<< "$OUT"
+}
+
+# Assert ($3) that within $1 seconds the visa service has no actor at ZPR
+# address $2.
+function assert_actor_gone() {
+  if wait_for "$1" actor_gone "$2"; then
+    echo "assertion OK: $3"
+  else
+    echo "ASSERTION FAILED: $3 (the visa service still has an actor at $2)"
+    return 1
+  fi
+}
+
 # Print the visa service's descriptor of zb's own actor (JSON with an
 # `attrs` list of {key, value}).
 function zb_actor() {
