@@ -256,10 +256,11 @@ actor (the `reauthorize` target is the calling node's address):
   recheck (which then sees the new generation) or after its write (which the
   install's reconciliation and re-authentication obligation then cover). The
   identity token is minted after the recheck has chosen the actor to persist.
-  If a login's or logout's actor write fails part-way (the attributes may
-  already be committed), the visa service rolls a login back to the pre-login
-  actor (disconnecting the node if even that fails, so no half-written login
-  stays active), invalidates a reduced logout's revisions,
+  If an actor write fails part-way (the attributes may already be
+  committed), the visa service rolls a login or renewal back to the actor it
+  replaced (disconnecting the node if a login's rollback fails too, so no
+  half-written login stays active; a rolled-back renewal leaves the session
+  anchors where they were, so the same token can renew again), invalidates a reduced logout's revisions,
   releases the lock, and reports the error; the revocation obligation it
   recorded before the write stays pending for the reconciler.
 - **Role kept.** The node role is fixed at connect: if the policy re-run no

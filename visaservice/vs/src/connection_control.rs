@@ -1811,23 +1811,29 @@ impl ConnectionControl {
             .await;
         if let Err(e) = written {
             // The write can fail after the attributes were committed (a later
-            // metadata write failed). For a login or logout, do not drop the
-            // follow-up with the error (#63 review):
-            // - a login is rolled back to the loaded, pre-login actor so no
-            //   half-written login stays active; if the rollback
-            //   fails too, the node is disconnected (fail closed) and must
-            //   re-authenticate;
+            // metadata write failed). Do not drop the follow-up with the error
+            // (#63 review):
+            // - a login or renewal is rolled back to the loaded actor (the
+            //   recheck proved it is the one stored), so no half-written login
+            //   stays active and a renewal's session anchors do not advance
+            //   (zl-zipline#322: the same token can renew again); if a login's
+            //   rollback fails too, the node is disconnected (fail closed) and
+            //   must re-authenticate;
             // - the revisions a reduced logout dropped are invalidated;
             // - the visa re-check is the obligation recorded above.
             let mut disconnect_node = false;
-            if user_change == UserNamespaceChange::Gain
+            if user_change != UserNamespaceChange::Drop
                 && let Err(re) = asm
                     .actor_mgr
                     .update_actor(&actor, &asm.policy_service_names())
                     .await
             {
-                error!(target: CC, "rollback of {zpr_addr}'s failed login failed ({re}); disconnecting the node");
-                disconnect_node = true;
+                if user_change == UserNamespaceChange::Gain {
+                    error!(target: CC, "rollback of {zpr_addr}'s failed login failed ({re}); disconnecting the node");
+                    disconnect_node = true;
+                } else {
+                    warn!(target: CC, "rollback of {zpr_addr}'s failed renewal failed ({re}); it renews with a newer token");
+                }
             }
             // The rollback is a write too: release the obligation guard only now.
             if obligation.is_some() {
@@ -11397,6 +11403,43 @@ pub(crate) mod tests {
             stored.as_ref().is_none_or(|a| !has_user_attrs(a)),
             "no stored actor may hold the failed login's user attributes"
         );
+    }
+
+    /// zl-zipline#322 (local Codex review): a renewal whose actor write fails
+    /// part-way (the attributes written, a later write failing) is rolled back
+    /// to the actor it replaced, so its session anchors do not advance and the
+    /// same token can renew once the store recovers.
+    #[tokio::test]
+    async fn test_failed_renewal_write_does_not_advance_the_session() {
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let cn = "zode-322x.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let before = google_anchors(&stored_actor(&asm, addr).await);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        let AuthBlob::Oidc(token) = &blobs[1] else {
+            panic!("the renewal's second blob is its OIDC blob");
+        };
+        let token = token.id_token.clone();
+
+        db.set_hset_fault(crate::db::FaultMode::ApplyThenErrorOnce);
+        cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("the failed write is reported");
+        assert_eq!(
+            google_anchors(&stored_actor(&asm, addr).await),
+            before,
+            "the failed renewal leaves the session anchors as they were"
+        );
+
+        let retry = vec![
+            make_fresh_ss_blob(&privkey, cn),
+            AuthBlob::Oidc(oidc_raw_blob(token)),
+        ];
+        cc.reauthorize_actor(asm.clone(), addr, retry, &addr, Some(ZODE_SESSION))
+            .await
+            .expect("the same token renews once the store recovers");
     }
 
     /// #224 merge: the lock order is topology lock, then node commit lock. A
