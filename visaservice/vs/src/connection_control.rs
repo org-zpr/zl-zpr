@@ -106,8 +106,8 @@ impl std::fmt::Display for Namespace {
 
 /// What one successfully-validated auth blob contributes to the connection: the
 /// claims it authenticated and the identity namespace it covers (zipline#7).
-/// An OIDC blob additionally carries the session record to commit once the
-/// actor's session id (its ZPR address) exists — anchors are per actor
+/// An OIDC blob additionally carries the session record to commit when the
+/// actor's claims are persisted ([OidcCommit]) — anchors are per actor
 /// session, not per subject (PR #19 review).
 pub(crate) struct BlobOutcome {
     pub(crate) authd: Vec<Attribute>,
@@ -117,14 +117,8 @@ pub(crate) struct BlobOutcome {
 }
 
 /// What one validated OIDC blob leaves to record for the actor session once
-/// its ZPR address is known: the dual-clock renewal anchors, and the provider
+/// its claims are persisted: the dual-clock renewal anchors, and the provider
 /// revision captured before the token was validated.
-///
-/// The connect and reauthorize paths call [OidcSessionRecord::record_revision]
-/// before the actor write makes the claims visible, and
-/// [OidcSessionRecord::record] (the anchors) once the address is known (on
-/// reauth, only after the whole renewal succeeded, so a failed policy re-run
-/// does not advance the anchors).
 pub(crate) struct OidcSessionRecord {
     svc: Arc<OidcTrustedService>,
     sub: String,
@@ -137,50 +131,94 @@ pub(crate) struct OidcSessionRecord {
 }
 
 impl OidcSessionRecord {
-    /// Record, for the actor at `zpr_addr`, that its claims from this
-    /// provider are current as of the revision captured before validation
-    /// (zl-zipline#322). The provider cannot be queried, so without this the
-    /// actor's first attribute refresh would find the source stale and strip
-    /// the claims just committed. A flush (or a rebuilt store) that landed
-    /// since the capture has moved the revision, and a targeted change
-    /// notification since `generation` was read has bumped it, so either way
-    /// the actor stays stale and its next refresh strips the claims: fail
-    /// closed. `generation` is the (actor, provider) invalidation generation
-    /// read when the request was prepared; `None` reads it now, for a connect,
-    /// whose address did not exist before (and whose records were purged
-    /// before the address returned to the pool, so no notification can have
-    /// named it).
-    ///
-    /// Call before the write that makes the committed actor visible, so no
-    /// refresh can read the actor without the record.
-    pub(crate) fn record_revision(
-        &self,
-        ts_mgr: &TrustedServicesMgr,
-        zpr_addr: &IpAddr,
-        generation: Option<u64>,
-    ) {
-        let source = self.svc.id();
-        let generation =
-            generation.unwrap_or_else(|| ts_mgr.invalidation_generation(zpr_addr, source));
-        if !ts_mgr.record_revision_at_generation(zpr_addr, source, self.revision, generation) {
-            debug!(target: CC, "not recording revision {} of source '{source}' for actor {zpr_addr}: invalidated while the request was prepared", self.revision);
-        }
-    }
-
     /// The trusted-service id of the provider that validated the blob.
     pub(crate) fn source_id(&self) -> &str {
         self.svc.id()
     }
+}
 
-    /// Record these anchors for the actor session behind `zpr_addr`.
-    pub(crate) fn record(&self, zpr_addr: &IpAddr) {
-        self.svc.record_session(
-            &zpr_addr.to_string(),
-            &self.sub,
-            self.auth_time,
-            self.iat,
-            self.expires,
+/// What a connect or reauthorize request that validated a credential must
+/// record when, and only when, it persists that credential's claims on the
+/// actor (zl-zipline#322): the OIDC session (if an OIDC blob was presented)
+/// and the invalidation mark read when the request was prepared.
+///
+/// The writer that persists the claims is the only writer of the actor's
+/// record for the provider. It calls [OidcCommit::record_revision] before the
+/// write that makes the claims visible to a refresh, and refuses the request
+/// if that returns false; it calls [OidcCommit::record_anchors] once the
+/// write is committed (on reauth, only after the whole renewal succeeded),
+/// and [OidcCommit::withdraw] if the write failed. A path that persists no
+/// claims (a link-only reconnect of a node already in the topology) records
+/// nothing.
+pub(crate) struct OidcCommit {
+    session: Option<OidcSessionRecord>,
+    /// [TrustedServicesMgr::invalidation_mark] read when the request was
+    /// prepared, before any credential was validated.
+    mark: u64,
+}
+
+impl OidcCommit {
+    /// A commit with nothing to record yet: `mark` is the invalidation mark
+    /// read when the request was prepared.
+    pub(crate) fn prepared(mark: u64) -> Self {
+        OidcCommit {
+            session: None,
+            mark,
+        }
+    }
+
+    /// Attach the session of the request's (single) validated OIDC blob.
+    fn set_session(&mut self, session: OidcSessionRecord) {
+        self.session = Some(session);
+    }
+
+    /// Record, for the actor at `zpr_addr`, that its claims from the OIDC
+    /// provider are current as of the revision captured before validation.
+    /// The provider cannot be queried, so without this the actor's first
+    /// refresh would find the source stale and withdraw the claims just
+    /// committed. Returns false, recording nothing, if a targeted change
+    /// notification invalidated the actor's record for the provider since the
+    /// request was prepared: the caller must then refuse the request before
+    /// it writes. A flush (or rebuilt store) since the capture has moved the
+    /// provider's revision, so a recorded old revision still reads as stale
+    /// and the next refresh withdraws the claims. Trivially true without an
+    /// OIDC session.
+    pub(crate) fn record_revision(&self, ts_mgr: &TrustedServicesMgr, zpr_addr: &IpAddr) -> bool {
+        let Some(session) = &self.session else {
+            return true;
+        };
+        let recorded = ts_mgr.record_revision_unless_invalidated_since(
+            zpr_addr,
+            session.source_id(),
+            session.revision,
+            self.mark,
         );
+        if !recorded {
+            debug!(target: CC, "not recording revision {} of source '{}' for actor {zpr_addr}: invalidated since the request was prepared", session.revision, session.source_id());
+        }
+        recorded
+    }
+
+    /// Record the session anchors for the actor session behind `zpr_addr`.
+    pub(crate) fn record_anchors(&self, zpr_addr: &IpAddr) {
+        if let Some(session) = &self.session {
+            session.svc.record_session(
+                &zpr_addr.to_string(),
+                &session.sub,
+                session.auth_time,
+                session.iat,
+                session.expires,
+            );
+        }
+    }
+
+    /// Undo [OidcCommit::record_revision] after the write it vouched for
+    /// failed: mark the provider stale for the actor, so its next refresh
+    /// withdraws whatever the actor carries from it (fail closed).
+    pub(crate) fn withdraw(&self, ts_mgr: &TrustedServicesMgr, zpr_addr: &IpAddr) {
+        if let Some(session) = &self.session {
+            ts_mgr.forget_source_revision(zpr_addr, session.source_id());
+        }
     }
 }
 
@@ -614,7 +652,8 @@ impl ConnectionControl {
     }
 
     /// Confirm adapter/node authentication and then get policy authorization, resulting in an Actor if
-    /// everything checks out.
+    /// everything checks out, together with the [OidcCommit] the caller
+    /// carries out if, and only if, it persists the actor's claims.
     ///
     /// This is used during a connection attempt to ZPR (as opposed to the VSAPI connection which right
     /// now is serviced by [ConnectionControl::authenticate_node]).
@@ -624,12 +663,18 @@ impl ConnectionControl {
         asm: Arc<Assembly>,
         req: ConnectRequest,
         connect_via: &IpAddr,
-    ) -> Result<Actor, ServiceError> {
+    ) -> Result<(Actor, OidcCommit), ServiceError> {
         if req.blobs.is_empty() {
             return Err(ServiceError::Param(
                 "at least one auth blob is required".into(),
             ));
         }
+
+        // Read before any credential is validated: the commit records the
+        // claims as current only if no targeted change notification named the
+        // actor since (zl-zipline#322), whether the address is live already or
+        // allocated below.
+        let mut oidc_commit = OidcCommit::prepared(asm.ts_mgr.invalidation_mark());
 
         // Only a device (self-signed) blob carries a CN, so only a connect that
         // presents one is required to claim it. A user-only login (OIDC blob, no
@@ -663,7 +708,6 @@ impl ConnectionControl {
         // namespace and yields its authenticated claims; the first error aborts, and
         // a repeated namespace is a protocol error.
         let mut seen_namespaces: Vec<Namespace> = Vec::new();
-        let mut oidc_sessions: Vec<OidcSessionRecord> = Vec::new();
         for blob in &req.blobs {
             let outcome = match blob {
                 AuthBlob::SS(ssb) => match ssb.alg {
@@ -709,11 +753,21 @@ impl ConnectionControl {
                 )));
             }
             seen_namespaces.push(outcome.namespace);
+            // At most one OIDC blob: the user namespace cannot repeat.
             if let Some(session) = outcome.session {
-                oidc_sessions.push(session);
+                oidc_commit.set_session(session);
             }
             authd_claims.extend(outcome.authd);
         }
+
+        // Test seam: a gated test parks here, after the blobs validated, and
+        // changes state meanwhile. Compiled out of release.
+        #[cfg(test)]
+        crate::visareq_worker::race_gate::pause_if_gated(
+            connect_via,
+            crate::visareq_worker::race_gate::Point::BeforeConnectAuthorization,
+        )
+        .await;
 
         // Every presented blob validated -- now run through policy.
         let endpoint_cn = authd_or_claimed_cn(&authd_claims, &scrubbed_claims);
@@ -727,17 +781,6 @@ impl ConnectionControl {
                 req.dock_interface,
             )
             .await?;
-
-        // The actor's session id (its ZPR address) now exists: record the
-        // OIDC revision its claims are current at (before the caller's write
-        // makes the actor visible to a refresh) and the session anchors, per
-        // actor session (PR #19 review).
-        if let Some(addr) = actor.get_zpr_addr() {
-            for session in &oidc_sessions {
-                session.record_revision(&asm.ts_mgr, addr, None);
-                session.record(addr);
-            }
-        }
 
         // The `zpr.vs.bootstrap.ident` token follows the actor's authority
         // expiries (zipline#119): it is a proxy credential and must not gate
@@ -779,7 +822,7 @@ impl ConnectionControl {
             )?;
         }
 
-        Ok(actor)
+        Ok((actor, oidc_commit))
     }
 
     pub async fn authenticate_visa_service(
@@ -943,7 +986,7 @@ impl ConnectionControl {
             )
             .into());
         };
-        // Captured before validation ([OidcSessionRecord::record_revision]).
+        // Captured before validation ([OidcCommit::record_revision]).
         let revision = svc.current_revision();
 
         let now = SystemTime::now();
@@ -1104,7 +1147,7 @@ impl ConnectionControl {
             info!(target: CC, "reauth rejected: provider '{}' did not admit this actor", svc.id());
             return Err(reject());
         }
-        // Captured before validation ([OidcSessionRecord::record_revision]).
+        // Captured before validation ([OidcCommit::record_revision]).
         let revision = svc.current_revision();
 
         // Validate under SessionBound: only the nonce equality is skipped —
@@ -1549,14 +1592,11 @@ impl ConnectionControl {
             }
             outcomes.push(self.reauthenticate_ss_blob(&psnap, &actor, ssb)?);
         }
-        // The (actor, provider) invalidation generation, read before the OIDC
-        // token is validated: the login or renewal records its claims as
-        // current only if no targeted change notification named the actor
-        // since ([OidcSessionRecord::record_revision], zl-zipline#322).
-        let oidc_generation = oidc_blob
-            .as_ref()
-            .and_then(|ob| psnap.oidc_service_for_issuer(&ob.issuer))
-            .map(|svc| asm.ts_mgr.invalidation_generation(&zpr_addr, svc.id()));
+        // Read before the OIDC token is validated: the login or renewal
+        // records its claims as current only if no targeted change
+        // notification named the actor since ([OidcCommit::record_revision],
+        // zl-zipline#322).
+        let mut oidc_commit = OidcCommit::prepared(asm.ts_mgr.invalidation_mark());
         if let Some(ob) = &oidc_blob {
             // Test seam (zl-zipline#247): a gated test parks here, before the
             // OIDC validation, and installs a policy meanwhile. Compiled out
@@ -1627,10 +1667,10 @@ impl ConnectionControl {
             })
             .cloned()
             .collect();
-        let renewed_sessions: Vec<OidcSessionRecord> = outcomes
-            .iter_mut()
-            .filter_map(|o| o.session.take())
-            .collect();
+        // At most one OIDC blob: a request renews one user login.
+        if let Some(session) = outcomes.iter_mut().find_map(|o| o.session.take()) {
+            oidc_commit.set_session(session);
+        }
         for outcome in outcomes {
             authd_claims.extend(outcome.authd);
         }
@@ -1820,10 +1860,18 @@ impl ConnectionControl {
             None
         };
         // The OIDC claims this write commits are current as of the revision
-        // captured before validation: recorded before the write makes them
-        // visible to a refresh (zl-zipline#322).
-        for session in &renewed_sessions {
-            session.record_revision(&asm.ts_mgr, &zpr_addr, oidc_generation);
+        // captured before validation: recorded immediately before the write
+        // makes them visible to a refresh (zl-zipline#322). A targeted change
+        // notification that named the actor since the request was prepared
+        // refuses the record, and the request is refused before it writes;
+        // the node retries (see [policy_moved_error]).
+        if !oidc_commit.record_revision(&asm.ts_mgr, &zpr_addr) {
+            if obligation.is_some() {
+                drop(obligation);
+                asm.event_mgr.kick_reconcile();
+            }
+            drop(self_reauth_guard);
+            return Err(policy_moved_error());
         }
         let written = asm
             .actor_mgr
@@ -1833,10 +1881,7 @@ impl ConnectionControl {
             // The claims the record above vouched for may not have been
             // written: mark the provider stale for the actor, so its next
             // refresh withdraws whatever it carries from it (fail closed).
-            for session in &renewed_sessions {
-                asm.ts_mgr
-                    .forget_source_revision(&zpr_addr, session.source_id());
-            }
+            oidc_commit.withdraw(&asm.ts_mgr, &zpr_addr);
             // The write can fail after the attributes were committed (a later
             // metadata write failed). For a login or logout, do not drop the
             // follow-up with the error (#63 review):
@@ -1921,9 +1966,7 @@ impl ConnectionControl {
         // success means a failed policy re-run does not consume the token's
         // strictly-increasing `iat`. Only the OIDC arm carries anchors; the
         // SS arm has no session state.
-        for session in renewed_sessions {
-            session.record(&zpr_addr);
-        }
+        oidc_commit.record_anchors(&zpr_addr);
 
         // A logout persisted without re-enrichment dropped trusted-service
         // attributes it could not re-fetch -- possibly ones a deny rule
@@ -2970,6 +3013,29 @@ fn a2a_dh_pubkey_claim(key: &PublicKey) -> Option<Attribute> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Persist a connected adapter the way `vsapi_worker::authorize_connect`
+    /// does: record the connect's OIDC revision immediately before the write
+    /// (it must land), write the actor, then record the session anchors.
+    pub(crate) async fn persist_connected_adapter(
+        asm: &Assembly,
+        (actor, oidc_commit): (Actor, OidcCommit),
+        connect_via: &IpAddr,
+    ) -> Actor {
+        let addr = *actor
+            .get_zpr_addr()
+            .expect("connect must assign a ZPR address");
+        assert!(
+            oidc_commit.record_revision(&asm.ts_mgr, &addr),
+            "nothing invalidated the actor since the connect was prepared"
+        );
+        asm.actor_mgr
+            .add_adapter_via_node(&actor, connect_via, &Default::default())
+            .await
+            .expect("the adapter must persist");
+        oidc_commit.record_anchors(&addr);
+        actor
+    }
 
     /// g101: stopping a VSS worker never waits on the worker. Its command queue may
     /// be full behind RPCs waiting out their timeouts over a dead link (a node cut off
@@ -4403,7 +4469,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         match result {
             Err(ServiceError::AuthenticationFailed(msg)) => {
@@ -4432,7 +4499,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         match result {
             Err(ServiceError::AuthenticationFailed(msg)) => {
@@ -4518,7 +4586,8 @@ pub(crate) mod tests {
         let req = make_connect_request(Vec::new(), "test-node.zpr");
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
         match result {
             Err(ServiceError::Param(msg)) => {
                 assert_eq!(msg, "at least one auth blob is required")
@@ -4545,7 +4614,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm.clone(), req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         match result {
             Err(ServiceError::ApiResponse(api)) => {
@@ -4586,7 +4656,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         match result {
             Err(ServiceError::Param(msg)) => {
@@ -4914,6 +4985,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("valid OIDC connect should authorize");
 
         assert_eq!(
@@ -4984,6 +5056,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("user-only connect without a CN claim should authorize");
 
         assert!(actor.get_attribute(key::CN).is_none());
@@ -5028,6 +5101,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("SS+OIDC connect should authorize");
 
         assert_eq!(
@@ -5088,7 +5162,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm.clone(), req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         let api = expect_api_response(result);
         assert!(
@@ -5119,7 +5194,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         let api = expect_api_response(result);
         assert!(
@@ -5148,7 +5224,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         let api = expect_api_response(result);
         assert!(
@@ -5183,7 +5260,8 @@ pub(crate) mod tests {
 
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
 
         let api = expect_api_response(result);
         assert!(
@@ -5233,6 +5311,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("first login must prime the empty JWKS cache and authorize");
 
         assert_eq!(
@@ -5272,6 +5351,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("a validated login must connect without a matching join policy");
 
         // Authenticated, so the user identity is on the actor ...
@@ -5421,6 +5501,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("valid OIDC connect should authorize");
 
         let expires = actor
@@ -5459,6 +5540,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("valid OIDC connect should authorize");
 
         let expires = actor
@@ -5698,14 +5780,14 @@ pub(crate) mod tests {
         let mut claims = oidc_base_claims();
         claims["iat"] = json!(iat1);
         let req = make_connect_request(vec![oidc_blob(mint_signed(claims))], "some.cn");
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("fixture connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("fixture connect must authorize"),
+            &connect_via,
+        )
+        .await;
         (asm, cc, actor, connect_via, iat1)
     }
 
@@ -5903,6 +5985,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
             .await
+            .map(|(actor, _)| actor)
             .expect("connect itself does not require a future expiry");
 
         let psnap = asm.policy_mgr.get_current_snapshot();
@@ -6099,6 +6182,7 @@ pub(crate) mod tests {
         let actor2 = cc
             .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
             .await
+            .map(|(actor, _)| actor)
             .expect("the second connect for the same subject must authorize");
         assert_ne!(
             actor1.get_zpr_addr(),
@@ -6215,14 +6299,14 @@ pub(crate) mod tests {
             ],
             cn,
         );
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("RSA+OIDC connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("RSA+OIDC connect must authorize"),
+            &connect_via,
+        )
+        .await;
         let addr = *actor.get_zpr_addr().unwrap();
 
         let blobs = vec![
@@ -6274,6 +6358,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("RSA-only connect must authorize");
 
         assert!(!actor.is_node(), "fixture must yield an adapter");
@@ -6299,6 +6384,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("OIDC-only connect must authorize");
 
         let exp = actor
@@ -6476,14 +6562,14 @@ pub(crate) mod tests {
         let cc = make_cc("test-vs");
         let connect_via: IpAddr = "fd5a:5052::1".parse().unwrap();
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("SS-only connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("SS-only connect must authorize"),
+            &connect_via,
+        )
+        .await;
         (asm, cc, actor, connect_via, privkey, pubkey_der)
     }
 
@@ -6526,14 +6612,14 @@ pub(crate) mod tests {
             ],
             cn,
         );
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("SS+OIDC connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("SS+OIDC connect must authorize"),
+            &connect_via,
+        )
+        .await;
         (asm, cc, actor, connect_via, privkey, iat1)
     }
 
@@ -8018,6 +8104,7 @@ pub(crate) mod tests {
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
         cc.authenticate_adapter_or_node(asm.clone(), req, &"fd5a:5052::1".parse().unwrap())
             .await
+            .map(|(actor, _)| actor)
             .expect("the key must connect before revocation");
 
         // Revoke the CN; the policy still carries the key.
@@ -8036,7 +8123,8 @@ pub(crate) mod tests {
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
         let result = cc
             .authenticate_adapter_or_node(asm, req, &"fd5a:5052::1".parse().unwrap())
-            .await;
+            .await
+            .map(|(actor, _)| actor);
         assert!(
             result.is_err(),
             "a denylisted CN must not connect while a stale policy still carries its key"
@@ -8093,14 +8181,14 @@ pub(crate) mod tests {
         let cc = make_cc("test-vs");
         let connect_via: IpAddr = "fd5a:5052::1".parse().unwrap();
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("fixture connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("fixture connect must authorize"),
+            &connect_via,
+        )
+        .await;
         let addr = *actor.get_zpr_addr().unwrap();
 
         // Sanity: the renewal works before revocation.
@@ -8152,6 +8240,7 @@ pub(crate) mod tests {
         let actor = cc
             .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
             .await
+            .map(|(actor, _)| actor)
             .expect("connect must authorize before the revocation lands");
 
         // 2. The revocation lands in the window before the caller persists:
@@ -8203,14 +8292,14 @@ pub(crate) mod tests {
         let connect_via: IpAddr = "fd5a:5052::1".parse().unwrap();
 
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("connect must authorize"),
+            &connect_via,
+        )
+        .await;
         let addr = *actor.get_zpr_addr().unwrap();
 
         cc.enforce_denylist_after_persist(&asm, &actor)
@@ -8469,6 +8558,19 @@ pub(crate) mod tests {
         join_condition: Option<(&str, &str)>,
         oidc_lifetime_secs: u32,
     ) -> Vec<u8> {
+        make_zode_oidc_policy_full(cn, pubkey_der, join_condition, oidc_lifetime_secs, None)
+    }
+
+    /// As [make_zode_oidc_policy_with_join], and when `pinned` is given the
+    /// node join policy pins `zpr.addr` to it, as the compiler does for a
+    /// node's `zpr_address`, so the node connects (and reconnects) at it.
+    fn make_zode_oidc_policy_full(
+        cn: &str,
+        pubkey_der: &[u8],
+        join_condition: Option<(&str, &str)>,
+        oidc_lifetime_secs: u32,
+        pinned: Option<&str>,
+    ) -> Vec<u8> {
         use zpr::policy::v1 as capnp_policy;
         use zpr::policy_types::{JoinPolicy, PFlags, Scope, Service, ServiceType, TrustedService};
         use zpr::write_to::WriteTo;
@@ -8535,6 +8637,15 @@ pub(crate) mod tests {
                 k.set_key_data(pubkey_der);
             }
             jp.write_to(&mut policy_bldr.reborrow().init_join_policies(1).get(0));
+            if let Some(addr) = pinned {
+                // Raw capnp: the policy_types::Attribute builder rejects the
+                // reserved `zpr.` domain.
+                let jps = policy_bldr.reborrow().get_join_policies().unwrap();
+                let mut cond = jps.get(0).init_match(1).get(0);
+                cond.set_key(key::ZPR_ADDR);
+                cond.set_op(capnp_policy::AttrOp::Eq);
+                cond.init_value(1).set(0, addr);
+            }
             record.write_to(&mut policy_bldr.reborrow().init_trusted_services(1).get(0));
             let mut coms = policy_bldr.reborrow().init_com_policies(1);
             let mut com = coms.reborrow().get(0);
@@ -10821,9 +10932,9 @@ pub(crate) mod tests {
     }
 
     /// zl-zipline#247: a node's attribute refresh gives way to a renewal of the
-    /// node's own actor in progress. Here a targeted change notification for
-    /// the OIDC service lands while the renewal prepares, so the refresh has a
-    /// change to commit; were it to commit, the renewal's recheck would find
+    /// node's own actor in progress. Here the OIDC service is flushed while the
+    /// renewal prepares, so the refresh has a change to commit; were it to
+    /// commit, the renewal's recheck would find
     /// the actor changed and refuse it. Instead the refresh writes nothing and
     /// is indeterminate (the visa request retries), and the renewal commits.
     #[tokio::test]
@@ -10834,7 +10945,7 @@ pub(crate) mod tests {
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
         let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
-        asm.ts_mgr.forget_source_revision(&addr, "google");
+        asm.ts_mgr.flush_one("google").await.unwrap();
 
         let before = stored_actor(&asm, addr).await;
         let mut copy = before.clone();
@@ -10895,8 +11006,8 @@ pub(crate) mod tests {
     /// progress. The reconciler's refreshes (the revocation sweep, the policy
     /// pass) commit regardless, so a node's renewals never defer them; the
     /// renewal then finds the actor changed and is refused with a retry. The
-    /// refresh's change here is the strip a targeted change notification for
-    /// the OIDC service asks for.
+    /// refresh's change here is the strip a flush of the OIDC service asks
+    /// for.
     #[tokio::test]
     async fn test_reconciler_refresh_does_not_give_way_to_a_renewal() {
         let cn = "zode-247i.zpr";
@@ -10905,7 +11016,7 @@ pub(crate) mod tests {
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
         let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
-        asm.ts_mgr.forget_source_revision(&addr, "google");
+        asm.ts_mgr.flush_one("google").await.unwrap();
 
         let mut copy = stored_actor(&asm, addr).await;
         let result = completes_promptly(crate::actor_attributes::refresh_and_persist_actor(
@@ -11608,15 +11719,14 @@ pub(crate) mod tests {
         cn: &str,
     ) -> Actor {
         let req = make_connect_request(vec![oidc_blob(mint_signed(claims))], cn);
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("the OIDC connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("the adapter must persist");
-        actor
+        persist_connected_adapter(
+            asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("the OIDC connect must authorize"),
+            &connect_via,
+        )
+        .await
     }
 
     /// Behaviour 1a: a renewal refused after its token validated (here: the
@@ -11908,5 +12018,200 @@ pub(crate) mod tests {
             Some("joe@example.com")
         );
         assert!(other.get_attribute(key::USER_AUTHORITY).is_some());
+    }
+
+    /// Connect a node through `authenticate_adapter_or_node` at `pinned` via
+    /// `connect_via`, with a device blob and an OIDC blob carrying `claims`,
+    /// and return the authenticated actor (not persisted).
+    async fn connect_pinned_node(
+        asm: &Arc<Assembly>,
+        cc: &ConnectionControl,
+        privkey: &PKey<Private>,
+        cn: &str,
+        pinned: &str,
+        connect_via: IpAddr,
+        claims: serde_json::Value,
+    ) -> Result<(Actor, OidcCommit), ServiceError> {
+        let mut req = make_connect_request(
+            vec![
+                make_fresh_ss_blob(privkey, cn),
+                oidc_blob(mint_signed(claims)),
+            ],
+            cn,
+        );
+        req.claims.push(claim(key::ZPR_ADDR, pinned));
+        cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+            .await
+    }
+
+    /// Fixture: a Zode whose join policy pins its address to `pinned`,
+    /// connected with an OIDC login through `connect_via` and persisted as a
+    /// new node (the claims are written, so the connect's OIDC record is
+    /// committed). Returns the key and the node's address.
+    async fn pinned_oidc_node_fixture(
+        cn: &str,
+        pinned: &str,
+        connect_via: IpAddr,
+    ) -> (Arc<Assembly>, ConnectionControl, PKey<Private>, IpAddr) {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let (privkey, pubkey_der) = gen_rsa_test_keypair();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_zode_oidc_policy_full(
+                cn,
+                &pubkey_der,
+                None,
+                OIDC_LIFETIME_SECS,
+                Some(pinned),
+            ))
+            .await
+            .expect("the pinned zode policy installs");
+        let cc = make_cc("test-vs");
+        let mut claims = oidc_base_claims();
+        claims["iat"] = json!(unix_now() - 120);
+        let (mut node, oidc_commit) =
+            connect_pinned_node(&asm, &cc, &privkey, cn, pinned, connect_via, claims)
+                .await
+                .expect("the node connects at its pinned address");
+        let addr = *node.get_zpr_addr().unwrap();
+        assert_eq!(addr, pinned.parse::<IpAddr>().unwrap());
+        crate::vsapi_worker::set_substrate_claim(&mut node, "127.0.0.1:1234".parse().unwrap());
+        // Persisted as `authorize_connect` persists a new node: the record
+        // immediately before the write, the anchors after it.
+        assert!(oidc_commit.record_revision(&asm.ts_mgr, &addr));
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .expect("the new node persists");
+        oidc_commit.record_anchors(&addr);
+        (asm, cc, privkey, addr)
+    }
+
+    /// Behaviour 9: a docked actor's renewal is refused, writing nothing,
+    /// when a targeted change notification for the OIDC service names the
+    /// actor while the renewal prepares; a refresh in between that withdrew
+    /// the claims leaves nothing for the renewal to bring back.
+    #[tokio::test]
+    async fn test_docked_renewal_refused_after_targeted_change_during_preparation() {
+        use crate::visareq_worker::race_gate;
+        let (asm, cc, actor, connect_via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        let cc = Arc::new(cc);
+        let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthEnrichment);
+        let renewal = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let blobs = vec![AuthBlob::Oidc(oidc_raw_blob(mint_signed(renewal_claims(
+                unix_now(),
+                iat1,
+            ))))];
+            async move {
+                cc.reauthorize_actor(asm, addr, blobs, &connect_via, None)
+                    .await
+            }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&addr);
+
+        asm.ts_mgr.forget_source_revision(&addr, "google");
+        let stripped = refresh_stored(&asm, addr).await;
+        assert!(!has_google_claims(&stripped), "the targeted change strips");
+
+        resume.notify_one();
+        completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect_err("a renewal invalidated while it prepared is refused");
+        assert_eq!(
+            stored_actor(&asm, addr).await,
+            stripped,
+            "the refused renewal writes nothing"
+        );
+        let refreshed = refresh_stored(&asm, addr).await;
+        assert!(!has_google_claims(&refreshed));
+    }
+
+    /// Behaviour 11: a node reconnecting at its live address, for which the
+    /// caller persists only the link and not the claims, leaves the node's
+    /// OIDC revision record and session anchors as they were.
+    #[tokio::test]
+    async fn test_link_only_reconnect_records_no_oidc_revision_or_anchors() {
+        let cn = "zode-322k.zpr";
+        let via: IpAddr = "fd5a:5052::3221".parse().unwrap();
+        let (asm, cc, privkey, addr) =
+            pinned_oidc_node_fixture(cn, "fd5a:5052:90de::3221", via).await;
+        let store = asm
+            .policy_mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap();
+        // A flush leaves the node stale and drops its anchors.
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        let stale_before = asm.ts_mgr.stale_sources_for_actor(&addr);
+        assert!(stale_before.iter().any(|(s, _)| s == "google"));
+
+        // The reconnect authenticates; its caller (`authorize_connect`, a node
+        // already in the topology) persists only the link.
+        connect_pinned_node(
+            &asm,
+            &cc,
+            &privkey,
+            cn,
+            "fd5a:5052:90de::3221",
+            via,
+            oidc_base_claims(),
+        )
+        .await
+        .expect("the reconnect at the live address authenticates");
+
+        assert!(
+            asm.ts_mgr
+                .stale_sources_for_actor(&addr)
+                .iter()
+                .any(|(s, _)| s == "google"),
+            "a reconnect that persists no claims records no revision"
+        );
+        assert!(
+            store.session_anchors(&addr.to_string()).is_none(),
+            "a reconnect that persists no claims records no anchors"
+        );
+    }
+
+    /// Behaviour 12: a reconnect at a live address with a targeted change
+    /// notification for the OIDC service naming the node during its
+    /// preparation leaves the node stale, and its next refresh strips it.
+    #[tokio::test]
+    async fn test_live_address_reconnect_after_targeted_change_is_stripped() {
+        use crate::visareq_worker::race_gate;
+        let cn = "zode-322l.zpr";
+        let via: IpAddr = "fd5a:5052::3222".parse().unwrap();
+        let pinned = "fd5a:5052:90de::3222";
+        let (asm, cc, privkey, addr) = pinned_oidc_node_fixture(cn, pinned, via).await;
+        let cc = Arc::new(cc);
+        let (parked, resume) = race_gate::arm(via, race_gate::Point::BeforeConnectAuthorization);
+        let reconnect = tokio::spawn({
+            let (asm, cc, privkey) = (asm.clone(), cc.clone(), privkey.clone());
+            async move {
+                connect_pinned_node(&asm, &cc, &privkey, cn, pinned, via, oidc_base_claims()).await
+            }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&via);
+        asm.ts_mgr.forget_source_revision(&addr, "google");
+        resume.notify_one();
+        let (_, oidc_commit) = completes_promptly(reconnect)
+            .await
+            .unwrap()
+            .expect("the reconnect authenticates");
+        // A caller that would persist the reconnect's claims is refused the
+        // record, so it refuses the connect before writing.
+        assert!(
+            !oidc_commit.record_revision(&asm.ts_mgr, &addr),
+            "the node was named after the reconnect was prepared"
+        );
+
+        let refreshed = refresh_stored(&asm, addr).await;
+        assert!(
+            !has_google_claims(&refreshed),
+            "the node named by the targeted change is stripped"
+        );
     }
 }

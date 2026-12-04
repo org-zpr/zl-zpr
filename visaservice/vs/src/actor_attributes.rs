@@ -435,12 +435,14 @@ async fn refresh_expired_attributes(
         // authentication, and only another one (a renewal) replaces it. So its
         // expired attributes are pruned, and when its revision moved (a flush, a
         // rebuilt store, a targeted change naming the actor) everything it vouched
-        // for is withdrawn and the revision recorded. Nothing is indeterminate: there
-        // was no lookup to fail.
+        // for is withdrawn. The refresh never marks such a source current: the
+        // commit that persists a credential's claims is the only writer of the
+        // record ([crate::connection_control::OidcCommit]), so the source stays
+        // stale until one does. Nothing is indeterminate: there was no lookup to
+        // fail.
         if ts_mgr.source_is_queryable(source) == Some(false) {
-            if let Some(&(rev, generation)) = stale_rev {
+            if stale_rev.is_some() {
                 outcome.changed |= prune_from_source(actor, source, |_| true);
-                outcome.revisions.push((source.clone(), rev, generation));
             } else {
                 outcome.changed |= prune_from_source(actor, source, Attribute::is_expired);
             }
@@ -1256,6 +1258,103 @@ mod tests {
         assert!(
             actor.get_attribute(key::USER_AUTHORITY).is_none(),
             "the derived authority must not outlive the user record it vouches for"
+        );
+    }
+
+    // ---- sources that cannot be queried (zl-zipline#322) ----
+
+    /// A trusted service whose attributes arrive with a credential: no lookup.
+    struct CredentialBorneFake {
+        revision: std::sync::atomic::AtomicU64,
+    }
+
+    const CREDENTIAL_SOURCE: &str = "credential";
+
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for CredentialBorneFake {
+        async fn flush(&self) -> Result<(), ServiceError> {
+            self.revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn current_revision(&self) -> u64 {
+            self.revision.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn get_source_id(&self) -> &str {
+            CREDENTIAL_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            None
+        }
+    }
+
+    /// Behaviour 10 (unchanged actor): a refresh that finds nothing to change
+    /// never marks a source that cannot be queried current. Here a login
+    /// prepared before a flush records its (pre-flush) revision while the
+    /// refresh runs; the refresh's end must not overwrite that record with
+    /// the current revision, so the login stays stale.
+    #[tokio::test]
+    async fn test_unchanged_refresh_does_not_mark_credential_source_current() {
+        let fake = Arc::new(CredentialBorneFake {
+            revision: std::sync::atomic::AtomicU64::new(1),
+        });
+        let mgr = TrustedServicesMgr::new();
+        mgr.update_services(vec![fake.clone()]);
+        let prepared_revision = fake.current_revision();
+        fake.flush().await.unwrap();
+
+        let mut actor = actor_with_cn("alice"); // the pre-login actor
+        let outcome = refresh_expired_attributes(&mgr, &[key::CN], &mut actor).await;
+        assert!(!outcome.changed);
+        // The login commits meanwhile, recording the revision it was prepared at.
+        assert!(mgr.record_revision_at_generation(
+            &test_addr(),
+            CREDENTIAL_SOURCE,
+            prepared_revision,
+            0
+        ));
+        outcome.commit_revisions(&mgr, &test_addr());
+        assert!(
+            mgr.stale_sources_for_actor(&test_addr())
+                .iter()
+                .any(|(s, _)| s == CREDENTIAL_SOURCE),
+            "the login prepared before the flush must stay stale"
+        );
+    }
+
+    /// Behaviour 10 (changed actor): a refresh that withdraws a source's
+    /// attributes because the source cannot be queried and is stale never
+    /// marks that source current either, so a login committed between its
+    /// strip and its end stays stale.
+    #[tokio::test]
+    async fn test_stripping_refresh_does_not_mark_credential_source_current() {
+        let fake = Arc::new(CredentialBorneFake {
+            revision: std::sync::atomic::AtomicU64::new(1),
+        });
+        let mgr = TrustedServicesMgr::new();
+        mgr.update_services(vec![fake.clone()]);
+        let prepared_revision = fake.current_revision();
+        fake.flush().await.unwrap();
+
+        let mut actor = actor_with_attr("alice", CREDENTIAL_SOURCE, false);
+        let outcome = refresh_expired_attributes(&mgr, &[key::CN], &mut actor).await;
+        assert!(outcome.changed, "the stale source's attribute is withdrawn");
+        assert!(actor.get_attribute(FAKE_ATTR_KEY).is_none());
+        assert!(mgr.record_revision_at_generation(
+            &test_addr(),
+            CREDENTIAL_SOURCE,
+            prepared_revision,
+            0
+        ));
+        outcome.commit_revisions(&mgr, &test_addr());
+        assert!(
+            mgr.stale_sources_for_actor(&test_addr())
+                .iter()
+                .any(|(s, _)| s == CREDENTIAL_SOURCE),
+            "the login prepared before the flush must stay stale"
         );
     }
 

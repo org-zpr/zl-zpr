@@ -6,6 +6,7 @@ use futures::future::join_all;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use libeval::attribute::Attribute;
 
@@ -28,11 +29,18 @@ pub struct TrustedServicesMgr {
     /// purged on disconnect ([TrustedServicesMgr::forget_actor_revisions]) before the
     /// address can be reassigned.
     actor_revisions: DashMap<IpAddr, HashMap<String, RevisionRecord>>,
+    /// Source of invalidation generations: every invalidation of a record
+    /// stamps it with the next value, so generations grow across all records
+    /// and a value read from here ([Self::invalidation_mark]) orders every
+    /// later invalidation of any record after it.
+    invalidations: AtomicU64,
 }
 
 /// Per-source refresh record for one actor: the source revision the actor's
 /// attributes were last refreshed from (`None` after a targeted invalidation),
-/// and a monotonic invalidation generation (PR #29 review, P1). A refresh pass
+/// and the invalidation generation it was last invalidated at (PR #29 review,
+/// P1), drawn from a manager-wide counter so generations also order
+/// invalidations against an [TrustedServicesMgr::invalidation_mark]. A refresh pass
 /// captures the generation BEFORE it queries the source
 /// ([TrustedServicesMgr::invalidation_generation]) and commits conditionally on
 /// it ([TrustedServicesMgr::record_revision]), so a pass that read the
@@ -53,7 +61,21 @@ impl TrustedServicesMgr {
             services: ArcSwap::new(Arc::new(Vec::new())),
             oidc_services: ArcSwap::new(Arc::new(Vec::new())),
             actor_revisions: DashMap::new(),
+            invalidations: AtomicU64::new(0),
         }
+    }
+
+    /// The next invalidation generation (see `invalidations`).
+    fn next_invalidation(&self) -> u64 {
+        self.invalidations.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// A mark ordering every later invalidation of any (actor, source) record
+    /// after it. A request that commits a credential's claims (zl-zipline#322)
+    /// reads it when it is prepared, before the address it commits at may even
+    /// be known, and records with [Self::record_revision_unless_invalidated_since].
+    pub fn invalidation_mark(&self) -> u64 {
+        self.invalidations.load(Ordering::SeqCst)
     }
 
     /// Return sources whose current revision differs from the record for the actor at
@@ -127,6 +149,28 @@ impl TrustedServicesMgr {
         true
     }
 
+    /// Record the source revision for the actor at `zpr_addr` only if the
+    /// (actor, source) record has not been invalidated since `mark` was read
+    /// ([Self::invalidation_mark]). Returns whether the record landed. The
+    /// commit of a credential's claims uses this: a targeted change
+    /// notification naming the actor after the request was prepared refuses
+    /// the record, whether or not the request knew the address then.
+    pub fn record_revision_unless_invalidated_since(
+        &self,
+        zpr_addr: &IpAddr,
+        source: &str,
+        revision: u64,
+        mark: u64,
+    ) -> bool {
+        let mut revisions = self.actor_revisions.entry(*zpr_addr).or_default();
+        let record = revisions.entry(source.to_string()).or_default();
+        if record.generation > mark {
+            return false;
+        }
+        record.revision = Some(revision);
+        true
+    }
+
     /// Drop all recorded per-source revisions for the actor at `zpr_addr`. Call before
     /// the address returns to the pool, so a recycled address cannot inherit them.
     pub fn forget_actor_revisions(&self, zpr_addr: &IpAddr) {
@@ -147,14 +191,14 @@ impl TrustedServicesMgr {
         let mut revisions = self.actor_revisions.entry(*zpr_addr).or_default();
         for record in revisions.values_mut() {
             record.revision = None;
-            record.generation += 1;
+            record.generation = self.next_invalidation();
         }
         for service in services.iter() {
             revisions
                 .entry(service.get_source_id().to_string())
-                .or_insert(RevisionRecord {
+                .or_insert_with(|| RevisionRecord {
                     revision: None,
-                    generation: 1,
+                    generation: self.next_invalidation(),
                 });
         }
     }
@@ -167,7 +211,8 @@ impl TrustedServicesMgr {
     /// ([Self::stale_sources_for_actor]), forcing a re-query on the next
     /// refresh pass.
     ///
-    /// Also bumps the pair's invalidation generation, and creates the record
+    /// Also advances the pair's invalidation generation to the next
+    /// manager-wide value, and creates the record
     /// when none exists, so a refresh pass already in flight cannot commit
     /// state it read before this notification (PR #29 review, P1; see
     /// [Self::record_revision_at_generation]). Callers pass only connected
@@ -177,7 +222,7 @@ impl TrustedServicesMgr {
         let mut revisions = self.actor_revisions.entry(*zpr_addr).or_default();
         let record = revisions.entry(source.to_string()).or_default();
         record.revision = None;
-        record.generation += 1;
+        record.generation = self.next_invalidation();
     }
 
     /// Atomically replace the entire trusted-service list. The typed OIDC list

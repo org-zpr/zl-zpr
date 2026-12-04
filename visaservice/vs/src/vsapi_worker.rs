@@ -1966,13 +1966,13 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
         let connect_via = self.node.get_zpr_addr().unwrap();
         self.update_last_seen_time(connect_via).await;
-        let actor = match self
+        let (actor, oidc_commit) = match self
             .asm
             .cc
             .authenticate_adapter_or_node(self.asm.clone(), creq, connect_via)
             .await
         {
-            Ok(actor) => actor,
+            Ok(authenticated) => authenticated,
             Err(e) => {
                 warn!(target: API, "connection authorization failed for node {:?}: {}", connect_via, e);
                 let mut err_builder = results.get().init_resp().init_error();
@@ -2004,7 +2004,28 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // calling session is still live and the policy is still the one `actor` was
         // approved under; a superseded handle must not mutate the new session's state.
         let ops = self.asm.topo_mgr.ops().await;
-        if let Err((code, msg)) = self.admit_under_guard(&ops, &actor).await {
+        // Whether this connect persists the actor's claims: an adapter's
+        // always does, a node's only when the node is new. A node already in
+        // the topology only gains a link; its stored actor keeps its claims,
+        // so this connect records nothing for them (zl-zipline#322).
+        let persists_claims = !actor.is_node() || !self.asm.topo_mgr.has_node(&actor_addr);
+        // Under the lock, immediately before the write: record the validated
+        // OIDC claims as current. A targeted change notification that named
+        // the actor since the request was prepared refuses the record, and
+        // the connect is refused before it writes.
+        let admitted = match self.admit_under_guard(&ops, &actor).await {
+            Ok(())
+                if persists_claims
+                    && !oidc_commit.record_revision(&self.asm.ts_mgr, &actor_addr) =>
+            {
+                Err((
+                    vsapi::ErrorCode::TemporarilyUnavailable,
+                    "state changed during authorization; retry",
+                ))
+            }
+            admitted => admitted,
+        };
+        if let Err((code, msg)) = admitted {
             warn!(target: API, "authorize_connect for {:?} via {:?} refused under lock: {msg}", actor.get_cn(), connect_via);
             // Release the address only if it is not live elsewhere (a node already in
             // the router keeps it).
@@ -2037,6 +2058,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 .await
             {
                 warn!(target: API, "failed to add connecting node {:?} to during authorize_connect: {}", actor.get_cn(), add_err);
+                if persists_claims {
+                    oidc_commit.withdraw(&self.asm.ts_mgr, &actor_addr);
+                }
 
                 // Only release the address if THIS call created the node. For a
                 // pre-existing node the address is still live in actor/router state, so
@@ -2067,6 +2091,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 .await
             {
                 error!(target: API, "failed to add authenticated adapter {:?} to actor db: {}", actor.get_cn(), e);
+                oidc_commit.withdraw(&self.asm.ts_mgr, &actor_addr);
 
                 if self.asm.net_mgr.is_managed_address(&actor_addr) {
                     if let Err(e) = release_refused_addr(&self.asm, actor_addr) {
@@ -2083,6 +2108,12 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
                 return Ok(());
             }
+        }
+
+        // The claims are persisted: record the OIDC session anchors for the
+        // new actor session (per actor session, PR #19 review).
+        if persists_claims {
+            oidc_commit.record_anchors(&actor_addr);
         }
 
         // Released before the denylist re-check, which may disconnect (and so take

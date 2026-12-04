@@ -4937,20 +4937,22 @@ mod e2e_actor_guard {
             a2a_dh_public_key: PublicKey::new(&[7u8; 32]),
         };
 
-        let actor = asm
+        let authenticated = asm
             .cc
             .authenticate_adapter_or_node(asm.clone(), req, &node_addr)
             .await
             .expect("OIDC-only connect must authorize");
         assert!(
-            actor.get_attribute(key::CN).is_none(),
+            authenticated.0.get_attribute(key::CN).is_none(),
             "fixture must be CN-less; the defect class is a CN-less actor"
         );
         // Store it exactly the way vsapi_worker::authorize_connect does.
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &node_addr, &Default::default())
-            .await
-            .unwrap();
+        let actor = crate::connection_control::tests::persist_connected_adapter(
+            asm,
+            authenticated,
+            &node_addr,
+        )
+        .await;
         *actor
             .get_zpr_addr()
             .expect("connect must assign a ZPR address")
