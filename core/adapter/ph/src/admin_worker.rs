@@ -491,7 +491,11 @@ impl svc::Server for AdminServiceImpl {
         });
         let response = match link {
             Some((mut text, Some(end), peer_cn)) => {
-                let _ = writeln!(text, "  Peer CN: {}", peer_cn.as_deref().unwrap_or("-"));
+                let _ = writeln!(
+                    text,
+                    "  Peer CN: {}",
+                    link_show::cn_text(peer_cn.as_deref())
+                );
                 let _ = writeln!(text, "  End: {}", link_show::end_text(&end));
                 let (count, table) = self.visa_summary_table(|visas| visas.visas_bound_over(id));
                 let _ = writeln!(text, "  Visas bound over it: {count}");

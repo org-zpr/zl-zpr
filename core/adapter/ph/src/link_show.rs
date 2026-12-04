@@ -71,6 +71,13 @@ fn ago(then: Instant, now: Instant) -> String {
     format!("{}s", now.saturating_duration_since(then).as_secs())
 }
 
+/// A certificate CN as `link show` prints it, or `-` for none: control
+/// characters, line breaks and quotes escaped as Rust does (`\n`,
+/// `\u{1b}`), so every CN stays on its own row as printable text.
+pub(crate) fn cn_text(cn: Option<&str>) -> String {
+    cn.map_or_else(|| "-".to_owned(), |cn| cn.escape_debug().to_string())
+}
+
 /// Which end of a Zode link this Zode is, as `link show` spells it.
 pub(crate) fn end_text(end: &ZodeEnd) -> &'static str {
     match end {
@@ -112,7 +119,7 @@ pub(crate) fn link_lines(
         .map_or_else(|| "-".to_owned(), |rtt| format!("{rtt:.1?}"));
     let streams = facts.map_or_else(|| "-".to_owned(), |f| f.streams.to_string());
     let mut text = row(
-        peer_cn,
+        &cn_text(Some(peer_cn)),
         kind,
         dials,
         state_text(record),
@@ -143,7 +150,7 @@ pub(crate) fn refusals_text(refusals: &[RefusedLink]) -> String {
             text,
             "  {at}  {:<24} {:<16} {:<8} {}",
             refused.substrate_addr.to_string(),
-            refused.peer_cn.as_deref().unwrap_or("-"),
+            cn_text(refused.peer_cn.as_deref()),
             end_text(&refused.end),
             refused.reason,
         );
@@ -455,5 +462,40 @@ mod tests {
         assert_eq!(lines[0], header());
         assert!(lines[1].starts_with("a "), "{text}");
         assert!(lines[2].starts_with("b "), "{text}");
+    }
+
+    /// Every CN prints escaped, on its own row: in the PEER column and in
+    /// the refusal section.
+    #[test]
+    fn cns_print_escaped() {
+        let cn = "evil\n\u{1b}[2Jzb\t";
+        let escaped = "evil\\n\\u{1b}[2Jzb\\t";
+        assert_eq!(cn_text(Some(cn)), escaped);
+        assert_eq!(cn_text(None), "-");
+        let now = Instant::now();
+        let r = record(
+            Kind::Topology,
+            Owner::Peer,
+            RecordState::Idle,
+            None,
+            None,
+            now,
+        );
+        let text = link_lines(cn, &r, None, now);
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(text.starts_with(escaped), "{text:?}");
+        let refused = [RefusedLink {
+            at: SystemTime::now(),
+            substrate_addr: "10.0.0.3:5000".parse().unwrap(),
+            peer_cn: Some(cn.to_owned()),
+            end: ZodeEnd::Answerer,
+            reason: "unknown CN".to_owned(),
+        }];
+        let text = refusals_text(&refused);
+        assert_eq!(text.lines().count(), 3, "{text:?}");
+        assert!(
+            text.contains(escaped) && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
     }
 }
