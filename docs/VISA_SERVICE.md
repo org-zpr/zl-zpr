@@ -218,7 +218,9 @@ actor (the `reauthorize` target is the calling node's address):
   that the stored `zpr.session` is the one expected (else `authError`), for
   `reauthorize` also that the stored actor is otherwise unchanged since it
   was loaded, and reports whether the policy generation moved since the
-  write was prepared. Two kinds of writer differ in what the lock covers.
+  write was prepared. A docked actor's `reauthorize` and the attribute
+  refresh of any actor commit under the same lock, only over the actor they
+  read (zl-zipline#322). Two kinds of writer differ in what the lock covers.
   `open`, `getLoginNonce` and `disconnect` hold it from the read their write
   is based on until the write, so their preparation is serialized too; none
   of them does network work. `reauthorize` of the node's own actor, the node
@@ -226,8 +228,8 @@ actor (the `reauthorize` target is the calling node's address):
   lock (blob validation, which may fetch a JWKS; authentication; the policy
   re-run and its network fetch of trusted attributes) and take it to commit
   (`reauthorize` also briefly to load the actor, so it never reads a write
-  half done); there, the recheck -- plus, for a refresh, the identity token --
-  rejects a preparation that went stale, so their reads and fetches are not
+  half done); there, the recheck -- for a refresh, a comparison with the
+  whole actor it read -- rejects a preparation that went stale, so their reads and fetches are not
   serialized with a login, logout or policy install, but a stale result is
   never written
   ([zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247)):
@@ -239,7 +241,7 @@ actor (the `reauthorize` target is the calling node's address):
   | node `authenticate` persist (a `Reset` connect's teardown of the old node state runs only after the recheck, in the same locked commit) | — (it writes the new session) | refused, `temporarilyUnavailable`; the node authenticates again, its old state untouched |
   | `open` (session resume) | load and write both under the lock | — (no re-authorization) |
   | `getLoginNonce` mint | the handle's | — |
-  | attribute refresh of a node | none: it merges only the attributes it changed into the actor stored at commit (a reconnect of the same identity is merged into), and is discarded if the node was re-authorized since its read (the identity token differs) | discarded, `AttributesIndeterminate` (that request is denied); a visa request's refresh also while the node's own login or renewal is in progress |
+  | attribute refresh of a node | none: it writes only if the actor stored at commit is the one it read (zl-zipline#322); after a reconnect, re-authorization or any other write since, it writes nothing and that request is denied | discarded, `AttributesIndeterminate` (that request is denied); a visa request's refresh also while the node's own login or renewal is in progress |
   | `disconnect` | the actor record is removed under the lock | — |
   | policy install | — | publication itself takes the lock |
 
@@ -334,10 +336,12 @@ claim the provider's `returns_attributes` maps on the actor, beside the
 `user.zpr.authority` it stamps, and the actor write is the only place they
 live: a credential's claims reach an actor only through a committed
 authentication (connect, login or renewal). The OIDC trusted service cannot be
-queried, so connect-time enrichment and the attribute refresh never ask it;
-the refresh prunes its expired claims and withdraws all of them when its
-revision moves (a flush, a rebuilt store) or a targeted change notification
-names the actor (see "Design decisions", *OIDC claims live on the actor*).
+queried, so connect-time enrichment and the attribute refresh never ask it.
+The claims carry the provider revision they were validated under (a claims
+stamp, written in the same actor write), and an actor copy is current only
+while its stamp matches: the refresh prunes the provider's expired claims and
+withdraws all of them when its revision moved since (a flush, a rebuilt
+store, a restart) (see "Design decisions", *OIDC claims live on the actor*).
 
 **Attribute stores are queried by identity attributes only — plus one reserved
 exception — and that is structural, not a policy choice.** The lookup set is
@@ -1929,42 +1933,53 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
 - **What a refresh may ask follows from the capability; every attribute
   keeps its expiry.** For a source that cannot be queried the refresh never
   asks: an expired claim is pruned, a claim due for refresh is kept until it
-  expires (the client renews it), and when the source is revision-stale every
-  claim it vouched for is withdrawn. The refresh records nothing for such a
-  source: it stays stale until a committed authentication records it. Connect-time
-  enrichment asks only queryable sources; the admin endpoints still cover
-  every source.
-- **Invalidation stays immediate.** An admin flush (`DELETE
-  /admin/services/{id}/cache`, or `/changed` with no identities) and a policy
-  install that changes the provider's declaration (a new store) strip every
-  live session's OIDC claims, `user.zpr.authority` included, at its next
-  refresh, and the revocation obligation they record re-checks the visas. A
-  targeted `/changed` naming a subject now strips that subject's OIDC claims
-  too, and the Zode logs in again (it used to re-read the same claims).
-- **The commit that persists a credential's claims is the only writer of
-  the actor's record for the provider.** Otherwise the actor's first refresh
-  would find the source stale and strip the claims it just got. The revision
-  is captured when the request is prepared, before the token is validated,
-  and recorded immediately before the write that persists the claims, and
-  only on a path that persists them: a connect that writes an adapter or a
-  new node, and a login or renewal. A node reconnecting while it is already in
-  the topology only gains a link; its stored actor keeps its claims, so that
-  connect records neither the revision nor the session anchors. A write that
-  fails marks the provider stale for the actor again.
-- **The record is guarded by the request's preparation.** The request reads
-  an invalidation mark (`TrustedServicesMgr::invalidation_mark`) before it
-  validates anything, and the record lands only if no targeted change
-  notification invalidated the actor's record for the provider since. If one
-  did, the connect or renewal is refused with a `temporarilyUnavailable`
-  retry before it writes. Invalidation generations come from one
-  manager-wide counter, so the mark works the same whether the address was
-  live at preparation or is allocated later (an address's records are purged
-  before it returns to the pool). A flush or a rebuilt store moves the
-  provider's revision instead: the recorded, older revision still reads as
-  stale, so the actor's next refresh strips the claims (fail closed).
-- **A visa-service restart still strips OIDC claims** at the actor's first
-  refresh (revision records and anchors are in memory), and the node logs in
-  again, as before.
+  expires (the client renews it). Connect-time enrichment asks only queryable
+  sources; the admin endpoints still cover every source.
+- **An actor copy says itself whether its credential claims are current.**
+  The commit that writes a credential-borne source's claims writes, in the
+  same actor write, a claims stamp: an internal attribute
+  `zpr.claims_revision.<source>` (the reserved `zpr.` namespace, which no
+  trusted-service mapping and no policy can write), vouched for by the source
+  and expiring with the claims, holding the source revision captured when the
+  request was prepared, before the token was validated. Every refresh, also
+  one with nothing expired, decides from the copy it read and nothing else:
+  if the copy holds anything from the source and its stamp is missing, from
+  another source or behind the source's revision, every attribute the source
+  vouched for is withdrawn, the stamp included. The refresh never marks such
+  a source current, and the visa service keeps no per-address record for it,
+  so nothing written at another time or by another step can vouch for a copy.
+  The stamp travels with the claims: a renewal replaces it with them, a
+  logout drops it with them.
+- **Writes derived from an earlier read commit only over the actor they
+  read.** Every actor write computed from an earlier read commits under
+  `PolicyMgr::node_commit_lock` after checking that the stored actor is still
+  exactly the one it read: a node's own `reauthorize` (already), a docked
+  actor's `reauthorize`, which is refused with a `temporarilyUnavailable`
+  retry if its actor changed, and the attribute refresh of every actor, which
+  then writes nothing (the visa request is denied). A refresh no longer
+  merges its changes into a newer actor.
+- **Invalidation stays immediate and is source-wide.** An admin flush
+  (`DELETE /admin/services/{id}/cache`, or `/changed` with no identities) and
+  a policy install that changes the provider's declaration (a new store) move
+  the revision, so every older stamp is stale everywhere: every live
+  session's OIDC claims, `user.zpr.authority` included, are stripped at its
+  next refresh, and the revocation obligation they record re-checks the
+  visas. A targeted `/changed` with identities on a source that cannot be
+  queried is refused with 400 and changes nothing (it did nothing for OIDC
+  before either). A stripped actor holds no `user.zpr.authority`, so it
+  cannot renew; it logs in again.
+- **Only a commit that writes the claims records the session anchors.** A
+  connect that writes an adapter or a new node, and a login or renewal,
+  record them after the write. A node reconnecting while it is already in the
+  topology only gains a link; its stored actor keeps its claims and stamp,
+  and that connect records no anchors.
+- **Revisions are unique across restarts.** The process-wide revision
+  counter is seeded randomly at startup (far from 0, the never-current
+  sentinel, and from overflow), so a stamp persisted before a restart never
+  matches a revision after it: a visa-service restart still strips OIDC
+  claims at the actor's first refresh (the session anchors are in memory
+  too), and the node logs in again, as before. Actors stored before the
+  stamp existed carry none and are stripped the same way.
 - **Not decided here.** Which value wins when an OIDC claim and a queryable
   source map to the same ZPR key is still undefined (the refresh's source
   order is a `HashSet`).
@@ -1980,16 +1995,6 @@ no adapter docks on a Zode.
   deployment needs two concurrent user authorities.
 - **Compile-time pool check.** Once the pool ranges are stable enough to share
   through `common/`.
-- **Refresh vs reauthorize for adapters.** For a node, an attribute refresh
-  fetches outside `PolicyMgr::node_commit_lock` and takes it only to commit,
-  discarding its write if the node was re-authorized since its copy was
-  loaded (the `zpr.vs.bootstrap.ident` token differs) or the policy
-  generation moved (a reconnect of the same identity is merged into), so a
-  refresh cannot undo a Zode's logout. Adapters keep the older
-  race: `refresh_and_persist_actor` can write back an adapter copy loaded
-  before a concurrent renewal. The fix is a shared per-actor lock or a
-  revision-checked update.
-  ([#63 review](https://github.com/org-zpr/zl-zpr-visaservice/pull/63))
 
 ---
 

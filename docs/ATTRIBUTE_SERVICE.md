@@ -369,7 +369,10 @@ with one of two bodies:
 
 Responses: `202` accepted (reconcile queued; the outcome is logged, as for the
 cache flush), `400` malformed, `403` key lacks permission, `404` no such
-trusted service.
+trusted service. A trusted service that cannot be queried (an OIDC provider,
+whose claims arrive with a credential) can only be invalidated as a whole: it
+answers `400` to an `identities` body, changing nothing
+([#322](https://github.com/org-zpr/zl-zipline/issues/322)).
 
 The endpoint is gated by a new API-key permission level, **`notify`**, that
 can reach this endpoint and nothing else — the same least-privilege precedent

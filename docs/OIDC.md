@@ -1078,13 +1078,14 @@ a credential's claims reach an actor only through a committed authentication,
 and each session keeps its own. The store keeps the provider configuration,
 keys, session anchors and a revision, and offers no attribute lookup
 (trusted services split into a base contract and an optional
-`AttributeLookup` capability). The attribute refresh never asks it: it prunes
-expired claims, and strips all of them when a flush or a rebuilt store moves
-the revision or a targeted `/changed` names the actor, and records nothing.
-Only the commit that persists a credential's claims records the revision,
-captured before validation: a flush landing meanwhile still strips them, and
-a targeted `/changed` naming the actor meanwhile refuses the request with a
-retry before it writes. Details in `docs/VISA_SERVICE.md`,
+`AttributeLookup` capability). The claims carry, in the same actor write, a
+stamp holding the provider revision captured before the token was validated,
+and an actor copy is current only while its stamp matches the provider's
+revision. The attribute refresh never asks the provider: it prunes expired
+claims, and strips all of them, judging only the copy it read, when a flush,
+a rebuilt store or a restart moved the revision since the token was
+validated. Invalidation is source-wide: a targeted `/changed` with identities
+is refused. Details in `docs/VISA_SERVICE.md`,
 *Design decisions*, *OIDC claims live on the actor*. (pd plan p96,
 [zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322))
 
