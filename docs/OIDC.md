@@ -1075,16 +1075,19 @@ for a Zode whose VS-API session is replaced (below).
 every claim `returns_attributes` maps on the actor as an authenticated claim,
 beside `user.zpr.authority`, and the actor write is the only place they live:
 a credential's claims reach an actor only through a committed authentication,
-and each session keeps its own. The store keeps the provider configuration,
-keys, session anchors and a revision, and offers no attribute lookup
-(trusted services split into a base contract and an optional
-`AttributeLookup` capability). The claims carry, in the same actor write, a
-stamp holding the provider revision captured before the token was validated,
-and an actor copy is current only while its stamp matches the provider's
-revision. The attribute refresh never asks the provider: it prunes expired
-claims, and strips all of them, judging only the copy it read, when a flush,
-a rebuilt store or a restart moved the revision since the token was
-validated. Invalidation is source-wide: a targeted `/changed` with identities
+and each session keeps its own. All OIDC session state lives on the actor
+and carries the provider revision it was established under; every reader
+rejects a mismatch. The claims, and the session anchors a renewal is bound to
+(`auth_time` and `iat`), carry in the same actor write a stamp holding the
+provider revision captured before the token was validated. The store keeps
+only the provider configuration, keys and that revision, and offers no
+attribute lookup (trusted services split into a base contract and an
+optional `AttributeLookup` capability). The attribute refresh never asks the
+provider: it prunes expired claims, and strips all of them, judging only the
+copy it read, when a flush, a rebuilt store or a restart moved the revision
+since the token was validated; a renewal reads the session from the copy it
+loaded and is refused unless that copy's stamp equals the provider's
+revision. Invalidation is source-wide: a targeted `/changed` with identities
 is refused. Details in `docs/VISA_SERVICE.md`,
 *Design decisions*, *OIDC claims live on the actor*. (pd plan p96,
 [zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322))
@@ -1282,8 +1285,8 @@ restart that drops the login and prompts the resident agent again.
   `max_auth_age_seconds > 0` with offline access on, and
   `max_auth_age_seconds >= expiration_seconds` (zipline#41). `compiler/`
   0.18.0.
-- **The dual clock** — `ValidatedToken` carries `iat`, the OIDC store records
-  `auth_time` and `iat` in each actor session's anchors, `user.zpr.authority` expires at
+- **The dual clock** — `ValidatedToken` carries `iat`, each actor session's
+  anchors on the actor record `auth_time` and `iat`, `user.zpr.authority` expires at
   `min(iat + expiration_seconds, auth_time + max_auth_age_seconds)`, and the
   `auth_time`-to-`iat` fallback is a hard rejection when the provider allows
   offline access (zipline#42). `POLICY_MIN_COMPILER_MINOR` raised to 18.

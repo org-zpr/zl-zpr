@@ -185,7 +185,8 @@ actor (the `reauthorize` target is the calling node's address):
   attributes the visa service stamped itself (never one in `user.`); the policy
   re-run re-fetches trusted-service attributes from the device identity,
   which may legitimately include `user.*` attributes a store vends for that
-  device. The login's OIDC session anchors are forgotten. A valid logout from
+  device. The login's OIDC session anchors, provider attributes on the actor,
+  go with its claims. A valid logout from
   the node's current session is not refused because of an enrichment failure
   or a policy change, since that would leave the login in place. (A malformed
   request is still a `paramError`, and a logout from a stale handle -- an
@@ -257,8 +258,8 @@ actor (the `reauthorize` target is the calling node's address):
   identity token is minted after the recheck has chosen the actor to persist.
   If a login's or logout's actor write fails part-way (the attributes may
   already be committed), the visa service rolls a login back to the pre-login
-  actor (disconnecting the node if even that fails, so no login without
-  session anchors stays active), invalidates a reduced logout's revisions,
+  actor (disconnecting the node if even that fails, so no half-written login
+  stays active), invalidates a reduced logout's revisions,
   releases the lock, and reports the error; the revocation obligation it
   recorded before the write stays pending for the reconciler.
 - **Role kept.** The node role is fixed at connect: if the policy re-run no
@@ -1102,8 +1103,8 @@ preparation, session and generation no longer suffice: a logout could commit
 between a renewal's load and its write, and the renewal would put the user
 back. So the recheck also requires the stored actor to equal the loaded one.
 If it does not, a login or renewal is refused and retried, and a logout
-reduces the actor now stored, which can only remove privilege, and forgets
-the removed login's session anchors in the OIDC store current at the commit.
+reduces the actor now stored, which can only remove privilege, and drops the
+removed login's session anchors with its claims.
 A login or renewal whose policy re-run fails after an install landed is
 refused the same way, since the failure may be the superseded policy's (a
 trusted service the install replaced). A retry costs the node one more round
@@ -1917,7 +1918,7 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
 - **The claims live on the actor.** The connect, login and renewal arms put
   every mapped claim on the actor as an authenticated claim, as the
   self-signed arm does, and the store keeps no claims: its provider
-  configuration, keys, session anchors and revision remain. A credential's
+  configuration, keys and revision remain. A credential's
   claims reach an actor only through a committed authentication, and each
   session keeps its own claims. Staging the admission until commit, or keying
   it by `(iss, sub, auth_time)`, was rejected: it would keep a cache that
@@ -1968,17 +1969,31 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
   queried is refused with 400 and changes nothing (it did nothing for OIDC
   before either). A stripped actor holds no `user.zpr.authority`, so it
   cannot renew; it logs in again.
-- **Only a commit that writes the claims records the session anchors.** A
-  connect that writes an adapter or a new node, and a login or renewal,
-  record them after the write. A node reconnecting while it is already in the
-  topology only gains a link; its stored actor keeps its claims and stamp,
-  and that connect records no anchors.
+- **All OIDC session state lives on the actor and carries the provider
+  revision it was established under; every reader rejects a mismatch.** The
+  session anchors a renewal is bound to, the login's `auth_time` and the
+  latest token's `iat`, are internal attributes
+  `zpr.session_auth_time.<source>` and `zpr.session_iat.<source>`, vouched
+  for by the provider and written in the same actor write as the claims and
+  the stamp, expiring with them; the OIDC store keeps no session state. The
+  only state outside the actor is the provider's revision (and the login
+  nonce, a visa-service challenge that is spent by the login itself). The
+  refresh strips a copy whose stamp is behind; a renewal captures the
+  provider's revision first, and renews only a loaded copy whose stamp equals
+  it and whose anchors are present, vouched for by the provider and
+  unexpired, binding the token to those anchors (same `sub`, unchanged
+  `auth_time`, strictly newer `iat`); its commit writes the captured revision
+  as the new stamp. Two concurrent renewals of one session are serialized by the
+  commit recheck above. A logout drops the anchors with the claims; a node
+  reconnecting while it is already in the topology only gains a link and
+  writes none of it. A renewal that keeps every claim runs no visa sweep:
+  session state in `zpr.` is not a claim a visa is granted on.
 - **Revisions are unique across restarts.** The process-wide revision
   counter is seeded randomly at startup (far from 0, the never-current
   sentinel, and from overflow), so a stamp persisted before a restart never
   matches a revision after it: a visa-service restart still strips OIDC
-  claims at the actor's first refresh (the session anchors are in memory
-  too), and the node logs in again, as before. Actors stored before the
+  claims at the actor's first refresh and refuses its renewal, and the node
+  logs in again, as before. Actors stored before the
   stamp existed carry none and are stripped the same way.
 - **Not decided here.** Which value wins when an OIDC claim and a queryable
   source map to the same ZPR key is still undefined (the refresh's source
