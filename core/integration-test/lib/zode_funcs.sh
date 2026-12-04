@@ -59,6 +59,22 @@ ZODE_POLICY_BIN=zodes.bin2
 # What ph logs when it refuses a Stream ID Request that does not come from
 # the visa's previous hop (gap 7, zl-zipline#253; mgmt/node.rs
 # prepare_next_hop_bind), and the counter of every refused request.
+# What a Zode logs when it gets topology from the visa service, and when
+# it registers its VSS with it (vss_rpc.rs, vss_worker.rs).
+TOPOLOGY='received topology update with [1-9][0-9]* links'
+REGISTERED='registered VSS'
+
+# The pattern for a Zode's link-state report (zode_links.rs) that lists
+# its link to peer CN $1 in state $2 (Up, Down or Failed).
+function link_report() {
+  echo "reported Zode link states to the visa service: \\[.*$1=$2"
+}
+
+# What the visa service logs (connection_control.rs disconnect_locked) when
+# it disconnects the actor at ZPR address $1 for reason $2 (e.g.
+# NodeShutdown, a Zode's graceful stop).
+function disconnected() { echo "disconnect actor at $(ere_escape "$1") for reason $2"; }
+
 PREV_HOP_REFUSED="refusing Stream ID Request from .*: not the visa's previous hop"
 REJECTED='Stream ID Request Rejected'
 
@@ -340,10 +356,15 @@ function install_zode_policy() {
 # default) or `false`: a relay that does not forward refuses forward-only
 # visas (visa_mgmt.rs insert_visa). Any further arguments go to `ph` as
 # they are (e.g. a security-testing flag); pass $1 to use them. Returns
-# non-zero if vs.zpr never appears.
+# non-zero if vs.zpr never appears. Its key and certificate are made on the
+# first launch and reused on a relaunch, and the log is appended to, so a
+# relaunch keeps the earlier lines. On a relaunch vs.zpr is already on the
+# TUN (the TUN persists, and `ph` never removes its addresses), so the wait
+# returns at once: the caller waits for the relay's `registered VSS` count
+# to rise instead.
 function launch_relay() {
   local FORWARDING=${1:-true}
-  create_actor_key_and_cert ca relay
+  [ -e relay.crt ] || create_actor_key_and_cert ca relay
 
   in_ns zpr-relay "$PH_BIN" \
     zode \
@@ -359,7 +380,7 @@ function launch_relay() {
     --tun-if tun0 \
     --zpr-addr "$RELAY_ZPR_ADDR" \
     --zpr-addr "$VS_ZPR_ADDR" \
-    "${@:2}" 2>&1 | tee relay.log | prefix_log relay &
+    "${@:2}" 2>&1 | tee -a relay.log | prefix_log relay &
 
   wait_for 15 relay_has_vs_addr || {
     echo "the relay did not put $VS_ZPR_ADDR on its TUN"
@@ -430,23 +451,41 @@ function launch_zode() {
     "${@:6}" 2>&1 | tee -a "$NAME.log" | prefix_log "$NAME" &
 }
 
-# Kill Zode NAME ($1) at once, as a crash or force-quit would, and wait for
-# it to be gone.
-function kill_zode() {
+# Send signal $2 to Zode NAME ($1, the relay included) without waiting for
+# it to exit. Prints its PID, for wait_zode_exit. Fails if no such Zode
+# runs.
+function signal_zode() {
   local PID
   PID=$(ph_pid_for_socket "$1.sock")
   if [ -z "$PID" ]; then
-    echo "no running Zode $1"
+    echo "no running Zode $1" >&2
     return 1
   fi
-  kill -9 "$PID"
-  wait_for 10 process_exited "$PID"
+  kill "-$2" "$PID"
+  echo "$PID"
+}
+
+# Wait up to 15 s until Zode NAME ($1, with PID $2) has exited, and remove
+# its socket, so it can be launched again. Fails if it is still running.
+function wait_zode_exit() {
+  if ! wait_for 15 process_exited "$2"; then
+    echo "Zode $1 (PID $2) did not exit"
+    return 1
+  fi
   rm -f "$1.sock"
+}
+
+# Kill Zode NAME ($1) at once, as a crash or force-quit would, and wait for
+# it to be gone (up to wait_zode_exit's 15 s).
+function kill_zode() {
+  local PID
+  PID=$(signal_zode "$1" KILL) || return 1
+  wait_zode_exit "$1" "$PID"
 }
 
 # True once the Zode logging to $1 has registered with the visa service.
 function check_registered() {
-  grep -q "registered VSS" "$1"
+  grep -q "$REGISTERED" "$1"
 }
 
 # The number of Active links Zode NAME ($1) has to substrate address $2,
@@ -853,8 +892,7 @@ function cont_vs() {
 
 # What ph logs (vs_worker.rs, vss_worker.rs, zode_login.rs, visa_table.rs),
 # what the visa service and the fake IdP log, and what ph-cli prints, about
-# a Zode login.
-REGISTERED='registered VSS'
+# a Zode login. (REGISTERED is above.)
 IDP_LIST='received services update with [1-9]'
 LOGGED_IN="Zode login: logged in with $(ere_escape "$IDP_ISSUER")"
 LOGGED_OUT='Zode login: logged out'

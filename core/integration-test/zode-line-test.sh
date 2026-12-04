@@ -37,8 +37,7 @@ zode_begin
 FORWARD_ONLY='Visa inserted into VisaTable ID: [0-9]+, Type: ForwardOnly'
 FORWARDING_OFF='refusing forward-only visa .*: forwarding is off on this node'
 # A join is complete once the visa service has reached the Zode's VSS and
-# sent it topology.
-TOPOLOGY='received topology update with [1-9][0-9]* links'
+# sent it topology (TOPOLOGY, lib/zode_funcs.sh).
 
 # Run one leg in subdirectory $1 ("on" or "off"), with the relay's
 # forwarding on or off: start everything, join zb and zc, run the leg's

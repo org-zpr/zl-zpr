@@ -615,6 +615,9 @@ const NETNS_SCRIPTS: &[&str] = &[
     "zode-ping-test.sh",
     "zode-oidc-test.sh",
     "zode-policy-reauth-test.sh",
+    // The relay Zode restarts, killed and stopped, while the visa service
+    // it hosts keeps running (zl-zipline#276).
+    "zode-relay-restart-test.sh",
 ];
 
 /// Top-level `integration-test/*-test.sh` scripts the netns tier
@@ -1978,7 +1981,7 @@ mod tests {
     /// wrong CA), `zode-login-test.sh` (zl-zipline#233),
     /// `zode-rejoin-test.sh` (zl-zipline#271), and the three Zode ports of
     /// the deleted adapter-docked scripts (zl-zipline#234: ping, OIDC,
-    /// policy re-auth).
+    /// policy re-auth), and `zode-relay-restart-test.sh` (zl-zipline#276).
     #[test]
     fn netns_plan_lists_the_scripts_in_order() {
         let plan = netns_plan(
@@ -2012,6 +2015,7 @@ mod tests {
                 "zode-ping-test.sh",
                 "zode-oidc-test.sh",
                 "zode-policy-reauth-test.sh",
+                "zode-relay-restart-test.sh",
             ]
         );
         assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core/integration-test"));
