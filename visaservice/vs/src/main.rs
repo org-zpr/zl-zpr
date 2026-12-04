@@ -524,14 +524,13 @@ async fn main() -> std::process::ExitCode {
         let admin_cert = cfg.core.admin_cert.clone();
         let admin_asm = asm.clone();
         let admin_listener = listening.admin;
-        // The admin accept loop retries its errors and never returns; it
-        // ends only by a panic (for example an unreadable cert file), which
-        // `supervise` reports.
+        // The admin server returns only when its listener breaks, with the
+        // error, or ends by a panic (for example an unreadable cert file);
+        // `supervise` reports either.
         listener_tasks.push((
             listeners::ListenerRole::Admin,
             tokio::task::spawn_local(async move {
-                start_admin_server(&admin_key, &admin_cert, admin_listener, &admin_asm).await;
-                Ok(())
+                start_admin_server(&admin_key, &admin_cert, admin_listener, &admin_asm).await
             }),
         ));
     }
