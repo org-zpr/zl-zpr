@@ -46,9 +46,7 @@ launch_zode_vs || PASS=1
 # vss_worker.rs).
 INSTALLED='installed bootstrap visas \[[0-9]+, [0-9]+\] bound to the link'
 GRANTED='node access granted to visa service'
-REGISTERED='registered VSS'
-TOPOLOGY='received topology update with [1-9][0-9]* links'
-REPORT_RELAY_UP='reported Zode link states to the visa service: \[.*relay=Up'
+REPORT_RELAY_UP=$(link_report relay Up)
 
 # Check the join of Zode $1 (zb or zc), started with the other: its links,
 # the relay's hand-off to it, its table before authenticating, and what it
@@ -62,7 +60,7 @@ function check_join() {
   echo "== $NAME joins"
   assert_active_links 20 relay "$SUBSTRATE" 1 "the relay has one Active link to $NAME" || RESULT=1
   assert_active_links 5 "$NAME" "$RELAY_SUBSTRATE_ADDR" 1 "$NAME has one Active link to the relay" || RESULT=1
-  wait_log_after 10 relay.log "reported Zode link states to the visa service: \[.*$NAME=Up" 0 \
+  wait_log_after 10 relay.log "$(link_report "$NAME" Up)" 0 \
     "the relay reports $NAME up to the visa service" || RESULT=1
   wait_log_after 10 relay.log "requesting bootstrap visas for \"$NAME\"" 0 \
     "the relay requests $NAME's bootstrap visas (J2)" || RESULT=1
