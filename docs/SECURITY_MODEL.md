@@ -285,7 +285,8 @@ own actor are serialized, so two concurrent logins cannot both succeed; a
 node's re-authentication persists its new `zpr.session` under the same lock,
 and a self-renewal is refused if that session changed while it was in flight.
 A logout clears the previous login's state: every `user.*` attribute —
-whatever store vended it — and the login's session anchors. The policy re-run
+whatever store vended it — and the login's session anchors, which live on
+the actor with its claims. The policy re-run
 then re-enriches the actor from its device identity, which can legitimately
 restore `user.*` attributes (and a trusted-service-derived user authority)
 that a store vends for that device. Every login and logout re-checks all live

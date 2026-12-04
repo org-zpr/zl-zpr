@@ -317,6 +317,8 @@ mod tests {
         assert_eq!(stores.len(), 1);
         assert_eq!(stores[0].get_source_id(), "attrfile");
         let attrs = stores[0]
+            .lookup()
+            .expect("a file store is queryable")
             .get_attributes_for_actor(&[("device.zpr.adapter.cn".to_string(), "alice".to_string())])
             .await
             .unwrap();
@@ -568,6 +570,8 @@ mod attr_query_tests {
         assert_eq!(stores[0].get_source_id(), "attrs");
 
         let attrs = stores[0]
+            .lookup()
+            .expect("an attribute store is queryable")
             .get_attributes_for_actor(&[("user.sub".to_string(), "s-1".to_string())])
             .await
             .unwrap();

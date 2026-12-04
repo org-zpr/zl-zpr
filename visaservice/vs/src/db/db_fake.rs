@@ -21,6 +21,9 @@ pub enum FaultMode {
     /// Apply the mutation but still return an error (simulates an ambiguous
     /// commit where the reply was lost).
     ApplyThenError,
+    /// As `ApplyThenError`, for the next call only: the fault then clears.
+    /// Honoured by `hset` only.
+    ApplyThenErrorOnce,
 }
 
 #[allow(dead_code)]
@@ -480,13 +483,23 @@ impl DbConnection for FakeDb {
 
     /// Set a field in a hash.
     async fn hset(&self, key: &str, field: &str, value: &str) -> DbResult<()> {
-        let fault = *self.hset_fault.lock().unwrap();
+        let fault = {
+            let mut slot = self.hset_fault.lock().unwrap();
+            let fault = *slot;
+            if fault == FaultMode::ApplyThenErrorOnce {
+                *slot = FaultMode::None;
+            }
+            fault
+        };
         if fault == FaultMode::Reject {
             return Err(injected_fault_err());
         }
         let _rlock = self.lock.read().await;
         self.hset_with_lock(key, field, value).await?;
-        if fault == FaultMode::ApplyThenError {
+        if matches!(
+            fault,
+            FaultMode::ApplyThenError | FaultMode::ApplyThenErrorOnce
+        ) {
             return Err(injected_fault_err());
         }
         Ok(())

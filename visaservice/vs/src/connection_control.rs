@@ -43,10 +43,14 @@ use crate::error::ServiceError;
 use crate::logging::targets::CC;
 use crate::login_nonce::LoginNonceStore;
 use crate::net_mgr;
-use crate::oidc::{NonceExpectation, OidcError, OidcTrustedService, validate_id_token};
+use crate::oidc::{
+    NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
+};
 use crate::policy_mgr::PolicySnapshot;
 use crate::topology_mgr::TopoOps;
-use crate::trusted_services::{TrustedServicesMgr, derive_user_authority, lookup_identities};
+use crate::trusted_services::{
+    TrustedServiceInterface, TrustedServicesMgr, derive_user_authority, lookup_identities,
+};
 use crate::vss_mgr::VssHandle;
 
 // TODO: move to libeval
@@ -102,40 +106,12 @@ impl std::fmt::Display for Namespace {
 
 /// What one successfully-validated auth blob contributes to the connection: the
 /// claims it authenticated and the identity namespace it covers (zipline#7).
-/// An OIDC blob additionally carries the session anchors to record once the
-/// actor's session id (its ZPR address) exists — anchors are per actor
-/// session, not per subject (PR #19 review).
+/// An OIDC blob's claims include its session state (the claims stamp and the
+/// session anchors), so they reach the actor in the same write as the claims.
 pub(crate) struct BlobOutcome {
     pub(crate) authd: Vec<Attribute>,
     #[allow(dead_code)] // read by the connect path's duplicate-namespace check
     pub(crate) namespace: Namespace,
-    pub(crate) session: Option<OidcSessionRecord>,
-}
-
-/// The dual-clock renewal anchors one validated OIDC blob yields, pending the
-/// actor's session id. The connect and reauthorize paths call
-/// [OidcSessionRecord::record] once the ZPR address is known (and, on reauth,
-/// only after the whole renewal succeeded, so a failed policy re-run does not
-/// advance the anchors).
-pub(crate) struct OidcSessionRecord {
-    svc: Arc<OidcTrustedService>,
-    sub: String,
-    auth_time: SystemTime,
-    iat: SystemTime,
-    expires: SystemTime,
-}
-
-impl OidcSessionRecord {
-    /// Record these anchors for the actor session behind `zpr_addr`.
-    pub(crate) fn record(&self, zpr_addr: &IpAddr) {
-        self.svc.record_session(
-            &zpr_addr.to_string(),
-            &self.sub,
-            self.auth_time,
-            self.iat,
-            self.expires,
-        );
-    }
 }
 
 /// What [recheck_before_commit] found.
@@ -162,8 +138,9 @@ pub(crate) enum Expect<'a> {
     None,
     /// The stored actor exists and carries exactly this `zpr.session`.
     Session(&'a str),
-    /// The stored actor exists, carries this loaded actor's `zpr.session`, and
-    /// is otherwise unchanged too (a reauthorize prepared without the lock).
+    /// The stored actor exists, carries this loaded actor's `zpr.session` (or,
+    /// like it, none), and is otherwise unchanged too (a reauthorize prepared
+    /// without the lock).
     Unchanged(&'a Actor),
 }
 
@@ -177,7 +154,8 @@ pub(crate) fn actor_session(actor: &Actor) -> Option<&str> {
 /// The one commit-time recheck for every write to a node's own actor that was
 /// prepared from an earlier read (#63 review audit): reauthorize (login,
 /// renewal, logout and its fallbacks), the node authenticate persist, the
-/// login-nonce mint and the attribute-refresh write. The caller holds
+/// login-nonce mint and the attribute-refresh write. A docked actor's
+/// reauthorize uses it too (zl-zipline#322). The caller holds
 /// [crate::policy_mgr::PolicyMgr::node_commit_lock] -- which every writer of a node's own
 /// actor takes -- and calls this right before it commits:
 ///
@@ -205,12 +183,12 @@ pub(crate) async fn recheck_before_commit(
 ) -> Result<CommitRecheck, ServiceError> {
     let expected_session = match expect {
         Expect::None => None,
-        Expect::Session(session) => Some(session),
-        Expect::Unchanged(loaded) => Some(actor_session(loaded).unwrap_or_default()),
+        Expect::Session(session) => Some(Some(session)),
+        Expect::Unchanged(loaded) => Some(actor_session(loaded)),
     };
     if let Some(expected) = expected_session {
         let stored = asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await?;
-        if stored.as_ref().and_then(actor_session) != Some(expected) {
+        if stored.is_none() || stored.as_ref().and_then(actor_session) != expected {
             info!(target: CC, "write to {zpr_addr} refused: the node re-authenticated or left while it was prepared");
             return Err(ApiResponseError::new_code_msg(
                 ErrorCode::AuthError,
@@ -347,6 +325,60 @@ fn logout_without_reauthorization(actor: &Actor, policy: &Policy) -> Actor {
     reduced
 }
 
+/// Whole seconds since the UNIX epoch of `t` (0 for a moment before it). The
+/// session anchors store a token's `auth_time` and `iat` this way; both are
+/// whole seconds in the token, so the value round-trips exactly.
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The session anchors of an OIDC login, as read back from an actor
+/// ([current_oidc_session]).
+struct OidcSessionAnchors {
+    /// The provider subject the login authenticated.
+    sub: String,
+    /// The login's authentication moment: fixed for the session.
+    auth_time: SystemTime,
+    /// The mint moment of the latest token the session was renewed with.
+    iat: SystemTime,
+}
+
+/// The session of the OIDC provider `source` that `actor` carries, if the
+/// provider still stands behind it at `revision` (zl-zipline#322): the claims
+/// stamp equals `revision`, and the stamp and every session anchor are
+/// vouched for by `source` and unexpired at `now`. `None` otherwise -- a copy
+/// established under an earlier revision (before a flush, a rebuilt store or a
+/// restart), one whose session state is missing or was not written by that
+/// provider, or one whose session expired -- and the session cannot renew.
+fn current_oidc_session(
+    actor: &Actor,
+    source: &str,
+    revision: u64,
+    now: SystemTime,
+) -> Option<OidcSessionAnchors> {
+    // The single value of `key`, if vouched for by `source` and unexpired.
+    let vouched = |key: String| {
+        actor
+            .get_attribute(&key)
+            .filter(|a| a.get_source() == source && a.get_expires() > now)
+            .and_then(|a| a.get_single_value().ok())
+    };
+    let anchor = |key: String| {
+        let secs = vouched(key)?.parse::<u64>().ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs))
+    };
+    if vouched(crate::trusted_services::claims_stamp_key(source))? != revision.to_string() {
+        return None;
+    }
+    Some(OidcSessionAnchors {
+        sub: vouched(crate::trusted_services::session_sub_key(source))?.to_string(),
+        auth_time: anchor(crate::trusted_services::session_auth_time_key(source))?,
+        iat: anchor(crate::trusted_services::session_iat_key(source))?,
+    })
+}
+
 /// Whether an attribute is carried over a logout (zl-zipline#232): only
 /// attributes the visa service itself stamped (internal source), and never
 /// one in the `user.` namespace.
@@ -362,11 +394,15 @@ fn survives_logout(attr: &Attribute) -> bool {
 ///
 /// Attributes the visa service stamps (`zpr.*`) are ignored: `zpr.session`
 /// changes on every authentication, so comparing it would sweep on every
-/// reconnect. Gains are ignored too; only a loss can revoke a visa. An expired
-/// `old` attribute still counts, which costs at most one extra sweep.
+/// reconnect. So is OIDC session state in the reserved `zpr.` namespace,
+/// though the provider vouches for it (the claims stamp and the session
+/// anchors, zl-zipline#322): the anchors advance on every renewal, and none
+/// of it is a claim a visa is granted on. Gains are ignored too; only a loss
+/// can revoke a visa. An expired `old` attribute still counts, which costs at
+/// most one extra sweep.
 pub(crate) fn attributes_dropped(old: &Actor, new: &Actor) -> bool {
     old.attrs_iter()
-        .filter(|a| !survives_logout(a))
+        .filter(|a| !survives_logout(a) && !a.get_key().starts_with("zpr."))
         .any(|a| match new.get_attribute(a.get_key()) {
             Some(kept) => !kept.value_has_all(a.get_value()),
             None => true,
@@ -568,7 +604,9 @@ impl ConnectionControl {
     }
 
     /// Confirm adapter/node authentication and then get policy authorization, resulting in an Actor if
-    /// everything checks out.
+    /// everything checks out. An OIDC blob's session state is part of the
+    /// actor's claims, so it is persisted if, and only if, the caller persists
+    /// the actor.
     ///
     /// This is used during a connection attempt to ZPR (as opposed to the VSAPI connection which right
     /// now is serviced by [ConnectionControl::authenticate_node]).
@@ -617,7 +655,6 @@ impl ConnectionControl {
         // namespace and yields its authenticated claims; the first error aborts, and
         // a repeated namespace is a protocol error.
         let mut seen_namespaces: Vec<Namespace> = Vec::new();
-        let mut oidc_sessions: Vec<OidcSessionRecord> = Vec::new();
         for blob in &req.blobs {
             let outcome = match blob {
                 AuthBlob::SS(ssb) => match ssb.alg {
@@ -643,7 +680,6 @@ impl ConnectionControl {
                         BlobOutcome {
                             authd,
                             namespace: Namespace::Device,
-                            session: None,
                         }
                     }
                 },
@@ -663,17 +699,23 @@ impl ConnectionControl {
                 )));
             }
             seen_namespaces.push(outcome.namespace);
-            if let Some(session) = outcome.session {
-                oidc_sessions.push(session);
-            }
             authd_claims.extend(outcome.authd);
         }
+
+        // Test seam: a gated test parks here, after the blobs validated, and
+        // changes state meanwhile. Compiled out of release.
+        #[cfg(test)]
+        crate::visareq_worker::race_gate::pause_if_gated(
+            connect_via,
+            crate::visareq_worker::race_gate::Point::BeforeConnectAuthorization,
+        )
+        .await;
 
         // Every presented blob validated -- now run through policy.
         let endpoint_cn = authd_or_claimed_cn(&authd_claims, &scrubbed_claims);
         let mut actor = self
             .authorize_connection(
-                asm,
+                asm.clone(),
                 &psnap,
                 &endpoint_cn,
                 scrubbed_claims,
@@ -681,14 +723,6 @@ impl ConnectionControl {
                 req.dock_interface,
             )
             .await?;
-
-        // The actor's session id (its ZPR address) now exists: record the
-        // OIDC session anchors under it, per actor session (PR #19 review).
-        if let Some(addr) = actor.get_zpr_addr() {
-            for session in &oidc_sessions {
-                session.record(addr);
-            }
-        }
 
         // The `zpr.vs.bootstrap.ident` token follows the actor's authority
         // expiries (zipline#119): it is a proxy credential and must not gate
@@ -862,13 +896,14 @@ impl ConnectionControl {
     /// Verify one OIDC auth blob (zipline#11): resolve the declared provider by
     /// the blob's issuer (a selector, not a trust input -- client_id and
     /// allowed_domains always come from policy), validate the `id_token` offline
-    /// against the provider's cached JWKS, admit the mapped claims into the
-    /// provider's store, and yield the user-namespace outcome.
+    /// against the provider's cached JWKS, map its claims, and yield the
+    /// user-namespace outcome.
     ///
-    /// The outcome carries the namespaced user authority plus the mapped subject:
-    /// the authority names the vouching service and the subject anchors the
-    /// trusted-service lookup in [Self::authorize_connection] that serves the
-    /// remaining mapped claims (zipline#10). Token claims are never pushed directly.
+    /// The outcome carries the namespaced user authority (naming the vouching
+    /// service) plus every claim the provider's `returns_attributes` maps, as
+    /// authenticated claims (zl-zipline#322): OIDC claims live on the actor,
+    /// and reach it only through the authentication that commits them.
+    /// Unmapped token claims never reach the actor.
     ///
     /// Failures are classified per the `ErrorCode` table in vs.capnp (zipline#3) and returned as
     /// [ServiceError::ApiResponse] so the real code and retry hint reach the wire.
@@ -893,6 +928,8 @@ impl ConnectionControl {
             )
             .into());
         };
+        // Captured before validation: the claims stamp ([Self::oidc_outcome]).
+        let revision = svc.current_revision();
 
         let now = SystemTime::now();
         let mut result = validate_id_token(
@@ -967,29 +1004,59 @@ impl ConnectionControl {
             svc.session_ceiling(token.auth_time),
             svc.lifetime(),
         );
-        let mapped = svc.admit(&token, expires)?;
+        Self::oidc_outcome(&svc, &token, expires, revision)
+    }
 
-        let src = AttributeSource::new(svc.id());
+    /// The user-namespace outcome of a validated OIDC token, shared by the
+    /// connect, login and renewal arms: the user authority naming `svc`,
+    /// every mapped claim, the claims stamp and the session anchors, all
+    /// vouched for by `svc` and expiring at `expires`.
+    ///
+    /// All OIDC session state lives on the actor and carries the provider
+    /// revision it was established under (zl-zipline#322). The claims stamp
+    /// ([crate::trusted_services::claims_stamp_key]) holds `revision`, the
+    /// provider's revision captured before the token was validated. The
+    /// session anchors ([crate::trusted_services::session_sub_key],
+    /// [crate::trusted_services::session_auth_time_key],
+    /// [crate::trusted_services::session_iat_key]) hold the token's `sub`,
+    /// `auth_time` and `iat`, which a renewal is bound to. All of it reaches
+    /// the actor in the same write, and is replaced or withdrawn together.
+    /// Every reader rejects a copy whose stamp does not equal the provider's
+    /// current revision: the attribute refresh strips the claims, and a
+    /// renewal is refused ([Self::reauthenticate_oidc_blob]).
+    fn oidc_outcome(
+        svc: &Arc<OidcTrustedService>,
+        token: &ValidatedToken,
+        expires: SystemTime,
+        revision: u64,
+    ) -> Result<BlobOutcome, ServiceError> {
+        let source = AttributeSource::new(svc.id());
         let mut authd = vec![
-            src.builder(key::USER_AUTHORITY)
+            source
+                .builder(key::USER_AUTHORITY)
                 .expires(expires)
                 .value(svc.id()),
+            source
+                .builder(crate::trusted_services::claims_stamp_key(svc.id()))
+                .expires(expires)
+                .value(revision.to_string()),
+            source
+                .builder(crate::trusted_services::session_sub_key(svc.id()))
+                .expires(expires)
+                .value(token.sub.clone()),
+            source
+                .builder(crate::trusted_services::session_auth_time_key(svc.id()))
+                .expires(expires)
+                .value(unix_secs(token.auth_time).to_string()),
+            source
+                .builder(crate::trusted_services::session_iat_key(svc.id()))
+                .expires(expires)
+                .value(unix_secs(token.iat).to_string()),
         ];
-        if let Some(sub_key) = svc.mapped_sub_key()
-            && let Some(sub_attr) = mapped.into_iter().find(|a| a.get_key() == sub_key)
-        {
-            authd.push(sub_attr);
-        }
+        authd.extend(svc.map_claims(token, expires)?);
         Ok(BlobOutcome {
             authd,
             namespace: Namespace::User,
-            session: Some(OidcSessionRecord {
-                svc: svc.clone(),
-                sub: token.sub.clone(),
-                auth_time: token.auth_time,
-                iat: token.iat,
-                expires,
-            }),
         })
     }
 
@@ -999,22 +1066,30 @@ impl ConnectionControl {
     /// does carry MUST equal the *original* login nonce (OIDC Core
     /// §12.2) — absent or original, never fresh — so it can never match a
     /// fresh challenge; the token is instead
-    /// bound to the live session recorded at admission: same provider, same
+    /// bound to the live session the actor carries: same provider, same
     /// `sub`, strictly increasing `iat` (replay guard) and unchanged
     /// `auth_time` (a different login session must reconnect). Every other
     /// validation check — signature, `iss`, `aud`, `exp`, `kid`, `alg`, `hd`,
     /// `email_verified` — runs exactly as on the connect path, including the
     /// one JWKS refresh-and-retry and the `ErrorCode` classification (vs.capnp).
     ///
+    /// The session is read from `actor`, the copy the renewal was loaded from,
+    /// and nothing else: all OIDC session state lives on the actor
+    /// (zl-zipline#322). The provider's revision is captured first; the copy
+    /// renews only if its claims stamp equals that revision and it carries
+    /// the session anchors, vouched for by this provider and unexpired. A
+    /// flush, a rebuilt store or a VS restart moves the revision, so a copy
+    /// established before it cannot renew. The commit writes the captured
+    /// revision as the new stamp, and rechecks under the commit lock that the
+    /// stored actor is still this copy.
+    ///
     /// Session-binding failures are a clean `AuthError` with the generic
     /// "authentication rejected" wire message — the node's cue to tear down
-    /// and reconnect, with no internals echoed. Session anchors live in the
-    /// in-memory admission cache, so after a VS restart reauth fails the same
-    /// way and the node reconnects. Token contents are never logged.
+    /// and reconnect, with no internals echoed. Token contents are never logged.
     ///
-    /// On success the mapped claims are re-admitted under the recomputed
-    /// dual-clock expiry and the fresh user-namespace outcome is returned,
-    /// exactly as the connect arm builds it.
+    /// On success the fresh user-namespace outcome, every mapped claim under
+    /// the recomputed dual-clock expiry, is returned exactly as the connect
+    /// arm builds it.
     pub(crate) async fn reauthenticate_oidc_blob(
         &self,
         psnap: &PolicySnapshot,
@@ -1036,6 +1111,9 @@ impl ConnectionControl {
             warn!(target: CC, "reauth blob names an issuer with no declared trusted service");
             return Err(reject());
         };
+        // Captured first: the copy's session state is judged against this
+        // revision, and the renewal's claims are stamped with it.
+        let revision = svc.current_revision();
         let vouched_here = actor
             .get_attribute(key::USER_AUTHORITY)
             .and_then(|a| a.get_single_value().ok())
@@ -1044,11 +1122,15 @@ impl ConnectionControl {
             info!(target: CC, "reauth rejected: provider '{}' did not admit this actor", svc.id());
             return Err(reject());
         }
+        let now = SystemTime::now();
+        let Some(anchors) = current_oidc_session(actor, svc.id(), revision, now) else {
+            info!(target: CC, "reauth rejected: the actor holds no current session of provider '{}'", svc.id());
+            return Err(reject());
+        };
 
         // Validate under SessionBound: only the nonce equality is skipped —
         // same JWKS refresh-and-retry and same `ErrorCode` classification as
         // the connect path.
-        let now = SystemTime::now();
         let mut result = validate_id_token(
             &blob.id_token,
             &svc.keys().current(),
@@ -1099,9 +1181,10 @@ impl ConnectionControl {
         };
 
         // Session binding: the token's subject must be the admitted subject
-        // this actor carries (its mapped sub attribute), with anchors
-        // recorded for THIS actor session (keyed by its ZPR address — per
-        // session, not per subject, PR #19 review).
+        // this actor carries (its mapped sub attribute), and the token must
+        // continue the session whose anchors the actor carries: the same
+        // subject as the session's subject anchor (an attribute enrichment
+        // cannot replace), the same `auth_time`, a newer `iat`.
         let Some(sub_key) = svc.mapped_sub_key() else {
             info!(target: CC, "reauth rejected: provider '{}' maps no sub claim", svc.id());
             return Err(reject());
@@ -1114,33 +1197,14 @@ impl ConnectionControl {
             info!(target: CC, "reauth rejected: token sub does not match the actor's admitted sub");
             return Err(reject());
         }
-        let Some(session_id) = actor.get_zpr_addr().map(|a| a.to_string()) else {
-            info!(target: CC, "reauth rejected: actor has no session id (zpr address)");
-            return Err(reject());
-        };
-        let Some(anchors) = svc.session_anchors(&session_id) else {
-            info!(target: CC, "reauth rejected: no session recorded for this actor");
-            return Err(reject());
-        };
-        // The recorded session must belong to the token's subject: a session
-        // anchor from a different account never validates another's renewal.
         if anchors.sub != token.sub {
-            info!(target: CC, "reauth rejected: token sub does not match the recorded session");
+            info!(target: CC, "reauth rejected: token sub does not match the session's subject");
             return Err(reject());
         }
         let (admitted_auth_time, admitted_iat) = (anchors.auth_time, anchors.iat);
-        // Liveness (PR #19 review): a renewal only extends a LIVE admission.
-        // A recorded session whose admission has lapsed must not be
-        // resurrectable by a fresh token — generic rejection (Q2), the node's
-        // cue to reconnect. (The record's eventual removal is the zipline#44
-        // sweep; this check just refuses to use a stale one.)
-        if anchors.expires <= now {
-            info!(target: CC, "reauth rejected: the recorded admission has expired");
-            return Err(reject());
-        }
 
         // Replay guard: the renewal token must be minted strictly after the
-        // one that produced the recorded admission.
+        // one that produced the actor's session state.
         if token.iat <= admitted_iat {
             info!(target: CC, "reauth rejected: token iat is not newer than the admitted iat");
             return Err(reject());
@@ -1165,29 +1229,9 @@ impl ConnectionControl {
             return Err(reject());
         }
 
-        // Re-admit under the renewed expiry and rebuild the user-namespace
-        // outcome exactly as the connect arm does.
-        let mapped = svc.admit(&token, expires)?;
-        let src = AttributeSource::new(svc.id());
-        let mut authd = vec![
-            src.builder(key::USER_AUTHORITY)
-                .expires(expires)
-                .value(svc.id()),
-        ];
-        if let Some(sub_attr) = mapped.into_iter().find(|a| a.get_key() == sub_key) {
-            authd.push(sub_attr);
-        }
-        Ok(BlobOutcome {
-            authd,
-            namespace: Namespace::User,
-            session: Some(OidcSessionRecord {
-                svc: svc.clone(),
-                sub: token.sub.clone(),
-                auth_time: token.auth_time,
-                iat: token.iat,
-                expires,
-            }),
-        })
+        // Rebuild the user-namespace outcome under the renewed expiry,
+        // exactly as the connect arm does.
+        Self::oidc_outcome(&svc, &token, expires, revision)
     }
 
     /// Renew one SS (bootstrap RSA) device authentication (zipline#120): the
@@ -1276,7 +1320,6 @@ impl ConnectionControl {
         Ok(BlobOutcome {
             authd: outcome_authd,
             namespace: Namespace::Device,
-            session: None,
         })
     }
 
@@ -1373,9 +1416,9 @@ impl ConnectionControl {
         // renewing under the caller's node session with the load, until this
         // returns or is cancelled, so a
         // visa request's refresh of the node gives way meanwhile instead of
-        // committing what this request's own OIDC admission changed, which the
-        // recheck would then refuse it for (`PolicyMgr::self_renewals`). A
-        // logout admits nothing, and never refuses on a changed actor. A
+        // committing a change to the actor, which the recheck would then
+        // refuse it for (`PolicyMgr::self_renewals`). A logout commits no
+        // OIDC claims, and never refuses on a changed actor. A
         // node's OIDC renewals are serialized: while one is in progress under
         // a session, another under it is refused with a retry before its blobs
         // are validated (and before a login's nonce is spent).
@@ -1577,10 +1620,6 @@ impl ConnectionControl {
             })
             .cloned()
             .collect();
-        let renewed_sessions: Vec<OidcSessionRecord> = outcomes
-            .iter_mut()
-            .filter_map(|o| o.session.take())
-            .collect();
         for outcome in outcomes {
             authd_claims.extend(outcome.authd);
         }
@@ -1667,46 +1706,43 @@ impl ConnectionControl {
             ));
         }
 
-        // The commit (#63 review audit, zl-zipline#247): a node renewing its
-        // own actor takes the node commit lock only now, and holds it through
-        // the write, the denylist re-check and the OIDC anchors. The recheck
+        // The commit (#63 review audit, zl-zipline#247, zl-zipline#322): the
+        // renewal takes the node commit lock only now, and holds it through
+        // the write and the denylist re-check. The recheck
         // under it requires the stored actor to be the one loaded (same
-        // session, nothing else changed) and the policy generation to be the
-        // one this renewal was authorized under. A login or renewal over a
-        // changed actor or a moved generation is refused (retry under the new
-        // state); a logout is never refused -- that would leave the login in
-        // place -- so it reduces the actor now stored and commits that under
-        // the current policy, with no attribute enriched under a superseded
-        // snapshot or from a superseded actor.
+        // session, nothing else changed), and for a node renewing its own
+        // actor the policy generation to be the one this renewal was
+        // authorized under. A login or renewal over a changed actor or a
+        // moved generation is refused (retry under the new state), so it
+        // never writes back what it read over a newer write; a logout is
+        // never refused -- that would leave the login in place -- so it
+        // reduces the actor now stored and commits that under the current
+        // policy, with no attribute enriched under a superseded snapshot or
+        // from a superseded actor.
         let mut changed_meanwhile: Option<Actor> = None;
-        let self_reauth_guard = if self_renewal {
-            let guard = asm.policy_mgr.node_commit_lock.lock().await;
-            let recheck = recheck_before_commit(
-                &asm,
-                &zpr_addr,
-                Expect::Unchanged(&actor),
-                Some(psnap.vinst()),
-            )
-            .await?;
-            if recheck != CommitRecheck::Current {
-                if !dropping_user {
-                    return Err(policy_moved_error());
-                }
-                info!(target: CC, "logout of {zpr_addr}: policy or actor changed; persisting it without re-enrichment");
-                if let CommitRecheck::ActorChanged(stored) = recheck {
-                    changed_meanwhile = Some(stored);
-                }
-                let current = asm.policy_mgr.get_current_snapshot();
-                renewed = logout_without_reauthorization(
-                    changed_meanwhile.as_ref().unwrap_or(&actor),
-                    current.policy(),
-                );
-                logout_without_enrichment = true;
+        let reauth_guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let recheck = recheck_before_commit(
+            &asm,
+            &zpr_addr,
+            Expect::Unchanged(&actor),
+            self_renewal.then(|| psnap.vinst()),
+        )
+        .await?;
+        if recheck != CommitRecheck::Current {
+            if !dropping_user {
+                return Err(policy_moved_error());
             }
-            Some(guard)
-        } else {
-            None
-        };
+            info!(target: CC, "logout of {zpr_addr}: policy or actor changed; persisting it without re-enrichment");
+            if let CommitRecheck::ActorChanged(stored) = recheck {
+                changed_meanwhile = Some(stored);
+            }
+            let current = asm.policy_mgr.get_current_snapshot();
+            renewed = logout_without_reauthorization(
+                changed_meanwhile.as_ref().unwrap_or(&actor),
+                current.policy(),
+            );
+            logout_without_enrichment = true;
+        }
         // The actor this write replaces: the stored one when a logout found it
         // changed, otherwise the one loaded (the recheck proved them equal).
         let replaced = changed_meanwhile.as_ref().unwrap_or(&actor);
@@ -1775,22 +1811,24 @@ impl ConnectionControl {
             .await;
         if let Err(e) = written {
             // The write can fail after the attributes were committed (a later
-            // metadata write failed). For a login or logout, do not drop the
-            // follow-up with the error (#63 review):
-            // - a login is rolled back to the loaded, pre-login actor so no
-            //   login without session anchors stays active; if the rollback
-            //   fails too, the node is disconnected (fail closed) and must
-            //   re-authenticate;
+            // metadata write failed). Do not drop the follow-up with the error
+            // (#63 review):
+            // - a login or renewal is rolled back to the loaded actor (the
+            //   recheck proved it is the one stored), so no half-written login
+            //   stays active and a renewal's session anchors do not advance
+            //   (zl-zipline#322: the same token can renew again); if the
+            //   rollback fails too, the actor is disconnected (fail closed) and
+            //   must re-authenticate;
             // - the revisions a reduced logout dropped are invalidated;
             // - the visa re-check is the obligation recorded above.
             let mut disconnect_node = false;
-            if user_change == UserNamespaceChange::Gain
+            if user_change != UserNamespaceChange::Drop
                 && let Err(re) = asm
                     .actor_mgr
                     .update_actor(&actor, &asm.policy_service_names())
                     .await
             {
-                error!(target: CC, "rollback of {zpr_addr}'s failed login failed ({re}); disconnecting the node");
+                error!(target: CC, "rollback of {zpr_addr}'s failed {user_change:?} write failed ({re}); disconnecting it");
                 disconnect_node = true;
             }
             // The rollback is a write too: release the obligation guard only now.
@@ -1804,13 +1842,13 @@ impl ConnectionControl {
             // Release the node commit lock before disconnecting: a disconnect
             // takes the topology lock, and the lock order is topology lock, then
             // node commit lock (see `PolicyMgr::node_commit_lock`).
-            drop(self_reauth_guard);
+            drop(reauth_guard);
             if disconnect_node
                 && let Err(de) = self
                     .disconnect(asm.clone(), zpr_addr, vsapi::DisconnectReason::Admin)
                     .await
             {
-                error!(target: CC, "failed to disconnect {zpr_addr} after a failed login rollback: {de}");
+                error!(target: CC, "failed to disconnect {zpr_addr} after a failed rollback: {de}");
             }
             return Err(e);
         }
@@ -1837,7 +1875,7 @@ impl ConnectionControl {
             // Undo the renewal by disconnecting -- after releasing the node
             // commit lock, because a disconnect takes the topology lock (lock
             // order: topology lock, then node commit lock).
-            drop(self_reauth_guard);
+            drop(reauth_guard);
             if let Some(addr) = renewed.get_zpr_addr()
                 && let Err(e) = self
                     .disconnect(asm.clone(), *addr, vsapi::DisconnectReason::Admin)
@@ -1853,15 +1891,6 @@ impl ConnectionControl {
             .into());
         }
 
-        // The whole renewal succeeded: advance this session's anchors to the
-        // fresh token (per actor session — PR #19 review). Recording only on
-        // success means a failed policy re-run does not consume the token's
-        // strictly-increasing `iat`. Only the OIDC arm carries anchors; the
-        // SS arm has no session state.
-        for session in renewed_sessions {
-            session.record(&zpr_addr);
-        }
-
         // A logout persisted without re-enrichment dropped trusted-service
         // attributes it could not re-fetch -- possibly ones a deny rule
         // depends on. Forget the actor's source revisions so the next refresh
@@ -1872,21 +1901,7 @@ impl ConnectionControl {
             asm.ts_mgr.invalidate_actor_revisions(&zpr_addr);
         }
 
-        // A logout also forgets the dropped login's session anchors, so a
-        // later silent renewal can never bind to them. They live in the OIDC
-        // store of the policy current now (stable under the node commit lock),
-        // which an install since the preparation may have rebuilt.
-        if dropping_user {
-            let dropped_authority = replaced
-                .get_attribute(key::USER_AUTHORITY)
-                .and_then(|a| a.get_single_value().ok());
-            let current = asm.policy_mgr.get_current_snapshot();
-            if let Some(svc) = dropped_authority.and_then(|id| current.oidc_service_by_id(&id)) {
-                svc.forget_session(&zpr_addr.to_string());
-            }
-        }
-
-        drop(self_reauth_guard);
+        drop(reauth_guard);
         Ok(renewed)
     }
 
@@ -2908,6 +2923,49 @@ fn a2a_dh_pubkey_claim(key: &PublicKey) -> Option<Attribute> {
 pub(crate) mod tests {
     use super::*;
 
+    /// Persist a connected adapter the way `vsapi_worker::authorize_connect`
+    /// does: write the actor.
+    pub(crate) async fn persist_connected_adapter(
+        asm: &Assembly,
+        actor: Actor,
+        connect_via: &IpAddr,
+    ) -> Actor {
+        asm.actor_mgr
+            .add_adapter_via_node(&actor, connect_via, &Default::default())
+            .await
+            .expect("the adapter must persist");
+        actor
+    }
+
+    /// Persist a connected node the way `vsapi_worker::authorize_connect`
+    /// persists a new one: write the actor.
+    async fn persist_new_node(asm: &Assembly, mut node: Actor) -> Actor {
+        crate::vsapi_worker::set_substrate_claim(&mut node, "127.0.0.1:1234".parse().unwrap());
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .expect("the new node persists");
+        node
+    }
+
+    /// The `google` session anchors `actor` carries, as UNIX seconds:
+    /// `(auth_time, iat)`. The actor must carry both.
+    fn google_anchors(actor: &Actor) -> (u64, u64) {
+        let secs = |key: String| {
+            actor
+                .get_attribute(&key)
+                .expect("the actor carries its session anchors")
+                .get_single_value()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        (
+            secs(crate::trusted_services::session_auth_time_key("google")),
+            secs(crate::trusted_services::session_iat_key("google")),
+        )
+    }
+
     /// g101: stopping a VSS worker never waits on the worker. Its command queue may
     /// be full behind RPCs waiting out their timeouts over a dead link (a node cut off
     /// by a policy, a rejoiner's previous session); the caller moves on at once, and
@@ -3149,14 +3207,17 @@ pub(crate) mod tests {
     struct FailingTrustedService;
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
+    impl crate::trusted_services::AttributeLookup for FailingTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
             Err(ServiceError::Internal("service is down".to_string()))
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -3167,6 +3228,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             "failing"
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -3749,7 +3814,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for CapturingTrustedService {
+    impl crate::trusted_services::AttributeLookup for CapturingTrustedService {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -3780,7 +3845,10 @@ pub(crate) mod tests {
             }
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for CapturingTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -3792,6 +3860,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             "capture"
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -3941,7 +4013,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for NamedTrustedService {
+    impl crate::trusted_services::AttributeLookup for NamedTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
@@ -3957,7 +4029,10 @@ pub(crate) mod tests {
                 })
                 .collect())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for NamedTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -3969,6 +4044,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             &self.source_id
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -4763,7 +4842,7 @@ pub(crate) mod tests {
     }
 
     /// A fully valid claim set for the fixture provider; tests override fields.
-    fn oidc_base_claims() -> serde_json::Value {
+    pub(crate) fn oidc_base_claims() -> serde_json::Value {
         json!({
             "iss": OIDC_ISSUER,
             "aud": OIDC_CLIENT_ID,
@@ -4817,7 +4896,7 @@ pub(crate) mod tests {
     }
 
     /// A valid OIDC-only connect stamps `user.zpr.authority = ["google"]`, the mapped
-    /// claims arrive through the trusted-service lookup, the identity keys are the
+    /// claims arrive as authenticated claims, the identity keys are the
     /// mapped sub then the user authority (after the VS ident JWT), and nothing in the
     /// device namespace is asserted.
     #[tokio::test]
@@ -5410,7 +5489,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for KeyedNamedTrustedService {
+    impl crate::trusted_services::AttributeLookup for KeyedNamedTrustedService {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -5429,7 +5508,10 @@ pub(crate) mod tests {
             }
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for KeyedNamedTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -5441,6 +5523,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             &self.source_id
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -5465,7 +5551,7 @@ pub(crate) mod tests {
     async fn test_oidc_connect_with_decorating_file_store_keeps_google_authority_zipline24() {
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
         // Install a `google` OIDC policy mapping `sub -> user.sub` so the minted blob
-        // validates and its subject is admitted into the provider store.
+        // validates and its mapped subject reaches the actor.
         asm.policy_mgr
             .update_policy_from_container_bytes(make_oidc_connect_policy(
                 "google",
@@ -5607,14 +5693,14 @@ pub(crate) mod tests {
         let mut claims = oidc_base_claims();
         claims["iat"] = json!(iat1);
         let req = make_connect_request(vec![oidc_blob(mint_signed(claims))], "some.cn");
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("fixture connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("fixture connect must authorize"),
+            &connect_via,
+        )
+        .await;
         (asm, cc, actor, connect_via, iat1)
     }
 
@@ -5724,9 +5810,9 @@ pub(crate) mod tests {
         assert_auth_rejected(api);
     }
 
-    /// Table row 3b: no admission recorded for the subject — here the actor
-    /// carries the right attributes but the provider store never admitted the
-    /// sub (the VS-restart shape: attributes persisted, in-memory cache gone).
+    /// Table row 3b: no session recorded for the actor — here the actor
+    /// carries the right attributes but the provider store never recorded its
+    /// session (the VS-restart shape: attributes persisted, anchors gone).
     /// The node's cue to reconnect.
     #[tokio::test]
     async fn test_reauth_no_recorded_admission_rejected() {
@@ -5734,8 +5820,8 @@ pub(crate) mod tests {
         install_oidc_policy(&asm, make_test_oidc_config()).await;
         let cc = make_cc("test-vs");
         let psnap = asm.policy_mgr.get_current_snapshot();
-        // An actor that LOOKS admitted (authority + mapped sub) but whose
-        // subject has no record in the provider store.
+        // An actor that LOOKS authenticated (authority + mapped sub) but whose
+        // session has no record in the provider store.
         let mut actor = Actor::new();
         actor
             .add_attribute(
@@ -5982,7 +6068,7 @@ pub(crate) mod tests {
             renewed.get_attribute("user.email").is_none(),
             "a formerly-mapped claim the refreshed token no longer admits must not survive"
         );
-        // Claims the renewal still admits come back through the lookup.
+        // Claims the renewal still asserts come back with it.
         assert!(
             renewed.get_attribute("user.domain").is_some(),
             "claims the refreshed token still admits are re-served"
@@ -6057,28 +6143,30 @@ pub(crate) mod tests {
     }
 
     /// PR #19 review (P2): a lapsed admission must not be resurrectable. The
-    /// recorded session's `expires` has passed, the actor record still
+    /// session anchors on the actor have expired, the actor record still
     /// exists — a fresh, otherwise-valid token must be rejected with the
     /// generic `AuthError` (Q2: passed-ceiling ⇒ generic rejection); the
     /// node's cue to reconnect. (The expiry SWEEP is zipline#44 — out of
     /// scope here; this is only the liveness check on the reauth path.)
     #[tokio::test]
     async fn test_reauth_expired_admission_rejected() {
-        let (asm, cc, actor, _via, iat1) = reauth_fixture(120).await;
+        let (asm, cc, mut actor, _via, iat1) = reauth_fixture(120).await;
         let psnap = asm.policy_mgr.get_current_snapshot();
-        let svc = psnap
-            .oidc_service_for_issuer(OIDC_ISSUER)
-            .expect("fixture provider");
-        // Overwrite the recorded session with one whose admission expired.
-        let session_id = actor.get_zpr_addr().unwrap().to_string();
-        let anchors = svc.session_anchors(&session_id).expect("recorded session");
-        svc.record_session(
-            &session_id,
-            OIDC_SUB,
-            anchors.auth_time,
-            anchors.iat,
-            SystemTime::now() - Duration::from_secs(1),
-        );
+        // Age the session anchors past their expiry.
+        for key in [
+            crate::trusted_services::session_auth_time_key("google"),
+            crate::trusted_services::session_iat_key("google"),
+        ] {
+            let anchor = actor.get_attribute(&key).cloned().expect("an anchor");
+            actor
+                .add_attribute(
+                    AttributeSource::new("google")
+                        .builder(key)
+                        .expires(SystemTime::now() - Duration::from_secs(1))
+                        .values(anchor.get_value().to_vec()),
+                )
+                .unwrap();
+        }
 
         let blob = oidc_raw_blob(mint_signed(renewal_claims(unix_now(), iat1)));
         let api = api_err(cc.reauthenticate_oidc_blob(&psnap, &actor, &blob).await);
@@ -6124,14 +6212,14 @@ pub(crate) mod tests {
             ],
             cn,
         );
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("RSA+OIDC connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("RSA+OIDC connect must authorize"),
+            &connect_via,
+        )
+        .await;
         let addr = *actor.get_zpr_addr().unwrap();
 
         let blobs = vec![
@@ -6385,14 +6473,14 @@ pub(crate) mod tests {
         let cc = make_cc("test-vs");
         let connect_via: IpAddr = "fd5a:5052::1".parse().unwrap();
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("SS-only connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("SS-only connect must authorize"),
+            &connect_via,
+        )
+        .await;
         (asm, cc, actor, connect_via, privkey, pubkey_der)
     }
 
@@ -6435,14 +6523,14 @@ pub(crate) mod tests {
             ],
             cn,
         );
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("SS+OIDC connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("SS+OIDC connect must authorize"),
+            &connect_via,
+        )
+        .await;
         (asm, cc, actor, connect_via, privkey, iat1)
     }
 
@@ -8002,14 +8090,14 @@ pub(crate) mod tests {
         let cc = make_cc("test-vs");
         let connect_via: IpAddr = "fd5a:5052::1".parse().unwrap();
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("fixture connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("fixture connect must authorize"),
+            &connect_via,
+        )
+        .await;
         let addr = *actor.get_zpr_addr().unwrap();
 
         // Sanity: the renewal works before revocation.
@@ -8112,14 +8200,14 @@ pub(crate) mod tests {
         let connect_via: IpAddr = "fd5a:5052::1".parse().unwrap();
 
         let req = make_connect_request(vec![make_valid_ss_blob(&privkey, cn)], cn);
-        let actor = cc
-            .authenticate_adapter_or_node(asm.clone(), req, &connect_via)
-            .await
-            .expect("connect must authorize");
-        asm.actor_mgr
-            .add_adapter_via_node(&actor, &connect_via, &Default::default())
-            .await
-            .expect("fixture actor must persist");
+        let actor = persist_connected_adapter(
+            &asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("connect must authorize"),
+            &connect_via,
+        )
+        .await;
         let addr = *actor.get_zpr_addr().unwrap();
 
         cc.enforce_denylist_after_persist(&asm, &actor)
@@ -8378,6 +8466,21 @@ pub(crate) mod tests {
         join_condition: Option<(&str, &str)>,
         oidc_lifetime_secs: u32,
     ) -> Vec<u8> {
+        make_zode_oidc_policy_full(cn, pubkey_der, join_condition, oidc_lifetime_secs, None)
+    }
+
+    /// As [make_zode_oidc_policy_with_join], and when `pinned` is given as
+    /// `(address, peer)` the node join policy pins `zpr.addr` to the address,
+    /// as the compiler does for a node's `zpr_address`, so the node connects
+    /// (and reconnects) at it, and the topology declares a link between it
+    /// and the node `peer`.
+    fn make_zode_oidc_policy_full(
+        cn: &str,
+        pubkey_der: &[u8],
+        join_condition: Option<(&str, &str)>,
+        oidc_lifetime_secs: u32,
+        pinned: Option<(&str, IpAddr)>,
+    ) -> Vec<u8> {
         use zpr::policy::v1 as capnp_policy;
         use zpr::policy_types::{JoinPolicy, PFlags, Scope, Service, ServiceType, TrustedService};
         use zpr::write_to::WriteTo;
@@ -8444,6 +8547,22 @@ pub(crate) mod tests {
                 k.set_key_data(pubkey_der);
             }
             jp.write_to(&mut policy_bldr.reborrow().init_join_policies(1).get(0));
+            if let Some((addr, peer)) = pinned {
+                // Raw capnp: the policy_types::Attribute builder rejects the
+                // reserved `zpr.` domain.
+                let jps = policy_bldr.reborrow().get_join_policies().unwrap();
+                let mut cond = jps.get(0).init_match(1).get(0);
+                cond.set_key(key::ZPR_ADDR);
+                cond.set_op(capnp_policy::AttrOp::Eq);
+                cond.init_value(1).set(0, addr);
+                crate::test_helpers::make_peering(
+                    peer,
+                    addr.parse().unwrap(),
+                    "zode-link",
+                    Vec::new(),
+                )
+                .write_to(&mut policy_bldr.reborrow().init_topology(1).get(0));
+            }
             record.write_to(&mut policy_bldr.reborrow().init_trusted_services(1).get(0));
             let mut coms = policy_bldr.reborrow().init_com_policies(1);
             let mut com = coms.reborrow().get(0);
@@ -9098,16 +9217,8 @@ pub(crate) mod tests {
     async fn test_reauthorize_node_self_drops_oidc_namespace() {
         let cn = "zode-b.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
-        zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let svc = asm
-            .policy_mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap();
-        assert!(
-            svc.session_anchors(&addr.to_string()).is_some(),
-            "login records anchors"
-        );
+        let login = zode_login(&asm, &cc, addr, &privkey, cn).await;
+        assert!(has_google_anchors(&login), "login records anchors");
 
         let renewed = zode_logout(&asm, &cc, addr, &privkey, cn).await;
 
@@ -9118,8 +9229,8 @@ pub(crate) mod tests {
         assert!(renewed.get_attribute(key::DEVICE_AUTHORITY).is_some());
         assert_eq!(renewed.get_zpr_addr(), Some(&addr));
         assert!(
-            svc.session_anchors(&addr.to_string()).is_none(),
-            "logout must forget the session anchors"
+            !has_google_anchors(&renewed),
+            "logout must drop the session anchors"
         );
         let stored = asm
             .actor_mgr
@@ -9261,6 +9372,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// zl-zipline#322: a silent renewal that keeps every claim records no
+    /// revocation obligation, although it replaces the session anchors and the
+    /// claims stamp the provider vouches for: they are session state in the
+    /// reserved `zpr.` namespace, not claims a visa is granted on.
+    #[tokio::test]
+    async fn test_renewal_keeping_its_claims_runs_no_sweep() {
+        let cn = "zode-322w.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        // The login's own obligation (a namespace change) is completed first.
+        crate::event_mgr::reconcile_obligations(&asm).await;
+        assert!(!has_attribute_obligation(&asm).await);
+        let before = google_anchors(&stored_actor(&asm, addr).await);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        let renewed = cc
+            .reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
+            .await
+            .expect("the renewal commits");
+        assert_ne!(google_anchors(&renewed), before, "the anchors advance");
+        assert!(
+            !has_attribute_obligation(&asm).await,
+            "a renewal that drops no claim records no revocation obligation"
+        );
+    }
+
     /// zl-zipline#265, gap 2: a renewal that keeps the login (`Keep`) but whose
     /// token lost the claim a visa needed (`hd` -> `user.domain`) re-checks the
     /// live visas, so that visa is marked for revocation.
@@ -9273,15 +9409,8 @@ pub(crate) mod tests {
 
         // A silent renewal of the same login session: same `auth_time`, a
         // newer `iat`, and no `hd` claim.
-        let anchors = asm
-            .policy_mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap()
-            .session_anchors(&addr.to_string())
-            .expect("the login records its session anchors");
-        let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-        let mut claims = renewal_claims(secs(anchors.iat) + 1, secs(anchors.auth_time));
+        let (auth_time, iat) = google_anchors(&stored_actor(&asm, addr).await);
+        let mut claims = renewal_claims(iat + 1, auth_time);
         claims.as_object_mut().unwrap().remove("hd");
         let renewed = cc
             .reauthorize_actor(
@@ -9657,7 +9786,7 @@ pub(crate) mod tests {
 
     /// Review fix (#63, Codex P1): two concurrent logins on the same
     /// device-only node must not both succeed (the second would silently
-    /// switch users); the persisted subject must match the recorded anchors.
+    /// switch users); the persisted login carries its own session anchors.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_concurrent_node_logins_serialize() {
         let cn = "zode-r.zpr";
@@ -9692,21 +9821,9 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let stored_sub = stored
-            .get_attribute("user.oidc-subject")
-            .unwrap()
-            .get_single_value()
-            .unwrap()
-            .to_string();
-        let svc = asm
-            .policy_mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap();
-        assert_eq!(
-            svc.session_anchors(&addr.to_string()).unwrap().sub,
-            stored_sub,
-            "the recorded anchors must belong to the persisted user"
+        assert!(
+            stored.get_attribute("user.oidc-subject").is_some() && has_google_anchors(&stored),
+            "the persisted login carries its subject and session anchors"
         );
     }
 
@@ -9893,7 +10010,7 @@ pub(crate) mod tests {
         )
         .await;
         assert!(
-            matches!(result, Ok(false)),
+            matches!(result, Err(ServiceError::WriteConflict(_))),
             "a stale refresh must not commit (the node was re-authorized), got {result:?}"
         );
         let stored = asm
@@ -9915,18 +10032,15 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         let mut refreshed = current.clone();
-        assert!(
-            crate::actor_attributes::commit_refresh(
-                &asm,
-                &current,
-                &mut refreshed,
-                asm.policy_mgr.get_current_snapshot().vinst(),
-                crate::actor_attributes::DuringRenewal::Commit
-            )
-            .await
-            .expect("a refresh of the current copy persists"),
-            "the current copy commits"
-        );
+        crate::actor_attributes::commit_refresh(
+            &asm,
+            &current,
+            &mut refreshed,
+            asm.policy_mgr.get_current_snapshot().vinst(),
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await
+        .expect("a refresh of the current copy persists");
     }
 
     /// Review fix (#63 round 5, Codex P1), moved onto the ledger (zl-zipline#289):
@@ -10136,7 +10250,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for PolicyInstallingTs {
+    impl crate::trusted_services::AttributeLookup for PolicyInstallingTs {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
@@ -10160,7 +10274,10 @@ pub(crate) mod tests {
                     .value("secret"),
             ])
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for PolicyInstallingTs {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -10171,6 +10288,10 @@ pub(crate) mod tests {
 
         fn get_source_id(&self) -> &str {
             "installer"
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -10273,7 +10394,7 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         arm_mid_flight_install(&asm, cn, &privkey, true);
         let api = api_err(
             cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
@@ -10363,28 +10484,32 @@ pub(crate) mod tests {
     /// Blobs for a silent renewal of the fixture Zode's current login: a fresh
     /// device blob plus an OIDC token of the same login session (same
     /// `auth_time`) with a newer `iat`, as the recorded session anchors require.
-    fn zode_renewal_blobs(
+    async fn zode_renewal_blobs(
         asm: &Arc<Assembly>,
         addr: IpAddr,
         privkey: &PKey<Private>,
         cn: &str,
     ) -> Vec<AuthBlob> {
-        let anchors = asm
-            .policy_mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap()
-            .session_anchors(&addr.to_string())
-            .expect("the login records its session anchors");
-        let secs = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        zode_renewal_blobs_with(asm, addr, privkey, cn, |_| {}).await
+    }
+
+    /// As [zode_renewal_blobs], with `edit` applied to the renewal token's
+    /// claims.
+    async fn zode_renewal_blobs_with(
+        asm: &Arc<Assembly>,
+        addr: IpAddr,
+        privkey: &PKey<Private>,
+        cn: &str,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Vec<AuthBlob> {
+        let (auth_time, iat) = google_anchors(&stored_actor(asm, addr).await);
+        let mut claims = renewal_claims(iat + 1, auth_time);
+        edit(&mut claims);
         vec![
             make_fresh_ss_blob(privkey, cn),
             AuthBlob::Oidc(OidcBlob {
                 issuer: OIDC_ISSUER.to_string(),
-                id_token: mint_signed(renewal_claims(
-                    secs(anchors.iat) + 1,
-                    secs(anchors.auth_time),
-                )),
+                id_token: mint_signed(claims),
                 nonce: String::new(),
             }),
         ]
@@ -10629,7 +10754,7 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         let (old_renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
 
         // A reconnect stamps a new session on the node's actor.
@@ -10656,7 +10781,7 @@ pub(crate) mod tests {
             "the refresh does not give way to the replaced session's renewal, got {result:?}"
         );
 
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         completes_promptly(cc.reauthorize_actor(
             asm.clone(),
             addr,
@@ -10674,13 +10799,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// zl-zipline#247 (local Codex review, P3): a logout forgets the anchors of
-    /// the login it removes in the OIDC store of the policy current at its
-    /// commit. Here an install rebuilt the `google` store while the logout was
-    /// parked, and a logout and a new login committed meanwhile, the login
-    /// recording its anchors in the new store.
+    /// zl-zipline#247, zl-zipline#322: a logout that finds a newer login
+    /// committed while it was parked reduces that login, so the newer login's
+    /// session anchors, which live on the actor, go with it.
     #[tokio::test]
-    async fn test_logout_forgets_anchors_in_current_store() {
+    async fn test_logout_over_a_newer_login_drops_its_anchors() {
         let cn = "zode-247f.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
@@ -10688,54 +10811,34 @@ pub(crate) mod tests {
         let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
         let (logout, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
 
-        let pubkey_der = privkey.public_key_to_der().unwrap();
-        let old_store = asm
-            .policy_mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(make_zode_oidc_policy_with_join(
-                cn,
-                &pubkey_der,
-                None,
-                OIDC_LIFETIME_SECS + 1,
-            ))
-            .await
-            .expect("a policy changing the google declaration installs");
-        let new_store = asm
-            .policy_mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap();
-        assert!(!Arc::ptr_eq(&old_store, &new_store), "the store is rebuilt");
         zode_logout(&asm, &cc, addr, &privkey, cn).await;
-        zode_login(&asm, &cc, addr, &privkey, cn).await;
-        assert!(new_store.session_anchors(&addr.to_string()).is_some());
+        let login = zode_login(&asm, &cc, addr, &privkey, cn).await;
+        assert!(has_google_anchors(&login));
 
         resume.notify_one();
         let reduced = logout.await.unwrap().expect("the logout commits");
         assert!(!has_user_attrs(&reduced));
         assert!(
-            new_store.session_anchors(&addr.to_string()).is_none(),
-            "the logout forgets the removed login's anchors"
+            !has_google_anchors(&stored_actor(&asm, addr).await),
+            "the logout drops the newer login's anchors"
         );
     }
 
     /// zl-zipline#247: a node's attribute refresh gives way to a renewal of the
-    /// node's own actor in progress. The renewal's OIDC admission changes what
-    /// the refresh fetches; were the refresh to commit, the renewal's recheck
-    /// would find the actor changed and refuse it. Instead the refresh writes
-    /// nothing and is indeterminate (the visa request retries), and the
-    /// renewal commits.
+    /// node's own actor in progress. Here the OIDC service is flushed while the
+    /// renewal prepares, so the refresh has a change to commit; were it to
+    /// commit, the renewal's recheck would find
+    /// the actor changed and refuse it. Instead the refresh writes nothing and
+    /// is indeterminate (the visa request retries), and the renewal commits.
     #[tokio::test]
     async fn test_refresh_yields_to_a_renewal_in_progress() {
         let cn = "zode-247g.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
 
         let before = stored_actor(&asm, addr).await;
         let mut copy = before.clone();
@@ -10770,13 +10873,13 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         let (first, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
 
         let second = completes_promptly(cc.reauthorize_actor(
             asm.clone(),
             addr,
-            zode_renewal_blobs(&asm, addr, &privkey, cn),
+            zode_renewal_blobs(&asm, addr, &privkey, cn).await,
             &addr,
             Some(ZODE_SESSION),
         ))
@@ -10795,15 +10898,18 @@ pub(crate) mod tests {
     /// zl-zipline#247: only a visa request's refresh gives way to a renewal in
     /// progress. The reconciler's refreshes (the revocation sweep, the policy
     /// pass) commit regardless, so a node's renewals never defer them; the
-    /// renewal then finds the actor changed and is refused with a retry.
+    /// renewal then finds the actor changed and is refused with a retry. The
+    /// refresh's change here is the strip a flush of the OIDC service asks
+    /// for.
     #[tokio::test]
     async fn test_reconciler_refresh_does_not_give_way_to_a_renewal() {
         let cn = "zode-247i.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
 
         let mut copy = stored_actor(&asm, addr).await;
         let result = completes_promptly(crate::actor_attributes::refresh_and_persist_actor(
@@ -10833,13 +10939,14 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         let (renewal, _resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
         renewal.abort();
         assert!(renewal.await.unwrap_err().is_cancelled());
 
-        // The cancelled renewal's OIDC admission changed what the refresh
-        // fetches, so with no renewal in progress the refresh commits.
+        // A flush of the OIDC service gives the refresh a change to commit
+        // (it strips the login); with no renewal in progress it commits.
+        asm.ts_mgr.flush_one("google").await.unwrap();
         let mut copy = stored_actor(&asm, addr).await;
         let result = crate::actor_attributes::refresh_and_persist_actor(
             &asm,
@@ -10933,15 +11040,10 @@ pub(crate) mod tests {
             !has_user_attrs(&stored_actor(&asm, addr).await),
             "the refused login persists nothing"
         );
-        for snap in [&before, &after] {
-            assert!(
-                snap.oidc_service_by_id("google")
-                    .unwrap()
-                    .session_anchors(&addr.to_string())
-                    .is_none(),
-                "the refused login records no session anchors"
-            );
-        }
+        assert!(
+            !has_google_anchors(&stored_actor(&asm, addr).await),
+            "the refused login records no session anchors"
+        );
     }
 
     /// zl-zipline#247: a renewal prepared before a logout committed must not put
@@ -10954,7 +11056,7 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
 
         completes_promptly(zode_logout(&asm, &cc, addr, &privkey, cn)).await;
@@ -10983,7 +11085,7 @@ pub(crate) mod tests {
         let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
         let (logout, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
 
-        let renewal = zode_renewal_blobs(&asm, addr, &privkey, cn);
+        let renewal = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
         let renewed = completes_promptly(cc.reauthorize_actor(
             asm.clone(),
             addr,
@@ -11002,13 +11104,8 @@ pub(crate) mod tests {
         let stored = stored_actor(&asm, addr).await;
         assert!(!has_user_attrs(&stored), "the logout is persisted");
         assert!(
-            asm.policy_mgr
-                .get_current_snapshot()
-                .oidc_service_by_id("google")
-                .unwrap()
-                .session_anchors(&addr.to_string())
-                .is_none(),
-            "the logout forgets the renewed login's session anchors"
+            !has_google_anchors(&stored),
+            "the logout drops the renewed login's session anchors"
         );
     }
 
@@ -11099,15 +11196,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// #63 audit, after the merge with #224: a node's attribute refresh
-    /// commits under the topology lock and the node commit lock. A reconnect
-    /// (new session, same identity token) is merged into -- #224's
-    /// `commit_refresh` applies only the changed attributes onto the actor as
-    /// stored -- while a re-authorization (identity token re-minted, so
-    /// `same_actor` fails) commits nothing. A policy install cannot land mid-commit: it publishes under
-    /// both locks.
+    /// #63 audit, after the merge with #224, and zl-zipline#322: a node's
+    /// attribute refresh commits under the topology lock and the node commit
+    /// lock, and only over the actor it read. Neither a reconnect (new
+    /// session, same identity token) nor a re-authorization (identity token
+    /// re-minted) since the read is written over: the refresh commits nothing.
+    /// A policy install cannot land mid-commit: it publishes under both locks.
     #[tokio::test]
-    async fn test_refresh_commit_merges_reconnect_refuses_reauthorization() {
+    async fn test_refresh_commit_refuses_reconnect_and_reauthorization() {
         let cn = "zode-ah.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let copy = asm
@@ -11127,23 +11223,23 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let mut refreshed = copy.clone();
+        let result = crate::actor_attributes::commit_refresh(
+            &asm,
+            &copy,
+            &mut refreshed,
+            asm.policy_mgr.get_current_snapshot().vinst(),
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await;
         assert!(
-            crate::actor_attributes::commit_refresh(
-                &asm,
-                &copy,
-                &mut refreshed,
-                asm.policy_mgr.get_current_snapshot().vinst(),
-                crate::actor_attributes::DuringRenewal::Commit
-            )
-            .await
-            .expect("a reconnect is merged into")
+            matches!(result, Err(ServiceError::WriteConflict(_))),
+            "a refresh read before a reconnect must not commit, got {result:?}"
         );
-        let session = |a: &Actor| {
-            a.get_attribute(key::SESSION)
-                .and_then(|s| s.get_single_value().ok())
-                .map(|s| s.to_string())
-        };
-        assert_eq!(session(&refreshed).as_deref(), Some("a-newer-session"));
+        assert_eq!(
+            stored_actor(&asm, addr).await,
+            stored,
+            "the reconnect is kept"
+        );
 
         // A re-authorization (a device-only renewal re-mints the token).
         let read_before = asm
@@ -11178,7 +11274,7 @@ pub(crate) mod tests {
         )
         .await;
         assert!(
-            matches!(result, Ok(false)),
+            matches!(result, Err(ServiceError::WriteConflict(_))),
             "a refresh read before a re-authorization must not commit, got {result:?}"
         );
     }
@@ -11305,6 +11401,71 @@ pub(crate) mod tests {
         );
     }
 
+    /// zl-zipline#322 (local Codex review): a renewal whose actor write fails
+    /// part-way (the attributes written, a later write failing) is rolled back
+    /// to the actor it replaced, so its session anchors do not advance and the
+    /// same token can renew once the store recovers.
+    #[tokio::test]
+    async fn test_failed_renewal_write_does_not_advance_the_session() {
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let cn = "zode-322x.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let before = google_anchors(&stored_actor(&asm, addr).await);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        let AuthBlob::Oidc(token) = &blobs[1] else {
+            panic!("the renewal's second blob is its OIDC blob");
+        };
+        let token = token.id_token.clone();
+
+        db.set_hset_fault(crate::db::FaultMode::ApplyThenErrorOnce);
+        cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("the failed write is reported");
+        assert_eq!(
+            google_anchors(&stored_actor(&asm, addr).await),
+            before,
+            "the failed renewal leaves the session anchors as they were"
+        );
+
+        let retry = vec![
+            make_fresh_ss_blob(&privkey, cn),
+            AuthBlob::Oidc(oidc_raw_blob(token)),
+        ];
+        cc.reauthorize_actor(asm.clone(), addr, retry, &addr, Some(ZODE_SESSION))
+            .await
+            .expect("the same token renews once the store recovers");
+    }
+
+    /// zl-zipline#322: a renewal whose actor write fails part-way and whose
+    /// rollback fails too leaves no session it cannot account for: the actor
+    /// is disconnected, as after a failed login rollback, and must
+    /// authenticate again.
+    #[tokio::test]
+    async fn test_failed_renewal_rollback_disconnects() {
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let cn = "zode-322y.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+
+        db.set_hset_fault(crate::db::FaultMode::ApplyThenError);
+        cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("the failed write is reported");
+        db.set_hset_fault(crate::db::FaultMode::None);
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&addr)
+                .await
+                .unwrap()
+                .is_none(),
+            "the actor whose renewal could not be rolled back is disconnected"
+        );
+    }
+
     /// #224 merge: the lock order is topology lock, then node commit lock. A
     /// renewal holding the node commit lock that must then disconnect (its CN
     /// was denylisted mid-renewal) releases the commit lock first, so it
@@ -11403,11 +11564,9 @@ pub(crate) mod tests {
             "the refresh commit must wait for the node commit lock"
         );
         drop(guard);
-        assert!(
-            task.await
-                .unwrap()
-                .expect("the commit completes once the lock is free")
-        );
+        task.await
+            .unwrap()
+            .expect("the commit completes once the lock is free");
     }
 
     /// The namespace-change decision table (vs.capnp "Re-Authorization").
@@ -11436,5 +11595,975 @@ pub(crate) mod tests {
                 "case ss={ss} oidc={oidc} device={dev} backed={backed} any_user={any_user} self={self_r}"
             );
         }
+    }
+
+    // ---- OIDC claims are authenticated claims on the actor (zl-zipline#322) ----
+    //
+    // An OIDC credential's claims reach an actor only through a committed
+    // authentication (connect, login, renewal), stamped in the same write with
+    // the provider revision the token was validated under. The OIDC trusted
+    // service cannot be queried, so an attribute refresh never asks it: it
+    // prunes the service's expired claims, and strips all of them from a copy
+    // whose stamp is behind the service's revision (a flush or a rebuilt
+    // store moved it).
+
+    /// Refresh the stored actor at `addr` as the reconciler does, and return it.
+    async fn refresh_stored(asm: &Arc<Assembly>, addr: IpAddr) -> Actor {
+        crate::actor_attributes::refresh_actors(asm, std::collections::HashSet::from([addr])).await;
+        stored_actor(asm, addr).await
+    }
+
+    /// The single value of `key` on `actor`, if it carries one.
+    fn single(actor: &Actor, key: &str) -> Option<String> {
+        actor
+            .get_attribute(key)
+            .and_then(|a| a.get_single_value().ok())
+            .map(str::to_string)
+    }
+
+    /// Whether `actor` carries any attribute the `google` provider vouched for,
+    /// including its `user.zpr.authority`.
+    fn has_google_claims(actor: &Actor) -> bool {
+        actor.attrs_iter().any(|a| a.get_source() == "google")
+    }
+
+    /// Renewal blobs for the fixture Zode, as [zode_renewal_blobs], whose
+    /// token asserts `email` instead of the login's email.
+    async fn zode_renewal_blobs_with_email(
+        asm: &Arc<Assembly>,
+        addr: IpAddr,
+        privkey: &PKey<Private>,
+        cn: &str,
+        email: &str,
+    ) -> Vec<AuthBlob> {
+        zode_renewal_blobs_with(asm, addr, privkey, cn, |claims| {
+            claims["email"] = json!(email);
+        })
+        .await
+    }
+
+    /// Connect a further OIDC-only adapter through `connect_via` whose token
+    /// carries `claims`, persist it, and return it.
+    async fn connect_oidc_adapter(
+        asm: &Arc<Assembly>,
+        cc: &ConnectionControl,
+        connect_via: IpAddr,
+        claims: serde_json::Value,
+        cn: &str,
+    ) -> Actor {
+        let req = make_connect_request(vec![oidc_blob(mint_signed(claims))], cn);
+        persist_connected_adapter(
+            asm,
+            cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+                .await
+                .expect("the OIDC connect must authorize"),
+            &connect_via,
+        )
+        .await
+    }
+
+    /// Behaviour 1a: a renewal refused after its token validated (here: the
+    /// policy re-run cannot reach a trusted service) changes nothing on the
+    /// stored actor, also after an attribute refresh: the renewal token's
+    /// claims never reach it.
+    #[tokio::test]
+    async fn test_refused_renewal_leaves_stored_oidc_claims_after_refresh() {
+        let cn = "zode-322a.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let down = crate::test_helpers::MutableTrustedService {
+            attrs: std::sync::Mutex::new(Vec::new()),
+            fail: std::sync::atomic::AtomicBool::new(true),
+            revision: std::sync::atomic::AtomicU64::new(1),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        };
+        asm.policy_mgr.add_trusted_service_for_tests(Arc::new(down));
+
+        let blobs =
+            zode_renewal_blobs_with_email(&asm, addr, &privkey, cn, "other@example.com").await;
+        cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("the policy re-run fails, so the renewal is refused");
+
+        let refreshed = refresh_stored(&asm, addr).await;
+        assert_eq!(
+            single(&refreshed, "user.email").as_deref(),
+            Some("jane@example.com"),
+            "the refused renewal's claims must not reach the actor"
+        );
+    }
+
+    /// Behaviour 1b: a renewal refused at its commit because the actor changed
+    /// meanwhile changes nothing on the stored actor, also after an attribute
+    /// refresh.
+    #[tokio::test]
+    async fn test_renewal_refused_on_changed_actor_leaves_stored_oidc_claims() {
+        let cn = "zode-322b.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs =
+            zode_renewal_blobs_with_email(&asm, addr, &privkey, cn, "other@example.com").await;
+        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+
+        let mut changed = stored_actor(&asm, addr).await;
+        changed
+            .add_attribute(
+                AttributeSource::new("hr")
+                    .builder("device.clearance")
+                    .expires_in(Duration::from_secs(600))
+                    .value("secret"),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&changed, &Default::default())
+            .await
+            .unwrap();
+        resume.notify_one();
+        completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect_err("the actor changed, so the renewal is refused");
+
+        let refreshed = refresh_stored(&asm, addr).await;
+        assert_eq!(
+            single(&refreshed, "user.email").as_deref(),
+            Some("jane@example.com"),
+            "the refused renewal's claims must not reach the actor"
+        );
+    }
+
+    /// Behaviour 2: two actors authenticated as the same subject with
+    /// different claims each keep their own claims across a refresh.
+    #[tokio::test]
+    async fn test_same_subject_sessions_keep_their_own_oidc_claims() {
+        let (asm, cc, first, connect_via, _iat1) = reauth_fixture(120).await;
+        let mut claims = oidc_base_claims();
+        claims["email"] = json!("jane.doe@example.com");
+        let second = connect_oidc_adapter(&asm, &cc, connect_via, claims, "other.cn").await;
+        let (first, second) = (
+            *first.get_zpr_addr().unwrap(),
+            *second.get_zpr_addr().unwrap(),
+        );
+
+        let first = refresh_stored(&asm, first).await;
+        let second = refresh_stored(&asm, second).await;
+        assert_eq!(
+            single(&first, "user.email").as_deref(),
+            Some("jane@example.com")
+        );
+        assert_eq!(
+            single(&second, "user.email").as_deref(),
+            Some("jane.doe@example.com")
+        );
+    }
+
+    /// Behaviour 3: a flush of the OIDC service (`DELETE .../cache`, or a
+    /// `/changed` naming no identity) strips a live actor's OIDC claims,
+    /// `user.zpr.authority` included, at its next refresh, and the revocation
+    /// obligation the flush records revokes the visa the login allowed.
+    #[tokio::test]
+    async fn test_oidc_flush_strips_claims_and_revokes() {
+        let cn = "zode-322c.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let id = create_zode_files_visa(&asm, addr).await;
+        crate::event_mgr::reconcile_obligations(&asm).await;
+
+        // What the admin flush does.
+        let obligation = asm
+            .revocations
+            .begin(Obligation::attributes(Vec::new()))
+            .await
+            .unwrap();
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        drop(obligation);
+        crate::event_mgr::reconcile_obligations(&asm).await;
+
+        let stored = stored_actor(&asm, addr).await;
+        assert!(
+            !has_google_claims(&stored),
+            "the flush strips every OIDC claim"
+        );
+        assert!(stored.get_attribute(key::USER_AUTHORITY).is_none());
+        assert_eq!(
+            asm.visa_mgr
+                .get_pending_revoke_visa_ids_for_node(&addr)
+                .await
+                .unwrap(),
+            vec![id],
+            "the visa the login allowed is revoked"
+        );
+    }
+
+    /// Behaviour 4: a policy install that changes the OIDC service's
+    /// declaration (a new store) strips a live actor's OIDC claims at its
+    /// next refresh, and its pass revokes the visa the login allowed.
+    #[tokio::test]
+    async fn test_oidc_declaration_change_strips_claims_and_revokes() {
+        let cn = "zode-322d.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let id = create_zode_files_visa(&asm, addr).await;
+        crate::event_mgr::reconcile_obligations(&asm).await;
+
+        let pubkey_der = privkey.public_key_to_der().unwrap();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_zode_oidc_policy_with_join(
+                cn,
+                &pubkey_der,
+                None,
+                OIDC_LIFETIME_SECS + 1,
+            ))
+            .await
+            .expect("a policy changing the OIDC declaration installs");
+        crate::event_mgr::reconcile_obligations(&asm).await;
+
+        let stored = stored_actor(&asm, addr).await;
+        assert!(
+            !has_google_claims(&stored),
+            "the new store strips every OIDC claim"
+        );
+        assert_eq!(
+            asm.visa_mgr
+                .get_pending_revoke_visa_ids_for_node(&addr)
+                .await
+                .unwrap(),
+            vec![id],
+            "the visa the login allowed is revoked"
+        );
+    }
+
+    /// Behaviour 5a: a fresh connect and a fresh login keep their OIDC claims
+    /// through their first refresh.
+    #[tokio::test]
+    async fn test_fresh_oidc_authentication_survives_first_refresh() {
+        let (asm, _cc, actor, _via, _iat1) = reauth_fixture(120).await;
+        let adapter = refresh_stored(&asm, *actor.get_zpr_addr().unwrap()).await;
+        assert_eq!(
+            single(&adapter, "user.email").as_deref(),
+            Some("jane@example.com")
+        );
+        assert!(adapter.get_attribute(key::USER_AUTHORITY).is_some());
+
+        let cn = "zode-322e.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let node = refresh_stored(&asm, addr).await;
+        assert_eq!(
+            single(&node, "user.email").as_deref(),
+            Some("jane@example.com")
+        );
+        assert!(node.get_attribute(key::USER_AUTHORITY).is_some());
+    }
+
+    /// Behaviour 5b: a flush of the OIDC service landing after a login's token
+    /// was validated and before the login commits leaves the committed login
+    /// stale, so its first refresh strips it (fail closed): what the flush
+    /// withdrew is never kept.
+    #[tokio::test]
+    async fn test_flush_before_login_commit_strips_the_login() {
+        let cn = "zode-322f.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        let nonce = mint_zode_nonce(&cc, addr);
+        let blobs = zode_login_blobs(&privkey, cn, &nonce, oidc_base_claims());
+        let (login, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        resume.notify_one();
+        let login = completes_promptly(login)
+            .await
+            .unwrap()
+            .expect("the login commits");
+        assert!(has_google_claims(&login));
+
+        let refreshed = refresh_stored(&asm, addr).await;
+        assert!(
+            !has_google_claims(&refreshed),
+            "a login committed across a flush must be stripped"
+        );
+    }
+
+    /// Behaviour 6: OIDC claims within [config::ATTRIBUTE_REFRESH_AHEAD] of
+    /// expiry are not pruned early (the service cannot be asked for fresher
+    /// ones; the node renews), while expired ones are pruned.
+    #[tokio::test]
+    async fn test_oidc_claims_pruned_only_once_expired() {
+        // A token minted 30 s before its lifetime runs out: its claims expire
+        // inside the refresh-ahead window.
+        let (asm, _cc, actor, _via, _iat1) = reauth_fixture(OIDC_LIFETIME_SECS as u64 - 30).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        let due = refresh_stored(&asm, addr).await;
+        assert_eq!(
+            single(&due, "user.email").as_deref(),
+            Some("jane@example.com"),
+            "claims due for refresh but unexpired are kept"
+        );
+        assert!(due.get_attribute(key::USER_AUTHORITY).is_some());
+
+        // Age the stored claims past their expiry.
+        let mut expired = due.clone();
+        let past = SystemTime::now() - Duration::from_secs(1);
+        let google: Vec<Attribute> = due
+            .attrs_iter()
+            .filter(|a| a.get_source() == "google")
+            .cloned()
+            .collect();
+        for attr in google {
+            let aged = AttributeSource::new("google")
+                .builder(attr.get_key())
+                .expires(past)
+                .values(attr.get_value().to_vec());
+            expired.add_attribute(aged).unwrap();
+        }
+        asm.actor_mgr
+            .update_actor(&expired, &Default::default())
+            .await
+            .unwrap();
+        let refreshed = refresh_stored(&asm, addr).await;
+        assert!(
+            !has_google_claims(&refreshed),
+            "expired OIDC claims are pruned"
+        );
+    }
+
+    /// The connect request of a node at `pinned`: a device blob and an OIDC
+    /// blob carrying `claims`.
+    pub(crate) fn pinned_node_connect_request(
+        privkey: &PKey<Private>,
+        cn: &str,
+        pinned: &str,
+        claims: serde_json::Value,
+    ) -> ConnectRequest {
+        let mut req = make_connect_request(
+            vec![
+                make_fresh_ss_blob(privkey, cn),
+                oidc_blob(mint_signed(claims)),
+            ],
+            cn,
+        );
+        req.claims.push(claim(key::ZPR_ADDR, pinned));
+        req
+    }
+
+    /// Connect a node through `authenticate_adapter_or_node` at `pinned` via
+    /// `connect_via` ([pinned_node_connect_request]) and return the
+    /// authenticated actor (not persisted).
+    async fn connect_pinned_node(
+        asm: &Arc<Assembly>,
+        cc: &ConnectionControl,
+        privkey: &PKey<Private>,
+        cn: &str,
+        pinned: &str,
+        connect_via: IpAddr,
+        claims: serde_json::Value,
+    ) -> Result<Actor, ServiceError> {
+        let req = pinned_node_connect_request(privkey, cn, pinned, claims);
+        cc.authenticate_adapter_or_node(asm.clone(), req, &connect_via)
+            .await
+    }
+
+    /// Fixture: a Zode whose join policy pins its address to `pinned`,
+    /// linked to the node `connect_via` and connected with an OIDC login
+    /// through it, persisted as a new node, its session anchors recorded. Returns the key and the node's
+    /// address.
+    pub(crate) async fn pinned_oidc_node_fixture(
+        cn: &str,
+        pinned: &str,
+        connect_via: IpAddr,
+    ) -> (Arc<Assembly>, ConnectionControl, PKey<Private>, IpAddr) {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let (privkey, pubkey_der) = gen_rsa_test_keypair();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_zode_oidc_policy_full(
+                cn,
+                &pubkey_der,
+                None,
+                OIDC_LIFETIME_SECS,
+                Some((pinned, connect_via)),
+            ))
+            .await
+            .expect("the pinned zode policy installs");
+        let cc = make_cc("test-vs");
+        let mut claims = oidc_base_claims();
+        claims["iat"] = json!(unix_now() - 120);
+        let node = persist_new_node(
+            &asm,
+            connect_pinned_node(&asm, &cc, &privkey, cn, pinned, connect_via, claims)
+                .await
+                .expect("the node connects at its pinned address"),
+        )
+        .await;
+        let addr = *node.get_zpr_addr().unwrap();
+        assert_eq!(addr, pinned.parse::<IpAddr>().unwrap());
+        (asm, cc, privkey, addr)
+    }
+
+    /// The `google` provider's current revision.
+    fn google_revision(asm: &Arc<Assembly>) -> u64 {
+        use crate::trusted_services::TrustedServiceInterface;
+        asm.policy_mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap()
+            .current_revision()
+    }
+
+    /// The `google` claims stamp `actor` carries, if any.
+    fn google_stamp(actor: &Actor) -> Option<String> {
+        single(actor, &crate::trusted_services::claims_stamp_key("google"))
+    }
+
+    /// `committed` carries `google` claims stamped with `revision`, the
+    /// revision before a flush; the next refresh of the actor at `addr`
+    /// strips every one of them.
+    async fn assert_old_stamp_stripped(
+        asm: &Arc<Assembly>,
+        addr: IpAddr,
+        committed: &Actor,
+        revision: u64,
+    ) {
+        assert!(
+            has_google_claims(committed),
+            "the request commits its claims"
+        );
+        assert_eq!(
+            google_stamp(committed),
+            Some(revision.to_string()),
+            "the claims carry the revision they were validated under"
+        );
+        assert!(
+            !has_google_claims(&refresh_stored(asm, addr).await),
+            "claims validated before the flush are stripped"
+        );
+    }
+
+    /// Behaviour 9: a visa request's refresh of an actor copy read before the
+    /// actor's claims were withdrawn and committed anew judges the copy by
+    /// its own stamp. Here the copy predates a flush, after which the Zode's
+    /// claims were stripped and it logged in again: the copy is evaluated
+    /// without its claims, and the newer login is kept.
+    #[tokio::test]
+    async fn test_refresh_of_copy_older_than_a_login_drops_its_claims() {
+        let cn = "zode-322i.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let mut copy = stored_actor(&asm, addr).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        assert!(!has_google_claims(&refresh_stored(&asm, addr).await));
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+
+        let _ = crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut copy,
+            crate::actor_attributes::DuringRenewal::GiveWay,
+        )
+        .await;
+        assert!(
+            !has_google_claims(&copy),
+            "the old copy must be evaluated without its claims"
+        );
+        assert!(
+            has_google_claims(&stored_actor(&asm, addr).await),
+            "the newer login is kept"
+        );
+    }
+
+    /// Behaviour 10 (connect): a flush between a connect's token validation
+    /// and its commit leaves the committed claims stamped with the old
+    /// revision, so they are stripped at the next refresh.
+    #[tokio::test]
+    async fn test_flush_during_connect_preparation_strips_the_connect() {
+        use crate::visareq_worker::race_gate;
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        install_oidc_policy(&asm, make_test_oidc_config()).await;
+        let cc = Arc::new(make_cc("test-vs"));
+        let via: IpAddr = "fd5a:5052::3210".parse().unwrap();
+        let before = google_revision(&asm);
+        let (parked, resume) = race_gate::arm(via, race_gate::Point::BeforeConnectAuthorization);
+        let connect = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let req =
+                make_connect_request(vec![oidc_blob(mint_signed(oidc_base_claims()))], "c.cn");
+            async move { cc.authenticate_adapter_or_node(asm, req, &via).await }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&via);
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        resume.notify_one();
+        let authenticated = completes_promptly(connect)
+            .await
+            .unwrap()
+            .expect("the connect authorizes");
+        let actor = persist_connected_adapter(&asm, authenticated, &via).await;
+        assert_old_stamp_stripped(&asm, *actor.get_zpr_addr().unwrap(), &actor, before).await;
+    }
+
+    /// Behaviour 10 (login): as for a connect, a login committed across a
+    /// flush carries the old revision in its stamp and is stripped.
+    #[tokio::test]
+    async fn test_flush_during_login_preparation_strips_the_login() {
+        let cn = "zode-322g.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        let before = google_revision(&asm);
+        let nonce = mint_zode_nonce(&cc, addr);
+        let blobs = zode_login_blobs(&privkey, cn, &nonce, oidc_base_claims());
+        let (login, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        resume.notify_one();
+        let login = completes_promptly(login)
+            .await
+            .unwrap()
+            .expect("the login commits");
+        assert_old_stamp_stripped(&asm, addr, &login, before).await;
+    }
+
+    /// Behaviour 10 (renewal): as for a connect, a renewal committed across a
+    /// flush carries the old revision in its stamp and is stripped.
+    #[tokio::test]
+    async fn test_flush_during_renewal_preparation_strips_the_renewal() {
+        let cn = "zode-322h.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let before = google_revision(&asm);
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        resume.notify_one();
+        let renewed = completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect("the renewal commits");
+        assert_old_stamp_stripped(&asm, addr, &renewed, before).await;
+    }
+
+    /// Behaviour 13: a node connecting at an address another actor left,
+    /// with a token validated before a flush, carries the old revision in its
+    /// stamp and is stripped: nothing kept for the address decides it.
+    #[tokio::test]
+    async fn test_reconnect_at_reused_address_across_flush_is_stripped() {
+        use crate::visareq_worker::race_gate;
+        let cn = "zode-322m.zpr";
+        let via: IpAddr = "fd5a:5052::3213".parse().unwrap();
+        let pinned = "fd5a:5052:90de::3213";
+        let (asm, cc, privkey, addr) = pinned_oidc_node_fixture(cn, pinned, via).await;
+        let cc = Arc::new(cc);
+        let before = google_revision(&asm);
+        let (parked, resume) = race_gate::arm(via, race_gate::Point::BeforeConnectAuthorization);
+        let reconnect = tokio::spawn({
+            let (asm, cc, privkey) = (asm.clone(), cc.clone(), privkey.clone());
+            async move {
+                connect_pinned_node(&asm, &cc, &privkey, cn, pinned, via, oidc_base_claims()).await
+            }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&via);
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        cc.disconnect(asm.clone(), addr, vsapi::DisconnectReason::Admin)
+            .await
+            .expect("the node at the address leaves");
+        resume.notify_one();
+        let node = persist_new_node(
+            &asm,
+            completes_promptly(reconnect)
+                .await
+                .unwrap()
+                .expect("the reconnect authenticates"),
+        )
+        .await;
+        assert_eq!(node.get_zpr_addr(), Some(&addr), "the address is reused");
+        assert_old_stamp_stripped(&asm, addr, &node, before).await;
+    }
+
+    /// Behaviour 16: a docked actor's renewal commits only over the actor it
+    /// read. A refresh that strips the actor's claims while the renewal
+    /// prepares wins: the renewal is refused and never writes its claims back.
+    #[tokio::test]
+    async fn test_docked_renewal_refused_after_concurrent_refresh_write() {
+        use crate::visareq_worker::race_gate;
+        let (asm, cc, actor, connect_via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        let cc = Arc::new(cc);
+        let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthEnrichment);
+        let renewal = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let blobs = vec![AuthBlob::Oidc(oidc_raw_blob(mint_signed(renewal_claims(
+                unix_now(),
+                iat1,
+            ))))];
+            async move {
+                cc.reauthorize_actor(asm, addr, blobs, &connect_via, None)
+                    .await
+            }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&addr);
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        let stripped = refresh_stored(&asm, addr).await;
+        assert!(!has_google_claims(&stripped), "the refresh strips");
+
+        resume.notify_one();
+        completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect_err("a renewal over a changed actor is refused");
+        assert_eq!(
+            stored_actor(&asm, addr).await,
+            stripped,
+            "the refused renewal writes nothing"
+        );
+    }
+
+    /// Behaviour 18: an actor whose OIDC claims were stripped holds no
+    /// `user.zpr.authority`, so it cannot renew them: a docked adapter's
+    /// renewal is refused, and a Zode's renewal too, until it logs in again.
+    #[tokio::test]
+    async fn test_stripped_actor_cannot_renew_until_it_logs_in() {
+        let (asm, cc, actor, connect_via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        let stripped = refresh_stored(&asm, addr).await;
+        assert!(stripped.get_attribute(key::USER_AUTHORITY).is_none());
+        let blobs = vec![AuthBlob::Oidc(oidc_raw_blob(mint_signed(renewal_claims(
+            unix_now(),
+            iat1,
+        ))))];
+        cc.reauthorize_actor(asm.clone(), addr, blobs, &connect_via, None)
+            .await
+            .expect_err("a stripped adapter cannot renew");
+
+        let cn = "zode-322n.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        assert!(!has_google_claims(&refresh_stored(&asm, addr).await));
+        let renewal = vec![
+            make_fresh_ss_blob(&privkey, cn),
+            AuthBlob::Oidc(oidc_raw_blob(mint_signed(renewal_claims(
+                unix_now(),
+                unix_now() - 60,
+            )))),
+        ];
+        cc.reauthorize_actor(asm.clone(), addr, renewal, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("a stripped Zode cannot renew");
+        let login = zode_login(&asm, &cc, addr, &privkey, cn).await;
+        assert!(has_google_claims(&login), "it logs in again");
+    }
+
+    /// The renewal blob of the fixture adapter of [reauth_fixture]: a token of
+    /// the same login (`auth_time` = the connect's `iat`) minted now.
+    fn adapter_renewal(iat1: u64) -> Vec<AuthBlob> {
+        vec![AuthBlob::Oidc(oidc_raw_blob(mint_signed(renewal_claims(
+            unix_now(),
+            iat1,
+        ))))]
+    }
+
+    /// Whether `actor` carries a `google` session anchor.
+    fn has_google_anchors(actor: &Actor) -> bool {
+        actor
+            .get_attribute(&crate::trusted_services::session_auth_time_key("google"))
+            .is_some()
+            || actor
+                .get_attribute(&crate::trusted_services::session_iat_key("google"))
+                .is_some()
+    }
+
+    /// Rewrite the actor stored at `addr` with `edit` applied.
+    async fn edit_stored(asm: &Arc<Assembly>, addr: IpAddr, edit: impl FnOnce(&mut Actor)) {
+        let mut actor = stored_actor(asm, addr).await;
+        edit(&mut actor);
+        asm.actor_mgr
+            .update_actor(&actor, &Default::default())
+            .await
+            .unwrap();
+    }
+
+    /// Behaviour 19 (connect): an adapter whose token was validated before a
+    /// flush and whose connect committed after it carries the old stamp: its
+    /// session cannot renew, and the refresh strips its claims.
+    #[tokio::test]
+    async fn test_connect_committed_across_flush_cannot_renew() {
+        use crate::visareq_worker::race_gate;
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        install_oidc_policy(&asm, make_test_oidc_config()).await;
+        let cc = Arc::new(make_cc("test-vs"));
+        let via: IpAddr = "fd5a:5052::3219".parse().unwrap();
+        let iat1 = unix_now() - 120;
+        let (parked, resume) = race_gate::arm(via, race_gate::Point::BeforeConnectAuthorization);
+        let connect = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let mut claims = oidc_base_claims();
+            claims["iat"] = json!(iat1);
+            let req = make_connect_request(vec![oidc_blob(mint_signed(claims))], "c19.cn");
+            async move { cc.authenticate_adapter_or_node(asm, req, &via).await }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&via);
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        resume.notify_one();
+        let authenticated = completes_promptly(connect)
+            .await
+            .unwrap()
+            .expect("the connect authorizes");
+        let actor = persist_connected_adapter(&asm, authenticated, &via).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+
+        cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
+            .await
+            .expect_err("a session established before the flush cannot renew");
+        assert!(
+            !has_google_claims(&refresh_stored(&asm, addr).await),
+            "the refresh strips it"
+        );
+    }
+
+    /// Behaviour 19 (login): a Zode's login validated before a flush and
+    /// committed after it cannot renew, and the refresh strips it.
+    #[tokio::test]
+    async fn test_login_committed_across_flush_cannot_renew() {
+        let cn = "zode-322s.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        let nonce = mint_zode_nonce(&cc, addr);
+        let blobs = zode_login_blobs(&privkey, cn, &nonce, oidc_base_claims());
+        let (login, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        resume.notify_one();
+        completes_promptly(login)
+            .await
+            .unwrap()
+            .expect("the login commits");
+
+        let renewal = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        cc.reauthorize_actor(asm.clone(), addr, renewal, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("a login established before the flush cannot renew");
+        assert!(
+            !has_google_claims(&refresh_stored(&asm, addr).await),
+            "the refresh strips it"
+        );
+    }
+
+    /// Behaviour 20: a renewal prepared before a flush and committed after it
+    /// carries the old stamp, so the next renewal is refused.
+    #[tokio::test]
+    async fn test_renewal_committed_across_flush_cannot_renew_again() {
+        let cn = "zode-322t.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        asm.ts_mgr.flush_one("google").await.unwrap();
+        resume.notify_one();
+        completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect("the renewal commits");
+
+        let again = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        cc.reauthorize_actor(asm.clone(), addr, again, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("a renewal established before the flush cannot renew");
+    }
+
+    /// Behaviour 21: a logout landing while a renewal prepares wins. The
+    /// renewal is refused, the session anchors go with the logout's write, and
+    /// the session cannot renew afterwards.
+    #[tokio::test]
+    async fn test_logout_racing_a_renewal_leaves_no_anchors() {
+        let cn = "zode-322u.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let cc = Arc::new(cc);
+        let login = zode_login(&asm, &cc, addr, &privkey, cn).await;
+        assert!(has_google_anchors(&login), "the login carries its anchors");
+        let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
+        let AuthBlob::Oidc(token) = &blobs[1] else {
+            panic!("the renewal's second blob is its OIDC blob");
+        };
+        let token = token.id_token.clone();
+        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
+        let logout = completes_promptly(zode_logout(&asm, &cc, addr, &privkey, cn)).await;
+        assert!(!has_google_claims(&logout) && !has_google_anchors(&logout));
+        resume.notify_one();
+        completes_promptly(renewal)
+            .await
+            .unwrap()
+            .expect_err("the renewal over the logout is refused");
+        let stored = stored_actor(&asm, addr).await;
+        assert!(
+            !has_google_claims(&stored) && !has_google_anchors(&stored),
+            "the anchors never outlive the logout"
+        );
+        let retry = vec![
+            make_fresh_ss_blob(&privkey, cn),
+            AuthBlob::Oidc(oidc_raw_blob(token)),
+        ];
+        cc.reauthorize_actor(asm.clone(), addr, retry, &addr, Some(ZODE_SESSION))
+            .await
+            .expect_err("a logged-out session cannot renew");
+    }
+
+    /// Behaviour 22: an actor persisted under another revision seed (before a
+    /// restart) carries a stamp the provider never handed out since, so its
+    /// session cannot renew.
+    #[tokio::test]
+    async fn test_renewal_over_actor_from_another_seed_is_refused() {
+        let (asm, cc, actor, via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        let other_seed = (google_revision(&asm) ^ (1 << 40)).to_string();
+        edit_stored(&asm, addr, |a| {
+            let stamp = a
+                .get_attribute(&crate::trusted_services::claims_stamp_key("google"))
+                .cloned()
+                .expect("the connect stamps its claims");
+            a.add_attribute(
+                AttributeSource::new("google")
+                    .builder(stamp.get_key())
+                    .expires(stamp.get_expires())
+                    .value(other_seed),
+            )
+            .unwrap();
+        })
+        .await;
+        cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
+            .await
+            .expect_err("a stamp from another seed cannot renew");
+    }
+
+    /// Behaviour 23: two concurrent renewals with the same token: exactly one
+    /// commits; the other finds its actor changed and is refused.
+    #[tokio::test]
+    async fn test_concurrent_renewals_with_one_token_commit_once() {
+        use crate::visareq_worker::race_gate;
+        let (asm, cc, actor, via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        let cc = Arc::new(cc);
+        let token = mint_signed(renewal_claims(unix_now(), iat1));
+        let blobs = || vec![AuthBlob::Oidc(oidc_raw_blob(token.clone()))];
+        let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthEnrichment);
+        let first = tokio::spawn({
+            let (asm, cc, blobs) = (asm.clone(), cc.clone(), blobs());
+            async move { cc.reauthorize_actor(asm, addr, blobs, &via, None).await }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&addr);
+        let second = cc
+            .reauthorize_actor(asm.clone(), addr, blobs(), &via, None)
+            .await;
+        resume.notify_one();
+        let first = completes_promptly(first).await.unwrap();
+        assert_eq!(
+            [first.is_ok(), second.is_ok()]
+                .iter()
+                .filter(|ok| **ok)
+                .count(),
+            1,
+            "exactly one renewal commits"
+        );
+    }
+
+    /// Behaviour 24: a renewal needs the session anchors on the actor, from
+    /// the renewing provider and unexpired: an actor without them, with them
+    /// sourced from another service, or with them expired, cannot renew.
+    #[tokio::test]
+    async fn test_renewal_needs_live_anchors_from_the_provider() {
+        use crate::trusted_services::{session_auth_time_key, session_iat_key};
+        /// Replace both anchors of the stored actor at `addr` with ones from
+        /// `source` expiring at `expires`, of the session of [reauth_fixture].
+        async fn set_anchors(
+            asm: &Arc<Assembly>,
+            addr: IpAddr,
+            iat1: u64,
+            source: &str,
+            expires: SystemTime,
+        ) {
+            edit_stored(asm, addr, |a| {
+                for key in [session_auth_time_key("google"), session_iat_key("google")] {
+                    a.add_attribute(
+                        AttributeSource::new(source)
+                            .builder(key)
+                            .expires(expires)
+                            .value(iat1.to_string()),
+                    )
+                    .unwrap();
+                }
+            })
+            .await;
+        }
+        let later = SystemTime::now() + Duration::from_secs(600);
+        let past = SystemTime::now() - Duration::from_secs(1);
+
+        let (asm, cc, actor, via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        edit_stored(&asm, addr, |a| {
+            a.remove_attribute(&session_auth_time_key("google"));
+            a.remove_attribute(&session_iat_key("google"));
+        })
+        .await;
+        cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
+            .await
+            .expect_err("no anchors: refused");
+
+        let (asm, cc, actor, via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        set_anchors(&asm, addr, iat1, "files", later).await;
+        cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
+            .await
+            .expect_err("anchors from another source: refused");
+
+        let (asm, cc, actor, via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        set_anchors(&asm, addr, iat1, "google", past).await;
+        cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
+            .await
+            .expect_err("expired anchors: refused");
+    }
+
+    /// zl-zipline#322 (local Codex review): the renewal is bound to the
+    /// subject recorded in the session anchors, not to the mapped subject
+    /// attribute, which enrichment from a queryable source may replace with the
+    /// same value under its own source: such an actor still renews.
+    #[tokio::test]
+    async fn test_renewal_binds_to_the_session_subject_anchor() {
+        let (asm, cc, actor, via, iat1) = reauth_fixture(120).await;
+        let addr = *actor.get_zpr_addr().unwrap();
+        edit_stored(&asm, addr, |a| {
+            let sub = a.get_attribute("user.oidc-subject").cloned().unwrap();
+            a.add_attribute(
+                AttributeSource::new("files")
+                    .builder(sub.get_key())
+                    .expires(sub.get_expires())
+                    .values(sub.get_value().to_vec()),
+            )
+            .unwrap();
+        })
+        .await;
+        cc.reauthorize_actor(asm.clone(), addr, adapter_renewal(iat1), &via, None)
+            .await
+            .expect("the session's subject anchor binds the renewal");
+    }
+
+    /// Behaviour 25: the session anchors are attributes of the provider, not
+    /// of the visa service, so a logout removes them with the user namespace.
+    #[tokio::test]
+    async fn test_logout_removes_the_session_anchors() {
+        let cn = "zode-322v.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let login = zode_login(&asm, &cc, addr, &privkey, cn).await;
+        assert!(has_google_anchors(&login), "the login carries its anchors");
+        assert!(
+            login
+                .attrs_iter()
+                .filter(|a| a.get_key().starts_with("zpr.session_"))
+                .all(|a| !survives_logout(a)),
+            "the anchors do not survive a logout"
+        );
+        let logout = zode_logout(&asm, &cc, addr, &privkey, cn).await;
+        assert!(!has_google_anchors(&logout), "the logout drops the anchors");
     }
 }

@@ -848,6 +848,9 @@ pub(crate) mod race_gate {
         /// `VisaMgr::visas_for_node_by_ids`, after a copy passed the fetch check and
         /// before it is built.
         AfterFetchCheck,
+        /// `authenticate_adapter_or_node`, after the auth blobs validated and
+        /// before the policy run, keyed by the connecting node's address.
+        BeforeConnectAuthorization,
         /// `reauthorize_actor`, right before it validates an OIDC blob, which
         /// runs without the node commit lock (zl-zipline#247).
         BeforeReauthValidation,

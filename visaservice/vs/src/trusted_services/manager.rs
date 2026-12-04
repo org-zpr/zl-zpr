@@ -18,15 +18,21 @@ use super::TrustedServiceInterface;
 pub struct TrustedServicesMgr {
     services: ArcSwap<Vec<Arc<dyn TrustedServiceInterface>>>,
     /// The OIDC subset of `services`, kept typed so the connect path (C5) can
-    /// reach provider-specific state (`params`, `keys`, `admit`) that the
+    /// reach provider-specific state (`params`, `keys`, `map_claims`) that the
     /// `dyn` interface deliberately does not expose. Every store in here is
     /// also in `services`; both lists are replaced together on policy install.
     oidc_services: ArcSwap<Vec<Arc<OidcTrustedService>>>,
-    /// Per actor (keyed by ZPR address) and source, the revision from which attributes
+    /// Per actor (keyed by ZPR address) and queryable source
+    /// ([TrustedServiceInterface::lookup]), the revision from which attributes
     /// were last refreshed plus its invalidation generation ([RevisionRecord]). ZPR
     /// addresses are recycled from a pool, so entries MUST be
     /// purged on disconnect ([TrustedServicesMgr::forget_actor_revisions]) before the
     /// address can be reassigned.
+    ///
+    /// A source whose attributes arrive with a credential has no records here:
+    /// an actor copy carries the revision its claims were validated under
+    /// itself, in a claims stamp ([super::claims_stamp_key]), written in the
+    /// same actor write as the claims ([Self::credential_sources]).
     actor_revisions: DashMap<IpAddr, HashMap<String, RevisionRecord>>,
 }
 
@@ -56,8 +62,8 @@ impl TrustedServicesMgr {
         }
     }
 
-    /// Return sources whose current revision differs from the record for the actor at
-    /// `zpr_addr`. A source with no record at all is stale: the actor has never been
+    /// Return the queryable sources whose current revision differs from the record for
+    /// the actor at `zpr_addr`. A source with no record at all is stale: the actor has never been
     /// refreshed from it (or the last attempt failed), so it must be consulted even
     /// when the actor holds no attribute from it -- otherwise a source that vended
     /// nothing on the first lookup would be skipped forever, including after a flush
@@ -67,6 +73,7 @@ impl TrustedServicesMgr {
         let recorded = self.actor_revisions.get(zpr_addr);
         services
             .iter()
+            .filter(|service| service.lookup().is_some())
             .filter_map(|service| {
                 let source_id = service.get_source_id();
                 let recorded_revision = recorded
@@ -135,7 +142,7 @@ impl TrustedServicesMgr {
 
     /// Invalidate every recorded source revision of the actor at `zpr_addr`
     /// without resetting its invalidation generation (#63 review): each current
-    /// source's record has its revision cleared (stale) and its generation
+    /// queryable source's record has its revision cleared (stale) and its generation
     /// bumped, created when absent. A refresh pass already in flight captured
     /// the old generation, so its commit ([Self::record_revision_at_generation])
     /// is refused and cannot mark data read before this point as current.
@@ -149,7 +156,7 @@ impl TrustedServicesMgr {
             record.revision = None;
             record.generation += 1;
         }
-        for service in services.iter() {
+        for service in services.iter().filter(|service| service.lookup().is_some()) {
             revisions
                 .entry(service.get_source_id().to_string())
                 .or_insert(RevisionRecord {
@@ -213,10 +220,13 @@ impl TrustedServicesMgr {
             .cloned()
     }
 
-    /// Query every given trusted service concurrently for an actor's attributes.
+    /// Query every given trusted service that can be queried
+    /// ([TrustedServiceInterface::lookup]) concurrently for an actor's attributes.
+    /// A source whose attributes arrive with a credential is not asked and has no
+    /// entry in the result.
     ///
     /// `identities` is the actor's lookup-identity (key, value) set; see
-    /// [TrustedServiceInterface::get_attributes_for_actor]. Takes an explicit
+    /// [super::AttributeLookup::get_attributes_for_actor]. Takes an explicit
     /// store list — the connect path passes the stores captured in a
     /// [crate::policy_mgr::PolicySnapshot] rather than this manager's live
     /// list, pinning the whole authentication to one policy revision
@@ -229,22 +239,24 @@ impl TrustedServicesMgr {
         services: &[Arc<dyn TrustedServiceInterface>],
         identities: &[(String, String)],
     ) -> Vec<(String, Result<Vec<Attribute>, ServiceError>)> {
-        let futures = services.iter().map(|service| {
-            let service = service.clone();
-            async move {
+        let futures = services.iter().filter_map(|service| {
+            let lookup = service.lookup()?;
+            Some(async move {
                 (
                     service.get_source_id().to_string(),
-                    service.get_attributes_for_actor(identities).await,
+                    lookup.get_attributes_for_actor(identities).await,
                 )
-            }
+            })
         });
         join_all(futures).await
     }
 
-    /// Query one named trusted service for an actor's attributes.
+    /// Query one named trusted service for an actor's attributes. A source that
+    /// cannot be queried ([TrustedServiceInterface::lookup] is `None`) is not
+    /// asked: the result is empty.
     ///
     /// `identities` is the actor's lookup-identity (key, value) set; see
-    /// [TrustedServiceInterface::get_attributes_for_actor].
+    /// [super::AttributeLookup::get_attributes_for_actor].
     pub async fn get_attributes_from_source_for_actor(
         &self,
         source_ident: &str,
@@ -256,7 +268,10 @@ impl TrustedServicesMgr {
             .find(|service| service.get_source_id() == source_ident)
         {
             let service = service.clone();
-            return vec![service.get_attributes_for_actor(identities).await];
+            return match service.lookup() {
+                Some(lookup) => vec![lookup.get_attributes_for_actor(identities).await],
+                None => Vec::new(),
+            };
         }
 
         vec![Err(ServiceError::TrustedServiceNotFound(
@@ -285,6 +300,36 @@ impl TrustedServicesMgr {
             .any(|service| service.get_source_id() == source_ident)
     }
 
+    /// The configured sources whose attributes arrive with a credential
+    /// ([TrustedServiceInterface::lookup] is `None`), each with its current
+    /// revision. An actor's claims from such a source are current only while
+    /// its claims stamp ([super::claims_stamp_key]) holds that revision.
+    pub fn credential_sources(&self) -> Vec<(String, u64)> {
+        self.services
+            .load()
+            .iter()
+            .filter(|service| service.lookup().is_none())
+            .map(|service| {
+                (
+                    service.get_source_id().to_string(),
+                    service.current_revision(),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether the configured trusted service with this source id can be
+    /// queried ([TrustedServiceInterface::lookup]): `Some(true)` for a
+    /// queryable store, `Some(false)` for a service whose attributes arrive
+    /// with a credential (OIDC), `None` when no such service is configured.
+    pub fn source_is_queryable(&self, source_ident: &str) -> Option<bool> {
+        self.services
+            .load()
+            .iter()
+            .find(|service| service.get_source_id() == source_ident)
+            .map(|service| service.lookup().is_some())
+    }
+
     /// Flush one named trusted service.
     pub async fn flush_one(&self, source_ident: &str) -> Result<(), ServiceError> {
         let snapshot = self.services.load_full();
@@ -306,6 +351,7 @@ impl TrustedServicesMgr {
 mod tests {
     use super::*;
     use crate::trusted_services::file_attribute_store::FileAttributeStore;
+    use crate::trusted_services::test_support::CredentialBorneService;
     use crate::trusted_services::test_support::{test_mapper, write_fixture};
     use std::fs;
     use std::time::Duration;
@@ -334,6 +380,55 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(results[0].is_ok());
         assert!(store.current_revision() > revision_before);
+
+        fs::remove_file(&fp).unwrap();
+    }
+
+    /// A source without a lookup is never asked: the concurrent query over a
+    /// store list skips it, and a query naming it returns no result at all,
+    /// while a queryable store beside it answers as before.
+    #[tokio::test]
+    async fn test_source_without_lookup_is_never_asked() {
+        let fp = write_fixture(
+            "vs-fas-no-lookup.json",
+            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
+        );
+        let file_store: Arc<dyn TrustedServiceInterface> = Arc::new(
+            FileAttributeStore::new(
+                "test".to_string(),
+                test_mapper(),
+                Duration::from_secs(3600),
+                &fp,
+            )
+            .unwrap(),
+        );
+        let services: Vec<Arc<dyn TrustedServiceInterface>> =
+            vec![file_store, CredentialBorneService::new("credential", 1)];
+        let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
+
+        let results = TrustedServicesMgr::get_attributes_for_actor_from(&services, &alice).await;
+        assert_eq!(results.len(), 1, "only the queryable store is asked");
+        assert_eq!(results[0].0, "test");
+        assert_eq!(results[0].1.as_ref().unwrap().len(), 1);
+
+        let manager = TrustedServicesMgr::new();
+        manager.update_services(services);
+        assert_eq!(manager.source_is_queryable("test"), Some(true));
+        assert_eq!(manager.source_is_queryable("credential"), Some(false));
+        assert_eq!(manager.source_is_queryable("absent"), None);
+        assert!(
+            manager
+                .get_attributes_from_source_for_actor("credential", &alice)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            manager
+                .get_attributes_from_source_for_actor("test", &alice)
+                .await
+                .len(),
+            1
+        );
 
         fs::remove_file(&fp).unwrap();
     }

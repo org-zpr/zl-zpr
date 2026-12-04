@@ -29,7 +29,7 @@ use crate::http_util::read_body_capped;
 use crate::logging::targets::TS;
 
 use super::attribute_mapper::{AttrHint, AttributeMapper};
-use super::{MIN_ATTRIBUTE_TTL, TrustedServiceInterface, next_revision};
+use super::{AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface, next_revision};
 
 /// Whole-request timeout when the policy record carries none (the compiler
 /// defaults to 5 and caps at 30; a hand-built record decoding to 0 gets the
@@ -301,7 +301,7 @@ fn build_client(id: &str, cfg: &AttrQueryConfig) -> Result<reqwest::Client, Serv
 }
 
 #[async_trait]
-impl TrustedServiceInterface for AttrQueryStore {
+impl AttributeLookup for AttrQueryStore {
     /// One `POST {url}/query` per lookup, mapped and validated under the
     /// spec's read-order rules (docs/ATTRIBUTE_SERVICE.md):
     ///
@@ -449,7 +449,10 @@ impl TrustedServiceInterface for AttrQueryStore {
         }
         Ok(mapped.into_values().collect())
     }
+}
 
+#[async_trait]
+impl TrustedServiceInterface for AttrQueryStore {
     /// Bump the revision so every actor becomes stale for this source and is
     /// re-queried. There is no cache to drop — the store is stateless.
     async fn flush(&self) -> Result<(), ServiceError> {
@@ -463,6 +466,10 @@ impl TrustedServiceInterface for AttrQueryStore {
 
     fn get_source_id(&self) -> &str {
         &self.id
+    }
+
+    fn lookup(&self) -> Option<&dyn AttributeLookup> {
+        Some(self)
     }
 }
 
