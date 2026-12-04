@@ -4617,6 +4617,8 @@ mod tests {
                 .with_no_client_auth();
             let client = reqwest::Client::builder()
                 .add_root_certificate(reqwest::Certificate::from_der(ck.cert.der()).unwrap())
+                // Straight to the loopback listener, whatever the environment's proxy.
+                .no_proxy()
                 .timeout(OUTER)
                 .build()
                 .unwrap();

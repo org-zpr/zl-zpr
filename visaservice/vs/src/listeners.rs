@@ -180,9 +180,10 @@ enum AcceptErrorAction {
 /// EHOSTDOWN, ENONET, EHOSTUNREACH, EOPNOTSUPP and ENETUNREACH. Those, and a
 /// connection aborted or reset before it was accepted, are
 /// [AcceptErrorAction::Skip]. EMFILE and ENFILE (too many open files, per
-/// process or system wide), ENOBUFS (no socket buffer memory) and ENOMEM
-/// are [AcceptErrorAction::PauseAndRetry]: they clear when connections
-/// close, and a busy loop would not help. The errno values come from `libc`,
+/// process or system wide), ENOBUFS (no socket buffer memory), ENOSPC (no
+/// epoll watch left for the new socket, see [is_resource_shortage_errno]) and
+/// ENOMEM are [AcceptErrorAction::PauseAndRetry]: they clear when
+/// connections close, and a busy loop would not help. The errno values come from `libc`,
 /// which has the right ones for each platform (zl-zipline#266, review 2).
 fn accept_error_action(e: &io::Error) -> AcceptErrorAction {
     use std::io::ErrorKind;
@@ -208,10 +209,16 @@ fn accept_error_action(e: &io::Error) -> AcceptErrorAction {
 }
 
 /// True for an `accept` errno that is a passing shortage of descriptors or
-/// buffer memory: EMFILE, ENFILE, ENOBUFS.
+/// buffer memory: EMFILE, ENFILE, ENOBUFS. Also ENOSPC: tokio registers each
+/// accepted socket with its reactor inside `accept`, and on Linux
+/// `epoll_ctl` fails with ENOSPC once the user's epoll watch limit
+/// (`max_user_watches`) is reached; the listener itself is fine.
 #[cfg(unix)]
 fn is_resource_shortage_errno(errno: i32) -> bool {
-    matches!(errno, libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
+    matches!(
+        errno,
+        libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOSPC
+    )
 }
 
 /// No errno mapping off Unix; `ErrorKind` still covers ENOMEM.
@@ -717,6 +724,18 @@ mod tests {
     fn accept_error_action_retries_enobufs() {
         assert_eq!(
             accept_error_action(&io::Error::from_raw_os_error(libc::ENOBUFS)),
+            AcceptErrorAction::PauseAndRetry
+        );
+    }
+
+    /// zl-zipline#267: ENOSPC from tokio's `accept` means the accepted socket
+    /// could not be registered with epoll (the user's watch limit), not that
+    /// the listener is broken: pause and retry.
+    #[cfg(unix)]
+    #[test]
+    fn accept_error_action_retries_enospc() {
+        assert_eq!(
+            accept_error_action(&io::Error::from_raw_os_error(libc::ENOSPC)),
             AcceptErrorAction::PauseAndRetry
         );
     }
