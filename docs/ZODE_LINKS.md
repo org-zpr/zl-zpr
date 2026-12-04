@@ -1316,6 +1316,31 @@ question.
   instead, for example the node's last-seen time from its VS-API pings (every
   5 s).
 
+**`ph-cli link show` reads the link records** (pd plan p92,
+[zl-zipline#321](https://github.com/org-zpr/zl-zipline/issues/321)). An
+operator sees each link by peer: who dials, its state, and why it last
+failed. To show that the record keeps two more fields, and stays pure:
+
+- `since`, set when the record is made and whenever `state` changes, from
+  the `now` the driver passes to `handle`;
+- `last_failure`, when and why an owner's attempt ended without the link
+  coming up, or an up link was lost; kept until the link is next up.
+
+The reason has one source. A dial that cannot start carries it in
+`Event::DialFailed` (`cannot dial: ...`). A closed connection carries it in
+`Event::Closed`: the connection records it once, in
+`LinkStateMachine::set_state`, from the stage it left (`closed before
+keying finished`, `closed during hello`, `lost`), or `refused: <why>` when
+`KeyingDone` refuses it, and `drop_peer` hands it to `link_dropped`. The
+window's end says `the link-up window ended`, plus the last attempt's
+failure when that was in the same window. Inbound and outbound links
+refused at `KeyingDone` are kept in a ring of the newest 16 in
+`ZodeLinkTable`, beside the records, under a lock of their own. The
+link-state snapshot and report are unchanged: they read only `outcome`.
+The per-connection list moved to `link show --connections`. Skipped
+topology links (an owner with no address, equal addresses) are not shown:
+`apply_topology` only logs them (see "Deferred").
+
 ### Deferred
 
 Out of scope for the Zodes epic. No issue is filed for any of these; file
@@ -1335,6 +1360,11 @@ Zode are the v2 items in "What waits for which issue".)
   traffic (SECURITY_MODEL.md, *Design decisions*, "Non-transit has two
   halves"). End-to-end encryption would lift that reason. No issue filed;
   file if asked.
+- **Skipped topology links in `link show`.** A topology link that
+  `apply_topology` skips (this Zode owns it but has no address to dial, or
+  both ends have the same ZPR address) has no record, so `ph-cli link show`
+  does not list it; only the log says so (pd plan p92, item 3). No issue
+  filed; file if asked.
 - **On-net authentication through AAA.** The AAA code is kept, unused
   ("AAA kept, unused", above). No issue filed; file if asked.
 
@@ -1366,6 +1396,7 @@ handshake. The visa service runs behind the relay, never as a docked adapter.
 | Removing a departed Zode (rule 11b; zl-zipline#284, visaservice#72): the pending checks (`LinkStateTable::mark_departure`, `take_departure`, `link_is_up`), `TopologyMgr::mark_departure`, `take_departure`; scheduling and the delayed removal (`schedule_departure_check`, `remove_if_departed`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs` |
 | A graceful stop deregisters first (rule 11b; zl-zipline#284, core#138): `Assembly::deregister_from_vs`, called first in `Assembly::shutdown`; the debug CLI's stop (`deregister_and_stop`) | `core/adapter/ph/src/assembly.rs`, `libnode2/src/cli/handler.rs` |
 | `ph-cli visa show [id]` (zl-zipline#321): the pure formatters `visa_role`, `visa_summary_line` and `visa_detail`, which never print key material; the admin handlers collect under the visa-table read lock and format after releasing it | `core/adapter/ph/src/visa_show.rs`, `adapter/ph/src/admin_worker.rs` |
+| `ph-cli link show` by peer (zl-zipline#321): the pure formatters (`link_show.rs`); the record copy (`ZodeLinkTable::records`) and the refusal ring (`record_refusal`, `refusals`, `REFUSALS_KEPT`); the connection's close reason (`LinkStateWrapper::close_reason`, set in `LinkStateMachine::set_state`); the admin handlers `show_zode_links` and `show_link` | `core/adapter/ph/src/link_show.rs`, `adapter/ph/src/zode_links.rs`, `adapter/ph/src/link_state.rs`, `adapter/ph/src/admin_worker.rs` |
 | netns test: a relay, a Zode with an initial link to it, and a Zode outside the relay's topology; since #252 also the join, restart and rejoin (see "Relay join (#252)"); since #229 the relay hosts the visa service, with §7 check 1 asserted at the end of scenario 1 | `core/integration-test/zode-link-test.sh`, `integration-test/lib/zode_funcs.sh` |
 | The relay hosts the visa service (#229): the relay's `zpr_addr` rules (`check_node_zpr_addrs`); the VS-API connection binds `zpr_addr[0]` (`VSConn::new`, `connect_from`); any first handshake that is not a Zode handshake is refused (since #234) | `core/adapter/ph/src/config.rs`, `libnode2/src/vsconn.rs`, `adapter/ph/src/mgmt/dispatch.rs` |
 | netns tests (#254): two joiners at once; zb - relay - zc with the relay's forwarding on and off; a direct link that drops and re-routes through the relay; a Zode in the policy with a certificate from another CA | `core/integration-test/zode-join-test.sh`, `zode-line-test.sh`, `zode-reroute-test.sh`, `zode-wrong-ca-test.sh` |

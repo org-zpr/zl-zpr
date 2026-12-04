@@ -92,6 +92,30 @@ stop links and to log a user in or out through an AuthAgent - i.e. to
 supply and observe user credentials for this Zode. Socket access is Zode
 control; the zpr group is not a low-privilege convenience.
 
+How are this Zode's links doing?
+
+  ph-cli link show          one row per Zode link, sorted by peer CN:
+                            PEER, KIND (initial or topology), DIALS (us or
+                            peer), STATE (dialing, up, failed, down, or
+                            waiting for the peer to dial), LINK (the
+                            connection serving it), ADDRESS, SINCE (seconds
+                            in that state), RTT (average keep-alive round
+                            trip, when up) and STREAMS bound over it; the
+                            last failure, when there is one, under its row
+                            (for example "refused: unknown CN" or "lost").
+                            Then "Refused (last N):", the newest 16 links
+                            refused after keying: local time, address,
+                            peer CN, which end this Zode was, and why.
+                            "No Zode links" when there are none
+  ph-cli link show --connections
+                            every connection by link ID, with its
+                            substrate address and state (the output
+                            `link show` printed before zl-zipline#321)
+  ph-cli link show <id>     one connection in detail; for a Zode link also
+                            the peer's CN, which end this Zode is (dialer
+                            or answerer), and a `visa show` line for each
+                            visa with a stream bound over it
+
 Which visas does this Zode hold?
 
   ph-cli visa show          one line per held visa, sorted by ID: ID, ROLE
