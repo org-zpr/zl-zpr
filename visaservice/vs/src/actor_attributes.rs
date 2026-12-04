@@ -539,6 +539,11 @@ fn prune_from_source(actor: &mut Actor, source: &str, pred: impl Fn(&Attribute) 
 /// revision stays mismatched, so its next visa request refreshes it again. This includes
 /// an unreachable trusted service (`AttributesIndeterminate`).
 ///
+/// A refresh whose commit found the actor changed meanwhile (a session resume, a
+/// renewal: [commit_refresh] writes only over the actor it read) is started over
+/// from the actor as stored now, up to [RECONCILE_REFRESH_ATTEMPTS] times, so the
+/// policy pass still judges a node on services recalculated from fresh claims.
+///
 /// Returns `(refreshed, unresolved, failed)`: the refreshed and unresolved counts for
 /// logging, and the addresses whose refresh failed. A caller that evaluates the stored
 /// actors must not trust a failed one's claims (see [refresh_and_persist_actor]).
@@ -553,25 +558,54 @@ pub(crate) async fn refresh_actors(
     let (mut refreshed, mut unresolved, mut failed) = (0u32, 0u32, HashSet::new());
     // Sequential for now, join_all it if sweeps ever get slow.
     for zpr_addr in zpr_addrs {
-        match asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
-            Ok(Some(mut actor)) => {
-                match refresh_and_persist_actor(asm, &mut actor, DuringRenewal::Commit).await {
-                    Ok(true) => refreshed += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(target: VREQ, "attribute reconcile: failed to refresh actor {zpr_addr}: {e}");
-                        failed.insert(zpr_addr);
-                    }
+        let mut attempt = 1;
+        loop {
+            let read = match asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
+                Ok(Some(actor)) => actor,
+                Ok(None) => {
+                    unresolved += 1;
+                    break;
+                }
+                Err(e) => {
+                    warn!(target: VREQ, "attribute reconcile: failed to load actor {zpr_addr}: {e}");
+                    failed.insert(zpr_addr);
+                    break;
+                }
+            };
+            let mut actor = read.clone();
+            match refresh_and_persist_actor(asm, &mut actor, DuringRenewal::Commit).await {
+                Ok(true) => refreshed += 1,
+                Ok(false) => {}
+                Err(_)
+                    if attempt < RECONCILE_REFRESH_ATTEMPTS
+                        && changed_since(asm, &zpr_addr, &read).await =>
+                {
+                    debug!(target: VREQ, "attribute reconcile: actor {zpr_addr} changed during its refresh, refreshing it again");
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => {
+                    warn!(target: VREQ, "attribute reconcile: failed to refresh actor {zpr_addr}: {e}");
+                    failed.insert(zpr_addr);
                 }
             }
-            Ok(None) => unresolved += 1,
-            Err(e) => {
-                warn!(target: VREQ, "attribute reconcile: failed to load actor {zpr_addr}: {e}");
-                failed.insert(zpr_addr);
-            }
+            break;
         }
     }
     (refreshed, unresolved, failed)
+}
+
+/// How many times [refresh_actors] refreshes an actor that keeps changing while it
+/// is refreshed before it reports the refresh failed.
+const RECONCILE_REFRESH_ATTEMPTS: u32 = 3;
+
+/// Whether an actor is still stored at `zpr_addr` and differs from `read`: another
+/// write landed since `read` was loaded.
+async fn changed_since(asm: &Assembly, zpr_addr: &IpAddr, read: &Actor) -> bool {
+    matches!(
+        asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await,
+        Ok(Some(stored)) if stored != *read
+    )
 }
 
 #[cfg(test)]
@@ -1733,6 +1767,97 @@ mod refresh_commit {
             .unwrap()
             .unwrap();
         assert_eq!(stored, reconnected, "the newer write is kept as it is");
+    }
+
+    /// A trusted service vending [TS_KEY] = "engineering" whose first lookup also
+    /// writes a new session onto the actor stored at [ACTOR], as a session resume
+    /// landing while a refresh is in flight would.
+    struct WritesDuringFirstLookup {
+        asm: std::sync::OnceLock<std::sync::Arc<Assembly>>,
+        lookups: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::trusted_services::AttributeLookup for WritesDuringFirstLookup {
+        async fn get_attributes_for_actor(
+            &self,
+            _identities: &[(String, String)],
+        ) -> Result<Vec<Attribute>, ServiceError> {
+            if self
+                .lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                let asm = self.asm.get().unwrap();
+                let addr: IpAddr = ACTOR.parse().unwrap();
+                let mut resumed = asm.actor_mgr.get_actor_by_zpr_addr(&addr).await?.unwrap();
+                resumed.add_attribute(Attribute::builder(key::SESSION).value("99-new"))?;
+                asm.actor_mgr
+                    .update_actor(&resumed, &asm.policy_service_names())
+                    .await?;
+            }
+            Ok(vec![
+                libeval::attribute::AttributeSource::new(crate::test_helpers::TS_SOURCE)
+                    .builder(TS_KEY)
+                    .expires_in(std::time::Duration::from_secs(600))
+                    .value("engineering"),
+            ])
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for WritesDuringFirstLookup {
+        async fn flush(&self) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        fn current_revision(&self) -> u64 {
+            1
+        }
+
+        fn get_source_id(&self) -> &str {
+            crate::test_helpers::TS_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
+        }
+    }
+
+    /// zl-zipline#322: a reconciler refresh whose commit finds the actor changed
+    /// meanwhile (here a session resume) starts over from the actor as stored now,
+    /// so the policy pass still gets a refreshed actor instead of judging it on
+    /// stale services; the newer write is kept.
+    #[tokio::test]
+    async fn test_reconciler_refresh_retries_over_a_newer_write() {
+        let (asm, _node) = build_sweep_asm(false).await;
+        let svc = std::sync::Arc::new(WritesDuringFirstLookup {
+            asm: std::sync::OnceLock::new(),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        });
+        svc.asm.set(asm.clone()).ok().unwrap();
+        asm.ts_mgr.update_services(vec![svc.clone()]);
+        seed_source_attr(&asm, ACTOR, TS_KEY, "sales").await;
+        let addr: IpAddr = ACTOR.parse().unwrap();
+
+        let (refreshed, _unresolved, failed) = refresh_actors(&asm, HashSet::from([addr])).await;
+        assert!(failed.is_empty(), "the refresh is retried, not failed");
+        assert_eq!(refreshed, 1);
+        assert_eq!(
+            stored_attr(&asm, ACTOR, TS_KEY).await,
+            Some("engineering".to_string())
+        );
+        let stored = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&addr)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.get_attribute(key::SESSION).unwrap().get_value(),
+            ["99-new".to_string()],
+            "the newer write is kept"
+        );
     }
 
     /// Round 16 (Codex P1): if the address was recycled to a different actor while

@@ -8485,15 +8485,17 @@ pub(crate) mod tests {
         make_zode_oidc_policy_full(cn, pubkey_der, join_condition, oidc_lifetime_secs, None)
     }
 
-    /// As [make_zode_oidc_policy_with_join], and when `pinned` is given the
-    /// node join policy pins `zpr.addr` to it, as the compiler does for a
-    /// node's `zpr_address`, so the node connects (and reconnects) at it.
+    /// As [make_zode_oidc_policy_with_join], and when `pinned` is given as
+    /// `(address, peer)` the node join policy pins `zpr.addr` to the address,
+    /// as the compiler does for a node's `zpr_address`, so the node connects
+    /// (and reconnects) at it, and the topology declares a link between it
+    /// and the node `peer`.
     fn make_zode_oidc_policy_full(
         cn: &str,
         pubkey_der: &[u8],
         join_condition: Option<(&str, &str)>,
         oidc_lifetime_secs: u32,
-        pinned: Option<&str>,
+        pinned: Option<(&str, IpAddr)>,
     ) -> Vec<u8> {
         use zpr::policy::v1 as capnp_policy;
         use zpr::policy_types::{JoinPolicy, PFlags, Scope, Service, ServiceType, TrustedService};
@@ -8561,7 +8563,7 @@ pub(crate) mod tests {
                 k.set_key_data(pubkey_der);
             }
             jp.write_to(&mut policy_bldr.reborrow().init_join_policies(1).get(0));
-            if let Some(addr) = pinned {
+            if let Some((addr, peer)) = pinned {
                 // Raw capnp: the policy_types::Attribute builder rejects the
                 // reserved `zpr.` domain.
                 let jps = policy_bldr.reborrow().get_join_policies().unwrap();
@@ -8569,6 +8571,13 @@ pub(crate) mod tests {
                 cond.set_key(key::ZPR_ADDR);
                 cond.set_op(capnp_policy::AttrOp::Eq);
                 cond.init_value(1).set(0, addr);
+                crate::test_helpers::make_peering(
+                    peer,
+                    addr.parse().unwrap(),
+                    "zode-link",
+                    Vec::new(),
+                )
+                .write_to(&mut policy_bldr.reborrow().init_topology(1).get(0));
             }
             record.write_to(&mut policy_bldr.reborrow().init_trusted_services(1).get(0));
             let mut coms = policy_bldr.reborrow().init_com_policies(1);
@@ -11952,8 +11961,8 @@ pub(crate) mod tests {
     }
 
     /// Fixture: a Zode whose join policy pins its address to `pinned`,
-    /// connected with an OIDC login through `connect_via` and persisted as a
-    /// new node, its session anchors recorded. Returns the key and the node's
+    /// linked to the node `connect_via` and connected with an OIDC login
+    /// through it, persisted as a new node, its session anchors recorded. Returns the key and the node's
     /// address.
     pub(crate) async fn pinned_oidc_node_fixture(
         cn: &str,
@@ -11968,7 +11977,7 @@ pub(crate) mod tests {
                 &pubkey_der,
                 None,
                 OIDC_LIFETIME_SECS,
-                Some(pinned),
+                Some((pinned, connect_via)),
             ))
             .await
             .expect("the pinned zode policy installs");

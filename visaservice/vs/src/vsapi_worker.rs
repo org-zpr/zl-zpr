@@ -3035,9 +3035,10 @@ mod tests {
                 let pinned = "fd5a:5052:90de::3215";
                 let (asm, _cc, privkey, addr) =
                     pinned_oidc_node_fixture(cn, pinned, via.parse().unwrap()).await;
-                // The node is live in the topology: a connect at its address
-                // only adds a link.
+                // Both nodes are live in the topology: a connect at the
+                // pinned address only adds the link between them.
                 asm.topo_mgr.add_node(addr).unwrap();
+                asm.topo_mgr.add_node(via.parse().unwrap()).unwrap();
                 let stored = || async {
                     asm.actor_mgr
                         .get_actor_by_zpr_addr(&addr)
@@ -3073,7 +3074,18 @@ mod tests {
                 let mut req = handle.authorize_connect_request();
                 pinned_node_connect_request(&privkey, cn, pinned, claims)
                     .write_to(&mut req.get().init_req());
-                req.send().promise.await.unwrap();
+                let resp = req.send().promise.await.unwrap();
+                match resp.get().unwrap().get_resp().unwrap().which().unwrap() {
+                    vsapi::result::Which::Ok(_) => {}
+                    vsapi::result::Which::Error(e) => {
+                        let e = e.unwrap();
+                        panic!(
+                            "the reconnect must be authorized and its link installed: {:?} {:?}",
+                            e.get_code(),
+                            e.get_message().unwrap().to_str()
+                        );
+                    }
+                }
 
                 assert_eq!(stored().await, before, "the stored node is unchanged");
                 assert_eq!(
