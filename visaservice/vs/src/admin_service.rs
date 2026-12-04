@@ -4724,10 +4724,9 @@ mod tests {
             }
         }
 
-        /// A prompt client is served under short deadlines, twice on the
-        /// same kept-alive connection. With a cap of one connection, a
-        /// second socket would be closed at once, so the second request
-        /// succeeds only on the first connection.
+        /// A prompt client is served under short deadlines, twice on one
+        /// kept-alive connection; once that connection is idle, the
+        /// header-read deadline closes it.
         #[tokio::test]
         async fn prompt_client_is_served_under_the_deadlines() {
             let server = start(AdminLimits {
@@ -4736,15 +4735,42 @@ mod tests {
                 max_connections: 1,
             })
             .await;
+            let tcp = TcpStream::connect(server.addr).await.unwrap();
+            let tls = server
+                .connector
+                .connect("127.0.0.1".try_into().unwrap(), tcp)
+                .await
+                .expect("a prompt TLS handshake must succeed");
+            // One explicit HTTP/1.1 client connection: both requests go over
+            // this TLS stream.
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            let conn = tokio::spawn(conn);
+
+            let mut idle_since = Instant::now();
             for _ in 0..2 {
-                let resp = server
-                    .get_stats()
+                // Started before the request, so it is no later than the
+                // server's timer for the next request's headers.
+                idle_since = Instant::now();
+                let req = Request::get("/admin/stats")
+                    .header("host", "127.0.0.1")
+                    .header("X-API-Key", &server.api_key)
+                    .body(http_body_util::Empty::<bytes::Bytes>::new())
+                    .unwrap();
+                let resp = sender
+                    .send_request(req)
                     .await
                     .expect("a prompt request must be served");
                 assert_eq!(resp.status(), StatusCode::OK);
-                // Read the whole body, so the client can reuse the connection.
-                resp.bytes().await.expect("the response body must arrive");
+                resp.into_body().collect().await.unwrap();
             }
+
+            // The connection is now idle; the server closes it.
+            let _ = tokio::time::timeout(OUTER, conn)
+                .await
+                .expect("the server must close an idle kept-alive connection");
+            assert!(idle_since.elapsed() >= SHORT, "closed before the deadline");
         }
     }
 }
