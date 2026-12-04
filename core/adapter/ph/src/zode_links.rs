@@ -426,13 +426,14 @@ impl ZodeLinkTable {
         })
     }
 
-    /// The CN of the record whose current connection is `link_id`.
+    /// The CN of the record that tracks the connection `link_id`
+    /// ([LinkRecord::tracks]).
     fn peer_cn_of_link(&self, link_id: LinkId) -> Option<String> {
         let inner = self.inner.lock().unwrap();
         inner
             .records
             .iter()
-            .find(|(_, (_, r))| r.link_id == Some(link_id))
+            .find(|(_, (_, r))| r.tracks(link_id))
             .map(|(cn, _)| cn.clone())
     }
 
@@ -1380,6 +1381,38 @@ pub(crate) mod tests {
                 assert_eq!(
                     last_failure_of(&record_of(&asm, "b")),
                     Some("refused: dialed for CN \"b\", got another")
+                );
+            })
+            .await
+    }
+
+    /// zl-zipline#321: an attempt refused just before the link-up window
+    /// ends is still closing when the window aborts it; its close reason
+    /// reaches the record through `drop_peer` and names the last attempt.
+    #[tokio::test(start_paused = true)]
+    async fn test_refusal_closing_past_the_window_names_the_last_attempt() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::20", 7107)]);
+                // Attempts fail keying (2 s), close (1 s) and redial (1 s):
+                // at 9.6 s the third is still keying.
+                tokio::time::sleep(Duration::from_millis(9600)).await;
+                let link_id = record_of(&asm, "b").link_id.expect("an attempt keying");
+                crate::peer_table::test::set_verified_peer_cn(&asm, link_id, "impostor");
+                asm.process_link_state_event(link_id, LinkEvent::KeyingDone)
+                    .unwrap();
+                // The window ends at 10 s and closes the link again, which
+                // restarts its terminate timeout: it drops at 11 s.
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+                assert!(asm.peer_table.get(link_id).is_none());
+                let record = record_of(&asm, "b");
+                assert_eq!(record.state, RecordState::Failed);
+                assert_eq!(
+                    last_failure_of(&record),
+                    Some(
+                        "the link-up window ended; last attempt: refused: dialed for CN \"b\", got another"
+                    )
                 );
             })
             .await

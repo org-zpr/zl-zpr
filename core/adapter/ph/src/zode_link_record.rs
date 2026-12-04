@@ -258,6 +258,12 @@ impl LinkRecord {
         }
     }
 
+    /// Whether the connection `link_id` is this record's: the one serving
+    /// it, or the attempt the window's end aborted, until it closes.
+    pub fn tracks(&self, link_id: LinkId) -> bool {
+        self.link_id == Some(link_id) || self.aborted == Some(link_id)
+    }
+
     /// Whether this record is trying to bring its link up: it may dial.
     fn is_retrying(&self) -> bool {
         match self.kind {
