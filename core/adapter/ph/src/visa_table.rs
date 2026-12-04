@@ -388,9 +388,12 @@ impl VisaTable {
         let (visa_id, may_supersede) = self.insert(visa)?;
         // Most inserts are for a five-tuple this Zode holds no other visa
         // for, and skip the scan of the bindings in O(1) (g98).
-        // ponytail: the remaining scan is linear in the bound visas when a
-        // supersede is possible; zl-zipline#258 indexes the bindings by
-        // five-tuple.
+        // ponytail: when a supersede is possible, the scan is linear in the
+        // bound visas. An index by five-tuple would not make a renewal
+        // cheaper: the same renewal rebuilds the whole five-tuple lookup
+        // (`rebuild_lookup_table`), linear in the current visas and far
+        // dearer. If visa-table lock hold time ever matters, make the
+        // lookup update incrementally first (zl-zipline#258).
         let superseded = if may_supersede {
             self.superseded_bindings(visa_id)
         } else {
