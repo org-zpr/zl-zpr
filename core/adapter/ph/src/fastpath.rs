@@ -155,6 +155,14 @@ impl FastpathWorker {
         interface_addr: &net_defs::ScopedIpAddr,
         mut pkt: Packet,
     ) {
+        // A datagram under the ZPI reserved for ZBOLT is not ZDP: it goes to
+        // ZBOLT before the peer lookup, and ZDP never sees it (docs/ZBOLT.md).
+        if pkt.body().first() == Some(&ZPI_ZBOLT) {
+            crate::zbolt::receive(pkt.body(), &self.batch_counters);
+            self.buffers.push(pkt.destroy());
+            return;
+        }
+
         // Lookup peer by its substrate address.
         pkt.metadata_mut().ingress_link_id = self
             .asm
@@ -1432,6 +1440,101 @@ mod test {
         );
         worker.substrate_egress(recv());
         assert!(worker.substrate_egress_q.is_empty());
+    }
+
+    /// What a ZBOLT ingress test sends from: an address with no link, or
+    /// the address of a link that is still keying (no established SA).
+    #[derive(Debug, Clone, Copy)]
+    enum ZboltSender {
+        UnknownAddress,
+        KeyingLink,
+    }
+
+    /// Feed `datagram` to substrate ingress from `sender` on a fresh
+    /// worker. Returns the worker's counters, whether anything was queued
+    /// for management dispatch, and whether the packet's buffer went back
+    /// to the worker's pool.
+    fn zbolt_ingress(sender: ZboltSender, datagram: &[u8]) -> (FastpathCounters, bool, bool) {
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let (dispatch_factory, mut dispatch_rx) = two_way_queue::two_way_queue(8);
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+            mgmt_dispatch_factory: Some(crate::queues::MgmtDispatchFactory::new(dispatch_factory)),
+            ..TestAssemblyBuilder::new()
+        }));
+        let peer_sa = SubstrateAddr::from(([192, 0, 2, 9], 5000));
+        let interface = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
+        if let ZboltSender::KeyingLink = sender {
+            let entry = asm.peer_table.vacant_entry().unwrap();
+            let peer = crate::peer_table::test::create_dummy_peer_state(
+                entry.key(),
+                crate::link_state::LinkType::NodeToNode,
+                peer_sa,
+                interface,
+            );
+            let link_id = entry.insert(peer).get();
+            asm.peer_table
+                .get(link_id)
+                .unwrap()
+                .link_state_machine
+                .test_set_state(crate::link_state::LinkState::Keying);
+        }
+        let mut worker = test_worker(asm);
+        let pool = worker.buffers.len();
+        let mut pkts = Vec::new();
+        worker.get_fresh_packets(1, &mut pkts);
+        let mut pkt = pkts.pop().unwrap();
+        pkt.put(datagram);
+
+        worker.substrate_ingress(&peer_sa, &interface, pkt);
+
+        let dispatched = dispatch_rx.try_recv().is_some();
+        let returned = worker.buffers.len() == pool;
+        (
+            std::mem::take(&mut worker.batch_counters),
+            dispatched,
+            returned,
+        )
+    }
+
+    /// A datagram that starts with `ZPI_ZBOLT` followed by `body` and a
+    /// valid null checksum: today's ZDP would read it as a ZPI 0-style null
+    /// packet from an unknown address and hand it to management dispatch.
+    fn zbolt_marked_null_packet(body: &[u8]) -> Vec<u8> {
+        let mut pkt = Packet::new(Box::new([0u8; PACKET_BUFFER_SIZE]), 64);
+        pkt.put(&[ZPI_ZBOLT][..]);
+        pkt.put(body);
+        encrypt_null(&mut pkt);
+        pkt.body().to_vec()
+    }
+
+    /// zl-zipline#330: a datagram that starts with `ZPI_ZBOLT` goes to ZBOLT
+    /// before the peer lookup, and moves only its ZBOLT counter: ZDP's
+    /// `BadStructure`, `UnknownZpi`, `BadChecksum` and `DispatchedToMgmt`
+    /// stay flat and nothing reaches management dispatch. That holds from
+    /// an address with no link and from one whose link is keying, including
+    /// a longer datagram with a valid null checksum that ZDP would otherwise
+    /// dispatch. The buffer goes back to the pool.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_zbolt_datagram_moves_only_zbolt_counters() {
+        let null_marked = zbolt_marked_null_packet(b"a key-management message");
+        let cases: [(&[u8], FastpathCounterType); 4] = [
+            (&[0x5A, 0x80], FastpathCounterType::ZboltPunchesReceived),
+            (&[0x5A, 0x81], FastpathCounterType::ZboltDroppedUnknownType),
+            (&[0x5A, 0x00], FastpathCounterType::ZboltDroppedMalformed),
+            (&null_marked, FastpathCounterType::ZboltDroppedMalformed),
+        ];
+        for sender in [ZboltSender::UnknownAddress, ZboltSender::KeyingLink] {
+            for (datagram, expected) in cases {
+                let what = format!("{datagram:02x?} from {sender:?}");
+                let (counters, dispatched, returned) = zbolt_ingress(sender, datagram);
+                for (counter, value) in counters.iter() {
+                    let want = u64::from(counter == expected);
+                    assert_eq!(value.get_count(), want, "{counter} for {what}");
+                }
+                assert!(!dispatched, "nothing is dispatched for {what}");
+                assert!(returned, "the buffer is returned for {what}");
+            }
+        }
     }
 
     /// A fastpath worker on `asm` with a few buffers and no security

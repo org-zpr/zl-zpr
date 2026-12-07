@@ -109,6 +109,13 @@ pub enum FastpathCounterType {
     TtlExpired,
     VisaExpired, // the stream's visa has expired (zl-zipline#274)
 
+    // ZBOLT, the NAT traversal protocol on the ZDP socket (docs/ZBOLT.md)
+    ZboltPunchesSent,
+    ZboltPunchesReceived,
+    ZboltDroppedMalformed,
+    ZboltDroppedUnknownType,
+    ZboltEgressRefused, // a ZBOLT egress packet that is not a ZBOLT message
+
     #[cfg(debug_assertions)]
     ActorPacketsOutOfOrder,
 }
@@ -227,6 +234,13 @@ impl FastpathCounterType {
 
             Self::TtlExpired => "TTL Reached 0",
             Self::VisaExpired => "Visa Expired",
+
+            // ZBOLT
+            Self::ZboltPunchesSent => "ZBOLT Punches Sent",
+            Self::ZboltPunchesReceived => "ZBOLT Punches Received",
+            Self::ZboltDroppedMalformed => "ZBOLT Packets Dropped (Malformed)",
+            Self::ZboltDroppedUnknownType => "ZBOLT Packets Dropped (Unknown Type)",
+            Self::ZboltEgressRefused => "ZBOLT Egress Refused",
 
             #[cfg(debug_assertions)]
             Self::ActorPacketsOutOfOrder => "Actor Packets Out-Of-Order",
