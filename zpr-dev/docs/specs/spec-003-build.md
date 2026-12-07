@@ -631,13 +631,18 @@ with `fully-random` and a `ct state` match. It is asked only when
 `unshare -nr true` passed, and a failure is reported only then, since without
 user namespaces it could not run and that gap is already named. A failure is
 one more host-route gap (`MISSING_NFT_NAT`), worded with the remedy:
-install nftables, and load `nf_nat`, `nf_conntrack`, `nft_masq` and `nft_ct`
-when the kernel does not load them on demand. Like the other gaps it selects
-the container, whose image installs `nftables`, or skips, or fails an
-explicit request. The probe exists because a user namespace may not load a
+install nftables, and load `nf_nat`, `nf_conntrack`, `nft_chain_nat`,
+`nft_masq` and `nft_ct` when the kernel does not load them on demand. Like
+the other gaps it selects the container, whose image installs `nftables`,
+or skips, or fails an explicit request. The container shares the host's
+kernel, so it supplies the `nft` binary but not a missing module: on a
+kernel that does not load them on demand, the modules must be loaded on the
+host for either route. The probe exists because a user namespace may not load a
 module itself; on the kernel the script was written on, the nf_tables
 expression modules were loaded on demand for it, so the probe passes there
-without any setup. The script checks again for runs outside `zpr-dev`: if
+without any setup. Because it can load a module, the probe is not
+read-only: a dry run leaves it out and plans the host route with
+`(nftables NAT: would probe)` (§6.2). The script checks again for runs outside `zpr-dev`: if
 its rules do not load it stops at once with the same remedy, rather than
 running every check against Zodes that are not behind NATs. CI's
 integration job loads the modules with `modprobe` before every script.

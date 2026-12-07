@@ -429,11 +429,12 @@ ZPR_TEST_VERBOSE=1 VALKEY_SERVER_BIN=/usr/bin/valkey-server \
 that it uses it, so it also needs a kernel and sandbox that allow `io_uring`.
 
 `zode-nat-test.sh` builds its NATs with `nft` inside the user namespace, so
-it needs `nftables` and, in the kernel, `nf_nat`, `nf_conntrack`, `nft_masq`
-and `nft_ct`. A user namespace cannot load a module itself; whether the
-kernel loads these on demand for it varies, and on a current Ubuntu kernel
-it does. Where it does not, load them once with
-`sudo modprobe -a nf_nat nf_conntrack nft_masq nft_ct`, as CI does. The
+it needs `nftables` and, in the kernel, `nf_nat`, `nf_conntrack`,
+`nft_chain_nat`, `nft_masq` and `nft_ct`. A user namespace cannot load a
+module itself; whether the kernel loads these on demand for it varies, and
+on a current Ubuntu kernel it does. Where it does not, load them once with
+`sudo modprobe -a nf_nat nf_conntrack nft_chain_nat nft_masq nft_ct`, as CI
+does; the Docker fallback shares the host's kernel, so it needs the same. The
 script stops at once with that remedy if its rules do not load, and
 `zpr-dev build --test netns` probes for it first (`Probes::nft_nat`).
 

@@ -36,9 +36,11 @@
 #         The zb-zc link comes up and both report it up. A ping and a bulk
 #         transfer zb -> zc leave the relay's received bytes flat. zc sent
 #         ZBOLT punches; zb, the owner, sent none.
-#      b. The link survives 60 s with no test traffic (keep-alives hold
-#         both NAT mappings open): both still list it up, neither reported
-#         it down or failed, and a second bulk transfer is still direct.
+#      b. The link survives 60 s with no test traffic: the NATs forget an
+#         idle mapping after NAT_UDP_STREAM_TIMEOUT (20 s), so only
+#         keep-alives hold both open. Both still list it up, neither
+#         reported it down or failed, and a second bulk transfer is still
+#         direct.
 #   2. symmetric, the negative control: natc maps every new destination to
 #      a random port (`fully-random`, address-dependent mapping, out of
 #      scope for v1). zc still punches, but from a port zb never learns,
@@ -47,6 +49,10 @@
 #      LINK_UP_WINDOW. A fresh leg rather than switching natc in leg 1:
 #      the live conntrack entries would keep leg 1's mappings, and
 #      conntrack-tools, which could flush them, is not a prerequisite.
+#      (`fully-random` could, about once in 28,000 runs, pick the same
+#      public port for zc's punch as for its relay flow; the link would
+#      then come up and this leg fail. Not guarded against.)
+# In both legs zc sends no more punches than its punch runs allow.
 #
 # Joins wait 20-30 s: see zode-link-test.sh.
 #
@@ -72,6 +78,14 @@ PUNCHES_SENT='ZBOLT Punches Sent'
 # zode_link_record.rs: how long an owner tries to bring a link up, and
 # with it how long a non-owner's punch run lasts (docs/ZBOLT.md).
 LINK_UP_WINDOW=10
+# The most punches one run sends: one at once, then one every
+# PUNCH_INTERVAL (1 s, zbolt/puncher.rs) until LINK_UP_WINDOW has passed.
+PUNCHES_PER_RUN=10
+# How long the NATs keep an established UDP mapping that sees no traffic
+# (conntrack's default is 120 s). Below the 60 s idle of step 1b, so the
+# link survives it only if keep-alives (every 3 s, docs/ZDP.md) refresh
+# both NATs' mappings.
+NAT_UDP_STREAM_TIMEOUT=20
 
 # What the logs say (zode_links.rs, the visa service's topology_mgr.rs).
 REPORT_ZC_UP=$(link_report zc Up)
@@ -109,6 +123,9 @@ function put_behind_nat() {
 # input, so they pass. The NAT's own address on br0 answers nothing else
 # in this test.
 #
+# It also shortens how long an idle established UDP mapping lives
+# (NAT_UDP_STREAM_TIMEOUT).
+#
 # Exits the test at once if nft cannot load the rules: without them the
 # Zodes would not be behind NATs at all, and every check after this would
 # test something else. zpr-dev's netns tier probes for the same
@@ -133,10 +150,11 @@ table ip filter {
 EOF
   then
     echo "ERROR: nft could not load the NAT rules in zpr-$NAT." >&2
-    echo "Install nftables, and load the nf_nat, nf_conntrack, nft_masq and nft_ct" >&2
-    echo "modules if the kernel does not load them on demand." >&2
+    echo "Install nftables, and load the nf_nat, nf_conntrack, nft_chain_nat, nft_masq" >&2
+    echo "and nft_ct modules if the kernel does not load them on demand." >&2
     exit 1
   fi
+  in_ns "zpr-$NAT" sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=$NAT_UDP_STREAM_TIMEOUT"
 }
 
 # Build this test's network (the diagram above), natc with masquerade
@@ -179,6 +197,22 @@ function assert_punched() {
     echo "assertion OK: $2 ($1 sent $SENT punches)"
   else
     echo "ASSERTION FAILED: $2 ($1's '$PUNCHES_SENT' counter is '$SENT')"
+    return 1
+  fi
+}
+
+# Assert that Zode $1 sent no more punches than its punch runs allow: each
+# topology update it applied starts or restarts at most one run (P2), and
+# a run sends at most PUNCHES_PER_RUN (P3). A run that outlasts its window
+# fails this even if it has stopped by the time the counter is read.
+function assert_punch_bound() {
+  local SENT UPDATES
+  SENT=$(zode_counter "$1" "$PUNCHES_SENT")
+  UPDATES=$(log_count "$1.log" "$TOPOLOGY")
+  if [[ "$SENT" =~ ^[0-9]+$ ]] && ((SENT <= UPDATES * PUNCHES_PER_RUN)); then
+    echo "assertion OK: $1's punches stay within its runs ($SENT for $UPDATES topology updates)"
+  else
+    echo "ASSERTION FAILED: $1 sent '$SENT' punches, more than $PUNCHES_PER_RUN for each of $UPDATES topology updates"
     return 1
   fi
 }
@@ -234,6 +268,7 @@ function run_direct_checks() {
   wait_log_after 10 zc.log "$REPORT_ZB_UP" 0 "zc reports the zb-zc link up" || RESULT=1
   wait_log_after 10 vs.log "$VS_LINK_UP" 0 "the visa service routes over the zb-zc link (rule 14)" || RESULT=1
   assert_punched zc "zc, the non-owner, punched" || RESULT=1
+  assert_punch_bound zc || RESULT=1
   zode_ping zb "$ZC_ZPR_ADDR" "zb reaches zc" || RESULT=1
   assert_no_log relay.log "$FORWARD_ONLY" "the relay carries no zb-zc flow (no forward-only visa)" || RESULT=1
   RX_BEFORE=$(relay_rx_bytes) || RESULT=1
@@ -282,6 +317,7 @@ function run_symmetric_checks() {
     echo "ASSERTION FAILED: zc still punches after LINK_UP_WINDOW ('$SENT_AFTER_WINDOW', then '$SENT_LATER')"
     RESULT=1
   fi
+  assert_punch_bound zc || RESULT=1
   # The pair's traffic takes the relay. The link never came up, so the
   # first visa is already routed through it.
   zode_ping zb "$ZC_ZPR_ADDR" "zb reaches zc through the relay" || RESULT=1
