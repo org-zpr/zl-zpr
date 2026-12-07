@@ -17,3 +17,9 @@ name = "fuzz_substrate_ingress"
 path = "fuzz_targets/fuzz_substrate_ingress.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_zbolt_wire"
+path = "fuzz_targets/fuzz_zbolt_wire.rs"
+test = false
+doc = false
