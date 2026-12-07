@@ -101,6 +101,12 @@ pub struct Assembly {
     /// (zl-zipline#250, [crate::zode_links]).
     pub zode_links: crate::zode_links::ZodeLinkTable,
 
+    /// The ZBOLT punch runs toward the peers of topology links this Zode
+    /// does not own (zl-zipline#331, docs/ZBOLT.md "Punching"). The link
+    /// layer decides when to start and stop them
+    /// ([crate::zode_links::punch_target]).
+    pub puncher: crate::zbolt::puncher::Puncher,
+
     /// This Zode's own login: the user logged in on the machine with
     /// `ph-cli connect` / `auth-agent` (zl-zipline#233, [crate::zode_login]).
     pub zode_login: crate::zode_login::ZodeLogin,
@@ -1288,9 +1294,15 @@ pub mod test {
             reload_handle
         });
 
+        let puncher = crate::zbolt::puncher::Puncher::new(crate::zbolt::punch_sender(
+            mgmt_substrate_egress.clone(),
+            config.get().self_addr,
+        ));
+
         Assembly {
             topology_config,
             mgmt_substrate_egress,
+            puncher,
             actor_output_requeue,
             vsconn,
             vs_clock: builder.vs_clock.unwrap_or_default(),

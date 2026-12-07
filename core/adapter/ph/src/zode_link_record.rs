@@ -153,7 +153,8 @@ pub struct LinkRecord {
     pub kind: Kind,
     /// Who dials it (see [crate::zode_links::link_owner]).
     pub owner: Owner,
-    /// The peer's substrate address, which the owner dials. `None` only
+    /// The peer's substrate address, which the owner dials and the
+    /// non-owner punches (docs/ZBOLT.md, "Punching"). `None` only
     /// when the peer owns the link: the visa service may not know the
     /// address of a Zode that dials in (ZODE_LINKS.md rule 13b).
     pub dial_addr: Option<SocketAddr>,

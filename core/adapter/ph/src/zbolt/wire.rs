@@ -46,9 +46,6 @@ pub enum WireError {
 }
 
 /// Encode a message as the datagram that carries it.
-// Nothing in the `ph` binary sends a ZBOLT message until the Puncher
-// (zl-zipline#331); the tests and the fuzz target use it now.
-#[allow(dead_code)]
 pub fn encode(message: Message) -> [u8; PUNCH_LEN] {
     match message {
         Message::Punch => [ZPI_ZBOLT, TYPE_PUNCH],
