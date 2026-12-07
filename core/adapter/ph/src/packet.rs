@@ -335,16 +335,19 @@ impl Packet {
     /// Initialize a buffer with existing packet data as a packet buffer.
     /// `offset` is offset of data within buffer.
     /// It must be at least equal to `Self::MIN_BODY_OFFSET`.
+    ///
+    /// The metadata starts from zero. It lives in the buffer, and buffers
+    /// are recycled, so nothing a previous packet on this buffer was marked
+    /// with (flags such as `TO_ADDR`, an egress link) may carry over.
     pub fn new_with_existing_data(buf: PacketBuffer, offset: usize, len: usize) -> Self {
         assert!(offset >= Self::MIN_BODY_OFFSET);
         assert!(len <= buf.len());
         assert!(offset <= buf.len() - len);
         let mut pkt = Packet { buf };
         let md = pkt.metadata_mut();
+        md.as_mut_bytes().fill(0);
         md.offset = offset;
         md.len = len;
-        md.ingress_link_id = 0;
-        md.ingress_stream_id = 0;
         pkt
     }
 
@@ -973,6 +976,26 @@ mod tests {
         let mut pkt = Packet::new(buf, 0);
         pkt.put_u64(0x0102030405060708u64);
         pkt.shrink_by(10);
+    }
+
+    /// PR #26 review: packet metadata lives in the buffer, and fastpath
+    /// buffers are recycled. A packet made on a reused buffer starts with
+    /// fresh metadata, so nothing the buffer's last packet was marked with
+    /// (a to-address or ZBOLT flag, an egress link) carries over to it.
+    #[test]
+    fn new_packet_on_a_reused_buffer_has_fresh_metadata() {
+        let mut old = Packet::new(Box::new([0u8; config::PACKET_BUFFER_SIZE]), 0);
+        old.metadata_mut().flags = flags::PRIORITY | flags::TO_ADDR | flags::ZBOLT;
+        old.metadata_mut().egress_link_id = 7;
+        old.metadata_mut().ingress_lane_id = 3;
+        old.metadata_mut().seq_num = 9;
+
+        let pkt = Packet::new(old.destroy(), 0);
+
+        assert_eq!(pkt.metadata().flags, 0);
+        assert_eq!(pkt.metadata().egress_link_id, 0);
+        assert_eq!(pkt.metadata().ingress_lane_id, 0);
+        assert_eq!(pkt.metadata().seq_num, 0);
     }
 
     #[test]

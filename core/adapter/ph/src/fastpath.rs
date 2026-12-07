@@ -1623,6 +1623,30 @@ mod test {
         }
     }
 
+    /// PR #26 review: a ZBOLT packet's buffer goes back to the worker's pool
+    /// still marked `TO_ADDR` and `ZBOLT`. The next packet the worker builds
+    /// on it must not be: a stale `TO_ADDR` would send an ordinary packet
+    /// down the to-address path, where it is dropped.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_recycled_zbolt_buffer_does_not_mark_the_next_packet() {
+        let (asm, mut worker, mut recv) = zbolt_egress_worker();
+        let (dst, src) = zbolt_egress_addrs();
+        let mut refused = crate::mgmt::core::new_heap_packet();
+        refused.put(&[ZPI_0][..]);
+        assert!(
+            asm.mgmt_substrate_egress
+                .try_enqueue_zbolt_to_addr(&dst, &src, &mut refused)
+        );
+        worker.substrate_egress(recv());
+        assert!(worker.substrate_egress_q.is_empty(), "refused");
+
+        let mut pkts = Vec::new();
+        while worker.get_fresh_packets(1, &mut pkts) > 0 {}
+        for pkt in &pkts {
+            assert_eq!(pkt.metadata().flags, 0);
+        }
+    }
+
     /// A worker whose assembly's management egress queue the test can read,
     /// with a function that takes the next packet off that queue, as the
     /// fastpath does before [FastpathWorker::substrate_egress].
