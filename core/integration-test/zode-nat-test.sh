@@ -52,7 +52,9 @@
 #      (`fully-random` could, about once in 28,000 runs, pick the same
 #      public port for zc's punch as for its relay flow; the link would
 #      then come up and this leg fail. Not guarded against.)
-# In both legs zc sends no more punches than its punch runs allow.
+# In both legs zc sends no more punches than its punch runs allow, and it
+# stops: once the link is up (leg 1), and once its last run's window has
+# passed (leg 2).
 #
 # Joins wait 20-30 s: see zode-link-test.sh.
 #
@@ -73,6 +75,12 @@ NATC_WAN_ADDR=10.2.0.13
 ZB_LAN=192.168.2
 ZC_LAN=192.168.3
 
+# What zc logs, once at INFO, for each topology update it applies that
+# names its link to zb: its links are relay-zc and zb-zc, so two
+# (vss_worker.rs process_topology; under all=DEBUG a second, DEBUG line
+# precedes it, which this does not match). Each such update starts or
+# restarts zc's punch run toward zb (P2).
+ZC_TOPOLOGY_WITH_ZB='INFO.*received topology update with 2 links'
 # The ZBOLT counter of punches a Zode sent (counters.rs).
 PUNCHES_SENT='ZBOLT Punches Sent'
 # zode_link_record.rs: how long an owner tries to bring a link up, and
@@ -126,10 +134,14 @@ function put_behind_nat() {
 # It also shortens how long an idle established UDP mapping lives
 # (NAT_UDP_STREAM_TIMEOUT).
 #
-# Exits the test at once if nft cannot load the rules: without them the
-# Zodes would not be behind NATs at all, and every check after this would
-# test something else. zpr-dev's netns tier probes for the same
-# (zpr-dev/src/build/tiers.rs, MISSING_NFT_NAT).
+# Exits the test at once if nft cannot load the rules, or the timeout
+# cannot be set: without the rules the Zodes would not be behind NATs at
+# all, and with conntrack's default timeout the idle check would pass
+# without keep-alives; either way the checks after this would test
+# something else. (run_leg runs on the left of `||`, so errexit is off in
+# here: each such step is checked by hand. A failed `ip` step needs no
+# check: nothing would join, and the test fails.) zpr-dev's netns tier
+# probes for the nft support (zpr-dev/src/build/tiers.rs, MISSING_NFT_NAT).
 function nat_up() {
   local NAT=$1 MODE=${2:-}
   in_ns "zpr-$NAT" sysctl -qw net.ipv4.ip_forward=1
@@ -154,7 +166,11 @@ EOF
     echo "and nft_ct modules if the kernel does not load them on demand." >&2
     exit 1
   fi
-  in_ns "zpr-$NAT" sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=$NAT_UDP_STREAM_TIMEOUT"
+  if ! in_ns "zpr-$NAT" sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=$NAT_UDP_STREAM_TIMEOUT"
+  then
+    echo "ERROR: cannot set the UDP conntrack timeout in zpr-$NAT." >&2
+    exit 1
+  fi
 }
 
 # Build this test's network (the diagram above), natc with masquerade
@@ -201,19 +217,52 @@ function assert_punched() {
   fi
 }
 
-# Assert that Zode $1 sent no more punches than its punch runs allow: each
-# topology update it applied starts or restarts at most one run (P2), and
-# a run sends at most PUNCHES_PER_RUN (P3). A run that outlasts its window
-# fails this even if it has stopped by the time the counter is read.
+# Assert that zc sent no more punches than its punch runs allow: each
+# topology update naming zb starts or restarts one run (P2), and a run
+# sends at most PUNCHES_PER_RUN (P3). A run that outlasts its window fails
+# this even if it has stopped by the time the counter is read.
 function assert_punch_bound() {
   local SENT UPDATES
-  SENT=$(zode_counter "$1" "$PUNCHES_SENT")
-  UPDATES=$(log_count "$1.log" "$TOPOLOGY")
+  SENT=$(zode_counter zc "$PUNCHES_SENT")
+  UPDATES=$(log_count zc.log "$ZC_TOPOLOGY_WITH_ZB")
   if [[ "$SENT" =~ ^[0-9]+$ ]] && ((SENT <= UPDATES * PUNCHES_PER_RUN)); then
-    echo "assertion OK: $1's punches stay within its runs ($SENT for $UPDATES topology updates)"
+    echo "assertion OK: zc's punches stay within its runs ($SENT for $UPDATES topology updates naming zb)"
   else
-    echo "ASSERTION FAILED: $1 sent '$SENT' punches, more than $PUNCHES_PER_RUN for each of $UPDATES topology updates"
+    echo "ASSERTION FAILED: zc sent '$SENT' punches, more than $PUNCHES_PER_RUN for each of $UPDATES topology updates naming zb"
     return 1
+  fi
+}
+
+# Assert that zc is not punching: its punch counter does not move over
+# three punch intervals ($1 is the assertion message).
+function assert_punching_stopped() {
+  local BEFORE AFTER
+  BEFORE=$(zode_counter zc "$PUNCHES_SENT")
+  sleep 3
+  AFTER=$(zode_counter zc "$PUNCHES_SENT")
+  if [[ -n "$AFTER" && "$AFTER" == "$BEFORE" ]]; then
+    echo "assertion OK: $1 ($AFTER punches in all)"
+  else
+    echo "ASSERTION FAILED: $1 (zc's punches went from '$BEFORE' to '$AFTER' in 3 s)"
+    return 1
+  fi
+}
+
+# Wait until LINK_UP_WINDOW (and one second's margin) has passed since zc
+# applied its last topology update naming zb, the start of its last punch
+# run (P3), read from that log line's timestamp. Fails if there is none.
+function wait_past_last_punch_window() {
+  local STAMP END NOW
+  STAMP=$(grep -E "$ZC_TOPOLOGY_WITH_ZB" zc.log | tail -n 1 |
+    grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z' | head -n 1)
+  if [[ -z "$STAMP" ]]; then
+    echo "ASSERTION FAILED: zc logged no topology update naming zb"
+    return 1
+  fi
+  END=$(($(date -d "$STAMP" +%s) + LINK_UP_WINDOW + 1))
+  NOW=$(date +%s)
+  if ((END > NOW)); then
+    sleep $((END - NOW))
   fi
 }
 
@@ -268,7 +317,9 @@ function run_direct_checks() {
   wait_log_after 10 zc.log "$REPORT_ZB_UP" 0 "zc reports the zb-zc link up" || RESULT=1
   wait_log_after 10 vs.log "$VS_LINK_UP" 0 "the visa service routes over the zb-zc link (rule 14)" || RESULT=1
   assert_punched zc "zc, the non-owner, punched" || RESULT=1
-  assert_punch_bound zc || RESULT=1
+  # The link is up, so link_up cancelled zc's run (P4).
+  assert_punching_stopped "zc stopped punching once the link came up" || RESULT=1
+  assert_punch_bound || RESULT=1
   zode_ping zb "$ZC_ZPR_ADDR" "zb reaches zc" || RESULT=1
   assert_no_log relay.log "$FORWARD_ONLY" "the relay carries no zb-zc flow (no forward-only visa)" || RESULT=1
   RX_BEFORE=$(relay_rx_bytes) || RESULT=1
@@ -295,7 +346,7 @@ function run_direct_checks() {
 
 # Leg 2's checks (see the header), from the leg's directory.
 function run_symmetric_checks() {
-  local RESULT=0 RX_BEFORE SENT_AFTER_WINDOW SENT_LATER
+  local RESULT=0 RX_BEFORE
 
   echo "== 2. the zb-zc link fails behind an address-dependent NAT"
   # zb gives up after its LINK_UP_WINDOW and reports the link failed;
@@ -303,21 +354,13 @@ function run_symmetric_checks() {
   wait_log_after 45 zb.log "$REPORT_ZC_FAILED" 0 "zb's attempt fails and it reports the link failed" || RESULT=1
   wait_log_after 10 vs.log "$VS_FAILED_PAIR" 0 "the visa service leaves the zb-zc pair out of topology (rule 13a)" || RESULT=1
   assert_punched zc "zc punched for the link" || RESULT=1
-  # A punch run lasts LINK_UP_WINDOW from its start, which is before zb's
-  # failure, and the topology without the link cancels it sooner. So one
-  # window after the failure zc has stopped: two reads three punch
-  # intervals apart are equal.
-  sleep "$LINK_UP_WINDOW"
-  SENT_AFTER_WINDOW=$(zode_counter zc "$PUNCHES_SENT")
-  sleep 3
-  SENT_LATER=$(zode_counter zc "$PUNCHES_SENT")
-  if [[ -n "$SENT_LATER" && "$SENT_LATER" == "$SENT_AFTER_WINDOW" ]]; then
-    echo "assertion OK: zc stopped punching within LINK_UP_WINDOW ($SENT_LATER punches in all)"
-  else
-    echo "ASSERTION FAILED: zc still punches after LINK_UP_WINDOW ('$SENT_AFTER_WINDOW', then '$SENT_LATER')"
-    RESULT=1
-  fi
-  assert_punch_bound zc || RESULT=1
+  # A punch run lasts LINK_UP_WINDOW from its start: the last topology
+  # update naming zb. The topology without the link may cancel it sooner
+  # (P4). Either way, once that window has passed zc no longer punches,
+  # and it never sent more than its runs allow.
+  wait_past_last_punch_window || RESULT=1
+  assert_punching_stopped "zc stopped punching within LINK_UP_WINDOW of its last run's start" || RESULT=1
+  assert_punch_bound || RESULT=1
   # The pair's traffic takes the relay. The link never came up, so the
   # first visa is already routed through it.
   zode_ping zb "$ZC_ZPR_ADDR" "zb reaches zc through the relay" || RESULT=1

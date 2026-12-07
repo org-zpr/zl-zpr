@@ -177,6 +177,10 @@ pub struct Probes {
     pub valkey_server: Option<PathBuf>,
     /// `python3` is on `PATH`.
     pub python3: bool,
+    /// `nft` is on `PATH`. With it, a failed `nft_nat` probe is the
+    /// kernel's gap, which the container route shares; without it, the
+    /// probe failed for want of the binary, which the container supplies.
+    pub nft: bool,
     /// Whether `unshare -nr nft <NFT_NAT_PROBE>` succeeded: `nft` is
     /// installed and the kernel gives an unprivileged network namespace the
     /// NAT and conntrack support `zode-nat-test.sh` needs (zl-zipline#332).
@@ -216,6 +220,7 @@ impl Probes {
             unprivileged_userns,
             valkey_server,
             python3: find_on_path("python3").is_some(),
+            nft: find_on_path("nft").is_some(),
             // Inside the same kind of namespace the scripts use, so only
             // worth asking when that namespace can be made.
             nft_nat: (!dry_run).then(|| {
@@ -340,6 +345,22 @@ pub const MISSING_NFT_NAT: &str = "nftables NAT in a user namespace (unshare -nr
      install nftables, and load the nf_nat, nf_conntrack, nft_chain_nat, nft_masq and nft_ct modules \
      if the kernel does not load them on demand)";
 
+/// Why the container route cannot run the NAT test either: what
+/// [`select_netns_runner`] reports when the kernel itself lacks NAT in a
+/// user namespace ([`kernel_lacks_nat`]).
+pub const CONTAINER_SHARES_KERNEL: &str =
+    "the container shares this kernel, which lacks nftables NAT in a user namespace";
+
+/// True when the host's probes show the kernel, not the `nft` binary, is
+/// what fails `zode-nat-test.sh`'s NAT rules: user namespaces work, `nft`
+/// is installed, and the probe still failed. The container route runs on
+/// the same kernel, so it cannot help. When user namespaces fail the probe
+/// cannot run, and the kernel's support is unknown; the container is then
+/// still tried.
+fn kernel_lacks_nat(probes: &Probes) -> bool {
+    probes.unprivileged_userns && probes.nft && probes.nft_nat == Some(false)
+}
+
 /// The host route's own missing-prerequisite text: `missing: <gaps>`, or
 /// `None` when the host route can run. Linux is deliberately not listed
 /// here: the selector refuses a non-Linux host before routing, because
@@ -390,6 +411,8 @@ pub fn select_netns_runner(probes: &Probes) -> Result<NetnsRunner, String> {
         Some("docker not found")
     } else if !probes.docker_daemon {
         Some("docker daemon not reachable")
+    } else if kernel_lacks_nat(probes) {
+        Some(CONTAINER_SHARES_KERNEL)
     } else {
         None
     };
@@ -1511,6 +1534,7 @@ mod tests {
             unprivileged_userns: true,
             valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
             python3: true,
+            nft: true,
             nft_nat: Some(true),
             docker: true,
             docker_compose: true,
@@ -1583,7 +1607,10 @@ mod tests {
     /// daemon answers, or no route at all, naming it, when none does.
     #[test]
     fn netns_host_route_requires_nft_nat() {
+        // No `nft` on the host: the container, which installs nftables, is
+        // still a route.
         let probes = Probes {
+            nft: false,
             nft_nat: Some(false),
             ..all_present()
         };
@@ -1593,6 +1620,18 @@ mod tests {
                 host_reason: format!("missing: {MISSING_NFT_NAT}"),
             })
         );
+
+        // `nft` is there and still fails: the kernel lacks the support, and
+        // the container shares the kernel, so neither route can run it.
+        let probes = Probes {
+            nft_nat: Some(false),
+            ..all_present()
+        };
+        let Err(reason) = select_netns_runner(&probes) else {
+            panic!("the container must not be chosen for a kernel gap");
+        };
+        assert!(reason.contains(MISSING_NFT_NAT), "{reason}");
+        assert!(reason.contains(CONTAINER_SHARES_KERNEL), "{reason}");
 
         let probes = Probes {
             nft_nat: Some(false),
