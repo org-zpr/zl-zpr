@@ -133,6 +133,12 @@ byte, which is always the first byte and never encrypted. The RFC therefore
 specifies a **Baseline Configuration** that every implementation must hard-code
 and that is used when nothing else is active.
 
+**ZPI `0x5A` is reserved for ZBOLT** (`ZPI_ZBOLT`, [ZBOLT.md](ZBOLT.md)),
+the NAT traversal protocol that shares the ZDP socket. ZDP never assigns it to
+a security association, and the keying handshake fails if a peer asks to be
+sent under it. Substrate ingress hands every datagram whose first byte is
+`0x5A` to ZBOLT before the peer lookup or decryption, so ZDP never sees one.
+
 The layouts below are what `core/` actually builds. Headers are pushed
 inner-to-outer with `alloc_zeroed_header`, so read the source in reverse.
 
@@ -721,6 +727,7 @@ All paths under `core/adapter/ph/src/` unless noted.
 | Receive-queue steering (cBPF over ZDP headers) | `packet_steering.rs` |
 | Timers, window sizes, buffer sizes | `config.rs` |
 | Counters (per-drop-reason, per-worker) | `counters.rs` |
+| ZBOLT, the NAT traversal protocol on the same socket ([ZBOLT.md](ZBOLT.md)) | `zbolt/` |
 
 A change to the wire format usually touches `zdp.rs`, the datapath in
 `fastpath.rs`, the management plane in `mgmt/`, and — if an identifier type or

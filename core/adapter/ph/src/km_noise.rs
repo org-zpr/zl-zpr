@@ -351,6 +351,18 @@ impl KmNoise {
             return Err(KmError::HandshakeError);
         };
 
+        // ZPI_ZBOLT is reserved for ZBOLT, which shares the substrate
+        // socket: substrate ingress hands every datagram that starts with it
+        // to ZBOLT before ZDP sees it (docs/ZBOLT.md). A security association
+        // sending under it could never be received, so refuse the handshake.
+        if km.zpi_full_encr == ZPI_ZBOLT || km.zpi_transit_hmac == ZPI_ZBOLT {
+            error!(
+                target: KEY_MGMT,
+                "noise: peer asks to be sent ZPI {ZPI_ZBOLT:#04x}, which is reserved for ZBOLT; aborting handshake"
+            );
+            return Err(KmError::HandshakeError);
+        }
+
         self.send_zpis = Some(ZPIPair {
             encr: km.zpi_full_encr,
             hmac: km.zpi_transit_hmac,
@@ -1468,13 +1480,26 @@ mod test {
         cn: &str,
         window: Validity,
     ) -> KmNoise {
-        let kp = NoiseKeypair::generate();
-        let certx = zode_certx(issuer, trusted, cn, &kp, window);
         let zpis = if initiate {
             ZPIPair::new(1, 2)
         } else {
             ZPIPair::new(3, 4)
         };
+        zode_end_asking_for(initiate, issuer, trusted, cn, window, zpis)
+    }
+
+    /// A Zode link end as [zode_end] makes it, but asking its peer to send
+    /// it under `zpis`.
+    fn zode_end_asking_for(
+        initiate: bool,
+        issuer: &pki::TestCa,
+        trusted: &pki::TestCa,
+        cn: &str,
+        window: Validity,
+        zpis: ZPIPair,
+    ) -> KmNoise {
+        let kp = NoiseKeypair::generate();
+        let certx = zode_certx(issuer, trusted, cn, &kp, window);
         KmNoise::new_zode(initiate, kp, zpis, certx).unwrap()
     }
 
@@ -1591,6 +1616,52 @@ mod test {
             .unwrap()
             .unwrap();
         assert!(initiator.handle_message(&msg1, KM_ID_NOISE).is_err());
+    }
+
+    /// zl-zipline#330: a peer that asks to be sent the ZPI reserved for
+    /// ZBOLT, as either of its two ZPIs, fails the handshake at the end that
+    /// reads its request, and that end keys nothing. A packet under that ZPI
+    /// would be handed to ZBOLT on arrival and never reach ZDP.
+    #[test]
+    fn test_handshake_refuses_a_peer_asking_for_the_zbolt_zpi() {
+        let ca = pki::TestCa::new("zode-ca");
+        for zpis in [ZPIPair::new(ZPI_ZBOLT, 4), ZPIPair::new(3, ZPI_ZBOLT)] {
+            // The responder asks in message 1, which the initiator reads.
+            let mut initiator = zode_end(true, &ca, &ca, "a.zpr", valid_now());
+            let mut responder = zode_end_asking_for(false, &ca, &ca, "b.zpr", valid_now(), zpis);
+            let msg0 = initiator.reset().unwrap().unwrap();
+            km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+            assert!(responder.reset().unwrap().is_none());
+            let msg1 = responder
+                .handle_message(&msg0, KM_ID_NOISE)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                initiator.handle_message(&msg1, KM_ID_NOISE),
+                Err(KmError::HandshakeError)
+            ));
+            assert_eq!(initiator.get_state(), KmSMState::Error, "{zpis}");
+
+            // The initiator asks in message 2, which the responder reads.
+            let mut initiator = zode_end_asking_for(true, &ca, &ca, "a.zpr", valid_now(), zpis);
+            let mut responder = zode_end(false, &ca, &ca, "b.zpr", valid_now());
+            let msg0 = initiator.reset().unwrap().unwrap();
+            km::pass_check(|e| initiator.answer_handshake_check(e), &msg0);
+            assert!(responder.reset().unwrap().is_none());
+            let msg1 = responder
+                .handle_message(&msg0, KM_ID_NOISE)
+                .unwrap()
+                .unwrap();
+            let msg2 = initiator
+                .handle_message(&msg1, KM_ID_NOISE)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                responder.handle_message(&msg2, KM_ID_NOISE),
+                Err(KmError::HandshakeError)
+            ));
+            assert_eq!(responder.get_state(), KmSMState::Error, "{zpis}");
+        }
     }
 
     /// The responder refuses an initiator that presents no certificate.

@@ -68,6 +68,7 @@ mod visa_show;
 mod visa_table;
 mod vs_worker;
 mod vss_worker;
+mod zbolt;
 mod zdp;
 mod zdp_ll;
 mod zdpr;
