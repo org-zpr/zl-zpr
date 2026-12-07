@@ -213,10 +213,17 @@ function create_zode_network() {
 
   for NS in "${!NETNS_PID[@]}"
   do
-    in_ns "$NS" ip link set lo up
-    in_ns "$NS" ip tuntap add name tun0 mode tun multi_queue
-    in_ns "$NS" ip link set tun0 up
+    init_zode_ns "$NS"
   done
+}
+
+# What every Zode's namespace $1 needs besides its substrate: loopback up,
+# and the TUN `ph zode` attaches to (tun0, no address: see
+# create_zode_network).
+function init_zode_ns() {
+  in_ns "$1" ip link set lo up
+  in_ns "$1" ip tuntap add name tun0 mode tun multi_queue
+  in_ns "$1" ip link set tun0 up
 }
 
 # Write the visa service's config, certificate and admin API key, start
@@ -709,11 +716,24 @@ function assert_superseded() {
   assert_counter_zero "$2" "Rebind Failed"
 }
 
-# Succeed when Zode $1's management counter $2 (as `ph-cli counters` names
-# it) is zero.
+# Print Zode $1's counter $2, as `ph-cli counters` names it: the sum over
+# the management counts and every fastpath's counts, since a counter the
+# fastpaths keep (the ZBOLT ones, say) is listed once per fastpath. Prints
+# nothing if the Zode does not answer or has no such counter.
+function zode_counter() {
+  "$PH_DEBUG_BIN" -p "$1.sock" counters 2> /dev/null |
+    awk -v name="$2" '
+      index($0, name ": ") == 1 && substr($0, length(name) + 3) ~ /^[0-9]+$/ {
+        sum += substr($0, length(name) + 3); found = 1
+      }
+      END { if (found) print sum }'
+}
+
+# Succeed when Zode $1's counter $2 (as `ph-cli counters` names it, summed
+# by zode_counter) is zero.
 function assert_counter_zero() {
   local VALUE
-  VALUE=$("$PH_DEBUG_BIN" -p "$1.sock" counters | sed -nE "s/^$2: ([0-9]+)\$/\\1/p")
+  VALUE=$(zode_counter "$1" "$2")
   if [[ "$VALUE" == 0 ]]; then
     echo "assertion OK: $1's '$2' counter is 0"
   else

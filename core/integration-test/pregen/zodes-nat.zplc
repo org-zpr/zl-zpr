@@ -1,0 +1,76 @@
+# -*- mode: toml -*-
+#
+# zodes-direct.zplc without substrate addresses for zb and zc (ZBOLT,
+# zl-zipline#332), used by zode-nat-test.sh. Compiles zodes-pair.zpl.
+#
+# zb and zc each sit behind their own NAT there, so no address in this
+# file could reach them. The visa service learns each one's address from
+# what the relay observes on its initial link (the NAT's public address
+# and port) and proposes the zb-zc link with those (ZODE_LINKS.md rule
+# 13b); zb, the lower ZPR address, owns it and dials, and zc punches its
+# NAT open for it (docs/ZBOLT.md). Otherwise identical to
+# zodes-direct.zplc.
+#
+# The relay's substrate address below matches lib/zode_funcs.sh.
+
+[resolver]
+order = ["hosts", "dns"]
+
+[resolver.hosts]
+"relay.zpr" = "fd5a:5052::2"
+"zb.zpr" = "fd5a:5052::3"
+"zc.zpr" = "fd5a:5052::4"
+
+[nodes.relay]
+provider = [ [ "device.zpr.adapter.cn", "relay" ] ]
+zpr_address = "relay.zpr"
+transit = true
+
+[nodes.relay.substrate_addrs]
+i0 = "10.2.0.1:5000"
+
+[nodes.zb]
+provider = [ [ "device.zpr.adapter.cn", "zb" ] ]
+zpr_address = "zb.zpr"
+
+[nodes.zc]
+provider = [ [ "device.zpr.adapter.cn", "zc" ] ]
+zpr_address = "zc.zpr"
+
+[links.relay-zb]
+peers = [ { node = "relay" }, { node = "zb" } ]
+
+[links.relay-zc]
+peers = [ { node = "relay" }, { node = "zc" } ]
+
+[links.zb-zc]
+peers = [ { node = "zb" }, { node = "zc" } ]
+
+[trusted_services.default]
+cert_path = "ca-cert.pem"
+
+[visa_service]
+dock_node = "relay"
+
+[bootstrap]
+"relay" = "node-rsa-pubkey.pem"
+"zb" = "zb-rsa-pubkey.pem"
+"zc" = "zc-rsa-pubkey.pem"
+"vs.zpr" = "actorvs.pem"
+
+[protocols.ping]
+l4protocol = "iana.ICMP6"
+icmp_type = "request-response"
+icmp_codes = [ 128, 129 ]
+
+[services.PingableVs]
+protocol = "ping"
+
+[services.PingableRelay]
+protocol = "ping"
+
+[services.PingableZb]
+protocol = "ping"
+
+[services.PingableZc]
+protocol = "ping"

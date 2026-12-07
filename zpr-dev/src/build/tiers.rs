@@ -618,6 +618,10 @@ const NETNS_SCRIPTS: &[&str] = &[
     // The relay Zode restarts, killed and stopped, while the visa service
     // it hosts keeps running (zl-zipline#276).
     "zode-relay-restart-test.sh",
+    // Two Zodes, each behind its own NAT, bring up their direct link with
+    // ZBOLT punching; an address-dependent NAT is the negative control
+    // (zl-zipline#332).
+    "zode-nat-test.sh",
 ];
 
 /// Top-level `integration-test/*-test.sh` scripts the netns tier
@@ -2016,6 +2020,7 @@ mod tests {
                 "zode-oidc-test.sh",
                 "zode-policy-reauth-test.sh",
                 "zode-relay-restart-test.sh",
+                "zode-nat-test.sh",
             ]
         );
         assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core/integration-test"));

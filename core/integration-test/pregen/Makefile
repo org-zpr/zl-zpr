@@ -4,7 +4,7 @@ HERE := $(dir $(lastword $(MAKEFILE_LIST)))
 ZPLC ?= $(abspath $(HERE)../../../target/debug/zplc)
 KEY := zpr-rsa-key.pem
 
-OBJS := oidc-file-interplay.bin2 attr-query.bin2 zodes-policy-reauth.bin2 zodes-policy-reauth-no-zb.bin2 zodes-policy-reauth-no-zc.bin2 zodes.bin2 zodes-unlinked.bin2 zodes-pair.bin2 zodes-direct.bin2 zodes-login.bin2 zodes-rejoin.bin2 zodes-ping.bin2
+OBJS := oidc-file-interplay.bin2 attr-query.bin2 zodes-policy-reauth.bin2 zodes-policy-reauth-no-zb.bin2 zodes-policy-reauth-no-zc.bin2 zodes.bin2 zodes-unlinked.bin2 zodes-pair.bin2 zodes-direct.bin2 zodes-nat.bin2 zodes-login.bin2 zodes-rejoin.bin2 zodes-ping.bin2
 
 info:
 	@echo Makefile to help with compiling the ZPR policies
@@ -91,6 +91,12 @@ zodes-pair.bin2: zodes-pair.zplc zodes-pair.zpl zb-rsa-pubkey.pem zc-rsa-pubkey.
 
 zodes-direct.bin2: zodes-direct.zplc zodes-pair.zpl zb-rsa-pubkey.pem zc-rsa-pubkey.pem
 	$(ZPLC) -c zodes-direct.zplc -k $(KEY) -f v2 -o $@ zodes-pair.zpl
+
+# The same with zb and zc behind NATs (ZBOLT, zl-zipline#332): no
+# substrate address for either, so the visa service uses the relay's
+# observations.
+zodes-nat.bin2: zodes-nat.zplc zodes-pair.zpl zb-rsa-pubkey.pem zc-rsa-pubkey.pem
+	$(ZPLC) -c zodes-nat.zplc -k $(KEY) -f v2 -o $@ zodes-pair.zpl
 
 # Rejoin-after-expiry fixture (zl-zipline#271): zodes-pair plus a UDP/53
 # service on zc that needs zb's short-lived `device.hostname` attribute.
