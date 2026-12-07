@@ -700,7 +700,8 @@ impl FastpathWorker {
     /// Egress a ZDP packet on the given link ID, according to the given ZPI.
     /// The ZPI header will be added to the packet. A packet marked
     /// `TO_ADDR` goes to the address it names instead
-    /// ([Self::substrate_egress_to_addr]).
+    /// ([Self::substrate_egress_to_addr]), and one also marked `ZBOLT` is a
+    /// ZBOLT datagram, sent verbatim ([Self::zbolt_egress]).
     pub fn substrate_egress(&mut self, mut pkt: Packet) {
         if pkt.metadata().flags & crate::packet::flags::TO_ADDR != 0 {
             return self.substrate_egress_to_addr(pkt);
@@ -746,6 +747,9 @@ impl FastpathWorker {
         let Ok(addrs) = crate::queues::EgressAddrs::read_from_buf(&mut pkt) else {
             return self.drop_and_count(pkt, FastpathCounterType::BadStructure);
         };
+        if pkt.metadata().flags & crate::packet::flags::ZBOLT != 0 {
+            return self.zbolt_egress(pkt, addrs);
+        }
         let is_km = matches!(zdp::ZdpBaseHeader::ref_from_prefix(pkt.body()),
             Ok((hdr, _)) if hdr.packet_type == zdp::ZdpPacketType::KeyManagement);
         if !is_km {
@@ -759,6 +763,25 @@ impl FastpathWorker {
             &self.batch_counters,
         );
         encrypt_null(&mut pkt);
+        self.substrate_egress_q.push(QueuedEgressPacket {
+            pkt,
+            dst: addrs.dst(),
+            src: addrs.src(),
+        });
+    }
+
+    /// Egress a ZBOLT datagram to the address in `addrs`
+    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_zbolt_to_addr]). It
+    /// goes out verbatim: no ZPI header, no encryption or checksum, and no
+    /// capture, which assumes ZDP. This is the one unencrypted send path that
+    /// carries no ZDP, so ZBOLT checks the bytes first and anything that is
+    /// not a ZBOLT message is refused (docs/ZBOLT.md).
+    fn zbolt_egress(&mut self, pkt: Packet, addrs: crate::queues::EgressAddrs) {
+        if !crate::zbolt::check_egress(pkt.body(), &self.batch_counters) {
+            debug!(target: DATAPATH, "refusing a ZBOLT egress packet that is not a ZBOLT message");
+            self.buffers.push(pkt.destroy());
+            return;
+        }
         self.substrate_egress_q.push(QueuedEgressPacket {
             pkt,
             dst: addrs.dst(),
@@ -1535,6 +1558,94 @@ mod test {
                 assert!(returned, "the buffer is returned for {what}");
             }
         }
+    }
+
+    /// zl-zipline#330: a ZBOLT punch enqueued to an address goes out to that
+    /// address, from the given interface, exactly as the two bytes it is: no
+    /// ZPI byte in front, no null checksum behind. It counts as a punch sent.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_zbolt_punch_to_an_address_goes_out_verbatim() {
+        let (asm, mut worker, mut recv) = zbolt_egress_worker();
+        let (dst, src) = zbolt_egress_addrs();
+        let mut punch = crate::mgmt::core::new_heap_packet();
+        punch.put(&crate::zbolt::wire::encode(crate::zbolt::wire::Message::Punch)[..]);
+        assert!(
+            asm.mgmt_substrate_egress
+                .try_enqueue_zbolt_to_addr(&dst, &src, &mut punch)
+        );
+
+        worker.substrate_egress(recv());
+
+        let out = worker.substrate_egress_q.pop().expect("sent");
+        assert_eq!((out.dst, out.src), (dst, src));
+        assert_eq!(out.pkt.body(), [ZPI_ZBOLT, 0x80]);
+        for (counter, value) in worker.batch_counters.iter() {
+            let want = u64::from(counter == FastpathCounterType::ZboltPunchesSent);
+            assert_eq!(value.get_count(), want, "{counter}");
+        }
+    }
+
+    /// zl-zipline#330: the ZBOLT egress is the one path that sends without
+    /// encryption, so it refuses anything that is not a ZBOLT message: ZDP
+    /// bytes (a key-management packet under ZPI 0), a `ZPI_ZBOLT` byte with
+    /// a malformed or unknown message behind it, and an empty packet. Each
+    /// is dropped, counted as `ZBOLT Egress Refused`, and nothing is sent.
+    #[tokio::test(flavor = "local")]
+    async fn test_the_zbolt_egress_refuses_anything_but_a_zbolt_message() {
+        let not_zbolt: [&[u8]; 5] = [
+            &[ZPI_0, 0x01, 0x02],
+            &[ZPI_ZBOLT],
+            &[ZPI_ZBOLT, 0x80, 0x00],
+            &[ZPI_ZBOLT, 0x81],
+            &[],
+        ];
+        for bytes in not_zbolt {
+            let (asm, mut worker, mut recv) = zbolt_egress_worker();
+            let (dst, src) = zbolt_egress_addrs();
+            let mut pkt = crate::mgmt::core::new_heap_packet();
+            pkt.put(bytes);
+            assert!(
+                asm.mgmt_substrate_egress
+                    .try_enqueue_zbolt_to_addr(&dst, &src, &mut pkt)
+            );
+            let pool = worker.buffers.len();
+
+            worker.substrate_egress(recv());
+
+            assert!(worker.substrate_egress_q.is_empty(), "{bytes:02x?} is sent");
+            assert_eq!(worker.buffers.len(), pool + 1, "{bytes:02x?}: buffer kept");
+            for (counter, value) in worker.batch_counters.iter() {
+                let want = u64::from(counter == FastpathCounterType::ZboltEgressRefused);
+                assert_eq!(value.get_count(), want, "{counter} for {bytes:02x?}");
+            }
+        }
+    }
+
+    /// A worker whose assembly's management egress queue the test can read,
+    /// with a function that takes the next packet off that queue, as the
+    /// fastpath does before [FastpathWorker::substrate_egress].
+    fn zbolt_egress_worker() -> (Arc<Assembly>, FastpathWorker, impl FnMut() -> Packet) {
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let (mgmt_tx, mut mgmt_rx) = crate::packet_queue::packet_queue(8);
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+            mgmt_substrate_egress: Some(crate::queues::MgmtSubstrateEgress::new(mgmt_tx)),
+            ..TestAssemblyBuilder::new()
+        }));
+        let worker = test_worker(asm.clone());
+        let recv = move || {
+            mgmt_rx
+                .try_recv(vec![0u8; PACKET_BUFFER_SIZE].into_boxed_slice())
+                .unwrap()
+        };
+        (asm, worker, recv)
+    }
+
+    /// The destination and source the ZBOLT egress tests send with.
+    fn zbolt_egress_addrs() -> (SubstrateAddr, net_defs::ScopedIpAddr) {
+        (
+            SubstrateAddr::from(([192, 0, 2, 9], 5000)),
+            net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into()),
+        )
     }
 
     /// A fastpath worker on `asm` with a few buffers and no security

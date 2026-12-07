@@ -121,8 +121,38 @@ impl MgmtSubstrateEgress {
         src: &net_defs::ScopedIpAddr,
         packet: &mut Packet,
     ) -> bool {
+        self.try_enqueue_flagged_to_addr(dst, src, packet, packet::flags::TO_ADDR)
+    }
+
+    /// Try to enqueue a ZBOLT datagram (docs/ZBOLT.md) to be sent to
+    /// substrate address `dst` from interface `src`, on no link. The
+    /// fastpath sends its bytes verbatim, unencrypted, and refuses it unless
+    /// it is a ZBOLT message. The caller picks `src`. Returns `false` if
+    /// there is no room in the queue.
+    // The Puncher (zl-zipline#331) is the first caller outside tests.
+    #[allow(dead_code)]
+    pub fn try_enqueue_zbolt_to_addr(
+        &self,
+        dst: &SubstrateAddr,
+        src: &net_defs::ScopedIpAddr,
+        packet: &mut Packet,
+    ) -> bool {
+        let flags = packet::flags::TO_ADDR | packet::flags::ZBOLT;
+        self.try_enqueue_flagged_to_addr(dst, src, packet, flags)
+    }
+
+    /// Put an [EgressAddrs] header for `dst` and `src` in front of `packet`,
+    /// mark it with `flags` (which include `TO_ADDR`), and try to enqueue
+    /// it on no link. Returns `false` if there is no room in the queue.
+    fn try_enqueue_flagged_to_addr(
+        &self,
+        dst: &SubstrateAddr,
+        src: &net_defs::ScopedIpAddr,
+        packet: &mut Packet,
+        flags: packet::PacketFlags,
+    ) -> bool {
         *packet.alloc_zeroed_header::<EgressAddrs>() = EgressAddrs::new(dst, src);
-        packet.metadata_mut().flags |= packet::flags::TO_ADDR;
+        packet.metadata_mut().flags |= flags;
         self.try_enqueue_packet(LINK_ID_UNKNOWN, packet)
     }
 }
@@ -710,6 +740,42 @@ mod tests {
         drop(receiver);
         let mut pkt = packet_with_body(b"x");
         let _ = capture.try_enqueue_packet(&mut pkt, SystemTime::now(), 1);
+    }
+
+    /// zl-zipline#330: a ZBOLT datagram enqueued to an address comes off the
+    /// queue marked `TO_ADDR` and `ZBOLT`, with its destination and source
+    /// exactly as given, for IPv4 and for scoped IPv6, and its bytes
+    /// unchanged.
+    #[test]
+    fn test_enqueue_zbolt_to_addr_keeps_both_addresses_and_marks_zbolt() {
+        let (tx, mut rx) = packet_queue::packet_queue(4);
+        let egress = MgmtSubstrateEgress::new(tx);
+        let v6_dst = SubstrateAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::9".parse().unwrap(),
+            5000,
+            0,
+            3,
+        ));
+        let v6_src = net_defs::ScopedIpAddr::V6(net_defs::ScopedIpv6Addr::new(
+            "fe80::1".parse().unwrap(),
+            3,
+        ));
+        let v4_dst = SubstrateAddr::from(([192, 0, 2, 9], 5001));
+        let v4_src = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
+        for (dst, src) in [(v6_dst, v6_src), (v4_dst, v4_src)] {
+            let mut pkt = Packet::new(vec![0u8; config::PACKET_BUFFER_SIZE].into(), 128);
+            pkt.put(&[0x5Au8, 0x80][..]);
+            assert!(egress.try_enqueue_zbolt_to_addr(&dst, &src, &mut pkt));
+            let mut got = rx
+                .try_recv(vec![0u8; config::PACKET_BUFFER_SIZE].into())
+                .unwrap();
+            let flags = got.metadata().flags;
+            assert_ne!(flags & packet::flags::TO_ADDR, 0);
+            assert_ne!(flags & packet::flags::ZBOLT, 0);
+            let addrs = EgressAddrs::read_from_buf(&mut got).unwrap();
+            assert_eq!((addrs.dst(), addrs.src()), (dst, src));
+            assert_eq!(got.body(), [0x5A, 0x80]);
+        }
     }
 
     /// p90 (zl-zipline#291): a packet enqueued to an address comes off the

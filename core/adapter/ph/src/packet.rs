@@ -200,6 +200,12 @@ pub mod flags {
     /// packet names the destination
     /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_to_addr]).
     pub const TO_ADDR: PacketFlags = 4; // 100b
+
+    /// A ZBOLT datagram, always marked `TO_ADDR` too
+    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_zbolt_to_addr]).
+    /// The fastpath sends it verbatim, unencrypted, and only if it is a
+    /// ZBOLT message.
+    pub const ZBOLT: PacketFlags = 8; // 1000b
 }
 
 #[allow(dead_code)]
