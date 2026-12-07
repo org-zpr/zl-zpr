@@ -143,7 +143,9 @@ impl MgmtSubstrateEgress {
 
     /// Put an [EgressAddrs] header for `dst` and `src` in front of `packet`,
     /// mark it with `flags` (which include `TO_ADDR`), and try to enqueue
-    /// it on no link. Returns `false` if there is no room in the queue.
+    /// it on no link. Returns `false` if there is no room in the queue; the
+    /// header and flags are then taken off again, so the caller can retry
+    /// with the same packet.
     fn try_enqueue_flagged_to_addr(
         &self,
         dst: &SubstrateAddr,
@@ -151,9 +153,15 @@ impl MgmtSubstrateEgress {
         packet: &mut Packet,
         flags: packet::PacketFlags,
     ) -> bool {
+        let old_flags = packet.metadata().flags;
         *packet.alloc_zeroed_header::<EgressAddrs>() = EgressAddrs::new(dst, src);
         packet.metadata_mut().flags |= flags;
-        self.try_enqueue_packet(LINK_ID_UNKNOWN, packet)
+        if self.try_enqueue_packet(LINK_ID_UNKNOWN, packet) {
+            return true;
+        }
+        bytes::Buf::advance(packet, std::mem::size_of::<EgressAddrs>());
+        packet.metadata_mut().flags = old_flags;
+        false
     }
 }
 
@@ -740,6 +748,36 @@ mod tests {
         drop(receiver);
         let mut pkt = packet_with_body(b"x");
         let _ = capture.try_enqueue_packet(&mut pkt, SystemTime::now(), 1);
+    }
+
+    /// PR #26 review: when the queue is full, an enqueue to an address
+    /// leaves the packet as it was, so the caller can send the same packet
+    /// again once there is room. Before, the destination header and flags
+    /// stayed on it, and a retry carried two headers.
+    #[test]
+    fn test_a_full_queue_leaves_the_packet_unchanged_for_a_retry() {
+        let (tx, mut rx) = packet_queue::packet_queue(1);
+        let egress = MgmtSubstrateEgress::new(tx);
+        let dst = SubstrateAddr::from(([192, 0, 2, 9], 5001));
+        let src = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
+        let mut filler = Packet::new(vec![0u8; config::PACKET_BUFFER_SIZE].into(), 128);
+        assert!(egress.try_enqueue_packet(LINK_ID_UNKNOWN, &mut filler));
+
+        let mut punch = Packet::new(vec![0u8; config::PACKET_BUFFER_SIZE].into(), 128);
+        punch.put(&[0x5Au8, 0x80][..]);
+        assert!(!egress.try_enqueue_zbolt_to_addr(&dst, &src, &mut punch));
+        assert_eq!(punch.body(), [0x5A, 0x80]);
+        assert_eq!(punch.metadata().flags, 0);
+
+        rx.try_recv(vec![0u8; config::PACKET_BUFFER_SIZE].into())
+            .unwrap();
+        assert!(egress.try_enqueue_zbolt_to_addr(&dst, &src, &mut punch));
+        let mut got = rx
+            .try_recv(vec![0u8; config::PACKET_BUFFER_SIZE].into())
+            .unwrap();
+        let addrs = EgressAddrs::read_from_buf(&mut got).unwrap();
+        assert_eq!((addrs.dst(), addrs.src()), (dst, src));
+        assert_eq!(got.body(), [0x5A, 0x80]);
     }
 
     /// zl-zipline#330: a ZBOLT datagram enqueued to an address comes off the
