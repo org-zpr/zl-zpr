@@ -737,12 +737,14 @@ impl FastpathWorker {
         });
     }
 
-    /// Egress a key-management packet that names its own destination in an
-    /// [crate::queues::EgressAddrs] header and belongs to no link
-    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_to_addr]). It goes
+    /// Egress a packet that names its own destination in an
+    /// [crate::queues::EgressAddrs] header and belongs to no link. A ZBOLT
+    /// datagram ([crate::queues::MgmtSubstrateEgress::try_enqueue_zbolt_to_addr])
+    /// goes to [Self::zbolt_egress]. Anything else must be key management
+    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_to_addr]): it goes
     /// out under ZPI 0 with the null checksum, as key management on a link
-    /// does. Anything but key management is dropped: ZPI 0 carries nothing
-    /// else.
+    /// does, and anything but key management is dropped, since ZPI 0 carries
+    /// nothing else.
     fn substrate_egress_to_addr(&mut self, mut pkt: Packet) {
         let Ok(addrs) = crate::queues::EgressAddrs::read_from_buf(&mut pkt) else {
             return self.drop_and_count(pkt, FastpathCounterType::BadStructure);
