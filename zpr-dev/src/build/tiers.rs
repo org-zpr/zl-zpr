@@ -177,19 +177,14 @@ pub struct Probes {
     pub valkey_server: Option<PathBuf>,
     /// `python3` is on `PATH`.
     pub python3: bool,
-    /// `nft` is on `PATH`. With it, a failed `nft_nat` probe is the
-    /// kernel's gap, which the container route shares; without it, the
-    /// probe failed for want of the binary, which the container supplies.
-    pub nft: bool,
     /// Whether `unshare -nr nft <NFT_NAT_PROBE>` succeeded: `nft` is
     /// installed and the kernel gives an unprivileged network namespace the
     /// NAT and conntrack support `zode-nat-test.sh` needs (zl-zipline#332).
     /// The modules must already be loaded, or loaded on demand, since a
-    /// user namespace may not load them itself. `None` when not probed: in
-    /// a dry run, because the probe can make the kernel load a module, so it
-    /// is not read-only (spec-003 §6.2). `Some(false)` without user
-    /// namespaces, where the probe cannot run. The namespace and its
-    /// ruleset vanish with the command.
+    /// user namespace may not load them itself. See [`nft_nat_probe_result`]
+    /// for when it is `None` (not probed, in a dry run) and when it is
+    /// known to be `Some(false)` without running the probe. The namespace
+    /// and its ruleset vanish with the command.
     pub nft_nat: Option<bool>,
     /// `docker` is on `PATH`.
     pub docker: bool,
@@ -205,7 +200,7 @@ pub struct Probes {
 impl Probes {
     /// Probes the live host. With `dry_run` only the read-only checks run,
     /// as `--dry-run` requires (spec-003 §6.2): the nft probe, which may
-    /// load kernel modules, is left out (`nft_nat` is `None`).
+    /// load kernel modules, is left out ([`nft_nat_probe_result`]).
     pub fn gather(dry_run: bool) -> Probes {
         let valkey_server = std::env::var_os("VALKEY_SERVER_BIN")
             .map(PathBuf::from)
@@ -220,12 +215,12 @@ impl Probes {
             unprivileged_userns,
             valkey_server,
             python3: find_on_path("python3").is_some(),
-            nft: find_on_path("nft").is_some(),
-            // Inside the same kind of namespace the scripts use, so only
-            // worth asking when that namespace can be made.
-            nft_nat: (!dry_run).then(|| {
-                unprivileged_userns && command_succeeds("unshare", &["-nr", "nft", NFT_NAT_PROBE])
-            }),
+            nft_nat: nft_nat_probe_result(
+                dry_run,
+                unprivileged_userns,
+                find_on_path("nft").is_some(),
+                || command_succeeds("unshare", &["-nr", "nft", NFT_NAT_PROBE]),
+            ),
             docker,
             // Only worth asking when docker itself exists.
             docker_compose: docker && command_succeeds("docker", &["compose", "version"]),
@@ -341,24 +336,34 @@ pub const MISSING_USERNS: &str = "unprivileged user namespaces (unshare -nr fail
 /// The host route's missing nftables NAT prerequisite (zl-zipline#332),
 /// worded with the remedy: the `nft` binary, and on a kernel that does not
 /// load them on demand, the modules the NAT test's rules need.
-pub const MISSING_NFT_NAT: &str = "nftables NAT in a user namespace (unshare -nr nft failed; \
+pub const MISSING_NFT_NAT: &str = "nftables NAT in a user namespace (no nft on PATH, or unshare -nr nft failed; \
      install nftables, and load the nf_nat, nf_conntrack, nft_chain_nat, nft_masq and nft_ct modules \
      if the kernel does not load them on demand)";
 
-/// Why the container route cannot run the NAT test either: what
-/// [`select_netns_runner`] reports when the kernel itself lacks NAT in a
-/// user namespace ([`kernel_lacks_nat`]).
-pub const CONTAINER_SHARES_KERNEL: &str =
-    "the container shares this kernel, which lacks nftables NAT in a user namespace";
-
-/// True when the host's probes show the kernel, not the `nft` binary, is
-/// what fails `zode-nat-test.sh`'s NAT rules: user namespaces work, `nft`
-/// is installed, and the probe still failed. The container route runs on
-/// the same kernel, so it cannot help. When user namespaces fail the probe
-/// cannot run, and the kernel's support is unknown; the container is then
-/// still tried.
-fn kernel_lacks_nat(probes: &Probes) -> bool {
-    probes.unprivileged_userns && probes.nft && probes.nft_nat == Some(false)
+/// The value of [`Probes::nft_nat`]. Without a user namespace
+/// (`unprivileged_userns`) or without `nft` on `PATH` (`nft_on_path`) the
+/// probe cannot pass, which is known without running it, so even a dry run
+/// reports `Some(false)` (both checks are read-only). Otherwise a dry run
+/// leaves `probe` out, since it may load kernel modules, and reports `None`
+/// ("would probe"); a real run reports what `probe` returns.
+///
+/// A failed probe is a host-route gap only: from the host it cannot be told
+/// apart from a broken or old host `nft`, and the container brings its own
+/// `nft`, so the container stays a route. A kernel that truly lacks the
+/// support then fails there, at the script's own check, with the remedy.
+fn nft_nat_probe_result(
+    dry_run: bool,
+    unprivileged_userns: bool,
+    nft_on_path: bool,
+    probe: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if !unprivileged_userns || !nft_on_path {
+        Some(false)
+    } else if dry_run {
+        None
+    } else {
+        Some(probe())
+    }
 }
 
 /// The host route's own missing-prerequisite text: `missing: <gaps>`, or
@@ -411,8 +416,6 @@ pub fn select_netns_runner(probes: &Probes) -> Result<NetnsRunner, String> {
         Some("docker not found")
     } else if !probes.docker_daemon {
         Some("docker daemon not reachable")
-    } else if kernel_lacks_nat(probes) {
-        Some(CONTAINER_SHARES_KERNEL)
     } else {
         None
     };
@@ -1534,7 +1537,6 @@ mod tests {
             unprivileged_userns: true,
             valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
             python3: true,
-            nft: true,
             nft_nat: Some(true),
             docker: true,
             docker_compose: true,
@@ -1607,10 +1609,10 @@ mod tests {
     /// daemon answers, or no route at all, naming it, when none does.
     #[test]
     fn netns_host_route_requires_nft_nat() {
-        // No `nft` on the host: the container, which installs nftables, is
-        // still a route.
+        // From the host a failed probe cannot tell a kernel gap from a
+        // broken host `nft`, so the container, which brings its own, stays
+        // a route.
         let probes = Probes {
-            nft: false,
             nft_nat: Some(false),
             ..all_present()
         };
@@ -1620,18 +1622,6 @@ mod tests {
                 host_reason: format!("missing: {MISSING_NFT_NAT}"),
             })
         );
-
-        // `nft` is there and still fails: the kernel lacks the support, and
-        // the container shares the kernel, so neither route can run it.
-        let probes = Probes {
-            nft_nat: Some(false),
-            ..all_present()
-        };
-        let Err(reason) = select_netns_runner(&probes) else {
-            panic!("the container must not be chosen for a kernel gap");
-        };
-        assert!(reason.contains(MISSING_NFT_NAT), "{reason}");
-        assert!(reason.contains(CONTAINER_SHARES_KERNEL), "{reason}");
 
         let probes = Probes {
             nft_nat: Some(false),
@@ -1656,6 +1646,23 @@ mod tests {
             Ok(NetnsRunner::Container {
                 host_reason: format!("missing: {MISSING_USERNS}"),
             })
+        );
+    }
+
+    /// What `Probes::nft_nat` holds: no namespace or no `nft` on PATH is a
+    /// known gap even in a dry run (the PATH check is read-only); with both,
+    /// a dry run leaves the probe out, and a real run takes its answer.
+    #[test]
+    fn nft_nat_probe_result_runs_the_probe_only_when_it_can_tell() {
+        let never = || -> bool { panic!("the probe must not run") };
+        assert_eq!(nft_nat_probe_result(true, true, false, never), Some(false));
+        assert_eq!(nft_nat_probe_result(false, true, false, never), Some(false));
+        assert_eq!(nft_nat_probe_result(true, false, true, never), Some(false));
+        assert_eq!(nft_nat_probe_result(true, true, true, never), None);
+        assert_eq!(nft_nat_probe_result(false, true, true, || true), Some(true));
+        assert_eq!(
+            nft_nat_probe_result(false, true, true, || false),
+            Some(false)
         );
     }
 

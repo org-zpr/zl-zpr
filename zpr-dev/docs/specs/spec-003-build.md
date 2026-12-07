@@ -632,21 +632,24 @@ with `fully-random` and a `ct state` match. It is asked only when
 user namespaces it could not run and that gap is already named. A failure is
 one more host-route gap (`MISSING_NFT_NAT`), worded with the remedy:
 install nftables, and load `nf_nat`, `nf_conntrack`, `nft_chain_nat`,
-`nft_masq` and `nft_ct` when the kernel does not load them on demand. The
-container shares the host's kernel, so it supplies the `nft` binary but not
-a missing module. So when `nft` is installed on the host and the probe
-still fails, the kernel is the gap and neither route can run the test: the
-selector reports no route, naming both (`CONTAINER_SHARES_KERNEL`), and an
-explicit request is refused before anything is built. When `nft` is missing
-on the host, the container, whose image installs `nftables`, is selected
-like for any other host gap. When user namespaces fail, the probe cannot
-run and the kernel's support is unknown; the container is tried, and the
-script's own check reports a kernel gap there. The probe exists because a user namespace may not load a
+`nft_masq` and `nft_ct` when the kernel does not load them on demand. Like the
+other gaps it selects the container, whose image installs `nftables`, or
+skips, or fails an explicit request. The container shares the host's
+kernel, so it supplies the `nft` binary but not a missing module; still, a
+failed probe on the host cannot be told apart from a broken or old host
+`nft`, which the container would replace. So the container stays a route
+on any probe failure. If the kernel is the gap, the run fails in the
+container at the script's own check, with the remedy, after the build: the
+accepted cost of never skipping a tier that could have run. (A review pass
+had the selector refuse the container when `nft` was installed and the
+probe failed; review of the PR reversed it for this reason.) The probe exists because a user namespace may not load a
 module itself; on the kernel the script was written on, the nf_tables
 expression modules were loaded on demand for it, so the probe passes there
 without any setup. Because it can load a module, the probe is not
 read-only: a dry run leaves it out and plans the host route with
-`(nftables NAT: would probe)` (§6.2). The script checks again for runs outside `zpr-dev`: if
+`(nftables NAT: would probe)` (§6.2). The two read-only facts it depends
+on are still used: without user namespaces, or without `nft` on `PATH`, the
+probe cannot pass, and a dry run reports that gap as a real run would. The script checks again for runs outside `zpr-dev`: if
 its rules do not load it stops at once with the same remedy, rather than
 running every check against Zodes that are not behind NATs. CI's
 integration job loads the modules with `modprobe` before every script.

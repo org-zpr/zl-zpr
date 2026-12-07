@@ -2356,7 +2356,6 @@ mod tests {
             unprivileged_userns: true,
             valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
             python3: true,
-            nft: true,
             nft_nat: Some(true),
             docker: false,
             docker_compose: false,
