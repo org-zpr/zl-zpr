@@ -780,13 +780,22 @@ impl Assembly {
 /// the IPv6 wildcard (a dual-stack socket): a socket bound to IPv4, or to a
 /// concrete IPv6 address, cannot send there, and the fastpath treats that
 /// send error as fatal. The visa service does not filter a link's address
-/// by family, so this is where a dial or a punch to one is stopped.
+/// by family, so this is where a dial or a punch to one is stopped. An IPv6
+/// socket bound to an IPv4-mapped address (`::ffff:a.b.c.d`) is an IPv4
+/// sender: it reaches a plain or IPv4-mapped IPv4 peer, and no real IPv6
+/// one. An IPv4 socket takes only a plain IPv4 socket address.
 pub(crate) fn dial_interface(
     self_addr: std::net::SocketAddr,
     peer: std::net::SocketAddr,
 ) -> std::io::Result<ScopedIpAddr> {
-    let dual_stack = self_addr.is_ipv6() && self_addr.ip().is_unspecified();
-    if self_addr.is_ipv4() != peer.is_ipv4() && !dual_stack {
+    let reachable = match self_addr {
+        std::net::SocketAddr::V4(_) => peer.is_ipv4(),
+        std::net::SocketAddr::V6(_) if self_addr.ip().is_unspecified() => true,
+        std::net::SocketAddr::V6(_) => {
+            self_addr.ip().to_canonical().is_ipv4() == peer.ip().to_canonical().is_ipv4()
+        }
+    };
+    if !reachable {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!("substrate address {self_addr} cannot reach {peer}: another address family"),
@@ -1250,6 +1259,27 @@ pub mod test {
                 "{self_addr} -> {peer}"
             );
         }
+    }
+
+    /// p104 codex review pass 2: an IPv6 socket bound to an IPv4-mapped
+    /// address (`::ffff:a.b.c.d`) sends IPv4, so it may dial or punch a
+    /// plain IPv4 peer or an IPv4-mapped one. An IPv4 socket still takes only
+    /// a plain IPv4 destination: the kernel refuses an IPv6 socket address
+    /// on it, mapped or not.
+    #[test]
+    fn test_dial_interface_accepts_ipv4_mapped_addresses() {
+        let mapped_self: std::net::SocketAddr = "[::ffff:192.0.2.77]:5000".parse().unwrap();
+        let v4_peer: std::net::SocketAddr = "192.0.2.9:7011".parse().unwrap();
+        assert!(dial_interface(mapped_self, v4_peer).is_ok());
+
+        let mapped_peer: std::net::SocketAddr = "[::ffff:192.0.2.9]:7011".parse().unwrap();
+        assert!(dial_interface(mapped_self, mapped_peer).is_ok());
+        let v4_self: std::net::SocketAddr = "192.0.2.77:5000".parse().unwrap();
+        assert!(dial_interface(v4_self, mapped_peer).is_err());
+
+        // An IPv4-mapped bind still cannot reach real IPv6.
+        let v6_peer: std::net::SocketAddr = "[2001:db8::9]:7011".parse().unwrap();
+        assert!(dial_interface(mapped_self, v6_peer).is_err());
     }
 
     /// Give `asm` a sample of the visa service's clock that puts it
