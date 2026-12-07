@@ -1064,7 +1064,7 @@ mod test {
     /// keyed its packets are encrypted, which these tests do not model.
     fn forward(from: &mut PairEnd, to: &PairEnd) {
         while let Ok(mut pkt) = from.egress.try_recv(Box::new([0u8; PACKET_BUFFER_SIZE])) {
-            let dst = take_egress_addr(&mut pkt).or_else(|| {
+            let dst = crate::queues::take_egress_addr(&mut pkt).or_else(|| {
                 from.asm
                     .peer_table
                     .inspect(pkt.metadata().egress_link_id, |p| p.substrate_addr)
@@ -1127,23 +1127,12 @@ mod test {
         false
     }
 
-    /// The destination of a packet sent to an address rather than on a
-    /// link, taken off the packet as the fastpath takes it, or `None` for a
-    /// packet on a link.
-    fn take_egress_addr(pkt: &mut Packet) -> Option<SubstrateAddr> {
-        if pkt.metadata().flags & crate::packet::flags::TO_ADDR == 0 {
-            return None;
-        }
-        let addrs = crate::queues::EgressAddrs::read_from_buf(pkt).unwrap();
-        Some(addrs.dst())
-    }
-
     /// The packets queued on `egress`, as the fastpath would send them (ZDP
     /// base header first; any destination header taken off).
     fn drain(egress: &mut crate::packet_queue::Receiver<{ PACKET_BUFFER_SIZE }>) -> Vec<Packet> {
         let mut pkts = Vec::new();
         while let Ok(mut pkt) = egress.try_recv(Box::new([0u8; PACKET_BUFFER_SIZE])) {
-            take_egress_addr(&mut pkt);
+            crate::queues::take_egress_addr(&mut pkt);
             pkts.push(pkt);
         }
         pkts

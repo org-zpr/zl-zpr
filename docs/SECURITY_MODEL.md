@@ -1125,6 +1125,35 @@ not read the RFCs as a description of current guarantees.
   /64. A handshake message that fails to read is dropped and counted; the
   handshake continues. Unit-tested in `mgmt/dispatch.rs`, `km_noise.rs` and
   `zode_check.rs`.
+- **ZBOLT punches: a second unencrypted, unauthenticated datagram type**
+  ([zl-zipline#330](https://github.com/org-zpr/zl-zipline/issues/330),
+  [zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331);
+  ZBOLT.md). The non-owner of a direct link sends 2-byte `Punch` datagrams to
+  the owner's address so that its own NAT lets the owner's dial in
+  (ZODE_LINKS.md rule 2).
+  - **Where a Zode punches.** Only to a topology link's `Link.peer`, the
+    address the visa service gave it and the same trust the owner's dial
+    relies on (rule 13b); never to an address taken from a received packet.
+    A relay never punches. Each `setTopology` buys at most 10 punches per
+    link, and a pair that failed leaves the topology (rule 13a), so its
+    punching stops. A Zode can't be made to punch an address of an
+    attacker's choosing without control of the visa service.
+  - **What a received punch does.** It is counted and dropped at the first
+    byte of substrate ingress, before any peer lookup: no peer-table entry,
+    no link, no dial and no reply, so no amplification and no reflection.
+    The parser is fixed-size and fuzzed (`fuzz_zbolt_wire`).
+  - **What goes out unencrypted.** The ZBOLT egress refuses and counts
+    anything that is not a well-formed ZBOLT message, so it can never emit
+    ZDP bytes; and a peer cannot make ZDP send under the reserved ZPI (the
+    handshake refuses it).
+  - **What it reveals.** Nothing beyond the UDP header: a punch carries no
+    CN, no ZPR address and no other identity.
+  - **What it does not change.** Link authentication. A hole in a NAT only
+    lets the owner's handshake arrive; the return-address check, CA-signed
+    certificates and the CN rules (rule 3) still decide whether a link
+    exists. Unit- and link-layer-tested (`zbolt/`, `zode_links.rs`); the
+    two-NAT netns test is
+    [zl-zipline#332](https://github.com/org-zpr/zl-zipline/issues/332).
 - **A Windows Zode accepts direct links through Windows Firewall.** The
   ZIPLINE MSI installs an inbound rule, "Zipline (direct links)": `ph.exe`
   only, UDP 5000, every profile, removed with the package

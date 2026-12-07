@@ -73,6 +73,8 @@ impl MgmtProcessor {
 }
 
 /// MgmtSubstrateEgress allows mgmt to inject ZDP packets into the substrate egress fastpath.
+/// It is cloned for the Puncher's send function ([crate::zbolt::punch_sender]).
+#[derive(Clone)]
 pub struct MgmtSubstrateEgress {
     queue: packet_queue::Sender<{ config::PACKET_BUFFER_SIZE }>,
 }
@@ -129,8 +131,6 @@ impl MgmtSubstrateEgress {
     /// fastpath sends its bytes verbatim, unencrypted, and refuses it unless
     /// it is a ZBOLT message. The caller picks `src`. Returns `false` if
     /// there is no room in the queue.
-    // The Puncher (zl-zipline#331) is the first caller outside tests.
-    #[allow(dead_code)]
     pub fn try_enqueue_zbolt_to_addr(
         &self,
         dst: &SubstrateAddr,
@@ -605,6 +605,19 @@ impl AdapterManagerFactory {
             sender: self.0.make(ret_q),
         }
     }
+}
+
+/// Test helper: the destination of a packet enqueued to an address rather
+/// than on a link, taken off the packet as the fastpath takes it, or `None`
+/// for a packet on a link.
+#[cfg(test)]
+pub(crate) fn take_egress_addr(pkt: &mut Packet) -> Option<SubstrateAddr> {
+    if pkt.metadata().flags & packet::flags::TO_ADDR == 0 {
+        return None;
+    }
+    use zpr_ext::zerocopy::FromBytesExt;
+    let addrs = EgressAddrs::read_from_buf(pkt).unwrap();
+    Some(addrs.dst())
 }
 
 #[cfg(test)]

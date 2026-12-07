@@ -24,10 +24,10 @@ this document disagree; when it completes, its decisions move into
 
 ## Why
 
-A direct link exists today only between two Zodes that can each reach the
-other. Behind a home or office NAT the owner's dial (ZODE_LINKS.md rule 1)
-reaches the non-owner's NAT, nothing has opened that NAT, and the packet is
-dropped: rule 2 says the non-owner never sends. ZBOLT has the non-owner send
+Without ZBOLT a direct link exists only between two Zodes that can each
+reach the other. Behind a home or office NAT the owner's dial (ZODE_LINKS.md
+rule 1) reaches the non-owner's NAT, nothing has opened that NAT, and the
+packet is dropped, because the non-owner only answers. ZBOLT has the non-owner send
 small `Punch` datagrams toward the owner, which open the non-owner's NAT so
 the owner's next dial gets through.
 
@@ -99,10 +99,11 @@ the fastpath asks ZBOLT to check the bytes (`zbolt::check_egress`) and
 refuses, drops and counts anything that is not a well-formed ZBOLT message.
 It can never emit ZDP bytes. The caller chooses the source interface.
 
-## Punching (Z2)
+## Punching
 
-This section is the master plan's design; it is built by
-org-zpr/zl-zipline#331.
+The non-owner of a direct link opens its own NAT toward the owner by
+punching while the owner dials (org-zpr/zl-zipline#331). The link layer
+decides whether and when (P1, P2, P4); the Puncher decides how (P3).
 
 **P1. Eligibility (link layer).** A Zode punches toward a topology link's
 `Link.peer` only when all of these hold: the link is a topology link this Zode
@@ -115,12 +116,19 @@ relay; the link is not this Zode's initial link; and the link's record is not
 `down` (rule 13a), and every later `setTopology` the owner treats as a retry
 (rule 13). The owner is unchanged: its dial already opens its own NAT.
 
-**P3. Run.** A run sends one `Punch` at once, then one every second, until
-`LINK_UP_WINDOW` (10 s) has passed since it started. A restart replaces the
-run and its window. At most one run exists per peer CN.
+A link still in the topology that is no longer eligible (it has lost its
+`Link.peer`, say) is not punched either: `apply_topology` either starts or
+stops the run of every link it keeps.
 
-**P4. Stop.** A run stops early when its link comes up, when its link leaves
-the topology (rule 12), or when the Zode stops.
+**P3. Run.** A run sends one `Punch` at once, then one every second
+(`PUNCH_INTERVAL`), until `LINK_UP_WINDOW` (10 s) has passed since it
+started. A restart replaces the run and its window, toward the latest
+`Link.peer`. At most one run exists per peer CN. A punch that can't be
+queued (no route to the address, or a full egress queue) is logged at debug
+and dropped; the run's next punch is the retry.
+
+**P4. Stop.** A run stops early when its link comes up (`link_up`), when its
+link leaves the topology (rule 12), or when the Zode stops.
 
 **P5. Receive.** As in "Receiving" above.
 
@@ -165,9 +173,12 @@ Fastpath counters (`counters.rs`), summed over the fastpath workers:
 - **Built (org-zpr/zl-zipline#330):** the reserved ZPI and the handshake's
   refusal of it, the wire format, the ingress demux and `zbolt::receive`,
   the guarded to-address egress, the counters and the fuzz target.
-- **Not built yet:** nothing sends a punch. The Puncher and the link-layer
-  hook (P1-P4) are org-zpr/zl-zipline#331; the netns test with two NATs is
-  org-zpr/zl-zipline#332.
+- **Built (org-zpr/zl-zipline#331):** punching (P1-P4): the Puncher, its
+  send function, `punch_target` and the link-layer hooks. Unit and
+  link-layer tests only.
+- **Not built yet:** the netns test with two Zodes behind two NATs,
+  org-zpr/zl-zipline#332. Until it lands, nothing has shown a direct link
+  coming up through a NAT.
 - ZBOLT datagrams are not captured by the packet-capture facility.
 - There is no per-link "punching" state in `ph-cli link show`; the counters
   are the only view.
@@ -190,5 +201,9 @@ All paths under `core/adapter/ph/src/` unless noted.
 | The first-byte demux | `fastpath.rs` (`substrate_ingress`) |
 | The to-address egress and its flag | `queues.rs` (`try_enqueue_zbolt_to_addr`), `packet.rs` (`flags::ZBOLT`), `fastpath.rs` (`zbolt_egress`) |
 | Refusing a requested `ZPI_ZBOLT` | `km_noise.rs` (`parse_km_payload`); the ZPIs a Zode asks for, `link_state.rs` |
+| Punch runs: cadence, window, cancellation | `zbolt/puncher.rs` (`Puncher`, `PUNCH_INTERVAL`) |
+| Sending one punch (fresh packet, source interface, to-address egress) | `zbolt/mod.rs` (`punch_sender`) |
+| Whether to punch (P1) and when to start and stop (P2, P4) | `zode_links.rs` (`punch_target`, `apply_topology`, `link_up`) |
+| The Puncher's owner | `assembly.rs` (`Assembly::puncher`) |
 | Counters | `counters.rs` |
 | Fuzz target | `core/fuzz/fuzz_targets/fuzz_zbolt_wire.rs` |

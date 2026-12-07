@@ -13,13 +13,20 @@
 //!   datagram.
 //! - Checking a datagram about to be sent ([check_egress]): the ZBOLT
 //!   egress is unencrypted, so it sends nothing but ZBOLT messages.
+//! - Opening a path ([puncher]): punch runs, their cadence and window.
+//!   [punch_sender] is how a running Zode's Puncher sends.
 //!
 //! Whether a path should be opened is the link layer's decision, not
 //! ZBOLT's.
 
+pub mod puncher;
 pub mod wire;
 
 use crate::counters::{FastpathCounterType, FastpathCounters};
+use crate::prelude::*;
+use crate::queues::MgmtSubstrateEgress;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Receive a ZBOLT datagram: substrate ingress hands over every datagram
 /// whose first byte is `ZPI_ZBOLT`, before any ZDP processing. It is counted
@@ -45,4 +52,33 @@ pub fn check_egress(datagram: &[u8], counters: &FastpathCounters) -> bool {
     };
     counters[counter].increment();
     allowed
+}
+
+/// The send function a running Zode gives its [puncher::Puncher]: each call
+/// enqueues one `Punch` to `dst` on the substrate egress `egress`, from the
+/// local address a dial from `self_addr` to `dst` would use. It holds the
+/// egress queue and the address, never the `Assembly` that owns the
+/// Puncher.
+pub fn punch_sender(egress: MgmtSubstrateEgress, self_addr: SocketAddr) -> puncher::SendPunch {
+    Arc::new(move |dst| send_punch(&egress, self_addr, dst))
+}
+
+/// Enqueue one `Punch` to `dst` on `egress`, sent from the interface a dial
+/// from `self_addr` to `dst` would use (`dial_interface`). Nothing is
+/// counted here: the fastpath's [check_egress] counts the punch when it goes
+/// out. A punch that cannot be sent (no route, a full queue) is logged and
+/// dropped; the run's next punch is a second chance.
+fn send_punch(egress: &MgmtSubstrateEgress, self_addr: SocketAddr, dst: SocketAddr) {
+    let src = match crate::assembly::dial_interface(self_addr, dst) {
+        Ok(src) => src,
+        Err(e) => {
+            debug!(target: LINK_STATE, "ZBOLT punch to {dst} not sent: no route: {e}");
+            return;
+        }
+    };
+    let mut packet = crate::mgmt::core::new_heap_packet();
+    packet.put(&wire::encode(wire::Message::Punch)[..]);
+    if !egress.try_enqueue_zbolt_to_addr(&dst, &src, &mut packet) {
+        debug!(target: LINK_STATE, "ZBOLT punch to {dst} not sent: substrate egress queue full");
+    }
 }
