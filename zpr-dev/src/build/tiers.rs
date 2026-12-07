@@ -177,6 +177,14 @@ pub struct Probes {
     pub valkey_server: Option<PathBuf>,
     /// `python3` is on `PATH`.
     pub python3: bool,
+    /// `unshare -nr nft <NFT_NAT_PROBE>` succeeded (asked only when
+    /// `unprivileged_userns` holds): `nft` is installed and
+    /// the kernel gives an unprivileged network namespace the NAT and
+    /// conntrack support `zode-nat-test.sh` needs (zl-zipline#332). The
+    /// modules must already be loaded, or loaded on demand, since a user
+    /// namespace may not load them itself. Read-only like the userns probe:
+    /// the namespace and its ruleset vanish with the command.
+    pub nft_nat: bool,
     /// `docker` is on `PATH`.
     pub docker: bool,
     /// `docker compose version` succeeded (the compose v2 plugin exists).
@@ -197,13 +205,18 @@ impl Probes {
             .filter(|path| path.is_file())
             .or_else(|| find_on_path("valkey-server"));
         let docker = find_on_path("docker").is_some();
+        // The same invocation the scripts re-exec under, so a pass here
+        // means the scripts' own `unshare -nr` will pass too.
+        let unprivileged_userns = command_succeeds("unshare", &["-nr", "true"]);
         Probes {
             linux: cfg!(target_os = "linux"),
-            // The same invocation the scripts re-exec under, so a pass here
-            // means the scripts' own `unshare -nr` will pass too.
-            unprivileged_userns: command_succeeds("unshare", &["-nr", "true"]),
+            unprivileged_userns,
             valkey_server,
             python3: find_on_path("python3").is_some(),
+            // Inside the same kind of namespace the scripts use, so only
+            // worth asking when that namespace can be made.
+            nft_nat: unprivileged_userns
+                && command_succeeds("unshare", &["-nr", "nft", NFT_NAT_PROBE]),
             docker,
             // Only worth asking when docker itself exists.
             docker_compose: docker && command_succeeds("docker", &["compose", "version"]),
@@ -214,6 +227,17 @@ impl Probes {
         }
     }
 }
+
+/// The ruleset [`Probes::gather`] loads to probe for nftables NAT: what
+/// `zode-nat-test.sh`'s NATs use (a masquerade with `fully-random` for its
+/// negative control, and a `ct state` match for the input drop), so a pass
+/// means the script's own `nft` calls will load. One argument, commands
+/// separated by `;`, so the probe needs no stdin or file.
+const NFT_NAT_PROBE: &str = "add table ip zpr_probe; \
+     add chain ip zpr_probe nat { type nat hook postrouting priority srcnat; }; \
+     add rule ip zpr_probe nat masquerade fully-random; \
+     add chain ip zpr_probe input { type filter hook input priority filter; }; \
+     add rule ip zpr_probe input ct state established,related accept";
 
 /// True when running `program args` exits 0, treating a spawn failure as a
 /// failed probe rather than an error — a missing binary is exactly what the
@@ -305,6 +329,13 @@ pub enum NetnsRunner {
 pub const MISSING_USERNS: &str = "unprivileged user namespaces (unshare -nr failed; \
      on Ubuntu 24.04+ set kernel.apparmor_restrict_unprivileged_userns=0)";
 
+/// The host route's missing nftables NAT prerequisite (zl-zipline#332),
+/// worded with the remedy: the `nft` binary, and on a kernel that does not
+/// load them on demand, the modules the NAT test's rules need.
+pub const MISSING_NFT_NAT: &str = "nftables NAT in a user namespace (unshare -nr nft failed; \
+     install nftables, and load the nf_nat, nf_conntrack, nft_masq and nft_ct modules \
+     if the kernel does not load them on demand)";
+
 /// The host route's own missing-prerequisite text: `missing: <gaps>`, or
 /// `None` when the host route can run. Linux is deliberately not listed
 /// here: the selector refuses a non-Linux host before routing, because
@@ -319,6 +350,11 @@ fn host_route_reason(probes: &Probes) -> Option<String> {
     }
     if !probes.python3 {
         missing.push("python3");
+    }
+    // Without user namespaces the nft probe could not run at all, so it
+    // says nothing beyond the gap already named.
+    if probes.unprivileged_userns && !probes.nft_nat {
+        missing.push(MISSING_NFT_NAT);
     }
     if missing.is_empty() {
         return None;
@@ -1467,6 +1503,7 @@ mod tests {
             unprivileged_userns: true,
             valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
             python3: true,
+            nft_nat: true,
             docker: true,
             docker_compose: true,
             docker_daemon: true,
@@ -1530,6 +1567,49 @@ mod tests {
             panic!("netns must skip off linux");
         };
         assert!(reason.to_lowercase().contains("linux"), "{reason}");
+    }
+
+    /// Without nftables NAT in a user namespace the host route cannot run
+    /// zode-nat-test.sh (zl-zipline#332): the gap is named with its remedy,
+    /// and like any other host gap it selects the docker fallback when a
+    /// daemon answers, or no route at all, naming it, when none does.
+    #[test]
+    fn netns_host_route_requires_nft_nat() {
+        let probes = Probes {
+            nft_nat: false,
+            ..all_present()
+        };
+        assert_eq!(
+            select_netns_runner(&probes),
+            Ok(NetnsRunner::Container {
+                host_reason: format!("missing: {MISSING_NFT_NAT}"),
+            })
+        );
+
+        let probes = Probes {
+            nft_nat: false,
+            docker_daemon: false,
+            ..all_present()
+        };
+        let TierGate::Skip(reason) = netns_gate(&probes) else {
+            panic!("netns must skip with neither route");
+        };
+        assert!(reason.contains(MISSING_NFT_NAT), "{reason}");
+        assert!(reason.contains("nftables"), "the remedy is named: {reason}");
+
+        // Without user namespaces the nft probe cannot run, so only the
+        // user-namespace gap is named.
+        let probes = Probes {
+            unprivileged_userns: false,
+            nft_nat: false,
+            ..all_present()
+        };
+        assert_eq!(
+            select_netns_runner(&probes),
+            Ok(NetnsRunner::Container {
+                host_reason: format!("missing: {MISSING_USERNS}"),
+            })
+        );
     }
 
     /// The dry-run planned-tier line for netns (zipline#92 step 5;

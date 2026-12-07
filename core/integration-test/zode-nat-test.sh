@@ -108,10 +108,15 @@ function put_behind_nat() {
 # conntrack confirms them; replies to masqueraded flows are forwarded, not
 # input, so they pass. The NAT's own address on br0 answers nothing else
 # in this test.
+#
+# Exits the test at once if nft cannot load the rules: without them the
+# Zodes would not be behind NATs at all, and every check after this would
+# test something else. zpr-dev's netns tier probes for the same
+# (zpr-dev/src/build/tiers.rs, MISSING_NFT_NAT).
 function nat_up() {
   local NAT=$1 MODE=${2:-}
   in_ns "zpr-$NAT" sysctl -qw net.ipv4.ip_forward=1
-  in_ns "zpr-$NAT" nft -f - << EOF
+  if ! in_ns "zpr-$NAT" nft -f - << EOF
 table ip nat {
   chain postrouting {
     type nat hook postrouting priority srcnat;
@@ -126,6 +131,12 @@ table ip filter {
   }
 }
 EOF
+  then
+    echo "ERROR: nft could not load the NAT rules in zpr-$NAT." >&2
+    echo "Install nftables, and load the nf_nat, nf_conntrack, nft_masq and nft_ct" >&2
+    echo "modules if the kernel does not load them on demand." >&2
+    exit 1
+  fi
 }
 
 # Build this test's network (the diagram above), natc with masquerade
