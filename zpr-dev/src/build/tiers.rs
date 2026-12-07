@@ -233,13 +233,14 @@ impl Probes {
 }
 
 /// The ruleset [`Probes::gather`] loads to probe for nftables NAT: what
-/// `zode-nat-test.sh`'s NATs use (a masquerade with `fully-random` for its
-/// negative control, and a `ct state` match for the input drop), so a pass
-/// means the script's own `nft` calls will load. One argument, commands
-/// separated by `;`, so the probe needs no stdin or file.
+/// `zode-nat-test.sh`'s NATs use (a UDP masquerade to a port range with
+/// `fully-random` for its negative control, and a `ct state` match for the
+/// input drop), so a pass means the script's own `nft` calls will load.
+/// One argument, commands separated by `;`, so the probe needs no stdin or
+/// file.
 const NFT_NAT_PROBE: &str = "add table ip zpr_probe; \
      add chain ip zpr_probe nat { type nat hook postrouting priority srcnat; }; \
-     add rule ip zpr_probe nat masquerade fully-random; \
+     add rule ip zpr_probe nat meta l4proto udp masquerade to :10000-19999 fully-random; \
      add chain ip zpr_probe input { type filter hook input priority filter; }; \
      add rule ip zpr_probe input ct state established,related accept";
 

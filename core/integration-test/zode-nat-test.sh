@@ -49,9 +49,9 @@
 #      LINK_UP_WINDOW. A fresh leg rather than switching natc in leg 1:
 #      the live conntrack entries would keep leg 1's mappings, and
 #      conntrack-tools, which could flush them, is not a prerequisite.
-#      (`fully-random` could, about once in 28,000 runs, pick the same
-#      public port for zc's punch as for its relay flow; the link would
-#      then come up and this leg fail. Not guarded against.)
+#      natc draws relay-bound ports and all other ports from two disjoint
+#      ranges, so a random pick can never give zc's punch the port the
+#      relay observed (which would let the link come up and fail the leg).
 # In both legs zc sends no more punches than its punch runs allow, and it
 # stops: once the link is up (leg 1), and once its last run's window has
 # passed (leg 2).
@@ -89,6 +89,11 @@ LINK_UP_WINDOW=10
 # The most punches one run sends: one at once, then one every
 # PUNCH_INTERVAL (1 s, zbolt/puncher.rs) until LINK_UP_WINDOW has passed.
 PUNCHES_PER_RUN=10
+# natc's public port ranges in the symmetric leg: one for traffic to the
+# relay, one for everything else (zc's punches toward zb), so a random
+# pick can never give the punch the port the relay observed.
+SYMMETRIC_RELAY_PORTS=10000-19999
+SYMMETRIC_OTHER_PORTS=20000-29999
 # How long the NATs keep an established UDP mapping that sees no traffic
 # (conntrack's default is 120 s). Below the 60 s idle of step 1b, so the
 # link survives it only if keep-alives (every 3 s, docs/ZDP.md) refresh
@@ -123,8 +128,10 @@ function put_behind_nat() {
 
 # Make namespace zpr-NAT ($1) a NAT router between its lan0 and its veth0
 # on br0. $2 is empty for a NAT that keeps the source port for every
-# destination when it can (masquerade's default), or `fully-random` for
-# one that picks a random port for each new destination.
+# destination when it can (masquerade's default), or `symmetric` for one
+# that picks a random port for each new destination (`fully-random`):
+# from SYMMETRIC_RELAY_PORTS for traffic to the relay, and from
+# SYMMETRIC_OTHER_PORTS for the rest.
 #
 # Unsolicited packets on veth0 are dropped in the input hook, before
 # conntrack confirms them; replies to masqueraded flows are forwarded, not
@@ -143,13 +150,21 @@ function put_behind_nat() {
 # check: nothing would join, and the test fails.) zpr-dev's netns tier
 # probes for the nft support (zpr-dev/src/build/tiers.rs, MISSING_NFT_NAT).
 function nat_up() {
-  local NAT=$1 MODE=${2:-}
+  local NAT=$1 MASQUERADE='oifname "veth0" masquerade'
+  if [[ "${2:-}" == symmetric ]]; then
+    # nft applies the first rule that matches: the relay's first. A port
+    # range needs a transport-protocol match; the Zodes' substrate is UDP,
+    # and anything else gets a plain random mapping.
+    MASQUERADE="oifname \"veth0\" ip daddr $RELAY_SUBSTRATE_ADDR meta l4proto udp masquerade to :$SYMMETRIC_RELAY_PORTS fully-random
+    oifname \"veth0\" meta l4proto udp masquerade to :$SYMMETRIC_OTHER_PORTS fully-random
+    oifname \"veth0\" masquerade fully-random"
+  fi
   in_ns "zpr-$NAT" sysctl -qw net.ipv4.ip_forward=1
   if ! in_ns "zpr-$NAT" nft -f - << EOF
 table ip nat {
   chain postrouting {
     type nat hook postrouting priority srcnat;
-    oifname "veth0" masquerade $MODE
+    $MASQUERADE
   }
 }
 table ip filter {
@@ -173,8 +188,8 @@ EOF
   fi
 }
 
-# Build this test's network (the diagram above), natc with masquerade
-# mode $1 (see nat_up).
+# Build this test's network (the diagram above), natc in mode $1 (see
+# nat_up).
 function create_nat_network() {
   # The NATs take the place of Zodes on br0. create_zode_network gives
   # them a TUN too, which they never use.
@@ -271,9 +286,9 @@ function wait_past_last_punch_window() {
 # everything. Returns non-zero if any assertion fails.
 function run_leg() {
   local LEG=$1 RESULT=0 MODE=""
-  [[ "$LEG" == symmetric ]] && MODE=fully-random
+  [[ "$LEG" == symmetric ]] && MODE=symmetric
 
-  echo "== leg: $LEG (natc masquerade ${MODE:-keeps ports})"
+  echo "== leg: $LEG"
   mkdir "$LEG"
   cp ca.key ca.crt "$LEG"/
   pushd "$LEG" > /dev/null
@@ -344,11 +359,28 @@ function run_direct_checks() {
   return "$RESULT"
 }
 
+# Assert that the relay observed zc at a port in natc's relay-bound range
+# (SYMMETRIC_RELAY_PORTS), from its log line for zc's join
+# (bootstrap_handoff.rs). zc's punches leave from the other range, so the
+# address the visa service gives zb can never be the punch's.
+function assert_relay_port_range() {
+  local PORT
+  PORT=$(grep -oE "requesting bootstrap visas for \"zc\" observed at $(ere_escape "$NATC_WAN_ADDR"):[0-9]+" relay.log |
+    tail -n 1 | sed -E 's/.*://')
+  if [[ "$PORT" =~ ^[0-9]+$ ]] && ((PORT >= ${SYMMETRIC_RELAY_PORTS%-*} && PORT <= ${SYMMETRIC_RELAY_PORTS#*-})); then
+    echo "assertion OK: the relay observed zc at natc's relay-bound port $PORT"
+  else
+    echo "ASSERTION FAILED: the relay observed zc at port '$PORT', not in $SYMMETRIC_RELAY_PORTS"
+    return 1
+  fi
+}
+
 # Leg 2's checks (see the header), from the leg's directory.
 function run_symmetric_checks() {
   local RESULT=0 RX_BEFORE
 
   echo "== 2. the zb-zc link fails behind an address-dependent NAT"
+  assert_relay_port_range || RESULT=1
   # zb gives up after its LINK_UP_WINDOW and reports the link failed;
   # rule 13a then leaves the pair out of topology.
   wait_log_after 45 zb.log "$REPORT_ZC_FAILED" 0 "zb's attempt fails and it reports the link failed" || RESULT=1
