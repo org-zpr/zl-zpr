@@ -161,9 +161,9 @@ impl CandidateState {
 /// overlapping OIDC renewals are serialized. A visa request's refresh of a
 /// node's attributes reads it under [PolicyMgr::node_commit_lock] and gives
 /// way, writing nothing, while a renewal of the node's current session
-/// prepares: otherwise the refresh could commit what the renewal's own OIDC
-/// admission changed, and the renewal's commit-time recheck would then find
-/// the actor changed and refuse it. A renewal made under a session since
+/// prepares: otherwise the refresh could commit a change to the actor (a
+/// trusted-service attribute it re-fetched, say), and the renewal's
+/// commit-time recheck would then find the actor changed and refuse it. A renewal made under a session since
 /// replaced (a reconnect) can no longer commit, so it holds up neither the
 /// refresh nor the new session's renewals. It is a marker, not a lock:
 /// nothing waits on it, policy publication never reads it, and the
@@ -227,7 +227,10 @@ pub struct PolicyMgr {
     /// `authenticate` persist, `open`, the login-nonce mint, a node's
     /// attribute-refresh write and a disconnect's actor removal -- holds it
     /// through its write, and calls `connection_control::recheck_before_commit`
-    /// just before committing. `open`, the mint and a disconnect also hold it
+    /// just before committing. So do the two writes of any actor computed from
+    /// an earlier read of it (zl-zipline#322): a docked actor's `reauthorize`
+    /// and every attribute-refresh write, which commit only over the actor
+    /// they read. `open`, the mint and a disconnect also hold it
     /// from the read their write is based on; the others prepare without it
     /// (authentication, blob validation, the trusted-service fetch) and take it
     /// to commit, where the recheck rejects a preparation that went stale
@@ -351,8 +354,7 @@ impl PolicySnapshot {
     }
 
     /// The OIDC trusted service with id `id` in this snapshot, if its policy
-    /// declares one. A node's logout (zl-zipline#232) uses it to forget the
-    /// session anchors the dropped `user.zpr.authority` named.
+    /// declares one.
     pub fn oidc_service_by_id(&self, id: &str) -> Option<Arc<OidcTrustedService>> {
         self.0
             .oidc_services
@@ -600,9 +602,9 @@ impl PolicyMgr {
         let resolved_peers_by_node = resolver.resolve_topology(&policy).await?;
         let ts_definitions = trusted_service_definitions(&policy)?;
         // Stores are matched per service definition: a declaration identical to
-        // the live one keeps its store (and revision, and any cached/admitted
-        // data — an OIDC store rebuilt with an empty admitted cache would strip
-        // connected users' attributes until reconnect), while changed or new
+        // the live one keeps its store (and revision, and any cached data — an
+        // OIDC store rebuilt with a fresh revision would strip connected users'
+        // OIDC claims until they log in again), while changed or new
         // declarations build fresh. Matching is keyed on the service id, never
         // on definition-vector equality: `Policy::list_services` iterates a
         // HashMap, so vector order is meaningless across installs. The
@@ -1257,8 +1259,8 @@ mod tests {
 
     /// Per-service store reuse (PR #5 review): changing ONE trusted-service
     /// declaration must rebuild only that store. Unchanged declarations — here
-    /// an OIDC store whose admitted cache would be emptied by a rebuild — keep
-    /// their live store and revision, so connected OIDC users are not pruned.
+    /// an OIDC store whose rebuild would move its revision — keep their live
+    /// store and revision, so connected OIDC users are not pruned.
     #[tokio::test]
     async fn test_policy_update_reuses_unchanged_stores_per_service() {
         use crate::test_helpers::{
@@ -1302,6 +1304,13 @@ mod tests {
             ts_mgr.record_revision(&addr, &source, revision);
         }
         assert!(ts_mgr.stale_sources_for_actor(&addr).is_empty());
+        // The OIDC store has no per-actor revision records (its claims carry
+        // their own stamp), so its instance and revision are compared directly.
+        let oidc_before = mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap();
+        let oidc_revision = oidc_before.current_revision();
 
         // Change only the FILE declaration: the oidc store must be carried
         // over (same instance, same revision), only attrfile is stale.
@@ -1319,6 +1328,15 @@ mod tests {
             vec!["attrfile".to_string()],
             "only the changed declaration's store may be rebuilt"
         );
+        let oidc_after = mgr
+            .get_current_snapshot()
+            .oidc_service_by_id("google")
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&oidc_before, &oidc_after),
+            "the unchanged OIDC store is carried over"
+        );
+        assert_eq!(oidc_after.current_revision(), oidc_revision);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

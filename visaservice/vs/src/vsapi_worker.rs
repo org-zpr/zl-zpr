@@ -3007,6 +3007,84 @@ mod tests {
             .await;
     }
 
+    /// Behaviour 15 (zl-zipline#322): a node reconnecting at its live address
+    /// through `authorize_connect` only gains a link. Its stored actor --
+    /// OIDC claims, their stamp and the session anchors included -- is left
+    /// exactly as it was.
+    #[tokio::test]
+    async fn link_only_reconnect_changes_no_claims_stamp_or_anchors() {
+        use crate::connection_control::tests::{
+            oidc_base_claims, pinned_node_connect_request, pinned_oidc_node_fixture,
+        };
+        use crate::test_helpers::make_node_actor_defexp;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cn = "zode-322o.zpr";
+                let via = "fd5a:5052::3215";
+                let pinned = "fd5a:5052:90de::3215";
+                let (asm, _cc, privkey, addr) =
+                    pinned_oidc_node_fixture(cn, pinned, via.parse().unwrap()).await;
+                // Both nodes are live in the topology: a connect at the
+                // pinned address only adds the link between them.
+                asm.topo_mgr.add_node(addr).unwrap();
+                asm.topo_mgr.add_node(via.parse().unwrap()).unwrap();
+                let stored = || async {
+                    asm.actor_mgr
+                        .get_actor_by_zpr_addr(&addr)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                };
+                let before = stored().await;
+                assert!(
+                    before
+                        .get_attribute(&crate::trusted_services::claims_stamp_key("google"))
+                        .is_some(),
+                    "the node's claims are stamped"
+                );
+                assert!(
+                    before
+                        .get_attribute(&crate::trusted_services::session_iat_key("google"))
+                        .is_some(),
+                    "the node carries its session anchors"
+                );
+
+                // The calling node, live under its current session.
+                let mut caller = make_node_actor_defexp(via, "via.zpr", "[fd5a:5052::1215]:1234");
+                stamp_new_session(&mut caller);
+                asm.actor_mgr
+                    .add_node(&caller, false, &Default::default())
+                    .await
+                    .unwrap();
+                let handle: vsapi::v_s_handle::Client =
+                    capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), caller));
+                let mut claims = oidc_base_claims();
+                claims["email"] = serde_json::json!("other@example.com");
+                let mut req = handle.authorize_connect_request();
+                pinned_node_connect_request(&privkey, cn, pinned, claims)
+                    .write_to(&mut req.get().init_req());
+                let resp = req.send().promise.await.unwrap();
+                match resp.get().unwrap().get_resp().unwrap().which().unwrap() {
+                    vsapi::result::Which::Ok(_) => {}
+                    vsapi::result::Which::Error(e) => {
+                        let e = e.unwrap();
+                        panic!(
+                            "the reconnect must be authorized and its link installed: {:?} {:?}",
+                            e.get_code(),
+                            e.get_message().unwrap().to_str()
+                        );
+                    }
+                }
+
+                assert_eq!(
+                    stored().await,
+                    before,
+                    "the stored node, its claims, stamp and anchors included, is unchanged"
+                );
+            })
+            .await;
+    }
+
     /// zl-zipline#248 window 1 for `registerVss`: a VSS visa revoked between its
     /// preparation and the grant is not handed out (an internal error; the node
     /// calls `registerVss` again and gets a new one, J5b).

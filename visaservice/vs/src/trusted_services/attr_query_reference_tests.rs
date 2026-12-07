@@ -14,7 +14,7 @@ use zpr_attr_server::router::AppState;
 use zpr_attr_server::serve::{serve_with_listener, tls_acceptor_from_pem};
 use zpr_attr_server::store::AttrData;
 
-use super::TrustedServiceInterface;
+use super::AttributeLookup;
 use super::attr_query_store::AttrQueryStore;
 
 /// The reference server's data set: the spec's example actor plus a device

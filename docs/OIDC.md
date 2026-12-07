@@ -1071,6 +1071,27 @@ Decided for the old adapter dock's link reconnect
 ([zipline#166](https://github.com/org-zpr/zl-zipline/issues/166)); it holds
 for a Zode whose VS-API session is replaced (below).
 
+**OIDC claims live on the actor.** The connect, login and renewal arms put
+every claim `returns_attributes` maps on the actor as an authenticated claim,
+beside `user.zpr.authority`, and the actor write is the only place they live:
+a credential's claims reach an actor only through a committed authentication,
+and each session keeps its own. All OIDC session state lives on the actor
+and carries the provider revision it was established under; every reader
+rejects a mismatch. The claims, and the session anchors a renewal is bound to
+(`sub`, `auth_time` and `iat`), carry in the same actor write a stamp holding the
+provider revision captured before the token was validated. The store keeps
+only the provider configuration, keys and that revision, and offers no
+attribute lookup (trusted services split into a base contract and an
+optional `AttributeLookup` capability). The attribute refresh never asks the
+provider: it prunes expired claims, and strips all of them, judging only the
+copy it read, when a flush, a rebuilt store or a restart moved the revision
+since the token was validated; a renewal reads the session from the copy it
+loaded and is refused unless that copy's stamp equals the provider's
+revision. Invalidation is source-wide: a targeted `/changed` with identities
+is refused. Details in `docs/VISA_SERVICE.md`,
+*Design decisions*, *OIDC claims live on the actor*. (pd plan p96,
+[zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322))
+
 **A Zode's own login rides on the VS-API session, not on a link.** The login
 is a `reauthorize` of the node's own actor over its VS-API session. It does
 not use a link, a link's actor authorization or a ZDP renewal exchange; the
@@ -1185,9 +1206,10 @@ what the *Credential lifetimes and re-authentication* section above describes.
 - **The JWKS key source** — seeded keys, `CONNECT`-proxied refresh, stale
   tolerance (zipline#9), plus the ActorDb-backed proxy resolver and periodic
   refresher (zipline#19).
-- **The `oidc` trusted-service store and IdP service descriptor** (zipline#10),
-  with per-issuer identity scoping via `user.zpr.authority`
-  (`vs/src/oidc/store.rs`).
+- **The `oidc` trusted-service store and IdP service descriptor** (zipline#10)
+  (`vs/src/oidc/store.rs`). Since zl-zipline#322 the store cannot be queried:
+  the mapped claims are authenticated claims on the actor (see *Design
+  decisions*, *OIDC claims live on the actor*).
 - **The connect path** — OIDC blobs validated on connect,
   `user.zpr.authority` stamped from the vouching service,
   `POLICY_MIN_COMPILER_MINOR` raised to 17 (zipline#11); `visaservice/`
@@ -1263,8 +1285,8 @@ restart that drops the login and prompts the resident agent again.
   `max_auth_age_seconds > 0` with offline access on, and
   `max_auth_age_seconds >= expiration_seconds` (zipline#41). `compiler/`
   0.18.0.
-- **The dual clock** — `ValidatedToken` carries `iat`, the OIDC store records
-  `auth_time` and `iat` beside the attrs, `user.zpr.authority` expires at
+- **The dual clock** — `ValidatedToken` carries `iat`, each actor session's
+  anchors on the actor record `sub`, `auth_time` and `iat`, `user.zpr.authority` expires at
   `min(iat + expiration_seconds, auth_time + max_auth_age_seconds)`, and the
   `auth_time`-to-`iat` fallback is a hard rejection when the provider allows
   offline access (zipline#42). `POLICY_MIN_COMPILER_MINOR` raised to 18.

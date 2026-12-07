@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,6 +11,46 @@ use tokio::net::TcpListener;
 use zpr::policy_types::parse_attribute_mapping;
 
 use super::attribute_mapper::AttributeMapper;
+use super::{AttributeLookup, TrustedServiceInterface};
+use crate::error::ServiceError;
+
+/// A trusted service whose attributes arrive with a credential, as an OIDC
+/// provider's do: it has the base contract but no [AttributeLookup]. Its
+/// revision is set by the test and bumps on every flush.
+pub(crate) struct CredentialBorneService {
+    pub(crate) id: &'static str,
+    pub(crate) revision: AtomicU64,
+}
+
+impl CredentialBorneService {
+    /// A credential-borne service `id` currently at `revision`.
+    pub(crate) fn new(id: &'static str, revision: u64) -> Arc<Self> {
+        Arc::new(CredentialBorneService {
+            id,
+            revision: AtomicU64::new(revision),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TrustedServiceInterface for CredentialBorneService {
+    async fn flush(&self) -> Result<(), ServiceError> {
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn current_revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    fn get_source_id(&self) -> &str {
+        self.id
+    }
+
+    fn lookup(&self) -> Option<&dyn AttributeLookup> {
+        None
+    }
+}
 
 /// Build a mapper covering single-valued, multi-valued, and tag attributes.
 pub(super) fn test_mapper() -> AttributeMapper {

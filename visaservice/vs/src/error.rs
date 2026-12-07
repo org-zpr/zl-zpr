@@ -87,6 +87,12 @@ pub enum ServiceError {
     #[error("trusted service attributes indeterminate: {0}")]
     AttributesIndeterminate(String),
 
+    /// A write computed from an earlier read of an actor was not committed: the
+    /// stored actor is no longer the one read (another write landed, or the actor
+    /// left). Nothing was written; the caller may start over from a fresh read.
+    #[error("write conflict: {0}")]
+    WriteConflict(String),
+
     /// An error already classified for the VSAPI wire by the layer that produced
     /// it: carries the exact `ErrorCode` and `retry_in` to send. The VSAPI worker
     /// writes these verbatim instead of flattening to a blanket `authError`

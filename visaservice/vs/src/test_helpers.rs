@@ -1025,14 +1025,18 @@ pub struct MutableTrustedService {
     pub attrs: std::sync::Mutex<Vec<(String, String)>>,
     pub fail: std::sync::atomic::AtomicBool,
     pub revision: std::sync::atomic::AtomicU64,
+    /// How many lookups were asked of it, failed ones included.
+    pub lookups: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
-impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService {
+impl crate::trusted_services::AttributeLookup for MutableTrustedService {
     async fn get_attributes_for_actor(
         &self,
         _identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ServiceError::TrustedServiceInit("down".into()));
         }
@@ -1049,7 +1053,10 @@ impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService 
             })
             .collect())
     }
+}
 
+#[async_trait::async_trait]
+impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService {
     async fn flush(&self) -> Result<(), ServiceError> {
         self.revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1062,6 +1069,10 @@ impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService 
 
     fn get_source_id(&self) -> &str {
         TS_SOURCE
+    }
+
+    fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+        Some(self)
     }
 }
 
@@ -1077,6 +1088,7 @@ pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTr
         ),
         fail: std::sync::atomic::AtomicBool::new(false),
         revision: std::sync::atomic::AtomicU64::new(1),
+        lookups: std::sync::atomic::AtomicUsize::new(0),
     });
     asm.ts_mgr.update_services(vec![svc.clone()]);
     svc

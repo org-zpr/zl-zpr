@@ -23,7 +23,7 @@ use crate::config::ATTRIBUTE_REFRESH_AHEAD;
 use crate::error::ServiceError;
 use crate::logging::targets::VREQ;
 use crate::trusted_services::{
-    REVISION_NEVER, TrustedServicesMgr, derive_user_authority, lookup_identities,
+    REVISION_NEVER, TrustedServicesMgr, claims_stamp_key, derive_user_authority, lookup_identities,
 };
 
 /// What a refresh pass found. Kept separate from the act of applying it so the caller
@@ -77,6 +77,8 @@ impl RefreshOutcome {
 /// ### Errors
 /// - `StoreError` if the write back fails. No revision is recorded, so the next request
 ///   retries the whole refresh.
+/// - `WriteConflict` if the actor changed or left while the refresh was in flight
+///   ([commit_refresh]): nothing was written, and the refresh may start over.
 /// - `AttributesIndeterminate` if a revision-stale source could not be reached. The
 ///   actor has been stripped of that source's attributes and persisted in that state,
 ///   but callers must treat the result as a denial rather than evaluate it: absence is
@@ -90,21 +92,16 @@ pub(crate) async fn refresh_and_persist_actor(
     let psnap = asm.policy_mgr.get_current_snapshot();
     let policy = psnap.policy_arc();
     // The actor as read, before the refresh: its trusted services are queried outside
-    // the topology lock, so the commit below applies only what the refresh changed.
+    // the topology lock, so the commit below writes only over this same actor.
     let read_before = actor.clone();
     let outcome =
         refresh_expired_attributes(&asm.ts_mgr, &policy.lookup_identity_keys(), actor).await;
     if outcome.changed {
         // The attributes moved, so the services they grant may have too: the commit
         // recomputes them under the policy current then.
-        if !commit_refresh(asm, &read_before, actor, psnap.vinst(), during_renewal).await? {
-            // The actor left while the refresh was in flight: nothing to write back,
-            // and no revision to record against a departed actor.
-            return Err(ServiceError::Internal(format!(
-                "actor {:?} left during attribute refresh",
-                actor.get_zpr_addr()
-            )));
-        }
+        // A write conflict (the actor changed or left while the refresh was in
+        // flight) returns here: no revision to record against an actor not written.
+        commit_refresh(asm, &read_before, actor, psnap.vinst(), during_renewal).await?;
     }
 
     // No ZPR address means refresh_expired_attributes did nothing at all (an actor
@@ -131,9 +128,9 @@ pub(crate) async fn refresh_and_persist_actor(
 pub(crate) enum DuringRenewal {
     /// Give way: write nothing and fail `AttributesIndeterminate`, so the visa
     /// request is denied and no source revision is recorded. A
-    /// visa request's refresh does this: the renewal's own OIDC admission
-    /// changes what it fetches, and committing that would make the renewal's
-    /// recheck refuse the renewal.
+    /// visa request's refresh does this: committing a change to the actor
+    /// while the renewal prepares would make the renewal's recheck refuse
+    /// the renewal.
     GiveWay,
     /// Commit as usual. The reconciler's refreshes (the revocation sweep, the
     /// policy pass) do this, so a node's renewals never defer them: they wait
@@ -143,31 +140,23 @@ pub(crate) enum DuringRenewal {
 }
 
 /// Write a refreshed actor back under the topology operation lock
-/// ([crate::topology_mgr::TopoOps]): re-read the actor as stored now and apply to it
-/// only the attributes the refresh changed (`refreshed` against `read_before`), so a
-/// session, substrate claim or anything else written meanwhile -- by a reconnect, say
-/// -- is not rolled back to the copy the refresh started from. The services the
-/// merged actor provides are then recomputed under the policy current at commit
-/// (stable while the guard is held), not carried over from the policy the refresh
-/// started under. `actor` (`refreshed`) becomes the merged result.
-///
-/// Returns false, writing nothing, if no actor is stored at the address any more or
-/// a different one is (the address was recycled while the refresh was in flight: its
-/// attributes were queried with the old actor's identities). A reconnect of the same
-/// actor (same identity, CN and role; a new session) is merged into.
-///
-/// For a node, the commit also takes the node commit lock
+/// ([crate::topology_mgr::TopoOps]) and the node commit lock
 /// (`PolicyMgr::node_commit_lock`, inside the topology guard -- lock order:
-/// topology lock, then node commit lock), which a node's `reauthorize` of its
-/// own actor holds for its load and from its recheck through its write (#63
-/// review, zl-zipline#247). Without it a refresh could read the pre-login
-/// actor, a login commit, and the refresh then write its merge over the login.
-/// A node re-authorized since `read_before` was read (a login, logout or
-/// renewal) fails [same_actor] -- its identity values begin with the
-/// re-minted VS identity token -- so nothing is written, and a refreshed
-/// `user.*` attribute of a pre-logout copy is never put back.
+/// topology lock, then node commit lock), only over the actor it read: if the
+/// actor stored now is not exactly `read_before` -- a renewal, a login or
+/// logout, a reconnect, another refresh or any other write landed while the
+/// refresh was in flight, or the address now holds another actor -- nothing is
+/// written and this fails `WriteConflict` (zl-zipline#322). The refresh was computed
+/// from `read_before`, so writing it over a newer actor would put back what
+/// that write replaced. Every writer of an actor's credential claims commits
+/// under the same lock, and a renewal rechecks its own read under it too, so
+/// whichever of the two commits second finds the other's write and gives up.
 ///
-/// Under the same lock, a node's refresh prepared under policy generation
+/// The services the refreshed actor provides are recomputed under the policy
+/// current at commit (stable while the guards are held), not carried over from
+/// the policy the refresh started under. `refreshed` becomes the actor written.
+///
+/// Under the same locks, a node's refresh prepared under policy generation
 /// `prepared_vinst` writes nothing and fails `AttributesIndeterminate` if an
 /// install landed since: its fetch asked the trusted services of the
 /// superseded policy (zl-zipline#247 audit). While a `reauthorize` of the
@@ -180,26 +169,30 @@ pub(crate) async fn commit_refresh(
     refreshed: &mut Actor,
     prepared_vinst: u64,
     during_renewal: DuringRenewal,
-) -> Result<bool, ServiceError> {
+) -> Result<(), ServiceError> {
+    /// The refresh of the actor at `addr` was not written: the actor stored is not
+    /// the one it read.
+    fn conflict(addr: impl std::fmt::Debug) -> ServiceError {
+        ServiceError::WriteConflict(format!(
+            "actor {addr:?} changed or left during attribute refresh"
+        ))
+    }
     let Some(zpr_addr) = refreshed.get_zpr_addr().copied() else {
-        return Ok(false);
+        return Err(conflict(None::<IpAddr>));
     };
     let ops = asm.topo_mgr.ops().await;
-    let node_commit = if read_before.is_node() {
-        Some(asm.policy_mgr.node_commit_lock.lock().await)
-    } else {
-        None
-    };
-    if node_commit.is_some() && asm.policy_mgr.get_current_snapshot().vinst() != prepared_vinst {
+    let commit_guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let is_node = read_before.is_node();
+    if is_node && asm.policy_mgr.get_current_snapshot().vinst() != prepared_vinst {
         debug!(target: VREQ, "not committing attribute refresh for node {zpr_addr}: the policy changed while it was fetched");
         return Err(ServiceError::AttributesIndeterminate(format!(
             "attribute refresh of node {zpr_addr} was fetched under a superseded policy"
         )));
     }
-    let Some(mut stored) = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await? else {
-        return Ok(false);
+    let Some(stored) = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await? else {
+        return Err(conflict(zpr_addr));
     };
-    if node_commit.is_some()
+    if is_node
         && during_renewal == DuringRenewal::GiveWay
         && asm.policy_mgr.self_renewals.in_progress(
             zpr_addr,
@@ -211,49 +204,16 @@ pub(crate) async fn commit_refresh(
             "attribute refresh of node {zpr_addr} gave way to its re-authorization in progress"
         )));
     }
-    if !same_actor(read_before, &stored) {
-        debug!(target: VREQ, "not committing attribute refresh for {zpr_addr}: the address now holds a different actor");
-        return Ok(false);
+    if stored != *read_before {
+        debug!(target: VREQ, "not committing attribute refresh for {zpr_addr}: the actor changed while it was refreshed");
+        return Err(conflict(zpr_addr));
     }
-    apply_changed_attributes(read_before, refreshed, &mut stored)?;
-    restamp_services(&asm.policy_mgr.get_current(), &mut stored);
+    restamp_services(&asm.policy_mgr.get_current(), refreshed);
     asm.actor_mgr
-        .update_actor(&stored, &asm.policy_service_names())
+        .update_actor(refreshed, &asm.policy_service_names())
         .await?;
-    drop(node_commit);
+    drop(commit_guard);
     drop(ops);
-    *refreshed = stored;
-    Ok(true)
-}
-
-/// Whether `a` and `b` are the same actor: same identity values, CN and role. A
-/// reconnect keeps all three; an address recycled to another actor does not.
-fn same_actor(a: &Actor, b: &Actor) -> bool {
-    a.get_identity() == b.get_identity() && a.get_cn() == b.get_cn() && a.is_node() == b.is_node()
-}
-
-/// Apply to `target` every attribute that differs between `before` and `after`:
-/// changed or added ones are set, removed ones are removed. Attributes the two agree
-/// on are left as `target` has them.
-fn apply_changed_attributes(
-    before: &Actor,
-    after: &Actor,
-    target: &mut Actor,
-) -> Result<(), libeval::actor::AttributeError> {
-    let keys: HashSet<String> = before
-        .attrs_iter()
-        .chain(after.attrs_iter())
-        .map(|a| a.get_key().to_string())
-        .collect();
-    for k in keys {
-        match (before.get_attribute(&k), after.get_attribute(&k)) {
-            (b, a) if b == a => {}
-            (_, Some(a)) => target.add_attribute(a.clone())?,
-            (_, None) => {
-                target.remove_attribute(&k);
-            }
-        }
-    }
     Ok(())
 }
 
@@ -337,14 +297,27 @@ pub(crate) async fn restamp_node_services(
 /// (zl-zipline#275): refreshing only once expired would leave every visa granted
 /// on the attribute in its last [crate::config::MIN_VISA_LIFETIME] too short to
 /// issue. The early refresh applies only to sources that are configured trusted
-/// services: an internal (`zpr`) or no-longer-declared source has nobody to ask,
-/// and a lookup would only log a warning on every request in the window.
+/// services that can be queried: an internal (`zpr`) or no-longer-declared source
+/// has nobody to ask, and a lookup would only log a warning on every request in
+/// the window.
+///
+/// A configured source that cannot be queried (its attributes arrive with a
+/// credential: OIDC) is never asked (zl-zipline#322). Whether the actor's claims
+/// from it are current is decided from this actor copy alone, on every pass: the
+/// commit that wrote the claims wrote, in the same actor write, a claims stamp
+/// ([claims_stamp_key]) holding the source revision the credential was
+/// validated under. If the copy holds anything from the source and its stamp is
+/// missing, vouched for by another source, or behind the source's revision (a
+/// flush, a rebuilt store, a restart), everything the source vouched for is
+/// withdrawn, the stamp included. Otherwise its expired attributes are pruned;
+/// those due for refresh are kept until they expire, for the endpoint to renew.
+/// Nothing is ever recorded for such a source.
 ///
 /// A successful lookup is authoritative for that source: anything the service
 /// did not vend is dropped (on the TTL path, once it is itself due for refresh).
 /// The actor counts as changed only if the lookup actually changed an attribute,
-/// so a service that re-vends what the actor already holds (an OIDC cache, a
-/// file snapshot not yet reloaded) causes no write.
+/// so a service that re-vends what the actor already holds (a file snapshot not
+/// yet reloaded) causes no write.
 ///
 /// A failed TTL lookup changes nothing, so a service outage cannot strip
 /// attributes. The leftovers stay expired, and libeval already refuses to
@@ -366,6 +339,11 @@ async fn refresh_expired_attributes(
     actor: &mut Actor,
 ) -> RefreshOutcome {
     let mut outcome = RefreshOutcome::default();
+    // Credential-borne sources first, and before anything that can return early:
+    // the copy's own stamp decides whether its claims from them are current.
+    for (source, revision) in ts_mgr.credential_sources() {
+        outcome.changed |= withdraw_unless_stamped(actor, &source, revision);
+    }
     // Revision records are keyed on the ZPR address; an actor without one has not
     // completed a connection and cannot be refreshed.
     let Some(zpr_addr) = actor.get_zpr_addr().copied() else {
@@ -383,8 +361,11 @@ async fn refresh_expired_attributes(
     let mut sources = HashSet::new();
     for attr in actor.attrs_iter() {
         // Expired: re-query whatever the source (unchanged from before refresh-ahead).
-        // Merely near expiry: only a configured trusted service is worth asking.
-        if attr.is_expired() || (due_for_refresh(attr, now) && ts_mgr.has_source(attr.get_source()))
+        // Merely near expiry: only a configured trusted service that can be queried
+        // is worth asking.
+        if attr.is_expired()
+            || (due_for_refresh(attr, now)
+                && ts_mgr.source_is_queryable(attr.get_source()) == Some(true))
         {
             sources.insert(attr.get_source().to_string());
         }
@@ -421,6 +402,15 @@ async fn refresh_expired_attributes(
 
     for source in &sources {
         let stale_rev = stale.get(source);
+        // A source whose attributes arrive with a credential (OIDC, zl-zipline#322)
+        // cannot be asked: what it vouched for reached the actor through a committed
+        // authentication, and only another one (a renewal) replaces it. Its
+        // staleness was settled above; here its expired attributes are pruned.
+        // Nothing is indeterminate: there was no lookup to fail.
+        if ts_mgr.source_is_queryable(source) == Some(false) {
+            outcome.changed |= prune_from_source(actor, source, Attribute::is_expired);
+            continue;
+        }
         for ts_result in ts_mgr
             .get_attributes_from_source_for_actor(source, &identities)
             .await
@@ -509,6 +499,27 @@ fn due_for_refresh(attr: &Attribute, now: SystemTime) -> bool {
     attr.get_expires() <= now + ATTRIBUTE_REFRESH_AHEAD
 }
 
+/// Withdraw everything the credential-borne `source` vouched for on `actor`,
+/// its claims stamp included, unless the copy carries a stamp for `source`
+/// vouched for by `source` and holding `revision`, its current revision
+/// (zl-zipline#322). A copy holding nothing from `source` and no stamp for it
+/// is left alone. Returns TRUE if anything was removed.
+fn withdraw_unless_stamped(actor: &mut Actor, source: &str, revision: u64) -> bool {
+    let stamp_key = claims_stamp_key(source);
+    let stamp = actor.get_attribute(&stamp_key);
+    let current = stamp.is_some_and(|stamp| {
+        stamp.get_source() == source && stamp.get_value() == [revision.to_string()]
+    });
+    let holds = stamp.is_some() || actor.attrs_iter().any(|a| a.get_source() == source);
+    if current || !holds {
+        return false;
+    }
+    debug!(target: VREQ, "withdrawing the claims of source '{source}': not stamped with its revision {revision}");
+    prune_from_source(actor, source, |_| true);
+    actor.remove_attribute(&stamp_key);
+    true
+}
+
 /// Removes every attribute on `actor` from `source` that matches `pred`.
 /// Returns TRUE if anything was removed.
 fn prune_from_source(actor: &mut Actor, source: &str, pred: impl Fn(&Attribute) -> bool) -> bool {
@@ -532,6 +543,14 @@ fn prune_from_source(actor: &mut Actor, source: &str, pred: impl Fn(&Attribute) 
 /// revision stays mismatched, so its next visa request refreshes it again. This includes
 /// an unreachable trusted service (`AttributesIndeterminate`).
 ///
+/// A refresh whose commit found the actor changed meanwhile (a session resume, a
+/// renewal: [commit_refresh] writes only over the actor it read, and fails
+/// `WriteConflict` otherwise) is started over from the actor as stored now, up to
+/// [RECONCILE_REFRESH_ATTEMPTS] times, so the policy pass still judges a node on
+/// services recalculated from fresh claims. No other failure is retried: in
+/// particular a refresh that persisted its own strip of an unreachable source
+/// (`AttributesIndeterminate`) is reported failed, not asked again.
+///
 /// Returns `(refreshed, unresolved, failed)`: the refreshed and unresolved counts for
 /// logging, and the addresses whose refresh failed. A caller that evaluates the stored
 /// actors must not trust a failed one's claims (see [refresh_and_persist_actor]).
@@ -546,32 +565,49 @@ pub(crate) async fn refresh_actors(
     let (mut refreshed, mut unresolved, mut failed) = (0u32, 0u32, HashSet::new());
     // Sequential for now, join_all it if sweeps ever get slow.
     for zpr_addr in zpr_addrs {
-        match asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
-            Ok(Some(mut actor)) => {
-                match refresh_and_persist_actor(asm, &mut actor, DuringRenewal::Commit).await {
-                    Ok(true) => refreshed += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(target: VREQ, "attribute reconcile: failed to refresh actor {zpr_addr}: {e}");
-                        failed.insert(zpr_addr);
-                    }
+        let mut attempt = 1;
+        loop {
+            let mut actor = match asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
+                Ok(Some(actor)) => actor,
+                Ok(None) => {
+                    unresolved += 1;
+                    break;
+                }
+                Err(e) => {
+                    warn!(target: VREQ, "attribute reconcile: failed to load actor {zpr_addr}: {e}");
+                    failed.insert(zpr_addr);
+                    break;
+                }
+            };
+            match refresh_and_persist_actor(asm, &mut actor, DuringRenewal::Commit).await {
+                Ok(true) => refreshed += 1,
+                Ok(false) => {}
+                Err(ServiceError::WriteConflict(_)) if attempt < RECONCILE_REFRESH_ATTEMPTS => {
+                    debug!(target: VREQ, "attribute reconcile: actor {zpr_addr} changed during its refresh, refreshing it again");
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => {
+                    warn!(target: VREQ, "attribute reconcile: failed to refresh actor {zpr_addr}: {e}");
+                    failed.insert(zpr_addr);
                 }
             }
-            Ok(None) => unresolved += 1,
-            Err(e) => {
-                warn!(target: VREQ, "attribute reconcile: failed to load actor {zpr_addr}: {e}");
-                failed.insert(zpr_addr);
-            }
+            break;
         }
     }
     (refreshed, unresolved, failed)
 }
+
+/// How many times [refresh_actors] refreshes an actor that keeps changing while it
+/// is refreshed before it reports the refresh failed.
+const RECONCILE_REFRESH_ATTEMPTS: u32 = 3;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::trusted_services::TrustedServiceInterface;
+    use crate::trusted_services::test_support::CredentialBorneService;
     use libeval::attribute::{AttributeSource, SOURCE_ZPR, key};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
@@ -591,7 +627,7 @@ mod tests {
     const FAKE_ATTR_KEY: &str = "user.dept";
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for FakeTrustedService {
+    impl crate::trusted_services::AttributeLookup for FakeTrustedService {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -609,7 +645,10 @@ mod tests {
                     .value("engineering"),
             ])
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for FakeTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             self.revision
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -622,6 +661,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             FAKE_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -830,14 +873,17 @@ mod tests {
     struct EmptyTrustedService;
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for EmptyTrustedService {
+    impl crate::trusted_services::AttributeLookup for EmptyTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for EmptyTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -849,6 +895,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             FAKE_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -926,8 +976,8 @@ mod tests {
         assert!(fake.calls.lock().unwrap().is_empty());
     }
 
-    /// A service that re-vends exactly what the actor already holds (an OIDC cache, a
-    /// file snapshot not yet reloaded) has changed nothing, so the actor is not written
+    /// A service that re-vends exactly what the actor already holds (a file
+    /// snapshot not yet reloaded) has changed nothing, so the actor is not written
     /// back. The revision is still queued, so a revision refresh returning identical
     /// data still records that the actor is current.
     #[tokio::test]
@@ -1063,7 +1113,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
+    impl crate::trusted_services::AttributeLookup for FailingTrustedService {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
@@ -1071,7 +1121,10 @@ mod tests {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(ServiceError::Internal("service is down".to_string()))
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for FailingTrustedService {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1083,6 +1136,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             FAKE_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1213,13 +1270,123 @@ mod tests {
         );
     }
 
+    // ---- sources that cannot be queried (zl-zipline#322) ----
+
+    const CREDENTIAL_SOURCE: &str = "credential";
+
+    /// A manager whose only service is a credential-borne one at `revision`.
+    fn ts_mgr_with_credential_source(
+        revision: u64,
+    ) -> (TrustedServicesMgr, Arc<CredentialBorneService>) {
+        let service = CredentialBorneService::new(CREDENTIAL_SOURCE, revision);
+        let mgr = TrustedServicesMgr::new();
+        mgr.update_services(vec![service.clone()]);
+        (mgr, service)
+    }
+
+    /// The claims stamp of [CREDENTIAL_SOURCE] at `revision`, vouched for by
+    /// `source`, expiring well outside the refresh-ahead window.
+    fn claims_stamp(source: &str, revision: u64) -> Attribute {
+        AttributeSource::new(source)
+            .builder(claims_stamp_key(CREDENTIAL_SOURCE))
+            .expires_in(Duration::from_secs(600))
+            .value(revision.to_string())
+    }
+
+    /// An actor holding one claim from [CREDENTIAL_SOURCE], nowhere near
+    /// expiry, stamped with `revision`.
+    fn stamped_credential_actor(revision: u64) -> Actor {
+        let mut actor = actor_with_attr("alice", CREDENTIAL_SOURCE, false);
+        actor
+            .add_attribute(claims_stamp(CREDENTIAL_SOURCE, revision))
+            .unwrap();
+        actor
+    }
+
+    /// Whether `actor` carries anything [CREDENTIAL_SOURCE] vouched for, or a
+    /// claims stamp for it from anywhere.
+    fn holds_credential_claims(actor: &Actor) -> bool {
+        actor
+            .attrs_iter()
+            .any(|a| a.get_source() == CREDENTIAL_SOURCE)
+            || actor
+                .get_attribute(&claims_stamp_key(CREDENTIAL_SOURCE))
+                .is_some()
+    }
+
+    /// Behaviour 11: on the hot path (nothing expired or due) a refresh still
+    /// reads a credential-borne source's staleness from the actor's own
+    /// stamp. A stamp behind the source's revision withdraws every attribute
+    /// the source vouched for, the stamp included, whatever the trusted-service
+    /// manager's records say; a matching stamp keeps them, with no record at
+    /// all. Nothing is asked and nothing is recorded.
+    #[tokio::test]
+    async fn test_claims_stamp_decides_staleness_on_the_hot_path() {
+        let (mgr, service) = ts_mgr_with_credential_source(7);
+        let mut stale = stamped_credential_actor(7);
+        service.flush().await.unwrap();
+        // A record claiming the actor is current must not matter.
+        mgr.record_revision(&test_addr(), CREDENTIAL_SOURCE, 8);
+        let outcome = refresh_expired_attributes(&mgr, &[key::CN], &mut stale).await;
+        assert!(outcome.changed);
+        assert!(!holds_credential_claims(&stale), "a stale stamp strips");
+        assert!(outcome.revisions.is_empty());
+
+        let (mgr, _service) = ts_mgr_with_credential_source(8);
+        let mut current = stamped_credential_actor(8);
+        let outcome = refresh_expired_attributes(&mgr, &[key::CN], &mut current).await;
+        assert!(!outcome.changed, "a matching stamp keeps the claims");
+        assert!(current.get_attribute(FAKE_ATTR_KEY).is_some());
+        assert!(
+            current
+                .get_attribute(&claims_stamp_key(CREDENTIAL_SOURCE))
+                .is_some()
+        );
+        assert!(outcome.revisions.is_empty());
+    }
+
+    /// Behaviour 14: revisions are unique across restarts, so a stamp written
+    /// under one process's revisions never matches another's: a stamp from a
+    /// different revision seed is stale and strips the claims.
+    #[tokio::test]
+    async fn test_claims_stamp_from_another_seed_is_stale() {
+        let (before_restart, after_restart) = (0x1d2c_3b4a_5968_7786, 0x2e1f_0a9b_8c7d_6e5f);
+        let (mgr, _service) = ts_mgr_with_credential_source(after_restart);
+        let mut actor = stamped_credential_actor(before_restart);
+        mgr.record_revision(&test_addr(), CREDENTIAL_SOURCE, after_restart);
+        refresh_expired_attributes(&mgr, &[key::CN], &mut actor).await;
+        assert!(!holds_credential_claims(&actor));
+    }
+
+    /// Behaviour 17: claims from a credential-borne source are stripped when
+    /// the actor carries no stamp for it, or a stamp some other source vouched
+    /// for, even at the source's current revision.
+    #[tokio::test]
+    async fn test_claims_without_own_stamp_are_stripped() {
+        let (mgr, _service) = ts_mgr_with_credential_source(5);
+        mgr.record_revision(&test_addr(), CREDENTIAL_SOURCE, 5);
+
+        let mut unstamped = actor_with_attr("alice", CREDENTIAL_SOURCE, false);
+        refresh_expired_attributes(&mgr, &[key::CN], &mut unstamped).await;
+        assert!(!holds_credential_claims(&unstamped), "no stamp: stripped");
+
+        let mut foreign = actor_with_attr("alice", CREDENTIAL_SOURCE, false);
+        foreign.add_attribute(claims_stamp("hr", 5)).unwrap();
+        refresh_expired_attributes(&mgr, &[key::CN], &mut foreign).await;
+        assert!(
+            !holds_credential_claims(&foreign),
+            "a stamp vouched for by another source: stripped"
+        );
+    }
+
     // ---- user.zpr.authority displacement on the refresh path (zipline#24) ----
 
-    /// An OIDC-shaped fake (`google`): enforces the real store's `vouched_here` gate
-    /// (vs/src/oidc/store.rs) -- it vends its user record ONLY when the lookup set
-    /// carries `("user.zpr.authority", "google")`; with a competing authority (or
-    /// none) it answers with an empty, successful result, exactly like
-    /// [crate::oidc::OidcTrustedService::get_attributes_for_actor].
+    /// An authority-scoped queryable fake (`google`), a `vouched_here` gate: it
+    /// vends its user record ONLY when the lookup set carries
+    /// `("user.zpr.authority", "google")`; with a competing authority (or none) it
+    /// answers with an empty, successful result. (The OIDC store itself can no
+    /// longer be queried, zl-zipline#322; the displacement rules these tests pin
+    /// still hold for any queryable source that owns the authority.)
     struct VouchedOidcFake;
 
     const GOOGLE: &str = "google";
@@ -1227,7 +1394,7 @@ mod tests {
     const USER_SUB_VALUE: &str = "google-sub-12345";
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for VouchedOidcFake {
+    impl crate::trusted_services::AttributeLookup for VouchedOidcFake {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -1245,7 +1412,10 @@ mod tests {
                     .value(USER_SUB_VALUE),
             ])
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for VouchedOidcFake {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1257,6 +1427,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             GOOGLE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1270,7 +1444,7 @@ mod tests {
     const LAZY_TAG_KEY: &str = "user.zpr.tag.lazy";
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for HappyfileFake {
+    impl crate::trusted_services::AttributeLookup for HappyfileFake {
         async fn get_attributes_for_actor(
             &self,
             identities: &[(String, String)],
@@ -1288,7 +1462,10 @@ mod tests {
             }
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for HappyfileFake {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1300,6 +1477,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             HAPPYFILE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1455,14 +1636,17 @@ mod tests {
     struct GoneOidcFake;
 
     #[async_trait::async_trait]
-    impl crate::trusted_services::TrustedServiceInterface for GoneOidcFake {
+    impl crate::trusted_services::AttributeLookup for GoneOidcFake {
         async fn get_attributes_for_actor(
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
             Ok(Vec::new())
         }
+    }
 
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for GoneOidcFake {
         async fn flush(&self) -> Result<(), ServiceError> {
             Ok(())
         }
@@ -1474,6 +1658,10 @@ mod tests {
 
         fn get_source_id(&self) -> &str {
             GOOGLE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
         }
     }
 
@@ -1534,12 +1722,13 @@ mod refresh_commit {
 
     const ACTOR: &str = "fd5a:5052:4000::a";
 
-    /// Round 15 (Copilot): the refresh queries trusted services outside the topology
-    /// lock with an actor read before them. Its commit applies only the attributes the
-    /// refresh changed onto the actor as stored now, so a session a reconnect
-    /// persisted meanwhile survives, and the refreshed attribute still lands.
+    /// Round 15 (Copilot), zl-zipline#322: the refresh queries trusted services
+    /// outside the topology lock with an actor read before them, so it commits only
+    /// over that same actor. A reconnect that persisted a new session while the
+    /// refresh was in flight wins: the refresh writes nothing (the request is
+    /// denied and retried), and the newer actor stays exactly as stored.
     #[tokio::test]
-    async fn test_refresh_commit_keeps_a_newer_session() {
+    async fn test_refresh_commit_writes_nothing_over_a_newer_write() {
         let (asm, _node) = build_sweep_asm(false).await;
         register_ts(&asm, &[(TS_KEY, "engineering")]);
         seed_source_attr(&asm, ACTOR, TS_KEY, "sales").await;
@@ -1561,12 +1750,97 @@ mod refresh_commit {
             .await
             .unwrap();
 
-        assert!(
-            refresh_and_persist_actor(&asm, &mut read_before, DuringRenewal::Commit)
-                .await
-                .unwrap()
-        );
+        refresh_and_persist_actor(&asm, &mut read_before, DuringRenewal::Commit)
+            .await
+            .expect_err("a refresh over a changed actor writes nothing");
 
+        let stored = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&addr)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, reconnected, "the newer write is kept as it is");
+    }
+
+    /// A trusted service vending [TS_KEY] = "engineering" whose first lookup also
+    /// writes a new session onto the actor stored at [ACTOR], as a session resume
+    /// landing while a refresh is in flight would.
+    struct WritesDuringFirstLookup {
+        asm: std::sync::OnceLock<std::sync::Arc<Assembly>>,
+        lookups: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::trusted_services::AttributeLookup for WritesDuringFirstLookup {
+        async fn get_attributes_for_actor(
+            &self,
+            _identities: &[(String, String)],
+        ) -> Result<Vec<Attribute>, ServiceError> {
+            if self
+                .lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                let asm = self.asm.get().unwrap();
+                let addr: IpAddr = ACTOR.parse().unwrap();
+                let mut resumed = asm.actor_mgr.get_actor_by_zpr_addr(&addr).await?.unwrap();
+                resumed.add_attribute(Attribute::builder(key::SESSION).value("99-new"))?;
+                asm.actor_mgr
+                    .update_actor(&resumed, &asm.policy_service_names())
+                    .await?;
+            }
+            Ok(vec![
+                libeval::attribute::AttributeSource::new(crate::test_helpers::TS_SOURCE)
+                    .builder(TS_KEY)
+                    .expires_in(std::time::Duration::from_secs(600))
+                    .value("engineering"),
+            ])
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::trusted_services::TrustedServiceInterface for WritesDuringFirstLookup {
+        async fn flush(&self) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        fn current_revision(&self) -> u64 {
+            1
+        }
+
+        fn get_source_id(&self) -> &str {
+            crate::test_helpers::TS_SOURCE
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            Some(self)
+        }
+    }
+
+    /// zl-zipline#322: a reconciler refresh whose commit finds the actor changed
+    /// meanwhile (here a session resume) starts over from the actor as stored now,
+    /// so the policy pass still gets a refreshed actor instead of judging it on
+    /// stale services; the newer write is kept.
+    #[tokio::test]
+    async fn test_reconciler_refresh_retries_over_a_newer_write() {
+        let (asm, _node) = build_sweep_asm(false).await;
+        let svc = std::sync::Arc::new(WritesDuringFirstLookup {
+            asm: std::sync::OnceLock::new(),
+            lookups: std::sync::atomic::AtomicUsize::new(0),
+        });
+        svc.asm.set(asm.clone()).ok().unwrap();
+        asm.ts_mgr.update_services(vec![svc.clone()]);
+        seed_source_attr(&asm, ACTOR, TS_KEY, "sales").await;
+        let addr: IpAddr = ACTOR.parse().unwrap();
+
+        let (refreshed, _unresolved, failed) = refresh_actors(&asm, HashSet::from([addr])).await;
+        assert!(failed.is_empty(), "the refresh is retried, not failed");
+        assert_eq!(refreshed, 1);
+        assert_eq!(
+            stored_attr(&asm, ACTOR, TS_KEY).await,
+            Some("engineering".to_string())
+        );
         let stored = asm
             .actor_mgr
             .get_actor_by_zpr_addr(&addr)
@@ -1576,11 +1850,33 @@ mod refresh_commit {
         assert_eq!(
             stored.get_attribute(key::SESSION).unwrap().get_value(),
             ["99-new".to_string()],
-            "the newer session must survive the refresh commit"
+            "the newer write is kept"
         );
+    }
+
+    /// zl-zipline#322: the reconciler starts a refresh over only when its commit
+    /// found the actor changed by another write. A refresh that persisted its own
+    /// strip of an unreachable source, and so failed indeterminate, is not
+    /// retried: the source is asked once.
+    #[tokio::test]
+    async fn test_reconciler_does_not_retry_its_own_persisted_strip() {
+        let (asm, _node) = build_sweep_asm(false).await;
+        let svc = register_ts(&asm, &[(TS_KEY, "engineering")]);
+        seed_source_attr(&asm, ACTOR, TS_KEY, "sales").await;
+        svc.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let addr: IpAddr = ACTOR.parse().unwrap();
+
+        let (_refreshed, _unresolved, failed) = refresh_actors(&asm, HashSet::from([addr])).await;
+        assert!(failed.contains(&addr), "the refresh is indeterminate");
         assert_eq!(
             stored_attr(&asm, ACTOR, TS_KEY).await,
-            Some("engineering".to_string())
+            None,
+            "the strip is persisted"
+        );
+        assert_eq!(
+            svc.lookups.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the unreachable source is asked once"
         );
     }
 
@@ -1608,17 +1904,17 @@ mod refresh_commit {
             .await
             .unwrap();
 
-        assert!(
-            !commit_refresh(
+        assert!(matches!(
+            commit_refresh(
                 &asm,
                 &read_before,
                 &mut refreshed,
                 asm.policy_mgr.get_current_snapshot().vinst(),
                 DuringRenewal::Commit
             )
-            .await
-            .unwrap()
-        );
+            .await,
+            Err(ServiceError::WriteConflict(_))
+        ));
         assert_eq!(stored_attr(&asm, ACTOR, TS_KEY).await, None);
     }
 
@@ -1668,17 +1964,15 @@ mod refresh_commit {
             ))
             .await
             .unwrap();
-        assert!(
-            commit_refresh(
-                &asm,
-                &read_before,
-                &mut refreshed,
-                asm.policy_mgr.get_current_snapshot().vinst(),
-                DuringRenewal::Commit
-            )
-            .await
-            .unwrap()
-        );
+        commit_refresh(
+            &asm,
+            &read_before,
+            &mut refreshed,
+            asm.policy_mgr.get_current_snapshot().vinst(),
+            DuringRenewal::Commit,
+        )
+        .await
+        .expect("the refresh commits");
 
         let stored = asm
             .actor_mgr

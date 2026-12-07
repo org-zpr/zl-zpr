@@ -315,7 +315,9 @@ POST /admin/services/{id}/changed
   Response
     202: accepted (reconciliation queued)
     400: malformed body (non-JSON, unknown fields, an empty identity
-         object, or an explicit null identities field)
+         object, or an explicit null identities field), or an identities
+         body for a trusted service that can only be flushed as a whole
+         (an OIDC provider)
     403: permission denied (key without notify rights, or a notify key bound
          to a different service id)
     404: no such trusted service
@@ -335,6 +337,11 @@ POST /admin/services/{id}/changed
     exactly, the actor's recorded revision for this source is forgotten, so
     the queued reconciliation re-queries exactly those actors. Actors with no
     live visa refresh lazily on their next visa request.
+    A trusted service that cannot be queried (an OIDC provider: its claims
+    arrive with the user's credential and carry the provider revision they
+    were validated under) has no per-actor record to forget, so it accepts
+    only the {} form; an identities body is refused with 400 and changes
+    nothing (zl-zipline#322).
     Note that passed {id} must be url path encoded.
 
 GET /admin/hosts/{name}
