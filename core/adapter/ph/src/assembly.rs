@@ -775,10 +775,23 @@ impl Assembly {
 /// A concrete `self_addr` is that address: the substrate sockets are bound to
 /// it. Only a wildcard `self_addr` is resolved, by asking the kernel which
 /// local address routes to `peer`.
+///
+/// A `peer` of the other address family is refused, unless `self_addr` is
+/// the IPv6 wildcard (a dual-stack socket): a socket bound to IPv4, or to a
+/// concrete IPv6 address, cannot send there, and the fastpath treats that
+/// send error as fatal. The visa service does not filter a link's address
+/// by family, so this is where a dial or a punch to one is stopped.
 pub(crate) fn dial_interface(
     self_addr: std::net::SocketAddr,
     peer: std::net::SocketAddr,
 ) -> std::io::Result<ScopedIpAddr> {
+    let dual_stack = self_addr.is_ipv6() && self_addr.ip().is_unspecified();
+    if self_addr.is_ipv4() != peer.is_ipv4() && !dual_stack {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("substrate address {self_addr} cannot reach {peer}: another address family"),
+        ));
+    }
     if !self_addr.ip().is_unspecified() {
         return Ok(self_addr.scoped_ip());
     }
@@ -1214,6 +1227,29 @@ pub mod test {
             dial_interface(wildcard, peer).unwrap(),
             ScopedIpAddr::V4("127.0.0.1".parse().unwrap())
         );
+    }
+
+    /// p104 codex review: a substrate socket bound to an IPv4 address, or
+    /// to a concrete IPv6 one, cannot send to the other family, and the
+    /// fastpath treats that send error as fatal. So no dial and no punch may
+    /// pick such a destination: `dial_interface` refuses it, and the dial or
+    /// punch is dropped instead. Only the IPv6 wildcard may reach IPv4
+    /// (dual-stack), so it is left to the route probe.
+    #[test]
+    fn test_dial_interface_refuses_the_other_address_family() {
+        let v4_peer: std::net::SocketAddr = "192.0.2.9:7011".parse().unwrap();
+        let v6_peer: std::net::SocketAddr = "[2001:db8::9]:7011".parse().unwrap();
+        for (self_addr, peer) in [
+            ("192.0.2.77:5000", v6_peer),
+            ("0.0.0.0:5000", v6_peer),
+            ("[2001:db8::77]:5000", v4_peer),
+        ] {
+            let self_addr: std::net::SocketAddr = self_addr.parse().unwrap();
+            assert!(
+                dial_interface(self_addr, peer).is_err(),
+                "{self_addr} -> {peer}"
+            );
+        }
     }
 
     /// Give `asm` a sample of the visa service's clock that puts it

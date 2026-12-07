@@ -196,7 +196,9 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
       service cannot check that the address is reachable. An unreachable address
       (an observation behind a NAT that does not hairpin, or one that a source
       NAT in front of the relay rewrote) gives a failed dial, and the pair falls
-      to rule 13a. A policy address is the operator's fix.
+      to rule 13a. So does an address of the other family than the Zode's
+      substrate address (unless that is the IPv6 wildcard): `dial_interface`
+      refuses it, for a dial and for a punch alike. A policy address is the operator's fix.
     - A Zode cannot choose the address its peers dial
       ([#264](https://github.com/org-zpr/zl-zipline/issues/264)). And a
       wrong address only steers where a peer dials: the link still needs the
