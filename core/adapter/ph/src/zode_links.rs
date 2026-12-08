@@ -900,6 +900,13 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
                     verified: None,
                 };
                 inner.lan.insert(cn.clone(), lan);
+            } else if lan_peer_changed {
+                // L4: a verification holds only for the candidate it was
+                // made for, so a new candidate starts unverified, even if
+                // it is one that was verified before.
+                if let Some(lan) = inner.lan.get_mut(cn) {
+                    lan.verified = None;
+                }
             }
             if lan_peer_changed || key_changed {
                 changed.insert(cn.clone());
@@ -3204,6 +3211,42 @@ pub(crate) mod tests {
                     probes_to(&a, &mut egress, lan_b),
                     0,
                     "no second triggered run"
+                );
+            })
+            .await
+    }
+
+    /// L4: a verification belongs to the LAN candidate it was made for. A
+    /// topology that moves the candidate away and back inside the same
+    /// owner window and key does not bring the old verification back: the
+    /// path must verify again before a dial uses it.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_candidate_change_forgets_the_verification() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7452");
+                let lan_c = sock("10.1.0.30:7452");
+                let (a, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(a.zode_links.set_verified("b", lan_b));
+                let target = |a: &Arc<Assembly>| {
+                    let inner = a.zode_links.inner.lock().unwrap();
+                    let (_, record) = inner.records.get("b").unwrap();
+                    dial_target(record, inner.lan.get("b"))
+                };
+                assert_eq!(target(&a), Some(lan_b), "verified");
+
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_c, 1)]);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                assert!(
+                    matches!(record_of(&a, "b").state, RecordState::Dialing { .. }),
+                    "still the same window"
+                );
+                assert_eq!(
+                    target(&a),
+                    Some(sock("127.0.0.1:7452")),
+                    "not verified again yet"
                 );
             })
             .await
