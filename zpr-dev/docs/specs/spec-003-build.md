@@ -715,7 +715,9 @@ count), the phase gauges, the unit grid and the name of every failed test
 and script always stay. Below 80×20 only an "enlarge the terminal" line
 shows, and the build carries on. A skipped tier is shown skipped with its
 reason, and a passing run with a skipped tier is never "ALL GREEN"
-(§5: a green run must never overstate coverage).
+(§5: a green run must never overstate coverage). Nor is a passing run
+that did not select every tier: it names what ran instead ("build passed,
+no tests run" for `--test none`, "passed: build, unit" for a subset).
 
 ### 9.6 Deferred
 

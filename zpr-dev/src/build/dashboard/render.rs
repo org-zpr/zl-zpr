@@ -298,10 +298,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &DashboardState, now: Inst
     };
     let right = Line::from(vec![
         Span::styled(format!(" ✘ {failures}  "), failure_style),
-        Span::styled(
-            format!("⏱ {}  {} ", mmss(state.elapsed(now)), eta_text(state, now)),
-            Style::new().fg(FG),
-        ),
+        Span::styled(clock_text(state, now), Style::new().fg(FG)),
     ]);
     let [left_area, right_area] = Layout::horizontal([
         Constraint::Fill(1),
@@ -309,9 +306,20 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &DashboardState, now: Inst
     ])
     .areas(area);
 
-    let (status, color) =
-        verdict(state, now, tick).unwrap_or_else(|| (format!("{} running", spinner(tick)), ACCENT));
     let header = state.header();
+    // The verdict takes its run time when that fits beside the shortest
+    // identity (the ref cut to `…`); otherwise the clock beside it shows
+    // the run time, so the verdict is shortened, never clipped.
+    let shortest = format!(" zpr-dev build … · {}  ", header.short_sha);
+    let status_room = usize::from(left_area.width).saturating_sub(shortest.chars().count());
+    let (status, color) = match verdict(state, now, tick) {
+        Some((text, color)) => {
+            let timed = timed(&text, state, now);
+            let fits = timed.chars().count() <= status_room;
+            (if fits { timed } else { text }, color)
+        }
+        None => (format!("{} running", spinner(tick)), ACCENT),
+    };
     let fixed = format!(" zpr-dev build  · {}  {status}", header.short_sha);
     let room = usize::from(left_area.width).saturating_sub(fixed.chars().count());
     let left = Line::from(vec![
@@ -742,26 +750,28 @@ fn draw_key_hints(frame: &mut Frame, area: Rect, state: &DashboardState) {
     frame.render_widget(line, area);
 }
 
-/// The run's verdict once it is done, with its colour: ALL GREEN
-/// (pulsing) only when [`DashboardState::all_green`]; FAILED (with the
-/// count of named failures, if any) when the run failed; otherwise a pass
-/// that names what was skipped, never ALL GREEN. `None` while running.
+/// The run's verdict once it is done, without its run time (see
+/// [`timed`]), with its colour: ALL GREEN (pulsing) only when
+/// [`DashboardState::all_green`]; FAILED (with the count of named
+/// failures, if any) when the run failed; otherwise a pass that names what
+/// was skipped or, for a partial selection, what ran, never ALL GREEN.
+/// `None` while running. The top bar and the banner both word the verdict
+/// through this one function.
 fn verdict(state: &DashboardState, now: Instant, tick: u64) -> Option<(String, Color)> {
     let ok = state.done()?;
-    let took = mmss(state.elapsed(now));
     let failures = state.failures().len();
     let verdict = if state.all_green() {
         let phase = (tick % PULSE_TICKS) as f64 / PULSE_TICKS as f64;
         // A triangle wave across the gradient and back.
         let pulse = 1.0 - (2.0 * phase - 1.0).abs();
-        (format!("✔ ALL GREEN in {took}"), grad(pulse))
+        ("✔ ALL GREEN".to_string(), grad(pulse))
     } else if !ok || failures > 0 {
         let count = if failures > 0 {
             format!("{failures} ")
         } else {
             String::new()
         };
-        (format!("✘ {count}FAILED in {took}"), RED)
+        (format!("✘ {count}FAILED"), RED)
     } else {
         let skipped: Vec<&str> = state
             .selected()
@@ -769,14 +779,24 @@ fn verdict(state: &DashboardState, now: Instant, tick: u64) -> Option<(String, C
             .filter(|phase| matches!(state.phase(**phase, now), PhaseView::Skipped(_)))
             .map(|phase| phase_name(*phase))
             .collect();
-        let what = if skipped.is_empty() {
-            "not every tier reported".to_string()
+        let text = if !skipped.is_empty() {
+            format!("✔ passed, {} skipped", skipped.join(", "))
+        } else if state.selected() == [Phase::Build] {
+            "✔ build passed, no tests run".to_string()
+        } else if !state.every_tier_selected() {
+            let ran: Vec<&str> = state.selected().iter().map(|p| phase_name(*p)).collect();
+            format!("✔ passed: {}", ran.join(", "))
         } else {
-            format!("{} skipped", skipped.join(", "))
+            "✔ passed, not every tier reported".to_string()
         };
-        (format!("✔ passed, {what} in {took}"), FG)
+        (text, FG)
     };
     Some(verdict)
+}
+
+/// A verdict from [`verdict`] with the run's time: `<verdict> in mm:ss`.
+fn timed(verdict: &str, state: &DashboardState, now: Instant) -> String {
+    format!("{verdict} in {}", mmss(state.elapsed(now)))
 }
 
 /// Draws the verdict as a double-bordered banner in the middle of `area`
@@ -785,6 +805,7 @@ fn draw_banner(frame: &mut Frame, area: Rect, state: &DashboardState, now: Insta
     let Some((text, color)) = verdict(state, now, tick) else {
         return;
     };
+    let text = timed(&text, state, now);
     let width = text.chars().count() as u16 + 4;
     let rect = area.centered(Constraint::Length(width), Constraint::Length(BANNER_ROWS));
     let block = Block::bordered()
@@ -872,6 +893,18 @@ fn truncate(text: &str, max: usize) -> String {
 fn mmss(duration: Duration) -> String {
     let secs = duration.as_secs();
     format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+/// The top bar's clock: `⏱ mm:ss  ETA ~mm:ss` during the run (`ETA --:--`
+/// when there is no estimate), only `⏱ mm:ss` once the run is done, when
+/// there is nothing left to estimate and the verdict needs the room.
+fn clock_text(state: &DashboardState, now: Instant) -> String {
+    let elapsed = mmss(state.elapsed(now));
+    if state.done().is_some() {
+        format!("⏱ {elapsed} ")
+    } else {
+        format!("⏱ {elapsed}  {} ", eta_text(state, now))
+    }
 }
 
 /// `ETA ~mm:ss`, or `ETA --:--` when there is no estimate.
@@ -1080,6 +1113,24 @@ mod tests {
         (s, t0 + secs(10))
     }
 
+    /// A run of `selected` in which every phase passed, one second each,
+    /// done and passed.
+    fn passed_run(selected: &[Phase]) -> (DashboardState, Instant) {
+        let mut s = state(selected, None);
+        let t0 = Instant::now();
+        let mut at = 0;
+        for phase in selected {
+            s.apply(&Event::PhaseStarted(*phase), t0 + secs(at));
+            at += 1;
+            s.apply(
+                &Event::PhaseFinished(*phase, PhaseOutcome::Passed),
+                t0 + secs(at),
+            );
+        }
+        s.apply(&Event::Done { ok: true }, t0 + secs(at));
+        (s, t0 + secs(10))
+    }
+
     /// The text of `buffer`, one line per row.
     fn screen_text(buffer: &Buffer) -> String {
         buffer
@@ -1220,6 +1271,9 @@ mod tests {
         let text = render(&s, now, 120, 40);
         assert!(!text.contains("ALL GREEN"), "{text}");
         assert!(text.contains("passed, netns skipped in 00:03"), "{text}");
+        let text = render(&s, now, 80, 20);
+        let top = text.lines().next().unwrap_or_default();
+        assert!(top.contains("✔ passed, netns skipped in 00:03"), "{text}");
 
         let (s, now) = full_run(Stage::Done, true);
         let text = render(&s, now, 120, 40);
@@ -1240,6 +1294,33 @@ mod tests {
         assert!(text.contains("✘ FAILED in 00:00"), "{text}");
         assert!(!text.contains("0 FAILED"), "{text}");
         assert!(!text.contains("ALL GREEN"), "{text}");
+    }
+
+    /// A passing run that did not select every tier names what ran, in
+    /// the top bar and the banner, whole even at 80 columns; it is never
+    /// ALL GREEN.
+    #[test]
+    fn partial_selection_names_what_ran() {
+        let cases = [
+            (&[Phase::Build][..], "✔ build passed, no tests run in 00:01"),
+            (
+                &[Phase::Build, Phase::Unit][..],
+                "✔ passed: build, unit in 00:02",
+            ),
+        ];
+        for (selected, wording) in cases {
+            let (s, now) = passed_run(selected);
+            for (width, height) in [(80, 20), (120, 40)] {
+                let text = render(&s, now, width, height);
+                let top = text.lines().next().unwrap_or_default();
+                assert!(top.contains(wording), "{width}x{height}\n{text}");
+                assert!(top.contains("⏱ 00:"), "{width}x{height}\n{text}");
+                assert!(!text.contains("ALL GREEN"), "{width}x{height}\n{text}");
+            }
+            // At 120x40 the banner repeats it below the top bar.
+            let text = render(&s, now, 120, 40);
+            assert_eq!(text.matches(wording).count(), 2, "{text}");
+        }
     }
 
     /// After the run the now panel shows the last lines of each failed

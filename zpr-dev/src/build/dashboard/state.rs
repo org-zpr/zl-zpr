@@ -11,7 +11,8 @@
 //!
 //! The run's verdict comes only from `Done { ok }`: a phase reported passed
 //! can still be followed by a failing check, and a skipped tier is never
-//! passed, so [`DashboardState::all_green`] never overstates coverage
+//! passed, and a run that did not select every tier did not test
+//! everything, so [`DashboardState::all_green`] never overstates coverage
 //! (spec-003 §5).
 
 use std::collections::{HashMap, VecDeque};
@@ -20,6 +21,10 @@ use std::time::{Duration, Instant};
 use crate::build::progress::{Event, Phase, PhaseOutcome};
 use crate::build::results::{Outcome, Parsed, parse_line, visible_text};
 use crate::build::timings::Timings;
+
+/// The test tiers a run can select; only a run that selected and passed
+/// all of them is all green.
+const TIERS: [Phase; 3] = [Phase::Unit, Phase::Netns, Phase::Docker];
 
 /// How many seconds of history [`DashboardState::activity`] returns.
 const ACTIVITY_WINDOW_SECS: usize = 600;
@@ -475,14 +480,21 @@ impl DashboardState {
         self.done.map(|(ok, _)| ok)
     }
 
-    /// Whether the run is over, passed, failed nothing, and passed every
-    /// selected phase. A skipped tier, or a phase that never reported, is
-    /// not green.
+    /// Whether the run selected every test tier (unit, netns, docker).
+    pub fn every_tier_selected(&self) -> bool {
+        TIERS.iter().all(|tier| self.selected.contains(tier))
+    }
+
+    /// Whether the run is over, passed, failed nothing, selected every test
+    /// tier, and passed every selected phase. A partial selection, a
+    /// skipped tier, or a phase that never reported, is not green: the run
+    /// did not test everything.
     pub fn all_green(&self) -> bool {
         let Some((true, at)) = self.done else {
             return false;
         };
-        self.failed_tests.is_empty()
+        self.every_tier_selected()
+            && self.failed_tests.is_empty()
             && self.failed_steps.is_empty()
             && self
                 .selected
@@ -680,12 +692,12 @@ mod tests {
         assert!(!s.all_green());
     }
 
-    /// A run that passed every selected phase with no failure is all green;
-    /// the same run is not when `Done` says it failed (a check after the
-    /// tiers can fail it), nor before `Done`.
+    /// A run that selected and passed every phase with no failure is all
+    /// green; the same run is not when `Done` says it failed (a check after
+    /// the tiers can fail it), nor before `Done`.
     #[test]
     fn all_green_after_a_clean_run() {
-        let selected = [Phase::Build, Phase::Unit];
+        let selected = [Phase::Build, Phase::Unit, Phase::Netns, Phase::Docker];
         let t0 = Instant::now();
         let mut s = state(&selected, None);
         let mut events = clean_run(&selected, true);
@@ -704,6 +716,18 @@ mod tests {
         feed(&mut failed, t0, clean_run(&selected, false));
         assert_eq!(failed.done(), Some(false));
         assert!(!failed.all_green());
+    }
+
+    /// A clean run that did not select every tier is not all green: it
+    /// did not test everything (`--test none`, or a subset).
+    #[test]
+    fn partial_selection_is_never_all_green() {
+        for selected in [&[Phase::Build][..], &[Phase::Build, Phase::Unit]] {
+            let mut s = state(selected, None);
+            feed(&mut s, Instant::now(), clean_run(selected, true));
+            assert_eq!(s.done(), Some(true));
+            assert!(!s.all_green(), "{selected:?}");
+        }
     }
 
     /// The header and the selection are kept as given.
