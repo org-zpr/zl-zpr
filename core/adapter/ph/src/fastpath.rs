@@ -750,7 +750,7 @@ impl FastpathWorker {
             return self.drop_and_count(pkt, FastpathCounterType::BadStructure);
         };
         if pkt.metadata().flags & crate::packet::flags::ZBOLT != 0 {
-            return self.zbolt_egress(pkt, addrs);
+            return self.zbolt_egress(pkt, addrs.dst(), addrs.src());
         }
         let is_km = matches!(zdp::ZdpBaseHeader::ref_from_prefix(pkt.body()),
             Ok((hdr, _)) if hdr.packet_type == zdp::ZdpPacketType::KeyManagement);
@@ -772,23 +772,27 @@ impl FastpathWorker {
         });
     }
 
-    /// Egress a ZBOLT datagram to the address in `addrs`
+    /// Egress a ZBOLT datagram to `dst`, from `src`
     /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_zbolt_to_addr]). It
     /// goes out verbatim: no ZPI header, no encryption or checksum, and no
     /// capture, which assumes ZDP. This is the one unencrypted send path that
-    /// carries no ZDP, so ZBOLT checks the bytes first and anything that is
-    /// not a ZBOLT message is refused (docs/ZBOLT.md).
-    fn zbolt_egress(&mut self, pkt: Packet, addrs: crate::queues::EgressAddrs) {
-        if !crate::zbolt::check_egress(pkt.body(), &self.batch_counters) {
-            debug!(target: DATAPATH, "refusing a ZBOLT egress packet that is not a ZBOLT message");
+    /// carries no ZDP, so ZBOLT checks the bytes first: anything that is not
+    /// a ZBOLT message is refused, and a Probe or ProbeReply must fit the
+    /// probe budget (docs/ZBOLT.md).
+    fn zbolt_egress(&mut self, pkt: Packet, dst: SubstrateAddr, src: net_defs::ScopedIpAddr) {
+        let allowed = crate::zbolt::check_egress(
+            pkt.body(),
+            dst.ip(),
+            &self.asm.probes.budget,
+            &self.batch_counters,
+        );
+        if !allowed {
+            debug!(target: DATAPATH, "refusing a ZBOLT egress packet: not a ZBOLT message, or over the probe budget");
             self.buffers.push(pkt.destroy());
             return;
         }
-        self.substrate_egress_q.push(QueuedEgressPacket {
-            pkt,
-            dst: addrs.dst(),
-            src: addrs.src(),
-        });
+        self.substrate_egress_q
+            .push(QueuedEgressPacket { pkt, dst, src });
     }
 
     pub fn substrate_egress_packets_queued(&self) -> bool {
@@ -1634,6 +1638,40 @@ mod test {
                 assert_eq!(value.get_count(), want, "{counter} for {bytes:02x?}");
             }
         }
+    }
+
+    /// zl-zipline#341: a Probe queued for the ZBOLT egress passes the probe
+    /// budget there. Probes to one destination go out until its allowance
+    /// (`PROBE_DEST_MAX`) is spent; the next is dropped and counted as
+    /// `Dropped (Budget)`.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_queued_probe_passes_the_budget() {
+        let (asm, mut worker, mut recv) = zbolt_egress_worker();
+        let (dst, src) = zbolt_egress_addrs();
+        let probe = zbolt_probe_bytes(0x81);
+        let max = crate::zbolt::budget::PROBE_DEST_MAX;
+        for n in 0..=max {
+            let mut pkt = crate::mgmt::core::new_heap_packet();
+            pkt.put(&probe[..]);
+            assert!(
+                asm.mgmt_substrate_egress
+                    .try_enqueue_zbolt_to_addr(&dst, &src, &mut pkt)
+            );
+            worker.substrate_egress(recv());
+            let sent = worker.substrate_egress_q.pop();
+            if n < max {
+                let out = sent.unwrap_or_else(|| panic!("probe {n} is sent"));
+                assert_eq!((out.dst, out.src), (dst, src));
+                assert_eq!(out.pkt.body(), &probe[..]);
+                worker.buffers.push(out.pkt.destroy());
+            } else {
+                assert!(sent.is_none(), "probe {n} is dropped");
+            }
+        }
+        let count = |counter: FastpathCounterType| worker.batch_counters[counter].get_count();
+        assert_eq!(count(FastpathCounterType::ZboltProbesSent), max as u64);
+        assert_eq!(count(FastpathCounterType::ZboltProbesDroppedBudget), 1);
+        assert_eq!(count(FastpathCounterType::ZboltEgressRefused), 0);
     }
 
     /// PR #26 review: a ZBOLT packet's buffer goes back to the worker's pool

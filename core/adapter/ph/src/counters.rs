@@ -117,6 +117,9 @@ pub enum FastpathCounterType {
     ZboltEgressRefused, // a ZBOLT egress packet that is not a ZBOLT message
     ZboltProbesReceived,
     ZboltProbeRepliesReceived,
+    ZboltProbesSent,
+    ZboltProbeRepliesSent,
+    ZboltProbesDroppedBudget, // over the probe budget, or a full replay cache
 
     #[cfg(debug_assertions)]
     ActorPacketsOutOfOrder,
@@ -245,6 +248,9 @@ impl FastpathCounterType {
             Self::ZboltEgressRefused => "ZBOLT Egress Refused",
             Self::ZboltProbesReceived => "ZBOLT Probes Received",
             Self::ZboltProbeRepliesReceived => "ZBOLT Probe Replies Received",
+            Self::ZboltProbesSent => "ZBOLT Probes Sent",
+            Self::ZboltProbeRepliesSent => "ZBOLT Probe Replies Sent",
+            Self::ZboltProbesDroppedBudget => "ZBOLT Probes Dropped (Budget)",
 
             #[cfg(debug_assertions)]
             Self::ActorPacketsOutOfOrder => "Actor Packets Out-Of-Order",

@@ -126,6 +126,11 @@ pub struct Assembly {
     /// when it answers a dial (zl-zipline#291, [crate::zode_check]).
     pub zode_check: crate::zode_check::ZodeCheck,
 
+    /// ZBOLT probe state shared by every fastpath worker: the probe budget
+    /// (zl-zipline#341, [crate::zbolt::Probes]). Built once per process; a
+    /// VS-API reconnect never resets it.
+    pub probes: crate::zbolt::Probes,
+
     // Adapter tables
     pub elt: adapter_tables::EndpointLookupTable,
     pub dlt: adapter_tables::DockLookupTable,
@@ -1389,6 +1394,7 @@ pub mod test {
             tun_ctl,
             peer_table,
             zode_check: Default::default(),
+            probes: Default::default(),
             elt,
             dlt,
             mgmt_dispatch_factory,

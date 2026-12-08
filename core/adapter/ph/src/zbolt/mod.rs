@@ -12,20 +12,22 @@
 //! - Receiving ([receive]): classifying, counting and dropping a received
 //!   datagram.
 //! - Checking a datagram about to be sent ([check_egress]): the ZBOLT
-//!   egress is unencrypted, so it sends nothing but ZBOLT messages.
+//!   egress is unencrypted, so it sends nothing but ZBOLT messages, and
+//!   every Probe and ProbeReply must fit the probe [budget] (H1).
 //! - Opening a path ([puncher]): punch runs, their cadence and window.
 //!   [punch_sender] is how a running Zode's Puncher sends.
 //!
 //! Whether a path should be opened is the link layer's decision, not
 //! ZBOLT's.
 
+pub mod budget;
 pub mod puncher;
 pub mod wire;
 
 use crate::counters::{FastpathCounterType, FastpathCounters};
 use crate::prelude::*;
 use crate::queues::MgmtSubstrateEgress;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 /// Receive a ZBOLT datagram: substrate ingress hands over every datagram
@@ -44,18 +46,42 @@ pub fn receive(datagram: &[u8], counters: &FastpathCounters) {
     counters[counter].increment();
 }
 
-/// Check a datagram about to go out on the ZBOLT egress, which sends it
-/// verbatim and unencrypted. Only a well-formed ZBOLT message may go: anything
-/// else, ZDP bytes in particular, is refused. A Probe or ProbeReply is
-/// refused too until probes are metered: the egress fails closed. Counts the
-/// outcome (a punch sent, or a refusal) and returns whether the datagram may
-/// be sent.
-pub fn check_egress(datagram: &[u8], counters: &FastpathCounters) -> bool {
+/// ZBOLT probe state a Zode keeps for its whole life, on the `Assembly`.
+/// Fastpath workers share it: a probe reply is steered to whichever worker
+/// its hash picks, so nothing here may be per worker.
+#[derive(Debug, Default)]
+pub struct Probes {
+    /// The budget every Probe and ProbeReply sent passes ([check_egress]).
+    pub budget: budget::ProbeBudget,
+}
+
+/// Check a datagram about to go out on the ZBOLT egress to `dst`, which
+/// sends it verbatim and unencrypted. This is the one point every ZBOLT
+/// datagram that leaves a Zode passes, so it is where the probe budget
+/// (H1) applies:
+///
+/// - a Punch passes unmetered (punches go only to visa-service addresses);
+/// - a Probe or ProbeReply passes only if `budget` admits it to `dst`, and
+///   otherwise is dropped and counted as `Dropped (Budget)`;
+/// - anything else, ZDP bytes in particular, is refused before it can spend
+///   budget.
+///
+/// Counts the outcome and returns whether the datagram may be sent.
+pub fn check_egress(
+    datagram: &[u8],
+    dst: IpAddr,
+    budget: &budget::ProbeBudget,
+    counters: &FastpathCounters,
+) -> bool {
+    let metered = |sent: FastpathCounterType| match budget.admit(dst) {
+        Ok(()) => (sent, true),
+        Err(_) => (FastpathCounterType::ZboltProbesDroppedBudget, false),
+    };
     let (counter, allowed) = match wire::decode(datagram) {
         Ok(wire::Message::Punch) => (FastpathCounterType::ZboltPunchesSent, true),
-        Ok(wire::Message::Probe(_) | wire::Message::ProbeReply(_)) | Err(_) => {
-            (FastpathCounterType::ZboltEgressRefused, false)
-        }
+        Ok(wire::Message::Probe(_)) => metered(FastpathCounterType::ZboltProbesSent),
+        Ok(wire::Message::ProbeReply(_)) => metered(FastpathCounterType::ZboltProbeRepliesSent),
+        Err(_) => (FastpathCounterType::ZboltEgressRefused, false),
     };
     counters[counter].increment();
     allowed
@@ -93,6 +119,8 @@ fn send_punch(egress: &MgmtSubstrateEgress, self_addr: SocketAddr, dst: SocketAd
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
+    use zpr::packet_info::ZPI_ZBOLT;
 
     /// A Probe and a ProbeReply with arbitrary fields.
     fn probe_messages() -> [wire::Message; 2] {
@@ -107,21 +135,74 @@ mod tests {
         ]
     }
 
-    /// Until probes are metered, the ZBOLT egress refuses a well-formed
-    /// Probe or ProbeReply: it fails closed and counts `ZBOLT Egress
-    /// Refused`.
+    /// The egress guard meters Probes and ProbeReplies, not punches: with
+    /// X's destination allowance spent, a Probe and a ProbeReply to X are
+    /// refused and counted as `Dropped (Budget)`, a Punch to X still goes
+    /// (counted as a punch sent), and a Probe to Y goes (a probe sent). A
+    /// ProbeReply to Y counts as a reply sent.
     #[test]
-    fn test_check_egress_refuses_unmetered_probes() {
-        for message in probe_messages() {
+    fn test_check_egress_meters_probes_and_replies_not_punches() {
+        let x: IpAddr = [192, 0, 2, 9].into();
+        let y: IpAddr = [192, 0, 2, 10].into();
+        let budget = budget::ProbeBudget::default();
+        for _ in 0..budget::PROBE_DEST_MAX {
+            budget.admit(x).unwrap();
+        }
+        let [probe, reply] = probe_messages();
+        let cases = [
+            (
+                probe,
+                x,
+                false,
+                FastpathCounterType::ZboltProbesDroppedBudget,
+            ),
+            (
+                reply,
+                x,
+                false,
+                FastpathCounterType::ZboltProbesDroppedBudget,
+            ),
+            (
+                wire::Message::Punch,
+                x,
+                true,
+                FastpathCounterType::ZboltPunchesSent,
+            ),
+            (probe, y, true, FastpathCounterType::ZboltProbesSent),
+            (reply, y, true, FastpathCounterType::ZboltProbeRepliesSent),
+        ];
+        for (message, dst, allowed, expected) in cases {
             let counters = FastpathCounters::default();
-            assert!(
-                !check_egress(&wire::encode(message), &counters),
-                "{message:?}"
+            let what = format!("{message:?} to {dst}");
+            assert_eq!(
+                check_egress(&wire::encode(message), dst, &budget, &counters),
+                allowed,
+                "{what}"
             );
             for (counter, value) in counters.iter() {
-                let want = u64::from(counter == FastpathCounterType::ZboltEgressRefused);
-                assert_eq!(value.get_count(), want, "{counter} for {message:?}");
+                let want = u64::from(counter == expected);
+                assert_eq!(value.get_count(), want, "{counter} for {what}");
             }
+        }
+    }
+
+    /// A datagram that is not a ZBOLT message is refused before it can
+    /// spend budget.
+    #[test]
+    fn test_a_refused_datagram_spends_no_budget() {
+        let x: IpAddr = [192, 0, 2, 9].into();
+        let budget = budget::ProbeBudget::default();
+        let counters = FastpathCounters::default();
+        for _ in 0..1000 {
+            assert!(!check_egress(&[ZPI_ZBOLT, 0x81], x, &budget, &counters));
+        }
+        for _ in 0..budget::PROBE_DEST_MAX {
+            assert!(check_egress(
+                &wire::encode(probe_messages()[0]),
+                x,
+                &budget,
+                &counters
+            ));
         }
     }
 }
