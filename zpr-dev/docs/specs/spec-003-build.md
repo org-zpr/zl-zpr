@@ -348,7 +348,8 @@ final screen stays up until a key is pressed; then the terminal is
 restored and everything a plain run would have printed — every message and
 failure tail, ending with the report path — is printed to the scrollback.
 Ctrl-C restores the terminal, prints the output so far and interrupts the
-whole process group, as Ctrl-C does in a plain run. With stdout not a
+whole process group, as Ctrl-C does in a plain run; SIGINT, SIGTERM or
+SIGHUP sent from outside does the same. With stdout not a
 terminal, `--exciting` prints `warning: --exciting needs a terminal on
 stdout; showing plain output` to stderr and the run is plain. Errors
 printed before the run starts (an unresolvable ref, a refused tier) print
@@ -446,6 +447,12 @@ dashboard (§9.5), which needs layout, resize handling and a reliable
 terminal restore. Only its re-exported `crossterm` is used, never a direct
 `crossterm` dependency, and both were already in the workspace
 `Cargo.lock` (through `core/libnode2`), so the workspace gains no crates.
+
+A second, for the same dashboard: `signal-hook` turns SIGINT, SIGTERM and
+SIGHUP sent from outside into the dashboard's Ctrl-C abort (§9.5), since
+neither a `Drop` nor a panic hook runs when a signal takes its default
+action. It too was already in `Cargo.lock` (through `crossterm`), and it
+spares a direct `libc` dependency.
 
 ---
 
@@ -691,7 +698,15 @@ and draws about 20 frames a second. Child processes get a null stdin, so
 none can read the terminal while it is in raw mode. In raw mode Ctrl-C
 arrives as a key, not a signal, so the dashboard restores the terminal and
 then sends SIGINT to its own process group — every child the build started
-— which ends the run as Ctrl-C does in a plain run. The terminal is
+— which ends the run as Ctrl-C does in a plain run. SIGINT, SIGTERM and
+SIGHUP from outside (another shell, a supervisor, a closed terminal) would
+otherwise kill the process with the terminal still in raw mode, so while
+the dashboard is up they only set a flag, read each frame as the same
+abort; once the terminal is restored they take their default action
+again. A hung-up terminal can leave the dashboard stuck in its input read,
+so if it has not ended the run two seconds after the signal, a watchdog
+thread interrupts the process group as Ctrl-C does, without the restore
+and the replay. The terminal is
 restored on every exit path; while the dashboard is up, panic messages are
 held back and printed after the restore, so they are neither drawn over nor
 lost, and the panic is resumed. A worker that panics or ends without
