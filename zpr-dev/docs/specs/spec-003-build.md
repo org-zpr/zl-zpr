@@ -711,10 +711,12 @@ selected; a larger terminal gives the room to the activity graph. As the
 terminal gets shorter, parts drop away in this order: the activity graph
 (with the "now" panel), the running scripts' live lines, the key hints, and
 then the netns tiles compact to one line. The top bar (clock, ETA, failure
-count), the phase gauges, the unit grid and the name of every failed test
-and script always stay. Below 80×20 only an "enlarge the terminal" line
-shows, and the build carries on. A skipped tier is shown skipped with its
-reason, and a passing run with a skipped tier is never "ALL GREEN"
+count), the phase gauges, every skipped tier's reason, the unit grid and
+the name of every failed test and script always stay; a long reason or
+name wraps over several rows rather than being cut. Below 80×20 only an
+"enlarge the terminal" line shows, and the build carries on. A skipped
+tier's gauge reads "skipped", with its full reason in a strip below the
+gauges, and a passing run with a skipped tier is never "ALL GREEN"
 (§5: a green run must never overstate coverage). Nor is a passing run
 that did not select every tier: it names what ran instead ("build passed,
 no tests run" for `--test none`, "passed: build, unit" for a subset).

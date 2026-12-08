@@ -1,15 +1,17 @@
 //! Draws a [`DashboardState`] with ratatui in the bpytop-style layout of
 //! spec-003 §6, top to bottom: a top bar (identity, status, failure count,
-//! clock, ETA), one gauge per selected phase, the unit grid (one braille dot
+//! clock, ETA), one gauge per selected phase, each skipped tier's reason in
+//! full, the unit grid (one braille dot
 //! per test result), the netns tiles with the running scripts' latest lines,
 //! a strip naming every failure, the activity graph beside the "now" panel,
 //! and the key hints. After `Done` a banner gives the verdict.
 //!
 //! The dashboard shrinks to fit: [`plan_layout`] drops the activity graph
 //! (with the now panel), then the live lines, then the key hints, then
-//! compacts the tiles, until the rest fits. The top bar, gauges, unit grid
-//! and failures strip are never dropped, so a failure stays named at every
-//! supported size. Below 80×20 only an "enlarge the terminal" line is drawn.
+//! compacts the tiles, until the rest fits. The top bar, gauges, skip
+//! reasons, unit grid and failures strip are never dropped, and long skip
+//! reasons and failure names wrap rather than clip, so a skip stays
+//! explained and a failure named at every supported size. Below 80×20 only an "enlarge the terminal" line is drawn.
 //!
 //! Drawing only reads the state; it never changes it, so a frame is a pure
 //! function of the state, the instant and the animation tick.
@@ -59,8 +61,6 @@ const TOP_BAR_ROWS: u16 = 1;
 const GAUGE_ROWS: u16 = 3;
 /// The fewest rows of the unit grid panel (one row of dots and borders).
 const MIN_UNIT_PANEL_ROWS: u16 = 3;
-/// The narrowest a phase gauge is squeezed to by a long skip reason.
-const MIN_GAUGE_WIDTH: u16 = 16;
 /// The fewest rows of the activity and now panels; spare height goes there.
 const MIN_BOTTOM_ROWS: u16 = 5;
 /// The most running scripts whose latest line the netns panel shows.
@@ -109,7 +109,8 @@ pub struct LayoutPlan {
 
 /// Decides which parts of the dashboard fit a `width`×`height` terminal:
 /// starting with everything, drops the activity graph, then the live lines,
-/// then the key hints, then compacts the tiles, until the layout fits.
+/// then the key hints, then compacts the tiles, until the layout fits. The
+/// skip reasons and the failures strip are never dropped.
 /// Pure: the result depends only on the size and the state.
 pub fn plan_layout(width: u16, height: u16, state: &DashboardState) -> LayoutPlan {
     let mut plan = LayoutPlan {
@@ -144,6 +145,7 @@ fn layout_height(plan: &LayoutPlan, width: u16, state: &DashboardState, scripts:
     let failures = failure_lines(&state.failures(), width).len() as u16;
     TOP_BAR_ROWS
         + GAUGE_ROWS
+        + skip_lines(state, width).len() as u16
         + unit_panel_rows(state, width)
         + netns_panel_rows(plan, state, scripts)
         + failures
@@ -189,6 +191,8 @@ fn netns_panel_rows(plan: &LayoutPlan, state: &DashboardState, scripts: usize) -
 enum Part {
     TopBar,
     Gauges,
+    /// The skipped tiers' reasons, in full.
+    Skips,
     Unit,
     Netns,
     Failures,
@@ -209,12 +213,16 @@ pub fn draw(frame: &mut Frame, state: &DashboardState, now: Instant, tick: u64) 
         return;
     }
     let scripts = state.scripts(now);
+    let skips = skip_lines(state, area.width);
     let failures = failure_lines(&state.failures(), area.width);
 
     let mut parts = vec![
         (Part::TopBar, Constraint::Length(TOP_BAR_ROWS)),
         (Part::Gauges, Constraint::Length(GAUGE_ROWS)),
     ];
+    if !skips.is_empty() {
+        parts.push((Part::Skips, Constraint::Length(skips.len() as u16)));
+    }
     // A grid grown past its history can still overflow once every optional
     // part is gone; it gives up rows (its newest results are clipped, and a
     // failure stays named in the strip) rather than a required part.
@@ -249,6 +257,7 @@ pub fn draw(frame: &mut Frame, state: &DashboardState, now: Instant, tick: u64) 
         match part {
             Part::TopBar => draw_top_bar(frame, *rect, state, now, tick),
             Part::Gauges => draw_gauges(frame, *rect, state, now, tick),
+            Part::Skips => frame.render_widget(Paragraph::new(skips.clone()), *rect),
             Part::Unit => draw_unit_grid(frame, *rect, state),
             Part::Netns => draw_netns(frame, *rect, &plan, &scripts, tick),
             Part::Failures => frame.render_widget(Paragraph::new(failures.clone()), *rect),
@@ -337,52 +346,29 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &DashboardState, now: Inst
     frame.render_widget(Paragraph::new(right), right_area);
 }
 
-/// Draws one gauge per selected phase, side by side. A skipped phase's
-/// gauge is widened to fit its reason where room allows.
+/// Draws one gauge per selected phase, side by side, in equal widths.
 fn draw_gauges(frame: &mut Frame, area: Rect, state: &DashboardState, now: Instant, tick: u64) {
-    let views: Vec<(Phase, PhaseView)> = state
-        .selected()
-        .iter()
-        .map(|phase| (*phase, state.phase(*phase, now)))
-        .collect();
-    // Every gauge gets MIN_GAUGE_WIDTH first; a skipped gauge may grow to
-    // show its reason into an equal share of the width left over.
-    let skipped = views
-        .iter()
-        .filter(|(_, view)| matches!(view, PhaseView::Skipped(_)))
-        .count()
-        .max(1) as u16;
-    let spare = area
-        .width
-        .saturating_sub(MIN_GAUGE_WIDTH.saturating_mul(views.len() as u16));
-    let room = MIN_GAUGE_WIDTH + spare / skipped;
-    let constraints = views.iter().map(|(_, view)| match view {
-        PhaseView::Skipped(reason) => {
-            let wanted = skipped_text(reason).chars().count() as u16 + 2;
-            Constraint::Min(wanted.min(room))
-        }
-        _ => Constraint::Fill(1),
-    });
-    let rects = Layout::horizontal(constraints).split(area);
-    for ((phase, view), rect) in views.iter().zip(rects.iter()) {
+    let phases = state.selected();
+    let rects = Layout::horizontal(vec![Constraint::Fill(1); phases.len()]).split(area);
+    for (phase, rect) in phases.iter().zip(rects.iter()) {
+        let view = state.phase(*phase, now);
         let title = Line::from(vec![
-            mark(view, tick),
+            mark(&view, tick),
             Span::raw(format!(" {}", phase_name(*phase))),
         ]);
         let block = panel(title);
         let inner = block.inner(*rect);
         frame.render_widget(block, *rect);
-        frame.render_widget(Paragraph::new(gauge_line(view, inner.width)), inner);
+        frame.render_widget(Paragraph::new(gauge_line(&view, inner.width)), inner);
     }
 }
 
 /// The inside of a phase gauge `width` wide: a bar filled against the
-/// phase's history, then its time; or `skipped: <reason>` in grey.
+/// phase's history, then its time; or `skipped` in grey (the reason is
+/// below the gauges, in [`skip_lines`]).
 fn gauge_line(view: &PhaseView, width: u16) -> Line<'static> {
     let (ratio, time, failed) = match view {
-        PhaseView::Skipped(reason) => {
-            return Line::styled(skipped_text(reason), Style::new().fg(GREY));
-        }
+        PhaseView::Skipped(_) => return Line::styled("skipped", Style::new().fg(GREY)),
         PhaseView::Pending => (0.0, "--:--".to_string(), false),
         PhaseView::Running { elapsed, expected } => (
             progress(*elapsed, *expected),
@@ -406,9 +392,19 @@ fn gauge_line(view: &PhaseView, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-/// A skipped phase's gauge text.
-fn skipped_text(reason: &str) -> String {
-    format!("skipped: {reason}")
+/// `<tier> skipped: <reason>` for each skipped tier, wrapped in full to
+/// `width`, in grey. A skip does not depend on the instant, so any will do.
+fn skip_lines(state: &DashboardState, width: u16) -> Vec<Line<'static>> {
+    state
+        .selected()
+        .iter()
+        .filter_map(|phase| match state.phase(*phase, Instant::now()) {
+            PhaseView::Skipped(reason) => Some(format!("{} skipped: {reason}", phase_name(*phase))),
+            _ => None,
+        })
+        .flat_map(|text| wrap(&text, usize::from(width)))
+        .map(|row| Line::styled(row, Style::new().fg(GREY)))
+        .collect()
 }
 
 /// Draws the unit grid: eight results per braille character, a character
@@ -574,46 +570,49 @@ fn live_lines(scripts: &[ScriptView], limit: usize) -> Vec<Line<'static>> {
 }
 
 /// The failures strip at `width`: `✘ <name>` for each failure, packed into
-/// at most three rows; failures that do not fit are counted as `+N more`.
+/// at most three rows, a name wider than a row wrapped over several. The
+/// leading failures that fit are named in full and the rest counted as
+/// `+N more`; the first failure is always named, even if that takes more
+/// rows.
 fn failure_lines(failures: &[String], width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    for (n, name) in failures.iter().enumerate() {
-        let entry = format!("✘ {name}");
-        let full = rows.len() == MAX_FAILURE_ROWS;
-        match rows.last_mut() {
-            Some(row) if joined_width(row) + 2 + entry.chars().count() <= width => row.push(entry),
-            Some(row) if full => {
-                push_overflow(row, failures.len() - n, width);
-                break;
-            }
-            _ => rows.push(vec![entry]),
-        }
-    }
-    rows.into_iter()
-        .map(|row| Line::styled(row.join("  "), Style::new().fg(RED)))
-        .collect()
-}
-
-/// Ends the last failures row with `+N more` for the `hidden` failures,
-/// moving entries from the row into the count until it fits `width`; the
-/// row keeps at least one name.
-fn push_overflow(row: &mut Vec<String>, mut hidden: usize, width: usize) {
+    let entries: Vec<String> = failures.iter().map(|name| format!("✘ {name}")).collect();
+    // An entry takes at least three columns and two more to separate it,
+    // so no more than this many fit in the strip: try at most that many.
+    let mut shown = entries
+        .len()
+        .min(MAX_FAILURE_ROWS * (width + 2).div_ceil(5));
     loop {
-        let more = format!("+{hidden} more");
-        if row.len() <= 1 || joined_width(row) + 2 + more.chars().count() <= width {
-            row.push(more);
-            return;
+        let mut strip = entries[..shown].to_vec();
+        if shown < entries.len() {
+            strip.push(format!("+{} more", entries.len() - shown));
         }
-        row.pop();
-        hidden += 1;
+        let rows = pack(&strip, width);
+        if rows.len() <= MAX_FAILURE_ROWS || shown <= 1 {
+            return rows
+                .into_iter()
+                .map(|row| Line::styled(row, Style::new().fg(RED)))
+                .collect();
+        }
+        shown -= 1;
     }
 }
 
-/// The width of `entries` joined by two spaces.
-fn joined_width(entries: &[String]) -> usize {
-    let text: usize = entries.iter().map(|entry| entry.chars().count()).sum();
-    text + 2 * entries.len().saturating_sub(1)
+/// `entries` packed into rows of at most `width` columns, two spaces
+/// between entries on a row; an entry that does not fit the current row
+/// starts a new one, wrapped if wider than a row.
+fn pack(entries: &[String], width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for entry in entries {
+        match rows.last_mut() {
+            Some(row) if columns(row) + 2 + columns(entry) <= width => {
+                row.push_str("  ");
+                row.push_str(entry);
+            }
+            _ => rows.extend(wrap(entry, width)),
+        }
+    }
+    rows
 }
 
 /// Draws the activity graph: lines per second, newest on the right, each
@@ -895,6 +894,35 @@ fn truncate(text: &str, max: usize) -> String {
         }
     }
     format!("{kept}…")
+}
+
+/// `text` wrapped into rows of at most `width` terminal columns. Rows
+/// break at spaces; a word wider than a whole row is split between
+/// characters, starting on the current row, so no text is ever lost.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    for (n, word) in text.split(' ').enumerate() {
+        let gap = if n == 0 { "" } else { " " };
+        let current = columns(rows.last().expect("rows is never empty"));
+        let oversized = columns(word) > width;
+        if current + gap.len() + columns(word) <= width
+            || (oversized && current + gap.len() < width)
+        {
+            // The word (or, when oversized, its start) goes on this row.
+            rows.last_mut().expect("rows is never empty").push_str(gap);
+        } else if current > 0 {
+            rows.push(String::new());
+        }
+        for ch in word.chars() {
+            let row = rows.last_mut().expect("rows is never empty");
+            let mut buf = [0; 4];
+            if !row.is_empty() && columns(row) + columns(ch.encode_utf8(&mut buf)) > width {
+                rows.push(String::new());
+            }
+            rows.last_mut().expect("rows is never empty").push(ch);
+        }
+    }
+    rows
 }
 
 /// How many terminal columns `text` takes, as ratatui lays it out.
@@ -1273,7 +1301,7 @@ mod tests {
         }
     }
 
-    /// A skipped tier's gauge reads `skipped: <reason>`.
+    /// A skipped tier's reason reads `<tier> skipped: <reason>`.
     #[test]
     fn skipped_reason_is_on_screen() {
         let (s, now) = skipped_run();
@@ -1430,47 +1458,126 @@ mod tests {
         assert!(text.contains(" more"), "{text}");
     }
 
-    /// A skip reason longer than the terminal is wide leaves room for the
-    /// other gauges.
-    #[test]
-    fn a_long_skip_reason_leaves_room_for_other_gauges() {
-        let mut s = state(&ALL, None);
-        let t0 = Instant::now();
-        let reason = "missing: valkey-server, unshare; docker fallback unavailable: docker daemon not reachable";
-        s.apply(&Event::PhaseStarted(Phase::Build), t0);
-        s.apply(
-            &Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped(reason.into())),
-            t0,
-        );
-        let text = render(&s, t0, 80, 20);
-        let gauges: Vec<&str> = text.lines().skip(1).take(3).collect();
-        for name in ["build", "unit", "docker"] {
-            assert!(gauges[0].contains(name), "{name}\n{text}");
-        }
-        assert!(gauges[1].contains("skipped: missing"), "{text}");
+    /// `text` with every whitespace character removed, so text wrapped
+    /// over several rows can be found in a screen.
+    fn squeezed(text: &str) -> String {
+        text.chars().filter(|ch| !ch.is_whitespace()).collect()
     }
 
-    /// Two long skip reasons share the spare width, so the other gauges
-    /// keep at least their minimum.
+    /// The netns skip reason of a host with neither route: every host
+    /// prerequisite missing and no Docker daemon for the fallback.
+    fn long_skip_reason() -> String {
+        format!(
+            "missing: {}, valkey-server, python3; docker fallback unavailable: \
+             docker daemon not reachable",
+            crate::build::tiers::MISSING_USERNS
+        )
+    }
+
+    /// A long skip reason is on screen in full, wrapped, at every
+    /// supported size, beside a failure and every other gauge.
     #[test]
-    fn two_long_skip_reasons_share_the_spare_width() {
+    fn a_long_skip_reason_is_fully_on_screen() {
         let mut s = state(&ALL, None);
         let t0 = Instant::now();
-        let reason =
-            "missing: valkey-server; docker fallback unavailable: docker daemon not reachable";
-        for phase in [Phase::Netns, Phase::Docker] {
-            s.apply(
-                &Event::PhaseFinished(phase, PhaseOutcome::Skipped(reason.into())),
-                t0,
-            );
+        s.apply(&Event::PhaseStarted(Phase::Build), t0);
+        s.apply(
+            &Event::PhaseFinished(Phase::Build, PhaseOutcome::Passed),
+            t0,
+        );
+        s.apply(&Event::PhaseStarted(Phase::Unit), t0);
+        s.apply(&started(Phase::Unit, "zl-zpr-test"), t0);
+        for n in 0..3900 {
+            let result = if n == 1000 {
+                "test alpha::fails ... FAILED".to_string()
+            } else {
+                format!("test t{n} ... ok")
+            };
+            s.apply(&line("zl-zpr-test", &result), t0);
         }
-        let text = render(&s, t0, 80, 20);
-        let titles = text.lines().nth(1).unwrap_or_default();
-        let build = titles.find("build").unwrap_or(0);
-        let unit = titles.find("unit").unwrap_or(0);
-        // Character offsets: the box-drawing characters are three bytes.
-        let between = titles[build..unit].chars().count();
-        assert!(between >= usize::from(MIN_GAUGE_WIDTH), "{text}");
+        s.apply(&Event::PhaseFinished(Phase::Unit, PhaseOutcome::Failed), t0);
+        let reason = long_skip_reason();
+        s.apply(
+            &Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped(reason.clone())),
+            t0,
+        );
+        let wanted = squeezed(&format!("netns skipped: {reason}"));
+        for (width, height) in SIZES {
+            let text = render(&s, t0, width, height);
+            assert!(
+                squeezed(&text).contains(&wanted),
+                "{width}x{height}\n{text}"
+            );
+            assert!(text.contains("alpha::fails"), "{width}x{height}\n{text}");
+            for name in ["build", "unit", "netns", "docker"] {
+                assert!(text.lines().nth(1).unwrap().contains(name), "{text}");
+            }
+        }
+    }
+
+    /// A failed test whose name is wider than the terminal is on screen in
+    /// full, wrapped, at every supported size.
+    #[test]
+    fn a_long_failure_name_is_fully_on_screen() {
+        let name = format!("build::tiers::tests::{}", "x".repeat(69));
+        assert_eq!(name.len(), 90);
+        let (mut s, now) = full_run(Stage::Mid, true);
+        s.apply(
+            &line("zl-zpr-test", &format!("test {name} ... FAILED")),
+            now,
+        );
+        for (width, height) in SIZES {
+            let text = render(&s, now, width, height);
+            assert!(squeezed(&text).contains(&name), "{width}x{height}\n{text}");
+        }
+    }
+
+    /// A wrapped failure name takes its rows from the strip's three, and
+    /// `+N more` counts exactly the failures not named.
+    #[test]
+    fn wrapped_failure_names_count_in_the_overflow() {
+        let long = format!("build::tiers::tests::{}", "x".repeat(69));
+        let names: Vec<String> = ["first".to_string(), long.clone()]
+            .into_iter()
+            .chain((0..20).map(|n| format!("test{n:02}")))
+            .collect();
+        let rows: Vec<String> = failure_lines(&names, 80)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert!(rows.len() <= MAX_FAILURE_ROWS, "{rows:?}");
+        let text = rows.concat();
+        assert!(squeezed(&text).contains(&long), "{rows:?}");
+        let named = names
+            .iter()
+            .filter(|name| text.contains(&format!("✘ {name}")) || **name == long)
+            .count();
+        let more = format!("+{} more", names.len() - named);
+        assert!(text.contains(&more), "{more} in {rows:?}");
+        for width in [16, 40, 80] {
+            for line in failure_lines(&names, width) {
+                assert!(line.width() <= usize::from(width), "{width}: {line}");
+            }
+        }
+        // A name alone wider than three rows is still named in full.
+        let huge = vec!["y".repeat(300), "z".to_string()];
+        let rows: Vec<String> = failure_lines(&huge, 80)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert!(squeezed(&rows.concat()).contains(&huge[0]), "{rows:?}");
+        assert!(rows.concat().ends_with("+1 more"), "{rows:?}");
+    }
+
+    /// Wrapping breaks at spaces, breaks a word only when it is wider than
+    /// a row, and measures in terminal columns.
+    #[test]
+    fn wrap_breaks_at_spaces_and_splits_only_oversized_words() {
+        assert_eq!(wrap("aa bb cc", 5), ["aa bb", "cc"]);
+        assert_eq!(wrap("aa bbbbbbb", 5), ["aa bb", "bbbbb"]);
+        assert_eq!(wrap("✘ abcdef", 4), ["✘ ab", "cdef"]);
+        assert_eq!(wrap("界界界", 4), ["界界", "界"]);
+        assert_eq!(wrap("", 4), [""]);
     }
 
     /// Once the run is done no row is kept for live lines, so the now
