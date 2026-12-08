@@ -85,9 +85,14 @@ fn skip_escape(chars: &mut Chars) {
 }
 
 /// Classifies one line of child output, after stripping ANSI escapes.
-/// Returns `None` for every line that is not a recognised form.
+/// A line holding `\r` progress redraws is judged by its last frame with
+/// visible text, which is what a terminal would show. Returns `None` for
+/// every line that is not a recognised form.
 pub fn parse_line(line: &str) -> Option<Parsed> {
-    let line = strip_ansi(line);
+    let line = line
+        .split('\r')
+        .map(strip_ansi)
+        .rfind(|frame| !frame.trim().is_empty())?;
     parse_libtest(&line)
         .or_else(|| parse_go_package(&line))
         .or_else(|| parse_script_started(&line))
@@ -111,17 +116,32 @@ fn parse_libtest(line: &str) -> Option<Parsed> {
     })
 }
 
-/// Parses `go test`'s package summary, `ok  \t<pkg>\t...` or
-/// `FAIL\t<pkg>\t...` (also `FAIL\t<pkg> [build failed]`). Packages without
-/// tests (`?   \t<pkg>\t[no test files]`), per-test `--- FAIL` lines and the
-/// bare trailing `FAIL` are not package results.
+/// Parses `go test`'s package summary, `ok  \t<pkg>\t<duration>|(cached)...`
+/// or `FAIL\t<pkg>\t<duration>`, also `FAIL\t<pkg> [build failed]` and
+/// `[setup failed]`. The summary field is required so that a test's own
+/// diagnostic starting with `FAIL\t` is not taken for a package. Packages
+/// without tests (`?   \t<pkg>\t[no test files]`), per-test `--- FAIL` lines
+/// and the bare trailing `FAIL` are not package results.
 fn parse_go_package(line: &str) -> Option<Parsed> {
     let (rest, outcome) = if let Some(rest) = line.strip_prefix("ok  \t") {
         (rest, Outcome::Passed)
     } else {
         (line.strip_prefix("FAIL\t")?, Outcome::Failed)
     };
-    test_result(rest.split(['\t', ' ']).next()?, outcome)
+    let (package, summary) = rest.split_once(['\t', ' '])?;
+    let is_duration = |field: &str| {
+        field
+            .strip_suffix('s')
+            .is_some_and(|secs| secs.parse::<f64>().is_ok())
+    };
+    let is_summary = ["(cached)", "[build failed]", "[setup failed]"]
+        .iter()
+        .any(|marker| summary.starts_with(marker))
+        || summary.split_whitespace().next().is_some_and(is_duration);
+    if !is_summary {
+        return None;
+    }
+    test_result(package, outcome)
 }
 
 /// Builds a `Parsed::Test`, rejecting a blank name.
@@ -232,6 +252,29 @@ mod tests {
         assert_eq!(
             parse_line("FAIL\tzpr.org/vsapi/server\t1.002s"),
             test("zpr.org/vsapi/server", Outcome::Failed)
+        );
+        assert_eq!(
+            parse_line("FAIL\tzpr.org/vsapi/server [build failed]"),
+            test("zpr.org/vsapi/server", Outcome::Failed)
+        );
+    }
+
+    /// A test's own diagnostic that happens to start like a package line is
+    /// not a package result: the summary needs a duration, `(cached)` or a
+    /// `[... failed]` marker.
+    #[test]
+    fn go_diagnostic_is_none() {
+        assert_eq!(parse_line("FAIL\tconnection refused"), None);
+        assert_eq!(parse_line("ok  \tdone"), None);
+    }
+
+    /// Only the last frame of a line holding `\r` progress redraws counts,
+    /// as on a terminal.
+    #[test]
+    fn last_redraw_frame_is_parsed() {
+        assert_eq!(
+            parse_line("    Building [==> ] 3/90\r   Compiling libeval v0.22.1\r"),
+            Some(Parsed::Compiling("libeval".to_string()))
         );
     }
 
