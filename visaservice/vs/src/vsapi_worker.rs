@@ -114,6 +114,8 @@ impl AuthenticateUndo {
             };
             let _ = asm.actor_mgr.remove_node(&addr).await;
             let _ = asm.actor_mgr.remove_actor_by_zpr_addr(&addr).await;
+            // A rolled-back session has no LAN candidate; its change history stays (H5).
+            asm.lan_candidates.forget(&addr);
             if obligation.is_some() {
                 drop(obligation);
                 asm.event_mgr.kick_reconcile();
@@ -243,6 +245,10 @@ struct VSGateImpl {
 
     // If node passes the "reconnect" flag.
     reconnect: bool,
+
+    /// The node's LAN candidate from its `connect` params (ZBOLT v1.1), already
+    /// validated. Applied in `authenticate`, where the session starts.
+    lan_addr: Option<SocketAddr>,
 }
 
 #[allow(dead_code)]
@@ -267,6 +273,7 @@ impl VSGateImpl {
         req_zpr_addr: IpAddr,
         a2a_dh_pubkey: Option<PublicKey>,
         reconnect: bool,
+        lan_addr: Option<SocketAddr>,
     ) -> Self {
         VSGateImpl {
             asm,
@@ -276,6 +283,7 @@ impl VSGateImpl {
             req_zpr_addr,
             a2a_dh_pubkey,
             reconnect,
+            lan_addr,
         }
     }
 }
@@ -658,6 +666,33 @@ async fn add_node_serialized(
         asm.event_mgr.kick_reconcile();
     }
     written
+}
+
+/// The steps of a VS-API session start (`authenticate`, or `open`) of `node` that must
+/// precede any topology built for the session, run under the caller's topology guard.
+/// In order:
+/// - clear `node`'s failed pairs (R13a: the pair changed);
+/// - rotate the ZBOLT pair keys of `node`'s pairs, so a Zode that left or rejoined
+///   holds no key a current peer still answers to (ZBOLT v1.1);
+/// - record the session's LAN candidate `lan_addr`, subject to the change limit
+///   ([crate::lan_candidates::LanCandidates::start_session]).
+///
+/// Returns the other ends of the cleared pairs, for [repropose_links_to_peers], which the
+/// caller runs once the session is committed; that re-proposal is also what hands the
+/// peers the new key. The VSS worker's first sync is a pair change too, but it only
+/// clears failed pairs and never rotates: it sends the node its topology before
+/// re-proposing to the peers, so a rotation there would split the keys.
+pub(crate) fn session_start_pair_change(
+    asm: &Assembly,
+    ops: &TopoOps<'_>,
+    node: &IpAddr,
+    lan_addr: Option<SocketAddr>,
+) -> Vec<IpAddr> {
+    let cleared = asm.topo_mgr.clear_failed_pairs_for(ops, node);
+    asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
+    asm.lan_candidates
+        .start_session(*node, lan_addr, std::time::Instant::now());
+    cleared
 }
 
 /// Something about `node`'s pairs has changed, so its peers may now be able to make a
@@ -1101,7 +1136,10 @@ fn ipaddr_from_capnp(addr: vsapi::ip_addr::Reader) -> Result<std::net::IpAddr, c
 
 impl VisaServiceImpl {
     /// Helper for the connect routine -- returns the one connect param we require,
-    /// zpr_addr, plus the node's A2A DH public key if it sent one.
+    /// zpr_addr, plus the node's A2A DH public key if it sent one, and the LAN
+    /// candidate of the node `node_cn` if it sent a valid `lan_addr`
+    /// ([crate::lan_candidates::lan_addr_from_params]; an invalid one is ignored, never
+    /// refused).
     ///
     /// Any other param is refused, as ph refuses an unknown config key. That includes a
     /// leftover `substrate_addr`: a node's substrate address is never its own word
@@ -1109,7 +1147,8 @@ impl VisaServiceImpl {
     fn parse_my_connect_params(
         &self,
         params: &[Param],
-    ) -> Result<(IpAddr, Option<PublicKey>), ServiceError> {
+        node_cn: &str,
+    ) -> Result<(IpAddr, Option<PublicKey>, Option<SocketAddr>), ServiceError> {
         let mut node_zpr_addr = None;
         let mut a2a_dh_pubkey = None;
 
@@ -1137,6 +1176,9 @@ impl VisaServiceImpl {
                     }
                 },
 
+                // Read by lan_addr_from_params below, which checks its type.
+                pname::LAN_ADDR => {}
+
                 name => {
                     return Err(ServiceError::Param(format!("unknown connect param {name}")));
                 }
@@ -1146,7 +1188,8 @@ impl VisaServiceImpl {
         let Some(node_zpr_addr) = node_zpr_addr else {
             return Err(ServiceError::Param("ZPR_ADDR param missing".into()));
         };
-        Ok((node_zpr_addr, a2a_dh_pubkey))
+        let lan_addr = crate::lan_candidates::lan_addr_from_params(params, node_cn);
+        Ok((node_zpr_addr, a2a_dh_pubkey, lan_addr))
     }
 
     /// Helper to handle errors during connect call.
@@ -1215,16 +1258,17 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
             }
         };
 
-        let (node_zpr_addr, a2a_dh_pubkey) = match self.parse_my_connect_params(&parsed_params) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                return self.ok_with_connect_error(
-                    results,
-                    vsapi::ErrorCode::ParamError,
-                    format!("{e}").as_str(),
-                );
-            }
-        };
+        let (node_zpr_addr, a2a_dh_pubkey, lan_addr) =
+            match self.parse_my_connect_params(&parsed_params, &vs_connect_request.cn) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    return self.ok_with_connect_error(
+                        results,
+                        vsapi::ErrorCode::ParamError,
+                        format!("{e}").as_str(),
+                    );
+                }
+            };
 
         info!(target: API, "node {} requests zpr addr {} (CONNECT_TYPE={:?})", vs_connect_request.cn, node_zpr_addr, vs_connect_request.ctype);
 
@@ -1295,6 +1339,7 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
             node_zpr_addr,
             a2a_dh_pubkey,
             vs_connect_request.ctype == ConnectType::Reconnect,
+            lan_addr,
         ));
 
         res_builder.set_ok(vs_gate)?;
@@ -1321,20 +1366,19 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
             }
         };
 
-        // `open` takes no params: the node is the source of this VS-API connection, already
-        // authenticated, and its substrate address is never its own word (zl-zipline#264).
-        // Any param is refused, as `connect` refuses an unknown one.
-        if let Some(param) = vs_connect_request
-            .params
-            .as_deref()
-            .and_then(<[Param]>::first)
-        {
+        // `open` takes no params but `lan_addr` (ZBOLT v1.1): the node is the source of
+        // this VS-API connection, already authenticated, and its substrate address is never
+        // its own word (zl-zipline#264). Any other param is refused, as `connect` refuses
+        // an unknown one.
+        let params = vs_connect_request.params.as_deref().unwrap_or_default();
+        if let Some(param) = params.iter().find(|p| p.name != pname::LAN_ADDR) {
             return self.ok_with_open_error(
                 results,
                 vsapi::ErrorCode::ParamError,
                 &format!("unknown open param {}", param.name),
             );
         }
+        let lan_addr = crate::lan_candidates::lan_addr_from_params(params, &vs_connect_request.cn);
 
         let node_zpr_addr = self.remote.ip();
         info!(target: API, "node {} requests open from addr {} (CONNECT_TYPE={:?})", vs_connect_request.cn, node_zpr_addr, vs_connect_request.ctype);
@@ -1360,11 +1404,9 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
         if matches!(vs_connect_request.ctype, ConnectType::Reset) {
             warn!(target: API, "{} requests RESET: not yet implemented", vs_connect_request.cn);
         }
-        // A session reconnect: the node's failed pairs are cleared (R13a), under the guard.
-        let cleared_pairs = self
-            .asm
-            .topo_mgr
-            .clear_failed_pairs_for(&ops, &node_zpr_addr);
+        // A session reconnect: a pair change under the guard (failed pairs cleared, R13a;
+        // pair keys rotated; the LAN candidate recorded).
+        let cleared_pairs = session_start_pair_change(&self.asm, &ops, &node_zpr_addr, lan_addr);
 
         drop(ops);
 
@@ -1678,12 +1720,11 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
         // Install the node's policy-declared links to already-connected peers. Must happen
         // before ActorJoins: that event drives the topology fan-out, which reads the router.
         install_policy_links_for_node(&self.asm, &ops, &node_actor, &node_zpr_addr).await;
-        // A new connect, reconnect or reset: the node's failed pairs are cleared (R13a),
-        // under the guard. The peers are told once the session is committed, below.
-        let cleared_pairs = self
-            .asm
-            .topo_mgr
-            .clear_failed_pairs_for(&ops, &node_zpr_addr);
+        // A new connect, reconnect or reset: a pair change under the guard (failed pairs
+        // cleared, R13a; pair keys rotated; the LAN candidate recorded). The peers are told
+        // once the session is committed, below.
+        let cleared_pairs =
+            session_start_pair_change(&self.asm, &ops, &node_zpr_addr, self.lan_addr);
         drop(ops);
 
         let evt = VsEvent::ActorJoins(node_zpr_addr);
@@ -3356,17 +3397,98 @@ mod tests {
             remote: "[fd5a:5052::1]:1234".parse().unwrap(),
         };
         let zpr_addr = || Param::new_ip(pname::ZPR_ADDR.into(), "fd5a:5052::1".parse().unwrap());
-        assert!(vs.parse_my_connect_params(&[zpr_addr()]).is_ok());
+        assert!(vs.parse_my_connect_params(&[zpr_addr()], "zode").is_ok());
         for name in ["substrate_addr", pname::AAA_PREFIX, "no_such_param"] {
             let extra = Param::new_str(name.into(), "192.0.2.66:7000".into());
             assert!(
                 matches!(
-                    vs.parse_my_connect_params(&[zpr_addr(), extra]),
+                    vs.parse_my_connect_params(&[zpr_addr(), extra], "zode"),
                     Err(ServiceError::Param(_))
                 ),
                 "{name}"
             );
         }
+    }
+
+    /// ZBOLT v1.1 (zl-zipline#340): `connect` accepts one `lan_addr` and returns the
+    /// candidate. A value that is not a LAN candidate gives no candidate and no
+    /// error: the session opens without one.
+    #[tokio::test]
+    async fn connect_accepts_lan_addr() {
+        let vs = VisaServiceImpl {
+            asm: Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await),
+            remote: "[fd5a:5052::1]:1234".parse().unwrap(),
+        };
+        let zpr_addr = || Param::new_ip(pname::ZPR_ADDR.into(), "fd5a:5052::1".parse().unwrap());
+        let lan = |text: &str| Param::new_str(pname::LAN_ADDR.into(), text.into());
+        let (_, _, candidate) = vs
+            .parse_my_connect_params(&[zpr_addr(), lan("10.1.0.5:5001")], "zode")
+            .unwrap();
+        assert_eq!(candidate, Some("10.1.0.5:5001".parse().unwrap()));
+        let (_, _, candidate) = vs
+            .parse_my_connect_params(&[zpr_addr(), lan("203.0.113.7:5001")], "zode")
+            .unwrap();
+        assert_eq!(candidate, None);
+        let (_, _, candidate) = vs.parse_my_connect_params(&[zpr_addr()], "zode").unwrap();
+        assert_eq!(candidate, None);
+    }
+
+    /// The authenticate harness of the `vs_now` tests, with a LAN candidate: after a
+    /// successful `authenticate`, the session's candidate is recorded.
+    #[tokio::test]
+    async fn authenticate_records_the_lan_candidate() {
+        use crate::connection_control::tests::{install_zode_policy, sign_node_challenge};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cn = "zode-340-auth.zpr";
+                let node: IpAddr = "fd5a:5052::10".parse().unwrap();
+                let candidate: SocketAddr = "10.1.0.5:5001".parse().unwrap();
+                let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+                let privkey = install_zode_policy(&asm, cn).await;
+                let gate: vsapi::v_s_gate::Client = capnp_rpc::new_client(VSGateImpl::new(
+                    asm.clone(),
+                    "192.0.2.1:4000".parse().unwrap(),
+                    cn.to_string(),
+                    node,
+                    None,
+                    false,
+                    Some(candidate),
+                ));
+                let challenge_resp = gate.challenge_request().send().promise.await.unwrap();
+                let challenge = challenge_resp
+                    .get()
+                    .unwrap()
+                    .get_challenge()
+                    .unwrap()
+                    .get_bytes()
+                    .unwrap()
+                    .to_vec();
+                let timestamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let mut req = gate.authenticate_request();
+                {
+                    let mut cresp = req.get().init_cresp();
+                    cresp.set_challenge(&challenge);
+                    cresp.set_timestamp(timestamp);
+                    cresp.set_bytes(&sign_node_challenge(&privkey, timestamp, cn, &challenge));
+                }
+                let resp = req.send().promise.await.unwrap();
+                assert!(
+                    matches!(
+                        resp.get().unwrap().get_res().unwrap().which().unwrap(),
+                        vsapi::result::Which::Ok(_)
+                    ),
+                    "authenticate succeeds"
+                );
+                // Policy may grant the node another address than it asked for: the
+                // candidate belongs to the address it got.
+                let granted = asm.actor_mgr.list_node_addrs().await.unwrap();
+                assert_eq!(granted.len(), 1, "{granted:?}");
+                assert_eq!(asm.lan_candidates.get(&granted[0]), Some(candidate));
+            })
+            .await;
     }
 
     /// J5a on `open` (a session reconnect): the node gets two new VSAPI visas, forward
@@ -3479,6 +3601,7 @@ mod tests {
                         "fd5a:5052::10".parse().unwrap(),
                         None,
                         false,
+                        None,
                     ));
                     let challenge_resp = gate.challenge_request().send().promise.await.unwrap();
                     let challenge = challenge_resp
@@ -6655,41 +6778,130 @@ mod tests {
                 .await;
         }
 
-        /// zl-zipline#264: `open` takes no params. A leftover `substrate_addr` (or any
-        /// other param) is a `paramError`, and the stored claim is left as it was.
+        /// Send `open` for the node at `node` with one string param `name` = `value`;
+        /// returns the error code, or `None` on success.
+        async fn open_with_str_param(
+            asm: &Arc<Assembly>,
+            node: std::net::IpAddr,
+            name: &str,
+            value: &str,
+        ) -> Option<vsapi::ErrorCode> {
+            let vs: vsapi::visa_service::Client = capnp_rpc::new_client(VisaServiceImpl {
+                asm: asm.clone(),
+                remote: SocketAddr::new(node, 1234),
+            });
+            let mut req = vs.open_request();
+            {
+                let mut r = req.get().init_req();
+                r.set_cn("zode");
+                r.set_ctype(vsapi::VSConnT::Reconnect);
+                let mut p = r.init_params(1).get(0);
+                p.set_ptype(vsapi::ParamT::String);
+                p.set_name(name);
+                p.set_value_text(value);
+            }
+            let resp = req.send().promise.await.unwrap();
+            match resp.get().unwrap().get_resp().unwrap().which().unwrap() {
+                vsapi::result::Which::Error(err) => Some(err.unwrap().get_code().unwrap()),
+                vsapi::result::Which::Ok(_) => None,
+            }
+        }
+
+        /// zl-zipline#264: `open` takes no params but `lan_addr`. A leftover
+        /// `substrate_addr` (or any other param) is a `paramError`, and the stored claim
+        /// is left as it was.
         #[tokio::test]
-        async fn test_open_refuses_any_param() {
+        async fn test_open_refuses_any_param_but_lan_addr() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, node, _relay) = open_substrate_asm().await;
-                    let vs: vsapi::visa_service::Client = capnp_rpc::new_client(VisaServiceImpl {
-                        asm: asm.clone(),
-                        remote: SocketAddr::new(node, 1234),
-                    });
-                    let mut req = vs.open_request();
-                    {
-                        let mut r = req.get().init_req();
-                        r.set_cn("zode");
-                        r.set_ctype(vsapi::VSConnT::Reconnect);
-                        let mut p = r.init_params(1).get(0);
-                        p.set_ptype(vsapi::ParamT::String);
-                        p.set_name("substrate_addr");
-                        p.set_value_text("192.0.2.66:7000");
-                    }
-                    let resp = req.send().promise.await.unwrap();
-                    match resp.get().unwrap().get_resp().unwrap().which().unwrap() {
-                        vsapi::result::Which::Error(err) => assert_eq!(
-                            err.unwrap().get_code().unwrap(),
-                            vsapi::ErrorCode::ParamError
-                        ),
-                        vsapi::result::Which::Ok(_) => panic!("open with a param must fail"),
-                    }
+                    assert_eq!(
+                        open_with_str_param(&asm, node, "substrate_addr", "192.0.2.66:7000").await,
+                        Some(vsapi::ErrorCode::ParamError),
+                        "open with a param must fail"
+                    );
                     let stored = asm
                         .actor_mgr
                         .get_actor_by_zpr_addr(&node)
                         .await
                         .unwrap()
                         .unwrap();
+                    assert_eq!(
+                        stored
+                            .get_attribute(key::SUBSTRATE_ADDR)
+                            .unwrap()
+                            .get_value()[0],
+                        "[fd5a:5052:3000::101]:1234"
+                    );
+                })
+                .await;
+        }
+
+        /// ZBOLT v1.1 (zl-zipline#340): `open` accepts `lan_addr`, and the session's
+        /// candidate is recorded.
+        #[tokio::test]
+        async fn test_open_accepts_lan_addr() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, node, _relay) = open_substrate_asm().await;
+                    assert_eq!(
+                        open_with_str_param(&asm, node, pname::LAN_ADDR, "10.1.0.5:5001").await,
+                        None,
+                        "open with lan_addr succeeds"
+                    );
+                    assert_eq!(
+                        asm.lan_candidates.get(&node),
+                        Some("10.1.0.5:5001".parse().unwrap())
+                    );
+                })
+                .await;
+        }
+
+        /// A `lan_addr` that is not a LAN candidate is ignored, never refused: `open`
+        /// succeeds and the node has no candidate.
+        #[tokio::test]
+        async fn test_open_ignores_a_refused_lan_addr() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, node, _relay) = open_substrate_asm().await;
+                    assert_eq!(
+                        open_with_str_param(&asm, node, pname::LAN_ADDR, "[2001:db8::1]:5001")
+                            .await,
+                        None,
+                        "open with a refused lan_addr still succeeds"
+                    );
+                    assert_eq!(asm.lan_candidates.get(&node), None);
+                })
+                .await;
+        }
+
+        /// The LAN candidate is never an actor claim (master plan anti-goals): after
+        /// `open` with `lan_addr`, no attribute of the stored node actor carries the
+        /// candidate's IP, and its `SUBSTRATE_ADDR` is unchanged.
+        #[tokio::test]
+        async fn the_lan_candidate_is_never_an_actor_claim() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, node, _relay) = open_substrate_asm().await;
+                    assert_eq!(
+                        open_with_str_param(&asm, node, pname::LAN_ADDR, "10.1.0.5:5001").await,
+                        None
+                    );
+                    let stored = asm
+                        .actor_mgr
+                        .get_actor_by_zpr_addr(&node)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    for attr in stored.attrs_iter() {
+                        for value in attr.get_value() {
+                            assert!(
+                                !value.contains("10.1.0.5"),
+                                "attribute {} carries the candidate: {value}",
+                                attr.get_key()
+                            );
+                        }
+                    }
                     assert_eq!(
                         stored
                             .get_attribute(key::SUBSTRATE_ADDR)

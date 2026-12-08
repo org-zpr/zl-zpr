@@ -6,7 +6,7 @@
 //! be rebuilt on restart (see [TopologyMgr::restore_from_state]). Nodes themselves are
 //! persisted by `ActorMgr`/`NodeRepo`; only the edges (links) are persisted here.
 //!
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn};
 use crate::actor_mgr::ActorMgr;
 use crate::db::LinkRepo;
 use crate::error::{ServiceError, TopologyError};
-use crate::link_state::LinkStateTable;
+use crate::link_state::{LinkStateTable, pair_key};
 use crate::logging::targets::TOPO;
 use crate::policy_mgr::PolicySnapshot;
 use crate::router::{LinkSpec, Router};
@@ -26,7 +26,7 @@ use libeval::attribute::{AttrMatch, attributes_equivalent};
 use libeval::eval_route::{RouteHint, TopologyQueryApi};
 use libeval::policy::LinkDescription;
 use libeval::route::{LinkId, NodeId, Route};
-use zpr::vsapi_types::{LinkState, LinkStateReport};
+use zpr::vsapi_types::{LinkState, LinkStateReport, ZBOLT_KEY_LEN, ZboltKey};
 
 /// Proof that the caller holds the topology operation lock ([TopologyMgr::ops]).
 ///
@@ -70,6 +70,12 @@ use zpr::vsapi_types::{LinkState, LinkStateReport};
 /// `VisaMgr::revoke_if_route_down`). A link going down sets its flag before its
 /// revocation pass lists visas, so a visa is either listed by the pass or sees the flag.
 ///
+/// The ZBOLT pair-key map ([TopologyMgr::zbolt_key]) is a cache with its own lock that
+/// decides no topology: [TopologyMgr::zbolt_key] and
+/// [TopologyMgr::retain_zbolt_keys_for] run from topology builds, which hold no guard,
+/// and only rotation ([TopologyMgr::rotate_zbolt_keys_for]) takes the guard, so that it
+/// is ordered with the session start that calls for it.
+///
 /// ponytail: one global lock. Topology operations are rare (node connects and
 /// disconnects, link-state reports, policy installs); make it per-node only if
 /// profiling shows contention.
@@ -86,6 +92,11 @@ pub struct TopologyMgr {
     link_state: Mutex<LinkStateTable>,
     /// The topology operation lock; see [TopoOps].
     ops: Arc<tokio::sync::Mutex<()>>,
+    /// The ZBOLT pair key of each unordered pair of nodes whose link carries LAN fields
+    /// (ZBOLT v1.1, org-zpr/zl-zipline#340), keyed by [pair_key]. Minted on first use,
+    /// rotated at a session start of either end, dropped when the pair no longer gets
+    /// LAN fields. In memory only: a restart mints fresh keys. Never logged.
+    zbolt_keys: Mutex<HashMap<(IpAddr, IpAddr), ZboltKey>>,
 }
 
 /// The fate of a persisted/live edge when validated against the current policy.
@@ -155,6 +166,15 @@ impl AddLinkedNodeError {
     }
 }
 
+/// Mint a new ZBOLT pair key: [ZBOLT_KEY_LEN] bytes from OpenSSL's CSPRNG (seeded from
+/// the OS), the visa service's source for every secret.
+fn mint_zbolt_key() -> Result<ZboltKey, ServiceError> {
+    let mut bytes = [0u8; ZBOLT_KEY_LEN];
+    openssl::rand::rand_bytes(&mut bytes)
+        .map_err(|e| ServiceError::Internal(format!("failed to mint a ZBOLT pair key: {e}")))?;
+    Ok(ZboltKey::from_bytes(bytes))
+}
+
 impl TopologyMgr {
     pub fn new(link_repo: LinkRepo) -> Self {
         Self {
@@ -162,6 +182,7 @@ impl TopologyMgr {
             link_repo,
             link_state: Mutex::new(LinkStateTable::new()),
             ops: Arc::new(tokio::sync::Mutex::new(())),
+            zbolt_keys: Mutex::new(HashMap::new()),
         }
     }
 
@@ -439,6 +460,47 @@ impl TopologyMgr {
     /// ZBOLT/rendezvous step is meant to call it too.
     pub fn clear_failed_pairs_for(&self, _ops: &TopoOps<'_>, node: &IpAddr) -> Vec<IpAddr> {
         self.link_state.lock().unwrap().clear_failed_for(node)
+    }
+
+    /// The ZBOLT pair key of the pair `a`-`b`, minted if the pair has none yet. Minted
+    /// under the map's lock, so the topology builds of both ends get the same key.
+    /// Called from topology builds, which hold no [TopoOps] guard (see there).
+    pub fn zbolt_key(&self, a: &IpAddr, b: &IpAddr) -> Result<ZboltKey, ServiceError> {
+        let mut keys = self.zbolt_keys.lock().unwrap();
+        let pair = pair_key(*a, *b);
+        if let Some(key) = keys.get(&pair) {
+            return Ok(key.clone());
+        }
+        let key = mint_zbolt_key()?;
+        keys.insert(pair, key.clone());
+        Ok(key)
+    }
+
+    /// A VS-API session of `node` starts: drop the key of every pair `node` is part of,
+    /// so a Zode that left or rejoined holds no key a current peer still answers to. The
+    /// next topology build of each pair mints a fresh one. Takes the guard so it is
+    /// ordered with the session start, before any topology is built for that session.
+    pub fn rotate_zbolt_keys_for(&self, _ops: &TopoOps<'_>, node: &IpAddr) {
+        self.zbolt_keys
+            .lock()
+            .unwrap()
+            .retain(|(a, b), _| a != node && b != node);
+    }
+
+    /// Keep only the keys of `node`'s pairs whose other end is in `keep`: the pairs to
+    /// which `node`'s topology build just gave LAN fields. A pair that left the topology,
+    /// or no longer passes the same-public-IP gate, loses its key.
+    pub fn retain_zbolt_keys_for(&self, node: &IpAddr, keep: &[IpAddr]) {
+        self.zbolt_keys.lock().unwrap().retain(|(a, b), _| {
+            let other = if a == node {
+                b
+            } else if b == node {
+                a
+            } else {
+                return true;
+            };
+            keep.contains(other)
+        });
     }
 
     /// Mark the link between `a` and `b` as waiting to be proposed again after a `down`

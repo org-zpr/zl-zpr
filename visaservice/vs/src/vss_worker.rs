@@ -971,10 +971,16 @@ async fn vss_do_set_topology(
 ///   the other end's known address, or unset if there is none (the relay never dials a
 ///   joiner);
 /// - a **direct link** is proposed only when both ends have a known address, and its
-///   `peer` is the other end's. Which end dials is the Zodes' rule, not copied here.
+///   `peer` is the other end's. Which end dials is the Zodes' rule, not copied here;
+/// - a direct link gets the **LAN fields** (ZBOLT v1.1, org-zpr/zl-zipline#340) only
+///   under the same-public-IP gate ([lan_fields_apply]) and when either end has a LAN
+///   candidate: `lan_peer` is the peer's candidate, if it has one, and `zbolt_key` the
+///   pair's key ([crate::topology_mgr::TopologyMgr::zbolt_key]). Every other pair of
+///   `node_addr` loses its key ([crate::topology_mgr::TopologyMgr::retain_zbolt_keys_for]).
 ///
-/// A known address is [known_substrate_addr]. A lookup that fails is an error: the
-/// caller leaves the topology unsynced and it is sent again, never with a guess.
+/// A known address is [known_substrate_addr]. A lookup that fails, or a key that cannot
+/// be minted, is an error: the caller leaves the topology unsynced and it is sent again,
+/// never with a guess.
 pub(crate) async fn proposed_links(
     asm: &Assembly,
     psnap: &PolicySnapshot,
@@ -987,18 +993,16 @@ pub(crate) async fn proposed_links(
         psnap.resolved_peers_for_node(node_addr),
     );
     let node_is_relay = crate::visa_bootstrap::is_relay(asm, node_addr);
-    let own_addr = known_substrate_addr(
-        asm,
-        crate::connection_control::substrate_addr_from_topology(psnap, node_addr),
-        node_addr,
-    )
-    .await?;
+    let own_policy_addr = crate::connection_control::substrate_addr_from_topology(psnap, node_addr);
+    let own_addr = known_substrate_addr(asm, own_policy_addr, node_addr).await?;
+    let own_lan = asm.lan_candidates.get(node_addr);
     let mut links = Vec::with_capacity(candidates.len());
+    // The peers whose link got LAN fields: their pair keys are kept.
+    let mut keep = Vec::new();
     for mut link in candidates {
         // `link.peer` holds the peer's policy address, if policy declares one.
-        let peer_addr =
-            known_substrate_addr(asm, link.peer.clone().map(SocketAddr::from), &link.zpr_addr)
-                .await?;
+        let peer_policy_addr = link.peer.clone().map(SocketAddr::from);
+        let peer_addr = known_substrate_addr(asm, peer_policy_addr, &link.zpr_addr).await?;
         let is_relay_link = node_is_relay || crate::visa_bootstrap::is_relay(asm, &link.zpr_addr);
         if !is_relay_link && (own_addr.is_none() || peer_addr.is_none()) {
             let missing = if own_addr.is_none() {
@@ -1013,9 +1017,44 @@ pub(crate) async fn proposed_links(
             addr: addr.ip(),
             port: addr.port(),
         });
+        let peer_lan = asm.lan_candidates.get(&link.zpr_addr);
+        if !is_relay_link
+            && lan_fields_apply(own_policy_addr, own_addr, peer_policy_addr, peer_addr)
+            && (own_lan.is_some() || peer_lan.is_some())
+        {
+            link.lan_peer = peer_lan.map(|addr| SockAddr {
+                addr: addr.ip(),
+                port: addr.port(),
+            });
+            link.zbolt_key = Some(asm.topo_mgr.zbolt_key(node_addr, &link.zpr_addr)?);
+            keep.push(link.zpr_addr);
+        }
         links.push(link);
     }
+    asm.topo_mgr.retain_zbolt_keys_for(node_addr, &keep);
     Ok(links)
+}
+
+/// The same-public-IP gate of ZBOLT v1.1 (`docs/plans/2026-12-08-zbolt-v1.1.md`,
+/// "Design" section 2): true when a direct link may carry LAN fields. Neither end has a
+/// policy address (`*_policy_addr`), and both ends' known addresses (`*_addr`, from
+/// [known_substrate_addr], which without a policy address is the relay's observation
+/// stored as the `SUBSTRATE_ADDR` claim, so the gate survives a visa-service restart)
+/// have the same IP after canonicalization: two Zodes seen behind one NAT. An
+/// IPv4-mapped IPv6 observation equals its IPv4 form. The caller excludes relay links.
+fn lan_fields_apply(
+    own_policy_addr: Option<SocketAddr>,
+    own_addr: Option<SocketAddr>,
+    peer_policy_addr: Option<SocketAddr>,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    if own_policy_addr.is_some() || peer_policy_addr.is_some() {
+        return false;
+    }
+    match (own_addr, peer_addr) {
+        (Some(own), Some(peer)) => own.ip().to_canonical() == peer.ip().to_canonical(),
+        _ => false,
+    }
 }
 
 /// The known substrate address of `node` (plan p37 rule 3): `policy_addr`, its
@@ -1431,19 +1470,19 @@ mod tests {
         use zpr::policy_types::{NetAddr, Peering};
 
         /// The relay: the visa service docks on it. Policy declares its address.
-        const R: &str = "fd5a:5052:3000::1";
+        pub(super) const R: &str = "fd5a:5052:3000::1";
         /// Endpoints with no address in policy: the relay observes theirs when they join.
-        const A: &str = "fd5a:5052:3000::a";
-        const B: &str = "fd5a:5052:3000::b";
+        pub(super) const A: &str = "fd5a:5052:3000::a";
+        pub(super) const B: &str = "fd5a:5052:3000::b";
         /// Nodes whose address policy declares.
-        const C: &str = "fd5a:5052:3000::c";
+        pub(super) const C: &str = "fd5a:5052:3000::c";
         const D: &str = "fd5a:5052:3000::d";
 
-        fn ip(s: &str) -> IpAddr {
+        pub(super) fn ip(s: &str) -> IpAddr {
             s.parse().unwrap()
         }
 
-        fn sa(s: &str) -> SocketAddr {
+        pub(super) fn sa(s: &str) -> SocketAddr {
             s.parse().unwrap()
         }
 
@@ -1470,9 +1509,6 @@ mod tests {
         /// direct links A-B and C-D, with a CN for every node. The visa service docks
         /// on R. No node has a VS-API session yet; see [connect].
         async fn build() -> (Arc<Assembly>, Arc<FakeDb>) {
-            let (asm, event_rx, db) =
-                crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
-            std::mem::forget(event_rx);
             let peerings = [
                 peering(R, A, "link-ra"),
                 peering(R, B, "link-rb"),
@@ -1480,10 +1516,23 @@ mod tests {
                 peering(A, B, "link-ab"),
                 peering(C, D, "link-cd"),
             ];
-            let cns = [R, A, B, C, D].map(|n| (ip(n), n));
+            build_with(&peerings, &[R, A, B, C, D]).await
+        }
+
+        /// An assembly whose policy declares `peerings`, with a CN (its own ZPR
+        /// address) for each of `nodes`. The visa service docks on R. No node has a
+        /// VS-API session yet; see [connect].
+        pub(super) async fn build_with(
+            peerings: &[Peering],
+            nodes: &[&str],
+        ) -> (Arc<Assembly>, Arc<FakeDb>) {
+            let (asm, event_rx, db) =
+                crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let cns: Vec<(IpAddr, &str)> = nodes.iter().map(|n| (ip(n), *n)).collect();
             asm.policy_mgr
                 .update_policy_from_container_bytes(
-                    crate::test_helpers::policy_with_peerings_and_node_cns(&peerings, &cns),
+                    crate::test_helpers::policy_with_peerings_and_node_cns(peerings, &cns),
                 )
                 .await
                 .unwrap();
@@ -1497,7 +1546,7 @@ mod tests {
 
         /// `node` starts a VS-API session whose stored substrate address claim is
         /// `substrate`, with a live VSS worker.
-        async fn connect(asm: &Assembly, node: &str, substrate: &str) {
+        pub(super) async fn connect(asm: &Assembly, node: &str, substrate: &str) {
             asm.actor_mgr
                 .add_node(
                     &make_node_actor_defexp(node, node, substrate),
@@ -1521,7 +1570,7 @@ mod tests {
         /// `node`'s VS-API session ends without a rejoin: its VSS worker exits and its
         /// node actor is removed, as the disconnect teardown
         /// (`ConnectionControl::disconnect_locked`) removes it.
-        async fn end_session(asm: &Assembly, node: &str) {
+        pub(super) async fn end_session(asm: &Assembly, node: &str) {
             stop_vss_worker(asm, node);
             asm.actor_mgr
                 .remove_actor_by_zpr_addr(&ip(node))
@@ -1969,6 +2018,238 @@ mod tests {
             db.set_exists_fault(FaultMode::Reject);
             let psnap = asm.policy_mgr.get_current_snapshot();
             assert!(proposed_links(&asm, &psnap, &ip(R)).await.is_err());
+        }
+    }
+
+    /// Tests for the ZBOLT v1.1 LAN fields of a proposed link (`Link.lanPeer`,
+    /// `Link.zboltKey`; org-zpr/zl-zipline#340): the same-public-IP gate and the
+    /// pair keys.
+    mod lan {
+        use super::proposed::{A, B, C, R, build_with, connect, end_session, ip, sa};
+        use super::*;
+        use crate::test_helpers::make_peering;
+        use std::time::Instant;
+        use zpr::policy_types::{NetAddr, Peering};
+        use zpr::vsapi_types::ZboltKey;
+
+        /// A third endpoint with no address in policy.
+        const E: &str = "fd5a:5052:3000::e";
+
+        /// The public IP every endpoint here is observed at, unless a test says
+        /// otherwise: they sit behind one NAT.
+        const SITE_A: &str = "203.0.113.7:40001";
+        const SITE_B: &str = "203.0.113.7:40002";
+        const SITE_C: &str = "203.0.113.7:40003";
+        const SITE_E: &str = "203.0.113.7:40005";
+        const SITE_R: &str = "203.0.113.7:40009";
+
+        /// Each node's LAN candidate in these tests.
+        fn lan_of(node: &str) -> SocketAddr {
+            match node {
+                A => sa("10.1.0.10:5001"),
+                B => sa("10.1.0.11:5001"),
+                C => sa("10.1.0.12:5001"),
+                E => sa("10.1.0.14:5001"),
+                R => sa("10.1.0.19:5001"),
+                _ => unreachable!("no candidate for {node}"),
+            }
+        }
+
+        /// A peering of `a` and `b`. Only C has a policy address, at the site's
+        /// public IP, so only the policy address keeps C's links from the gate. The
+        /// relay R is observed like an endpoint, so a relay link is told apart by its
+        /// role alone.
+        fn peering(a: &str, b: &str, link_id: &str) -> Peering {
+            let policy_addr =
+                |n: &str| (n == C).then(|| NetAddr::new_for_ip_or_host("203.0.113.7", 7003));
+            let mut peering = make_peering(ip(a), ip(b), link_id, vec![]);
+            peering.substrate_a = policy_addr(a);
+            peering.substrate_b = policy_addr(b);
+            peering
+        }
+
+        /// The relay R linked to A, B and E; the direct links A-B, A-E, B-E and
+        /// C-E. Nobody is connected yet.
+        async fn build_same_site() -> Arc<Assembly> {
+            let peerings = [
+                peering(R, A, "link-ra"),
+                peering(R, B, "link-rb"),
+                peering(R, E, "link-re"),
+                peering(A, B, "link-ab"),
+                peering(A, E, "link-ae"),
+                peering(B, E, "link-be"),
+                peering(C, E, "link-ce"),
+            ];
+            build_with(&peerings, &[R, A, B, C, E]).await.0
+        }
+
+        /// `node` connects observed at `substrate` and reports its [lan_of]
+        /// candidate.
+        async fn connect_with_lan(asm: &Assembly, node: &str, substrate: &str) {
+            connect(asm, node, substrate).await;
+            asm.lan_candidates
+                .start_session(ip(node), Some(lan_of(node)), Instant::now());
+        }
+
+        /// `node`'s proposed link to `peer`, if it is proposed.
+        async fn link_to(asm: &Assembly, node: &str, peer: &str) -> Option<Link> {
+            let psnap = asm.policy_mgr.get_current_snapshot();
+            proposed_links(asm, &psnap, &ip(node))
+                .await
+                .expect("no lookup fails")
+                .into_iter()
+                .find(|link| link.zpr_addr == ip(peer))
+        }
+
+        /// `node`'s link to `peer` as `(lanPeer, zboltKey)`; panics if the link is
+        /// not proposed.
+        async fn lan_fields(
+            asm: &Assembly,
+            node: &str,
+            peer: &str,
+        ) -> (Option<SocketAddr>, Option<ZboltKey>) {
+            let link = link_to(asm, node, peer)
+                .await
+                .unwrap_or_else(|| panic!("{node} is proposed no link to {peer}"));
+            (link.lan_peer.map(SocketAddr::from), link.zbolt_key)
+        }
+
+        /// Assert that neither end of `a`-`b` gets LAN fields.
+        async fn assert_no_lan_fields(asm: &Assembly, a: &str, b: &str) {
+            assert_eq!(lan_fields(asm, a, b).await, (None, None), "{a} -> {b}");
+            assert_eq!(lan_fields(asm, b, a).await, (None, None), "{b} -> {a}");
+        }
+
+        /// The key both ends of `a`-`b` get; asserts they get the same one.
+        async fn pair_key_of(asm: &Assembly, a: &str, b: &str) -> ZboltKey {
+            let (_, ab) = lan_fields(asm, a, b).await;
+            let (_, ba) = lan_fields(asm, b, a).await;
+            let ab = ab.unwrap_or_else(|| panic!("{a} -> {b} has no key"));
+            assert_eq!(
+                Some(&ab),
+                ba.as_ref(),
+                "both ends of {a}-{b} get the same key"
+            );
+            ab
+        }
+
+        #[tokio::test]
+        async fn same_public_ip_gets_lan_fields() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, SITE_B).await;
+            assert_eq!(lan_fields(&asm, A, B).await.0, Some(lan_of(B)));
+            assert_eq!(lan_fields(&asm, B, A).await.0, Some(lan_of(A)));
+            pair_key_of(&asm, A, B).await;
+            // `peer` is still the public address: the LAN fields only add to it.
+            let link = link_to(&asm, A, B).await.unwrap();
+            assert_eq!(link.peer.map(SocketAddr::from), Some(sa(SITE_B)));
+        }
+
+        #[tokio::test]
+        async fn an_ipv4_mapped_observation_compares_equal() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, "[::ffff:203.0.113.7]:40001").await;
+            connect_with_lan(&asm, B, SITE_B).await;
+            assert_eq!(lan_fields(&asm, A, B).await.0, Some(lan_of(B)));
+            assert_eq!(lan_fields(&asm, B, A).await.0, Some(lan_of(A)));
+        }
+
+        #[tokio::test]
+        async fn only_the_end_with_a_candidate_is_named() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect(&asm, B, SITE_B).await;
+            assert_eq!(lan_fields(&asm, B, A).await.0, Some(lan_of(A)));
+            assert_eq!(lan_fields(&asm, A, B).await.0, None);
+            pair_key_of(&asm, A, B).await;
+        }
+
+        #[tokio::test]
+        async fn different_public_ips_get_none() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, "198.51.100.20:40002").await;
+            assert_no_lan_fields(&asm, A, B).await;
+        }
+
+        #[tokio::test]
+        async fn neither_end_with_a_candidate_gets_none() {
+            let asm = build_same_site().await;
+            connect(&asm, A, SITE_A).await;
+            connect(&asm, B, SITE_B).await;
+            assert_no_lan_fields(&asm, A, B).await;
+        }
+
+        #[tokio::test]
+        async fn a_policy_address_on_either_end_gets_none() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, C, SITE_C).await;
+            connect_with_lan(&asm, E, SITE_E).await;
+            assert_no_lan_fields(&asm, C, E).await;
+        }
+
+        #[tokio::test]
+        async fn relay_links_never_get_lan_fields() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, R, SITE_R).await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            assert_no_lan_fields(&asm, R, A).await;
+        }
+
+        #[tokio::test]
+        async fn two_pairs_never_share_a_key() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, SITE_B).await;
+            connect_with_lan(&asm, E, SITE_E).await;
+            let ab = pair_key_of(&asm, A, B).await;
+            let ae = pair_key_of(&asm, A, E).await;
+            let be = pair_key_of(&asm, B, E).await;
+            assert_ne!(ab, ae);
+            assert_ne!(ab, be);
+            assert_ne!(ae, be);
+        }
+
+        #[tokio::test]
+        async fn a_session_start_rotates_the_key() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, SITE_B).await;
+            let k1 = pair_key_of(&asm, A, B).await;
+            {
+                let ops = asm.topo_mgr.ops().await;
+                crate::vsapi_worker::session_start_pair_change(&asm, &ops, &ip(B), Some(lan_of(B)));
+            }
+            let k2 = pair_key_of(&asm, A, B).await;
+            assert_ne!(k1, k2);
+            assert_eq!(asm.lan_candidates.get(&ip(B)), Some(lan_of(B)));
+        }
+
+        #[tokio::test]
+        async fn a_first_sync_keeps_the_key() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, SITE_B).await;
+            let k1 = pair_key_of(&asm, A, B).await;
+            let mut state = VssState {
+                first_sync: FirstSync::Pending(clear_failed_pairs(&asm, &ip(B)).await),
+                ..Default::default()
+            };
+            complete_first_sync(&mut state, &asm, &ip(B)).await;
+            assert_eq!(pair_key_of(&asm, A, B).await, k1);
+        }
+
+        #[tokio::test]
+        async fn the_key_goes_when_the_pair_leaves_the_topology() {
+            let asm = build_same_site().await;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, SITE_B).await;
+            let k1 = pair_key_of(&asm, A, B).await;
+            end_session(&asm, B).await;
+            assert!(link_to(&asm, A, B).await.is_none());
+            connect_with_lan(&asm, B, SITE_B).await;
+            assert_ne!(pair_key_of(&asm, A, B).await, k1);
         }
     }
 }

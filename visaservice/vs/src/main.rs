@@ -33,6 +33,7 @@ mod deny_log;
 mod error;
 mod event_mgr;
 mod http_util;
+mod lan_candidates;
 mod link_state;
 mod listeners;
 mod loaded_policy;
@@ -434,6 +435,7 @@ async fn main() -> std::process::ExitCode {
         ts_mgr,
         deny_log: Default::default(),
         observed_substrate: Default::default(),
+        lan_candidates: Default::default(),
         revocations,
     });
     // Policy installs commit under the topology operation lock (TopoOps invariant),

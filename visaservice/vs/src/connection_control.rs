@@ -2657,6 +2657,8 @@ impl ConnectionControl {
                 // Its relay observation goes too: the node is gone, and its next join
                 // through the relay records a new one (zl-zipline#264).
                 asm.observed_substrate.remove(&zpr_addr);
+                // So does its LAN candidate (ZBOLT v1.1); its change history stays (H5).
+                asm.lan_candidates.forget(&zpr_addr);
             }
             Err(e) => {
                 // Caller can't do anything with this. So just log and continue.
@@ -4277,6 +4279,42 @@ pub(crate) mod tests {
         // recycled address starts from scratch.
         assert_eq!(asm.ts_mgr.stale_sources_for_actor(&node_addr).len(), 1);
         assert_eq!(asm.ts_mgr.stale_sources_for_actor(&adapter_addr).len(), 1);
+    }
+
+    /// ZBOLT v1.1 (zl-zipline#340): a disconnect forgets the node's LAN candidate, but
+    /// not its change history (H5): a different address reported within
+    /// `LAN_CANDIDATE_MIN_CHANGE` is still refused, so a disconnect and rejoin loop
+    /// cannot sweep a peer's network.
+    #[tokio::test]
+    async fn disconnect_forgets_the_lan_candidate() {
+        use crate::test_helpers::make_node_actor_defexp;
+        use std::time::Instant;
+
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let cc = make_cc("test-vs");
+        let node_addr: IpAddr = "fd5a:5052::10".parse().unwrap();
+        let node = make_node_actor_defexp("fd5a:5052::10", "node-1", "[fd5a:5052::100]:1234");
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+        let first: SocketAddr = "10.1.0.5:5001".parse().unwrap();
+        asm.lan_candidates
+            .start_session(node_addr, Some(first), Instant::now());
+        assert_eq!(asm.lan_candidates.get(&node_addr), Some(first));
+
+        cc.disconnect(asm.clone(), node_addr, vsapi::DisconnectReason::Admin)
+            .await
+            .unwrap();
+
+        assert_eq!(asm.lan_candidates.get(&node_addr), None);
+        let second: SocketAddr = "192.168.7.9:5001".parse().unwrap();
+        assert_eq!(
+            asm.lan_candidates
+                .start_session(node_addr, Some(second), Instant::now()),
+            None,
+            "the change history outlives the disconnect"
+        );
     }
 
     /// PR #45 review (Codex P2): if an adapter's actor record cannot be removed,
