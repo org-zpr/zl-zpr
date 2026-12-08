@@ -18,6 +18,8 @@
 //!   every Probe and ProbeReply must fit the probe [budget] (H1).
 //! - Opening a path ([puncher]): punch runs, their cadence and window.
 //!   [punch_sender] is how a running Zode's Puncher sends.
+//! - Per-CN tasks ([runs]): the one registry the Puncher's runs and the
+//!   link layer's probe tasks live in.
 //!
 //! Whether a path should be opened is the link layer's decision, not
 //! ZBOLT's.
@@ -25,6 +27,7 @@
 pub mod budget;
 pub mod probe;
 pub mod puncher;
+pub mod runs;
 pub mod wire;
 
 use crate::counters::{FastpathCounterType, FastpathCounters};

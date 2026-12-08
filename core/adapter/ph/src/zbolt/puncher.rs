@@ -9,14 +9,14 @@
 //! The Puncher decides only *how* a path is opened. *Whether* one should be
 //! opened, and when to stop early, is the link layer's decision
 //! (`zode_links::punch_target`, P1, P2 and P4). It sends through a function
-//! it is given, so it knows nothing of sockets, queues, links or ZDP.
+//! it is given, so it knows nothing of sockets, queues, links or ZDP. Its
+//! runs are tasks in a [RunSet]; dropping the Puncher stops them (P4).
 
+use super::runs::RunSet;
 use crate::zode_link_record::LINK_UP_WINDOW;
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::AbortHandle;
 
 /// How often a punch run sends a punch (P3).
 pub const PUNCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -28,10 +28,8 @@ pub type SendPunch = Arc<dyn Fn(SocketAddr) + Send + Sync>;
 pub struct Puncher {
     /// Sends one punch.
     send: SendPunch,
-    /// The running (or finished) run of each peer CN, by CN. A finished
-    /// run's handle stays until the CN's next run or cancel; aborting a
-    /// finished task does nothing.
-    runs: Mutex<HashMap<String, AbortHandle>>,
+    /// The run of each peer CN.
+    runs: RunSet,
 }
 
 impl Puncher {
@@ -39,7 +37,7 @@ impl Puncher {
     pub fn new(send: SendPunch) -> Self {
         Self {
             send,
-            runs: Mutex::new(HashMap::new()),
+            runs: RunSet::default(),
         }
     }
 
@@ -48,37 +46,17 @@ impl Puncher {
     /// own window, toward the new `dst`. The window starts now, however late
     /// the run's task first runs.
     ///
-    /// Must be called on the node's `LocalSet` (as `apply_topology` is). Runs
-    /// are local tasks on that same thread, so none of them can be in the
-    /// middle of a send while this or [Puncher::cancel] runs there: once
-    /// either returns, a replaced or cancelled run sends nothing more.
+    /// Must be called on the node's `LocalSet` (as `apply_topology` is); see
+    /// [RunSet::start].
     pub fn open_path(&self, peer_cn: &str, dst: SocketAddr) {
         let window_ends = tokio::time::Instant::now() + LINK_UP_WINDOW;
-        let task = tokio::task::spawn_local(punch_run(self.send.clone(), dst, window_ends));
-        let previous = self
-            .runs
-            .lock()
-            .unwrap()
-            .insert(peer_cn.to_owned(), task.abort_handle());
-        if let Some(previous) = previous {
-            previous.abort();
-        }
+        self.runs
+            .start(peer_cn, punch_run(self.send.clone(), dst, window_ends));
     }
 
     /// Stop the punch run for the peer `peer_cn`, if there is one (P4).
     pub fn cancel(&self, peer_cn: &str) {
-        if let Some(run) = self.runs.lock().unwrap().remove(peer_cn) {
-            run.abort();
-        }
-    }
-}
-
-impl Drop for Puncher {
-    /// Stop every run: none outlives the Zode that started it (P4).
-    fn drop(&mut self) {
-        for run in self.runs.lock().unwrap().values() {
-            run.abort();
-        }
+        self.runs.cancel(peer_cn);
     }
 }
 
