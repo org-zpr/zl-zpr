@@ -7812,6 +7812,40 @@ mod tests {
                 .await;
         }
 
+        /// A rejoin's request ends the joiner's previous VS-API session, and with it the
+        /// session's LAN candidate (ZBOLT v1.1, zl-zipline#340): a topology built before the
+        /// joiner's next session must not pair its new observation with the old candidate.
+        /// The change history stays (H5).
+        #[tokio::test]
+        async fn a_rejoin_forgets_the_previous_lan_candidate() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, relay, zode) = join_net_unaddressed_joiner().await;
+                    let candidate: SocketAddr = "10.1.0.5:5001".parse().unwrap();
+                    asm.lan_candidates.start_session(
+                        zode,
+                        Some(candidate),
+                        std::time::Instant::now(),
+                    );
+                    let moved: SocketAddr = "198.51.100.7:6000".parse().unwrap();
+                    request_raw(&handle_for(&asm, &relay).await, b"zode.zpr", moved)
+                        .await
+                        .expect("granted");
+                    assert_eq!(asm.lan_candidates.get(&zode), None);
+                    let other: SocketAddr = "192.168.7.9:5001".parse().unwrap();
+                    assert_eq!(
+                        asm.lan_candidates.start_session(
+                            zode,
+                            Some(other),
+                            std::time::Instant::now()
+                        ),
+                        None,
+                        "the change history outlives the ended session"
+                    );
+                })
+                .await;
+        }
+
         /// An IPv4-mapped observation (a dual-stack relay socket) is recorded as plain IPv4,
         /// which an IPv4-only peer can dial.
         #[tokio::test]

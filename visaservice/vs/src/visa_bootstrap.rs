@@ -243,7 +243,8 @@ pub(crate) async fn request_bootstrap_visas(
 ///   are forgotten, so its links are down until it reports again (R14), and the visas
 ///   crossing a link that went down are revoked. Every other visa installed on the peer is
 ///   marked pending install, so it
-///   is pushed again after a `reconnect` (`VisaMgr::forget_installs_on_node`). The node
+///   is pushed again after a `reconnect` (`VisaMgr::forget_installs_on_node`). The
+///   session's LAN candidate is forgotten (ZBOLT v1.1), its change history kept. The node
 ///   actor and its adapters stay, so the visa service can still accept a `reconnect` (R16).
 ///
 /// Only install state, link-state reports and revocation change here; no visa is edited.
@@ -276,6 +277,9 @@ async fn end_previous_join(
     if !has_session {
         return Ok(());
     }
+    // The old session's LAN candidate goes with it, so no topology built before the next
+    // session pairs it with the new observation. Its change history stays (H5).
+    asm.lan_candidates.forget(peer);
     // Its links are gone too (R9): forget its link reports, so they are down until it
     // reports again (R14), and revoke the visas crossing any that just went down, as a
     // link-down report would.
