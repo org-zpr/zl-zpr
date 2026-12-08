@@ -27,7 +27,8 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use super::state::{Cell, DashboardState, PhaseView, ScriptView};
 use crate::build::progress::Phase;
 
-/// Borders, pending marks and other quiet text.
+/// Decoration only: borders, bar trails and pending marks. Too dark to read
+/// as text on `BG`, so secondary text uses `GREY`.
 const DIM: Color = Color::Rgb(70, 74, 90);
 /// Ordinary text.
 const FG: Color = Color::Rgb(200, 205, 220);
@@ -37,7 +38,7 @@ const RED: Color = Color::Rgb(255, 90, 100);
 const ACCENT: Color = Color::Rgb(120, 200, 255);
 /// A unit-grid character with no result yet.
 const PENDING_CELL: Color = Color::Rgb(38, 40, 52);
-/// A skipped phase's gauge.
+/// Secondary text, and a skipped phase's gauge.
 const GREY: Color = Color::Rgb(130, 134, 150);
 /// Freshly reported unit results.
 const WHITE: Color = Color::Rgb(255, 255, 255);
@@ -308,7 +309,7 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &DashboardState, now: Inst
     let failure_style = if failures > 0 {
         Style::new().fg(RED)
     } else {
-        Style::new().fg(DIM)
+        Style::new().fg(GREY)
     };
     let right = Line::from(vec![
         Span::styled(format!(" ✘ {failures}  "), failure_style),
@@ -533,7 +534,7 @@ fn tile(script: &ScriptView, tick: u64, width: usize) -> Line<'static> {
         |took: &Duration, color| Span::styled(format!(" {}", mmss(*took)), Style::new().fg(color));
     let mut spans = vec![mark(&script.state, tick), Span::raw(" ")];
     match &script.state {
-        PhaseView::Pending | PhaseView::Skipped(_) => spans.push(name(DIM)),
+        PhaseView::Pending | PhaseView::Skipped(_) => spans.push(name(GREY)),
         PhaseView::Running { elapsed, expected } => {
             let ratio = progress(*elapsed, *expected);
             let bar_width = TILE_BAR_WIDTH.min(name_room.saturating_sub(columns(&shown_name) + 1));
@@ -546,7 +547,7 @@ fn tile(script: &ScriptView, tick: u64, width: usize) -> Line<'static> {
         }
         PhaseView::Passed(took) => {
             spans.push(name(FG));
-            spans.push(timer(took, DIM));
+            spans.push(timer(took, GREY));
         }
         PhaseView::Failed(took) => {
             spans.push(name(RED));
@@ -564,7 +565,7 @@ fn live_lines(scripts: &[ScriptView], limit: usize) -> Vec<Line<'static>> {
         .take(limit)
         .map(|script| {
             Line::from(vec![
-                Span::styled(format!("{:>16} │ ", script.name), Style::new().fg(DIM)),
+                Span::styled(format!("{:>16} │ ", script.name), Style::new().fg(GREY)),
                 Span::styled(
                     script.latest_line.clone().unwrap_or_default(),
                     Style::new().fg(FG),
@@ -719,7 +720,7 @@ fn draw_now(
 fn failed_tail_lines(state: &DashboardState, rows: usize) -> Vec<Line<'static>> {
     let tails = state.failed_tails();
     if tails.is_empty() {
-        return vec![Line::styled("no step failed", Style::new().fg(DIM))];
+        return vec![Line::styled("no step failed", Style::new().fg(GREY))];
     }
     let heading = |step: &str| Line::styled(format!("✘ {step}"), Style::new().fg(RED));
     if tails.len() > rows {
@@ -758,7 +759,7 @@ fn draw_key_hints(frame: &mut Frame, area: Rect, state: &DashboardState) {
     } else {
         "ctrl-c abort"
     };
-    let line = Paragraph::new(format!(" {hint}")).style(Style::new().fg(DIM));
+    let line = Paragraph::new(format!(" {hint}")).style(Style::new().fg(GREY));
     frame.render_widget(line, area);
 }
 
@@ -1230,6 +1231,32 @@ mod tests {
                 let buffer = terminal.backend().buffer();
                 for cell in buffer.content() {
                     assert_eq!(cell.bg, BG, "{width}x{height}");
+                }
+            }
+        }
+    }
+
+    /// No letter or digit is drawn in `DIM`, which is too dark on `BG` to
+    /// read: `DIM` is for decoration (borders, bar trails, pending dots)
+    /// only, and secondary text uses `GREY`.
+    #[test]
+    fn no_text_is_drawn_in_dim() {
+        for (width, height) in [(80, 24), (200, 60)] {
+            for (stage, failing) in [
+                (Stage::Mid, true),
+                (Stage::Done, true),
+                (Stage::Done, false),
+            ] {
+                let (s, now) = full_run(stage, failing);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, &s, now, 7)).unwrap();
+                for cell in terminal.backend().buffer().content() {
+                    let is_text = cell.symbol().chars().any(char::is_alphanumeric);
+                    assert!(
+                        !(is_text && cell.fg == DIM),
+                        "{width}x{height}: {:?} drawn in DIM",
+                        cell.symbol()
+                    );
                 }
             }
         }
