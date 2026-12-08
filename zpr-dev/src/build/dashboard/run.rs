@@ -157,6 +157,9 @@ where
         let ui = std::panic::catch_unwind(AssertUnwindSafe(|| ui(&rx, &mut state)));
         let ui_panic = match ui {
             Ok(Ok(Action::Abort)) => {
+                // Events queued since the last frame are part of the run
+                // so far: fold them in before printing it.
+                pump(&rx, &mut state);
                 print_new(&state, plain, &mut printed);
                 interrupt();
             }
@@ -175,7 +178,13 @@ where
             state.apply(&event, at);
             print_new(&state, plain, &mut printed);
         }
-        (worker.join(), ui_panic)
+        // The channel is drained, so the state holds the verdict the
+        // dashboard showed: success only on the worker's `Done { ok: true }`.
+        // A worker that returned success without it broke the listener
+        // contract and was shown as failed, so the run fails too.
+        let shown_ok = state.done() == Some(true);
+        let result = worker.join().map(|result| result.map(|ok| ok && shown_ok));
+        (result, ui_panic)
     })
 }
 
@@ -483,6 +492,20 @@ mod tests {
         assert_eq!(
             printed.events(),
             [Event::Message(Level::Err, "error: recipe failed".into())]
+        );
+        assert!(!finish(outcome).expect("no error"));
+    }
+
+    /// A worker that returns success without sending `Done` broke the
+    /// listener contract: the dashboard showed a failed run, so the run
+    /// fails too, rather than the screen and the exit code disagreeing.
+    #[test]
+    fn a_success_without_done_is_a_failure() {
+        let outcome = supervise(
+            state(),
+            &Recorder::default(),
+            |_| Ok(true),
+            wait_for_the_end,
         );
         assert!(!finish(outcome).expect("no error"));
     }
