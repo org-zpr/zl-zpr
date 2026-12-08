@@ -224,8 +224,11 @@ send queue, not when the socket sends it. ZBOLT datagrams are never
 counts the drop); none is carried over to a later flush. A send therefore
 trails its admission by at most one worker loop, `D`, and over any interval
 of length `L` the wire carries at most `BURST + RATE * (L + D)` probes and
-replies from a Zode, and at most `PROBE_DEST_MAX` to one destination per
-`PROBE_DEST_WINDOW + D`. A dropped datagram keeps its charge (fail closed).
+replies from a Zode: the sends in it were admitted in an interval of length
+`L + D`. For the same reason the wire carries at most `PROBE_DEST_MAX` to one
+destination in any interval of length `PROBE_DEST_WINDOW - D` (for `D`
+below `PROBE_DEST_WINDOW`). A dropped datagram keeps its charge (fail
+closed).
 Metering at the socket instead would put ZBOLT decoding into the I/O layer
 for a `D` of milliseconds.
 
