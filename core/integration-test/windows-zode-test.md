@@ -548,9 +548,15 @@ VM. The relay's substrate counter, which counts every datagram the relay
 receives, shows whether traffic crossed the relay:
 
 ```sh
+# Prints the count, or fails when ph-cli or the counter is missing: a blank
+# sample must never read as zero.
 relay_in() { "$PH_DEBUG_BIN" -p relay.sock counters |
-  awk -F': ' '$1 == "Inbound Packets Received" { s += $2 } END { print s }'; }
+  awk -F': ' '$1 == "Inbound Packets Received" { s += $2; f = 1 }
+    END { if (!f) exit 1; print s }'; }
 ```
+
+Both samples around a transfer must be numbers, and the second no smaller
+than the first (a smaller one means the relay restarted: redo the check).
 
 ### 6b. Linux Zode (zb, the owner)
 
@@ -590,8 +596,8 @@ No inbound rule for UDP 5000: zc's punches to zb's observed address make
 zb's dial a reply, for NAT A and for Windows' stateful filter alike. If
 zc sends punches and the handshake still never arrives, add the rule
 below, restart zc (the visa service does not propose a failed pair again
-until a Zode of it rejoins, `docs/ZODE_LINKS.md` rule 13a), check that
-`vs.log` proposes zb-zc again, and record both attempts:
+until a Zode of it rejoins, `docs/ZODE_LINKS.md` rule 13a), check that both
+Zodes' `ph-cli link show` list zb-zc again, and record both attempts:
 
 ```powershell
 New-NetFirewallRule -DisplayName zpr-zode-udp -Direction Inbound `
@@ -607,11 +613,11 @@ directory zb was started in.
 | Check | How | Pass |
 |---|---|---|
 | link up at both ends | `ph-cli link show` on zb and zc | zb's row for zc: `topology us up`, address `<natA-public>:<port>`; zc's row for zb: `topology peer up`, address `<natB-public>:<port>` |
-| the non-owner punched | `ph-cli counters` on zc | `ZBOLT Punches Sent` > 0, and unchanged when read again 30 s later |
+| the non-owner punched | `ph-cli counters` on zc; a capture of UDP 5000 on the libvirt host's bridge (or NAT A's LAN side) | `ZBOLT Punches Sent` > 0, and unchanged when read again 30 s later. The counter counts punches queued, so the capture shows 2-byte datagrams from zc's port 5000 to `<natB-public>` leaving |
 | the owner did not | `ph-cli counters` on zb | `ZBOLT Punches Sent` 0. Record `ZBOLT Punches Received`: > 0 if a punch got through NAT B, 0 if NAT B dropped them all; either passes |
-| ping, direct | on zb: `ping -6 -c 5 fd5a:5052::4` | 5/5 |
+| ping, direct | on zb: `ping -6 -c 3 fd5a:5052::4` first (it sets up the visas; replies not counted), then `ping -6 -c 5 fd5a:5052::4` | 5/5 |
 | bulk transfer, direct | `relay_in` on the relay; on zb `sudo ping -6 -n -c 2000 -s 1000 -i 0.005 -w 60 fd5a:5052::4`; `relay_in` again | at least 1900 answered; the relay's count rose by less than 200 |
-| idle | 60 s with no traffic, then the first row and the bulk transfer again | still up at both ends, same results |
+| idle | 60 s with no traffic, then the first row and the bulk transfer again | still up at both ends, same results, and neither Zode's log has a new `reported Zode link states` line with zb-zc `Down` or `Failed` during the minute |
 
 A failure is recorded as faithfully as a pass, with where it stopped: no
 proposal (`vs.log`), no punch sent (zc's counters and log), punches sent
@@ -631,9 +637,10 @@ copied keys.
 Paste the transcript (Zode startup lines, `ph-cli` output, ping output,
 shutdown and the post-exit `Get-NetAdapter`) on the PR or issue the run
 verifies, and fill in **Findings** below in the same PR. Section 6's
-output carries the test sites' public addresses: replace every one with
-a role placeholder (`<natA-public>`, `<relay-ip>`) before publishing, and
-keep the unredacted logs private. For section 4,
+output carries the test sites' addresses, and a failed run's logs may
+also carry host names and local paths: sanitize the whole excerpt before
+publishing, with role placeholders (`<natA-public>`, `<relay-ip>`, "the
+relay host"), and keep the raw logs private. For section 4,
 paste the ticked checklist with each check's `ph-cli` output and the `ph`
 startup line for the group.
 
