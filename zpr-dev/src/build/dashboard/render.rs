@@ -311,17 +311,17 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &DashboardState, now: Inst
     // identity (the ref cut to `…`); otherwise the clock beside it shows
     // the run time, so the verdict is shortened, never clipped.
     let shortest = format!(" zpr-dev build … · {}  ", header.short_sha);
-    let status_room = usize::from(left_area.width).saturating_sub(shortest.chars().count());
+    let status_room = usize::from(left_area.width).saturating_sub(columns(&shortest));
     let (status, color) = match verdict(state, now, tick) {
         Some((text, color)) => {
             let timed = timed(&text, state, now);
-            let fits = timed.chars().count() <= status_room;
+            let fits = columns(&timed) <= status_room;
             (if fits { timed } else { text }, color)
         }
         None => (format!("{} running", spinner(tick)), ACCENT),
     };
     let fixed = format!(" zpr-dev build  · {}  {status}", header.short_sha);
-    let room = usize::from(left_area.width).saturating_sub(fixed.chars().count());
+    let room = usize::from(left_area.width).saturating_sub(columns(&fixed));
     let left = Line::from(vec![
         Span::styled(
             format!(
@@ -535,8 +535,7 @@ fn tile(script: &ScriptView, tick: u64, width: usize) -> Line<'static> {
         PhaseView::Pending | PhaseView::Skipped(_) => spans.push(name(DIM)),
         PhaseView::Running { elapsed, expected } => {
             let ratio = progress(*elapsed, *expected);
-            let bar_width =
-                TILE_BAR_WIDTH.min(name_room.saturating_sub(shown_name.chars().count() + 1));
+            let bar_width = TILE_BAR_WIDTH.min(name_room.saturating_sub(columns(&shown_name) + 1));
             spans.push(name(FG));
             if bar_width > 0 {
                 spans.push(Span::raw(" "));
@@ -806,7 +805,7 @@ fn draw_banner(frame: &mut Frame, area: Rect, state: &DashboardState, now: Insta
         return;
     };
     let text = timed(&text, state, now);
-    let width = text.chars().count() as u16 + 4;
+    let width = columns(&text) as u16 + 4;
     let rect = area.centered(Constraint::Length(width), Constraint::Length(BANNER_ROWS));
     let block = Block::bordered()
         .border_type(BorderType::Double)
@@ -880,13 +879,27 @@ fn phase_name(phase: Phase) -> &'static str {
     }
 }
 
-/// `text` cut to at most `max` characters, ending in `…` when cut.
+/// `text` cut to at most `max` terminal columns, ending in `…` when cut.
+/// Wide characters (CJK, for example) take two columns each.
 fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if columns(text) <= max {
         return text.to_string();
     }
-    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    // Keep the longest prefix that leaves one column for the `…`.
+    let mut kept = String::new();
+    for ch in text.chars() {
+        kept.push(ch);
+        if columns(&kept) + 1 > max {
+            kept.pop();
+            break;
+        }
+    }
     format!("{kept}…")
+}
+
+/// How many terminal columns `text` takes, as ratatui lays it out.
+fn columns(text: &str) -> usize {
+    Span::raw(text).width()
 }
 
 /// `mm:ss` (minutes may exceed 59).
@@ -1096,38 +1109,51 @@ mod tests {
         (s, t0 + secs(600))
     }
 
-    /// A build-and-netns run whose netns tier was skipped for lack of user
-    /// namespaces, done and passed.
+    /// A run of every tier whose netns tier was skipped for lack of user
+    /// namespaces, the others passed, done and passed three seconds in.
     fn skipped_run() -> (DashboardState, Instant) {
-        let mut s = state(&[Phase::Build, Phase::Netns], None);
+        let mut s = state(&ALL, None);
         let t0 = Instant::now();
         let events = [
-            Event::PhaseStarted(Phase::Build),
-            Event::PhaseFinished(Phase::Build, PhaseOutcome::Passed),
-            Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped("no userns".into())),
-            Event::Done { ok: true },
+            (0, Event::PhaseStarted(Phase::Build)),
+            (1, Event::PhaseFinished(Phase::Build, PhaseOutcome::Passed)),
+            (1, Event::PhaseStarted(Phase::Unit)),
+            (2, Event::PhaseFinished(Phase::Unit, PhaseOutcome::Passed)),
+            (
+                2,
+                Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped("no userns".into())),
+            ),
+            (2, Event::PhaseStarted(Phase::Docker)),
+            (3, Event::PhaseFinished(Phase::Docker, PhaseOutcome::Passed)),
+            (3, Event::Done { ok: true }),
         ];
-        for (n, event) in events.iter().enumerate() {
-            s.apply(event, t0 + secs(n as u64));
+        for (at, event) in &events {
+            s.apply(event, t0 + secs(*at));
         }
         (s, t0 + secs(10))
     }
 
-    /// A run of `selected` in which every phase passed, one second each,
-    /// done and passed.
+    /// The events of a run of `selected` in which every phase passed, one
+    /// second each, done and passed, with their offsets in seconds.
+    fn passed_events(selected: &[Phase]) -> Vec<(u64, Event)> {
+        let mut events = Vec::new();
+        for (n, phase) in selected.iter().enumerate() {
+            let n = n as u64;
+            events.push((n, Event::PhaseStarted(*phase)));
+            events.push((n + 1, Event::PhaseFinished(*phase, PhaseOutcome::Passed)));
+        }
+        events.push((selected.len() as u64, Event::Done { ok: true }));
+        events
+    }
+
+    /// A run of `selected` from [`passed_events`], seen ten seconds after
+    /// it started.
     fn passed_run(selected: &[Phase]) -> (DashboardState, Instant) {
         let mut s = state(selected, None);
         let t0 = Instant::now();
-        let mut at = 0;
-        for phase in selected {
-            s.apply(&Event::PhaseStarted(*phase), t0 + secs(at));
-            at += 1;
-            s.apply(
-                &Event::PhaseFinished(*phase, PhaseOutcome::Passed),
-                t0 + secs(at),
-            );
+        for (at, event) in passed_events(selected) {
+            s.apply(&event, t0 + secs(at));
         }
-        s.apply(&Event::Done { ok: true }, t0 + secs(at));
         (s, t0 + secs(10))
     }
 
@@ -1297,29 +1323,56 @@ mod tests {
     }
 
     /// A passing run that did not select every tier names what ran, in
-    /// the top bar and the banner, whole even at 80 columns; it is never
-    /// ALL GREEN.
+    /// the top bar and the banner; it is never ALL GREEN. At 80 columns,
+    /// with a production-length SHA and a ref of double-width characters,
+    /// the top bar drops the run time (the clock shows it) rather than
+    /// clip the verdict.
     #[test]
     fn partial_selection_names_what_ran() {
         let cases = [
-            (&[Phase::Build][..], "✔ build passed, no tests run in 00:01"),
+            (&[Phase::Build][..], "✔ build passed, no tests run", "00:01"),
             (
                 &[Phase::Build, Phase::Unit][..],
-                "✔ passed: build, unit in 00:02",
+                "✔ passed: build, unit",
+                "00:02",
+            ),
+            (
+                &[Phase::Build, Phase::Netns, Phase::Docker][..],
+                "✔ passed: build, netns, docker",
+                "00:03",
             ),
         ];
-        for (selected, wording) in cases {
+        for (selected, verdict, took) in cases {
             let (s, now) = passed_run(selected);
+            let timed = format!("{verdict} in {took}");
             for (width, height) in [(80, 20), (120, 40)] {
                 let text = render(&s, now, width, height);
                 let top = text.lines().next().unwrap_or_default();
-                assert!(top.contains(wording), "{width}x{height}\n{text}");
-                assert!(top.contains("⏱ 00:"), "{width}x{height}\n{text}");
+                assert!(top.contains(verdict), "{width}x{height}\n{text}");
+                assert!(top.contains(&format!("⏱ {took}")), "{text}");
                 assert!(!text.contains("ALL GREEN"), "{width}x{height}\n{text}");
             }
-            // At 120x40 the banner repeats it below the top bar.
+            // At 120x40 the top bar has room for the run time, and the
+            // banner repeats the verdict below it.
             let text = render(&s, now, 120, 40);
-            assert_eq!(text.matches(wording).count(), 2, "{text}");
+            assert_eq!(text.matches(&timed).count(), 2, "{text}");
+
+            let mut wide = DashboardState::new(
+                Header {
+                    reference: "功能/仪表板的一个非常长的分支名称".to_string(),
+                    short_sha: "0123456789ab".to_string(),
+                },
+                selected.to_vec(),
+                None,
+            );
+            for event in passed_events(selected) {
+                wide.apply(&event.1, now - secs(10) + secs(event.0));
+            }
+            let text = render(&wide, now, 80, 20);
+            let top = text.lines().next().unwrap_or_default();
+            assert!(top.contains(verdict), "{text}");
+            assert!(top.contains("0123456789ab"), "{text}");
+            assert!(top.contains(&format!("⏱ {took}")), "{text}");
         }
     }
 

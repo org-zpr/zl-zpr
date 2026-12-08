@@ -20,11 +20,8 @@ use std::time::{Duration, Instant};
 
 use crate::build::progress::{Event, Phase, PhaseOutcome};
 use crate::build::results::{Outcome, Parsed, parse_line, visible_text};
+use crate::build::tiers;
 use crate::build::timings::Timings;
-
-/// The test tiers a run can select; only a run that selected and passed
-/// all of them is all green.
-const TIERS: [Phase; 3] = [Phase::Unit, Phase::Netns, Phase::Docker];
 
 /// How many seconds of history [`DashboardState::activity`] returns.
 const ACTIVITY_WINDOW_SECS: usize = 600;
@@ -480,9 +477,12 @@ impl DashboardState {
         self.done.map(|(ok, _)| ok)
     }
 
-    /// Whether the run selected every test tier (unit, netns, docker).
+    /// Whether the run selected every test tier `--test` knows. A tier
+    /// without a phase can never be selected, so it keeps this false.
     pub fn every_tier_selected(&self) -> bool {
-        TIERS.iter().all(|tier| self.selected.contains(tier))
+        tiers::known()
+            .iter()
+            .all(|tier| Phase::of_tier(tier).is_some_and(|phase| self.selected.contains(&phase)))
     }
 
     /// Whether the run is over, passed, failed nothing, selected every test
@@ -673,13 +673,17 @@ mod tests {
     /// all green.
     #[test]
     fn skipped_phase_is_never_passed() {
-        let mut s = state(&[Phase::Build, Phase::Netns], None);
+        // Every tier selected, so only the skip keeps the run from green.
+        let mut s = state(
+            &[Phase::Build, Phase::Unit, Phase::Netns, Phase::Docker],
+            None,
+        );
         let t0 = Instant::now();
-        let mut events = clean_run(&[Phase::Build], true);
+        let mut events = clean_run(&[Phase::Build, Phase::Unit, Phase::Docker], true);
         events.insert(
-            2,
+            4,
             (
-                2,
+                4,
                 Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped("no userns".into())),
             ),
         );
