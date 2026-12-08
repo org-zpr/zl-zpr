@@ -14,18 +14,23 @@
 //! dashboard owns the terminal, a panic message is held back
 //! ([`PanicCapture`]) and printed after the restore, so it is neither drawn
 //! over nor lost; the panic itself is resumed once the run's output is
-//! printed. A worker that panics (or otherwise drops its listener without
+//! printed. SIGINT, SIGTERM and SIGHUP from outside ([`Interrupts`]) end
+//! the run the way Ctrl-C does, rather than killing this process with the
+//! terminal still in raw mode. A worker that panics (or otherwise drops its listener without
 //! `Done`) is shown as a failed run.
 
 use std::any::Any;
+use std::ffi::c_int;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, PanicHookInfo};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 
 use super::render::draw;
 use super::state::{DashboardState, Header};
@@ -48,11 +53,16 @@ impl Listener for DashboardListener {
     }
 }
 
-/// What a key press asks the dashboard to do.
+/// The signals that would otherwise end the process with the terminal still
+/// in raw mode: an interrupt, a termination request and a hang-up.
+const SIGNALS: [c_int; 3] = [SIGINT, SIGTERM, SIGHUP];
+
+/// What a key press, or a signal, asks the dashboard to do.
 #[derive(Debug, PartialEq)]
 pub enum Action {
     None,
-    /// Ctrl-C: abort the run, as Ctrl-C does in a plain run.
+    /// Ctrl-C, or one of [`SIGNALS`]: abort the run, as Ctrl-C does in a
+    /// plain run.
     Abort,
     /// Close the dashboard once the run is done.
     Exit,
@@ -102,7 +112,7 @@ pub fn pump(rx: &Receiver<(Event, Instant)>, state: &mut DashboardState) -> bool
 /// build finishes).
 ///
 /// If the terminal cannot be taken over, the build runs plainly instead,
-/// after a warning. Ctrl-C restores the terminal, prints the messages so
+/// after a warning. Ctrl-C (or one of [`SIGNALS`]) restores the terminal, prints the messages so
 /// far, and interrupts the run (see [`interrupt`]); it does not return.
 pub fn run_with_dashboard<F>(
     header: Header,
@@ -142,7 +152,7 @@ type Supervised = (
 /// then prints every replay event of the run through `plain` — after `ui`
 /// has returned (and with it dropped the terminal), and, should `ui` fail
 /// or panic, as the rest of the run arrives. On `Action::Abort` it prints
-/// the run so far and interrupts the run.
+/// the run so far and interrupts the run, whether a key or a signal asked.
 fn supervise<F, U>(mut state: DashboardState, plain: &dyn Listener, build: F, ui: U) -> Supervised
 where
     F: FnOnce(&dyn Listener) -> anyhow::Result<bool> + Send,
@@ -209,7 +219,8 @@ fn print_new(state: &DashboardState, plain: &dyn Listener, printed: &mut usize) 
 /// Ends the run the way Ctrl-C does in a plain run: SIGINT to this whole
 /// process group, which holds this process and every child the build
 /// started. A shell sends it (`kill -INT 0` signals the sender's group,
-/// which the shell shares), so no signal binding is needed. If SIGINT does
+/// which the shell shares): signal-hook can raise a signal only in this
+/// process, and a direct `kill(2)` binding would need libc. If SIGINT does
 /// not end this process, it exits with the status a shell reports for it.
 fn interrupt() -> ! {
     let _ = std::process::Command::new("sh")
@@ -218,25 +229,82 @@ fn interrupt() -> ! {
     std::process::exit(130);
 }
 
+/// Holds [`SIGNALS`] while the dashboard owns the terminal: each one only
+/// sets a flag, which the UI loop reads as [`Action::Abort`], so it ends the
+/// run through the same restore-and-interrupt path as Ctrl-C. Dropping it
+/// releases them: from then on each signal takes its default action again
+/// (emulated by signal-hook, which cannot uninstall its handler), so a
+/// plain fallback and the abort's own SIGINT end the process as usual.
+struct Interrupts {
+    /// Set by any of the signals while they are held.
+    pending: Arc<AtomicBool>,
+    /// Set once the signals are released to their default action.
+    released: Arc<AtomicBool>,
+}
+
+impl Interrupts {
+    /// Installs the handlers for [`SIGNALS`]. Signal-hook keeps them for the
+    /// life of the process, so this is meant to run once per run.
+    fn register() -> std::io::Result<Interrupts> {
+        let interrupts = Interrupts {
+            pending: Arc::new(AtomicBool::new(false)),
+            released: Arc::new(AtomicBool::new(false)),
+        };
+        for signal in SIGNALS {
+            signal_hook::flag::register(signal, Arc::clone(&interrupts.pending))?;
+            signal_hook::flag::register_conditional_default(
+                signal,
+                Arc::clone(&interrupts.released),
+            )?;
+        }
+        Ok(interrupts)
+    }
+
+    /// `Action::Abort` once one of the signals has arrived, else `None`.
+    fn action(&self) -> Action {
+        if self.pending.load(Ordering::SeqCst) {
+            Action::Abort
+        } else {
+            Action::None
+        }
+    }
+}
+
+impl Drop for Interrupts {
+    /// Releases the signals to their default action.
+    fn drop(&mut self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The terminal while the dashboard owns it: raw mode and the alternate
-/// screen. Dropping it restores the terminal, on every exit path.
-struct Screen(DefaultTerminal);
+/// screen, and the [`Interrupts`] that keep a signal from ending the process
+/// in that state. Dropping it restores the terminal, on every exit path, and
+/// only then releases the signals (fields drop after `drop` runs).
+struct Screen {
+    terminal: DefaultTerminal,
+    interrupts: Interrupts,
+}
 
 impl Screen {
-    /// Enters raw mode and the alternate screen. On failure whatever was
-    /// entered is undone, so the caller can print plainly. (ratatui also
-    /// installs a panic hook that restores the terminal; [`PanicCapture`]
-    /// is installed after it and keeps it from running while the dashboard
-    /// is up.)
+    /// Holds the signals, then enters raw mode and the alternate screen. On
+    /// failure whatever was entered is undone and the signals released, so
+    /// the caller can print plainly. (ratatui also installs a panic hook
+    /// that restores the terminal; [`PanicCapture`] is installed after it
+    /// and keeps it from running while the dashboard is up.)
     fn enter() -> std::io::Result<Screen> {
-        ratatui::try_init()
-            .map(Screen)
-            .inspect_err(|_| ratatui::restore())
+        let interrupts = Interrupts::register()?;
+        let terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
+        Ok(Screen {
+            terminal,
+            interrupts,
+        })
     }
 
     /// The UI loop: folds in events, rings the bell once the run is done,
     /// draws a frame, and waits up to one frame for a key. Returns the
-    /// action that ends the dashboard: `Abort` (Ctrl-C at any time) or
+    /// action that ends the dashboard: `Abort` (Ctrl-C or a signal, at any
+    /// time; a signal is seen within a frame) or
     /// `Exit` (a key after `Done`). Frames keep coming after `Done`, for
     /// the banner's pulse and a resize.
     fn run(
@@ -252,14 +320,17 @@ impl Screen {
                 connected = pump(rx, state);
             }
             if state.done().is_some() && !bell_rung {
-                let backend = self.0.backend_mut();
+                let backend = self.terminal.backend_mut();
                 backend.write_all(b"\x07")?;
                 backend.flush()?;
                 bell_rung = true;
             }
-            self.0
+            self.terminal
                 .draw(|frame| draw(frame, state, Instant::now(), tick))?;
             tick += 1;
+            if self.interrupts.action() == Action::Abort {
+                return Ok(Action::Abort);
+            }
             if event::poll(FRAME)?
                 && let event::Event::Key(key) = event::read()?
             {
@@ -508,6 +579,21 @@ mod tests {
             wait_for_the_end,
         );
         assert!(!finish(outcome).expect("no error"));
+    }
+
+    /// While the dashboard holds the signals, SIGINT, SIGTERM and SIGHUP
+    /// from outside each become the Ctrl-C [`Action::Abort`] instead of
+    /// killing the process with the terminal still in raw mode. One test
+    /// owns the process-wide handlers, so no other test races them.
+    #[test]
+    fn a_held_signal_is_an_abort() {
+        let interrupts = Interrupts::register().expect("signals register");
+        for signal in SIGNALS {
+            interrupts.pending.store(false, Ordering::SeqCst);
+            assert_eq!(interrupts.action(), Action::None);
+            signal_hook::low_level::raise(signal).expect("signal raised");
+            assert_eq!(interrupts.action(), Action::Abort, "signal {signal}");
+        }
     }
 
     /// While a capture is active a panic's message is held, not printed;
