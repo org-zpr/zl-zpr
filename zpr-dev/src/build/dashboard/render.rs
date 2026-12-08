@@ -57,6 +57,10 @@ const MIN_HEIGHT: u16 = 20;
 /// Rows of the top bar and of the phase gauges (a bordered line).
 const TOP_BAR_ROWS: u16 = 1;
 const GAUGE_ROWS: u16 = 3;
+/// The fewest rows of the unit grid panel (one row of dots and borders).
+const MIN_UNIT_PANEL_ROWS: u16 = 3;
+/// The narrowest a phase gauge is squeezed to by a long skip reason.
+const MIN_GAUGE_WIDTH: u16 = 16;
 /// The fewest rows of the activity and now panels; spare height goes there.
 const MIN_BOTTOM_ROWS: u16 = 5;
 /// The most running scripts whose latest line the netns panel shows.
@@ -67,7 +71,9 @@ const TILES_PER_ROW: usize = 3;
 const MAX_FAILURE_ROWS: usize = 3;
 /// How many of the latest unit results are drawn white.
 const FRESH_RESULTS: usize = 24;
-/// Characters of a running netns tile's progress bar.
+/// Characters of a tile's ` mm:ss` timer.
+const TIMER_WIDTH: usize = 6;
+/// Characters of a running netns tile's progress bar, at most.
 const TILE_BAR_WIDTH: usize = 8;
 /// Unit-test results per braille character.
 const CELLS_PER_CHAR: usize = 8;
@@ -208,9 +214,15 @@ pub fn draw(frame: &mut Frame, state: &DashboardState, now: Instant, tick: u64) 
         (Part::TopBar, Constraint::Length(TOP_BAR_ROWS)),
         (Part::Gauges, Constraint::Length(GAUGE_ROWS)),
     ];
+    // A grid grown past its history can still overflow once every optional
+    // part is gone; it gives up rows (its newest results are clipped, and a
+    // failure stays named in the strip) rather than a required part.
+    let overflow =
+        layout_height(&plan, area.width, state, scripts.len()).saturating_sub(area.height);
     let unit_rows = unit_panel_rows(state, area.width);
     if unit_rows > 0 {
-        parts.push((Part::Unit, Constraint::Length(unit_rows)));
+        let rows = unit_rows.saturating_sub(overflow).max(MIN_UNIT_PANEL_ROWS);
+        parts.push((Part::Unit, Constraint::Length(rows)));
     }
     let netns_rows = netns_panel_rows(&plan, state, scripts.len());
     if netns_rows > 0 {
@@ -230,8 +242,8 @@ pub fn draw(frame: &mut Frame, state: &DashboardState, now: Instant, tick: u64) 
 
     let rects = Layout::vertical(parts.iter().map(|(_, constraint)| *constraint)).split(area);
     // The banner goes over the activity graph or blank rows, which hold no
-    // result, and over the middle of the screen only when neither fits it.
-    let mut banner_area = area;
+    // result; with neither, the top bar's verdict is all there is room for.
+    let mut banner_area = None;
     for ((part, _), rect) in parts.iter().zip(rects.iter()) {
         match part {
             Part::TopBar => draw_top_bar(frame, *rect, state, now, tick),
@@ -243,15 +255,17 @@ pub fn draw(frame: &mut Frame, state: &DashboardState, now: Instant, tick: u64) 
                 let [activity, now_panel] =
                     Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(*rect);
                 draw_activity(frame, activity, state, now);
-                banner_area = activity;
+                banner_area = Some(activity);
                 draw_now(frame, now_panel, state, &scripts, now);
             }
-            Part::Spacer if rect.height >= BANNER_ROWS => banner_area = *rect,
+            Part::Spacer if rect.height >= BANNER_ROWS => banner_area = Some(*rect),
             Part::Spacer => {}
             Part::KeyHints => draw_key_hints(frame, *rect, state),
         }
     }
-    draw_banner(frame, banner_area, state, now, tick);
+    if let Some(banner_area) = banner_area {
+        draw_banner(frame, banner_area, state, now, tick);
+    }
 }
 
 /// Draws the one centred line shown below the minimum size: the clock, the
@@ -271,28 +285,10 @@ fn draw_too_small(frame: &mut Frame, state: &DashboardState, now: Instant) {
     frame.render_widget(line, row);
 }
 
-/// Draws the top bar: the ref and commit with the run's status on the
-/// left; the failure count, clock and ETA on the right.
+/// Draws the top bar: the ref and commit, then the run's status (its
+/// verdict once done), on the left; the failure count, clock and ETA on
+/// the right. The ref is shortened so the rest always fits.
 fn draw_top_bar(frame: &mut Frame, area: Rect, state: &DashboardState, now: Instant, tick: u64) {
-    let header = state.header();
-    let status = match state.done() {
-        None => Span::styled(
-            format!("{} running", spinner(tick)),
-            Style::new().fg(ACCENT),
-        ),
-        Some(true) => Span::styled("✔ done", Style::new().fg(grad(0.0))),
-        Some(false) => Span::styled("✘ failed", Style::new().fg(RED)),
-    };
-    let left = Line::from(vec![
-        Span::styled(
-            format!(
-                " zpr-dev build {} · {}  ",
-                header.reference, header.short_sha
-            ),
-            Style::new().fg(FG).add_modifier(Modifier::BOLD),
-        ),
-        status,
-    ]);
     let failures = state.failures().len();
     let failure_style = if failures > 0 {
         Style::new().fg(RED)
@@ -300,14 +296,36 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, state: &DashboardState, now: Inst
         Style::new().fg(DIM)
     };
     let right = Line::from(vec![
-        Span::styled(format!("✘ {failures}  "), failure_style),
+        Span::styled(format!(" ✘ {failures}  "), failure_style),
         Span::styled(
             format!("⏱ {}  {} ", mmss(state.elapsed(now)), eta_text(state, now)),
             Style::new().fg(FG),
         ),
     ]);
-    frame.render_widget(Paragraph::new(left), area);
-    frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
+    let [left_area, right_area] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(right.width() as u16),
+    ])
+    .areas(area);
+
+    let (status, color) =
+        verdict(state, now, tick).unwrap_or_else(|| (format!("{} running", spinner(tick)), ACCENT));
+    let header = state.header();
+    let fixed = format!(" zpr-dev build  · {}  {status}", header.short_sha);
+    let room = usize::from(left_area.width).saturating_sub(fixed.chars().count());
+    let left = Line::from(vec![
+        Span::styled(
+            format!(
+                " zpr-dev build {} · {}  ",
+                truncate(&header.reference, room),
+                header.short_sha
+            ),
+            Style::new().fg(FG).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(status, Style::new().fg(color)),
+    ]);
+    frame.render_widget(Paragraph::new(left), left_area);
+    frame.render_widget(Paragraph::new(right), right_area);
 }
 
 /// Draws one gauge per selected phase, side by side. A skipped phase's
@@ -318,9 +336,16 @@ fn draw_gauges(frame: &mut Frame, area: Rect, state: &DashboardState, now: Insta
         .iter()
         .map(|phase| (*phase, state.phase(*phase, now)))
         .collect();
+    // A skipped gauge may grow to show its reason, but leaves every other
+    // gauge at least MIN_GAUGE_WIDTH.
+    let others = views.len().saturating_sub(1) as u16;
+    let room = area
+        .width
+        .saturating_sub(MIN_GAUGE_WIDTH.saturating_mul(others));
     let constraints = views.iter().map(|(_, view)| match view {
         PhaseView::Skipped(reason) => {
-            Constraint::Min(skipped_text(reason).chars().count() as u16 + 2)
+            let wanted = skipped_text(reason).chars().count() as u16 + 2;
+            Constraint::Min(wanted.min(room))
         }
         _ => Constraint::Fill(1),
     });
@@ -466,7 +491,10 @@ fn draw_netns(frame: &mut Frame, area: Rect, plan: &LayoutPlan, scripts: &[Scrip
         for (row, chunk) in rows.iter().zip(scripts.chunks(TILES_PER_ROW)) {
             let cols = Layout::horizontal([Constraint::Fill(1); TILES_PER_ROW]).split(*row);
             for (col, script) in cols.iter().zip(chunk) {
-                frame.render_widget(Paragraph::new(tile(script, tick)), *col);
+                frame.render_widget(
+                    Paragraph::new(tile(script, tick, usize::from(col.width))),
+                    *col,
+                );
             }
         }
     }
@@ -475,36 +503,37 @@ fn draw_netns(frame: &mut Frame, area: Rect, plan: &LayoutPlan, scripts: &[Scrip
     }
 }
 
-/// One netns tile: a pending name, a running bar against the script's last
-/// duration, or a passed or failed name with its duration.
-fn tile(script: &ScriptView, tick: u64) -> Line<'static> {
+/// One netns tile `width` wide: a pending name, a running bar against the
+/// script's last duration, or a passed or failed name with its duration.
+fn tile(script: &ScriptView, tick: u64, width: usize) -> Line<'static> {
+    // The mark, its space and the ` mm:ss` timer always fit; the name is
+    // shortened to the rest, and a running bar takes what is left after it.
+    let name_room = width.saturating_sub(2 + TIMER_WIDTH);
+    let shown_name = truncate(&script.name, name_room);
+    let name = |color| Span::styled(shown_name.clone(), Style::new().fg(color));
+    let timer =
+        |took: &Duration, color| Span::styled(format!(" {}", mmss(*took)), Style::new().fg(color));
     let mut spans = vec![mark(&script.state, tick), Span::raw(" ")];
-    let name = |color| Span::styled(script.name.clone(), Style::new().fg(color));
     match &script.state {
         PhaseView::Pending | PhaseView::Skipped(_) => spans.push(name(DIM)),
         PhaseView::Running { elapsed, expected } => {
             let ratio = progress(*elapsed, *expected);
+            let bar_width =
+                TILE_BAR_WIDTH.min(name_room.saturating_sub(shown_name.chars().count() + 1));
             spans.push(name(FG));
-            spans.push(Span::raw(" "));
-            spans.extend(bar(TILE_BAR_WIDTH, ratio, |_| heat(ratio)));
-            spans.push(Span::styled(
-                format!(" {}", mmss(*elapsed)),
-                Style::new().fg(FG),
-            ));
+            if bar_width > 0 {
+                spans.push(Span::raw(" "));
+                spans.extend(bar(bar_width, ratio, |_| heat(ratio)));
+            }
+            spans.push(timer(elapsed, FG));
         }
         PhaseView::Passed(took) => {
             spans.push(name(FG));
-            spans.push(Span::styled(
-                format!(" {}", mmss(*took)),
-                Style::new().fg(DIM),
-            ));
+            spans.push(timer(took, DIM));
         }
         PhaseView::Failed(took) => {
             spans.push(name(RED));
-            spans.push(Span::styled(
-                format!(" {}", mmss(*took)),
-                Style::new().fg(RED),
-            ));
+            spans.push(timer(took, RED));
         }
     }
     Line::from(spans)
@@ -533,28 +562,42 @@ fn live_lines(scripts: &[ScriptView], limit: usize) -> Vec<Line<'static>> {
 fn failure_lines(failures: &[String], width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut used = 0;
     for (n, name) in failures.iter().enumerate() {
         let entry = format!("✘ {name}");
-        let length = entry.chars().count();
-        let fits = rows.last().is_some_and(|_| used + 2 + length <= width);
-        if fits {
-            used += 2 + length;
-            rows.last_mut().unwrap().push(entry);
-            continue;
+        let full = rows.len() == MAX_FAILURE_ROWS;
+        match rows.last_mut() {
+            Some(row) if joined_width(row) + 2 + entry.chars().count() <= width => row.push(entry),
+            Some(row) if full => {
+                push_overflow(row, failures.len() - n, width);
+                break;
+            }
+            _ => rows.push(vec![entry]),
         }
-        if rows.len() == MAX_FAILURE_ROWS {
-            rows.last_mut()
-                .unwrap()
-                .push(format!("+{} more", failures.len() - n));
-            break;
-        }
-        used = length;
-        rows.push(vec![entry]);
     }
     rows.into_iter()
         .map(|row| Line::styled(row.join("  "), Style::new().fg(RED)))
         .collect()
+}
+
+/// Ends the last failures row with `+N more` for the `hidden` failures,
+/// moving entries from the row into the count until it fits `width`; the
+/// row keeps at least one name.
+fn push_overflow(row: &mut Vec<String>, mut hidden: usize, width: usize) {
+    loop {
+        let more = format!("+{hidden} more");
+        if row.len() <= 1 || joined_width(row) + 2 + more.chars().count() <= width {
+            row.push(more);
+            return;
+        }
+        row.pop();
+        hidden += 1;
+    }
+}
+
+/// The width of `entries` joined by two spaces.
+fn joined_width(entries: &[String]) -> usize {
+    let text: usize = entries.iter().map(|entry| entry.chars().count()).sum();
+    text + 2 * entries.len().saturating_sub(1)
 }
 
 /// Draws the activity graph: lines per second, newest on the right, each
@@ -641,19 +684,35 @@ fn draw_now(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// The last lines of each failed step, sharing `rows` between them: a red
-/// heading per step and as many of its last lines as its share allows.
+/// The last lines of each failed step in `rows` rows: a red heading per
+/// step first, then as many of each step's last lines as the rows left
+/// share out; when not every heading fits, the rest are counted.
 fn failed_tail_lines(state: &DashboardState, rows: usize) -> Vec<Line<'static>> {
     let tails = state.failed_tails();
     if tails.is_empty() {
         return vec![Line::styled("no step failed", Style::new().fg(DIM))];
     }
-    let share = (rows / tails.len()).max(2) - 1;
+    let heading = |step: &str| Line::styled(format!("✘ {step}"), Style::new().fg(RED));
+    if tails.len() > rows {
+        // Not even every heading fits: name what does and count the rest.
+        let shown = rows.saturating_sub(1);
+        let mut lines: Vec<Line> = tails[..shown]
+            .iter()
+            .map(|(step, _)| heading(step))
+            .collect();
+        if rows > 0 {
+            let more = format!("+{} more", tails.len() - shown);
+            lines.push(Line::styled(more, Style::new().fg(RED)));
+        }
+        return lines;
+    }
+    // Every heading fits; the rows left are shared out as tail lines.
+    let share = (rows - tails.len()) / tails.len();
     tails
         .into_iter()
         .flat_map(|(step, lines)| {
             let skip = lines.len().saturating_sub(share);
-            std::iter::once(Line::styled(format!("✘ {step}"), Style::new().fg(RED))).chain(
+            std::iter::once(heading(&step)).chain(
                 lines
                     .into_iter()
                     .skip(skip)
@@ -674,17 +733,15 @@ fn draw_key_hints(frame: &mut Frame, area: Rect, state: &DashboardState) {
     frame.render_widget(line, area);
 }
 
-/// Draws the end-of-run banner in the middle of `area` once the run is
-/// done: ALL GREEN (pulsing) only when [`DashboardState::all_green`];
-/// FAILED (with the count of named failures, if any) when the run failed;
-/// otherwise a pass that names what was skipped, never ALL GREEN.
-fn draw_banner(frame: &mut Frame, area: Rect, state: &DashboardState, now: Instant, tick: u64) {
-    let Some(ok) = state.done() else {
-        return;
-    };
+/// The run's verdict once it is done, with its colour: ALL GREEN
+/// (pulsing) only when [`DashboardState::all_green`]; FAILED (with the
+/// count of named failures, if any) when the run failed; otherwise a pass
+/// that names what was skipped, never ALL GREEN. `None` while running.
+fn verdict(state: &DashboardState, now: Instant, tick: u64) -> Option<(String, Color)> {
+    let ok = state.done()?;
     let took = mmss(state.elapsed(now));
     let failures = state.failures().len();
-    let (text, color) = if state.all_green() {
+    let verdict = if state.all_green() {
         let phase = (tick % PULSE_TICKS) as f64 / PULSE_TICKS as f64;
         // A triangle wave across the gradient and back.
         let pulse = 1.0 - (2.0 * phase - 1.0).abs();
@@ -709,6 +766,15 @@ fn draw_banner(frame: &mut Frame, area: Rect, state: &DashboardState, now: Insta
             format!("{} skipped", skipped.join(", "))
         };
         (format!("✔ passed, {what} in {took}"), FG)
+    };
+    Some(verdict)
+}
+
+/// Draws the verdict as a double-bordered banner in the middle of `area`
+/// once the run is done.
+fn draw_banner(frame: &mut Frame, area: Rect, state: &DashboardState, now: Instant, tick: u64) {
+    let Some((text, color)) = verdict(state, now, tick) else {
+        return;
     };
     let width = text.chars().count() as u16 + 4;
     let rect = area.centered(Constraint::Length(width), Constraint::Length(BANNER_ROWS));
@@ -782,6 +848,15 @@ fn phase_name(phase: Phase) -> &'static str {
         Phase::Netns => "netns",
         Phase::Docker => "docker",
     }
+}
+
+/// `text` cut to at most `max` characters, ending in `…` when cut.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
 }
 
 /// `mm:ss` (minutes may exceed 59).
@@ -1165,6 +1240,157 @@ mod tests {
         let (s, now) = full_run(Stage::Done, true);
         let text = render(&s, now, 200, 60);
         assert!(text.contains("test t3899 ... ok"), "{text}");
+    }
+
+    /// Failures pack into rows of the given width, at most three; the rest
+    /// are counted.
+    #[test]
+    fn failure_lines_pack_and_count_the_overflow() {
+        let names: Vec<String> = (0..9).map(|n| format!("test{n}")).collect();
+        let text = |width| {
+            failure_lines(&names, width)
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(text(80).len(), 1);
+        assert_eq!(
+            text(16),
+            ["✘ test0  ✘ test1", "✘ test2  ✘ test3", "✘ test4  +4 more"]
+        );
+        for width in 16..40 {
+            for line in failure_lines(&names, width) {
+                assert!(line.width() <= usize::from(width), "{width}: {line}");
+                assert!(line.to_string().contains('✘'), "{width}: {line}");
+            }
+        }
+        assert!(failure_lines(&[], 80).is_empty());
+    }
+
+    /// A grid grown past its history and three rows of failures still fit
+    /// 80×20: the grid gives up rows, not the gauges or the failures.
+    #[test]
+    fn required_parts_fit_when_the_grid_grows() {
+        let (mut s, now) = full_run(Stage::Mid, true);
+        for n in 0..1100 {
+            let result = if n % 100 == 0 {
+                format!("test beta::fails{n} ... FAILED")
+            } else {
+                format!("test more{n} ... ok")
+            };
+            s.apply(&line("zl-zpr-test", &result), now);
+        }
+        let text = render(&s, now, 80, 20);
+        assert!(text.contains("✔ build"), "{text}");
+        assert!(text.contains("ETA"), "{text}");
+        assert!(text.contains("alpha::fails"), "{text}");
+        assert!(text.contains(" more"), "{text}");
+    }
+
+    /// A skip reason longer than the terminal is wide leaves room for the
+    /// other gauges.
+    #[test]
+    fn a_long_skip_reason_leaves_room_for_other_gauges() {
+        let mut s = state(&ALL, None);
+        let t0 = Instant::now();
+        let reason = "missing: valkey-server, unshare; docker fallback unavailable: docker daemon not reachable";
+        s.apply(&Event::PhaseStarted(Phase::Build), t0);
+        s.apply(
+            &Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped(reason.into())),
+            t0,
+        );
+        let text = render(&s, t0, 80, 20);
+        let gauges: Vec<&str> = text.lines().skip(1).take(3).collect();
+        for name in ["build", "unit", "docker"] {
+            assert!(gauges[0].contains(name), "{name}\n{text}");
+        }
+        assert!(gauges[1].contains("skipped: missing"), "{text}");
+    }
+
+    /// The verdict is in the top bar at every size, and the banner never
+    /// covers the grid when no blank rows are left for it.
+    #[test]
+    fn verdict_is_always_shown_and_the_banner_covers_no_results() {
+        let (s, now) = full_run(Stage::Done, true);
+        for (width, height) in SIZES.iter().chain(&[(80, 21)]) {
+            let text = render(&s, now, *width, *height);
+            let top = text.lines().next().unwrap_or_default();
+            assert!(top.contains("3 FAILED in 08:20"), "{text}");
+        }
+        assert!(!render(&s, now, 80, 21).contains('╔'));
+    }
+
+    /// A long ref is shortened so the status and the clock stay readable.
+    #[test]
+    fn a_long_ref_is_shortened_in_the_top_bar() {
+        let header = Header {
+            reference: "origin/feature/a-very-long-branch-name-for-the-dashboard".to_string(),
+            short_sha: "522971a6".to_string(),
+        };
+        let mut s = DashboardState::new(header, vec![Phase::Build], None);
+        let t0 = Instant::now();
+        s.apply(&Event::PhaseStarted(Phase::Build), t0);
+        let text = render(&s, t0, 80, 20);
+        let top = text.lines().next().unwrap_or_default();
+        for part in [
+            "origin/feature/",
+            "…",
+            "522971a6",
+            "running",
+            "⏱ 00:00",
+            "ETA --:--",
+        ] {
+            assert!(top.contains(part), "{part}\n{top}");
+        }
+    }
+
+    /// A running tile with a long name keeps its timer at 80 columns.
+    #[test]
+    fn running_tiles_keep_their_timer_at_80_columns() {
+        let mut s = state(&[Phase::Build, Phase::Netns], None);
+        let t0 = Instant::now();
+        let steps: Vec<String> = ["oidc-file-interplay", "a", "b"]
+            .iter()
+            .map(|name| format!("netns-{name}-test.sh"))
+            .collect();
+        s.apply(
+            &Event::StepsPlanned {
+                phase: Phase::Netns,
+                steps: steps.clone(),
+            },
+            t0,
+        );
+        for step in &steps {
+            s.apply(&started(Phase::Netns, step), t0);
+        }
+        let text = render(&s, t0 + secs(30), 80, 20);
+        let row = text
+            .lines()
+            .find(|row| row.contains("oidc-file-inter"))
+            .unwrap_or_default();
+        assert_eq!(row.matches("00:30").count(), 3, "{text}");
+    }
+
+    /// Failed-step tails give every step a heading before any tail line,
+    /// and count the steps whose heading does not fit.
+    #[test]
+    fn failed_tails_put_headings_first_and_count_the_rest() {
+        let mut s = state(&[Phase::Build, Phase::Unit], None);
+        let t0 = Instant::now();
+        for step in ["a", "b", "c"] {
+            s.apply(&started(Phase::Unit, step), t0);
+            s.apply(&line(step, &format!("{step} said")), t0);
+            s.apply(&finished(step, false), t0);
+        }
+        let text = |rows| {
+            failed_tail_lines(&s, rows)
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(text(3), ["✘ a", "✘ b", "✘ c"]);
+        assert_eq!(text(2), ["✘ a", "+2 more"]);
+        assert_eq!(text(6), ["✘ a", "a said", "✘ b", "b said", "✘ c", "c said"]);
     }
 
     /// The activity graph is padded with quiet seconds up to the elapsed
