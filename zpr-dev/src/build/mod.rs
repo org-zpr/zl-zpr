@@ -13,6 +13,14 @@ use serde::Serialize;
 use progress::{Event, Listener, Phase, PhaseOutcome};
 
 pub mod command;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "drawn by the dashboard renderer (p107 t518) once `--exciting` is wired in (t519)"
+    )
+)]
+mod dashboard;
 pub mod progress;
 pub mod recipes;
 mod results;
