@@ -11,6 +11,10 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 
 pub mod recipes;
+// Not yet called: the timings recorder and the dashboard state consume it.
+// Remove this `allow` when the first of them lands.
+#[allow(dead_code)]
+mod results;
 pub mod tiers;
 
 /// The repository this tool lives in, as the build report names it.
