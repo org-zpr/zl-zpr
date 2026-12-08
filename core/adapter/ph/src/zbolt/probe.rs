@@ -147,8 +147,8 @@ pub struct Answered {
 /// One peer's answering window: open until `until`, under `key`. A window
 /// that has expired or been closed answers nothing but keeps its replay
 /// cache, so reopening it under the same key never answers a nonce twice
-/// (H3). Only a different key for the peer replaces the window and its
-/// cache.
+/// (H3). Only a different key for the peer, or [Answering::retire],
+/// discards the window and its cache.
 #[derive(Debug)]
 struct Window {
     /// The peer the window is for.
@@ -167,10 +167,23 @@ struct Window {
 /// one window per peer.
 ///
 /// The windows are keyed by key id, so answering a probe is one lookup
-/// however many windows there are; opening and closing, which are rare,
-/// find a peer's window by its CN. A window is kept until a new key
-/// replaces it, so the map holds one entry (about 1 KiB at most) per peer
-/// CN ever opened, which the peers policy gives this Zode bound.
+/// however many windows there are; opening, closing and retiring, which are
+/// rare, find a peer's window by its CN.
+///
+/// **Lifetime invariant** (planner gate g362): a pair key's window and its
+/// replay cache live exactly as long as that key is current for its peer.
+/// They survive expiry, [Self::close] and a reopen under the same key, so
+/// no nonce is answered twice under one key (H3). Only two things discard
+/// them, and both retire the key: [Self::open_at] under a different key for
+/// the peer, and [Self::retire]. Discarding is safe because a retired key
+/// never returns: pair keys are 32 bytes from the visa service's CSPRNG,
+/// rotated at every session start of either end, dropped when the pair
+/// leaves the topology, and minted fresh after a visa-service restart. If a
+/// visa service ever re-sent a retired key, a replayed probe under it would
+/// be answered once more; that reply is still metered by the probe budget
+/// (H1), and still goes only to the probe's source, at the probe's size.
+/// The map therefore holds one window (about 1 KiB at most) per peer whose
+/// key is current, that is per peer in the topology.
 #[derive(Debug, Default)]
 pub struct Answering {
     /// The windows, open or shut, by key id.
@@ -189,8 +202,9 @@ impl Answering {
     /// LINK_UP_WINDOW`. Reopening under the same key (the same key id),
     /// whether the window is open, expired or closed, extends it and keeps
     /// its replay cache, so this is idempotent and a replayed probe gets no
-    /// second reply after a reopen; a different key replaces the window and
-    /// its cache.
+    /// second reply after a reopen; a different key retires the old one and
+    /// replaces the window and its cache (see the lifetime invariant on
+    /// [Answering]).
     pub(crate) fn open_at(&self, peer_cn: &str, key: PairKey, now: Instant) {
         let until = Some(now + LINK_UP_WINDOW);
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
@@ -210,8 +224,9 @@ impl Answering {
     }
 
     /// Close the window for `peer_cn`, if any: it answers nothing more
-    /// until reopened, and keeps its replay cache. An unknown CN is a
-    /// no-op.
+    /// until reopened, and keeps its replay cache, because the key may
+    /// still come back (see the lifetime invariant on [Answering]). An
+    /// unknown CN is a no-op.
     #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn close(&self, peer_cn: &str) {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
@@ -221,6 +236,16 @@ impl Answering {
         {
             window.until = None;
         }
+    }
+
+    /// Retire `peer_cn`'s key: drop its window and replay cache, for a
+    /// peer that has left the topology. Only safe because a retired key
+    /// never returns (see the lifetime invariant on [Answering]). An
+    /// unknown CN is a no-op.
+    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+    pub fn retire(&self, peer_cn: &str) {
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        windows.retain(|_, window| window.peer_cn != peer_cn);
     }
 
     /// Answer `probe`, now. See [Self::answer_at].
@@ -288,6 +313,8 @@ struct RunEntry {
     /// Which [ProbeRun] owns this entry; a replaced run's id no longer
     /// matches.
     id: u64,
+    /// The peer the run is for.
+    peer_cn: String,
     /// The pair key the run's probes are under.
     key: PairKey,
     /// The address the run probes, and the only source a reply may come
@@ -299,13 +326,21 @@ struct RunEntry {
     verified: watch::Sender<bool>,
 }
 
+/// The live runs, by the key id of their pair key.
+type RunMap = HashMap<[u8; KEY_ID_LEN], RunEntry>;
+
 /// The probe runs (the mechanics of rule L4): which nonces this Zode
 /// awaits replies to, and from where. At most one run per peer CN.
+///
+/// The runs are keyed by key id, mirroring [Answering]: verifying a reply
+/// is one lookup by its key id. Starting a run, which is rare, finds the
+/// peer's old run by its CN. Two peers never share a pair key; were one
+/// reused, the latest run started under it would own it.
 #[derive(Debug, Default)]
 pub struct ProbeRuns {
-    /// The live runs, by peer CN. Shared with each [ProbeRun] so dropping
+    /// The live runs, by key id. Shared with each [ProbeRun] so dropping
     /// it can end its run.
-    runs: Arc<Mutex<HashMap<String, RunEntry>>>,
+    runs: Arc<Mutex<RunMap>>,
     /// The id the next run gets.
     next_id: AtomicU64,
 }
@@ -317,40 +352,46 @@ impl ProbeRuns {
     #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn start(&self, peer_cn: &str, key: PairKey, lan_peer: SocketAddr) -> ProbeRun {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let key_id = key.key_id;
         let (verified, verified_rx) = watch::channel(false);
         let entry = RunEntry {
             id,
+            peer_cn: peer_cn.to_string(),
             key,
             lan_peer,
             pending: Vec::new(),
             verified,
         };
-        // The replaced entry, if any, drops here, and with it its sender.
-        lock(&self.runs).insert(peer_cn.to_string(), entry);
+        let mut runs = lock(&self.runs);
+        // A replaced entry, under this CN or this key, drops here, and with
+        // it its sender.
+        runs.retain(|_, run| run.peer_cn != peer_cn);
+        runs.insert(key_id, entry);
         ProbeRun {
             runs: self.runs.clone(),
             id,
-            peer_cn: peer_cn.to_string(),
+            key_id,
             sent: 0,
             verified: verified_rx,
         }
     }
 
-    /// Verify a received ProbeReply from `src`: its nonce is pending in a
-    /// run, its key id and tag verify under that run's key, and `src` is
-    /// that run's LAN peer (IPs compared after `to_canonical()`, ports
-    /// equal). On success the run's pending nonces are dropped and it is
-    /// marked verified.
+    /// Verify a received ProbeReply from `src`: its key id names a run,
+    /// its nonce is pending in that run, its tag verifies under the run's
+    /// key, and `src` is the run's LAN peer (IPs compared after
+    /// `to_canonical()`, ports equal). On success the run's pending nonces
+    /// are dropped and it is marked verified.
     ///
-    /// [ProbeRejected::Replay]: the nonce is pending in no run (stale,
-    /// replaced, already verified, or never sent).
-    /// [ProbeRejected::NotAuthentic]: a pending nonce with a wrong key id,
-    /// a wrong tag, or from the wrong source.
+    /// [ProbeRejected::Replay]: no run has that key id, or its nonce is not
+    /// pending in it (stale, replaced, already verified, or never sent):
+    /// not one this Zode awaits.
+    /// [ProbeRejected::NotAuthentic]: a pending nonce with a wrong tag, or
+    /// from the wrong source.
     pub fn verify_reply(&self, reply: &ProbeFields, src: SocketAddr) -> Result<(), ProbeRejected> {
         let mut runs = lock(&self.runs);
         let run = runs
-            .values_mut()
-            .find(|run| run.pending.contains(&reply.nonce))
+            .get_mut(&reply.key_id)
+            .filter(|run| run.pending.contains(&reply.nonce))
             .ok_or(ProbeRejected::Replay)?;
         let same_source = src.ip().to_canonical() == run.lan_peer.ip().to_canonical()
             && src.port() == run.lan_peer.port();
@@ -365,9 +406,7 @@ impl ProbeRuns {
 
 /// Lock the run registry. A poisoned lock is recovered: every update
 /// under it completes before anything that can panic.
-fn lock(
-    runs: &Mutex<HashMap<String, RunEntry>>,
-) -> std::sync::MutexGuard<'_, HashMap<String, RunEntry>> {
+fn lock(runs: &Mutex<RunMap>) -> std::sync::MutexGuard<'_, RunMap> {
     runs.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -376,11 +415,11 @@ fn lock(
 #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
 pub struct ProbeRun {
     /// The registry the run lives in.
-    runs: Arc<Mutex<HashMap<String, RunEntry>>>,
+    runs: Arc<Mutex<RunMap>>,
     /// This run's id in the registry.
     id: u64,
-    /// The peer the run is for.
-    peer_cn: String,
+    /// The key id the run is filed under.
+    key_id: [u8; KEY_ID_LEN],
     /// How many probes this run has minted.
     sent: usize,
     /// Becomes `true` when a reply to this run verifies.
@@ -397,9 +436,7 @@ impl ProbeRun {
             return None;
         }
         let mut runs = lock(&self.runs);
-        let run = runs
-            .get_mut(&self.peer_cn)
-            .filter(|run| run.id == self.id)?;
+        let run = runs.get_mut(&self.key_id).filter(|run| run.id == self.id)?;
         if *run.verified.borrow() {
             return None;
         }
@@ -433,8 +470,8 @@ impl Drop for ProbeRun {
     /// End the run: remove its entry, unless a newer run has replaced it.
     fn drop(&mut self) {
         let mut runs = lock(&self.runs);
-        if runs.get(&self.peer_cn).is_some_and(|run| run.id == self.id) {
-            runs.remove(&self.peer_cn);
+        if runs.get(&self.key_id).is_some_and(|run| run.id == self.id) {
+            runs.remove(&self.key_id);
         }
     }
 }
@@ -691,6 +728,50 @@ mod tests {
         }
     }
 
+    /// Planner gate g362 (A2): `retire` means the key is gone. After it a
+    /// valid probe is not authentic, and a reopen under the same key starts
+    /// a fresh replay cache, so a nonce answered before `retire` is answered
+    /// again.
+    #[test]
+    fn test_retire_drops_window_and_cache() {
+        let (answering, t0) = open_window();
+        let probe = probe_under(&key(), 2);
+        answering.answer_at(&probe, t0).unwrap();
+        answering.retire("peer-b");
+        assert_eq!(
+            answering.answer_at(&probe_under(&key(), 3), t0),
+            Err(ProbeRejected::NotAuthentic)
+        );
+        assert!(answering.windows.lock().unwrap().is_empty());
+        answering.open_at("peer-b", key(), t0);
+        assert!(answering.answer_at(&probe, t0).is_ok());
+    }
+
+    /// Retiring a CN with no window is a no-op.
+    #[test]
+    fn test_retire_unknown_cn_is_noop() {
+        let (answering, t0) = open_window();
+        answering.retire("nobody");
+        assert!(answering.answer_at(&probe_under(&key(), 2), t0).is_ok());
+    }
+
+    /// Retiring one peer leaves every other peer's window, and its replay
+    /// cache, as it was.
+    #[test]
+    fn test_retire_leaves_other_peers_windows() {
+        let (answering, t0) = open_window();
+        answering.open_at("peer-c", other_key(), t0);
+        let probe = probe_under(&key(), 2);
+        answering.answer_at(&probe, t0).unwrap();
+        answering.retire("peer-c");
+        assert_eq!(answering.answer_at(&probe, t0), Err(ProbeRejected::Replay));
+        assert!(answering.answer_at(&probe_under(&key(), 3), t0).is_ok());
+        assert_eq!(
+            answering.answer_at(&probe_under(&other_key(), 2), t0),
+            Err(ProbeRejected::NotAuthentic)
+        );
+    }
+
     /// Reopening under a new key replaces the window: probes under the old
     /// key are no longer authentic, probes under the new one are answered.
     #[test]
@@ -903,6 +984,47 @@ mod tests {
             Ok(())
         );
         assert!(new.is_verified());
+    }
+
+    /// Planner gate g362 (A3): starting a run for a CN under a new key
+    /// replaces the old run, found by its CN: the old key's replies are
+    /// replays, the old run's `verified()` resolves `false`, and the new
+    /// run verifies.
+    #[tokio::test]
+    async fn test_start_replaces_a_run_found_by_cn_under_a_new_key() {
+        let runs = ProbeRuns::default();
+        let (mut old, old_probe) = started_run(&runs);
+        let mut new = runs.start("peer-c", other_key(), lan_peer());
+        let Some(wire::Message::Probe(new_probe)) = new.next_probe() else {
+            panic!("no probe");
+        };
+        assert_eq!(lock(&runs.runs).len(), 1, "replaced, not kept beside");
+        assert_eq!(
+            runs.verify_reply(&reply(&key(), &old_probe), lan_peer()),
+            Err(ProbeRejected::Replay)
+        );
+        assert!(!old.verified().await);
+        drop(old);
+        assert_eq!(
+            runs.verify_reply(&reply(&other_key(), &new_probe), lan_peer()),
+            Ok(())
+        );
+        assert!(new.is_verified());
+    }
+
+    /// Planner gate g362 (A3): runs are found by key id, so a reply to a
+    /// pending nonce under a key id no run has is a replay ("not one this
+    /// Zode awaits"), not a bad tag, and the run stays unverified.
+    #[test]
+    fn test_reply_under_unknown_key_id_is_replay() {
+        let runs = ProbeRuns::default();
+        let (run, probe) = started_run(&runs);
+        let forged = reply(&other_key(), &probe);
+        assert_eq!(
+            runs.verify_reply(&forged, lan_peer()),
+            Err(ProbeRejected::Replay)
+        );
+        assert!(!run.is_verified());
     }
 
     /// Dropping a run forgets its nonces.

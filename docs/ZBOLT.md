@@ -134,8 +134,22 @@ at most `ANSWERED_NONCES_MAX` (64) nonces; a 65th distinct nonce is refused
 and nothing is evicted (fail closed). A window that expires or is closed
 answers nothing but keeps its replay cache. Opening a window again under the
 same key, whether it is open, expired or closed, only extends it and keeps
-its cache, so a replayed probe never gets a second reply; only a different
-key replaces the window and its cache.
+its cache, so a replayed probe never gets a second reply.
+
+The invariant: a pair key's window and replay cache live exactly as long as
+that key is current for its peer. Only two things discard them, and both
+retire the key: opening the peer's window under a different key, and
+`Answering::retire`, which the link layer calls when the peer leaves the
+topology (it calls `close`, which keeps the cache, when the link comes up or
+has no key, since the same key may come back within a session). Discarding
+is safe because a retired key never returns: pair keys come from the visa
+service's CSPRNG, are rotated at every session start of either end, are
+dropped when the pair leaves the topology, and are minted fresh after a
+visa-service restart. If a visa service ever re-sent a retired key, a
+replayed probe under it would be answered once more; that reply is still
+metered by the probe budget and still goes only to the probe's source, at
+the probe's size. So the answering state is one window, about 1 KiB, per
+peer in the topology.
 
 The reply carries the probe's key id and nonce and the reply tag. The
 fastpath writes it into the probe's own buffer (the same 42 bytes) and sends
@@ -152,9 +166,10 @@ still sent.
 LAN candidate starts a run for that peer CN, toward that address, under the
 pair key. A run mints at most `PROBES_PER_RUN` (3) probes and remembers
 their nonces; there is at most one run per CN, and starting one replaces the
-old run, whose nonces then stop verifying. A received ProbeReply verifies
-only if its nonce is pending in a run, its key id and tag verify under that
-run's key, and it came from exactly that run's address (IPs compared after
+old run, whose nonces then stop verifying. Runs are found by key id, like
+answering windows. A received ProbeReply verifies only if its key id names a
+run, its nonce is pending in that run, its tag verifies under the run's key,
+and it came from exactly that run's address (IPs compared after
 `to_canonical()`, ports equal). The run is then marked verified and its
 nonces are dropped. A reply is never answered.
 
@@ -202,6 +217,17 @@ never rebuilds. Running out of budget costs only a direct link. A property
 test drives random sequences of runs, restarts, received probes and
 reconnect storms through the budget and checks both bounds over every
 window; two more tests show that check fails with either limit removed.
+
+The budget is charged when `check_egress` admits a datagram to the worker's
+send queue, not when the socket sends it. ZBOLT datagrams are never
+`PRIORITY`, so the worker sends each one in its next flush or drops it (and
+counts the drop); none is carried over to a later flush. A send therefore
+trails its admission by at most one worker loop, `D`, and over any interval
+of length `L` the wire carries at most `BURST + RATE * (L + D)` probes and
+replies from a Zode, and at most `PROBE_DEST_MAX` to one destination per
+`PROBE_DEST_WINDOW + D`. A dropped datagram keeps its charge (fail closed).
+Metering at the socket instead would put ZBOLT decoding into the I/O layer
+for a `D` of milliseconds.
 
 ## Punching
 
@@ -291,8 +317,8 @@ Fastpath counters (`counters.rs`), summed over the fastpath workers:
 | `ZBOLT Probe Replies Sent` | ProbeReplies that passed the egress guard and its budget |
 | `ZBOLT Probes Received` | well-formed Probes received |
 | `ZBOLT Probe Replies Received` | well-formed ProbeReplies received |
-| `ZBOLT Probes Dropped (Bad Tag)` | a received Probe or ProbeReply that is not authentic: a key id no window or run holds, a tag that fails, or a reply from the wrong source |
-| `ZBOLT Probes Dropped (Replay)` | a Probe whose nonce was already answered, or a ProbeReply whose nonce is pending in no run (stale, replaced, already verified, never sent) |
+| `ZBOLT Probes Dropped (Bad Tag)` | a received Probe that is not authentic (a key id no open window holds, or a tag that fails), or a ProbeReply to a pending nonce with a tag that fails or from the wrong source |
+| `ZBOLT Probes Dropped (Replay)` | a Probe whose nonce was already answered, or a ProbeReply this Zode does not await: a key id no run holds, or a nonce not pending in that run (stale, replaced, already verified, never sent) |
 | `ZBOLT Probes Dropped (Budget)` | a Probe or ProbeReply over the probe budget on egress, or a received Probe refused because its window's replay cache is full |
 | `ZBOLT LAN Candidates Verified` | ProbeReplies that verified a probe run |
 
