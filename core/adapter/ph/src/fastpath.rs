@@ -1589,7 +1589,10 @@ mod test {
             (&[0x5A, 0x81], &[ZboltDroppedMalformed]),
             (&null_marked, &[ZboltDroppedMalformed]),
             (&probe, &[ZboltProbesReceived, ZboltProbesDroppedBadTag]),
-            (&reply, &[ZboltProbeRepliesReceived]),
+            (
+                &reply,
+                &[ZboltProbeRepliesReceived, ZboltProbesDroppedReplay],
+            ),
         ];
         for sender in [ZboltSender::UnknownAddress, ZboltSender::KeyingLink] {
             for (datagram, expected) in cases {
@@ -1845,6 +1848,33 @@ mod test {
         assert_eq!(count(FastpathCounterType::ZboltProbesDroppedBudget), 1);
         assert_eq!(count(FastpathCounterType::ZboltProbeRepliesSent), 0);
         assert_eq!(count(FastpathCounterType::ZboltProbesDroppedReplay), 1);
+    }
+
+    /// zl-zipline#341: a ProbeReply from the LAN peer of a started run, to
+    /// one of its probes, verifies the run through substrate ingress: it
+    /// counts as a reply received and a LAN candidate verified, and nothing
+    /// is sent back.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_verified_reply_counts_a_lan_candidate() {
+        use crate::zbolt::wire;
+        let (mut worker, key) = zbolt_answering_worker();
+        let (peer_sa, _) = zbolt_egress_addrs();
+        let mut run = worker.asm.probes.runs.start("peer-c", key.clone(), peer_sa);
+        let Some(wire::Message::Probe(probe)) = run.next_probe() else {
+            panic!("no probe");
+        };
+        // The peer answers the probe with its own window under the key.
+        let peer = crate::zbolt::probe::Answering::default();
+        peer.open("peer-a", key);
+        let reply = peer.answer(&probe).expect("answered").reply;
+
+        zbolt_ingress_on(&mut worker, &wire::encode(wire::Message::ProbeReply(reply)));
+
+        assert!(worker.substrate_egress_q.is_empty());
+        assert!(run.is_verified());
+        let count = |counter: FastpathCounterType| worker.batch_counters[counter].get_count();
+        assert_eq!(count(FastpathCounterType::ZboltProbeRepliesReceived), 1);
+        assert_eq!(count(FastpathCounterType::ZboltLanCandidatesVerified), 1);
     }
 
     /// PR #26 review: a ZBOLT packet's buffer goes back to the worker's pool

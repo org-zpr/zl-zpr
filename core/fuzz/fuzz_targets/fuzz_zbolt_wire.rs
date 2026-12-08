@@ -4,12 +4,15 @@
 //! 1. The wire decoder: any input must decode without panicking, and
 //!    anything that decodes must encode back to exactly the input: the
 //!    decoder accepts nothing but canonical datagrams.
-//! 2. Receiving: with an answering window open under a fixed pair key,
-//!    `zbolt::receive` must not panic, and any reply it returns must be a
+//! 2. Receiving: with an answering window open under a fixed pair key and
+//!    a probe run started toward the fixed source, `zbolt::receive` must
+//!    not panic, and any reply it returns must be a
 //!    ProbeReply of exactly the input's length carrying the input's nonce
 //!    (H3: no amplification, an answer only to that probe). The `probe`
 //!    seed is valid under the fixed key, so the fuzzer starts inside the
-//!    answering path.
+//!    answering path; the `probe_reply` seed is well formed under it and
+//!    reaches reply verification (run nonces are random, so it is
+//!    rejected).
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use ph::counters::FastpathCounters;
@@ -31,6 +34,10 @@ fuzz_target!(|data: &[u8]| {
         .answering
         .open("peer", PairKey::from_bytes(&FUZZ_KEY));
     let src = SocketAddr::from(([10, 0, 0, 2], 5000));
+    let mut run = probes
+        .runs
+        .start("peer", PairKey::from_bytes(&FUZZ_KEY), src);
+    while run.next_probe().is_some() {}
     let counters = FastpathCounters::default();
     if let Some(reply) = zbolt::receive(data, src, &probes, &counters) {
         assert_eq!(wire::encode(reply).len(), data.len());

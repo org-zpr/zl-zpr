@@ -1,6 +1,7 @@
 //! ZBOLT probe authentication (docs/ZBOLT.md, "Wire format" and
-//! "Receiving"): pair keys, key ids, tags and nonces, and the answering
-//! windows with their replay caches (rule L3 of the ZBOLT v1.1 plan).
+//! "Receiving"): pair keys, key ids, tags and nonces, the answering
+//! windows with their replay caches (rule L3 of the ZBOLT v1.1 plan), and
+//! the probe runs whose replies this Zode verifies (the mechanics of L4).
 //!
 //! A Probe proves its sender holds the pair key the visa service gave both
 //! Zodes of a pair; a ProbeReply proves the same of the answerer. With `K`
@@ -23,12 +24,15 @@
 //! fastpath worker and uses `std::time::Instant`: the fastpath runs on
 //! plain OS threads, not in a tokio runtime.
 
-use super::wire::{KEY_ID_LEN, NONCE_LEN, ProbeFields, TAG_LEN};
+use super::wire::{self, KEY_ID_LEN, NONCE_LEN, ProbeFields, TAG_LEN};
 use crate::zode_link_record::LINK_UP_WINDOW;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio::sync::watch;
 
 /// The derive-key context of a pair key's key id.
 const KEY_ID_CONTEXT: &str = "org-zpr zpr-core 2026-12-08 zbolt probe key id";
@@ -230,6 +234,186 @@ impl Answering {
             reply: reply(&window.key, probe),
             peer_cn: peer_cn.clone(),
         })
+    }
+}
+
+/// How many Probes one run sends. [ProbeRun] enforces it: a run cannot
+/// mint more nonces, whatever its caller does.
+#[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+pub const PROBES_PER_RUN: usize = 3;
+
+/// A fresh Probe under `key`: a random nonce, tagged with the probe key.
+fn probe(key: &PairKey) -> ProbeFields {
+    let mut nonce = [0u8; NONCE_LEN];
+    aws_lc_rs::rand::fill(&mut nonce).expect("OS RNG failed");
+    ProbeFields {
+        key_id: key.key_id,
+        nonce,
+        tag: tag(&key.probe_key, &nonce),
+    }
+}
+
+/// Whether `fields` is a ProbeReply under `key`: its key id names the key
+/// and its tag is the reply tag of its nonce (compared in constant time).
+fn verify_reply(key: &PairKey, fields: &ProbeFields) -> bool {
+    fields.key_id == key.key_id
+        && crate::zode_check::is_equal(&fields.tag, &tag(&key.reply_key, &fields.nonce))
+}
+
+/// One live probe run, as the registry keeps it.
+#[derive(Debug)]
+struct RunEntry {
+    /// Which [ProbeRun] owns this entry; a replaced run's id no longer
+    /// matches.
+    id: u64,
+    /// The pair key the run's probes are under.
+    key: PairKey,
+    /// The address the run probes, and the only source a reply may come
+    /// from.
+    lan_peer: SocketAddr,
+    /// The nonces sent and not yet answered.
+    pending: Vec<[u8; NONCE_LEN]>,
+    /// Set to `true` when a reply verifies.
+    verified: watch::Sender<bool>,
+}
+
+/// The probe runs (the mechanics of rule L4): which nonces this Zode
+/// awaits replies to, and from where. At most one run per peer CN.
+#[derive(Debug, Default)]
+pub struct ProbeRuns {
+    /// The live runs, by peer CN. Shared with each [ProbeRun] so dropping
+    /// it can end its run.
+    runs: Arc<Mutex<HashMap<String, RunEntry>>>,
+    /// The id the next run gets.
+    next_id: AtomicU64,
+}
+
+impl ProbeRuns {
+    /// Start the run for `peer_cn` toward `lan_peer` under `key`,
+    /// replacing any run for that CN: the old run's nonces stop verifying
+    /// and its [ProbeRun::verified] resolves `false`.
+    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+    pub fn start(&self, peer_cn: &str, key: PairKey, lan_peer: SocketAddr) -> ProbeRun {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (verified, verified_rx) = watch::channel(false);
+        let entry = RunEntry {
+            id,
+            key,
+            lan_peer,
+            pending: Vec::new(),
+            verified,
+        };
+        // The replaced entry, if any, drops here, and with it its sender.
+        lock(&self.runs).insert(peer_cn.to_string(), entry);
+        ProbeRun {
+            runs: self.runs.clone(),
+            id,
+            peer_cn: peer_cn.to_string(),
+            sent: 0,
+            verified: verified_rx,
+        }
+    }
+
+    /// Verify a received ProbeReply from `src`: its nonce is pending in a
+    /// run, its key id and tag verify under that run's key, and `src` is
+    /// that run's LAN peer (IPs compared after `to_canonical()`, ports
+    /// equal). On success the run's pending nonces are dropped and it is
+    /// marked verified.
+    ///
+    /// [ProbeRejected::Replay]: the nonce is pending in no run (stale,
+    /// replaced, already verified, or never sent).
+    /// [ProbeRejected::NotAuthentic]: a pending nonce with a wrong key id,
+    /// a wrong tag, or from the wrong source.
+    pub fn verify_reply(&self, reply: &ProbeFields, src: SocketAddr) -> Result<(), ProbeRejected> {
+        let mut runs = lock(&self.runs);
+        let run = runs
+            .values_mut()
+            .find(|run| run.pending.contains(&reply.nonce))
+            .ok_or(ProbeRejected::Replay)?;
+        let same_source = src.ip().to_canonical() == run.lan_peer.ip().to_canonical()
+            && src.port() == run.lan_peer.port();
+        if !verify_reply(&run.key, reply) || !same_source {
+            return Err(ProbeRejected::NotAuthentic);
+        }
+        run.pending.clear();
+        run.verified.send_replace(true);
+        Ok(())
+    }
+}
+
+/// Lock the run registry. A poisoned lock is recovered: every update
+/// under it completes before anything that can panic.
+fn lock(
+    runs: &Mutex<HashMap<String, RunEntry>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, RunEntry>> {
+    runs.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A live probe run, from [ProbeRuns::start]. Dropping it ends the run:
+/// its pending nonces are forgotten.
+#[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+pub struct ProbeRun {
+    /// The registry the run lives in.
+    runs: Arc<Mutex<HashMap<String, RunEntry>>>,
+    /// This run's id in the registry.
+    id: u64,
+    /// The peer the run is for.
+    peer_cn: String,
+    /// How many probes this run has minted.
+    sent: usize,
+    /// Becomes `true` when a reply to this run verifies.
+    verified: watch::Receiver<bool>,
+}
+
+#[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+impl ProbeRun {
+    /// A fresh Probe for this run, its nonce remembered as pending. `None`
+    /// once [PROBES_PER_RUN] have been minted, or once the run has been
+    /// replaced or verified.
+    pub fn next_probe(&mut self) -> Option<wire::Message> {
+        if self.sent >= PROBES_PER_RUN {
+            return None;
+        }
+        let mut runs = lock(&self.runs);
+        let run = runs
+            .get_mut(&self.peer_cn)
+            .filter(|run| run.id == self.id)?;
+        if *run.verified.borrow() {
+            return None;
+        }
+        let fields = probe(&run.key);
+        run.pending.push(fields.nonce);
+        self.sent += 1;
+        Some(wire::Message::Probe(fields))
+    }
+
+    /// Resolves `true` once a reply to this run verifies, `false` if the
+    /// run was replaced first. Safe to await again.
+    pub async fn verified(&mut self) -> bool {
+        loop {
+            if *self.verified.borrow_and_update() {
+                return true;
+            }
+            if self.verified.changed().await.is_err() {
+                // The run was replaced: its sender is gone.
+                return *self.verified.borrow();
+            }
+        }
+    }
+
+    /// Whether a reply to this run has verified.
+    pub fn is_verified(&self) -> bool {
+        *self.verified.borrow()
+    }
+}
+
+impl Drop for ProbeRun {
+    /// End the run: remove its entry, unless a newer run has replaced it.
+    fn drop(&mut self) {
+        let mut runs = lock(&self.runs);
+        if runs.get(&self.peer_cn).is_some_and(|run| run.id == self.id) {
+            runs.remove(&self.peer_cn);
+        }
     }
 }
 
@@ -496,5 +680,184 @@ mod tests {
                 "nonce {n}"
             );
         }
+    }
+    /// A Probe's fields do not verify as a ProbeReply (a reflected probe
+    /// cannot pass as a reply).
+    #[test]
+    fn test_probe_fields_are_not_a_reply() {
+        let key = key();
+        let probe = probe_under(&key, 2);
+        assert!(verify_reply(&key, &reply(&key, &probe)));
+        assert!(!verify_reply(&key, &probe));
+    }
+
+    /// The LAN peer the run tests probe.
+    fn lan_peer() -> SocketAddr {
+        SocketAddr::from(([10, 2, 0, 7], 5000))
+    }
+
+    /// A run for "peer-c" toward [lan_peer] under [key], with its first
+    /// probe minted, and that probe's fields.
+    fn started_run(runs: &ProbeRuns) -> (ProbeRun, ProbeFields) {
+        let mut run = runs.start("peer-c", key(), lan_peer());
+        let Some(wire::Message::Probe(fields)) = run.next_probe() else {
+            panic!("no probe");
+        };
+        (run, fields)
+    }
+
+    /// A run mints `PROBES_PER_RUN` probes with distinct nonces, each a
+    /// valid Probe under the key, then no more.
+    #[test]
+    fn test_run_mints_at_most_probes_per_run() {
+        let runs = ProbeRuns::default();
+        let mut run = runs.start("peer-c", key(), lan_peer());
+        let mut nonces = Vec::new();
+        for _ in 0..PROBES_PER_RUN {
+            let Some(wire::Message::Probe(fields)) = run.next_probe() else {
+                panic!("no probe");
+            };
+            assert!(verify_probe(&key(), &fields));
+            assert!(!nonces.contains(&fields.nonce));
+            nonces.push(fields.nonce);
+        }
+        assert_eq!(run.next_probe(), None);
+    }
+
+    /// A reply from the LAN peer verifies the run.
+    #[tokio::test]
+    async fn test_reply_from_lan_peer_verifies() {
+        let runs = ProbeRuns::default();
+        let (mut run, probe) = started_run(&runs);
+        assert!(!run.is_verified());
+        assert_eq!(
+            runs.verify_reply(&reply(&key(), &probe), lan_peer()),
+            Ok(())
+        );
+        assert!(run.verified().await);
+        assert!(run.verified().await, "safe to await again");
+        assert!(run.is_verified());
+    }
+
+    /// A reply from the LAN peer's IPv4 address in its IPv4-mapped IPv6
+    /// form is from the LAN peer.
+    #[test]
+    fn test_reply_from_v4_mapped_lan_peer_verifies() {
+        let runs = ProbeRuns::default();
+        let (run, probe) = started_run(&runs);
+        let SocketAddr::V4(v4) = lan_peer() else {
+            unreachable!()
+        };
+        let mapped = SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port()));
+        assert_eq!(runs.verify_reply(&reply(&key(), &probe), mapped), Ok(()));
+        assert!(run.is_verified());
+    }
+
+    /// A valid reply from another IP or another port is not authentic and
+    /// does not verify the run.
+    #[test]
+    fn test_reply_from_other_source_does_not_verify() {
+        let runs = ProbeRuns::default();
+        let (run, probe) = started_run(&runs);
+        let reply = reply(&key(), &probe);
+        for src in [
+            SocketAddr::from(([10, 2, 0, 8], 5000)),
+            SocketAddr::from(([10, 2, 0, 7], 5001)),
+        ] {
+            assert_eq!(
+                runs.verify_reply(&reply, src),
+                Err(ProbeRejected::NotAuthentic),
+                "{src}"
+            );
+        }
+        assert!(!run.is_verified());
+    }
+
+    /// A reply with a wrong tag, or a probe tag, does not verify.
+    #[test]
+    fn test_reply_with_wrong_tag_does_not_verify() {
+        let runs = ProbeRuns::default();
+        let (run, probe) = started_run(&runs);
+        let mut bad = reply(&key(), &probe);
+        bad.tag[0] ^= 1;
+        assert_eq!(
+            runs.verify_reply(&bad, lan_peer()),
+            Err(ProbeRejected::NotAuthentic)
+        );
+        assert_eq!(
+            runs.verify_reply(&probe, lan_peer()),
+            Err(ProbeRejected::NotAuthentic)
+        );
+        assert!(!run.is_verified());
+    }
+
+    /// A reply whose nonce this Zode never sent is a replay.
+    #[test]
+    fn test_reply_with_unknown_nonce_is_replay() {
+        let runs = ProbeRuns::default();
+        let (run, _) = started_run(&runs);
+        let stranger = reply(&key(), &probe_under(&key(), 7));
+        assert_eq!(
+            runs.verify_reply(&stranger, lan_peer()),
+            Err(ProbeRejected::Replay)
+        );
+        assert!(!run.is_verified());
+    }
+
+    /// Once a run is verified its nonces are gone: the same reply again,
+    /// or a reply to its other probes, is a replay.
+    #[test]
+    fn test_reply_after_verification_is_replay() {
+        let runs = ProbeRuns::default();
+        let (mut run, first) = started_run(&runs);
+        let Some(wire::Message::Probe(second)) = run.next_probe() else {
+            panic!("no probe");
+        };
+        assert_eq!(
+            runs.verify_reply(&reply(&key(), &first), lan_peer()),
+            Ok(())
+        );
+        for probe in [first, second] {
+            assert_eq!(
+                runs.verify_reply(&reply(&key(), &probe), lan_peer()),
+                Err(ProbeRejected::Replay)
+            );
+        }
+        assert_eq!(run.next_probe(), None, "a verified run mints no more");
+    }
+
+    /// Starting a run for a CN replaces its old run: the old run's nonces
+    /// are replays, its `verified()` resolves `false`, and it mints no
+    /// more. Dropping the old run leaves the new one alone.
+    #[tokio::test]
+    async fn test_start_replaces_the_run_for_a_cn() {
+        let runs = ProbeRuns::default();
+        let (mut old, old_probe) = started_run(&runs);
+        let (new, new_probe) = started_run(&runs);
+        assert_eq!(
+            runs.verify_reply(&reply(&key(), &old_probe), lan_peer()),
+            Err(ProbeRejected::Replay)
+        );
+        assert!(!old.verified().await);
+        assert_eq!(old.next_probe(), None);
+        drop(old);
+        assert_eq!(
+            runs.verify_reply(&reply(&key(), &new_probe), lan_peer()),
+            Ok(())
+        );
+        assert!(new.is_verified());
+    }
+
+    /// Dropping a run forgets its nonces.
+    #[test]
+    fn test_dropping_a_run_forgets_its_nonces() {
+        let runs = ProbeRuns::default();
+        let (run, probe) = started_run(&runs);
+        drop(run);
+        assert_eq!(
+            runs.verify_reply(&reply(&key(), &probe), lan_peer()),
+            Err(ProbeRejected::Replay)
+        );
+        assert!(lock(&runs.runs).is_empty());
     }
 }

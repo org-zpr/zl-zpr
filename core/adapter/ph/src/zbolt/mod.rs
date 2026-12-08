@@ -60,6 +60,8 @@ pub struct Probes {
     pub budget: budget::ProbeBudget,
     /// The answering windows (rule L3): which probes this Zode answers.
     pub answering: probe::Answering,
+    /// The probe runs: which replies this Zode awaits, and from where.
+    pub runs: probe::ProbeRuns,
     /// Every answered Probe is reported here, for the link layer.
     pub incoming: mpsc::Sender<IncomingProbe>,
     /// The receiving end of `incoming` until [Probes::take_incoming] hands
@@ -75,6 +77,7 @@ impl Default for Probes {
         Probes {
             budget: Default::default(),
             answering: Default::default(),
+            runs: Default::default(),
             incoming,
             incoming_rx: Mutex::new(Some(incoming_rx)),
         }
@@ -102,6 +105,8 @@ impl Probes {
 /// - a Probe that `probes.answering` answers gets a ProbeReply of the same
 ///   length (H3), and is reported on `probes.incoming` (a full or closed
 ///   channel drops the report; the reply is still sent);
+/// - a ProbeReply that `probes.runs` verifies marks its run verified (a LAN
+///   candidate verified); a reply is never answered;
 /// - anything else is dropped, counted by why.
 ///
 /// Nothing here creates a link. The reply still has to pass
@@ -130,7 +135,13 @@ pub fn receive(
                 Err(rejected) => count(rejected_counter(rejected)),
             }
         }
-        Ok(wire::Message::ProbeReply(_)) => count(FastpathCounterType::ZboltProbeRepliesReceived),
+        Ok(wire::Message::ProbeReply(fields)) => {
+            count(FastpathCounterType::ZboltProbeRepliesReceived);
+            match probes.runs.verify_reply(&fields, src) {
+                Ok(()) => count(FastpathCounterType::ZboltLanCandidatesVerified),
+                Err(rejected) => count(rejected_counter(rejected)),
+            }
+        }
         Err(wire::WireError::Malformed) => count(FastpathCounterType::ZboltDroppedMalformed),
         Err(wire::WireError::UnknownType) => count(FastpathCounterType::ZboltDroppedUnknownType),
     }
@@ -184,26 +195,32 @@ pub fn check_egress(
 /// egress queue and the address, never the `Assembly` that owns the
 /// Puncher.
 pub fn punch_sender(egress: MgmtSubstrateEgress, self_addr: SocketAddr) -> puncher::SendPunch {
-    Arc::new(move |dst| send_punch(&egress, self_addr, dst))
+    Arc::new(move |dst| send(&egress, self_addr, dst, wire::Message::Punch))
 }
 
-/// Enqueue one `Punch` to `dst` on `egress`, sent from the interface a dial
+/// Enqueue `message` to `dst` on `egress`, sent from the interface a dial
 /// from `self_addr` to `dst` would use (`dial_interface`). Nothing is
-/// counted here: the fastpath's [check_egress] counts the punch when it goes
-/// out. A punch that cannot be sent (no route, a full queue) is logged and
-/// dropped; the run's next punch is a second chance.
-fn send_punch(egress: &MgmtSubstrateEgress, self_addr: SocketAddr, dst: SocketAddr) {
+/// metered or counted here: the fastpath's [check_egress] does both when
+/// the datagram goes out. A datagram that cannot be sent (no route, a full
+/// queue) is logged and dropped; a run's next punch or probe is a second
+/// chance.
+pub fn send(
+    egress: &MgmtSubstrateEgress,
+    self_addr: SocketAddr,
+    dst: SocketAddr,
+    message: wire::Message,
+) {
     let src = match crate::assembly::dial_interface(self_addr, dst) {
         Ok(src) => src,
         Err(e) => {
-            debug!(target: LINK_STATE, "ZBOLT punch to {dst} not sent: no route: {e}");
+            debug!(target: LINK_STATE, "ZBOLT datagram to {dst} not sent: no route: {e}");
             return;
         }
     };
     let mut packet = crate::mgmt::core::new_heap_packet();
-    packet.put(&wire::encode(wire::Message::Punch)[..]);
+    packet.put(&wire::encode(message)[..]);
     if !egress.try_enqueue_zbolt_to_addr(&dst, &src, &mut packet) {
-        debug!(target: LINK_STATE, "ZBOLT punch to {dst} not sent: substrate egress queue full");
+        debug!(target: LINK_STATE, "ZBOLT datagram to {dst} not sent: substrate egress queue full");
     }
 }
 
