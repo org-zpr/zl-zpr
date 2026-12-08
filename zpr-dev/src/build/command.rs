@@ -157,11 +157,12 @@ fn run_to_log(
 
 /// Copies `pipe` into `log` one chunk at a time, each chunk ending at `\n`
 /// or at end of output, and sends each chunk to `listener` as a `Line` of
-/// step `step`. The lock is held only while writing one chunk so the other
-/// pipe's chunks interleave whole; with no log (it could not be created) the
-/// chunks are only sent. After a write error the pipe is still drained to
-/// its end — a reader that stopped would leave the child blocked on a full
-/// pipe — and the first error is returned.
+/// step `step`. The lock is held while writing and sending one chunk, so the
+/// other pipe's chunks interleave whole and the events arrive in the log's
+/// order; with no log (it could not be created) the chunks are only sent.
+/// After a write error the pipe is still drained to its end — a reader that
+/// stopped would leave the child blocked on a full pipe — and the first
+/// error is returned.
 fn append_chunks(
     pipe: impl Read,
     log: &Mutex<Option<File>>,
@@ -176,14 +177,9 @@ fn append_chunks(
         if reader.read_until(b'\n', &mut chunk)? == 0 {
             return written;
         }
-        if written.is_ok() {
-            if let Some(file) = log
-                .lock()
-                .expect("a log reader panicked while writing")
-                .as_mut()
-            {
-                written = file.write_all(&chunk);
-            }
+        let mut log = log.lock().expect("a log reader panicked while writing");
+        if let (Ok(()), Some(file)) = (&written, log.as_mut()) {
+            written = file.write_all(&chunk);
         }
         listener.event(Event::Line {
             step: step.to_string(),

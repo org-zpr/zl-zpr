@@ -998,7 +998,10 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
             continue;
         };
         let dest = src.join(&entry.repo);
-        crate::git::worktree_add(&entry.source, &dest, &entry.sha)?;
+        if let Err(error) = crate::git::worktree_add(&entry.source, &dest, &entry.sha) {
+            listener.event(Event::PhaseFinished(Phase::Build, PhaseOutcome::Failed));
+            return Err(error);
+        }
         worktrees.push((recipe, dest));
         sources.push(&entry.source);
     }
@@ -2463,6 +2466,33 @@ mod tests {
         assert!(
             !events.contains(&Event::PhaseStarted(Phase::Netns)),
             "{events:?}"
+        );
+    }
+
+    /// A worktree that cannot be created ends the build phase `Failed`
+    /// before the run's error, so no listener is left with a running phase.
+    #[test]
+    fn execute_build_finishes_the_build_phase_when_a_worktree_fails() {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let mut resolved = fixture_resolved(&workspace);
+        resolved[0].sha = "0".repeat(40);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("t");
+        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
+
+        let recipes = vec![ok_recipe()];
+        let selection = no_tiers();
+        let recorder = Recorder::default();
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.listener = &recorder;
+        assert!(execute_build(&in_).is_err());
+        assert_eq!(
+            phase_events(&recorder),
+            [
+                Event::PhaseStarted(Phase::Build),
+                Event::PhaseFinished(Phase::Build, PhaseOutcome::Failed),
+                Event::Done { ok: false },
+            ]
         );
     }
 

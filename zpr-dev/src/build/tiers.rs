@@ -896,9 +896,9 @@ pub fn netns_plan(
 /// up to `plan.jobs` worker threads, each taking the next script in plan
 /// order. A failing script — or a failing prep build — fails the tier and
 /// the sweep **keeps going**, so one run reports every broken script
-/// (zipline#62: continue after a failing script; record each). Every
-/// script's step is announced to `listener` (`StepsPlanned`) before any
-/// prep build starts.
+/// (zipline#62: continue after a failing script; record each). The scripts
+/// that will run are announced to `listener` (`StepsPlanned`) between the
+/// two phases.
 pub fn run_netns(plan: &NetnsPlan, logs: &Path, listener: &dyn Listener) -> TierOutcome {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -907,14 +907,6 @@ pub fn run_netns(plan: &NetnsPlan, logs: &Path, listener: &dyn Listener) -> Tier
         passed: true,
         repos: BTreeMap::new(),
     };
-    listener.event(Event::StepsPlanned {
-        phase: Phase::Netns,
-        steps: plan
-            .scripts
-            .iter()
-            .map(|script| command::step_id("netns", script.script))
-            .collect(),
-    });
     // Phase 1, serial: the prep builds. Their failure fails that script
     // alone; the rest of the tier still runs. Running them before any
     // script keeps a cargo build from competing with timing-sensitive tests.
@@ -943,6 +935,15 @@ pub fn run_netns(plan: &NetnsPlan, logs: &Path, listener: &dyn Listener) -> Tier
         }
         runnable.push(script);
     }
+    // The scripts about to run, announced once the preps are over: a script
+    // whose prep failed never runs, so it is never shown as pending.
+    listener.event(Event::StepsPlanned {
+        phase: Phase::Netns,
+        steps: runnable
+            .iter()
+            .map(|script| command::step_id("netns", script.script))
+            .collect(),
+    });
 
     // Phase 2, up to `plan.jobs` wide: the scripts. Each worker claims the
     // next unclaimed index until none remain; results are collected by
@@ -1247,7 +1248,7 @@ pub fn run_docker(plan: &DockerPlan, logs: &Path, listener: &dyn Listener) -> Ti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build::progress::PlainListener;
+    use crate::build::progress::{PlainListener, Recorder};
 
     /// The flag absent entirely selects every implemented tier — `unit`,
     /// `netns` and `docker` since B5 (approved Q1 on zipline#62: the two
@@ -2444,7 +2445,9 @@ mod tests {
 
     /// The netns runner: continues after a failing script, records each
     /// script by name, and a prep-build failure fails that one script while
-    /// the rest of the tier still runs.
+    /// the rest of the tier still runs. Only the scripts that will run are
+    /// announced as planned, once the prep builds are over, so no planned
+    /// step is left without a finish.
     #[test]
     fn run_netns_continues_after_failure_and_prep_failure_hits_one_script() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2494,9 +2497,29 @@ mod tests {
                 },
             ],
         };
-        let outcome = run_netns(&plan, &logs, &PlainListener::new(true));
+        let recorder = Recorder::default();
+        let outcome = run_netns(&plan, &logs, &recorder);
         assert!(!outcome.passed);
         assert_eq!(outcome.repos["ok.sh"], "passed");
+        let events = recorder.events();
+        let planned = events
+            .iter()
+            .position(|event| matches!(event, Event::StepsPlanned { .. }))
+            .expect("the scripts are announced");
+        assert_eq!(
+            events[planned],
+            Event::StepsPlanned {
+                phase: Phase::Netns,
+                steps: vec!["netns-ok.sh".to_string(), "netns-bad.sh".to_string()],
+            }
+        );
+        let prep_finished = events
+            .iter()
+            .position(|event| {
+                matches!(event, Event::StepFinished { step, .. } if step == "netns-security-ph")
+            })
+            .expect("the prep step finishes");
+        assert!(prep_finished < planned, "{events:?}");
         let bad = &outcome.repos["bad.sh"];
         assert!(bad.starts_with("failed"), "{bad}");
         assert!(bad.contains("netns-bad.sh.log"), "log not named: {bad}");
