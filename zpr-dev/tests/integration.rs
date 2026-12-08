@@ -311,3 +311,35 @@ fn build_clean_dry_run_removes_nothing() {
         "dry-run removed the build directory: {out}"
     );
 }
+
+/// The lines of `bytes`, sorted: the two repository builds run
+/// concurrently, so their lines may arrive in either order.
+fn sorted_lines(bytes: &[u8]) -> Vec<String> {
+    let mut lines: Vec<String> = String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// `--exciting` with stdout piped warns on stderr and runs plainly: the
+/// same exit code and the same lines as a run without it. The fixture has
+/// nothing to build, so both runs fail the same way (exit 1).
+#[test]
+fn exciting_without_a_terminal_warns_and_prints_plain() {
+    let fixture = Fixture::new();
+    let plain = fixture.run(&["build", "--test", "none"]);
+    let exciting = fixture.run(&["build", "--test", "none", "--force", "--exciting"]);
+    assert_eq!(plain.status.code(), Some(1));
+    assert_eq!(exciting.status.code(), plain.status.code());
+    assert_eq!(sorted_lines(&exciting.stdout), sorted_lines(&plain.stdout));
+    let warning = "warning: --exciting needs a terminal on stdout; showing plain output";
+    let mut stderr = sorted_lines(&exciting.stderr);
+    let at = stderr
+        .iter()
+        .position(|line| line == warning)
+        .unwrap_or_else(|| panic!("no warning in {stderr:?}"));
+    stderr.remove(at);
+    assert_eq!(stderr, sorted_lines(&plain.stderr));
+}
