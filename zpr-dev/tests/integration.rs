@@ -312,34 +312,31 @@ fn build_clean_dry_run_removes_nothing() {
     );
 }
 
-/// The lines of `bytes`, sorted: the two repository builds run
-/// concurrently, so their lines may arrive in either order.
-fn sorted_lines(bytes: &[u8]) -> Vec<String> {
-    let mut lines: Vec<String> = String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::to_string)
-        .collect();
-    lines.sort();
-    lines
-}
-
 /// `--exciting` with stdout piped warns on stderr and runs plainly: the
-/// same exit code and the same lines as a run without it. The fixture has
-/// nothing to build, so both runs fail the same way (exit 1).
+/// same exit code, stdout and stderr as a run without it. The run must be
+/// deterministic, so no recipe runs (two run concurrently): an explicitly
+/// requested netns tier is refused (stubs make both of its routes fail),
+/// and the run writes its report and exits 1 before building anything.
 #[test]
 fn exciting_without_a_terminal_warns_and_prints_plain() {
     let fixture = Fixture::new();
-    let plain = fixture.run(&["build", "--test", "none"]);
-    let exciting = fixture.run(&["build", "--test", "none", "--force", "--exciting"]);
+    let no_route = [
+        ("unshare", "#!/bin/sh\nexit 1\n"),
+        ("docker", "#!/bin/sh\nexit 1\n"),
+    ];
+    let plain = fixture.run_with_stubs(&no_route, &["build", "--test", "netns"]);
+    let exciting = fixture.run_with_stubs(
+        &no_route,
+        &["build", "--test", "netns", "--force", "--exciting"],
+    );
     assert_eq!(plain.status.code(), Some(1));
     assert_eq!(exciting.status.code(), plain.status.code());
-    assert_eq!(sorted_lines(&exciting.stdout), sorted_lines(&plain.stdout));
-    let warning = "warning: --exciting needs a terminal on stdout; showing plain output";
-    let mut stderr = sorted_lines(&exciting.stderr);
-    let at = stderr
-        .iter()
-        .position(|line| line == warning)
-        .unwrap_or_else(|| panic!("no warning in {stderr:?}"));
-    stderr.remove(at);
-    assert_eq!(stderr, sorted_lines(&plain.stderr));
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_out.contains("build report:"), "{plain_out}");
+    assert_eq!(String::from_utf8_lossy(&exciting.stdout), plain_out);
+    let warning = "warning: --exciting needs a terminal on stdout; showing plain output\n";
+    assert_eq!(
+        String::from_utf8_lossy(&exciting.stderr),
+        format!("{warning}{}", String::from_utf8_lossy(&plain.stderr))
+    );
 }

@@ -283,6 +283,10 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
         return run_clean(ctx, args, &root, &coredns);
     }
 
+    // Decided up front, so the warning that the dashboard cannot be shown
+    // comes before anything the run prints.
+    let exciting = exciting_on_a_terminal(args.exciting);
+
     // The tier selection is parsed up front so an unknown name is a usage
     // error (exit 2 through the Err path) before anything touches the
     // filesystem.
@@ -358,7 +362,7 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
             timings: Some(&timings_path),
         })
     };
-    let ok = if exciting_on_a_terminal(args.exciting) {
+    let ok = if exciting {
         let selected = std::iter::once(Phase::Build)
             .chain(
                 tiers::known()
