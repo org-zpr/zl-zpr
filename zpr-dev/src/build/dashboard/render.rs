@@ -41,6 +41,9 @@ const PENDING_CELL: Color = Color::Rgb(38, 40, 52);
 const GREY: Color = Color::Rgb(130, 134, 150);
 /// Freshly reported unit results.
 const WHITE: Color = Color::Rgb(255, 255, 255);
+/// The background of every cell, so the palette reads the same on a light
+/// terminal as on a dark one. Darker than every other colour above.
+const BG: Color = Color::Rgb(18, 19, 26);
 
 /// The colour stops of [`grad`]: green, blue, violet, pink.
 const GRAD_STOPS: [(u8, u8, u8); 4] = [
@@ -207,6 +210,8 @@ enum Part {
 /// and animates the spinners and the banner's pulse.
 pub fn draw(frame: &mut Frame, state: &DashboardState, now: Instant, tick: u64) {
     let area = frame.area();
+    // Paint every cell first, so none is left on the terminal's background.
+    frame.buffer_mut().set_style(area, Style::new().bg(BG));
     let plan = plan_layout(area.width, area.height, state);
     if plan.too_small {
         draw_too_small(frame, state, now);
@@ -821,7 +826,7 @@ fn draw_banner(frame: &mut Frame, area: Rect, state: &DashboardState, now: Insta
     let banner = Paragraph::new(text)
         .block(block)
         .alignment(Alignment::Center)
-        .style(Style::new().fg(color).add_modifier(Modifier::BOLD));
+        .style(Style::new().fg(color).bg(BG).add_modifier(Modifier::BOLD));
     frame.render_widget(Clear, rect);
     frame.render_widget(banner, rect);
 }
@@ -1210,6 +1215,24 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, state, now, 7)).unwrap();
         screen_text(terminal.backend().buffer())
+    }
+
+    /// Every cell is painted the dashboard's background, never left on the
+    /// terminal's own: during the run, after it with the banner, and below
+    /// the minimum size.
+    #[test]
+    fn every_cell_has_the_dashboard_background() {
+        for (width, height) in [(80, 20), (120, 40), (79, 40)] {
+            for stage in [Stage::Mid, Stage::Done] {
+                let (s, now) = full_run(stage, true);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, &s, now, 7)).unwrap();
+                let buffer = terminal.backend().buffer();
+                for cell in buffer.content() {
+                    assert_eq!(cell.bg, BG, "{width}x{height}");
+                }
+            }
+        }
     }
 
     /// A large terminal shows every part, tiles in full.
