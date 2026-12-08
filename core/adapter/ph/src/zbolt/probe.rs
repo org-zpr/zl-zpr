@@ -151,6 +151,8 @@ pub struct Answered {
 /// cache.
 #[derive(Debug)]
 struct Window {
+    /// The peer the window is for.
+    peer_cn: String,
     /// The pair key probes must be under.
     key: PairKey,
     /// When the window closes (exclusive); `None` once closed.
@@ -161,16 +163,18 @@ struct Window {
 }
 
 /// The answering windows (rule L3): this Zode answers a Probe only under
-/// the key of a peer whose window is open, and only once per nonce. Keyed
-/// by peer CN; at most one window per peer.
+/// the key of a peer whose window is open, and only once per nonce. At most
+/// one window per peer.
 ///
-/// A window is kept until a new key replaces it, so the map holds one entry
-/// (about 1 KiB at most) per peer CN ever opened, which the peers policy
-/// gives this Zode bound.
+/// The windows are keyed by key id, so answering a probe is one lookup
+/// however many windows there are; opening and closing, which are rare,
+/// find a peer's window by its CN. A window is kept until a new key
+/// replaces it, so the map holds one entry (about 1 KiB at most) per peer
+/// CN ever opened, which the peers policy gives this Zode bound.
 #[derive(Debug, Default)]
 pub struct Answering {
-    /// The windows, open or shut, by peer CN.
-    windows: Mutex<HashMap<String, Window>>,
+    /// The windows, open or shut, by key id.
+    windows: Mutex<HashMap<[u8; KEY_ID_LEN], Window>>,
 }
 
 impl Answering {
@@ -190,17 +194,19 @@ impl Answering {
     pub(crate) fn open_at(&self, peer_cn: &str, key: PairKey, now: Instant) {
         let until = Some(now + LINK_UP_WINDOW);
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        match windows.get_mut(peer_cn) {
-            Some(window) if window.key.key_id == key.key_id => window.until = until,
-            _ => {
-                let window = Window {
-                    key,
-                    until,
-                    answered: Vec::new(),
-                };
-                windows.insert(peer_cn.to_string(), window);
-            }
-        }
+        // A window for this peer under another key is replaced, cache and
+        // all.
+        windows.retain(|key_id, window| window.peer_cn != peer_cn || *key_id == key.key_id);
+        let window = windows.entry(key.key_id).or_insert_with(|| Window {
+            peer_cn: peer_cn.to_string(),
+            key,
+            until,
+            answered: Vec::new(),
+        });
+        // Two peers never share a pair key; were one reused, the latest
+        // peer to open it would own the window.
+        window.peer_cn = peer_cn.to_string();
+        window.until = until;
     }
 
     /// Close the window for `peer_cn`, if any: it answers nothing more
@@ -209,7 +215,10 @@ impl Answering {
     #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn close(&self, peer_cn: &str) {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(window) = windows.get_mut(peer_cn) {
+        for window in windows
+            .values_mut()
+            .filter(|window| window.peer_cn == peer_cn)
+        {
             window.until = None;
         }
     }
@@ -231,10 +240,10 @@ impl Answering {
     /// and keeps its cache.
     fn answer_at(&self, probe: &ProbeFields, now: Instant) -> Result<Answered, ProbeRejected> {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        let (peer_cn, window) = windows
-            .iter_mut()
-            .filter(|(_, window)| window.until.is_some_and(|until| now < until))
-            .find(|(_, window)| verify_probe(&window.key, probe))
+        let window = windows
+            .get_mut(&probe.key_id)
+            .filter(|window| window.until.is_some_and(|until| now < until))
+            .filter(|window| verify_probe(&window.key, probe))
             .ok_or(ProbeRejected::NotAuthentic)?;
         if window.answered.contains(&probe.nonce) {
             return Err(ProbeRejected::Replay);
@@ -245,7 +254,7 @@ impl Answering {
         window.answered.push(probe.nonce);
         Ok(Answered {
             reply: reply(&window.key, probe),
-            peer_cn: peer_cn.clone(),
+            peer_cn: window.peer_cn.clone(),
         })
     }
 }
@@ -688,6 +697,11 @@ mod tests {
     fn test_reopen_new_key_replaces_window() {
         let (answering, t0) = open_window();
         answering.open_at("peer-b", other_key(), t0);
+        assert_eq!(
+            answering.windows.lock().unwrap().len(),
+            1,
+            "replaced, not kept beside"
+        );
         assert_eq!(
             answering.answer_at(&probe_under(&key(), 2), t0),
             Err(ProbeRejected::NotAuthentic)

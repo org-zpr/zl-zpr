@@ -13,6 +13,10 @@
 //!    answering path; the `probe_reply` seed is well formed under it and
 //!    reaches reply verification (run nonces are random, so it is
 //!    rejected).
+//! 3. Reply verification: the valid ProbeReply to the run's first probe,
+//!    with the input XORed into it, is received from the run's LAN peer.
+//!    The run may verify only if the input left the reply unchanged: no
+//!    altered reply is accepted.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use ph::counters::FastpathCounters;
@@ -46,5 +50,30 @@ fuzz_target!(|data: &[u8]| {
             panic!("a reply that is not a ProbeReply to a Probe: {reply:?}");
         };
         assert_eq!(reply.nonce, probe.nonce);
+    }
+
+    // Stage 3: a fresh run, its first probe answered by a peer under the
+    // same key, the answer altered by the input.
+    let probes = zbolt::Probes::default();
+    let mut run = probes
+        .runs
+        .start("peer", PairKey::from_bytes(&FUZZ_KEY), src);
+    let Some(wire::Message::Probe(probe)) = run.next_probe() else {
+        panic!("a new run mints a probe");
+    };
+    let peer = zbolt::probe::Answering::default();
+    peer.open("us", PairKey::from_bytes(&FUZZ_KEY));
+    let reply = peer
+        .answer(&probe)
+        .expect("the peer answers our probe")
+        .reply;
+    let valid = wire::encode(wire::Message::ProbeReply(reply));
+    let mut altered = valid.clone();
+    for (byte, flip) in altered.iter_mut().zip(data) {
+        *byte ^= flip;
+    }
+    zbolt::receive(&altered, src, &probes, &counters);
+    if run.is_verified() {
+        assert_eq!(altered, valid, "an altered reply verified");
     }
 });
