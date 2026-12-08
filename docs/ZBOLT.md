@@ -136,6 +136,22 @@ the same addresses an owner already dials. Each `setTopology` buys at most 10
 punches per eligible link. Failed pairs leave the topology (rule 13a), so
 their punching stops too.
 
+**Walkthrough.** zb (the owner, the lower ZPR address) and zc each sit
+behind their own NAT; the relay observed them at `B:pb` and `C:pc`.
+
+1. The visa service sends both a `setTopology` with the zb-zc link:
+   `peer = C:pc` to zb, `peer = B:pb` to zc.
+2. zb dials `C:pc`. That opens NAT-B toward `C:pc`; NAT-C drops the packet.
+3. zc punches `B:pb`. That opens NAT-C toward `B:pb`. NAT-B lets the punch
+   through, since zb has already sent to `C:pc`, and zb counts and drops
+   it. If the punch arrives first, NAT-B drops it instead, which is
+   harmless.
+4. zb's attempt times out and it redials (rule 6). Its next first message
+   passes NAT-C. The return-address check, Noise, the CN check and Hello
+   run as for any link, and both ends report `up`.
+5. Echo keep-alives hold both NAT mappings open, and the visa service
+   routes over the link (rule 14).
+
 ## Security
 
 - **Sending.** A Zode punches only addresses the visa service gave it as
@@ -266,11 +282,12 @@ watch if field results disappoint.
 [zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
 
 **Acceptance beyond Linux is one manual real-NAT run** (operator,
-2026-12-07). It was run on 2026-12-08, through two symmetric NATs, the
-only kind available, and failed as v1 expects (see "Implementation
-status"). The direct-link pass rests on the netns test; a real
-endpoint-independent pass is
-[zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337).
+2026-12-07): a Windows or macOS Zode and a Linux Zode behind real NATs
+bring up their direct link. It is still open. The one run so far
+(2026-12-08) had two Linux Zodes behind two symmetric NATs, the only kind
+available, and failed as v1 expects (see "Implementation status"). Until
+the open run passes, the direct-link pass rests on the netns test.
+[zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337)
 [zl-zipline#333](https://github.com/org-zpr/zl-zipline/issues/333)
 
 **Left out of v1: capture and per-link state.** ZBOLT datagrams are not
@@ -289,7 +306,9 @@ has no per-link punching state; the counters are the view.
   NAT-PMP, PCP), and delaying the owner's first dial** if the Linux-NAT
   pitfall shows up in the field.
   [zl-zipline#339](https://github.com/org-zpr/zl-zipline/issues/339)
-- **A real-NAT pass on endpoint-independent NATs.**
+- **The real-NAT acceptance run:** a Windows or macOS Zode and a Linux
+  Zode behind endpoint-independent NATs bring up their direct link, and
+  the non-owner punched.
   [zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337)
 
 ## Implementation status

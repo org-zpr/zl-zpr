@@ -575,7 +575,12 @@ with <natB-public>:<port> as the answerer`.
 
 ### 6c. Windows VM (zc, the non-owner)
 
-As section 2, with zc's identity and address:
+Start the capture first: the punches stop when the link comes up or the
+window ends, so a capture started after zc joins can miss them all. On the
+libvirt host (or NAT A's LAN side):
+`sudo tcpdump -ni <bridge> -w zc-punch.pcap udp port 5000`.
+
+Then, as section 2, with zc's identity and address:
 
 ```powershell
 .\ph.exe zode -l all=INFO --initial-link relay@<relay-ip>:5000 `
@@ -613,7 +618,7 @@ directory zb was started in.
 | Check | How | Pass |
 |---|---|---|
 | link up at both ends | `ph-cli link show` on zb and zc | zb's row for zc: `topology us up`, address `<natA-public>:<port>`; zc's row for zb: `topology peer up`, address `<natB-public>:<port>` |
-| the non-owner punched | `ph-cli counters` on zc; a capture of UDP 5000 on the libvirt host's bridge (or NAT A's LAN side) | `ZBOLT Punches Sent` > 0, and unchanged when read again 30 s later. The counter counts punches queued, so the capture shows 2-byte datagrams from zc's port 5000 to `<natB-public>` leaving |
+| the non-owner punched | `ph-cli counters` on zc; the capture started in 6c | `ZBOLT Punches Sent` > 0, and unchanged when read again 30 s later. The counter counts punches queued, so the capture shows 2-byte datagrams from zc's port 5000 to `<natB-public>` leaving |
 | the owner did not | `ph-cli counters` on zb | `ZBOLT Punches Sent` 0. Record `ZBOLT Punches Received`: > 0 if a punch got through NAT B, 0 if NAT B dropped them all; either passes |
 | ping, direct | on zb: `ping -6 -c 3 fd5a:5052::4` first (it sets up the visas; replies not counted), then `ping -6 -c 5 fd5a:5052::4` | 5/5 |
 | bulk transfer, direct | `relay_in` on the relay; on zb `sudo ping -6 -n -c 2000 -s 1000 -i 0.005 -w 60 fd5a:5052::4`; `relay_in` again | at least 1900 answered; the relay's count rose by less than 200 |
