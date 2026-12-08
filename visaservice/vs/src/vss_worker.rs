@@ -1022,13 +1022,13 @@ pub(crate) async fn proposed_links(
             port: addr.port(),
         });
         let peer_lan = asm.lan_candidates.get(&link.zpr_addr);
-        // The peer's policy address on any of its links, as for this end above: the
-        // gate must decide the same from both ends.
-        let peer_any_policy_addr =
-            crate::connection_control::substrate_addr_from_topology(psnap, &link.zpr_addr);
+        // Cheap checks first: most links (relay links, pairs without a candidate) never
+        // need the gate's lookup of the peer's policy address, which walks its links.
         if !is_relay_link
-            && lan_fields_apply(own_policy_addr, own_addr, peer_any_policy_addr, peer_addr)
             && (own_lan.is_some() || peer_lan.is_some())
+            && lan_fields_apply(own_policy_addr, own_addr, peer_addr, || {
+                crate::connection_control::substrate_addr_from_topology(psnap, &link.zpr_addr)
+            })
         {
             link.lan_peer = peer_lan.map(|addr| SockAddr {
                 addr: addr.ip(),
@@ -1046,9 +1046,10 @@ pub(crate) async fn proposed_links(
 
 /// The same-public-IP gate of ZBOLT v1.1 (`docs/plans/2026-12-08-zbolt-v1.1.md`,
 /// "Design" section 2): true when a direct link may carry LAN fields. Neither end has a
-/// policy address on any of its links (`*_policy_addr`, from
-/// [crate::connection_control::substrate_addr_from_topology] for both ends, so the
-/// answer is the same from either end), and both ends' known addresses (`*_addr`, from
+/// policy address on any of its links (`own_policy_addr`, and `peer_policy_addr()`,
+/// both from [crate::connection_control::substrate_addr_from_topology], so the answer is
+/// the same from either end; the peer's is looked up last, only when the rest holds),
+/// and both ends' known addresses (`*_addr`, from
 /// [known_substrate_addr], which without a policy address is the relay's observation
 /// stored as the `SUBSTRATE_ADDR` claim, so the gate survives a visa-service restart)
 /// have the same IP after canonicalization: two Zodes seen behind one NAT. An
@@ -1056,16 +1057,17 @@ pub(crate) async fn proposed_links(
 fn lan_fields_apply(
     own_policy_addr: Option<SocketAddr>,
     own_addr: Option<SocketAddr>,
-    peer_policy_addr: Option<SocketAddr>,
     peer_addr: Option<SocketAddr>,
+    peer_policy_addr: impl FnOnce() -> Option<SocketAddr>,
 ) -> bool {
-    if own_policy_addr.is_some() || peer_policy_addr.is_some() {
+    if own_policy_addr.is_some() {
         return false;
     }
-    match (own_addr, peer_addr) {
+    let same_ip = match (own_addr, peer_addr) {
         (Some(own), Some(peer)) => own.ip().to_canonical() == peer.ip().to_canonical(),
         _ => false,
-    }
+    };
+    same_ip && peer_policy_addr().is_none()
 }
 
 /// The known substrate address of `node` (plan p37 rule 3): `policy_addr`, its
