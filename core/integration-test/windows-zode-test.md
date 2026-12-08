@@ -617,9 +617,12 @@ directory zb was started in.
 | the owner did not | `ph-cli counters` on zb | `ZBOLT Punches Sent` 0. Record `ZBOLT Punches Received`: > 0 if a punch got through NAT B, 0 if NAT B dropped them all; either passes |
 | ping, direct | on zb: `ping -6 -c 3 fd5a:5052::4` first (it sets up the visas; replies not counted), then `ping -6 -c 5 fd5a:5052::4` | 5/5 |
 | bulk transfer, direct | `relay_in` on the relay; on zb `sudo ping -6 -n -c 2000 -s 1000 -i 0.005 -w 60 fd5a:5052::4`; `relay_in` again | at least 1900 answered; the relay's count rose by less than 200 |
-| idle | 60 s with no traffic, then the first row and the bulk transfer again | still up at both ends, same results, and neither Zode's log has a new `reported Zode link states` line with zb-zc `Down` or `Failed` during the minute |
+| idle | 60 s with no traffic, then the first row and the bulk transfer again | still up at both ends, same results, and no new `reported Zode link states` entry `zc=Down` or `zc=Failed` in zb's log, nor `zb=Down` or `zb=Failed` in zc's, during the minute |
 
-A failure is recorded as faithfully as a pass, with where it stopped: no
+A pass shows that zc sent punches and that the link came up; it does not
+by itself show that the punches opened NAT A (a NAT that filters
+endpoint-independently admits zb's dial anyway). A failure is recorded as
+faithfully as a pass, with where it stopped: no
 proposal (`vs.log`), no punch sent (zc's counters and log), punches sent
 but no handshake (zb's dial attempts end `failed` in `zb.log`), or a
 failed handshake. Keep both Zodes' logs and `vs.log`.
@@ -675,7 +678,7 @@ service runs beside the relay).
 | Check | Result | Evidence |
 |---|---|---|
 | visa service proposes the direct link from the relay's observations | PASS | the link appeared in both Zodes' topology, at the addresses the relay observed |
-| the non-owner punches | PASS | Zode B: `ZBOLT Punches Sent` 17 per proposal (34 after two), `ZBOLT Punches Received` 0. A capture on Zode B: 17 two-byte datagrams from port 5000 to Zode A's relay-observed address, nothing received from that address |
+| the non-owner punches | PASS | Zode B: `ZBOLT Punches Sent` 17 per link-up attempt (34 after two), `ZBOLT Punches Received` 0. A capture on Zode B: 17 two-byte datagrams from port 5000 to Zode A's relay-observed address, nothing received from that address |
 | the owner dials, does not punch | PASS | Zode A: `ZBOLT Punches Sent` 0, `ZBOLT Punches Received` 0. A capture on Zode A: 9 datagrams (3 × 46 B, 6 × 15 B) from port 5000 to Zode B's relay-observed address, nothing received from it |
 | direct link up | FAIL, expected for this NAT pair | Zode A: `topology us failed`, last failure `the link-up window ended`, last attempt `closed before keying finished`. Zode B: `topology peer waiting`. Restarting Zode A gave a second proposal and the same result about 20 s later |
 | fallback over the relay | PASS | ping from Zode A to Zode B over ZPR: 5/5, through the relay |
