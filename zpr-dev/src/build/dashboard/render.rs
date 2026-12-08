@@ -164,8 +164,9 @@ fn unit_panel_rows(state: &DashboardState, width: u16) -> u16 {
 }
 
 /// The rows of the netns panel for `scripts` tiles: the tile rows (one if
-/// compact), the live lines if kept, and its borders; none if the netns
-/// tier is not selected.
+/// compact), the live lines if kept and the run is still going (rows are
+/// kept for them so the layout does not jump as scripts start and stop),
+/// and its borders; none if the netns tier is not selected.
 fn netns_panel_rows(plan: &LayoutPlan, state: &DashboardState, scripts: usize) -> u16 {
     if !state.selected().contains(&Phase::Netns) {
         return 0;
@@ -175,7 +176,7 @@ fn netns_panel_rows(plan: &LayoutPlan, state: &DashboardState, scripts: usize) -
     } else {
         scripts.div_ceil(TILES_PER_ROW).max(1)
     };
-    let live = if plan.live_lines {
+    let live = if plan.live_lines && state.done().is_none() {
         scripts.min(MAX_LIVE_LINES)
     } else {
         0
@@ -1336,6 +1337,15 @@ mod tests {
         // Character offsets: the box-drawing characters are three bytes.
         let between = titles[build..unit].chars().count();
         assert!(between >= usize::from(MIN_GAUGE_WIDTH), "{text}");
+    }
+
+    /// Once the run is done no row is kept for live lines, so the now
+    /// panel with the failed-step tails gets the room.
+    #[test]
+    fn no_live_rows_are_kept_after_done() {
+        let (s, now) = full_run(Stage::Done, true);
+        assert!(plan_layout(80, 28, &s).activity);
+        assert!(render(&s, now, 80, 28).contains("test t3899 ... ok"));
     }
 
     /// The verdict is in the top bar at every size, and the banner never
