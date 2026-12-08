@@ -704,8 +704,9 @@ otherwise kill the process with the terminal still in raw mode, so while
 the dashboard is up they only set a flag, read each frame as the same
 abort; once the terminal is restored they take their default action
 again. A hung-up terminal can leave the dashboard stuck in its input read,
-so if it has not ended the run two seconds after the signal, the signal
-takes its default action anyway. The terminal is
+so if it has not ended the run two seconds after the signal, a watchdog
+thread interrupts the process group as Ctrl-C does, without the restore
+and the replay. The terminal is
 restored on every exit path; while the dashboard is up, panic messages are
 held back and printed after the restore, so they are neither drawn over nor
 lost, and the panic is resumed. A worker that panics or ends without

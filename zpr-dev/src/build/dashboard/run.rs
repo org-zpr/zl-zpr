@@ -16,14 +16,14 @@
 //! over nor lost; the panic itself is resumed once the run's output is
 //! printed. SIGINT, SIGTERM and SIGHUP from outside ([`Interrupts`]) end
 //! the run the way Ctrl-C does, rather than killing this process with the
-//! terminal still in raw mode. A worker that panics (or otherwise drops its listener without
-//! `Done`) is shown as a failed run.
+//! terminal still in raw mode. A worker that panics (or otherwise drops its
+//! listener without `Done`) is shown as a failed run.
 
 use std::any::Any;
 use std::ffi::c_int;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, PanicHookInfo};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ impl Listener for DashboardListener {
 const SIGNALS: [c_int; 3] = [SIGINT, SIGTERM, SIGHUP];
 
 /// How long the dashboard has, after one of [`SIGNALS`], to end the run
-/// itself before the signal takes its default action anyway.
+/// itself before the [`Interrupts`] watchdog interrupts it.
 const GRACE: Duration = Duration::from_secs(2);
 
 /// What a key press, or a signal, asks the dashboard to do.
@@ -116,8 +116,9 @@ pub fn pump(rx: &Receiver<(Event, Instant)>, state: &mut DashboardState) -> bool
 /// build finishes).
 ///
 /// If the terminal cannot be taken over, the build runs plainly instead,
-/// after a warning. Ctrl-C (or one of [`SIGNALS`]) restores the terminal, prints the messages so
-/// far, and interrupts the run (see [`interrupt`]); it does not return.
+/// after a warning. Ctrl-C (or one of [`SIGNALS`]) restores the terminal,
+/// prints the messages so far, and interrupts the run (see [`interrupt`]);
+/// it does not return.
 pub fn run_with_dashboard<F>(
     header: Header,
     selected: Vec<Phase>,
@@ -243,11 +244,10 @@ fn interrupt() -> ! {
 /// A watchdog thread backs the UI loop up: a terminal that hung up can leave
 /// the UI stuck in crossterm's input read, never seeing the flag, so if the
 /// signals are still held [`GRACE`] after one arrived, the watchdog releases
-/// them and raises that signal again, which then ends the process.
+/// them and interrupts the run itself.
 struct Interrupts {
-    /// The number of the last signal that arrived while they are held; 0
-    /// for none (no signal is numbered 0).
-    pending: Arc<AtomicUsize>,
+    /// Set by any of the signals while they are held.
+    pending: Arc<AtomicBool>,
     /// Set once the signals are released to their default action.
     released: Arc<AtomicBool>,
 }
@@ -258,16 +258,11 @@ impl Interrupts {
     /// is meant to run once per run.
     fn register() -> std::io::Result<Interrupts> {
         let interrupts = Interrupts {
-            pending: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::new(AtomicBool::new(false)),
             released: Arc::new(AtomicBool::new(false)),
         };
         for signal in SIGNALS {
-            // Signal numbers are small and positive, so the cast is exact.
-            signal_hook::flag::register_usize(
-                signal,
-                Arc::clone(&interrupts.pending),
-                signal as usize,
-            )?;
+            signal_hook::flag::register(signal, Arc::clone(&interrupts.pending))?;
             signal_hook::flag::register_conditional_default(
                 signal,
                 Arc::clone(&interrupts.released),
@@ -281,7 +276,7 @@ impl Interrupts {
 
     /// `Action::Abort` once one of the signals has arrived, else `None`.
     fn action(&self) -> Action {
-        if self.pending.load(Ordering::SeqCst) != 0 {
+        if self.pending.load(Ordering::SeqCst) {
             Action::Abort
         } else {
             Action::None
@@ -291,18 +286,17 @@ impl Interrupts {
 
 /// The [`Interrupts`] watchdog: waits, a frame at a time, for a signal or
 /// the release. After a signal it gives the UI [`GRACE`] to end the run;
-/// if the signals are still held then, it releases them and raises the
-/// signal again, so its default action ends the process. It ends once the
-/// signals are released.
-fn watchdog(pending: &AtomicUsize, released: &AtomicBool) {
+/// if the signals are still held then, it releases them and ends the run
+/// as Ctrl-C does ([`interrupt`]), without the restore and the replay the
+/// stuck UI cannot do. It ends once the signals are released.
+fn watchdog(pending: &AtomicBool, released: &AtomicBool) {
     // ponytail: polls once a frame; signal-hook's blocking iterator would
     // avoid the wake-ups at the cost of its pipe and another feature.
     while !released.load(Ordering::SeqCst) {
-        let signal = pending.load(Ordering::SeqCst);
-        if signal != 0 {
+        if pending.load(Ordering::SeqCst) {
             std::thread::sleep(GRACE);
             if !released.swap(true, Ordering::SeqCst) {
-                let _ = signal_hook::low_level::raise(signal as c_int);
+                interrupt();
             }
             return;
         }
@@ -645,7 +639,7 @@ mod tests {
     fn a_held_signal_is_an_abort() {
         let interrupts = Interrupts::register().expect("signals register");
         for signal in SIGNALS {
-            interrupts.pending.store(0, Ordering::SeqCst);
+            interrupts.pending.store(false, Ordering::SeqCst);
             assert_eq!(interrupts.action(), Action::None);
             signal_hook::low_level::raise(signal).expect("signal raised");
             assert_eq!(interrupts.action(), Action::Abort, "signal {signal}");
@@ -653,11 +647,12 @@ mod tests {
     }
 
     /// A dashboard stuck in terminal I/O after a signal (a hung-up terminal
-    /// can keep crossterm's input read spinning) still ends: after
-    /// [`GRACE`] the signal takes its default action. Run in a child copy
-    /// of this test binary, since the signal kills the process.
+    /// can keep crossterm's input read spinning) still ends the run: after
+    /// [`GRACE`] the watchdog interrupts the process group as Ctrl-C does.
+    /// Run in a child copy of this test binary, in a process group of its
+    /// own, since the interrupt ends the whole group.
     #[test]
-    fn a_stuck_dashboard_still_dies_of_the_signal() {
+    fn a_stuck_dashboard_is_still_interrupted() {
         const CHILD: &str = "ZPR_DEV_TEST_STUCK_DASHBOARD";
         if std::env::var_os(CHILD).is_some() {
             let _interrupts = Interrupts::register().expect("signals register");
@@ -666,12 +661,14 @@ mod tests {
             std::thread::sleep(GRACE * 10);
             return;
         }
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
         let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
-                "build::dashboard::run::tests::a_stuck_dashboard_still_dies_of_the_signal",
+                "build::dashboard::run::tests::a_stuck_dashboard_is_still_interrupted",
             ])
             .env(CHILD, "1")
+            .process_group(0)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -688,8 +685,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(SIGHUP), "{status}");
+        assert_eq!(status.signal(), Some(SIGINT), "{status}");
     }
 
     /// While a capture is active a panic's message is held, not printed;
