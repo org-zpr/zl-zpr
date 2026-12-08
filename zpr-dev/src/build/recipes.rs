@@ -1,7 +1,7 @@
 //! The two build recipes of spec-003 — this repository and CoreDNS — and
 //! their staging lists, plus the step runner that runs a recipe step with
 //! the worktree as the working directory through the shared command runner
-//! (`logs/<repo>-<step>.log`, last 40 lines echoed on a non-zero exit).
+//! (`logs/<repo>-<step>.log`, reported to the build's listener).
 //! Actual compilation is exercised by the acceptance run; the unit tests
 //! cover the table's shape.
 
@@ -11,6 +11,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use super::command::{self, CommandSpec};
+use super::progress::{Listener, Phase};
 
 /// One command a recipe runs, with the worktree as its working directory.
 /// `name` labels the log file (`logs/<repo>-<name>.log`).
@@ -140,20 +141,27 @@ pub fn recipe_for(repo: &str) -> Option<&'static Recipe> {
 
 /// Runs one recipe step with `worktree` as the working directory, logging
 /// to `logs/<repo>-<step>.log` through the shared runner
-/// ([`command::run_logged`]): the log is written as output arrives, the last
-/// 40 lines are echoed on failure (unless `quiet`) and the error names the
-/// repository, the step and the log path.
-pub fn run_step(repo: &str, step: &Step, worktree: &Path, logs: &Path, quiet: bool) -> Result<()> {
+/// ([`command::run_logged`]): the log is written as output arrives, the
+/// step is reported to `listener` as part of the build phase, and the error
+/// names the repository, the step and the log path.
+pub fn run_step(
+    repo: &str,
+    step: &Step,
+    worktree: &Path,
+    logs: &Path,
+    listener: &dyn Listener,
+) -> Result<()> {
     let spec = CommandSpec {
         label: repo,
         name: step.name,
+        phase: Phase::Build,
         program: step.program,
         args: step.args.iter().map(OsString::from).collect(),
         env: &[],
         env_remove: &[],
         dir: worktree,
     };
-    command::run_logged(&spec, logs, quiet)
+    command::run_logged(&spec, logs, listener)
 }
 
 /// Copies one recipe's staged binaries from the worktree into `dist/` under

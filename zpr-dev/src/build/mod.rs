@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Serialize;
 
+use progress::{Event, Listener, Phase, PhaseOutcome};
+
 pub mod command;
+pub mod progress;
 pub mod recipes;
 // Not yet called: the timings recorder and the dashboard state consume it.
 // Remove this `allow` when the first of them lands.
@@ -326,6 +329,7 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
         TierGates::default()
     };
 
+    let plain = progress::PlainListener::new(ctx.quiet);
     let ok = execute_build(&BuildInputs {
         name: &name,
         reference: &args.reference,
@@ -333,7 +337,7 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
         build_dir: &build_dir,
         recipes: recipes::RECIPES,
         keep: args.keep,
-        quiet: ctx.quiet,
+        listener: &plain,
         no_tarball: args.no_tarball,
         selection: &selection,
         netns_runner: gates.netns_runner,
@@ -344,14 +348,6 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
         jobs: args.jobs,
         notes: &args.note,
     })?;
-    if !ctx.quiet {
-        println!("dist: {}", build_dir.join("dist").display());
-        // A tier that did not run is stated, never silently absent — a green
-        // silence must not overstate coverage (spec-003).
-        if selection.is_empty() {
-            println!("tests: none run (--test none)");
-        }
-    }
     Ok(if ok {
         std::process::ExitCode::SUCCESS
     } else {
@@ -769,7 +765,9 @@ struct BuildInputs<'a> {
     build_dir: &'a Path,
     recipes: &'a [recipes::Recipe],
     keep: bool,
-    quiet: bool,
+    /// Where the run's progress goes: phases, steps, output lines and the
+    /// messages a person reads (the plain output in a normal run).
+    listener: &'a dyn Listener,
     no_tarball: bool,
     /// Which test tiers to run after a successful build (task B4).
     selection: &'a tiers::Selection,
@@ -863,12 +861,12 @@ impl RecipeClaims {
 /// need the failed one's output; a half-built set must not look built);
 /// builds already in flight run to completion so their logs are whole.
 /// Returns the first failure in table order, `None` when every recipe built
-/// and staged.
+/// and staged. Progress goes to `listener`.
 fn run_recipes(
     worktrees: &[(&recipes::Recipe, PathBuf)],
     dist: &Path,
     logs: &Path,
-    quiet: bool,
+    listener: &dyn Listener,
     jobs: usize,
 ) -> Option<String> {
     use std::sync::Mutex;
@@ -884,18 +882,16 @@ fn run_recipes(
                 // another worker recorded a failure (PR #44 Codex P2).
                 while let Some(index) = claims.claim() {
                     let (recipe, worktree) = &worktrees[index];
-                    if !quiet {
-                        println!("building {}...", recipe.repo);
-                    }
+                    listener.say(format!("building {}...", recipe.repo));
                     let result = recipe
                         .steps
                         .iter()
                         .try_for_each(|step| {
-                            recipes::run_step(recipe.repo, step, worktree, logs, quiet)
+                            recipes::run_step(recipe.repo, step, worktree, logs, listener)
                         })
                         .and_then(|()| recipes::stage_into(recipe, worktree, dist));
                     if let Err(error) = result {
-                        eprintln!("error: {error:#}");
+                        listener.error(&error);
                         claims.stop();
                         failures
                             .lock()
@@ -927,7 +923,35 @@ fn run_recipes(
 /// - worktrees are pruned on success (unless `keep`) and left in place on a
 ///   build or tier failure, because they are what a person debugs with.
 ///   `dist/` always survives.
+///
+/// A run that returns `Ok` closes with where `dist/` is and, under
+/// `--test none`, that no tests ran. Whatever the outcome, the last event
+/// sent to `inputs.listener` is `Done`, `ok` only on `Ok(true)`.
 fn execute_build(inputs: &BuildInputs) -> Result<bool> {
+    let listener = inputs.listener;
+    let result = build_and_test(inputs);
+    if result.is_ok() {
+        listener.say(format!("dist: {}", inputs.build_dir.join("dist").display()));
+        // A tier that did not run is stated, never silently absent — a green
+        // silence must not overstate coverage (spec-003).
+        if inputs.selection.is_empty() {
+            listener.say("tests: none run (--test none)");
+        }
+    }
+    listener.event(Event::Done {
+        ok: matches!(result, Ok(true)),
+    });
+    result
+}
+
+/// The body of [`execute_build`], everything but the closing `Done` event.
+/// Reports each phase to `inputs.listener`: `PhaseStarted`/`PhaseFinished`
+/// around the recipe builds and around each tier that runs; a tier skipped
+/// by its probe, or refused, gets only `PhaseFinished(.., Skipped(reason))`
+/// with the reason the report records; a tier not reached because the
+/// build failed gets nothing.
+fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
+    let listener = inputs.listener;
     let dist = inputs.build_dir.join("dist");
     let logs = inputs.build_dir.join("logs");
     let src = inputs.build_dir.join("src");
@@ -946,15 +970,20 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
                 tier_results.insert(tier.to_string(), Tier::skipped(&reason));
             }
         }
-        write_report(inputs, &dist, Vec::new(), tier_results, false, None)?;
-        if !inputs.quiet {
-            for line in tier_failure_lines(&refused, &inputs.refused) {
-                println!("{line}");
+        for tier in tiers::known() {
+            if let (Some(phase), Some(result)) = (Phase::of_tier(tier), tier_results.get(*tier)) {
+                let reason = result.reason.clone().unwrap_or_default();
+                listener.event(Event::PhaseFinished(phase, PhaseOutcome::Skipped(reason)));
             }
+        }
+        write_report(inputs, &dist, Vec::new(), tier_results, false, None)?;
+        for line in tier_failure_lines(&refused, &inputs.refused) {
+            listener.say(line);
         }
         return Ok(false);
     }
     std::fs::create_dir_all(&src)?;
+    listener.event(Event::PhaseStarted(Phase::Build));
 
     // -- worktrees: one per resolved repository that has a recipe ------------
     // (sources come from `git worktree add --detach`; the live checkouts are
@@ -969,13 +998,14 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
             .iter()
             .find(|recipe| recipe.repo == entry.repo)
         else {
-            if !inputs.quiet {
-                println!("{}: no build recipe, skipped", entry.repo);
-            }
+            listener.say(format!("{}: no build recipe, skipped", entry.repo));
             continue;
         };
         let dest = src.join(&entry.repo);
-        crate::git::worktree_add(&entry.source, &dest, &entry.sha)?;
+        if let Err(error) = crate::git::worktree_add(&entry.source, &dest, &entry.sha) {
+            listener.event(Event::PhaseFinished(Phase::Build, PhaseOutcome::Failed));
+            return Err(error);
+        }
         worktrees.push((recipe, dest));
         sources.push(&entry.source);
     }
@@ -988,7 +1018,7 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     // file names into dist/ — with claims made in table order, the same
     // pattern the netns tier uses.
     let mut failure: Option<String> =
-        run_recipes(&worktrees, &dist, &logs, inputs.quiet, REPO_BUILD_JOBS);
+        run_recipes(&worktrees, &dist, &logs, listener, REPO_BUILD_JOBS);
 
     // -- verify dist/ (task B3 step 4) ---------------------------------------
     // Against the **whole distribution** the recipe table stages — never the
@@ -1004,10 +1034,14 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
             .flat_map(|recipe| recipe.staged.iter().map(|staged| staged.name))
             .collect();
         if let Err(error) = verify_dist(&dist, &expected) {
-            eprintln!("error: {error:#}");
+            listener.error(&error);
             failure = Some(error.to_string());
         }
     }
+    listener.event(Event::PhaseFinished(
+        Phase::Build,
+        PhaseOutcome::of(failure.is_none()),
+    ));
 
     // -- the test tiers (tasks B4-B5), against the worktrees and dist/ --------
     // Only after a fully verified build: a tier run against a half-built set
@@ -1023,14 +1057,17 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     // becomes the generated coverage note in the build report.
     let mut netns_container_note: Option<String> = None;
     if failure.is_none() && inputs.selection.contains("unit") {
-        if !inputs.quiet {
-            println!("unit tier:");
-        }
+        listener.event(Event::PhaseStarted(Phase::Unit));
+        listener.say("unit tier:");
         let plans = tiers::unit_plan(inputs.recipes, &worktrees);
-        let outcome = tiers::run_unit(&plans, &logs, inputs.quiet);
+        let outcome = tiers::run_unit(&plans, &logs, listener);
         if !outcome.passed {
             failed_tiers.push("unit");
         }
+        listener.event(Event::PhaseFinished(
+            Phase::Unit,
+            PhaseOutcome::of(outcome.passed),
+        ));
         tier_results.insert("unit".to_string(), Tier::from_outcome(&outcome));
     }
 
@@ -1053,17 +1090,18 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
         };
         match runner {
             Err(reason) => {
-                if !inputs.quiet {
-                    println!("netns tier: skipped ({reason})");
-                }
+                listener.say(format!("netns tier: skipped ({reason})"));
+                listener.event(Event::PhaseFinished(
+                    Phase::Netns,
+                    PhaseOutcome::Skipped(reason.clone()),
+                ));
                 tier_results.insert("netns".to_string(), Tier::skipped(&reason));
             }
             Ok(runner) => {
-                if !inputs.quiet {
-                    // The container header names the fallback and quotes
-                    // the host route's real failure (zipline#93 step 5).
-                    println!("{}", tiers::netns_tier_header(runner));
-                }
+                listener.event(Event::PhaseStarted(Phase::Netns));
+                // The container header names the fallback and quotes the
+                // host route's real failure (zipline#93 step 5).
+                listener.say(tiers::netns_tier_header(runner));
                 // The probe passed, so valkey was found; the fallback name
                 // only defends against an inconsistent caller.
                 let valkey = inputs
@@ -1084,7 +1122,8 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
                     inputs.jobs,
                 ) {
                     Err(error) => {
-                        eprintln!("error: {error:#}");
+                        listener.error(&error);
+                        listener.event(Event::PhaseFinished(Phase::Netns, PhaseOutcome::Failed));
                         failed_tiers.push("netns");
                         tier_results.insert(
                             "netns".to_string(),
@@ -1097,10 +1136,14 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
                         );
                     }
                     Ok(plan) => {
-                        let outcome = tiers::run_netns(&plan, &logs, inputs.quiet);
+                        let outcome = tiers::run_netns(&plan, &logs, listener);
                         if !outcome.passed {
                             failed_tiers.push("netns");
                         }
+                        listener.event(Event::PhaseFinished(
+                            Phase::Netns,
+                            PhaseOutcome::of(outcome.passed),
+                        ));
                         // The coverage note exists iff the container route
                         // actually ran, quoting the real host gap
                         // (zipline#93, contract 2).
@@ -1127,20 +1170,25 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     if failure.is_none() && inputs.selection.contains("docker") {
         match &inputs.docker_skip {
             Some(reason) => {
-                if !inputs.quiet {
-                    println!("docker tier: skipped ({reason})");
-                }
+                listener.say(format!("docker tier: skipped ({reason})"));
+                listener.event(Event::PhaseFinished(
+                    Phase::Docker,
+                    PhaseOutcome::Skipped(reason.clone()),
+                ));
                 tier_results.insert("docker".to_string(), Tier::skipped(reason));
             }
             None => {
-                if !inputs.quiet {
-                    println!("docker tier:");
-                }
+                listener.event(Event::PhaseStarted(Phase::Docker));
+                listener.say("docker tier:");
                 let plan = tiers::docker_plan(&src.join(MONOREPO).join("demo"), &dist);
-                let outcome = tiers::run_docker(&plan, &logs, inputs.quiet);
+                let outcome = tiers::run_docker(&plan, &logs, listener);
                 if !outcome.passed {
                     failed_tiers.push("docker");
                 }
+                listener.event(Event::PhaseFinished(
+                    Phase::Docker,
+                    PhaseOutcome::of(outcome.passed),
+                ));
                 tier_results.insert("docker".to_string(), Tier::from_outcome(&outcome));
             }
         }
@@ -1152,7 +1200,7 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     // failure skips the check: dist/ is already known incomplete.
     if failure.is_none() {
         if let Err(error) = tiers::dist_ph_is_clean(&dist) {
-            eprintln!("error: {error:#}");
+            listener.error(&error);
             failure = Some(error.to_string());
         }
     }
@@ -1169,10 +1217,8 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
 
     if let Some(failure) = failure {
         // Worktrees stay for debugging; dist/ (with the report) survives.
-        if !inputs.quiet {
-            println!("build failed: {failure}");
-            println!("worktrees left in {} for debugging", src.display());
-        }
+        listener.say(format!("build failed: {failure}"));
+        listener.say(format!("worktrees left in {} for debugging", src.display()));
         return Ok(false);
     }
     if !failed_tiers.is_empty() {
@@ -1181,25 +1227,21 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
         // debugs with. No tarball: a build that failed its tests must not
         // look shippable, though dist/ (with the report recording the
         // failure) survives.
-        if !inputs.quiet {
-            for line in tier_failure_lines(&failed_tiers, &report.resolved.tiers) {
-                println!("{line}");
-            }
-            println!("worktrees left in {} for debugging", src.display());
+        for line in tier_failure_lines(&failed_tiers, &report.resolved.tiers) {
+            listener.say(line);
         }
+        listener.say(format!("worktrees left in {} for debugging", src.display()));
         return Ok(false);
     }
 
     // -- tarball (task B3 step 6) --------------------------------------------
     if !inputs.no_tarball {
-        write_tarball(&dist, inputs.name, inputs.quiet)?;
+        write_tarball(&dist, inputs.name, listener)?;
     }
 
     // -- prune worktrees on success unless --keep (task B3 step 7) -----------
     if inputs.keep {
-        if !inputs.quiet {
-            println!("worktrees kept in {} (--keep)", src.display());
-        }
+        listener.say(format!("worktrees kept in {} (--keep)", src.display()));
     } else {
         for ((_, dest), source) in worktrees.iter().zip(&sources) {
             crate::git::worktree_remove(source, dest)?;
@@ -1214,8 +1256,8 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
 /// Writes the build report to `dist/zpr-build-report.yaml` and returns it:
 /// the resolution, the host stamps, `binaries`, the tier results and the
 /// coverage they leave out (zipline#87) — a green report must never leave
-/// the tiers it skipped to inference. Unless quiet, prints the report's path
-/// and its notes, so the run's summary and the file it wrote never disagree
+/// the tiers it skipped to inference. Sends the report's path and its notes
+/// as messages, so the run's summary and the file it wrote never disagree
 /// about coverage.
 fn write_report(
     inputs: &BuildInputs,
@@ -1242,11 +1284,11 @@ fn write_report(
     let report_file = dist.join(REPORT_FILE);
     std::fs::write(&report_file, report_yaml(&report)?)
         .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", report_file.display()))?;
-    if !inputs.quiet {
-        println!("build report: {}", report_file.display());
-        for note in &report.resolved.notes {
-            println!("note: {note}");
-        }
+    inputs
+        .listener
+        .say(format!("build report: {}", report_file.display()));
+    for note in &report.resolved.notes {
+        inputs.listener.say(format!("note: {note}"));
     }
     Ok(report)
 }
@@ -1343,7 +1385,7 @@ fn host_stamps() -> BTreeMap<String, String> {
 /// `dist/` except the tarball itself (the build report is deliberately
 /// inside). Shells out to `tar`, consistent with how git is invoked (no
 /// archive crate; see the dependency notes in `Cargo.toml`).
-fn write_tarball(dist: &Path, name: &str, quiet: bool) -> Result<()> {
+fn write_tarball(dist: &Path, name: &str, listener: &dyn Listener) -> Result<()> {
     let arch = std::env::consts::ARCH;
     let tarball = format!("zpr-build-{name}-linux-{arch}.tar.gz");
     let mut entries: Vec<String> = Vec::new();
@@ -1368,9 +1410,7 @@ fn write_tarball(dist: &Path, name: &str, quiet: bool) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    if !quiet {
-        println!("tarball: {}", dist.join(&tarball).display());
-    }
+    listener.say(format!("tarball: {}", dist.join(&tarball).display()));
     Ok(())
 }
 
@@ -1407,6 +1447,7 @@ fn utc_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use progress::{PlainListener, Recorder};
 
     // -- build name derivation (zipline#115) -----------------------------------
 
@@ -1742,7 +1783,7 @@ mod tests {
         std::fs::create_dir_all(&wt_a).unwrap();
         std::fs::create_dir_all(&wt_b).unwrap();
         let worktrees: Vec<(&recipes::Recipe, PathBuf)> = vec![(&a, wt_a), (&b, wt_b)];
-        let failure = run_recipes(&worktrees, &dist, &logs, true, 2);
+        let failure = run_recipes(&worktrees, &dist, &logs, &PlainListener::new(true), 2);
         assert_eq!(failure, None, "two-wide, both scripts meet and pass");
     }
 
@@ -1829,7 +1870,7 @@ mod tests {
             std::fs::create_dir_all(wt).unwrap();
         }
         let worktrees: Vec<(&recipes::Recipe, PathBuf)> = vec![(&a, wt_a), (&b, wt_b), (&c, wt_c)];
-        let failure = run_recipes(&worktrees, &dist, &logs, true, 2);
+        let failure = run_recipes(&worktrees, &dist, &logs, &PlainListener::new(true), 2);
         assert!(
             failure
                 .expect("repo-a's failure is returned")
@@ -1862,7 +1903,7 @@ mod tests {
         std::fs::create_dir_all(&wt_a).unwrap();
         std::fs::create_dir_all(&wt_b).unwrap();
         let worktrees: Vec<(&recipes::Recipe, PathBuf)> = vec![(&a, wt_a), (&b, wt_b)];
-        let failure = run_recipes(&worktrees, &dist, &logs, true, 1);
+        let failure = run_recipes(&worktrees, &dist, &logs, &PlainListener::new(true), 1);
         assert!(failure.is_some(), "the first recipe's failure is returned");
         assert!(
             !marker.exists(),
@@ -1922,6 +1963,12 @@ mod tests {
         serde_yaml_ng::from_str(text).unwrap()
     }
 
+    /// The listener the fixture inputs report to: the plain output under
+    /// `--quiet`, as the tests ran before progress became events. A test
+    /// that asserts on events swaps in a [`Recorder`].
+    static QUIET: std::sync::LazyLock<PlainListener> =
+        std::sync::LazyLock::new(|| PlainListener::new(true));
+
     /// Builds the standard inputs for `execute_build` over the one-repo
     /// fixture workspace. The selection is `--test none` unless a test
     /// passes another: the tier path has its own tests below.
@@ -1940,7 +1987,7 @@ mod tests {
             build_dir,
             recipes,
             keep,
-            quiet: true,
+            listener: &*QUIET,
             no_tarball,
             selection,
             netns_runner: None,
@@ -2341,6 +2388,137 @@ mod tests {
         assert!(text.contains("docker:"), "{text}");
         assert!(text.contains("status: skipped"), "{text}");
         assert!(text.contains("reason: docker not found"), "{text}");
+    }
+
+    /// The phase events a recorder saw: `PhaseStarted`/`PhaseFinished` and
+    /// `Done`, in order, without the step, line and message events.
+    fn phase_events(recorder: &Recorder) -> Vec<Event> {
+        recorder
+            .events()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::PhaseStarted(_) | Event::PhaseFinished(..) | Event::Done { .. }
+                )
+            })
+            .collect()
+    }
+
+    /// A unit-only run reports the build phase and the unit phase, each
+    /// started and passed, and `Done { ok: true }` as the very last event.
+    #[test]
+    fn execute_build_emits_phase_events_for_a_unit_only_run() {
+        let (_tmp, workspace, _sha) = workspace_with_repo_and_makefile("test:\n\t@echo ok\n");
+        let resolved = fixture_resolved(&workspace);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("t");
+        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
+
+        let recipes = vec![ok_recipe()];
+        let selection = tiers::Selection::parse(Some("unit")).unwrap();
+        let recorder = Recorder::default();
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.listener = &recorder;
+        assert!(execute_build(&in_).unwrap());
+
+        assert_eq!(
+            phase_events(&recorder),
+            [
+                Event::PhaseStarted(Phase::Build),
+                Event::PhaseFinished(Phase::Build, PhaseOutcome::Passed),
+                Event::PhaseStarted(Phase::Unit),
+                Event::PhaseFinished(Phase::Unit, PhaseOutcome::Passed),
+                Event::Done { ok: true },
+            ]
+        );
+        assert_eq!(recorder.events().last(), Some(&Event::Done { ok: true }));
+    }
+
+    /// A tier its probe skipped is reported only as finished `Skipped`, with
+    /// the reason the build report records, and never as started.
+    #[test]
+    fn execute_build_emits_skipped_for_a_probe_skipped_tier() {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let resolved = fixture_resolved(&workspace);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("t");
+        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
+
+        let recipes = vec![ok_recipe()];
+        let selection = tiers::Selection::parse(Some("netns")).unwrap();
+        let recorder = Recorder::default();
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.netns_runner = Some(Err("no route to run netns".to_string()));
+        in_.listener = &recorder;
+        assert!(execute_build(&in_).unwrap());
+
+        let text =
+            std::fs::read_to_string(build_dir.join("dist").join("zpr-build-report.yaml")).unwrap();
+        let reason = report(&text)["resolved"]["tiers"]["netns"]["reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let events = phase_events(&recorder);
+        assert!(
+            events.contains(&Event::PhaseFinished(
+                Phase::Netns,
+                PhaseOutcome::Skipped(reason)
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events.contains(&Event::PhaseStarted(Phase::Netns)),
+            "{events:?}"
+        );
+    }
+
+    /// A worktree that cannot be created ends the build phase `Failed`
+    /// before the run's error, so no listener is left with a running phase.
+    #[test]
+    fn execute_build_finishes_the_build_phase_when_a_worktree_fails() {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let mut resolved = fixture_resolved(&workspace);
+        resolved[0].sha = "0".repeat(40);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("t");
+        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
+
+        let recipes = vec![ok_recipe()];
+        let selection = no_tiers();
+        let recorder = Recorder::default();
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.listener = &recorder;
+        assert!(execute_build(&in_).is_err());
+        assert_eq!(
+            phase_events(&recorder),
+            [
+                Event::PhaseStarted(Phase::Build),
+                Event::PhaseFinished(Phase::Build, PhaseOutcome::Failed),
+                Event::Done { ok: false },
+            ]
+        );
+    }
+
+    /// A run that fails with an error still ends with `Done { ok: false }`.
+    #[test]
+    fn execute_build_ends_with_done_even_on_an_error() {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let resolved = fixture_resolved(&workspace);
+        let tmp = tempfile::tempdir().unwrap();
+        // No prepared build directory, and a file where `src/` must go: the
+        // run cannot even create its worktree directory.
+        let build_dir = tmp.path().join("t");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("src"), "").unwrap();
+
+        let recipes = vec![ok_recipe()];
+        let selection = no_tiers();
+        let recorder = Recorder::default();
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.listener = &recorder;
+        assert!(execute_build(&in_).is_err());
+        assert_eq!(recorder.events().last(), Some(&Event::Done { ok: false }));
     }
 
     /// An explicitly requested tier whose probe fails is refused before
