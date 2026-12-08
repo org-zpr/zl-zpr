@@ -494,8 +494,9 @@ kind, `docs/ZBOLT.md`): a datagram from one local port must leave with the
 same external address and port whatever its destination, because the peer
 is told the address and port the relay saw. Check each NAT before the
 run, from the Zode's machine: send a STUN binding request from one local
-port to two STUN servers at different IP addresses (for example
-`stunclient --localport <port> <server>` twice, with the same `<port>`).
+port to two STUN servers at different IP addresses, over IPv4 from UDP
+5000, the port the Zode will use, before `ph` starts (for example
+`stunclient --localport 5000 <server>` once per server).
 The mapped address and port must be the same in both answers; that is
 evidence of endpoint-independent mapping, not proof. A NAT that maps a different port per
 destination (address-dependent, "symmetric") is expected to fail this
@@ -559,6 +560,12 @@ Both samples around a transfer must be numbers, and the second no smaller
 than the first (a smaller one means the relay restarted: redo the check).
 
 ### 6b. Linux Zode (zb, the owner)
+
+Start zb only after zc is up with its firewall rules (6c): the link is
+proposed as soon as both have joined, and zc must be able to take the
+topology then. If zc misses the proposal, zb's window runs out and the
+pair is not proposed again until a Zode rejoins: restart both and
+start over.
 
 On the default wildcard bind, so it reports no substrate address:
 
