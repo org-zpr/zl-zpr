@@ -109,6 +109,16 @@ concurrent runs never share one, and is removed however the build ends.
   `logs/` and `src/` live inside it.
 - An existing build directory is refused. `--force` removes it first, and
   prunes stale worktree registrations in both source repositories.
+- The **timing history** is `<repository root>/.zpr-build/timings.yaml`
+  (whatever `--build-dir` says). Every real build (not `--dry-run`, not
+  `--clean`) rewrites it after the run with how long each passed phase and
+  passed step took, how many unit-test results the unit tier reported and
+  how many crates the build compiled; failed and skipped work keeps the
+  previous run's value. It is local machine state for estimating the next
+  run's remaining time, not part of the report. Of two builds of one
+  checkout, the one that finishes last writes the file. Reading it never fails a
+  build: a missing, unreadable or malformed file is no history, and a file
+  that cannot be written is a `warning:` on stderr, not a failure.
 
 ---
 
@@ -215,7 +225,8 @@ risk.
   dependency, no `Cargo.lock` edit.
 - Per-step output goes to `<build dir>/logs/`, one file per step, written as
   it arrives, with stdout and stderr interleaved in arrival order; the last 40
-  lines are echoed on failure.
+  lines are echoed on failure. A step whose program cannot be started has no
+  log, and fails with only its error.
 - Worktrees are removed after a successful run unless `--keep` is given.
   Deliberately retained worktrees remain until something — `--force`,
   `--clean`, or a person — removes them.
@@ -329,7 +340,8 @@ REF                 commit of this repository to build: tag, branch, short or
 `--clean` is a mode, not a modifier: it conflicts with `REF`, `--test`,
 `--keep`, `--no-tarball`, `--jobs`, `--note` and `--force` (usage error,
 exit 2). `--build-dir` stays allowed — it scopes the clean to that directory;
-without it the whole `<repository root>/.zpr-build` tree goes. After removing
+without it the whole `<repository root>/.zpr-build` tree goes, and with it
+the timing history (§2.3). After removing
 the directory, `git worktree prune` runs in this repository and in the
 CoreDNS checkout, which is what catches registrations whose directories a
 person already deleted. `--clean` resolves no refs, reads no `coredns.ref`
