@@ -91,6 +91,7 @@ Read these before making the change, not after.
 | Changing packet formats, links, forwarding, or compression | `docs/ZDP.md` |
 | Changing Zode links: who dials, acceptance, link lifecycle, link-state reports, forwarding (traffic over Zode links), or how the relay hosts the visa service | `docs/ZODE_LINKS.md`, `docs/ZDP.md`, `docs/ROUTING.md` |
 | Working on ZBOLT (NAT traversal for Zode links: punching, the ZBOLT wire format, the reserved ZPI) | `docs/ZBOLT.md`, `docs/ZODE_LINKS.md`, `docs/ZDP.md`, `docs/SECURITY_MODEL.md` |
+| Working on ZBOLT v1.1 (direct links between Zodes behind the same NAT: LAN candidates, `Probe`/`ProbeReply`, the probe budgets, `Link.lanPeer`/`zboltKey`) | `docs/plans/2026-12-08-zbolt-v1.1.md` (in flight; V1 targets `main`, the rest `feature/zbolt-v1.1`), `docs/ZBOLT.md`, `docs/SECURITY_MODEL.md` |
 | Changing routing, topology, or address assignment | `docs/ROUTING.md`, `docs/SYSTEM_OVERVIEW.md`, `docs/ZDP.md` |
 | Changing DNS resolution, the CoreDNS `zpr` plugin, machine hostnames, or a demo's `Corefile` | `docs/DNS.md` |
 | Changing anything cryptographic, or touching the enforcement path | `docs/SECURITY_MODEL.md` |
