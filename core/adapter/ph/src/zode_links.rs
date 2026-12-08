@@ -885,7 +885,9 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
                 None => true,
             };
             // A new or different key starts a new LAN path: nothing is
-            // verified under it yet.
+            // verified under it yet. The triggered check stays with the
+            // owner window it was used in (A2: once per window, whatever
+            // the key).
             let key_changed = link.zbolt_key.as_ref().is_some_and(|key| {
                 inner
                     .lan
@@ -896,7 +898,7 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
                 let lan = LanPath {
                     key: key.clone(),
                     verified: None,
-                    triggered: None,
+                    triggered: inner.lan.get(cn).and_then(|lan| lan.triggered),
                 };
                 inner.lan.insert(cn.clone(), lan);
             }
@@ -3109,6 +3111,43 @@ pub(crate) mod tests {
                     connection_addrs(&a).contains(&lan_b),
                     "{:?}",
                     connection_addrs(&a)
+                );
+            })
+            .await
+    }
+
+    /// A2: the triggered check is once per owner window, not per pair key:
+    /// a key change inside the window starts its own run (L2) but no second
+    /// triggered one.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_key_change_keeps_the_window_s_triggered_check() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7452");
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    6,
+                    "run and triggered run"
+                );
+
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 2)]);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan_b), 3, "the new key's run");
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(
+                    matches!(record_of(&a, "b").state, RecordState::Dialing { .. }),
+                    "still the same window"
+                );
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    0,
+                    "no second triggered run"
                 );
             })
             .await
