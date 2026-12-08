@@ -91,6 +91,11 @@ enum Command {
         /// a failed run left in it, instead of refusing to build
         #[arg(long)]
         force: bool,
+
+        /// Show the run as a live full-screen dashboard; plain output when
+        /// stdout is not a terminal
+        #[arg(long, conflicts_with = "clean")]
+        exciting: bool,
     },
 }
 
@@ -103,9 +108,32 @@ pub struct Ctx {
     pub quiet: bool,
 }
 
+/// Parses `args` like `Cli::try_parse_from`, and also refuses `build
+/// --exciting` with the global `--quiet` or `--dry-run`: clap checks a
+/// conflict with a global flag only when the flag comes after the
+/// subcommand, so this one check covers both positions. The error is a
+/// clap usage error, which exits 2.
+fn parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = Cli::try_parse_from(args)?;
+    let Command::Build { exciting, .. } = &cli.command;
+    for (set, flag) in [(cli.quiet, "--quiet"), (cli.dry_run, "--dry-run")] {
+        if *exciting && set {
+            return Err(<Cli as clap::CommandFactory>::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("the argument '--exciting' cannot be used with '{flag}'"),
+            ));
+        }
+    }
+    Ok(cli)
+}
+
 /// Parses arguments, builds the [`Ctx`], and dispatches to the command.
 fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
+    let cli = parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
     let ctx = Ctx {
         dry_run: cli.dry_run,
         verbose: cli.verbose,
@@ -124,6 +152,7 @@ fn run() -> Result<ExitCode> {
             note,
             clean,
             force,
+            exciting,
         } => build::run(
             &ctx,
             &build::BuildArgs {
@@ -137,6 +166,7 @@ fn run() -> Result<ExitCode> {
                 note: note.clone(),
                 clean: *clean,
                 force: *force,
+                exciting: *exciting,
             },
         ),
     }
@@ -197,5 +227,34 @@ mod tests {
     #[test]
     fn build_rejects_the_retired_prompt_for_sudo_flag() {
         assert!(Cli::try_parse_from(["zpr-dev", "build", "--prompt-for-sudo"]).is_err());
+    }
+
+    /// `build --exciting` parses to the flag, and is off by default.
+    #[test]
+    fn build_exciting_parses() {
+        let cli = Cli::try_parse_from(["zpr-dev", "build", "--exciting"])
+            .expect("build --exciting parses");
+        let Command::Build { exciting, .. } = cli.command;
+        assert!(exciting);
+        let cli = Cli::try_parse_from(["zpr-dev", "build"]).expect("build parses");
+        let Command::Build { exciting, .. } = cli.command;
+        assert!(!exciting);
+    }
+
+    /// `--exciting` conflicts with `--clean`, `--quiet` and `--dry-run`,
+    /// whichever side of `build` the global flags are given on: each is a
+    /// usage error, which clap exits with 2.
+    #[test]
+    fn exciting_conflicts_with_clean_quiet_and_dry_run() {
+        for args in [
+            &["zpr-dev", "build", "--exciting", "--clean"][..],
+            &["zpr-dev", "build", "--exciting", "--quiet"],
+            &["zpr-dev", "--quiet", "build", "--exciting"],
+            &["zpr-dev", "build", "--exciting", "--dry-run"],
+            &["zpr-dev", "--dry-run", "build", "--exciting"],
+        ] {
+            let error = parse_from(args).expect_err(&args.join(" "));
+            assert_eq!(error.exit_code(), 2, "{}", args.join(" "));
+        }
     }
 }

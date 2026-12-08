@@ -1,14 +1,17 @@
 //! The two build recipes of spec-003 — this repository and CoreDNS — and
-//! their staging lists, plus the step runner that shells out with the worktree
-//! as the working directory, tees output to `logs/<repo>-<step>.log`, and
-//! echoes the last 40 lines on a non-zero exit. Actual compilation is
-//! exercised by the acceptance run; the unit tests cover the table's shape.
+//! their staging lists, plus the step runner that runs a recipe step with
+//! the worktree as the working directory through the shared command runner
+//! (`logs/<repo>-<step>.log`, reported to the build's listener).
+//! Actual compilation is exercised by the acceptance run; the unit tests
+//! cover the table's shape.
 
-use std::io::Write as _;
+use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
+
+use super::command::{self, CommandSpec};
+use super::progress::{Listener, Phase};
 
 /// One command a recipe runs, with the worktree as its working directory.
 /// `name` labels the log file (`logs/<repo>-<name>.log`).
@@ -136,77 +139,29 @@ pub fn recipe_for(repo: &str) -> Option<&'static Recipe> {
     RECIPES.iter().find(|recipe| recipe.repo == repo)
 }
 
-/// Runs one step with `worktree` as the working directory, writing combined
-/// stdout+stderr to `logs/<repo>-<step>.log`. On a non-zero exit the last 40
-/// lines of that log are echoed (unless `quiet`) and the error names the
-/// repository, the step and the log path, so the failure is diagnosable from
-/// the report alone.
-pub fn run_step(repo: &str, step: &Step, worktree: &Path, logs: &Path, quiet: bool) -> Result<()> {
-    run_command(
-        repo,
-        step.name,
-        step.program,
-        step.args,
-        worktree,
-        logs,
-        quiet,
-    )
-}
-
-/// The generic form of [`run_step`], shared with the test tiers (task B4):
-/// same working directory, log file shape, failure echo and error wording,
-/// for a command whose arguments are computed per run rather than static.
-pub fn run_command(
+/// Runs one recipe step with `worktree` as the working directory, logging
+/// to `logs/<repo>-<step>.log` through the shared runner
+/// ([`command::run_logged`]): the log is written as output arrives, the
+/// step is reported to `listener` as part of the build phase, and the error
+/// names the repository, the step and the log path.
+pub fn run_step(
     repo: &str,
-    name: &str,
-    program: &str,
-    args: &[impl AsRef<std::ffi::OsStr>],
+    step: &Step,
     worktree: &Path,
     logs: &Path,
-    quiet: bool,
+    listener: &dyn Listener,
 ) -> Result<()> {
-    let log_path = logs.join(format!("{repo}-{name}.log"));
-
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(worktree)
-        .output()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "cannot run {program} for {repo} in {}: {e}",
-                worktree.display()
-            )
-        })?;
-
-    // One log per step, stdout then stderr: the tee'd record a person reads
-    // when a build fails, and the source of the 40-line echo below.
-    let mut log = std::fs::File::create(&log_path)
-        .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", log_path.display()))?;
-    log.write_all(&output.stdout)?;
-    log.write_all(&output.stderr)?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    if !quiet {
-        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        let start = lines.len().saturating_sub(40);
-        eprintln!(
-            "--- last {} lines of {} ---",
-            lines.len() - start,
-            log_path.display()
-        );
-        for line in &lines[start..] {
-            eprintln!("{line}");
-        }
-    }
-    bail!(
-        "{repo}: step `{name}` failed ({}); full output in {}",
-        output.status,
-        log_path.display()
-    );
+    let spec = CommandSpec {
+        label: repo,
+        name: step.name,
+        phase: Phase::Build,
+        program: step.program,
+        args: step.args.iter().map(OsString::from).collect(),
+        env: &[],
+        env_remove: &[],
+        dir: worktree,
+    };
+    command::run_logged(&spec, logs, listener)
 }
 
 /// Copies one recipe's staged binaries from the worktree into `dist/` under
@@ -354,50 +309,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// `run_step` writes the step's combined output to the named log file and
-    /// succeeds on exit 0.
-    #[test]
-    fn run_step_logs_output_and_succeeds() {
-        let tmp = tempfile::tempdir().unwrap();
-        let logs = tmp.path().join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-
-        let step = Step {
-            name: "hello",
-            program: "sh",
-            args: &["-c", "echo out; echo err >&2"],
-        };
-        run_step("fixture", &step, tmp.path(), &logs, false).unwrap();
-
-        let log = std::fs::read_to_string(logs.join("fixture-hello.log")).unwrap();
-        assert!(log.contains("out"), "{log}");
-        assert!(log.contains("err"), "{log}");
-    }
-
-    /// A failing step errors naming the repository, the step and the log
-    /// path, and the log retains the output that explains the failure.
-    #[test]
-    fn run_step_failure_names_repo_step_and_log() {
-        let tmp = tempfile::tempdir().unwrap();
-        let logs = tmp.path().join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-
-        let step = Step {
-            name: "boom",
-            program: "sh",
-            args: &["-c", "echo the reason; exit 3"],
-        };
-        let error = run_step("fixture", &step, tmp.path(), &logs, false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("fixture"), "{error}");
-        assert!(error.contains("boom"), "{error}");
-        assert!(error.contains("fixture-boom.log"), "{error}");
-
-        let log = std::fs::read_to_string(logs.join("fixture-boom.log")).unwrap();
-        assert!(log.contains("the reason"), "{log}");
     }
 
     // -- staging into dist/ (task B3 step 4) ----------------------------------

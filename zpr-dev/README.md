@@ -40,12 +40,13 @@ zpr-dev build                                # HEAD, default tiers
 zpr-dev build origin/main --test all         # last-fetched main, every tier
 zpr-dev --dry-run build                      # resolve and print the plan only
 zpr-dev build --clean                        # remove .zpr-build/ and prune worktrees
+zpr-dev build --test all --exciting          # the same run as a live terminal dashboard
 ```
 
 ```text
 zpr-dev [-v|--verbose] [-q|--quiet] [--dry-run] build [REF] [--coredns <path>]
         [--test <list>] [--build-dir <path>] [--keep] [--no-tarball]
-        [--jobs <n>] [--note <text>]... [--clean] [--force]
+        [--jobs <n>] [--note <text>]... [--clean] [--force] [--exciting]
 
 REF                 commit of this repository to build: tag, branch, short or
                     full sha; default HEAD
@@ -62,6 +63,9 @@ REF                 commit of this repository to build: tag, branch, short or
                     <repository root>/.zpr-build tree) and prune worktree
                     registrations in both repositories, then exit
 --force             remove a build directory left by a previous run
+--exciting          live terminal dashboard; plain output when stdout is not
+                    a terminal. After the run, any key leaves the dashboard
+                    and the plain output in the scrollback
 ```
 
 `--verbose`, `--quiet` and `--dry-run` are global, so they may appear before

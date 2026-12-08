@@ -6,10 +6,13 @@
 //! demo in `demo/dns-demo/` against `dist/`.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
+use super::command::{self, CommandSpec};
+use super::progress::{Event, Listener, Phase};
 use super::recipes;
 
 /// The tiers this tool implements, in run order. Approved decisions on
@@ -514,12 +517,11 @@ pub fn unit_plan(
 }
 
 /// Runs a unit-tier plan: each repository's steps in order, logging through
-/// the same shape as the build steps (`logs/<repo>-<step>.log`, last 40
-/// lines echoed on failure unless `quiet`). A failing step fails its
-/// repository naming the step, and the sweep **keeps going** so one run
-/// reports every broken repository rather than only the first (issue
-/// step 2). Prints one line per repository unless `quiet`.
-pub fn run_unit(plans: &[RepoPlan], logs: &Path, quiet: bool) -> TierOutcome {
+/// the same shape as the build steps (`logs/<repo>-<step>.log`, reported to
+/// `listener`). A failing step fails its repository naming the step, and the
+/// sweep **keeps going** so one run reports every broken repository rather
+/// than only the first (issue step 2). Sends one message per repository.
+pub fn run_unit(plans: &[RepoPlan], logs: &Path, listener: &dyn Listener) -> TierOutcome {
     let mut outcome = TierOutcome {
         passed: true,
         repos: BTreeMap::new(),
@@ -534,31 +536,29 @@ pub fn run_unit(plans: &[RepoPlan], logs: &Path, quiet: bool) -> TierOutcome {
         // continues to the next repository so one run reports every broken
         // one (issue step 2).
         let failure = steps.iter().find_map(|step| {
-            recipes::run_command(
-                repo,
-                step.name,
-                step.program,
-                &step.args,
-                worktree,
-                logs,
-                quiet,
-            )
-            .err()
-            .map(|error| (step.name, error))
+            let spec = CommandSpec {
+                label: repo,
+                name: step.name,
+                phase: Phase::Unit,
+                program: step.program,
+                args: os_args(&step.args),
+                env: &[],
+                env_remove: &[],
+                dir: worktree,
+            };
+            command::run_logged(&spec, logs, listener)
+                .err()
+                .map(|error| (step.name, error))
         });
         match failure {
             None => {
-                if !quiet {
-                    println!("{repo}: passed");
-                }
+                listener.say(format!("{repo}: passed"));
                 outcome.repos.insert(repo.clone(), "passed".to_string());
             }
             Some((step, error)) => {
                 // The entry names the failing step and carries the
-                // run_command error, which names the log path.
-                if !quiet {
-                    println!("{repo}: FAILED at step `{step}`");
-                }
+                // run_logged error, which names the log path.
+                listener.say(format!("{repo}: FAILED at step `{step}`"));
                 outcome.passed = false;
                 outcome
                     .repos
@@ -732,7 +732,7 @@ pub struct NetnsScript {
     /// `KEY=value` pairs set on the child only — never the tool's own env.
     pub env: Vec<(String, String)>,
     /// Inherited variables removed from the child's environment before it
-    /// runs (zipline#93): `run_env_command` inherits this process's
+    /// runs (zipline#93): `run_logged` inherits this process's
     /// environment and only adds `env`, so an operator's exported
     /// `VALKEY_SERVER_BIN` would otherwise reach the container through the
     /// Makefile's `FORWARD_ENV`. Empty on the host route — its behaviour is
@@ -896,8 +896,10 @@ pub fn netns_plan(
 /// up to `plan.jobs` worker threads, each taking the next script in plan
 /// order. A failing script — or a failing prep build — fails the tier and
 /// the sweep **keeps going**, so one run reports every broken script
-/// (zipline#62: continue after a failing script; record each).
-pub fn run_netns(plan: &NetnsPlan, logs: &Path, quiet: bool) -> TierOutcome {
+/// (zipline#62: continue after a failing script; record each). The scripts
+/// that will run are announced to `listener` (`StepsPlanned`) between the
+/// two phases.
+pub fn run_netns(plan: &NetnsPlan, logs: &Path, listener: &dyn Listener) -> TierOutcome {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -911,20 +913,18 @@ pub fn run_netns(plan: &NetnsPlan, logs: &Path, quiet: bool) -> TierOutcome {
     let mut runnable: Vec<&NetnsScript> = Vec::new();
     for script in &plan.scripts {
         if let Some(prep) = &script.prep {
-            if let Err(error) = run_env_command(
-                "netns",
-                prep.name,
-                prep.program,
-                &prep.args,
-                &[],
-                &[],
-                &prep.dir,
-                logs,
-                quiet,
-            ) {
-                if !quiet {
-                    println!("{}: FAILED at prep `{}`", script.script, prep.name);
-                }
+            let spec = CommandSpec {
+                label: "netns",
+                name: prep.name,
+                phase: Phase::Netns,
+                program: prep.program,
+                args: os_args(&prep.args),
+                env: &[],
+                env_remove: &[],
+                dir: &prep.dir,
+            };
+            if let Err(error) = command::run_logged(&spec, logs, listener) {
+                listener.say(format!("{}: FAILED at prep `{}`", script.script, prep.name));
                 outcome.passed = false;
                 outcome.repos.insert(
                     script.script.to_string(),
@@ -935,6 +935,15 @@ pub fn run_netns(plan: &NetnsPlan, logs: &Path, quiet: bool) -> TierOutcome {
         }
         runnable.push(script);
     }
+    // The scripts about to run, announced once the preps are over: a script
+    // whose prep failed never runs, so it is never shown as pending.
+    listener.event(Event::StepsPlanned {
+        phase: Phase::Netns,
+        steps: runnable
+            .iter()
+            .map(|script| command::step_id("netns", script.script))
+            .collect(),
+    });
 
     // Phase 2, up to `plan.jobs` wide: the scripts. Each worker claims the
     // next unclaimed index until none remain; results are collected by
@@ -946,21 +955,19 @@ pub fn run_netns(plan: &NetnsPlan, logs: &Path, quiet: bool) -> TierOutcome {
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(script) = runnable.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let result = run_env_command(
-                        "netns",
-                        script.script,
-                        &script.program,
-                        &script.args,
-                        &script.env,
-                        &script.env_remove,
-                        &plan.dir,
-                        logs,
-                        quiet,
-                    );
-                    if !quiet {
-                        let verdict = if result.is_ok() { "passed" } else { "FAILED" };
-                        println!("{}: {verdict}", script.script);
-                    }
+                    let spec = CommandSpec {
+                        label: "netns",
+                        name: script.script,
+                        phase: Phase::Netns,
+                        program: &script.program,
+                        args: os_args(&script.args),
+                        env: &script.env,
+                        env_remove: &script.env_remove,
+                        dir: &plan.dir,
+                    };
+                    let result = command::run_logged(&spec, logs, listener);
+                    let verdict = if result.is_ok() { "passed" } else { "FAILED" };
+                    listener.say(format!("{}: {verdict}", script.script));
                     results
                         .lock()
                         .expect("a netns worker panicked while recording a result")
@@ -1065,71 +1072,9 @@ fn ph_subcommands(help: &str) -> Vec<&str> {
         .collect()
 }
 
-/// [`recipes::run_command`] with per-child environment overrides: same
-/// working-directory, log shape (`logs/<label>-<name>.log`), failure echo
-/// and error wording. The env touches the child only, never this process.
-/// `env_remove` strips inherited variables from the child before `env` is
-/// applied (zipline#93): the child otherwise inherits this process's whole
-/// environment, and an operator's exported value must not leak through.
-#[allow(clippy::too_many_arguments)]
-fn run_env_command(
-    label: &str,
-    name: &str,
-    program: &str,
-    args: &[impl AsRef<std::ffi::OsStr>],
-    env: &[(String, String)],
-    env_remove: &[&str],
-    dir: &Path,
-    logs: &Path,
-    quiet: bool,
-) -> Result<()> {
-    use std::io::Write as _;
-
-    let log_path = logs.join(format!("{label}-{name}.log"));
-    let mut command = std::process::Command::new(program);
-    command.args(args).current_dir(dir);
-    for key in env_remove {
-        command.env_remove(key);
-    }
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().map_err(|e| {
-        anyhow::anyhow!("cannot run {program} for {label} in {}: {e}", dir.display())
-    })?;
-
-    // One log per step, stdout then stderr — the same record run_command
-    // writes, so netns logs read like build logs.
-    let mut log = std::fs::File::create(&log_path)
-        .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", log_path.display()))?;
-    log.write_all(&output.stdout)?;
-    log.write_all(&output.stderr)?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-    if !quiet {
-        // Hold stderr for the whole dump: netns scripts can run
-        // concurrently, and two interleaved tails would be unreadable.
-        // The lock is re-entrant, so `eprintln!` below still works.
-        let _stderr = std::io::stderr().lock();
-        let text = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        let start = lines.len().saturating_sub(40);
-        eprintln!(
-            "--- last {} lines of {} ---",
-            lines.len() - start,
-            log_path.display()
-        );
-        for line in &lines[start..] {
-            eprintln!("{line}");
-        }
-    }
-    bail!(
-        "{label}: step `{name}` failed ({}); full output in {}",
-        output.status,
-        log_path.display()
-    );
+/// A planned command's arguments in the form [`CommandSpec`] takes.
+fn os_args(args: &[String]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,7 +1176,7 @@ pub fn stage_dist_into_demo(dist: &Path, bin: &Path) -> Result<()> {
 /// failure (zipline#62). Compose down is safe when nothing is up, so
 /// even a stage failure tears down: a previous run's leftovers must not
 /// survive. Steps log as `logs/docker-<step>.log` in `run_unit`'s shape.
-pub fn run_docker(plan: &DockerPlan, logs: &Path, quiet: bool) -> TierOutcome {
+pub fn run_docker(plan: &DockerPlan, logs: &Path, listener: &dyn Listener) -> TierOutcome {
     let mut outcome = TierOutcome {
         passed: true,
         repos: BTreeMap::new(),
@@ -1239,16 +1184,12 @@ pub fn run_docker(plan: &DockerPlan, logs: &Path, quiet: bool) -> TierOutcome {
     let record = |outcome: &mut TierOutcome, name: &str, result: Result<()>| -> bool {
         match result {
             Ok(()) => {
-                if !quiet {
-                    println!("{name}: passed");
-                }
+                listener.say(format!("{name}: passed"));
                 outcome.repos.insert(name.to_string(), "passed".to_string());
                 true
             }
             Err(error) => {
-                if !quiet {
-                    println!("{name}: FAILED");
-                }
+                listener.say(format!("{name}: FAILED"));
                 outcome.passed = false;
                 outcome
                     .repos
@@ -1257,18 +1198,18 @@ pub fn run_docker(plan: &DockerPlan, logs: &Path, quiet: bool) -> TierOutcome {
             }
         }
     };
-    let run_step = |step: &DockerStep, quiet: bool| -> Result<()> {
-        run_env_command(
-            "docker",
-            step.name,
-            &step.program,
-            &step.args,
-            &[],
-            &[],
-            &step.dir,
-            logs,
-            quiet,
-        )
+    let run_step = |step: &DockerStep| -> Result<()> {
+        let spec = CommandSpec {
+            label: "docker",
+            name: step.name,
+            phase: Phase::Docker,
+            program: &step.program,
+            args: os_args(&step.args),
+            env: &[],
+            env_remove: &[],
+            dir: &step.dir,
+        };
+        command::run_logged(&spec, logs, listener)
     };
 
     // stage -> deploy -> test, each failure skipping what follows: the demo
@@ -1280,7 +1221,7 @@ pub fn run_docker(plan: &DockerPlan, logs: &Path, quiet: bool) -> TierOutcome {
         stage_dist_into_demo(&plan.dist, &plan.bin),
     );
     let deployed = if staged {
-        record(&mut outcome, "deploy", run_step(&plan.deploy, quiet))
+        record(&mut outcome, "deploy", run_step(&plan.deploy))
     } else {
         outcome
             .repos
@@ -1288,7 +1229,7 @@ pub fn run_docker(plan: &DockerPlan, logs: &Path, quiet: bool) -> TierOutcome {
         false
     };
     if deployed {
-        record(&mut outcome, "test", run_step(&plan.test, quiet));
+        record(&mut outcome, "test", run_step(&plan.test));
     } else {
         let reason = if staged {
             "skipped: deploy failed"
@@ -1300,13 +1241,14 @@ pub fn run_docker(plan: &DockerPlan, logs: &Path, quiet: bool) -> TierOutcome {
 
     // Teardown, in every path — pass, fail, or half-start — and recorded
     // separately: a stuck volume is a different problem than a red test.
-    record(&mut outcome, "teardown", run_step(&plan.teardown, quiet));
+    record(&mut outcome, "teardown", run_step(&plan.teardown));
     outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::progress::{PlainListener, Recorder};
 
     /// The flag absent entirely selects every implemented tier — `unit`,
     /// `netns` and `docker` since B5 (approved Q1 on zipline#62: the two
@@ -2247,98 +2189,6 @@ mod tests {
         }
     }
 
-    /// `run_env_command` must be able to *remove* a variable from the child's
-    /// inherited environment (zipline#93, contract 1): it inherits this
-    /// process's environment and only adds the listed pairs, so an operator's
-    /// exported `VALKEY_SERVER_BIN` would otherwise be forwarded into the
-    /// container by the Makefile's `FORWARD_ENV` (Codex review of PR #23).
-    /// The child is executed, not planned: the assertion is the variable's
-    /// absence in the running child's environment.
-    ///
-    /// The exported variable must be present in the environment of the
-    /// process that calls `run_env_command`, but mutating THIS process's
-    /// environment with `set_var` is unsound under the multithreaded test
-    /// harness (Codex review of PR #25): other tests spawn commands and may
-    /// read the environment concurrently, and the value would leak into
-    /// later tests. So the call happens one process down: this test re-runs
-    /// the test binary filtered to the `#[ignore]`d helper below, injecting
-    /// `VALKEY_SERVER_BIN` through `Command::env` — the helper process is
-    /// born with the variable, and no environment is ever mutated.
-    #[test]
-    fn run_env_command_removes_named_variables_from_the_executed_child() {
-        let exe = std::env::current_exe().expect("the test binary's own path");
-        let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "build::tiers::tests::run_env_command_removal_helper",
-                "--include-ignored",
-            ])
-            .env("VALKEY_SERVER_BIN", "/host/valkey-server")
-            .output()
-            .expect("re-running the test binary");
-        assert!(
-            output.status.success(),
-            "removal helper failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // The filter must have matched exactly one test: a renamed or
-        // deleted helper would otherwise make this test pass vacuously.
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("1 passed"),
-            "the removal helper did not run:\n{stdout}"
-        );
-    }
-
-    /// The executing half of
-    /// [`run_env_command_removes_named_variables_from_the_executed_child`]:
-    /// ignored so the normal suite never runs it, driven by that test in a
-    /// child process whose environment carries `VALKEY_SERVER_BIN` from
-    /// birth (`Command::env`, no `set_var`).
-    #[test]
-    #[ignore = "helper: driven by run_env_command_removes_named_variables_from_the_executed_child"]
-    fn run_env_command_removal_helper() {
-        assert!(
-            std::env::var_os("VALKEY_SERVER_BIN").is_some(),
-            "this helper asserts nothing without VALKEY_SERVER_BIN in its \
-             environment; it is driven by \
-             run_env_command_removes_named_variables_from_the_executed_child, \
-             which injects the variable via Command::env"
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        let logs = tmp.path().join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-
-        // Without the removal the child inherits it: the fixture is real.
-        run_env_command(
-            "netns",
-            "inherited",
-            "sh",
-            &["-c", "test -n \"$VALKEY_SERVER_BIN\""],
-            &[],
-            &[],
-            tmp.path(),
-            &logs,
-            true,
-        )
-        .expect("the child must inherit the exported variable");
-
-        // With the removal it is gone from the executed child's environment.
-        run_env_command(
-            "netns",
-            "removed",
-            "sh",
-            &["-c", "test -z \"$VALKEY_SERVER_BIN\""],
-            &[],
-            &["VALKEY_SERVER_BIN"],
-            tmp.path(),
-            &logs,
-            true,
-        )
-        .expect("env_remove must reach the executed child");
-    }
-
     /// `--verbose` exports `ZPR_TEST_VERBOSE=1` to every script; the default
     /// leaves it unset (the scripts' own default is quiet).
     #[test]
@@ -2595,7 +2445,9 @@ mod tests {
 
     /// The netns runner: continues after a failing script, records each
     /// script by name, and a prep-build failure fails that one script while
-    /// the rest of the tier still runs.
+    /// the rest of the tier still runs. Only the scripts that will run are
+    /// announced as planned, once the prep builds are over, so no planned
+    /// step is left without a finish.
     #[test]
     fn run_netns_continues_after_failure_and_prep_failure_hits_one_script() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2645,9 +2497,29 @@ mod tests {
                 },
             ],
         };
-        let outcome = run_netns(&plan, &logs, true);
+        let recorder = Recorder::default();
+        let outcome = run_netns(&plan, &logs, &recorder);
         assert!(!outcome.passed);
         assert_eq!(outcome.repos["ok.sh"], "passed");
+        let events = recorder.events();
+        let planned = events
+            .iter()
+            .position(|event| matches!(event, Event::StepsPlanned { .. }))
+            .expect("the scripts are announced");
+        assert_eq!(
+            events[planned],
+            Event::StepsPlanned {
+                phase: Phase::Netns,
+                steps: vec!["netns-ok.sh".to_string(), "netns-bad.sh".to_string()],
+            }
+        );
+        let prep_finished = events
+            .iter()
+            .position(|event| {
+                matches!(event, Event::StepFinished { step, .. } if step == "netns-security-ph")
+            })
+            .expect("the prep step finishes");
+        assert!(prep_finished < planned, "{events:?}");
         let bad = &outcome.repos["bad.sh"];
         assert!(bad.starts_with("failed"), "{bad}");
         assert!(bad.contains("netns-bad.sh.log"), "log not named: {bad}");
@@ -2704,7 +2576,7 @@ mod tests {
             jobs: 3,
             scripts: vec![script("a.sh"), never_runs, script("b.sh"), script("c.sh")],
         };
-        let outcome = run_netns(&plan, &logs, true);
+        let outcome = run_netns(&plan, &logs, &PlainListener::new(true));
         for name in ["a.sh", "b.sh", "c.sh"] {
             assert_eq!(outcome.repos[name], "passed", "{name}");
         }
@@ -2837,7 +2709,7 @@ mod tests {
             &format!("touch {}\n", marker.display()),
         );
 
-        let outcome = run_docker(&plan, &logs, true);
+        let outcome = run_docker(&plan, &logs, &PlainListener::new(true));
         assert!(!outcome.passed);
         assert_eq!(outcome.repos["stage"], "passed");
         assert_eq!(outcome.repos["deploy"], "passed");
@@ -2863,7 +2735,7 @@ mod tests {
         let plan =
             fixture_docker_plan(tmp.path(), "echo all good\n", "echo stuck volume; exit 1\n");
 
-        let outcome = run_docker(&plan, &logs, true);
+        let outcome = run_docker(&plan, &logs, &PlainListener::new(true));
         assert!(!outcome.passed, "a teardown failure must fail the tier");
         assert_eq!(outcome.repos["test"], "passed");
         assert!(
@@ -2891,7 +2763,7 @@ mod tests {
         std::fs::remove_file(plan.dist.join("ph")).unwrap();
         plan.bin = tmp.path().join("demo2/dns-demo/bin");
 
-        let outcome = run_docker(&plan, &logs, true);
+        let outcome = run_docker(&plan, &logs, &PlainListener::new(true));
         assert!(!outcome.passed);
         assert!(
             outcome.repos["stage"].starts_with("failed"),
@@ -2973,7 +2845,7 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
 
         let plans = vec![fixture_plan("repo-a", tmp.path(), "test", "echo tested")];
-        let outcome = run_unit(&plans, &logs, true);
+        let outcome = run_unit(&plans, &logs, &PlainListener::new(true));
         assert!(outcome.passed);
         assert_eq!(outcome.repos["repo-a"], "passed");
         let log = std::fs::read_to_string(logs.join("repo-a-test.log")).unwrap();
@@ -2993,7 +2865,7 @@ mod tests {
             fixture_plan("repo-bad", tmp.path(), "pregen", "echo mismatch; exit 1"),
             fixture_plan("repo-good", tmp.path(), "test", "echo fine"),
         ];
-        let outcome = run_unit(&plans, &logs, true);
+        let outcome = run_unit(&plans, &logs, &PlainListener::new(true));
         assert!(!outcome.passed);
         let bad = &outcome.repos["repo-bad"];
         assert!(bad.starts_with("failed"), "{bad}");
@@ -3029,7 +2901,7 @@ mod tests {
                 },
             ],
         }];
-        let outcome = run_unit(&plans, &logs, true);
+        let outcome = run_unit(&plans, &logs, &PlainListener::new(true));
         assert!(!outcome.passed);
         assert!(outcome.repos["repo-vs"].contains("pregen"));
         assert!(!marker.exists(), "test step ran after pregen failed");

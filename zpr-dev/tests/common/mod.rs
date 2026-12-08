@@ -128,15 +128,27 @@ impl Fixture {
     /// is removed so a developer's own override cannot leak into the probe.
     /// No real unshare or docker is ever invoked — the stubs shadow them.
     pub fn run_with_fake_probes(&self, args: &[&str]) -> Output {
+        self.run_with_stubs(
+            &[
+                ("unshare", "#!/bin/sh\nexit 1\n"),
+                ("docker", "#!/bin/sh\nexit 0\n"),
+                ("valkey-server", "#!/bin/sh\nexit 0\n"),
+                ("python3", "#!/bin/sh\nexit 0\n"),
+            ],
+            args,
+        )
+    }
+
+    /// [`Fixture::run`] with `stubs` — `(name, script)` pairs — written as
+    /// executables into a directory prepended to this process's own PATH,
+    /// so they shadow the real programs of those names while real git and
+    /// sh still resolve through the inherited tail. `VALKEY_SERVER_BIN` is
+    /// removed so a developer's own override cannot leak into the probes.
+    pub fn run_with_stubs(&self, stubs: &[(&str, &str)], args: &[&str]) -> Output {
         use std::os::unix::fs::PermissionsExt as _;
         let fake_bin = self.home.join("fake-bin");
         std::fs::create_dir_all(&fake_bin).unwrap();
-        for (name, body) in [
-            ("unshare", "#!/bin/sh\nexit 1\n"),
-            ("docker", "#!/bin/sh\nexit 0\n"),
-            ("valkey-server", "#!/bin/sh\nexit 0\n"),
-            ("python3", "#!/bin/sh\nexit 0\n"),
-        ] {
+        for (name, body) in stubs {
             let path = fake_bin.join(name);
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
