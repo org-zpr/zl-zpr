@@ -48,10 +48,8 @@ pub const INCOMING_PROBES_MAX: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingProbe {
     /// The peer whose window answered the probe.
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub peer_cn: String,
     /// Where the probe came from (where its reply went).
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub src: SocketAddr,
 }
 
@@ -91,7 +89,6 @@ impl Default for Probes {
 impl Probes {
     /// The receiving end of [Probes::incoming], once: `Some` on the first
     /// call, `None` after. The link layer takes it at startup.
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn take_incoming(&self) -> Option<mpsc::Receiver<IncomingProbe>> {
         self.incoming_rx
             .lock()

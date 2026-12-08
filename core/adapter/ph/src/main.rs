@@ -693,6 +693,15 @@ fn main() -> ExitCode {
         },
     ));
 
+    // A2 (docs/ZBOLT.md "LAN candidates"): the probes this Zode answers may
+    // start a triggered probe run.
+    if let Some(incoming) = asm.probes.take_incoming() {
+        js.spawn_local(crate::zode_links::run_incoming_probes(
+            asm.clone(),
+            incoming,
+        ));
+    }
+
     //
     // drive the local set, and handle worker termination
     //
