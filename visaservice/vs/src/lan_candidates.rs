@@ -43,7 +43,9 @@ pub fn lan_addr_from_params(params: &[Param], node_cn: &str) -> Option<SocketAdd
         return None;
     };
     let Ok(addr) = text.parse::<SocketAddr>() else {
-        warn!(target: API, "node {node_cn} sent an unparsable {} param {text:?}: no LAN candidate", pname::LAN_ADDR);
+        // Only its length: the text is the caller's, unbounded, and arrives before the
+        // node has authenticated, so it never goes into the log.
+        warn!(target: API, "node {node_cn} sent an unparsable {} param ({} bytes): no LAN candidate", pname::LAN_ADDR, text.len());
         return None;
     };
     if !zpr::addrs::is_lan_candidate(&addr) {

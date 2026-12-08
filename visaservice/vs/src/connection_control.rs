@@ -2657,8 +2657,8 @@ impl ConnectionControl {
                 // Its relay observation goes too: the node is gone, and its next join
                 // through the relay records a new one (zl-zipline#264).
                 asm.observed_substrate.remove(&zpr_addr);
-                // So does its LAN candidate (ZBOLT v1.1); its change history stays (H5).
-                asm.lan_candidates.forget(&zpr_addr);
+                // So do its LAN candidate and pair keys (ZBOLT v1.1).
+                crate::vsapi_worker::session_end_pair_change(asm, ops, &zpr_addr);
             }
             Err(e) => {
                 // Caller can't do anything with this. So just log and continue.
@@ -4281,12 +4281,12 @@ pub(crate) mod tests {
         assert_eq!(asm.ts_mgr.stale_sources_for_actor(&adapter_addr).len(), 1);
     }
 
-    /// ZBOLT v1.1 (zl-zipline#340): a disconnect forgets the node's LAN candidate, but
-    /// not its change history (H5): a different address reported within
+    /// ZBOLT v1.1 (zl-zipline#340): a disconnect forgets the node's LAN candidate and
+    /// drops its pair keys, but not its change history (H5): a different address reported within
     /// `LAN_CANDIDATE_MIN_CHANGE` is still refused, so a disconnect and rejoin loop
     /// cannot sweep a peer's network.
     #[tokio::test]
-    async fn disconnect_forgets_the_lan_candidate() {
+    async fn disconnect_forgets_the_lan_candidate_and_the_pair_keys() {
         use crate::test_helpers::make_node_actor_defexp;
         use std::time::Instant;
 
@@ -4302,12 +4302,19 @@ pub(crate) mod tests {
         asm.lan_candidates
             .start_session(node_addr, Some(first), Instant::now());
         assert_eq!(asm.lan_candidates.get(&node_addr), Some(first));
+        let peer: IpAddr = "fd5a:5052::20".parse().unwrap();
+        let key = asm.topo_mgr.zbolt_key(&node_addr, &peer).unwrap();
 
         cc.disconnect(asm.clone(), node_addr, vsapi::DisconnectReason::Admin)
             .await
             .unwrap();
 
         assert_eq!(asm.lan_candidates.get(&node_addr), None);
+        assert_ne!(
+            asm.topo_mgr.zbolt_key(&node_addr, &peer).unwrap(),
+            key,
+            "the node's pair keys go with its session"
+        );
         let second: SocketAddr = "192.168.7.9:5001".parse().unwrap();
         assert_eq!(
             asm.lan_candidates

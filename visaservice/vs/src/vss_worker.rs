@@ -976,7 +976,8 @@ async fn vss_do_set_topology(
 ///   under the same-public-IP gate ([lan_fields_apply]) and when either end has a LAN
 ///   candidate: `lan_peer` is the peer's candidate, if it has one, and `zbolt_key` the
 ///   pair's key ([crate::topology_mgr::TopologyMgr::zbolt_key]). Every other pair of
-///   `node_addr` loses its key ([crate::topology_mgr::TopologyMgr::retain_zbolt_keys_for]).
+///   `node_addr` loses a key older than this build
+///   ([crate::topology_mgr::TopologyMgr::retain_zbolt_keys_for]).
 ///
 /// A known address is [known_substrate_addr]. A lookup that fails, or a key that cannot
 /// be minted, is an error: the caller leaves the topology unsynced and it is sent again,
@@ -986,6 +987,9 @@ pub(crate) async fn proposed_links(
     psnap: &PolicySnapshot,
     node_addr: &IpAddr,
 ) -> Result<Vec<Link>, ServiceError> {
+    // Read first: keys minted after this point are newer than this build, and it must
+    // not evict them (see TopologyMgr::retain_zbolt_keys_for).
+    let key_epoch = asm.topo_mgr.zbolt_key_epoch();
     let candidates = topology_links(
         asm,
         psnap.policy(),
@@ -1018,8 +1022,12 @@ pub(crate) async fn proposed_links(
             port: addr.port(),
         });
         let peer_lan = asm.lan_candidates.get(&link.zpr_addr);
+        // The peer's policy address on any of its links, as for this end above: the
+        // gate must decide the same from both ends.
+        let peer_any_policy_addr =
+            crate::connection_control::substrate_addr_from_topology(psnap, &link.zpr_addr);
         if !is_relay_link
-            && lan_fields_apply(own_policy_addr, own_addr, peer_policy_addr, peer_addr)
+            && lan_fields_apply(own_policy_addr, own_addr, peer_any_policy_addr, peer_addr)
             && (own_lan.is_some() || peer_lan.is_some())
         {
             link.lan_peer = peer_lan.map(|addr| SockAddr {
@@ -1031,13 +1039,16 @@ pub(crate) async fn proposed_links(
         }
         links.push(link);
     }
-    asm.topo_mgr.retain_zbolt_keys_for(node_addr, &keep);
+    asm.topo_mgr
+        .retain_zbolt_keys_for(node_addr, &keep, key_epoch);
     Ok(links)
 }
 
 /// The same-public-IP gate of ZBOLT v1.1 (`docs/plans/2026-12-08-zbolt-v1.1.md`,
 /// "Design" section 2): true when a direct link may carry LAN fields. Neither end has a
-/// policy address (`*_policy_addr`), and both ends' known addresses (`*_addr`, from
+/// policy address on any of its links (`*_policy_addr`, from
+/// [crate::connection_control::substrate_addr_from_topology] for both ends, so the
+/// answer is the same from either end), and both ends' known addresses (`*_addr`, from
 /// [known_substrate_addr], which without a policy address is the relay's observation
 /// stored as the `SUBSTRATE_ADDR` claim, so the gate survives a visa-service restart)
 /// have the same IP after canonicalization: two Zodes seen behind one NAT. An
@@ -2195,6 +2206,26 @@ mod tests {
             connect_with_lan(&asm, R, SITE_R).await;
             connect_with_lan(&asm, A, SITE_A).await;
             assert_no_lan_fields(&asm, R, A).await;
+        }
+
+        /// A policy address on any link of the peer keeps the pair out, as one on any
+        /// link of this end does: the gate is the same from both ends. Here policy
+        /// declares B's address (at the site's public IP) only on its link to C, not on
+        /// A-B, and B's stored claim is that policy address.
+        #[tokio::test]
+        async fn a_policy_address_on_another_link_of_the_peer_gets_none() {
+            let mut b_c = peering(B, C, "link-bc");
+            b_c.substrate_a = Some(NetAddr::new_for_ip_or_host("203.0.113.7", 7010));
+            let peerings = [
+                peering(R, A, "link-ra"),
+                peering(R, B, "link-rb"),
+                peering(A, B, "link-ab"),
+                b_c,
+            ];
+            let asm = build_with(&peerings, &[R, A, B, C]).await.0;
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, "203.0.113.7:7010").await;
+            assert_no_lan_fields(&asm, A, B).await;
         }
 
         #[tokio::test]

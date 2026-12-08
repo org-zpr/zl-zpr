@@ -509,16 +509,20 @@ built yet.
 - **The pair key.** `TopologyMgr` holds one 32-byte key per unordered pair,
   minted with `openssl::rand::rand_bytes` the first time a topology for the
   pair needs one, under the map's own lock, so both ends' topologies carry
-  the same key. It is rotated at exactly one event: a session start of
-  either end (`session_start_pair_change` in `vs/src/vsapi_worker.rs`, under
-  the topology guard and before any topology is built for the session). The
-  re-proposal to the peers that every session start already sends hands them
-  the new key, and the node's own topology follows at its VSS worker's first
-  sync. That first sync clears failed pairs but does **not** rotate: it sends
-  the node its topology before re-proposing to the peers, so a rotation there
-  would split the keys. A key is also dropped when a topology build no longer
-  gives its pair the LAN fields (the pair left the topology, or failed the
-  gate), and a restart mints fresh keys. Keys are never logged (`ZboltKey`'s
+  the same key. It is rotated at a session start of either end
+  (`session_start_pair_change` in `vs/src/vsapi_worker.rs`, under the topology
+  guard and before any topology is built for the session). The re-proposal to
+  the peers that every session start already sends hands them the new key, and
+  the node's own topology follows at its VSS worker's first sync. That first
+  sync clears failed pairs but does **not** rotate: it sends the node its
+  topology before re-proposing to the peers, so a rotation there would split
+  the keys. A node's keys are also dropped when its session ends (a
+  disconnect, or a rejoin that ends the previous session:
+  `session_end_pair_change`), and a pair's key when a topology build no longer
+  gives the pair the LAN fields (the pair left the topology, or failed the
+  gate). A build evicts only keys minted before it started, so a build that
+  waited on a lookup cannot undo the key a rejoin's first sync minted
+  meanwhile. A restart mints fresh keys. Keys are never logged (`ZboltKey`'s
   `Debug` prints `ZboltKey(..)`). "Both ends hold the same key" is best
   effort: a Zode left with a stale key fails its probes and falls back to v1
   behaviour.

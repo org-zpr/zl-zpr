@@ -92,11 +92,24 @@ pub struct TopologyMgr {
     link_state: Mutex<LinkStateTable>,
     /// The topology operation lock; see [TopoOps].
     ops: Arc<tokio::sync::Mutex<()>>,
-    /// The ZBOLT pair key of each unordered pair of nodes whose link carries LAN fields
-    /// (ZBOLT v1.1, org-zpr/zl-zipline#340), keyed by [pair_key]. Minted on first use,
-    /// rotated at a session start of either end, dropped when the pair no longer gets
-    /// LAN fields. In memory only: a restart mints fresh keys. Never logged.
-    zbolt_keys: Mutex<HashMap<(IpAddr, IpAddr), ZboltKey>>,
+    /// The ZBOLT pair keys; see [ZboltKeys].
+    zbolt_keys: Mutex<ZboltKeys>,
+}
+
+/// The ZBOLT pair key of each unordered pair of nodes whose link carries LAN fields
+/// (ZBOLT v1.1, org-zpr/zl-zipline#340), keyed by [pair_key]. Minted on first use,
+/// dropped at a session start or end of either end, and dropped when a topology build
+/// no longer gives the pair LAN fields. In memory only: a restart mints fresh keys.
+/// Never logged.
+///
+/// Each key carries its mint sequence number, so a topology build evicts only keys
+/// older than itself ([TopologyMgr::retain_zbolt_keys_for]): a build that waited on a
+/// lookup cannot undo a key another build minted meanwhile, after a rejoin's rotation.
+#[derive(Default)]
+struct ZboltKeys {
+    keys: HashMap<(IpAddr, IpAddr), (ZboltKey, u64)>,
+    /// The sequence number of the next key minted.
+    next_seq: u64,
 }
 
 /// The fate of a persisted/live edge when validated against the current policy.
@@ -182,7 +195,7 @@ impl TopologyMgr {
             link_repo,
             link_state: Mutex::new(LinkStateTable::new()),
             ops: Arc::new(tokio::sync::Mutex::new(())),
-            zbolt_keys: Mutex::new(HashMap::new()),
+            zbolt_keys: Mutex::new(ZboltKeys::default()),
         }
     }
 
@@ -466,41 +479,56 @@ impl TopologyMgr {
     /// under the map's lock, so the topology builds of both ends get the same key.
     /// Called from topology builds, which hold no [TopoOps] guard (see there).
     pub fn zbolt_key(&self, a: &IpAddr, b: &IpAddr) -> Result<ZboltKey, ServiceError> {
-        let mut keys = self.zbolt_keys.lock().unwrap();
+        let mut map = self.zbolt_keys.lock().unwrap();
         let pair = pair_key(*a, *b);
-        if let Some(key) = keys.get(&pair) {
+        if let Some((key, _)) = map.keys.get(&pair) {
             return Ok(key.clone());
         }
         let key = mint_zbolt_key()?;
-        keys.insert(pair, key.clone());
+        let seq = map.next_seq;
+        map.next_seq += 1;
+        map.keys.insert(pair, (key.clone(), seq));
         Ok(key)
     }
 
-    /// A VS-API session of `node` starts: drop the key of every pair `node` is part of,
-    /// so a Zode that left or rejoined holds no key a current peer still answers to. The
-    /// next topology build of each pair mints a fresh one. Takes the guard so it is
-    /// ordered with the session start, before any topology is built for that session.
+    /// The sequence number the next minted pair key gets. A topology build reads it
+    /// before it reads anything else and passes it to [Self::retain_zbolt_keys_for].
+    pub fn zbolt_key_epoch(&self) -> u64 {
+        self.zbolt_keys.lock().unwrap().next_seq
+    }
+
+    /// A VS-API session of `node` starts or ends: drop the key of every pair `node` is
+    /// part of, so a Zode that left or rejoined holds no key a current peer still answers
+    /// to. The next topology build of each pair mints a fresh one. Takes the guard so it
+    /// is ordered with the session start, before any topology is built for that session.
     pub fn rotate_zbolt_keys_for(&self, _ops: &TopoOps<'_>, node: &IpAddr) {
         self.zbolt_keys
             .lock()
             .unwrap()
+            .keys
             .retain(|(a, b), _| a != node && b != node);
     }
 
-    /// Keep only the keys of `node`'s pairs whose other end is in `keep`: the pairs to
-    /// which `node`'s topology build just gave LAN fields. A pair that left the topology,
-    /// or no longer passes the same-public-IP gate, loses its key.
-    pub fn retain_zbolt_keys_for(&self, node: &IpAddr, keep: &[IpAddr]) {
-        self.zbolt_keys.lock().unwrap().retain(|(a, b), _| {
-            let other = if a == node {
-                b
-            } else if b == node {
-                a
-            } else {
-                return true;
-            };
-            keep.contains(other)
-        });
+    /// After a topology build of `node` that started at key epoch `epoch`
+    /// ([Self::zbolt_key_epoch]): keep only the keys of `node`'s pairs whose other end is
+    /// in `keep`, the pairs the build gave LAN fields. A pair that left the topology, or no
+    /// longer passes the same-public-IP gate, loses its key. A key minted after the build
+    /// started is never evicted here: the build cannot have seen the event that minted it.
+    pub fn retain_zbolt_keys_for(&self, node: &IpAddr, keep: &[IpAddr], epoch: u64) {
+        self.zbolt_keys
+            .lock()
+            .unwrap()
+            .keys
+            .retain(|(a, b), (_, seq)| {
+                let other = if a == node {
+                    b
+                } else if b == node {
+                    a
+                } else {
+                    return true;
+                };
+                *seq >= epoch || keep.contains(other)
+            });
     }
 
     /// Mark the link between `a` and `b` as waiting to be proposed again after a `down`
@@ -3032,5 +3060,37 @@ mod tests {
         drop(in_flight);
         let down = report.await.unwrap();
         assert_eq!(down.went_down, vec![(a, b)], "and runs once it is released");
+    }
+
+    /// ZBOLT pair keys: a topology build evicts only keys older than itself, so a stale
+    /// build cannot undo a key another build minted meanwhile (a rejoin's rotation).
+    #[test]
+    fn a_build_evicts_only_keys_older_than_itself() {
+        let topo = TopologyMgr::new(LinkRepo::new(Arc::new(FakeDb::new())));
+        let (a, b, c) = (ip("fd5a:5052::a"), ip("fd5a:5052::b"), ip("fd5a:5052::c"));
+        let old = topo.zbolt_key(&a, &b).unwrap();
+        let epoch = topo.zbolt_key_epoch();
+        let newer = topo.zbolt_key(&a, &c).unwrap();
+        topo.retain_zbolt_keys_for(&a, &[], epoch);
+        assert_ne!(
+            topo.zbolt_key(&a, &b).unwrap(),
+            old,
+            "the older key is evicted"
+        );
+        assert_eq!(
+            topo.zbolt_key(&a, &c).unwrap(),
+            newer,
+            "the newer key stays"
+        );
+    }
+
+    /// A build keeps the keys of the pairs it names, however old.
+    #[test]
+    fn a_build_keeps_the_keys_it_names() {
+        let topo = TopologyMgr::new(LinkRepo::new(Arc::new(FakeDb::new())));
+        let (a, b) = (ip("fd5a:5052::a"), ip("fd5a:5052::b"));
+        let key = topo.zbolt_key(&a, &b).unwrap();
+        topo.retain_zbolt_keys_for(&a, &[b], topo.zbolt_key_epoch());
+        assert_eq!(topo.zbolt_key(&b, &a).unwrap(), key);
     }
 }

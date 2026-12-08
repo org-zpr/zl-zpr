@@ -695,6 +695,16 @@ pub(crate) fn session_start_pair_change(
     cleared
 }
 
+/// The ZBOLT v1.1 steps of a VS-API session end of `node` (a disconnect, or a rejoin that
+/// ends the previous session), run under the caller's topology guard: forget the
+/// session's LAN candidate (its change history stays, H5) and drop the pair keys of
+/// `node`'s pairs, so the map holds no key of a session that is gone. The next session
+/// start mints fresh ones ([session_start_pair_change]).
+pub(crate) fn session_end_pair_change(asm: &Assembly, ops: &TopoOps<'_>, node: &IpAddr) {
+    asm.lan_candidates.forget(node);
+    asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
+}
+
 /// Something about `node`'s pairs has changed, so its peers may now be able to make a
 /// link to it they could not before. The two callers:
 /// - a VS-API session of `node` has just started (`authenticate`, or `open` for a
@@ -7813,11 +7823,11 @@ mod tests {
         }
 
         /// A rejoin's request ends the joiner's previous VS-API session, and with it the
-        /// session's LAN candidate (ZBOLT v1.1, zl-zipline#340): a topology built before the
+        /// session's LAN candidate and pair keys (ZBOLT v1.1, zl-zipline#340): a topology built before the
         /// joiner's next session must not pair its new observation with the old candidate.
         /// The change history stays (H5).
         #[tokio::test]
-        async fn a_rejoin_forgets_the_previous_lan_candidate() {
+        async fn a_rejoin_forgets_the_previous_lan_candidate_and_pair_keys() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, relay, zode) = join_net_unaddressed_joiner().await;
@@ -7827,11 +7837,17 @@ mod tests {
                         Some(candidate),
                         std::time::Instant::now(),
                     );
+                    let key = asm.topo_mgr.zbolt_key(&zode, &relay).unwrap();
                     let moved: SocketAddr = "198.51.100.7:6000".parse().unwrap();
                     request_raw(&handle_for(&asm, &relay).await, b"zode.zpr", moved)
                         .await
                         .expect("granted");
                     assert_eq!(asm.lan_candidates.get(&zode), None);
+                    assert_ne!(
+                        asm.topo_mgr.zbolt_key(&zode, &relay).unwrap(),
+                        key,
+                        "the ended session's pair keys are dropped"
+                    );
                     let other: SocketAddr = "192.168.7.9:5001".parse().unwrap();
                     assert_eq!(
                         asm.lan_candidates.start_session(
