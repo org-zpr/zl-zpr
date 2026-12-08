@@ -203,6 +203,17 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
       ([#264](https://github.com/org-zpr/zl-zipline/issues/264)). And a
       wrong address only steers where a peer dials: the link still needs the
       peer's CA-signed certificate with the expected CN (rule 3).
+    - **LAN fields** (ZBOLT v1.1,
+      [#340](https://github.com/org-zpr/zl-zipline/issues/340); master plan
+      `docs/plans/2026-12-08-zbolt-v1.1.md` until ZBOLT.md has the section).
+      A direct link also gets `Link.lanPeer` and `Link.zboltKey` when neither
+      end has a policy address, both ends' known addresses have the same IP
+      (after canonicalization: two Zodes behind one NAT), and at least one end
+      reported a LAN candidate on `connect` or `open`. `lanPeer` is the peer's
+      candidate, a private address, unset when only this end has one;
+      `zboltKey` is the pair's 32-byte key, the same at both ends. A relay link
+      never gets them. They do not change `peer`, and they are not an address
+      the Zode dials: see VISA_SERVICE.md, "LAN candidates and pair keys".
 13a. **The visa service owns the retry policy.** It remembers links reported
     `failed` and leaves them out of the topology it proposes until something about
     that pair changes: a peer reconnects, a peer's VSS worker first syncs its
@@ -1536,7 +1547,12 @@ And in `core/adapter/ph/src/config.rs`, `SHUTDOWN_DEREGISTER_TIMEOUT`
   no `peer` is logged and skipped too, and a set `peer` with an unspecified IP or
   port 0 fails to decode. A link the peer owns, the relay's links and the initial
   link's entry need no `peer`. The log line for a received topology prints each
-  peer as `addr:port` or `unset`.
+  peer as `addr:port` or `unset`. The ZBOLT v1.1 fields `lanPeer` and
+  `zboltKey` are optional: a `zboltKey` of any length but 32 bytes, a set
+  `lanPeer` that is not a private address (`zpr::addrs::is_lan_candidate`), or
+  a `lanPeer` without a `zboltKey` fails to decode, and the link is logged and
+  skipped like one with a bad `peer`. The core decodes them but does not use
+  them yet (#342).
 - **`reportLinkStates`.** Snapshots follow "Reporting summary" and "Reporting
   contract". A snapshot goes out after every change to the listed set, after
   every VS-API registration (`registerVss`), and never while there is no VS-API
