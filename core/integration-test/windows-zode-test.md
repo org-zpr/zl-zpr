@@ -571,14 +571,18 @@ sudo <dist>/ph zode -l all=INFO --control-path zb.sock \
 ```
 
 Expect `registered VSS` in `zb.log`, and in `relay.log` `Started Zode link
-with <natB-public>:<port> as the answerer`.
+with <natB-public>:<port> as the answerer`. A host firewall that drops
+inbound by default must allow TCP 8183 on `zpr-zb` (the visa service's
+connection to zb's VSS, which carries the topology); leave substrate UDP
+5000 closed.
 
 ### 6c. Windows VM (zc, the non-owner)
 
 Start the capture first: the punches stop when the link comes up or the
-window ends, so a capture started after zc joins can miss them all. On the
-libvirt host (or NAT A's LAN side):
-`sudo tcpdump -ni <bridge> -w zc-punch.pcap udp port 5000`.
+window ends, so a capture started after zc joins can miss them all.
+Capture where zc's packets are not yet translated: on the libvirt host's
+bridge, `sudo tcpdump -ni <bridge> -w zc-punch.pcap udp src port 5000`
+(a capture behind a NAT would see whatever port that NAT mapped to).
 
 Then, as section 2, with zc's identity and address:
 
