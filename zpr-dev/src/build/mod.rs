@@ -17,7 +17,7 @@ pub mod command;
     not(test),
     expect(
         dead_code,
-        reason = "drawn by the dashboard renderer (p107 t518) once `--exciting` is wired in (t519)"
+        reason = "the dashboard state and renderer are used once `--exciting` is wired in (p107 t519)"
     )
 )]
 mod dashboard;

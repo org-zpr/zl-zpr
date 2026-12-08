@@ -6515,6 +6515,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ratatui",
  "serde",
  "serde_yaml_ng",
  "sha2 0.10.9",

@@ -14,7 +14,7 @@
 //! passed, so [`DashboardState::all_green`] never overstates coverage
 //! (spec-003 §5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::build::progress::{Event, Phase, PhaseOutcome};
@@ -28,6 +28,10 @@ const ACTIVITY_WINDOW_SECS: usize = 600;
 /// the about 4,000 results a run reports, low enough that a malformed
 /// history cannot exhaust memory. More results still grow the grid.
 const MAX_HISTORY_CELLS: usize = 1 << 20;
+
+/// How many of a step's last visible lines are kept, for the tail the
+/// dashboard shows of a failed step.
+const TAIL_LINES: usize = 8;
 
 /// What the top bar names: the ref being built and its commit.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,9 +84,11 @@ struct Step {
     start: Instant,
     /// When it finished and whether it passed.
     end: Option<(Instant, bool)>,
-    /// The last visible line it printed, with the number of the line event
-    /// that carried it, so the newest line across steps can be found.
-    latest_line: Option<(u64, String)>,
+    /// The number of the line event that carried its newest visible line,
+    /// so the newest line across steps can be found.
+    latest: u64,
+    /// Its last `TAIL_LINES` visible lines, oldest first.
+    recent: VecDeque<String>,
     /// The grid cell and name of the visa-service script this step is
     /// running, resolved when the next script starts or the step ends.
     open_script: Option<(usize, String)>,
@@ -173,7 +179,8 @@ impl DashboardState {
                     phase: *phase,
                     start: at,
                     end: None,
-                    latest_line: None,
+                    latest: 0,
+                    recent: VecDeque::new(),
                     open_script: None,
                 };
                 self.steps.insert(step.clone(), step_state);
@@ -219,7 +226,11 @@ impl DashboardState {
             return;
         };
         if let Some(visible) = visible_text(text) {
-            state.latest_line = Some((self.lines_seen, visible));
+            state.latest = self.lines_seen;
+            if state.recent.len() == TAIL_LINES {
+                state.recent.pop_front();
+            }
+            state.recent.push_back(visible);
         }
         match (state.phase, parse_line(text)) {
             (Phase::Unit, Some(Parsed::Test { name, outcome })) => {
@@ -391,9 +402,7 @@ impl DashboardState {
                         expected,
                         now,
                     ),
-                    latest_line: step
-                        .and_then(|s| s.latest_line.as_ref())
-                        .map(|(_, text)| text.clone()),
+                    latest_line: step.and_then(|s| s.recent.back().cloned()),
                 }
             })
             .collect()
@@ -404,9 +413,25 @@ impl DashboardState {
         self.steps
             .values()
             .filter(|step| step.end.is_none())
-            .filter_map(|step| step.latest_line.as_ref())
-            .max_by_key(|(number, _)| *number)
-            .map(|(_, text)| text.clone())
+            .filter(|step| !step.recent.is_empty())
+            .max_by_key(|step| step.latest)
+            .and_then(|step| step.recent.back().cloned())
+    }
+
+    /// Each failed step's id with its last visible lines (oldest first), in
+    /// the order the steps failed. A step that never started has none.
+    pub fn failed_tails(&self) -> Vec<(String, Vec<String>)> {
+        self.failed_steps
+            .iter()
+            .map(|id| {
+                let lines = self
+                    .steps
+                    .get(id)
+                    .map(|step| step.recent.iter().cloned().collect())
+                    .unwrap_or_default();
+                (id.clone(), lines)
+            })
+            .collect()
     }
 
     /// Crates compiled so far, and how many the last run compiled.
@@ -419,6 +444,14 @@ impl DashboardState {
     pub fn activity(&self) -> Vec<u32> {
         let start = self.activity.len().saturating_sub(ACTIVITY_WINDOW_SECS);
         self.activity[start..].to_vec()
+    }
+
+    /// How many whole seconds the activity history spans, from the first
+    /// event to the latest line, including those beyond [`Self::activity`]'s
+    /// window; the dashboard pads from here to the elapsed time so its graph
+    /// keeps moving while a step is quiet.
+    pub fn activity_seconds(&self) -> usize {
+        self.activity.len()
     }
 
     /// The failed tests (and Go packages and visa-service scripts) in
@@ -932,6 +965,44 @@ mod tests {
         assert_eq!(activity.len(), 600);
         assert_eq!(activity.iter().sum::<u32>(), 1);
         assert_eq!(activity.last(), Some(&1));
+    }
+
+    /// The activity history spans every second up to the latest line, even
+    /// past the 600 seconds `activity` returns.
+    #[test]
+    fn activity_seconds_counts_to_the_latest_line() {
+        let mut s = state(&[Phase::Build, Phase::Unit], None);
+        let t0 = Instant::now();
+        assert_eq!(s.activity_seconds(), 0);
+        s.apply(&started(Phase::Unit, "zl-zpr-test"), t0);
+        s.apply(&line("zl-zpr-test", "late"), t0 + secs(700));
+        assert_eq!(s.activity_seconds(), 701);
+    }
+
+    /// Each failed step keeps its last visible lines, oldest first, in the
+    /// order the steps failed; passed steps are not listed.
+    #[test]
+    fn failed_tails_keep_the_last_lines_of_each_failed_step() {
+        let mut s = state(&[Phase::Build, Phase::Unit], None);
+        let t0 = Instant::now();
+        s.apply(&started(Phase::Unit, "zl-zpr-test"), t0);
+        s.apply(&started(Phase::Unit, "vsapi-test"), t0);
+        for n in 0..TAIL_LINES + 2 {
+            s.apply(&line("zl-zpr-test", &format!("line {n}")), t0);
+        }
+        s.apply(&line("zl-zpr-test", ""), t0);
+        s.apply(&line("vsapi-test", "fine"), t0);
+        s.apply(&finished("vsapi-test", true), t0);
+        s.apply(&finished("zl-zpr-test", false), t0);
+        s.apply(&finished("never-started", false), t0);
+        let expected: Vec<String> = (2..TAIL_LINES + 2).map(|n| format!("line {n}")).collect();
+        assert_eq!(
+            s.failed_tails(),
+            [
+                ("zl-zpr-test".to_string(), expected),
+                ("never-started".to_string(), Vec::new())
+            ]
+        );
     }
 
     /// Replay keeps every message and every failed step, in order, and
