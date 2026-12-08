@@ -70,6 +70,15 @@ fn skip_escape(chars: &mut Chars) {
                 }
             }
         }
+        // nF escapes such as `ESC ( B`: intermediate bytes in ` `..=`/`,
+        // ended by one final byte.
+        Some(c) if (' '..='/').contains(&c) => {
+            for c in chars.by_ref() {
+                if !(' '..='/').contains(&c) {
+                    break;
+                }
+            }
+        }
         // Any other escape is ESC plus one character, already consumed.
         _ => {}
     }
@@ -86,17 +95,20 @@ pub fn parse_line(line: &str) -> Option<Parsed> {
 }
 
 /// Parses libtest's `test <name> ... ok|FAILED|ignored[, <reason>]`. The
-/// name is everything between `test ` and the last ` ... `; a test whose own
-/// output lands on the same line leaves an unknown result and is ignored.
+/// name ends at the first ` ... ` followed by a known result, so both a name
+/// and an ignore reason may contain the separator. A test whose own output
+/// lands on the same line leaves no known result and is ignored.
 fn parse_libtest(line: &str) -> Option<Parsed> {
-    let (name, result) = line.strip_prefix("test ")?.rsplit_once(" ... ")?;
-    let outcome = match result {
-        "ok" => Outcome::Passed,
-        "FAILED" => Outcome::Failed,
-        r if r == "ignored" || r.starts_with("ignored, ") => Outcome::Ignored,
-        _ => return None,
-    };
-    test_result(name, outcome)
+    let rest = line.strip_prefix("test ")?;
+    rest.match_indices(" ... ").find_map(|(at, sep)| {
+        let outcome = match &rest[at + sep.len()..] {
+            "ok" => Outcome::Passed,
+            "FAILED" => Outcome::Failed,
+            r if r == "ignored" || r.starts_with("ignored, ") => Outcome::Ignored,
+            _ => return None,
+        };
+        test_result(&rest[..at], outcome)
+    })
 }
 
 /// Parses `go test`'s package summary, `ok  \t<pkg>\t...` or
@@ -132,8 +144,9 @@ fn parse_script_started(line: &str) -> Option<Parsed> {
     (!script.is_empty()).then(|| Parsed::ScriptStarted(script.to_string()))
 }
 
-/// Parses cargo's `   Compiling <crate> v<version> [(<path>)]`, requiring the
-/// version so that other lines starting with `Compiling` are not counted.
+/// Parses cargo's `   Compiling <crate> v<version> [(<path>)]`, requiring a
+/// `v` and a digit to start the version so that other lines starting with
+/// `Compiling` are not counted.
 fn parse_compiling(line: &str) -> Option<Parsed> {
     let mut words = line
         .trim_start()
@@ -142,7 +155,8 @@ fn parse_compiling(line: &str) -> Option<Parsed> {
     let krate = words.next()?;
     words
         .next()?
-        .starts_with('v')
+        .strip_prefix('v')?
+        .starts_with(|c: char| c.is_ascii_digit())
         .then(|| Parsed::Compiling(krate.to_string()))
 }
 
@@ -186,6 +200,10 @@ mod tests {
         assert_eq!(
             parse_line("test needs_root ... ignored, requires root"),
             test("needs_root", Outcome::Ignored)
+        );
+        assert_eq!(
+            parse_line("test slow ... ignored, waits ... then ok"),
+            test("slow", Outcome::Ignored)
         );
     }
 
@@ -255,6 +273,7 @@ mod tests {
             expected
         );
         assert_eq!(parse_line("   Compiling the world"), None);
+        assert_eq!(parse_line("Compiling the vendored deps"), None);
     }
 
     /// Everything else, including a test line broken by interleaved output,
@@ -280,5 +299,7 @@ mod tests {
         assert_eq!(strip_ansi("\x1b[32m INFO\x1b[0m a\rb"), " INFO ab");
         assert_eq!(strip_ansi("a\tb\x1b]0;title\x07c"), "a\tbc");
         assert_eq!(strip_ansi("trailing \x1b["), "trailing ");
+        // `tput sgr0` on xterm: a two-part reset, `ESC ( B` then CSI.
+        assert_eq!(strip_ansi("\x1b(B\x1b[mok"), "ok");
     }
 }
