@@ -1,8 +1,9 @@
 //! The one command runner every build step and test tier uses (spec-003 §4):
 //! it runs a command with a given working directory and environment, writes
 //! its stdout and stderr to `logs/<label>-<name>.log` as the output arrives
-//! (interleaved in arrival order, exact bytes), and on a non-zero exit echoes
-//! the last 40 lines of that log and fails naming the step and the log.
+//! (interleaved in arrival order, exact bytes), reports the step and each
+//! line it prints to a [`Listener`], and on a non-zero exit fails naming the
+//! step and the log.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -13,8 +14,7 @@ use std::sync::Mutex;
 
 use anyhow::{Result, anyhow, bail};
 
-/// How many trailing log lines are echoed to stderr when a step fails.
-const FAILURE_TAIL_LINES: usize = 40;
+use super::progress::{Event, Listener, Phase};
 
 /// One command to run and log as `logs/<label>-<name>.log`.
 pub struct CommandSpec<'a> {
@@ -23,6 +23,8 @@ pub struct CommandSpec<'a> {
     pub label: &'a str,
     /// The step's name within `label`.
     pub name: &'a str,
+    /// The build phase the step runs in, reported with `StepStarted`.
+    pub phase: Phase,
     pub program: &'a str,
     pub args: Vec<OsString>,
     /// `KEY=value` pairs set on the child only — never this process's env.
@@ -39,26 +41,69 @@ pub struct CommandSpec<'a> {
 impl CommandSpec<'_> {
     /// The step id: `<label>-<name>`, also the log file stem.
     pub fn step_id(&self) -> String {
-        format!("{}-{}", self.label, self.name)
+        step_id(self.label, self.name)
     }
 }
 
+/// The step id of step `name` within `label`: `<label>-<name>`, also the
+/// log file stem. For naming a step before its [`CommandSpec`] exists.
+pub fn step_id(label: &str, name: &str) -> String {
+    format!("{label}-{name}")
+}
+
 /// Runs `spec` and writes everything it prints to `logs/<step id>.log` as it
-/// arrives. stdin is null, so no child can read the terminal. stdout and
-/// stderr are each read by their own thread and appended, chunk by chunk
-/// (a chunk ends at `\n` or at end of output), to the one log file, so the
-/// log interleaves them in arrival order and keeps their exact bytes. The
-/// call returns once the child has exited and both pipes are closed — the
-/// same point `Command::output` returns, so a background grandchild still
-/// holding a pipe delays it exactly as before.
+/// arrives, reporting to `listener`: `StepStarted` before the child is
+/// spawned, one `Line` per line of output, and `StepFinished` on every path
+/// once the step is over (`ok` only when the whole call succeeds; a failed
+/// step's log tail is the listener's to show).
 ///
-/// On a non-zero exit the last 40 lines of the log are echoed to stderr
-/// (unless `quiet`) and the error names the label, the step and the log
-/// path, so the failure is diagnosable from the report alone.
-pub fn run_logged(spec: &CommandSpec, logs: &Path, quiet: bool) -> Result<()> {
-    let log_path = logs.join(format!("{}.log", spec.step_id()));
-    let log = File::create(&log_path)
-        .map_err(|e| anyhow!("cannot create {}: {e}", log_path.display()))?;
+/// stdin is null, so no child can read the terminal. stdout and stderr are
+/// each read by their own thread and appended, chunk by chunk (a chunk ends
+/// at `\n` or at end of output), to the one log file, so the log interleaves
+/// them in arrival order and keeps their exact bytes. The call returns once
+/// the child has exited and both pipes are closed — the same point
+/// `Command::output` returns, so a background grandchild still holding a
+/// pipe delays it exactly as before.
+///
+/// On a non-zero exit the error names the label, the step and the log path,
+/// so the failure is diagnosable from the report alone.
+pub fn run_logged(spec: &CommandSpec, logs: &Path, listener: &dyn Listener) -> Result<()> {
+    let step = spec.step_id();
+    let log_path = logs.join(format!("{step}.log"));
+    listener.event(Event::StepStarted {
+        phase: spec.phase,
+        step: step.clone(),
+    });
+    let result = run_to_log(spec, &step, &log_path, listener);
+    listener.event(Event::StepFinished {
+        step,
+        ok: result.is_ok(),
+        log: log_path,
+    });
+    result
+}
+
+/// The body of [`run_logged`] between its two step events: spawns the
+/// child, copies its output into the log at `log_path` while sending `Line`
+/// events, waits for it, and turns the outcome into the step's result.
+///
+/// A log that cannot be created does not stop the command: its output is
+/// then only sent as events, and the creation error is returned after the
+/// child has exited. The docker teardown depends on this — it must run even
+/// when nothing can be logged.
+fn run_to_log(
+    spec: &CommandSpec,
+    step: &str,
+    log_path: &Path,
+    listener: &dyn Listener,
+) -> Result<()> {
+    let (log, log_error) = match File::create(log_path) {
+        Ok(file) => (Some(file), None),
+        Err(e) => (
+            None,
+            Some(anyhow!("cannot create {}: {e}", log_path.display())),
+        ),
+    };
     let log = Mutex::new(log);
 
     let mut command = Command::new(spec.program);
@@ -87,20 +132,20 @@ pub fn run_logged(spec: &CommandSpec, logs: &Path, quiet: bool) -> Result<()> {
 
     // Both readers run until their pipe closes, then the child is reaped.
     let (copied, status) = std::thread::scope(|scope| {
-        let out = scope.spawn(|| append_chunks(stdout, &log));
-        let err = scope.spawn(|| append_chunks(stderr, &log));
+        let out = scope.spawn(|| append_chunks(stdout, &log, step, listener));
+        let err = scope.spawn(|| append_chunks(stderr, &log, step, listener));
         let copied_out = out.join().expect("the stdout log reader panicked");
         let copied_err = err.join().expect("the stderr log reader panicked");
         (copied_out.and(copied_err), child.wait())
     });
     let status = status.map_err(|e| anyhow!("cannot wait for {}: {e}", spec.program))?;
+    if let Some(error) = log_error {
+        return Err(error);
+    }
     copied.map_err(|e| anyhow!("cannot write {}: {e}", log_path.display()))?;
 
     if status.success() {
         return Ok(());
-    }
-    if !quiet {
-        echo_log_tail(&log_path);
     }
     bail!(
         "{}: step `{}` failed ({status}); full output in {}",
@@ -111,11 +156,18 @@ pub fn run_logged(spec: &CommandSpec, logs: &Path, quiet: bool) -> Result<()> {
 }
 
 /// Copies `pipe` into `log` one chunk at a time, each chunk ending at `\n`
-/// or at end of output, holding the lock only while writing one chunk so
-/// the other pipe's chunks interleave whole. After a write error the pipe
-/// is still drained to its end — a reader that stopped would leave the
-/// child blocked on a full pipe — and the first error is returned.
-fn append_chunks(pipe: impl Read, log: &Mutex<File>) -> std::io::Result<()> {
+/// or at end of output, and sends each chunk to `listener` as a `Line` of
+/// step `step`. The lock is held only while writing one chunk so the other
+/// pipe's chunks interleave whole; with no log (it could not be created) the
+/// chunks are only sent. After a write error the pipe is still drained to
+/// its end — a reader that stopped would leave the child blocked on a full
+/// pipe — and the first error is returned.
+fn append_chunks(
+    pipe: impl Read,
+    log: &Mutex<Option<File>>,
+    step: &str,
+    listener: &dyn Listener,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(pipe);
     let mut chunk = Vec::new();
     let mut written = Ok(());
@@ -125,38 +177,37 @@ fn append_chunks(pipe: impl Read, log: &Mutex<File>) -> std::io::Result<()> {
             return written;
         }
         if written.is_ok() {
-            written = log
+            if let Some(file) = log
                 .lock()
                 .expect("a log reader panicked while writing")
-                .write_all(&chunk);
+                .as_mut()
+            {
+                written = file.write_all(&chunk);
+            }
         }
+        listener.event(Event::Line {
+            step: step.to_string(),
+            text: line_text(&chunk),
+        });
     }
 }
 
-/// Echoes the last 40 lines of a failed step's log to stderr under a
-/// heading naming the log. stderr is held for the whole dump: netns scripts
-/// run concurrently, and two interleaved tails would be unreadable (the
-/// lock is re-entrant, so `eprintln!` below still works). Bytes that are
-/// not UTF-8 are shown replaced rather than dropping the whole tail.
-fn echo_log_tail(log_path: &Path) {
-    let _stderr = std::io::stderr().lock();
-    let bytes = std::fs::read(log_path).unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(FAILURE_TAIL_LINES);
-    eprintln!(
-        "--- last {} lines of {} ---",
-        lines.len() - start,
-        log_path.display()
-    );
-    for line in &lines[start..] {
-        eprintln!("{line}");
-    }
+/// One output chunk as event text: bytes that are not UTF-8 replaced, and a
+/// trailing `\n` or `\r\n` removed.
+fn line_text(chunk: &[u8]) -> String {
+    let line = match chunk.strip_suffix(b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        // A final chunk without a newline keeps a trailing `\r`: it is not
+        // a line ending there.
+        None => chunk,
+    };
+    String::from_utf8_lossy(line).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::progress::Recorder;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -173,9 +224,10 @@ mod tests {
     }
 
     /// Runs `sh -c <script>` through [`run_logged`] as step `fixture-<name>`
-    /// on its own thread, and fails the test if it does not return within
-    /// [`GUARD`]. Returns the runner's result and the log path.
-    fn run_sh(logs: &Path, name: &str, script: &str) -> (Result<()>, PathBuf) {
+    /// of the build phase on its own thread, and fails the test if it does
+    /// not return within [`GUARD`]. Returns the runner's result, the log path
+    /// and the events it sent.
+    fn run_sh(logs: &Path, name: &str, script: &str) -> (Result<()>, PathBuf, Vec<Event>) {
         let (logs, name, script) = (logs.to_path_buf(), name.to_string(), script.to_string());
         let log_path = logs.join(format!("fixture-{name}.log"));
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -183,19 +235,22 @@ mod tests {
             let spec = CommandSpec {
                 label: "fixture",
                 name: &name,
+                phase: Phase::Build,
                 program: "sh",
                 args: vec!["-c".into(), script.into()],
                 env: &[],
                 env_remove: &[],
                 dir: &logs,
             };
+            let recorder = Recorder::default();
+            let result = run_logged(&spec, &logs, &recorder);
             // The receiver is gone only when the test already failed.
-            let _ = sender.send(run_logged(&spec, &logs, true));
+            let _ = sender.send((result, recorder.events()));
         });
-        let result = receiver
+        let (result, events) = receiver
             .recv_timeout(GUARD)
             .expect("run_logged did not return within the guard");
-        (result, log_path)
+        (result, log_path, events)
     }
 
     /// The log's bytes, or empty when it does not exist yet.
@@ -209,6 +264,7 @@ mod tests {
         let spec = CommandSpec {
             label: "netns",
             name: "zode-join-test.sh",
+            phase: Phase::Netns,
             program: "true",
             args: Vec::new(),
             env: &[],
@@ -219,26 +275,35 @@ mod tests {
     }
 
     /// Output reaches the log while the child is still running, not only
-    /// after it exits.
+    /// after it exits. The child holds its second line until the watcher
+    /// has seen the first one (a `go` file), so the check does not depend on
+    /// timing: a runner that wrote the log only at exit would never let the
+    /// watcher see `first` before `second`.
     #[test]
     fn log_grows_while_child_runs() {
         let (_tmp, logs) = scratch();
         let log_path = logs.join("fixture-grow.log");
+        let go = logs.join("go");
         let watcher = {
-            let log_path = log_path.clone();
+            let (log_path, go) = (log_path.clone(), go.clone());
             std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_millis(1500);
-                while Instant::now() < deadline {
-                    let text = String::from_utf8_lossy(&log_bytes(&log_path)).into_owned();
-                    if text.contains("first") {
-                        return text;
-                    }
+                let deadline = Instant::now() + GUARD / 2;
+                let mut seen = String::new();
+                while Instant::now() < deadline && !seen.contains("first") {
                     std::thread::sleep(Duration::from_millis(20));
+                    seen = String::from_utf8_lossy(&log_bytes(&log_path)).into_owned();
                 }
-                String::from_utf8_lossy(&log_bytes(&log_path)).into_owned()
+                // Released either way, so a failing runner cannot hang the
+                // child; the assertions below catch the failure.
+                std::fs::write(&go, "").unwrap();
+                seen
             })
         };
-        let (result, _) = run_sh(&logs, "grow", "echo first; sleep 2; echo second");
+        let script = format!(
+            "echo first; while [ ! -e '{}' ]; do sleep 0.02; done; echo second",
+            go.display()
+        );
+        let (result, _, _) = run_sh(&logs, "grow", &script);
         result.unwrap();
 
         let during = watcher.join().unwrap();
@@ -251,11 +316,102 @@ mod tests {
         );
     }
 
+    /// The runner sends `StepStarted`, one `Line` per output line (newline
+    /// removed) and `StepFinished` naming the log, in that order.
+    #[test]
+    fn run_logged_emits_started_lines_finished() {
+        let (_tmp, logs) = scratch();
+        let (result, log_path, events) = run_sh(&logs, "x", "echo a; echo b");
+        result.unwrap();
+        let line = |text: &str| Event::Line {
+            step: "fixture-x".to_string(),
+            text: text.to_string(),
+        };
+        assert_eq!(
+            events,
+            [
+                Event::StepStarted {
+                    phase: Phase::Build,
+                    step: "fixture-x".to_string()
+                },
+                line("a"),
+                line("b"),
+                Event::StepFinished {
+                    step: "fixture-x".to_string(),
+                    ok: true,
+                    log: log_path
+                },
+            ]
+        );
+    }
+
+    /// `Line` text is lossy UTF-8 with a trailing `\r\n` removed; a final
+    /// line without a newline is still a line.
+    #[test]
+    fn line_events_carry_lossy_text_without_the_line_ending() {
+        let (_tmp, logs) = scratch();
+        let (result, _, events) = run_sh(&logs, "text", "printf 'crlf\\r\\n\\377\\nend'");
+        result.unwrap();
+        let lines: Vec<String> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Line { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, ["crlf", "\u{fffd}", "end"]);
+    }
+
+    /// A failed step is reported `ok: false` to the listener.
+    #[test]
+    fn failed_step_is_reported_not_ok() {
+        let (_tmp, logs) = scratch();
+        let (result, _, events) = run_sh(&logs, "x", "exit 3");
+        assert!(result.is_err());
+        assert!(
+            matches!(events.last(), Some(Event::StepFinished { ok: false, .. })),
+            "{events:?}"
+        );
+    }
+
+    /// A log that cannot be created does not stop the command from running
+    /// (the docker teardown must still run), and the run still fails naming
+    /// the log it could not create.
+    #[test]
+    fn command_still_runs_when_the_log_cannot_be_created() {
+        let (tmp, _logs) = scratch();
+        let missing_logs = tmp.path().join("no-such-dir");
+        let marker = tmp.path().join("ran");
+        let spec = CommandSpec {
+            label: "fixture",
+            name: "teardown",
+            phase: Phase::Docker,
+            program: "touch",
+            args: vec![marker.clone().into()],
+            env: &[],
+            env_remove: &[],
+            dir: tmp.path(),
+        };
+        let recorder = Recorder::default();
+        let result = run_logged(&spec, &missing_logs, &recorder);
+        let (log_path, events) = (missing_logs.join("fixture-teardown.log"), recorder.events());
+        let error = result.unwrap_err().to_string();
+        assert!(marker.exists(), "the command did not run");
+        assert!(
+            error.contains(&format!("cannot create {}", log_path.display())),
+            "{error}"
+        );
+        assert!(
+            matches!(events.last(), Some(Event::StepFinished { ok: false, .. })),
+            "{events:?}"
+        );
+    }
+
     /// Both pipes are captured into the one log.
     #[test]
     fn stdout_and_stderr_both_reach_the_log() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "both", "echo out; echo err >&2");
+        let (result, log_path, _) = run_sh(&logs, "both", "echo out; echo err >&2");
         result.unwrap();
         let log = String::from_utf8_lossy(&log_bytes(&log_path)).into_owned();
         assert!(log.contains("out\n"), "{log:?}");
@@ -267,7 +423,7 @@ mod tests {
     #[test]
     fn partial_final_line_and_carriage_returns_are_kept() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "partial", "printf 'a\\rb\\nno-newline'");
+        let (result, log_path, _) = run_sh(&logs, "partial", "printf 'a\\rb\\nno-newline'");
         result.unwrap();
         assert_eq!(log_bytes(&log_path), b"a\rb\nno-newline");
     }
@@ -276,7 +432,7 @@ mod tests {
     #[test]
     fn non_utf8_bytes_are_kept() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "bytes", "printf '\\377\\376\\n'");
+        let (result, log_path, _) = run_sh(&logs, "bytes", "printf '\\377\\376\\n'");
         result.unwrap();
         assert_eq!(log_bytes(&log_path), [0xff, 0xfe, b'\n']);
     }
@@ -286,7 +442,7 @@ mod tests {
     #[test]
     fn stdin_is_null() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "stdin", "cat; echo done");
+        let (result, log_path, _) = run_sh(&logs, "stdin", "cat; echo done");
         result.unwrap();
         let log = String::from_utf8_lossy(&log_bytes(&log_path)).into_owned();
         assert!(log.contains("done"), "{log:?}");
@@ -298,7 +454,7 @@ mod tests {
     #[test]
     fn background_grandchild_holding_stdout_does_not_hang() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "bg", "(sleep 1; echo late) & echo early");
+        let (result, log_path, _) = run_sh(&logs, "bg", "(sleep 1; echo late) & echo early");
         result.unwrap();
         let log = String::from_utf8_lossy(&log_bytes(&log_path)).into_owned();
         assert!(log.contains("early") && log.contains("late"), "{log:?}");
@@ -308,7 +464,7 @@ mod tests {
     #[test]
     fn failure_names_the_step_and_the_log() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "x", "exit 3");
+        let (result, log_path, _) = run_sh(&logs, "x", "exit 3");
         let error = result.unwrap_err().to_string();
         assert!(error.contains("step `x` failed"), "{error}");
         assert!(error.contains(&log_path.display().to_string()), "{error}");
@@ -322,13 +478,16 @@ mod tests {
         let spec = CommandSpec {
             label: "fixture",
             name: "missing",
+            phase: Phase::Build,
             program: "/nonexistent/zpr-dev-test-program",
             args: Vec::new(),
             env: &[],
             env_remove: &[],
             dir: tmp.path(),
         };
-        let error = run_logged(&spec, &logs, true).unwrap_err().to_string();
+        let error = run_logged(&spec, &logs, &Recorder::default())
+            .unwrap_err()
+            .to_string();
         assert!(
             error.starts_with(&format!(
                 "cannot run /nonexistent/zpr-dev-test-program for fixture in {}: ",
@@ -343,7 +502,7 @@ mod tests {
     #[test]
     fn run_step_logs_output_and_succeeds() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "hello", "echo out; echo err >&2");
+        let (result, log_path, _) = run_sh(&logs, "hello", "echo out; echo err >&2");
         result.unwrap();
         assert!(log_path.ends_with("fixture-hello.log"));
         let log = String::from_utf8_lossy(&log_bytes(&log_path)).into_owned();
@@ -357,7 +516,7 @@ mod tests {
     #[test]
     fn run_step_failure_names_repo_step_and_log() {
         let (_tmp, logs) = scratch();
-        let (result, log_path) = run_sh(&logs, "boom", "echo the reason; exit 3");
+        let (result, log_path, _) = run_sh(&logs, "boom", "echo the reason; exit 3");
         let error = result.unwrap_err().to_string();
         assert!(error.contains("fixture"), "{error}");
         assert!(error.contains("boom"), "{error}");
@@ -429,6 +588,7 @@ mod tests {
         let spec = |name, script: &str, env_remove| CommandSpec {
             label: "netns",
             name,
+            phase: Phase::Netns,
             program: "sh",
             args: vec!["-c".into(), script.into()],
             env: &[],
@@ -440,7 +600,7 @@ mod tests {
         run_logged(
             &spec("inherited", "test -n \"$VALKEY_SERVER_BIN\"", &[]),
             &logs,
-            true,
+            &Recorder::default(),
         )
         .expect("the child must inherit the exported variable");
 
@@ -452,7 +612,7 @@ mod tests {
                 &["VALKEY_SERVER_BIN"],
             ),
             &logs,
-            true,
+            &Recorder::default(),
         )
         .expect("env_remove must reach the executed child");
     }
