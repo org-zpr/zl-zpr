@@ -164,16 +164,21 @@ fn window_of(record: &LinkRecord) -> Option<Instant> {
     }
 }
 
-/// Where the owner dials the link `record` (L5): the LAN candidate verified
-/// in the record's current owner window, if there is one, else
-/// `record.dial_addr` (`Link.peer`). A verification never outlives its
-/// window.
+/// The LAN candidate of the link `record` that a probe reply verified in
+/// the record's current owner window (L4), if it is still the link's LAN
+/// candidate. A verification never outlives its window or its candidate.
+fn current_verification(record: &LinkRecord, lan: &LanPath) -> Option<SocketAddr> {
+    let (addr, verified_in) = lan.verified?;
+    let current = window_of(record) == Some(verified_in) && record.lan_peer == Some(addr);
+    current.then_some(addr)
+}
+
+/// Where the owner dials the link `record` (L5): its current verified LAN
+/// candidate ([current_verification]), else `record.dial_addr`
+/// (`Link.peer`).
 fn dial_target(record: &LinkRecord, lan: Option<&LanPath>) -> Option<SocketAddr> {
-    let verified = lan.and_then(|lan| lan.verified);
-    match (verified, window_of(record)) {
-        (Some((addr, verified_in)), Some(window)) if verified_in == window => Some(addr),
-        _ => record.dial_addr,
-    }
+    lan.and_then(|lan| current_verification(record, lan))
+        .or(record.dial_addr)
 }
 
 /// A2 (L3a, docs/ZBOLT.md "LAN candidates"), an ICE-style triggered check
@@ -199,9 +204,7 @@ fn triggered_check(
         lan_peer.ip().to_canonical() == src.ip().to_canonical() && lan_peer.port() == src.port()
     });
     record.owner == Owner::ThisZode
-        && lan
-            .verified
-            .is_none_or(|(_, verified_in)| verified_in != window)
+        && current_verification(record, lan).is_none()
         && lan.triggered != Some(window)
         && !run_in_progress
         && from_lan_peer
@@ -1625,6 +1628,19 @@ pub(crate) mod tests {
             Some(link_peer),
             "verified in an earlier window"
         );
+        let mut moved = record.clone();
+        moved.lan_peer = Some("10.1.0.8:5000".parse().unwrap());
+        assert_eq!(
+            dial_target(&moved, Some(&this_window)),
+            Some(link_peer),
+            "verified for a LAN candidate the link no longer has"
+        );
+        moved.lan_peer = None;
+        assert_eq!(
+            dial_target(&moved, Some(&this_window)),
+            Some(link_peer),
+            "verified, then the LAN candidate went away"
+        );
         record.state = RecordState::Failed;
         assert_eq!(
             dial_target(&record, Some(&this_window)),
@@ -1674,6 +1690,11 @@ pub(crate) mod tests {
                 lan_peer
             ),
             "verified and triggered only in an earlier window"
+        );
+        let other: SocketAddr = "10.1.0.9:5000".parse().unwrap();
+        assert!(
+            triggered_check(&owner, &path(Some((other, window)), None), false, lan_peer),
+            "verified only a LAN candidate the link no longer has"
         );
 
         let refused = [
