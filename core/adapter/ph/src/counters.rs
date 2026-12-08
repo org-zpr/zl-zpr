@@ -115,6 +115,8 @@ pub enum FastpathCounterType {
     ZboltDroppedMalformed,
     ZboltDroppedUnknownType,
     ZboltEgressRefused, // a ZBOLT egress packet that is not a ZBOLT message
+    ZboltProbesReceived,
+    ZboltProbeRepliesReceived,
 
     #[cfg(debug_assertions)]
     ActorPacketsOutOfOrder,
@@ -241,6 +243,8 @@ impl FastpathCounterType {
             Self::ZboltDroppedMalformed => "ZBOLT Packets Dropped (Malformed)",
             Self::ZboltDroppedUnknownType => "ZBOLT Packets Dropped (Unknown Type)",
             Self::ZboltEgressRefused => "ZBOLT Egress Refused",
+            Self::ZboltProbesReceived => "ZBOLT Probes Received",
+            Self::ZboltProbeRepliesReceived => "ZBOLT Probe Replies Received",
 
             #[cfg(debug_assertions)]
             Self::ActorPacketsOutOfOrder => "Actor Packets Out-Of-Order",

@@ -31,10 +31,13 @@ use std::sync::Arc;
 /// Receive a ZBOLT datagram: substrate ingress hands over every datagram
 /// whose first byte is `ZPI_ZBOLT`, before any ZDP processing. It is counted
 /// and dropped. Nothing here answers it, creates state or starts a link: a
-/// punch has done its job on the sender's NAT before it arrives.
+/// punch has done its job on the sender's NAT before it arrives, and
+/// probes are not answered yet.
 pub fn receive(datagram: &[u8], counters: &FastpathCounters) {
     let counter = match wire::decode(datagram) {
         Ok(wire::Message::Punch) => FastpathCounterType::ZboltPunchesReceived,
+        Ok(wire::Message::Probe(_)) => FastpathCounterType::ZboltProbesReceived,
+        Ok(wire::Message::ProbeReply(_)) => FastpathCounterType::ZboltProbeRepliesReceived,
         Err(wire::WireError::Malformed) => FastpathCounterType::ZboltDroppedMalformed,
         Err(wire::WireError::UnknownType) => FastpathCounterType::ZboltDroppedUnknownType,
     };
@@ -43,12 +46,16 @@ pub fn receive(datagram: &[u8], counters: &FastpathCounters) {
 
 /// Check a datagram about to go out on the ZBOLT egress, which sends it
 /// verbatim and unencrypted. Only a well-formed ZBOLT message may go: anything
-/// else, ZDP bytes in particular, is refused. Counts the outcome (a punch sent,
-/// or a refusal) and returns whether the datagram may be sent.
+/// else, ZDP bytes in particular, is refused. A Probe or ProbeReply is
+/// refused too until probes are metered: the egress fails closed. Counts the
+/// outcome (a punch sent, or a refusal) and returns whether the datagram may
+/// be sent.
 pub fn check_egress(datagram: &[u8], counters: &FastpathCounters) -> bool {
     let (counter, allowed) = match wire::decode(datagram) {
         Ok(wire::Message::Punch) => (FastpathCounterType::ZboltPunchesSent, true),
-        Err(_) => (FastpathCounterType::ZboltEgressRefused, false),
+        Ok(wire::Message::Probe(_) | wire::Message::ProbeReply(_)) | Err(_) => {
+            (FastpathCounterType::ZboltEgressRefused, false)
+        }
     };
     counters[counter].increment();
     allowed
@@ -80,5 +87,41 @@ fn send_punch(egress: &MgmtSubstrateEgress, self_addr: SocketAddr, dst: SocketAd
     packet.put(&wire::encode(wire::Message::Punch)[..]);
     if !egress.try_enqueue_zbolt_to_addr(&dst, &src, &mut packet) {
         debug!(target: LINK_STATE, "ZBOLT punch to {dst} not sent: substrate egress queue full");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Probe and a ProbeReply with arbitrary fields.
+    fn probe_messages() -> [wire::Message; 2] {
+        let fields = wire::ProbeFields {
+            key_id: [1; wire::KEY_ID_LEN],
+            nonce: [2; wire::NONCE_LEN],
+            tag: [3; wire::TAG_LEN],
+        };
+        [
+            wire::Message::Probe(fields),
+            wire::Message::ProbeReply(fields),
+        ]
+    }
+
+    /// Until probes are metered, the ZBOLT egress refuses a well-formed
+    /// Probe or ProbeReply: it fails closed and counts `ZBOLT Egress
+    /// Refused`.
+    #[test]
+    fn test_check_egress_refuses_unmetered_probes() {
+        for message in probe_messages() {
+            let counters = FastpathCounters::default();
+            assert!(
+                !check_egress(&wire::encode(message), &counters),
+                "{message:?}"
+            );
+            for (counter, value) in counters.iter() {
+                let want = u64::from(counter == FastpathCounterType::ZboltEgressRefused);
+                assert_eq!(value.get_count(), want, "{counter} for {message:?}");
+            }
+        }
     }
 }

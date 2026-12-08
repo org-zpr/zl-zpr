@@ -1532,6 +1532,14 @@ mod test {
         pkt.body().to_vec()
     }
 
+    /// A well-formed 42-byte Probe (`msg_type` 0x81) or ProbeReply (0x82)
+    /// under no key in particular.
+    fn zbolt_probe_bytes(msg_type: u8) -> Vec<u8> {
+        let mut bytes = vec![ZPI_ZBOLT, msg_type];
+        bytes.resize(crate::zbolt::wire::PROBE_LEN, 0x42);
+        bytes
+    }
+
     /// zl-zipline#330: a datagram that starts with `ZPI_ZBOLT` goes to ZBOLT
     /// before the peer lookup, and moves only its ZBOLT counter: ZDP's
     /// `BadStructure`, `UnknownZpi`, `BadChecksum` and `DispatchedToMgmt`
@@ -1542,11 +1550,16 @@ mod test {
     #[tokio::test(flavor = "local")]
     async fn test_a_zbolt_datagram_moves_only_zbolt_counters() {
         let null_marked = zbolt_marked_null_packet(b"a key-management message");
-        let cases: [(&[u8], FastpathCounterType); 4] = [
+        let probe = zbolt_probe_bytes(0x81);
+        let reply = zbolt_probe_bytes(0x82);
+        let cases: [(&[u8], FastpathCounterType); 7] = [
             (&[0x5A, 0x80], FastpathCounterType::ZboltPunchesReceived),
-            (&[0x5A, 0x81], FastpathCounterType::ZboltDroppedUnknownType),
+            (&[0x5A, 0x83], FastpathCounterType::ZboltDroppedUnknownType),
             (&[0x5A, 0x00], FastpathCounterType::ZboltDroppedMalformed),
+            (&[0x5A, 0x81], FastpathCounterType::ZboltDroppedMalformed),
             (&null_marked, FastpathCounterType::ZboltDroppedMalformed),
+            (&probe, FastpathCounterType::ZboltProbesReceived),
+            (&reply, FastpathCounterType::ZboltProbeRepliesReceived),
         ];
         for sender in [ZboltSender::UnknownAddress, ZboltSender::KeyingLink] {
             for (datagram, expected) in cases {
