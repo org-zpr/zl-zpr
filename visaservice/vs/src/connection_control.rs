@@ -42,7 +42,6 @@ use crate::db::Obligation;
 use crate::error::ServiceError;
 use crate::logging::targets::CC;
 use crate::login_nonce::LoginNonceStore;
-use crate::net_mgr;
 use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
 };
@@ -2435,7 +2434,7 @@ impl ConnectionControl {
                 None => {
                     let is_vs_self = addr == asm.config.get_vs_addr()
                         && authd_actor.get_cn() == Some(config::VS_CN);
-                    if !net_mgr::is_zpr_addr(&addr)
+                    if !zpr::addrs::is_zpr_addr(&addr)
                         || (addr == asm.config.get_vs_addr() && !is_vs_self)
                     {
                         warn!(target: CC, "rejecting {addr_source} zpr address out of range for cn {}: {}", endpoint_cn, addr);

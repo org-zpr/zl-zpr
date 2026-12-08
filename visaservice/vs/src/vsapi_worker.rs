@@ -1237,7 +1237,7 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
         // enforcing the source there, so there is nothing to compare against. Not a supported
         // production configuration.
         let remote_ip = self.remote.ip();
-        if net_mgr::is_zpr_addr(&remote_ip) && remote_ip != node_zpr_addr {
+        if zpr::addrs::is_zpr_addr(&remote_ip) && remote_ip != node_zpr_addr {
             warn!(target: API, "node {} connecting from ZPR addr {} claims addr {}: rejected", vs_connect_request.cn, remote_ip, node_zpr_addr);
             return self.ok_with_connect_error(
                 results,
@@ -1543,7 +1543,7 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
         // reachable at the address it claimed -- its bootstrap visa and its peering are keyed
         // to it -- so a substitution leaves it unroutable. Fail rather than authenticate it
         // at an address it cannot use.
-        if node_zpr_addr != self.req_zpr_addr && net_mgr::is_zpr_addr(&self.remote.ip()) {
+        if node_zpr_addr != self.req_zpr_addr && zpr::addrs::is_zpr_addr(&self.remote.ip()) {
             warn!(target: API, "node {} requested addr {} but policy granted {}: rejecting, it joined over a link at the requested addr", self.remote_cn, self.req_zpr_addr, node_zpr_addr);
             undo.undo(&self.asm, None).await;
             return self.ok_with_authenticate_error(

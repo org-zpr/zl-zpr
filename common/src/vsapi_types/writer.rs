@@ -32,6 +32,14 @@ impl WriteTo<v1::link::Builder<'_>> for Link {
         let mut zpr_addr_bldr = bldr.reborrow().init_zpr_addr();
         self.zpr_addr.write_to(&mut zpr_addr_bldr);
         bldr.set_peer_cn(&self.peer_cn);
+        // ZBOLT v1.1 LAN fields: `None` leaves them unset, which is v1 behaviour.
+        if let Some(lan_peer) = &self.lan_peer {
+            let mut lan_bldr = bldr.reborrow().init_lan_peer();
+            lan_peer.write_to(&mut lan_bldr);
+        }
+        if let Some(key) = &self.zbolt_key {
+            bldr.set_zbolt_key(key.as_bytes());
+        }
     }
 }
 

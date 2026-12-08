@@ -1115,6 +1115,8 @@ pub(crate) fn topology_links(
             }),
             zpr_addr: peer.remote_zpr_addr,
             peer_cn: peer_cn.to_string(),
+            lan_peer: None,
+            zbolt_key: None,
         });
     }
     links
