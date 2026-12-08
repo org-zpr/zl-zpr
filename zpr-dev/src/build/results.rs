@@ -118,7 +118,8 @@ fn parse_libtest(line: &str) -> Option<Parsed> {
 
 /// Parses `go test`'s package summary, `ok  \t<pkg>\t<duration>|(cached)...`
 /// or `FAIL\t<pkg>\t<duration>`, also `FAIL\t<pkg> [build failed]` and
-/// `[setup failed]`. The summary field is required so that a test's own
+/// `[setup failed]` (space-separated). The summary field, with Go's exact
+/// separator, is required so that a test's own
 /// diagnostic starting with `FAIL\t` is not taken for a package. Packages
 /// without tests (`?   \t<pkg>\t[no test files]`), per-test `--- FAIL` lines
 /// and the bare trailing `FAIL` are not package results.
@@ -128,19 +129,19 @@ fn parse_go_package(line: &str) -> Option<Parsed> {
     } else {
         (line.strip_prefix("FAIL\t")?, Outcome::Failed)
     };
-    let (package, summary) = rest.split_once(['\t', ' '])?;
-    let is_duration = |field: &str| {
-        field
+    let package = if let Some((package, summary)) = rest.split_once('\t') {
+        // `<pkg>\t<duration>` or `<pkg>\t(cached)`, possibly followed by
+        // more tab-separated fields such as coverage.
+        let field = summary.split('\t').next().unwrap_or_default();
+        let is_duration = field
             .strip_suffix('s')
-            .is_some_and(|secs| secs.parse::<f64>().is_ok())
+            .is_some_and(|secs| secs.parse::<f64>().is_ok());
+        (is_duration || field == "(cached)").then_some(package)?
+    } else {
+        // `<pkg> [build failed]` or `<pkg> [setup failed]`.
+        rest.strip_suffix(" [build failed]")
+            .or_else(|| rest.strip_suffix(" [setup failed]"))?
     };
-    let is_summary = ["(cached)", "[build failed]", "[setup failed]"]
-        .iter()
-        .any(|marker| summary.starts_with(marker))
-        || summary.split_whitespace().next().is_some_and(is_duration);
-    if !is_summary {
-        return None;
-    }
     test_result(package, outcome)
 }
 
@@ -266,6 +267,8 @@ mod tests {
     fn go_diagnostic_is_none() {
         assert_eq!(parse_line("FAIL\tconnection refused"), None);
         assert_eq!(parse_line("ok  \tdone"), None);
+        assert_eq!(parse_line("FAIL\tworker 2s remaining"), None);
+        assert_eq!(parse_line("FAIL\tworker\t[build failed]"), None);
     }
 
     /// Only the last frame of a line holding `\r` progress redraws counts,
