@@ -453,6 +453,7 @@ fn main() -> ExitCode {
         tun_ctl,
         peer_table: peer_table::PeerTable::new(),
         zode_check: Default::default(),
+        probes: Default::default(),
         elt: adapter_tables::EndpointLookupTable::new(),
         dlt: adapter_tables::DockLookupTable::new(),
         mgmt_dispatch_factory: MgmtDispatchFactory::new(md_inq_factory),

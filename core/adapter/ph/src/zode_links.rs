@@ -1834,6 +1834,7 @@ pub(crate) mod tests {
     /// datagram the fastpath's egress guard lets out.
     fn punches_sent(egress: &mut EgressRx) -> Vec<SocketAddr> {
         let counters = crate::counters::FastpathCounters::default();
+        let budget = crate::zbolt::budget::ProbeBudget::default();
         let mut punches = Vec::new();
         while let Ok(mut pkt) =
             egress.try_recv(vec![0u8; crate::config::PACKET_BUFFER_SIZE].into_boxed_slice())
@@ -1844,7 +1845,7 @@ pub(crate) mod tests {
             let dst =
                 crate::queues::take_egress_addr(&mut pkt).expect("a punch goes to an address");
             assert!(
-                crate::zbolt::check_egress(pkt.body(), &counters),
+                crate::zbolt::check_egress(pkt.body(), dst.ip(), &budget, &counters),
                 "the egress guard refuses a punch: {:?}",
                 pkt.body()
             );
