@@ -47,14 +47,15 @@ pub fn load(path: &Path) -> Option<Timings> {
 }
 
 /// Writes `timings` to `path`, creating its directory if needed. The file
-/// is written as `<path>.tmp` and renamed into place, so a reader never
-/// sees half a file.
+/// is written as `<path>.<pid>.tmp` and renamed into place, so a reader
+/// never sees half a file, even with two builds of one checkout saving at
+/// once (the later rename wins).
 pub fn save(path: &Path, timings: &Timings) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let text = serde_yaml_ng::to_string(timings).context("serialising timings")?;
     std::fs::write(&tmp, text)?;
@@ -200,12 +201,11 @@ mod tests {
         save(&path, &timings).unwrap();
         assert_eq!(load(&path), Some(timings));
         // The temporary file was renamed away.
-        assert!(
-            !tmp.path()
-                .join(".zpr-build")
-                .join("timings.yaml.tmp")
-                .exists()
-        );
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["timings.yaml"]);
     }
 
     /// No file, an empty file and a malformed file all read as no history.

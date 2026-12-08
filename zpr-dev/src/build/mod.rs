@@ -328,27 +328,26 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
     };
 
     let plain = progress::PlainListener::new(ctx.quiet);
-    let ok = execute_timed(
-        BuildInputs {
-            name: &name,
-            reference: &args.reference,
-            resolved: &resolved,
-            build_dir: &build_dir,
-            recipes: recipes::RECIPES,
-            keep: args.keep,
-            listener: &plain,
-            no_tarball: args.no_tarball,
-            selection: &selection,
-            netns_runner: gates.netns_runner,
-            docker_skip: gates.docker_skip,
-            valkey: gates.valkey,
-            refused: gates.refused,
-            verbose: ctx.verbose,
-            jobs: args.jobs,
-            notes: &args.note,
-        },
-        &timings::timings_path(&root),
-    )?;
+    let timings_path = timings::timings_path(&root);
+    let ok = execute_build(&BuildInputs {
+        name: &name,
+        reference: &args.reference,
+        resolved: &resolved,
+        build_dir: &build_dir,
+        recipes: recipes::RECIPES,
+        keep: args.keep,
+        listener: &plain,
+        no_tarball: args.no_tarball,
+        selection: &selection,
+        netns_runner: gates.netns_runner,
+        docker_skip: gates.docker_skip,
+        valkey: gates.valkey,
+        refused: gates.refused,
+        verbose: ctx.verbose,
+        jobs: args.jobs,
+        notes: &args.note,
+        timings: Some(&timings_path),
+    })?;
     Ok(if ok {
         std::process::ExitCode::SUCCESS
     } else {
@@ -756,6 +755,7 @@ pub fn report_yaml(report: &BuildReport) -> Result<String> {
 /// Everything `execute_build` needs, gathered by `run()`: the resolution,
 /// where to build, which recipes to use (the fixture recipes in tests, the
 /// production table otherwise), and what the tiers and report need.
+#[derive(Clone)]
 struct BuildInputs<'a> {
     /// The build name: the first 12 characters of this repository's sha.
     /// Names the tarball.
@@ -800,6 +800,10 @@ struct BuildInputs<'a> {
     /// The operator's `--note` text, appended verbatim to the report's
     /// `notes` after the generated lines (zipline#87).
     notes: &'a [String],
+    /// Where the timing history is read from and saved to
+    /// (`<repo root>/.zpr-build/timings.yaml`); `None` leaves it untouched,
+    /// for the tests that are not about it.
+    timings: Option<&'a Path>,
 }
 
 /// How many repository builds may run at once (zipline#144). Bounded to 2:
@@ -925,12 +929,23 @@ fn run_recipes(
 ///   build or tier failure, because they are what a person debugs with.
 ///   `dist/` always survives.
 ///
+/// A [`timings::TimingsRecorder`] watches the run alongside
+/// `inputs.listener`; with `inputs.timings` set it starts from the history
+/// there and saves the updated history back after the run, whatever its
+/// outcome (only passed work is recorded). A history that cannot be read is
+/// no history; one that cannot be written is a warning on stderr, never a
+/// failed build.
+///
 /// A run that returns `Ok` closes with where `dist/` is and, under
 /// `--test none`, that no tests ran. Whatever the outcome, the last event
 /// sent to `inputs.listener` is `Done`, `ok` only on `Ok(true)`.
 fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     let listener = inputs.listener;
-    let result = build_and_test(inputs);
+    let recorder = timings::TimingsRecorder::new(inputs.timings.and_then(timings::load));
+    let result = build_and_test(&BuildInputs {
+        listener: &progress::FanOut(vec![listener, &recorder]),
+        ..inputs.clone()
+    });
     if result.is_ok() {
         listener.say(format!("dist: {}", inputs.build_dir.join("dist").display()));
         // A tier that did not run is stated, never silently absent — a green
@@ -939,35 +954,17 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
             listener.say("tests: none run (--test none)");
         }
     }
+    if let Some(path) = inputs.timings
+        && let Err(error) = timings::save(path, &recorder.into_timings())
+    {
+        listener.event(Event::Message(
+            progress::Level::Err,
+            format!("warning: cannot write {}: {error:#}", path.display()),
+        ));
+    }
     listener.event(Event::Done {
         ok: matches!(result, Ok(true)),
     });
-    result
-}
-
-/// Runs [`execute_build`] with a [`timings::TimingsRecorder`] watching
-/// alongside `inputs.listener`, starting from the history at
-/// `timings_path`, then saves the updated history there — whether the run
-/// passed, failed or erred, since only passed work is recorded. A history
-/// that cannot be read is no history; one that cannot be written is a
-/// warning on stderr, never a failed build.
-fn execute_timed(inputs: BuildInputs, timings_path: &Path) -> Result<bool> {
-    let listener = inputs.listener;
-    let recorder = timings::TimingsRecorder::new(timings::load(timings_path));
-    let fan_out = progress::FanOut(vec![listener, &recorder]);
-    let result = execute_build(&BuildInputs {
-        listener: &fan_out,
-        ..inputs
-    });
-    if let Err(error) = timings::save(timings_path, &recorder.into_timings()) {
-        listener.event(Event::Message(
-            progress::Level::Err,
-            format!(
-                "warning: cannot write {}: {error:#}",
-                timings_path.display()
-            ),
-        ));
-    }
     result
 }
 
@@ -2024,6 +2021,7 @@ mod tests {
             verbose: false,
             jobs: None,
             notes: &[],
+            timings: None,
         }
     }
 
@@ -2142,15 +2140,42 @@ mod tests {
 
         let recipes = vec![ok_recipe()];
         let selection = no_tiers();
-        let ok = execute_timed(
-            inputs(&resolved, &build_dir, &recipes, true, false, &selection),
-            &path,
-        )
-        .unwrap();
-        assert!(ok);
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.timings = Some(&path);
+        assert!(execute_build(&in_).unwrap());
 
         let timings = timings::load(&path).expect("timings.yaml written");
         assert!(timings.phases.contains_key(&Phase::Build), "{timings:?}");
+    }
+
+    /// A timing history that cannot be written does not fail the build: it
+    /// is a warning on stderr, sent before `Done` so every listener sees it.
+    #[test]
+    fn an_unwritable_timing_history_is_a_warning_before_done() {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let resolved = fixture_resolved(&workspace);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join("t");
+        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
+        // `.zpr-build` is a file, so no history can be written below it.
+        std::fs::write(tmp.path().join(".zpr-build"), "").unwrap();
+        let path = timings::timings_path(tmp.path());
+
+        let recipes = vec![ok_recipe()];
+        let selection = no_tiers();
+        let recorder = Recorder::default();
+        let mut in_ = inputs(&resolved, &build_dir, &recipes, true, false, &selection);
+        in_.listener = &recorder;
+        in_.timings = Some(&path);
+        assert!(execute_build(&in_).unwrap());
+
+        let events = recorder.events();
+        let warning = events.iter().position(|event| {
+            matches!(event, Event::Message(progress::Level::Err, text)
+                if text.starts_with(&format!("warning: cannot write {}: ", path.display())))
+        });
+        assert!(warning.is_some(), "{events:?}");
+        assert_eq!(events.last(), Some(&Event::Done { ok: true }));
     }
 
     /// Verification must cover the **whole distribution** the recipe table

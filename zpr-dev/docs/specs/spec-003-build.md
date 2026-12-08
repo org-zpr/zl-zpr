@@ -115,7 +115,8 @@ concurrent runs never share one, and is removed however the build ends.
   passed step took, how many unit-test results the unit tier reported and
   how many crates the build compiled; failed and skipped work keeps the
   previous run's value. It is local machine state for estimating the next
-  run's remaining time, not part of the report. Reading it never fails a
+  run's remaining time, not part of the report. Of two builds of one
+  checkout, the one that finishes last writes the file. Reading it never fails a
   build: a missing, unreadable or malformed file is no history, and a file
   that cannot be written is a `warning:` on stderr, not a failure.
 
