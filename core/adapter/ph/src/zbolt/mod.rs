@@ -182,9 +182,9 @@ pub fn check_egress(
     check_egress_at(datagram, dst, budget, counters, Instant::now())
 }
 
-/// [check_egress] at `now`: the H1 property test drives the guard itself
-/// with explicit instants.
-fn check_egress_at(
+/// [check_egress] at `now`: the H1 property test and the link layer's
+/// tests drive the guard itself with explicit instants.
+pub(crate) fn check_egress_at(
     datagram: &[u8],
     dst: IpAddr,
     budget: &budget::ProbeBudget,

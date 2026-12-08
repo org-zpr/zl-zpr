@@ -64,7 +64,6 @@ pub struct PairKey {
 impl PairKey {
     /// Derive a pair key's key id and tag keys from the 32-byte key the
     /// visa service gave the pair.
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn from_bytes(key: &[u8; 32]) -> PairKey {
         let derived_id = blake3::derive_key(KEY_ID_CONTEXT, key);
         let mut key_id = [0u8; KEY_ID_LEN];
@@ -78,7 +77,6 @@ impl PairKey {
 
     /// The key id: public, the same for both Zodes of the pair, different
     /// for a different key.
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn key_id(&self) -> [u8; KEY_ID_LEN] {
         self.key_id
     }
@@ -193,7 +191,6 @@ pub struct Answering {
 impl Answering {
     /// Open (or reopen) the window for `peer_cn` until now +
     /// `LINK_UP_WINDOW`. See [Self::open_at].
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn open(&self, peer_cn: &str, key: PairKey) {
         self.open_at(peer_cn, key, Instant::now());
     }
@@ -227,7 +224,6 @@ impl Answering {
     /// until reopened, and keeps its replay cache, because the key may
     /// still come back (see the lifetime invariant on [Answering]). An
     /// unknown CN is a no-op.
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn close(&self, peer_cn: &str) {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         for window in windows
@@ -242,7 +238,6 @@ impl Answering {
     /// peer that has left the topology. Only safe because a retired key
     /// never returns (see the lifetime invariant on [Answering]). An
     /// unknown CN is a no-op.
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn retire(&self, peer_cn: &str) {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         windows.retain(|_, window| window.peer_cn != peer_cn);
@@ -286,7 +281,6 @@ impl Answering {
 
 /// How many Probes one run sends. [ProbeRun] enforces it: a run cannot
 /// mint more nonces, whatever its caller does.
-#[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
 pub const PROBES_PER_RUN: usize = 3;
 
 /// A fresh Probe under `key`: a random nonce, tagged with the probe key.
@@ -349,7 +343,6 @@ impl ProbeRuns {
     /// Start the run for `peer_cn` toward `lan_peer` under `key`,
     /// replacing any run for that CN: the old run's nonces stop verifying
     /// and its [ProbeRun::verified] resolves `false`.
-    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn start(&self, peer_cn: &str, key: PairKey, lan_peer: SocketAddr) -> ProbeRun {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let key_id = key.key_id;
@@ -412,7 +405,6 @@ fn lock(runs: &Mutex<RunMap>) -> std::sync::MutexGuard<'_, RunMap> {
 
 /// A live probe run, from [ProbeRuns::start]. Dropping it ends the run:
 /// its pending nonces are forgotten.
-#[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
 pub struct ProbeRun {
     /// The registry the run lives in.
     runs: Arc<Mutex<RunMap>>,
@@ -426,7 +418,6 @@ pub struct ProbeRun {
     verified: watch::Receiver<bool>,
 }
 
-#[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
 impl ProbeRun {
     /// A fresh Probe for this run, its nonce remembered as pending. `None`
     /// once [PROBES_PER_RUN] have been minted, or once the run has been
@@ -460,7 +451,10 @@ impl ProbeRun {
         }
     }
 
-    /// Whether a reply to this run has verified.
+    /// Whether a reply to this run has verified. The link layer awaits
+    /// [Self::verified] instead; the tests and the fuzz target check it
+    /// directly.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub fn is_verified(&self) -> bool {
         *self.verified.borrow()
     }

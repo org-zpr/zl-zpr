@@ -304,7 +304,18 @@ fn process_topology(asm: &Arc<Assembly>, links: Vec<Link>) -> SetTopologyRespons
             Some(peer) => std::net::SocketAddr::new(peer.addr, peer.port).to_string(),
             None => "unset".to_owned(),
         };
-        info!(target: VSS_RPC, "[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}", link.zpr_addr, link.peer_cn);
+        // ZBOLT v1.1: the peer's LAN candidate, and whether there is a
+        // pair key. The key itself is never logged (H2).
+        let lan_peer = match &link.lan_peer {
+            Some(lan) => std::net::SocketAddr::new(lan.addr, lan.port).to_string(),
+            None => "unset".to_owned(),
+        };
+        let pair_key = if link.zbolt_key.is_some() {
+            "set"
+        } else {
+            "unset"
+        };
+        info!(target: VSS_RPC, "[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}, lan peer {lan_peer}, pair key {pair_key}", link.zpr_addr, link.peer_cn);
     }
     *asm.topology.write().unwrap() = links;
     crate::zode_links::apply_topology(asm);
