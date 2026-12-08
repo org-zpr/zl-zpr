@@ -84,15 +84,19 @@ fn skip_escape(chars: &mut Chars) {
     }
 }
 
-/// Classifies one line of child output, after stripping ANSI escapes.
-/// A line holding `\r` progress redraws is judged by its last frame with
-/// visible text, which is what a terminal would show. Returns `None` for
-/// every line that is not a recognised form.
-pub fn parse_line(line: &str) -> Option<Parsed> {
-    let line = line
-        .split('\r')
+/// The text a terminal would show for one line of child output: ANSI
+/// escapes stripped and, for a line holding `\r` progress redraws, its last
+/// frame with visible text. `None` when no frame has visible text.
+pub fn visible_text(line: &str) -> Option<String> {
+    line.split('\r')
         .map(strip_ansi)
-        .rfind(|frame| !frame.trim().is_empty())?;
+        .rfind(|frame| !frame.trim().is_empty())
+}
+
+/// Classifies one line of child output by its [`visible_text`]. Returns
+/// `None` for every line that is not a recognised form.
+pub fn parse_line(line: &str) -> Option<Parsed> {
+    let line = visible_text(line)?;
     parse_libtest(&line)
         .or_else(|| parse_go_package(&line))
         .or_else(|| parse_script_started(&line))
