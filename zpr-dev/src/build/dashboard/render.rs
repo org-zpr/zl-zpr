@@ -577,17 +577,30 @@ fn live_lines(scripts: &[ScriptView], limit: usize) -> Vec<Line<'static>> {
 fn failure_lines(failures: &[String], width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width);
     let entries: Vec<String> = failures.iter().map(|name| format!("✘ {name}")).collect();
-    // An entry takes at least three columns and two more to separate it,
-    // so no more than this many fit in the strip: try at most that many.
-    let mut shown = entries
-        .len()
-        .min(MAX_FAILURE_ROWS * (width + 2).div_ceil(5));
-    loop {
-        let mut strip = entries[..shown].to_vec();
-        if shown < entries.len() {
-            strip.push(format!("+{} more", entries.len() - shown));
+    // The most leading entries that fit on their own; making room for the
+    // `+N more` count can only hide a few more of them.
+    let mut rows = Vec::new();
+    let mut shown = 0;
+    for entry in &entries {
+        push_entry(&mut rows, entry, width);
+        if rows.len() > MAX_FAILURE_ROWS {
+            break;
         }
-        let rows = pack(&strip, width);
+        shown += 1;
+    }
+    let mut shown = shown.max(1).min(entries.len());
+    loop {
+        let mut rows = Vec::new();
+        for entry in &entries[..shown] {
+            push_entry(&mut rows, entry, width);
+        }
+        if shown < entries.len() {
+            push_entry(
+                &mut rows,
+                &format!("+{} more", entries.len() - shown),
+                width,
+            );
+        }
         if rows.len() <= MAX_FAILURE_ROWS || shown <= 1 {
             return rows
                 .into_iter()
@@ -598,21 +611,17 @@ fn failure_lines(failures: &[String], width: u16) -> Vec<Line<'static>> {
     }
 }
 
-/// `entries` packed into rows of at most `width` columns, two spaces
-/// between entries on a row; an entry that does not fit the current row
-/// starts a new one, wrapped if wider than a row.
-fn pack(entries: &[String], width: usize) -> Vec<String> {
-    let mut rows: Vec<String> = Vec::new();
-    for entry in entries {
-        match rows.last_mut() {
-            Some(row) if columns(row) + 2 + columns(entry) <= width => {
-                row.push_str("  ");
-                row.push_str(entry);
-            }
-            _ => rows.extend(wrap(entry, width)),
+/// Adds `entry` to `rows` (each at most `width` columns): after two spaces
+/// on the last row if it fits there, otherwise on new rows, wrapped if
+/// wider than a row.
+fn push_entry(rows: &mut Vec<String>, entry: &str, width: usize) {
+    match rows.last_mut() {
+        Some(row) if columns(row) + 2 + columns(entry) <= width => {
+            row.push_str("  ");
+            row.push_str(entry);
         }
+        _ => rows.extend(wrap(entry, width)),
     }
-    rows
 }
 
 /// Draws the activity graph: lines per second, newest on the right, each
