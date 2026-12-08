@@ -520,9 +520,9 @@ built yet.
   disconnect, or a rejoin that ends the previous session:
   `session_end_pair_change`), and a pair's key when a topology build no longer
   gives the pair the LAN fields (the pair left the topology, or failed the
-  gate). A build evicts only keys minted before it started, so a build that
-  waited on a lookup cannot undo the key a rejoin's first sync minted
-  meanwhile. A restart mints fresh keys. Keys are never logged (`ZboltKey`'s
+  gate). Only a build from the current policy evicts, and only keys minted
+  before it started, so neither a queued build from an older policy nor a
+  build that waited on a lookup can undo a key the other end already holds. A restart mints fresh keys. Keys are never logged (`ZboltKey`'s
   `Debug` prints `ZboltKey(..)`). "Both ends hold the same key" is best
   effort: a Zode left with a stale key fails its probes and falls back to v1
   behaviour.

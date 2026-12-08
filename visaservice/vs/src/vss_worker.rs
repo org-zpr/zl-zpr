@@ -975,8 +975,8 @@ async fn vss_do_set_topology(
 /// - a direct link gets the **LAN fields** (ZBOLT v1.1, org-zpr/zl-zipline#340) only
 ///   under the same-public-IP gate ([lan_gate_holds]) and when either end has a LAN
 ///   candidate: `lan_peer` is the peer's candidate, if it has one, and `zbolt_key` the
-///   pair's key ([crate::topology_mgr::TopologyMgr::zbolt_key]). Every other pair of
-///   `node_addr` loses a key older than this build
+///   pair's key ([crate::topology_mgr::TopologyMgr::zbolt_key]). If `psnap` is the
+///   current policy, every other pair of `node_addr` loses a key older than this build
 ///   ([crate::topology_mgr::TopologyMgr::retain_zbolt_keys_for]).
 ///
 /// A known address is [known_substrate_addr]. A lookup that fails, or a key that cannot
@@ -1038,8 +1038,12 @@ pub(crate) async fn proposed_links(
         }
         links.push(link);
     }
-    asm.topo_mgr
-        .retain_zbolt_keys_for(node_addr, &keep, key_epoch);
+    // Only a build from the current policy evicts keys: a queued build from an older
+    // snapshot may lack a pair the current policy has, whose key its other end holds.
+    if psnap.vinst() == asm.policy_mgr.get_current_snapshot().vinst() {
+        asm.topo_mgr
+            .retain_zbolt_keys_for(node_addr, &keep, key_epoch);
+    }
     Ok(links)
 }
 
@@ -2236,6 +2240,34 @@ mod tests {
             connect_with_lan(&asm, A, SITE_A).await;
             connect_with_lan(&asm, B, "203.0.113.7:7010").await;
             assert_no_lan_fields(&asm, A, B).await;
+        }
+
+        /// A build from a policy snapshot older than the current one (a queued
+        /// `SetTopology`) evicts no key: it may lack a pair the current policy has, whose
+        /// key the other end already holds.
+        #[tokio::test]
+        async fn a_build_from_an_older_policy_evicts_no_key() {
+            let without_ab = [peering(R, A, "link-ra"), peering(R, B, "link-rb")];
+            let asm = build_with(&without_ab, &[R, A, B]).await.0;
+            let old_psnap = asm.policy_mgr.get_current_snapshot();
+            let with_ab = [
+                peering(R, A, "link-ra"),
+                peering(R, B, "link-rb"),
+                peering(A, B, "link-ab"),
+            ];
+            let cns: Vec<(IpAddr, &str)> = [R, A, B].iter().map(|n| (ip(n), *n)).collect();
+            asm.policy_mgr
+                .update_policy_from_container_bytes(
+                    crate::test_helpers::policy_with_peerings_and_node_cns(&with_ab, &cns),
+                )
+                .await
+                .unwrap();
+            connect_with_lan(&asm, A, SITE_A).await;
+            connect_with_lan(&asm, B, SITE_B).await;
+            let key = pair_key_of(&asm, A, B).await;
+            let stale = proposed_links(&asm, &old_psnap, &ip(A)).await.unwrap();
+            assert!(stale.iter().all(|link| link.zpr_addr != ip(B)));
+            assert_eq!(pair_key_of(&asm, A, B).await, key);
         }
 
         #[tokio::test]
