@@ -973,7 +973,7 @@ async fn vss_do_set_topology(
 /// - a **direct link** is proposed only when both ends have a known address, and its
 ///   `peer` is the other end's. Which end dials is the Zodes' rule, not copied here;
 /// - a direct link gets the **LAN fields** (ZBOLT v1.1, org-zpr/zl-zipline#340) only
-///   under the same-public-IP gate ([lan_fields_apply]) and when either end has a LAN
+///   under the same-public-IP gate ([lan_gate_holds]) and when either end has a LAN
 ///   candidate: `lan_peer` is the peer's candidate, if it has one, and `zbolt_key` the
 ///   pair's key ([crate::topology_mgr::TopologyMgr::zbolt_key]). Every other pair of
 ///   `node_addr` loses a key older than this build
@@ -1000,6 +1000,7 @@ pub(crate) async fn proposed_links(
     let own_policy_addr = crate::connection_control::substrate_addr_from_topology(psnap, node_addr);
     let own_addr = known_substrate_addr(asm, own_policy_addr, node_addr).await?;
     let own_lan = asm.lan_candidates.get(node_addr);
+    let own_has_policy_addr = has_policy_addr(psnap, node_addr);
     let mut links = Vec::with_capacity(candidates.len());
     // The peers whose link got LAN fields: their pair keys are kept.
     let mut keep = Vec::new();
@@ -1022,12 +1023,10 @@ pub(crate) async fn proposed_links(
             port: addr.port(),
         });
         let peer_lan = asm.lan_candidates.get(&link.zpr_addr);
-        // Cheap checks first: most links (relay links, pairs without a candidate) never
-        // need the gate's lookup of the peer's policy address, which walks its links.
         if !is_relay_link
             && (own_lan.is_some() || peer_lan.is_some())
-            && lan_fields_apply(own_policy_addr, own_addr, peer_addr, || {
-                crate::connection_control::substrate_addr_from_topology(psnap, &link.zpr_addr)
+            && lan_gate_holds(own_has_policy_addr, own_addr, peer_addr, || {
+                has_policy_addr(psnap, &link.zpr_addr)
             })
         {
             link.lan_peer = peer_lan.map(|addr| SockAddr {
@@ -1046,28 +1045,37 @@ pub(crate) async fn proposed_links(
 
 /// The same-public-IP gate of ZBOLT v1.1 (`docs/plans/2026-12-08-zbolt-v1.1.md`,
 /// "Design" section 2): true when a direct link may carry LAN fields. Neither end has a
-/// policy address on any of its links (`own_policy_addr`, and `peer_policy_addr()`,
-/// both from [crate::connection_control::substrate_addr_from_topology], so the answer is
-/// the same from either end; the peer's is looked up last, only when the rest holds),
-/// and both ends' known addresses (`*_addr`, from
-/// [known_substrate_addr], which without a policy address is the relay's observation
-/// stored as the `SUBSTRATE_ADDR` claim, so the gate survives a visa-service restart)
-/// have the same IP after canonicalization: two Zodes seen behind one NAT. An
-/// IPv4-mapped IPv6 observation equals its IPv4 form. The caller excludes relay links.
-fn lan_fields_apply(
-    own_policy_addr: Option<SocketAddr>,
+/// policy address on any of its links ([has_policy_addr], the same test for both ends, so
+/// the answer is the same from either end; the peer's is evaluated last, only when the
+/// rest holds), and both ends' known addresses (`*_addr`, from [known_substrate_addr],
+/// which without a policy address is the relay's observation stored as the
+/// `SUBSTRATE_ADDR` claim, so the gate survives a visa-service restart) have the same IP
+/// after canonicalization: two Zodes seen behind one NAT. An IPv4-mapped IPv6
+/// observation equals its IPv4 form. The caller excludes relay links.
+fn lan_gate_holds(
+    own_has_policy_addr: bool,
     own_addr: Option<SocketAddr>,
     peer_addr: Option<SocketAddr>,
-    peer_policy_addr: impl FnOnce() -> Option<SocketAddr>,
+    peer_has_policy_addr: impl FnOnce() -> bool,
 ) -> bool {
-    if own_policy_addr.is_some() {
+    if own_has_policy_addr {
         return false;
     }
     let same_ip = match (own_addr, peer_addr) {
         (Some(own), Some(peer)) => own.ip().to_canonical() == peer.ip().to_canonical(),
         _ => false,
     };
-    same_ip && peer_policy_addr().is_none()
+    same_ip && !peer_has_policy_addr()
+}
+
+/// True if policy declares a substrate address for `node` on any of its links, whether
+/// or not it resolves. One pass over the node's own peer list, no allocation: the gate
+/// asks it for every eligible pair of a topology build.
+fn has_policy_addr(psnap: &PolicySnapshot, node: &IpAddr) -> bool {
+    psnap
+        .policy()
+        .get_peers_for_node(node)
+        .is_some_and(|peers| peers.iter().any(|peer| peer.local_substrate.is_some()))
 }
 
 /// The known substrate address of `node` (plan p37 rule 3): `policy_addr`, its
