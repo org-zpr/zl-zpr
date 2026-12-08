@@ -120,6 +120,8 @@ pub enum FastpathCounterType {
     ZboltProbesSent,
     ZboltProbeRepliesSent,
     ZboltProbesDroppedBudget, // over the probe budget, or a full replay cache
+    ZboltProbesDroppedBadTag, // no key it could be under, a bad tag, or (a reply) the wrong source
+    ZboltProbesDroppedReplay, // a nonce already answered, or not awaited
 
     #[cfg(debug_assertions)]
     ActorPacketsOutOfOrder,
@@ -251,6 +253,8 @@ impl FastpathCounterType {
             Self::ZboltProbesSent => "ZBOLT Probes Sent",
             Self::ZboltProbeRepliesSent => "ZBOLT Probe Replies Sent",
             Self::ZboltProbesDroppedBudget => "ZBOLT Probes Dropped (Budget)",
+            Self::ZboltProbesDroppedBadTag => "ZBOLT Probes Dropped (Bad Tag)",
+            Self::ZboltProbesDroppedReplay => "ZBOLT Probes Dropped (Replay)",
 
             #[cfg(debug_assertions)]
             Self::ActorPacketsOutOfOrder => "Actor Packets Out-Of-Order",

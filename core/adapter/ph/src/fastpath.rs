@@ -158,9 +158,7 @@ impl FastpathWorker {
         // A datagram under the ZPI reserved for ZBOLT is not ZDP: it goes to
         // ZBOLT before the peer lookup, and ZDP never sees it (docs/ZBOLT.md).
         if pkt.body().first() == Some(&ZPI_ZBOLT) {
-            crate::zbolt::receive(pkt.body(), &self.batch_counters);
-            self.buffers.push(pkt.destroy());
-            return;
+            return self.zbolt_ingress(peer_sa, interface_addr, pkt);
         }
 
         // Lookup peer by its substrate address.
@@ -770,6 +768,33 @@ impl FastpathWorker {
             dst: addrs.dst(),
             src: addrs.src(),
         });
+    }
+
+    /// Receive a ZBOLT datagram from `peer_sa` that arrived on
+    /// `interface_addr`. If ZBOLT answers it (a ProbeReply to a Probe), the
+    /// reply overwrites the datagram in its own buffer, which is the same
+    /// length by construction, and goes back to `peer_sa` from
+    /// `interface_addr` through [Self::zbolt_egress], the same guard and
+    /// budget as every probe. Otherwise the buffer returns to the pool.
+    fn zbolt_ingress(
+        &mut self,
+        peer_sa: &SubstrateAddr,
+        interface_addr: &net_defs::ScopedIpAddr,
+        mut pkt: Packet,
+    ) {
+        let reply =
+            crate::zbolt::receive(pkt.body(), *peer_sa, &self.asm.probes, &self.batch_counters);
+        let Some(reply) = reply else {
+            self.buffers.push(pkt.destroy());
+            return;
+        };
+        let reply = crate::zbolt::wire::encode(reply);
+        if reply.len() != pkt.body().len() {
+            // Never happens (a reply is a probe's size); drop, never panic.
+            return self.drop_and_count(pkt, FastpathCounterType::ZboltEgressRefused);
+        }
+        pkt.body_mut().copy_from_slice(&reply);
+        self.zbolt_egress(pkt, *peer_sa, *interface_addr);
     }
 
     /// Egress a ZBOLT datagram to `dst`, from `src`
@@ -1556,21 +1581,22 @@ mod test {
         let null_marked = zbolt_marked_null_packet(b"a key-management message");
         let probe = zbolt_probe_bytes(0x81);
         let reply = zbolt_probe_bytes(0x82);
-        let cases: [(&[u8], FastpathCounterType); 7] = [
-            (&[0x5A, 0x80], FastpathCounterType::ZboltPunchesReceived),
-            (&[0x5A, 0x83], FastpathCounterType::ZboltDroppedUnknownType),
-            (&[0x5A, 0x00], FastpathCounterType::ZboltDroppedMalformed),
-            (&[0x5A, 0x81], FastpathCounterType::ZboltDroppedMalformed),
-            (&null_marked, FastpathCounterType::ZboltDroppedMalformed),
-            (&probe, FastpathCounterType::ZboltProbesReceived),
-            (&reply, FastpathCounterType::ZboltProbeRepliesReceived),
+        use FastpathCounterType::*;
+        let cases: [(&[u8], &[FastpathCounterType]); 7] = [
+            (&[0x5A, 0x80], &[ZboltPunchesReceived]),
+            (&[0x5A, 0x83], &[ZboltDroppedUnknownType]),
+            (&[0x5A, 0x00], &[ZboltDroppedMalformed]),
+            (&[0x5A, 0x81], &[ZboltDroppedMalformed]),
+            (&null_marked, &[ZboltDroppedMalformed]),
+            (&probe, &[ZboltProbesReceived, ZboltProbesDroppedBadTag]),
+            (&reply, &[ZboltProbeRepliesReceived]),
         ];
         for sender in [ZboltSender::UnknownAddress, ZboltSender::KeyingLink] {
             for (datagram, expected) in cases {
                 let what = format!("{datagram:02x?} from {sender:?}");
                 let (counters, dispatched, returned) = zbolt_ingress(sender, datagram);
                 for (counter, value) in counters.iter() {
-                    let want = u64::from(counter == expected);
+                    let want = u64::from(expected.contains(&counter));
                     assert_eq!(value.get_count(), want, "{counter} for {what}");
                 }
                 assert!(!dispatched, "nothing is dispatched for {what}");
@@ -1672,6 +1698,153 @@ mod test {
         assert_eq!(count(FastpathCounterType::ZboltProbesSent), max as u64);
         assert_eq!(count(FastpathCounterType::ZboltProbesDroppedBudget), 1);
         assert_eq!(count(FastpathCounterType::ZboltEgressRefused), 0);
+    }
+
+    /// A worker whose assembly has a ZBOLT answering window open for
+    /// "peer-b" under the key `[1; 32]`, and that key.
+    fn zbolt_answering_worker() -> (FastpathWorker, crate::zbolt::probe::PairKey) {
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let key = crate::zbolt::probe::PairKey::from_bytes(&[1; 32]);
+        asm.probes.answering.open("peer-b", key.clone());
+        (test_worker(asm), key)
+    }
+
+    /// Feed `datagram` to `worker`'s substrate ingress from `peer_sa` on
+    /// `interface` (the [zbolt_egress_addrs] pair).
+    fn zbolt_ingress_on(worker: &mut FastpathWorker, datagram: &[u8]) {
+        let (peer_sa, interface) = zbolt_egress_addrs();
+        let mut pkts = Vec::new();
+        assert_eq!(worker.get_fresh_packets(1, &mut pkts), 1, "a free buffer");
+        let mut pkt = pkts.pop().unwrap();
+        pkt.put(datagram);
+        worker.substrate_ingress(&peer_sa, &interface, pkt);
+    }
+
+    /// The bytes of a Probe under `key` with nonce `[n; 16]`.
+    fn zbolt_valid_probe(key: &crate::zbolt::probe::PairKey, n: u8) -> Vec<u8> {
+        let fields = crate::zbolt::probe::test_probe(key, [n; crate::zbolt::wire::NONCE_LEN]);
+        crate::zbolt::wire::encode(crate::zbolt::wire::Message::Probe(fields))
+    }
+
+    /// zl-zipline#341 (H3): a valid probe in an open window is answered
+    /// once, to its source, from the address it arrived at, with a
+    /// ProbeReply of the same length carrying its nonce. The same datagram
+    /// again gets nothing. ZDP's counters do not move.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_probe_in_an_open_window_is_answered_once_to_its_source() {
+        use crate::zbolt::wire;
+        let (mut worker, key) = zbolt_answering_worker();
+        let (peer_sa, interface) = zbolt_egress_addrs();
+        let probe = zbolt_valid_probe(&key, 2);
+
+        zbolt_ingress_on(&mut worker, &probe);
+        let out = worker.substrate_egress_q.pop().expect("a reply");
+        assert!(worker.substrate_egress_q.is_empty(), "exactly one reply");
+        assert_eq!((out.dst, out.src), (peer_sa, interface));
+        assert_eq!(out.pkt.body().len(), probe.len());
+        let Ok(wire::Message::ProbeReply(fields)) = wire::decode(out.pkt.body()) else {
+            panic!("not a ProbeReply: {:02x?}", out.pkt.body());
+        };
+        assert_eq!(fields.nonce, [2; wire::NONCE_LEN]);
+        assert!(crate::zbolt::probe::test_is_reply(&key, &fields));
+        worker.buffers.push(out.pkt.destroy());
+
+        zbolt_ingress_on(&mut worker, &probe);
+        assert!(
+            worker.substrate_egress_q.is_empty(),
+            "a replay gets nothing"
+        );
+
+        let count = |counter: FastpathCounterType| worker.batch_counters[counter].get_count();
+        assert_eq!(count(FastpathCounterType::ZboltProbesReceived), 2);
+        assert_eq!(count(FastpathCounterType::ZboltProbeRepliesSent), 1);
+        assert_eq!(count(FastpathCounterType::ZboltProbesDroppedReplay), 1);
+        for flat in [
+            FastpathCounterType::BadStructure,
+            FastpathCounterType::UnknownZpi,
+            FastpathCounterType::DispatchedToMgmt,
+        ] {
+            assert_eq!(count(flat), 0, "{flat}");
+        }
+    }
+
+    /// zl-zipline#341: a probe that is not authentic gets no reply: a wrong
+    /// tag, an unknown key, no open window, and an expired window. Its
+    /// buffer goes back to the pool and it counts as `Dropped (Bad Tag)`.
+    #[tokio::test(flavor = "local")]
+    async fn test_an_unauthentic_probe_gets_no_reply() {
+        use crate::zbolt::probe::PairKey;
+        let mut wrong_tag = zbolt_valid_probe(&PairKey::from_bytes(&[1; 32]), 2);
+        *wrong_tag.last_mut().unwrap() ^= 1;
+        let unknown_key = zbolt_valid_probe(&PairKey::from_bytes(&[9; 32]), 2);
+        let valid = zbolt_valid_probe(&PairKey::from_bytes(&[1; 32]), 2);
+        let long_ago = std::time::Instant::now()
+            .checked_sub(crate::zode_link_record::LINK_UP_WINDOW + Duration::from_secs(1));
+        for case in ["wrong tag", "unknown key", "no window", "expired window"] {
+            let (mut worker, key) = zbolt_answering_worker();
+            let datagram = match case {
+                "wrong tag" => &wrong_tag,
+                "unknown key" => &unknown_key,
+                _ => &valid,
+            };
+            if case == "no window" {
+                worker.asm.probes.answering.close("peer-b");
+            }
+            if case == "expired window" {
+                let Some(long_ago) = long_ago else { continue };
+                worker.asm.probes.answering.open_at("peer-b", key, long_ago);
+            }
+            let pool = worker.buffers.len();
+            zbolt_ingress_on(&mut worker, datagram);
+            assert!(worker.substrate_egress_q.is_empty(), "{case}: no reply");
+            assert_eq!(worker.buffers.len(), pool, "{case}: buffer returned");
+            let bad_tag =
+                worker.batch_counters[FastpathCounterType::ZboltProbesDroppedBadTag].get_count();
+            assert_eq!(bad_tag, 1, "{case}");
+        }
+    }
+
+    /// zl-zipline#341: a ProbeReply is never answered, even one valid under
+    /// an open window's key.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_reply_is_never_answered() {
+        use crate::zbolt::wire;
+        let (mut worker, key) = zbolt_answering_worker();
+        let probe = crate::zbolt::probe::test_probe(&key, [2; wire::NONCE_LEN]);
+        let answered = worker.asm.probes.answering.answer(&probe).unwrap();
+        zbolt_ingress_on(
+            &mut worker,
+            &wire::encode(wire::Message::ProbeReply(answered.reply)),
+        );
+        assert!(worker.substrate_egress_q.is_empty());
+        assert_eq!(
+            worker.batch_counters[FastpathCounterType::ZboltProbeRepliesSent].get_count(),
+            0
+        );
+    }
+
+    /// zl-zipline#341: an answer goes through the probe budget like any
+    /// probe. With the source's destination allowance spent, a valid probe
+    /// gets no reply and counts as `Dropped (Budget)`; its nonce is still
+    /// recorded, so a second copy is a replay.
+    #[tokio::test(flavor = "local")]
+    async fn test_an_answer_over_budget_is_not_sent() {
+        let (mut worker, key) = zbolt_answering_worker();
+        let (peer_sa, _) = zbolt_egress_addrs();
+        for _ in 0..crate::zbolt::budget::PROBE_DEST_MAX {
+            worker.asm.probes.budget.admit(peer_sa.ip()).unwrap();
+        }
+        let probe = zbolt_valid_probe(&key, 2);
+        let pool = worker.buffers.len();
+        zbolt_ingress_on(&mut worker, &probe);
+        assert!(worker.substrate_egress_q.is_empty());
+        assert_eq!(worker.buffers.len(), pool, "buffer returned");
+        zbolt_ingress_on(&mut worker, &probe);
+        let count = |counter: FastpathCounterType| worker.batch_counters[counter].get_count();
+        assert_eq!(count(FastpathCounterType::ZboltProbesDroppedBudget), 1);
+        assert_eq!(count(FastpathCounterType::ZboltProbeRepliesSent), 0);
+        assert_eq!(count(FastpathCounterType::ZboltProbesDroppedReplay), 1);
     }
 
     /// PR #26 review: a ZBOLT packet's buffer goes back to the worker's pool

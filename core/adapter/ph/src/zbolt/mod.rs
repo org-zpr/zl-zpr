@@ -9,8 +9,10 @@
 //! The module keeps its concerns apart:
 //!
 //! - [wire]: encoding and decoding ZBOLT datagrams. Pure functions, no I/O.
-//! - Receiving ([receive]): classifying, counting and dropping a received
-//!   datagram.
+//! - Receiving ([receive]): classifying and counting a received datagram,
+//!   and answering a Probe under an open answering window
+//!   ([probe::Answering]).
+//! - Probe authentication ([probe]): pair keys, tags, nonces, windows.
 //! - Checking a datagram about to be sent ([check_egress]): the ZBOLT
 //!   egress is unencrypted, so it sends nothing but ZBOLT messages, and
 //!   every Probe and ProbeReply must fit the probe [budget] (H1).
@@ -21,6 +23,7 @@
 //! ZBOLT's.
 
 pub mod budget;
+pub mod probe;
 pub mod puncher;
 pub mod wire;
 
@@ -28,31 +31,119 @@ use crate::counters::{FastpathCounterType, FastpathCounters};
 use crate::prelude::*;
 use crate::queues::MgmtSubstrateEgress;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
-/// Receive a ZBOLT datagram: substrate ingress hands over every datagram
-/// whose first byte is `ZPI_ZBOLT`, before any ZDP processing. It is counted
-/// and dropped. Nothing here answers it, creates state or starts a link: a
-/// punch has done its job on the sender's NAT before it arrives, and
-/// probes are not answered yet.
-pub fn receive(datagram: &[u8], counters: &FastpathCounters) {
-    let counter = match wire::decode(datagram) {
-        Ok(wire::Message::Punch) => FastpathCounterType::ZboltPunchesReceived,
-        Ok(wire::Message::Probe(_)) => FastpathCounterType::ZboltProbesReceived,
-        Ok(wire::Message::ProbeReply(_)) => FastpathCounterType::ZboltProbeRepliesReceived,
-        Err(wire::WireError::Malformed) => FastpathCounterType::ZboltDroppedMalformed,
-        Err(wire::WireError::UnknownType) => FastpathCounterType::ZboltDroppedUnknownType,
-    };
-    counters[counter].increment();
+/// Capacity of the [Probes::incoming] channel. A full channel drops a
+/// report; it never blocks the fastpath.
+pub const INCOMING_PROBES_MAX: usize = 64;
+
+/// A Probe this Zode answered: authenticated under the answering window of
+/// `peer_cn`, from `src`. The link layer uses it as an ICE-style triggered
+/// check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingProbe {
+    /// The peer whose window answered the probe.
+    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+    pub peer_cn: String,
+    /// Where the probe came from (where its reply went).
+    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+    pub src: SocketAddr,
 }
 
 /// ZBOLT probe state a Zode keeps for its whole life, on the `Assembly`.
-/// Fastpath workers share it: a probe reply is steered to whichever worker
-/// its hash picks, so nothing here may be per worker.
-#[derive(Debug, Default)]
+/// Fastpath workers share it: a probe or reply is steered to whichever
+/// worker its hash picks, so nothing here may be per worker.
+#[derive(Debug)]
 pub struct Probes {
     /// The budget every Probe and ProbeReply sent passes ([check_egress]).
     pub budget: budget::ProbeBudget,
+    /// The answering windows (rule L3): which probes this Zode answers.
+    pub answering: probe::Answering,
+    /// Every answered Probe is reported here, for the link layer.
+    pub incoming: mpsc::Sender<IncomingProbe>,
+    /// The receiving end of `incoming` until [Probes::take_incoming] hands
+    /// it out.
+    incoming_rx: Mutex<Option<mpsc::Receiver<IncomingProbe>>>,
+}
+
+impl Default for Probes {
+    /// Fresh probe state: the compiled-in budget, no window open, and the
+    /// incoming channel with its receiver waiting to be taken.
+    fn default() -> Self {
+        let (incoming, incoming_rx) = mpsc::channel(INCOMING_PROBES_MAX);
+        Probes {
+            budget: Default::default(),
+            answering: Default::default(),
+            incoming,
+            incoming_rx: Mutex::new(Some(incoming_rx)),
+        }
+    }
+}
+
+impl Probes {
+    /// The receiving end of [Probes::incoming], once: `Some` on the first
+    /// call, `None` after. The link layer takes it at startup.
+    #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
+    pub fn take_incoming(&self) -> Option<mpsc::Receiver<IncomingProbe>> {
+        self.incoming_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+/// Receive a ZBOLT datagram from `src`: substrate ingress hands over every
+/// datagram whose first byte is `ZPI_ZBOLT`, before any ZDP processing. It
+/// is counted, and returns the one datagram to send back to `src`, if any:
+///
+/// - a Punch is dropped: it has done its job on the sender's NAT before it
+///   arrives;
+/// - a Probe that `probes.answering` answers gets a ProbeReply of the same
+///   length (H3), and is reported on `probes.incoming` (a full or closed
+///   channel drops the report; the reply is still sent);
+/// - anything else is dropped, counted by why.
+///
+/// Nothing here creates a link. The reply still has to pass
+/// [check_egress], and its budget, on the way out.
+pub fn receive(
+    datagram: &[u8],
+    src: SocketAddr,
+    probes: &Probes,
+    counters: &FastpathCounters,
+) -> Option<wire::Message> {
+    let count = |counter: FastpathCounterType| counters[counter].increment();
+    match wire::decode(datagram) {
+        Ok(wire::Message::Punch) => count(FastpathCounterType::ZboltPunchesReceived),
+        Ok(wire::Message::Probe(fields)) => {
+            count(FastpathCounterType::ZboltProbesReceived);
+            match probes.answering.answer(&fields) {
+                Ok(answered) => {
+                    let report = IncomingProbe {
+                        peer_cn: answered.peer_cn,
+                        src,
+                    };
+                    // A full or closed channel loses only the report.
+                    let _ = probes.incoming.try_send(report);
+                    return Some(wire::Message::ProbeReply(answered.reply));
+                }
+                Err(rejected) => count(rejected_counter(rejected)),
+            }
+        }
+        Ok(wire::Message::ProbeReply(_)) => count(FastpathCounterType::ZboltProbeRepliesReceived),
+        Err(wire::WireError::Malformed) => count(FastpathCounterType::ZboltDroppedMalformed),
+        Err(wire::WireError::UnknownType) => count(FastpathCounterType::ZboltDroppedUnknownType),
+    }
+    None
+}
+
+/// The counter a rejected Probe or ProbeReply moves.
+fn rejected_counter(rejected: probe::ProbeRejected) -> FastpathCounterType {
+    match rejected {
+        probe::ProbeRejected::NotAuthentic => FastpathCounterType::ZboltProbesDroppedBadTag,
+        probe::ProbeRejected::Replay => FastpathCounterType::ZboltProbesDroppedReplay,
+        probe::ProbeRejected::CacheFull => FastpathCounterType::ZboltProbesDroppedBudget,
+    }
 }
 
 /// Check a datagram about to go out on the ZBOLT egress to `dst`, which
@@ -204,5 +295,135 @@ mod tests {
                 &counters
             ));
         }
+    }
+
+    /// Probes with a window open for "peer-b" under the key `[1; 32]`.
+    fn probes_with_window() -> (Probes, probe::PairKey) {
+        let probes = Probes::default();
+        let key = probe::PairKey::from_bytes(&[1; 32]);
+        probes.answering.open("peer-b", key.clone());
+        (probes, key)
+    }
+
+    /// The source the receive tests' datagrams come from.
+    fn source() -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, 9], 5000))
+    }
+
+    /// The bytes of a Probe under `key` with nonce `[n; 16]`.
+    fn probe_bytes(key: &probe::PairKey, n: u8) -> Vec<u8> {
+        wire::encode(wire::Message::Probe(probe::test_probe(
+            key,
+            [n; wire::NONCE_LEN],
+        )))
+    }
+
+    /// An answered probe is reported once on the incoming channel, with
+    /// its window's CN and its source; a replay, an unauthentic probe, a
+    /// ProbeReply and a punch report nothing.
+    #[test]
+    fn test_an_answered_probe_is_reported_once() {
+        let (probes, key) = probes_with_window();
+        let mut incoming = probes.take_incoming().expect("the receiver");
+        let counters = FastpathCounters::default();
+        let probe = probe_bytes(&key, 2);
+        let reply = receive(&probe, source(), &probes, &counters);
+        let Some(wire::Message::ProbeReply(fields)) = reply else {
+            panic!("no reply: {reply:?}");
+        };
+        assert_eq!(fields.nonce, [2; wire::NONCE_LEN]);
+        assert!(probe::test_is_reply(&key, &fields));
+        let reported = incoming.try_recv().expect("reported");
+        assert_eq!(
+            (reported.peer_cn.as_str(), reported.src),
+            ("peer-b", source())
+        );
+
+        let other = probe::PairKey::from_bytes(&[9; 32]);
+        let reply_bytes = wire::encode(wire::Message::ProbeReply(fields));
+        for datagram in [
+            probe.clone(),
+            probe_bytes(&other, 3),
+            reply_bytes,
+            wire::encode(wire::Message::Punch),
+        ] {
+            assert_eq!(
+                receive(&datagram, source(), &probes, &counters),
+                None,
+                "{datagram:02x?}"
+            );
+        }
+        assert!(incoming.try_recv().is_err(), "nothing else is reported");
+    }
+
+    /// The incoming channel never blocks receive: with its receiver never
+    /// drained, 65 answered probes all get replies and the channel holds
+    /// 64; with the receiver dropped, probes are still answered.
+    #[test]
+    fn test_a_full_incoming_channel_drops_silently() {
+        let (probes, key) = probes_with_window();
+        let other = probe::PairKey::from_bytes(&[9; 32]);
+        probes.answering.open("peer-c", other.clone());
+        let mut incoming = probes.take_incoming().expect("the receiver");
+        let counters = FastpathCounters::default();
+        for n in 0..65u8 {
+            let key = if n < 40 { &key } else { &other };
+            assert!(
+                receive(&probe_bytes(key, n), source(), &probes, &counters).is_some(),
+                "probe {n}"
+            );
+        }
+        let mut held = 0;
+        while incoming.try_recv().is_ok() {
+            held += 1;
+        }
+        assert_eq!(held, INCOMING_PROBES_MAX);
+
+        drop(incoming);
+        assert!(receive(&probe_bytes(&other, 200), source(), &probes, &counters).is_some());
+    }
+
+    /// The incoming receiver is handed out once.
+    #[test]
+    fn test_take_incoming_returns_the_receiver_once() {
+        let probes = Probes::default();
+        assert!(probes.take_incoming().is_some());
+        assert!(probes.take_incoming().is_none());
+    }
+
+    /// Each reason a probe gets no answer moves its counter: a bad tag or
+    /// unknown key (Bad Tag), a replay (Replay) and a full replay cache
+    /// (Budget). Every well-formed probe counts as received.
+    #[test]
+    fn test_a_rejected_probe_is_counted_by_reason() {
+        let (probes, key) = probes_with_window();
+        let counters = FastpathCounters::default();
+        let mut bad = probe::test_probe(&key, [1; wire::NONCE_LEN]);
+        bad.tag[0] ^= 1;
+        assert_eq!(
+            receive(
+                &wire::encode(wire::Message::Probe(bad)),
+                source(),
+                &probes,
+                &counters
+            ),
+            None
+        );
+        for n in 0..probe::ANSWERED_NONCES_MAX as u8 {
+            assert!(receive(&probe_bytes(&key, n), source(), &probes, &counters).is_some());
+        }
+        assert_eq!(
+            receive(&probe_bytes(&key, 0), source(), &probes, &counters),
+            None
+        );
+        assert_eq!(
+            receive(&probe_bytes(&key, 250), source(), &probes, &counters),
+            None
+        );
+        let count = |counter: FastpathCounterType| counters[counter].get_count();
+        assert_eq!(count(FastpathCounterType::ZboltProbesReceived), 67);
+        assert_eq!(count(FastpathCounterType::ZboltProbesDroppedBadTag), 1);
+        assert_eq!(count(FastpathCounterType::ZboltProbesDroppedReplay), 1);
+        assert_eq!(count(FastpathCounterType::ZboltProbesDroppedBudget), 1);
     }
 }
