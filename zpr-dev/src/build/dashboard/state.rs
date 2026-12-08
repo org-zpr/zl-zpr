@@ -24,6 +24,11 @@ use crate::build::timings::Timings;
 /// How many seconds of history [`DashboardState::activity`] returns.
 const ACTIVITY_WINDOW_SECS: usize = 600;
 
+/// The most grid slots a history's result count may pre-size: far above
+/// the about 4,000 results a run reports, low enough that a malformed
+/// history cannot exhaust memory. More results still grow the grid.
+const MAX_HISTORY_CELLS: usize = 1 << 20;
+
 /// What the top bar names: the ref being built and its commit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Header {
@@ -126,7 +131,7 @@ impl DashboardState {
         Self {
             header,
             selected,
-            cells: vec![Cell::Pending; expected_results.unwrap_or(0)],
+            cells: vec![Cell::Pending; expected_results.unwrap_or(0).min(MAX_HISTORY_CELLS)],
             history,
             first_event: None,
             done: None,
@@ -336,7 +341,7 @@ impl DashboardState {
     /// below zero). `None` before the first event, after `Done`, without
     /// history, or when a selected phase still to finish has no history
     /// (it ran under another `--test` selection), since a guess would be
-    /// wrong.
+    /// wrong, or when a malformed history's sum overflows.
     pub fn eta(&self, now: Instant) -> Option<Duration> {
         if self.first_event.is_none() || self.done.is_some() {
             return None;
@@ -344,13 +349,14 @@ impl DashboardState {
         let history = self.history.as_ref()?;
         let mut remaining = Duration::ZERO;
         for phase in &self.selected {
-            remaining += match self.phase(*phase, now) {
+            let left = match self.phase(*phase, now) {
                 PhaseView::Pending => history_duration(history.phases.get(phase))?,
                 PhaseView::Running { elapsed, expected } => expected?.saturating_sub(elapsed),
                 PhaseView::Passed(_) | PhaseView::Failed(_) | PhaseView::Skipped(_) => {
                     Duration::ZERO
                 }
             };
+            remaining = remaining.checked_add(left)?;
         }
         Some(remaining)
     }
@@ -745,6 +751,20 @@ mod tests {
         let t0 = Instant::now();
         s.apply(&Event::PhaseStarted(Phase::Build), t0);
         assert_eq!(s.eta(t0 + secs(1)), None);
+    }
+
+    /// History durations that are each valid but overflow when summed, and
+    /// an absurd result count, read as no ETA and a capped grid rather than
+    /// a panic: bad history never stops a build.
+    #[test]
+    fn huge_history_values_do_not_panic() {
+        let mut history = history(&[(Phase::Build, 1e19), (Phase::Unit, 1e19)]);
+        history.unit_results = Some(usize::MAX);
+        let mut s = state(&[Phase::Build, Phase::Unit], Some(history));
+        let t0 = Instant::now();
+        s.apply(&Event::PhaseStarted(Phase::Build), t0);
+        assert_eq!(s.eta(t0), None);
+        assert_eq!(s.cells().len(), MAX_HISTORY_CELLS);
     }
 
     /// netns tiles follow the planned order, then unplanned steps in start
