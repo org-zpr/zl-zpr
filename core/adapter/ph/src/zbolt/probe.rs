@@ -144,13 +144,17 @@ pub struct Answered {
     pub peer_cn: String,
 }
 
-/// One peer's answering window: open until `until`, under `key`.
+/// One peer's answering window: open until `until`, under `key`. A window
+/// that has expired or been closed answers nothing but keeps its replay
+/// cache, so reopening it under the same key never answers a nonce twice
+/// (H3). Only a different key for the peer replaces the window and its
+/// cache.
 #[derive(Debug)]
 struct Window {
     /// The pair key probes must be under.
     key: PairKey,
-    /// When the window closes (exclusive).
-    until: Instant,
+    /// When the window closes (exclusive); `None` once closed.
+    until: Option<Instant>,
     /// The nonces already answered in this window, at most
     /// [ANSWERED_NONCES_MAX].
     answered: Vec<[u8; NONCE_LEN]>,
@@ -159,9 +163,13 @@ struct Window {
 /// The answering windows (rule L3): this Zode answers a Probe only under
 /// the key of a peer whose window is open, and only once per nonce. Keyed
 /// by peer CN; at most one window per peer.
+///
+/// A window is kept until a new key replaces it, so the map holds one entry
+/// (about 1 KiB at most) per peer CN ever opened, which the peers policy
+/// gives this Zode bound.
 #[derive(Debug, Default)]
 pub struct Answering {
-    /// The open windows, by peer CN.
+    /// The windows, open or shut, by peer CN.
     windows: Mutex<HashMap<String, Window>>,
 }
 
@@ -174,12 +182,13 @@ impl Answering {
     }
 
     /// Open (or reopen) the window for `peer_cn` until `now +
-    /// LINK_UP_WINDOW`. Reopening under the same key (the same key id)
-    /// extends the window and keeps its replay cache, so this is
-    /// idempotent and a replayed probe gets no second reply after a
-    /// reopen; a different key replaces the window and its cache.
+    /// LINK_UP_WINDOW`. Reopening under the same key (the same key id),
+    /// whether the window is open, expired or closed, extends it and keeps
+    /// its replay cache, so this is idempotent and a replayed probe gets no
+    /// second reply after a reopen; a different key replaces the window and
+    /// its cache.
     pub(crate) fn open_at(&self, peer_cn: &str, key: PairKey, now: Instant) {
-        let until = now + LINK_UP_WINDOW;
+        let until = Some(now + LINK_UP_WINDOW);
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         match windows.get_mut(peer_cn) {
             Some(window) if window.key.key_id == key.key_id => window.until = until,
@@ -194,11 +203,15 @@ impl Answering {
         }
     }
 
-    /// Close the window for `peer_cn`, if any. An unknown CN is a no-op.
+    /// Close the window for `peer_cn`, if any: it answers nothing more
+    /// until reopened, and keeps its replay cache. An unknown CN is a
+    /// no-op.
     #[allow(dead_code)] // first caller: org-zpr/zl-zipline#342
     pub fn close(&self, peer_cn: &str) {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        windows.remove(peer_cn);
+        if let Some(window) = windows.get_mut(peer_cn) {
+            window.until = None;
+        }
     }
 
     /// Answer `probe`, now. See [Self::answer_at].
@@ -209,18 +222,18 @@ impl Answering {
     /// Answer `probe` at `now`: it is answered if its key id names the key
     /// of a window open at `now`, its tag verifies under that key, and its
     /// nonce was not answered in that window; the nonce is then recorded.
-    /// Expired windows are removed here.
     ///
     /// [ProbeRejected::NotAuthentic]: no open window has that key, or the
     /// tag fails. [ProbeRejected::Replay]: the nonce was answered in this
     /// window. [ProbeRejected::CacheFull]: the window has answered
     /// [ANSWERED_NONCES_MAX] nonces; a new one is refused and nothing is
-    /// evicted (fail closed).
+    /// evicted (fail closed). An expired or closed window answers nothing
+    /// and keeps its cache.
     fn answer_at(&self, probe: &ProbeFields, now: Instant) -> Result<Answered, ProbeRejected> {
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        windows.retain(|_, window| now < window.until);
         let (peer_cn, window) = windows
             .iter_mut()
+            .filter(|(_, window)| window.until.is_some_and(|until| now < until))
             .find(|(_, window)| verify_probe(&window.key, probe))
             .ok_or(ProbeRejected::NotAuthentic)?;
         if window.answered.contains(&probe.nonce) {
@@ -637,6 +650,36 @@ mod tests {
         answering.answer_at(&probe, t0).unwrap();
         answering.open_at("peer-b", key(), t0);
         assert_eq!(answering.answer_at(&probe, t0), Err(ProbeRejected::Replay));
+    }
+
+    /// Codex review: a window that expires, or is closed, stops answering
+    /// but keeps its replay cache, whatever traffic arrives meanwhile: a
+    /// same-key reopen still treats an answered nonce as a replay (H3: once
+    /// per nonce).
+    #[test]
+    fn test_reopen_after_expiry_or_close_keeps_replay_cache() {
+        for close in [false, true] {
+            let (answering, t0) = open_window();
+            let probe = probe_under(&key(), 2);
+            answering.answer_at(&probe, t0).unwrap();
+            let later = t0 + LINK_UP_WINDOW + Duration::from_secs(1);
+            if close {
+                answering.close("peer-b");
+            }
+            // Unrelated traffic while the window is shut.
+            let check = if close { t0 } else { later };
+            assert_eq!(
+                answering.answer_at(&probe_under(&key(), 3), check),
+                Err(ProbeRejected::NotAuthentic),
+                "close: {close}"
+            );
+            answering.open_at("peer-b", key(), later);
+            assert_eq!(
+                answering.answer_at(&probe, later),
+                Err(ProbeRejected::Replay),
+                "close: {close}"
+            );
+        }
     }
 
     /// Reopening under a new key replaces the window: probes under the old

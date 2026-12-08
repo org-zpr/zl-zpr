@@ -1836,7 +1836,12 @@ mod test {
         let (mut worker, key) = zbolt_answering_worker();
         let (peer_sa, _) = zbolt_egress_addrs();
         for _ in 0..crate::zbolt::budget::PROBE_DEST_MAX {
-            worker.asm.probes.budget.admit(peer_sa.ip()).unwrap();
+            worker
+                .asm
+                .probes
+                .budget
+                .admit_at(peer_sa.ip(), std::time::Instant::now())
+                .unwrap();
         }
         let probe = zbolt_valid_probe(&key, 2);
         let pool = worker.buffers.len();

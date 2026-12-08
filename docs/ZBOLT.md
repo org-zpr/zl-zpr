@@ -131,10 +131,11 @@ is answered only if its key id names the key of a window that is open, its
 tag verifies under that key, and its nonce has not been answered in that
 window. The nonce is then recorded in the window's replay cache, which holds
 at most `ANSWERED_NONCES_MAX` (64) nonces; a 65th distinct nonce is refused
-and nothing is evicted (fail closed). Expired windows are removed when a
-probe is checked. Opening a window again under the same key only extends it
-and keeps its replay cache, so a replayed probe gets no second reply after a
-reopen; a different key replaces the window and its cache.
+and nothing is evicted (fail closed). A window that expires or is closed
+answers nothing but keeps its replay cache. Opening a window again under the
+same key, whether it is open, expired or closed, only extends it and keeps
+its cache, so a replayed probe never gets a second reply; only a different
+key replaces the window and its cache.
 
 The reply carries the probe's key id and nonce and the reply tag. The
 fastpath writes it into the probe's own buffer (the same 42 bytes) and sends

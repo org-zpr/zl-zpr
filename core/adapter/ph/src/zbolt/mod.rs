@@ -32,6 +32,7 @@ use crate::prelude::*;
 use crate::queues::MgmtSubstrateEgress;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// Capacity of the [Probes::incoming] channel. A full channel drops a
@@ -175,7 +176,19 @@ pub fn check_egress(
     budget: &budget::ProbeBudget,
     counters: &FastpathCounters,
 ) -> bool {
-    let metered = |sent: FastpathCounterType| match budget.admit(dst) {
+    check_egress_at(datagram, dst, budget, counters, Instant::now())
+}
+
+/// [check_egress] at `now`: the H1 property test drives the guard itself
+/// with explicit instants.
+fn check_egress_at(
+    datagram: &[u8],
+    dst: IpAddr,
+    budget: &budget::ProbeBudget,
+    counters: &FastpathCounters,
+    now: Instant,
+) -> bool {
+    let metered = |sent: FastpathCounterType| match budget.admit_at(dst, now) {
         Ok(()) => (sent, true),
         Err(_) => (FastpathCounterType::ZboltProbesDroppedBudget, false),
     };
@@ -254,7 +267,7 @@ mod tests {
         let y: IpAddr = [192, 0, 2, 10].into();
         let budget = budget::ProbeBudget::default();
         for _ in 0..budget::PROBE_DEST_MAX {
-            budget.admit(x).unwrap();
+            budget.admit_at(x, Instant::now()).unwrap();
         }
         let [probe, reply] = probe_messages();
         let cases = [

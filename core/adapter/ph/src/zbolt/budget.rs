@@ -2,7 +2,7 @@
 //! v1.1 plan): every Probe and ProbeReply a Zode sends counts against a
 //! per-Zode token bucket and a per-destination limit, both compiled-in.
 //!
-//! [ProbeBudget::admit] is called from one place only, the ZBOLT egress
+//! [ProbeBudget::admit_at] is called from one place only, the ZBOLT egress
 //! guard (`zbolt::check_egress`), which every ZBOLT datagram that leaves a
 //! Zode passes. Nothing can raise or reset the limits: there is no setter, no
 //! configuration path, and the budget lives on the `Assembly`, which lives
@@ -32,7 +32,7 @@ pub const PROBE_DEST_WINDOW: Duration = Duration::from_secs(60);
 /// Nanoseconds in a second: the bucket's unit of one token.
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
-/// Why [ProbeBudget::admit] refused a datagram.
+/// Why [ProbeBudget::admit_at] refused a datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetExceeded {
     /// The per-Zode token bucket is empty.
@@ -140,11 +140,6 @@ pub struct ProbeBudget {
 }
 
 impl ProbeBudget {
-    /// Admit one Probe or ProbeReply to `dst`, now. See [Self::admit_at].
-    pub fn admit(&self, dst: IpAddr) -> Result<(), BudgetExceeded> {
-        self.admit_at(dst, Instant::now())
-    }
-
     /// Admit one Probe or ProbeReply to `dst` at `now`. Both limits are
     /// checked first: the per-Zode bucket must have a token (else
     /// [BudgetExceeded::Zode]), and fewer than `dest_max` sends may have
@@ -152,7 +147,7 @@ impl ProbeBudget {
     /// [BudgetExceeded::Destination]). Only if both pass is anything
     /// consumed: the token is taken and the send logged. A refused datagram
     /// changes neither limit.
-    fn admit_at(&self, dst: IpAddr, now: Instant) -> Result<(), BudgetExceeded> {
+    pub(crate) fn admit_at(&self, dst: IpAddr, now: Instant) -> Result<(), BudgetExceeded> {
         let dst = dst.to_canonical();
         let limits = &self.limits;
         // A poisoned lock means a thread panicked mid-update; refuse rather
@@ -193,6 +188,7 @@ impl ProbeBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zbolt::wire;
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -419,11 +415,31 @@ mod tests {
             hit_zode: false,
             hit_destination: false,
         };
-        let attempt = |at: Duration, dst: IpAddr, run: &mut Run| {
-            match budget.admit_at(dst, start + at) {
-                Ok(()) => run.admitted.push((at, dst.to_canonical())),
-                Err(BudgetExceeded::Zode) => run.hit_zode = true,
-                Err(BudgetExceeded::Destination) => run.hit_destination = true,
+        // Every attempt is an encoded Probe or ProbeReply driven through
+        // the egress guard itself, alternating between the two.
+        let fields = wire::ProbeFields {
+            key_id: [1; wire::KEY_ID_LEN],
+            nonce: [2; wire::NONCE_LEN],
+            tag: [3; wire::TAG_LEN],
+        };
+        let datagrams = [
+            wire::encode(wire::Message::Probe(fields)),
+            wire::encode(wire::Message::ProbeReply(fields)),
+        ];
+        let counters = crate::counters::FastpathCounters::default();
+        let mut attempts = 0usize;
+        let mut attempt = |at: Duration, dst: IpAddr, run: &mut Run| {
+            attempts += 1;
+            let datagram = &datagrams[attempts % 2];
+            if super::super::check_egress_at(datagram, dst, budget, &counters, start + at) {
+                run.admitted.push((at, dst.to_canonical()));
+            } else if budget.state.lock().unwrap().bucket.has_token() {
+                // A refusal consumes nothing and the bucket was brought up
+                // to this instant: with a token left, the destination
+                // limit refused it.
+                run.hit_destination = true;
+            } else {
+                run.hit_zode = true;
             }
             assert!(
                 budget.log_len() <= budget.limits.log_max(),
