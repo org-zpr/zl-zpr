@@ -15,11 +15,9 @@ use progress::{Event, Listener, Phase, PhaseOutcome};
 pub mod command;
 pub mod progress;
 pub mod recipes;
-// Not yet called: the timings recorder and the dashboard state consume it.
-// Remove this `allow` when the first of them lands.
-#[allow(dead_code)]
 mod results;
 pub mod tiers;
+pub mod timings;
 
 /// The repository this tool lives in, as the build report names it.
 pub const MONOREPO: &str = "zl-zpr";
@@ -330,24 +328,27 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
     };
 
     let plain = progress::PlainListener::new(ctx.quiet);
-    let ok = execute_build(&BuildInputs {
-        name: &name,
-        reference: &args.reference,
-        resolved: &resolved,
-        build_dir: &build_dir,
-        recipes: recipes::RECIPES,
-        keep: args.keep,
-        listener: &plain,
-        no_tarball: args.no_tarball,
-        selection: &selection,
-        netns_runner: gates.netns_runner,
-        docker_skip: gates.docker_skip,
-        valkey: gates.valkey,
-        refused: gates.refused,
-        verbose: ctx.verbose,
-        jobs: args.jobs,
-        notes: &args.note,
-    })?;
+    let ok = execute_timed(
+        BuildInputs {
+            name: &name,
+            reference: &args.reference,
+            resolved: &resolved,
+            build_dir: &build_dir,
+            recipes: recipes::RECIPES,
+            keep: args.keep,
+            listener: &plain,
+            no_tarball: args.no_tarball,
+            selection: &selection,
+            netns_runner: gates.netns_runner,
+            docker_skip: gates.docker_skip,
+            valkey: gates.valkey,
+            refused: gates.refused,
+            verbose: ctx.verbose,
+            jobs: args.jobs,
+            notes: &args.note,
+        },
+        &timings::timings_path(&root),
+    )?;
     Ok(if ok {
         std::process::ExitCode::SUCCESS
     } else {
@@ -941,6 +942,32 @@ fn execute_build(inputs: &BuildInputs) -> Result<bool> {
     listener.event(Event::Done {
         ok: matches!(result, Ok(true)),
     });
+    result
+}
+
+/// Runs [`execute_build`] with a [`timings::TimingsRecorder`] watching
+/// alongside `inputs.listener`, starting from the history at
+/// `timings_path`, then saves the updated history there — whether the run
+/// passed, failed or erred, since only passed work is recorded. A history
+/// that cannot be read is no history; one that cannot be written is a
+/// warning on stderr, never a failed build.
+fn execute_timed(inputs: BuildInputs, timings_path: &Path) -> Result<bool> {
+    let listener = inputs.listener;
+    let recorder = timings::TimingsRecorder::new(timings::load(timings_path));
+    let fan_out = progress::FanOut(vec![listener, &recorder]);
+    let result = execute_build(&BuildInputs {
+        listener: &fan_out,
+        ..inputs
+    });
+    if let Err(error) = timings::save(timings_path, &recorder.into_timings()) {
+        listener.event(Event::Message(
+            progress::Level::Err,
+            format!(
+                "warning: cannot write {}: {error:#}",
+                timings_path.display()
+            ),
+        ));
+    }
     result
 }
 
@@ -2100,6 +2127,30 @@ mod tests {
         // The source checkout has no lingering worktree entry.
         let listing = crate::git::git(&workspace.join("zl-zpr"), &["worktree", "list"]).unwrap();
         assert_eq!(listing.lines().count(), 1, "{listing}");
+    }
+
+    /// A plain build records its timings for the next run: the history file
+    /// is written and holds the passed build phase.
+    #[test]
+    fn a_plain_build_writes_timings() {
+        let (_tmp, workspace, _sha) = workspace_with_repo();
+        let resolved = fixture_resolved(&workspace);
+        let tmp = tempfile::tempdir().unwrap();
+        let build_dir = tmp.path().join(".zpr-build").join("t");
+        prepare_build_dir(&build_dir, false, &[&workspace.join("zl-zpr")]).unwrap();
+        let path = timings::timings_path(tmp.path());
+
+        let recipes = vec![ok_recipe()];
+        let selection = no_tiers();
+        let ok = execute_timed(
+            inputs(&resolved, &build_dir, &recipes, true, false, &selection),
+            &path,
+        )
+        .unwrap();
+        assert!(ok);
+
+        let timings = timings::load(&path).expect("timings.yaml written");
+        assert!(timings.phases.contains_key(&Phase::Build), "{timings:?}");
     }
 
     /// Verification must cover the **whole distribution** the recipe table

@@ -190,9 +190,13 @@ impl<O: Write + Send, E: Write + Send> Listener for PlainListener<O, E> {
 
 /// Writes the last 40 lines of the log at `log_path` to `err` under a
 /// heading naming the log. Bytes that are not UTF-8 are shown replaced
-/// rather than dropping the whole tail; an unreadable log reads as empty.
+/// rather than dropping the whole tail. A log that cannot be read prints
+/// nothing: it is missing because the step's program could not be started
+/// or its log could not be created, and such a step reports only its error.
 fn write_log_tail(err: &mut impl Write, log_path: &Path) -> std::io::Result<()> {
-    let bytes = std::fs::read(log_path).unwrap_or_default();
+    let Ok(bytes) = std::fs::read(log_path) else {
+        return Ok(());
+    };
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(FAILURE_TAIL_LINES);
@@ -209,13 +213,6 @@ fn write_log_tail(err: &mut impl Write, log_path: &Path) -> std::io::Result<()> 
 }
 
 /// Forwards each event to every listener in the list, in order.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the timings recorder (next task) is its first user"
-    )
-)]
 pub struct FanOut<'a>(pub Vec<&'a dyn Listener>);
 
 impl Listener for FanOut<'_> {
@@ -316,6 +313,37 @@ mod tests {
         assert_eq!(err, expected);
 
         assert_eq!(print(true, failed()), (String::new(), String::new()));
+    }
+
+    /// A failed step with no log (its program could not be started, or its
+    /// log could not be created) echoes nothing, not even the heading; a
+    /// step that ran and printed nothing echoes the heading of an empty
+    /// tail. Both are the plain output from before progress became events.
+    #[test]
+    fn plain_listener_echoes_nothing_for_a_missing_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let failed = |log: PathBuf| {
+            vec![Event::StepFinished {
+                step: "fixture-x".to_string(),
+                ok: false,
+                log,
+            }]
+        };
+        let missing = tmp.path().join("fixture-missing.log");
+        assert_eq!(
+            print(false, failed(missing)),
+            (String::new(), String::new())
+        );
+
+        let empty = tmp.path().join("fixture-empty.log");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(
+            print(false, failed(empty.clone())),
+            (
+                String::new(),
+                format!("--- last 0 lines of {} ---\n", empty.display())
+            )
+        );
     }
 
     /// Lines, phase events, planned and started steps, a passed step and

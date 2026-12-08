@@ -97,12 +97,6 @@ fn run_to_log(
     log_path: &Path,
     listener: &dyn Listener,
 ) -> Result<()> {
-    let (log, log_error) = match File::create(log_path) {
-        Ok(file) => (Some(file), None),
-        Err(e) => (None, Some(e)),
-    };
-    let log = Mutex::new(log);
-
     let mut command = Command::new(spec.program);
     command
         .args(&spec.args)
@@ -124,6 +118,13 @@ fn run_to_log(
             spec.dir.display()
         )
     })?;
+    // The log is created only once the program has started, so a program
+    // that cannot be started leaves no log and no tail is echoed for it.
+    let (log, log_error) = match File::create(log_path) {
+        Ok(file) => (Some(file), None),
+        Err(e) => (None, Some(e)),
+    };
+    let log = Mutex::new(log);
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
 
@@ -403,6 +404,27 @@ mod tests {
             matches!(events.last(), Some(Event::StepFinished { ok: false, .. })),
             "{events:?}"
         );
+    }
+
+    /// A program that cannot be started leaves no log behind, so the plain
+    /// listener echoes no tail for it: the step fails with only its error,
+    /// as it always has.
+    #[test]
+    fn a_program_that_cannot_start_leaves_no_log() {
+        let (tmp, logs) = scratch();
+        let spec = CommandSpec {
+            label: "fixture",
+            name: "missing",
+            phase: Phase::Build,
+            program: "/nonexistent/program",
+            args: Vec::new(),
+            env: &[],
+            env_remove: &[],
+            dir: tmp.path(),
+        };
+        let error = run_logged(&spec, &logs, &Recorder::default()).unwrap_err();
+        assert!(error.to_string().contains("cannot run"), "{error}");
+        assert!(!logs.join("fixture-missing.log").exists());
     }
 
     /// Both pipes are captured into the one log.
