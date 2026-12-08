@@ -174,6 +174,12 @@ pub struct LinkRecord {
     /// `setTopology`; while it is set, the owner holds each window's first
     /// dial for up to [LAN_PROBE_GRACE] (L5).
     pub lan_peer: Option<SocketAddr>,
+    /// The `window_ends` of the owner window in which a triggered check
+    /// (A2, see `zode_links`) last started a probe run: at most one per
+    /// window. Kept on the record, not with the pair key, so a topology
+    /// that drops and restores the LAN fields inside a window does not
+    /// allow a second one.
+    pub lan_triggered: Option<Instant>,
     /// The connection currently serving the link: an attempt or the up
     /// link. `None` when there is none.
     pub link_id: Option<LinkId>,
@@ -222,6 +228,7 @@ impl LinkRecord {
             owner,
             dial_addr,
             lan_peer: None,
+            lan_triggered: None,
             link_id: None,
             state: RecordState::Idle,
             outcome: None,

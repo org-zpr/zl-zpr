@@ -205,7 +205,7 @@ fn triggered_check(
     });
     record.owner == Owner::ThisZode
         && current_verification(record, lan).is_none()
-        && lan.triggered != Some(window)
+        && record.lan_triggered != Some(window)
         && !run_in_progress
         && from_lan_peer
 }
@@ -367,9 +367,6 @@ struct LanPath {
     /// The LAN candidate a probe reply verified (L4), with the
     /// `window_ends` of the owner window it was verified in.
     verified: Option<(SocketAddr, Instant)>,
-    /// The `window_ends` of the owner window in which a triggered check
-    /// (A2) last started a run: at most one per window.
-    triggered: Option<Instant>,
 }
 
 /// A link as `apply_topology` reads it from the topology.
@@ -593,12 +590,12 @@ impl ZodeLinkTable {
     ) -> Option<(PairKey, SocketAddr)> {
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
-        let (_, record) = inner.records.get(peer_cn)?;
-        let lan = inner.lan.get_mut(peer_cn)?;
+        let (_, record) = inner.records.get_mut(peer_cn)?;
+        let lan = inner.lan.get(peer_cn)?;
         if !triggered_check(record, lan, run_in_progress, src) {
             return None;
         }
-        lan.triggered = window_of(record);
+        record.lan_triggered = window_of(record);
         Some((lan.key.clone(), record.lan_peer?))
     }
 
@@ -888,9 +885,9 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
                 None => true,
             };
             // A new or different key starts a new LAN path: nothing is
-            // verified under it yet. The triggered check stays with the
-            // owner window it was used in (A2: once per window, whatever
-            // the key).
+            // verified under it yet. The triggered check is marked on the
+            // record, so it stays with the owner window it was used in (A2:
+            // once per window, whatever the key).
             let key_changed = link.zbolt_key.as_ref().is_some_and(|key| {
                 inner
                     .lan
@@ -901,7 +898,6 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
                 let lan = LanPath {
                     key: key.clone(),
                     verified: None,
-                    triggered: inner.lan.get(cn).and_then(|lan| lan.triggered),
                 };
                 inner.lan.insert(cn.clone(), lan);
             }
@@ -1607,7 +1603,6 @@ pub(crate) mod tests {
         let path = |verified| LanPath {
             key: crate::zbolt::probe::PairKey::from_bytes(&[1; 32]),
             verified,
-            triggered: None,
         };
 
         assert_eq!(dial_target(&record, None), Some(link_peer), "no LAN path");
@@ -1673,27 +1668,21 @@ pub(crate) mod tests {
             record.state = state;
             record
         };
-        let path = |verified, triggered| LanPath {
+        let path = |verified| LanPath {
             key: crate::zbolt::probe::PairKey::from_bytes(&[1; 32]),
             verified,
-            triggered,
         };
         let owner = record(Owner::ThisZode, dialing);
-        let fresh = path(None, None);
+        let fresh = path(None);
 
         assert!(triggered_check(&owner, &fresh, false, lan_peer));
         assert!(
-            triggered_check(
-                &owner,
-                &path(Some((lan_peer, earlier)), Some(earlier)),
-                false,
-                lan_peer
-            ),
+            triggered_check(&owner, &path(Some((lan_peer, earlier))), false, lan_peer),
             "verified and triggered only in an earlier window"
         );
         let other: SocketAddr = "10.1.0.9:5000".parse().unwrap();
         assert!(
-            triggered_check(&owner, &path(Some((other, window)), None), false, lan_peer),
+            triggered_check(&owner, &path(Some((other, window))), false, lan_peer),
             "verified only a LAN candidate the link no longer has"
         );
 
@@ -1745,15 +1734,22 @@ pub(crate) mod tests {
         for (what, record, lan, running, src) in refused {
             assert!(!triggered_check(&record, lan, running, src), "{what}");
         }
-        let verified = path(Some((lan_peer, window)), None);
+        let verified = path(Some((lan_peer, window)));
         assert!(
             !triggered_check(&owner, &verified, false, lan_peer),
             "verified"
         );
-        let triggered = path(None, Some(window));
+        let mut triggered = owner.clone();
+        triggered.lan_triggered = Some(window);
         assert!(
-            !triggered_check(&owner, &triggered, false, lan_peer),
+            !triggered_check(&triggered, &fresh, false, lan_peer),
             "triggered"
+        );
+        let mut triggered_earlier = owner.clone();
+        triggered_earlier.lan_triggered = Some(earlier);
+        assert!(
+            triggered_check(&triggered_earlier, &fresh, false, lan_peer),
+            "triggered only in an earlier window"
         );
     }
 
@@ -3159,6 +3155,45 @@ pub(crate) mod tests {
                 set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 2)]);
                 tokio::time::sleep(Duration::from_millis(2500)).await;
                 assert_eq!(probes_to(&a, &mut egress, lan_b), 3, "the new key's run");
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(
+                    matches!(record_of(&a, "b").state, RecordState::Dialing { .. }),
+                    "still the same window"
+                );
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    0,
+                    "no second triggered run"
+                );
+            })
+            .await
+    }
+
+    /// A2: the once-per-window mark stays with the link record, not with
+    /// the pair key: a topology that drops the LAN fields and brings them
+    /// back inside the same owner window starts its own run (L2) but no
+    /// second triggered one.
+    #[tokio::test(start_paused = true)]
+    async fn test_losing_the_key_keeps_the_window_s_triggered_check() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7452");
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    6,
+                    "run and triggered run"
+                );
+
+                set_topology(&a, vec![peer("b", "fd5a::20", 7452)]);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan_b), 3, "the L2 run");
                 probe_received(&a, "b", lan_b);
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 assert!(
