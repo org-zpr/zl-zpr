@@ -836,11 +836,17 @@ J2 and *Design decisions*):
   "An observation is known while its Zode is registered").
 - **Policy is the only override**, for a NAT that does not keep a forwarded
   port for outbound traffic or a multi-homed server. A Zode-supplied address
-  cross-checked against the observation was rejected (operator), and so was a
-  Zode-supplied LAN address for two Zodes behind one NAT: it would let a Zode
-  aim its peers at any internal host. Such a pair links directly only if the
-  NAT hairpins or policy declares their LAN addresses, and otherwise goes
-  through the relay.
+  cross-checked against the observation was rejected (operator).
+- **One exception: a LAN candidate, probed but not trusted** (ZBOLT v1.1,
+  operator, 2026-12-08). Two Zodes behind one NAT may report a private LAN
+  candidate each, which the visa service passes only to a peer observed at
+  the same public IP. It is never a claim or an attribute, so policy cannot
+  key on it, and it is never dialed on trust: a peer sends it only metered,
+  authenticated ZBOLT probes, and the owner dials it only after an
+  authenticated reply came from exactly that address (ZBOLT.md, "LAN
+  candidates", H1-H5). Without a verified candidate such a pair links
+  directly only if the NAT hairpins or policy declares their LAN
+  addresses, and otherwise goes through the relay.
 - **Deployment requirement: the relay must see each Zode at an address its
   peers can dial.** A Zode's own NAT is fine when its mapping accepts the
   peers' traffic. A source NAT or proxy in front of the relay that the peers
@@ -1154,6 +1160,42 @@ not read the RFCs as a description of current guarantees.
     exists. Unit- and link-layer-tested (`zbolt/`, `zode_links.rs`); the
     two-NAT netns test is
     [zl-zipline#332](https://github.com/org-zpr/zl-zipline/issues/332).
+- **ZBOLT probes: a LAN candidate a Zode did not observe itself**
+  ([zl-zipline#341](https://github.com/org-zpr/zl-zipline/issues/341),
+  [zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342);
+  ZBOLT.md, "LAN candidates"). Two Zodes behind one NAT probe each other's
+  LAN candidate with 42-byte `Probe` datagrams, and the owner dials it once
+  a reply verifies.
+  - **Who chooses the target.** Only the peer, by its own report: one
+    private address per Zode (H4), passed on only to peers at the same
+    public IP, its changes rate-limited by the visa service (H5). A Zode
+    ignores a `lanPeer` outside the private ranges.
+  - **How much goes there.** Every probe and reply passes one budget at the
+    egress guard: 20/s with a burst of 120 per Zode, and 24 per 60 s per
+    destination IP, compiled in (H1). A run is 3 probes, and starts only on
+    a trigger (a new link, a new candidate or key, a new owner window, or
+    once per window an authenticated probe from the candidate, A2), not on
+    every `setTopology`. A link-layer test pushes a sink address two keys
+    at a time for two minutes and checks it gets only probes, within the
+    per-destination budget, and never a ZDP byte or a dial.
+  - **Content.** Fixed format: type, key id, random nonce, tag (H2).
+    Nothing from outside `ph` goes on the wire, so another process on the
+    host gets no channel through it.
+  - **Spoofing and replay.** Without the pair key a probe or reply cannot be
+    forged. A probe is answered once per nonce, with a same-size reply to
+    its source, only in an open answering window (H3); a replayed reply
+    names a nonce the owner no longer awaits; a reply from any other source
+    than the candidate does not verify.
+  - **The key.** 32 bytes from the visa service's CSPRNG per pair, known to
+    the two Zodes and the visa service, rotated at every session start,
+    never logged, shown or stored. A compromised Zode holds only its own
+    pairs' keys.
+  - **What it does not change.** Link authentication: a LAN path only
+    carries the handshake, and the return-address check, certificates and
+    CN rules decide whether a link exists.
+  - **Residual risk (accepted).** A compromised Zode that shares a peer's
+    public IP (carrier-grade NAT, a shared exit NAT) can make that peer send
+    a few fixed probes to one private address the peer can reach.
 - **A Windows Zode accepts direct links through Windows Firewall.** The
   ZIPLINE MSI installs an inbound rule, "Zipline (direct links)": `ph.exe`
   only, UDP 5000, every profile, removed with the package

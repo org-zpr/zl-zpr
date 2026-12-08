@@ -42,7 +42,9 @@ handling.
   rendezvous. That is v2. **In v1 a direct (non-relay) link exists only
   between two Zodes that can each reach the other, or whose NATs ZBOLT can
   open: each behind a NAT with endpoint-independent mapping, where the
-  non-owner's punches (rule 2) let the owner's dial in.** Everything else
+  non-owner's punches (rule 2) let the owner's dial in, and (ZBOLT v1.1)
+  between two Zodes behind the same NAT whose LAN candidates answer each
+  other's probes.** Everything else
   goes through the relay.
 - Unbounded background retries of direct links. A direct link reported `down`
   gets **one** re-proposal from the visa service (rules 10, 13 and 13a,
@@ -114,7 +116,10 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
    a second.** This covers the case where the owner's copy of topology lands first
    and the peer refuses it because the peer doesn't know the link yet (rule 3).
    The non-owner stays strict: an unknown CN is refused, never held. *(Coordinator
-   call, from the builder check.)*
+   call, from the builder check.)* When the link has a LAN candidate
+   (`Link.lanPeer`), the owner holds each window's first dial for up to
+   `LAN_PROBE_GRACE` (1 s) and dials the candidate if a probe verified it,
+   `Link.peer` otherwise (ZBOLT.md, "LAN candidates", L5).
 7. Once up and the CN verified, it reports `up`.
 
 ### Bringing a topology link up (non-owner)
@@ -204,8 +209,8 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
       wrong address only steers where a peer dials: the link still needs the
       peer's CA-signed certificate with the expected CN (rule 3).
     - **LAN fields** (ZBOLT v1.1,
-      [#340](https://github.com/org-zpr/zl-zipline/issues/340); master plan
-      `docs/plans/2026-12-08-zbolt-v1.1.md` until ZBOLT.md has the section).
+      [#340](https://github.com/org-zpr/zl-zipline/issues/340); ZBOLT.md,
+      "LAN candidates").
       A direct link also gets `Link.lanPeer` and `Link.zboltKey` when neither
       end has a policy address, both ends' known addresses have the same IP
       (after canonicalization: two Zodes behind one NAT), and at least one end
@@ -1178,16 +1183,24 @@ any host and port. Now:
   CN, or the source of an inbound packet it answers. The relay never dials
   (rule 4); only the owner dials, and only to `Link.peer` (rules 1, 2, 6, 13a),
   and only the non-owner punches, and only to `Link.peer` (rule 2,
-  ZBOLT.md);
+  ZBOLT.md). ZBOLT v1.1 adds a fifth destination: a peer's LAN candidate from
+  the visa service, under the same-public-IP gate, and then only metered
+  ZBOLT probes; a dial goes there only after an authenticated reply from it
+  (ZBOLT.md, "LAN candidates", H1-H5);
   a link never roams to a later packet's source; and an observed address counts
   only while its Zode has a live session, so once the visa service sees a
   vanished Zode's session end, its old IP, perhaps reassigned, is no longer
   proposed.
-- **Two Zodes behind one NAT lose their direct link** unless the NAT
-  hairpins or policy declares their LAN addresses (operator, builder check
-  q2). Restoring it without policy would need a Zode-supplied LAN address,
-  which would let a Zode aim its peers at any internal host. ZIPLINE connects machines at different places; two on one LAN
-  do not need it.
+- **Two Zodes behind one NAT link over the LAN when their candidates
+  verify** (ZBOLT v1.1, operator, 2026-12-08). v1 left such a pair on the
+  hairpin or the relay (builder check q2), because a Zode-supplied LAN
+  address would let a Zode aim its peers at any internal host. v1.1 allows
+  exactly one such address, narrowly: each Zode reports its own private
+  LAN candidate, the visa service passes it only to peers at the same
+  public IP, and a peer sends it only metered, authenticated ZBOLT probes
+  until a reply from it verifies. When both ends report a candidate and the
+  path verifies, the link is direct over the LAN; otherwise it is as
+  before: the hairpin, then the relay (ZBOLT.md, "LAN candidates").
 - **The relay must see each Zode at an address its peers can dial.** A Zode's
   own NAT is fine when its mapping accepts the peers' traffic. A source NAT or
   proxy that the peers cannot dial back through, in front of the relay, makes
@@ -1449,6 +1462,9 @@ All in `core/adapter/ph/src/`, each with a comment:
 
 - `LINK_UP_WINDOW` = 10 s, the owner's link-up window (rule 6), `zode_link_record.rs`.
 - `OWNER_REDIAL_INTERVAL` = 1 s, the owner's redial inside the window (rule 6).
+- `LAN_PROBE_GRACE` = 1 s, how long the owner of a link with a LAN candidate
+  holds each window's first dial for a probe to verify it (rule 6,
+  ZBOLT.md L5).
 - `INITIAL_LINK_BACKOFF_MIN` = 1 s, doubling to `INITIAL_LINK_BACKOFF_MAX` = 30 s,
   each delay jittered to between half and all of it (rule 11).
 - `ZODE_KEYING_TIMEOUT` = 2 s and `ZODE_HELLO_TIMEOUT` = 2 s, `config.rs`. Together
@@ -1862,10 +1878,13 @@ without a disconnect; see "An observation is known while its Zode is
 registered" under *Design decisions*.
 
 **Same LAN, one NAT.** Two Zodes behind one NAT are both observed at the
-NAT's public address. They link directly only if the NAT hairpins or policy
-declares their LAN addresses; otherwise their traffic goes through the relay. Before #264 they reported their LAN
-addresses and linked directly, so this is a deliberate regression (see
-*Design decisions*).
+NAT's public address. Since ZBOLT v1.1
+([#342](https://github.com/org-zpr/zl-zipline/issues/342)) they link
+directly over their LAN addresses when both report a LAN candidate and the
+owner's probe of the peer's candidate is answered (ZBOLT.md, "LAN
+candidates"). Otherwise they link directly only if the NAT hairpins or
+policy declares their LAN addresses, and their traffic goes through the
+relay.
 
 ### The relay hosts the visa service (#229)
 
