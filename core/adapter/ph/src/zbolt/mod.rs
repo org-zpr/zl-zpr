@@ -202,6 +202,44 @@ fn check_egress_at(
     allowed
 }
 
+/// This Zode's LAN candidate (docs/ZBOLT.md, "LAN candidates", H4): the
+/// local address its OS uses to reach the relay, with the substrate port.
+/// It is `ph`'s own observation: no config key or CLI option sets it.
+///
+/// `None` for a relay, for a Zode with no initial link, when there is no
+/// route to the relay ([dial_interface](crate::assembly::dial_interface)
+/// fails: no route, or another address family), and when the address is
+/// not a private one ([is_lan_candidate](zpr::addrs::is_lan_candidate)).
+/// A concrete `self_addr` is its own answer (the substrate sockets are
+/// bound there); a wildcard one asks the kernel. Why there is none is
+/// logged at `debug`.
+///
+/// The caller computes it afresh at every VS-API `connect`, so a host that
+/// moved networks reports its new address at its next session.
+pub fn lan_candidate(config: &crate::config::Config) -> Option<SocketAddr> {
+    if config.relay {
+        debug!(target: LINK_STATE, "no LAN candidate: this Zode is a relay");
+        return None;
+    }
+    let Some(initial_link) = &config.initial_link else {
+        debug!(target: LINK_STATE, "no LAN candidate: no initial link");
+        return None;
+    };
+    let local = match crate::assembly::dial_interface(config.self_addr, initial_link.addr) {
+        Ok(local) => local,
+        Err(e) => {
+            debug!(target: LINK_STATE, "no LAN candidate: no route to {}: {e}", initial_link.addr);
+            return None;
+        }
+    };
+    let candidate = SocketAddr::new(local.ip().to_canonical(), config.self_addr.port());
+    if !zpr::addrs::is_lan_candidate(&candidate) {
+        debug!(target: LINK_STATE, "no LAN candidate: {candidate} is not a private address");
+        return None;
+    }
+    Some(candidate)
+}
+
 /// The send function a running Zode gives its [puncher::Puncher]: each call
 /// enqueues one `Punch` to `dst` on the substrate egress `egress`, from the
 /// local address a dial from `self_addr` to `dst` would use. It holds the
@@ -242,6 +280,45 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
     use zpr::packet_info::ZPI_ZBOLT;
+
+    /// H4: the LAN candidate is the address toward the relay with the
+    /// substrate port, only when it is private; a relay, a Zode with no
+    /// initial link, and a Zode with no route to its relay have none.
+    #[test]
+    fn test_lan_candidate() {
+        use crate::config::{Config, InitialLink};
+        let config = |self_addr: &str, relay: Option<&str>, is_relay: bool| Config {
+            self_addr: self_addr.parse().unwrap(),
+            initial_link: relay.map(|addr| InitialLink::new("relay", addr).unwrap()),
+            relay: is_relay,
+            ..Config::default()
+        };
+        let relay = Some("192.0.2.1:5000");
+        let cases = [
+            (config("10.1.0.5:6123", relay, false), Some("10.1.0.5:6123")),
+            (config("198.51.100.5:5000", relay, false), None),
+            (config("100.64.1.5:5000", relay, false), None),
+            (config("10.1.0.5:6123", relay, true), None),
+            (config("10.1.0.5:6123", None, false), None),
+            (
+                config("10.1.0.5:6123", Some("[2001:db8::1]:5000"), false),
+                None,
+            ),
+            // The route lookup runs, and finds loopback: not private.
+            (config("0.0.0.0:5000", Some("127.0.0.1:5000"), false), None),
+        ];
+        for (config, expected) in cases {
+            let expected = expected.map(|a| a.parse::<SocketAddr>().unwrap());
+            assert_eq!(
+                lan_candidate(&config),
+                expected,
+                "self_addr {}, initial link {:?}, relay {}",
+                config.self_addr,
+                config.initial_link.as_ref().map(|l| l.addr),
+                config.relay
+            );
+        }
+    }
 
     /// A Probe and a ProbeReply with arbitrary fields.
     fn probe_messages() -> [wire::Message; 2] {

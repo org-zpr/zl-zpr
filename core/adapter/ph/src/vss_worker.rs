@@ -209,6 +209,9 @@ pub fn spawn_self_reauth(asm: &Arc<Assembly>) {
             // adapters, visas and router links undisturbed.
             state: StateFlag::HasState,
             a2a_dh_pubkey,
+            // A re-authenticating connect reports it too; the same value is
+            // not a change to the visa service (H5).
+            lan_addr: crate::zbolt::lan_candidate(&asm.config.get()),
         };
         match vsconn.reauthenticate(req).await {
             Ok(()) => {
