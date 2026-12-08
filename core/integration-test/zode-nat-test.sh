@@ -2,7 +2,7 @@
 #
 # Two Zodes, each behind its own NAT, bring up their direct link with ZBOLT
 # punching (zl-zipline#332): docs/ZBOLT.md, docs/ZODE_LINKS.md rules 2, 6,
-# 13a and 13b, and the master plan's "Walkthrough".
+# 13a and 13b, and docs/ZBOLT.md ("Punching", "Walkthrough").
 #
 #   zpr-relay ---- br0 ---- zpr-natb ---- zpr-zb
 #   (relay Zode       \     (NAT)
@@ -12,7 +12,8 @@
 # br0 is the public segment. natb and natc are routers: each masquerades
 # its Zode's private network behind its own address on br0, and drops
 # every packet that arrives unsolicited on its br0 side, as a home router
-# does. That drop matters for the test (the plan's "Linux-NAT pitfall"):
+# does. That drop matters for the test (docs/ZBOLT.md, "The Linux-NAT
+# pitfall" under "Design decisions"):
 # without it the NAT would accept zb's early dial into its own input path,
 # conntrack would remember it, and zc's later punch would be re-mapped to
 # another port.
