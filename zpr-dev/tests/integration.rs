@@ -311,3 +311,32 @@ fn build_clean_dry_run_removes_nothing() {
         "dry-run removed the build directory: {out}"
     );
 }
+
+/// `--exciting` with stdout piped warns on stderr and runs plainly: the
+/// same exit code, stdout and stderr as a run without it. The run must be
+/// deterministic, so no recipe runs (two run concurrently): an explicitly
+/// requested netns tier is refused (stubs make both of its routes fail),
+/// and the run writes its report and exits 1 before building anything.
+#[test]
+fn exciting_without_a_terminal_warns_and_prints_plain() {
+    let fixture = Fixture::new();
+    let no_route = [
+        ("unshare", "#!/bin/sh\nexit 1\n"),
+        ("docker", "#!/bin/sh\nexit 1\n"),
+    ];
+    let plain = fixture.run_with_stubs(&no_route, &["build", "--test", "netns"]);
+    let exciting = fixture.run_with_stubs(
+        &no_route,
+        &["build", "--test", "netns", "--force", "--exciting"],
+    );
+    assert_eq!(plain.status.code(), Some(1));
+    assert_eq!(exciting.status.code(), plain.status.code());
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_out.contains("build report:"), "{plain_out}");
+    assert_eq!(String::from_utf8_lossy(&exciting.stdout), plain_out);
+    let warning = "warning: --exciting needs a terminal on stdout; showing plain output\n";
+    assert_eq!(
+        String::from_utf8_lossy(&exciting.stderr),
+        format!("{warning}{}", String::from_utf8_lossy(&plain.stderr))
+    );
+}

@@ -214,6 +214,8 @@ to widen it:
 zpr-dev build --test netns --jobs 8 --no-tarball
 ```
 
+Add `--exciting` for a live dashboard.
+
 On a host where unprivileged user namespaces work (`unshare -nr true`
 succeeds), `valkey-server` and `python3` are on `PATH`, and `nft` can load
 NAT rules in such a namespace, it runs the scripts directly on

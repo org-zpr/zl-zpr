@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 # Dependencies are deliberately minimal: no async runtime, no HTTP
-# client, no regex, no terminal-color or progress-bar crates, no libgit2.
+# client, no regex, no progress-bar crates, no libgit2. One exception:
+# ratatui (with its re-exported crossterm) draws the `--exciting`
+# dashboard, which needs layout, resize handling and terminal restore. It
+# is already in the workspace lock via core/libnode2, so it adds no crates.
+# signal-hook (already in the lock through crossterm) lets the dashboard
+# restore the terminal when SIGINT, SIGTERM or SIGHUP arrives from outside.
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -12,6 +17,9 @@ serde_yaml_ng = "0.10"
 anyhow = "1"
 # Digests staged binaries for the build report (spec-003).
 sha2 = "0.10"
+ratatui = "0.30"
+# Turns SIGINT, SIGTERM and SIGHUP into a dashboard abort (spec-003 §8).
+signal-hook = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
