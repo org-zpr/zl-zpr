@@ -243,7 +243,9 @@ pub(crate) async fn request_bootstrap_visas(
 ///   are forgotten, so its links are down until it reports again (R14), and the visas
 ///   crossing a link that went down are revoked. Every other visa installed on the peer is
 ///   marked pending install, so it
-///   is pushed again after a `reconnect` (`VisaMgr::forget_installs_on_node`). The node
+///   is pushed again after a `reconnect` (`VisaMgr::forget_installs_on_node`). The
+///   session's LAN candidate and pair keys are dropped (ZBOLT v1.1,
+///   `vsapi_worker::session_end_pair_change`). The node
 ///   actor and its adapters stay, so the visa service can still accept a `reconnect` (R16).
 ///
 /// Only install state, link-state reports and revocation change here; no visa is edited.
@@ -259,6 +261,10 @@ async fn end_previous_join(
         let _commit = asm.policy_mgr.node_commit_lock.lock().await;
         match asm.actor_mgr.get_actor_by_zpr_addr(peer).await? {
             Some(mut actor) if actor.is_node() => {
+                // The old session's LAN candidate and pair keys go first, before the new
+                // observation is stored below: a topology built meanwhile (builds take no
+                // guard) must never pair the old site's candidate with the new address.
+                crate::vsapi_worker::session_end_pair_change(asm, ops, peer);
                 crate::vsapi_worker::stamp_new_session(&mut actor);
                 if let Some(addr) = crate::connection_control::substrate_addr_for(asm, peer).await?
                 {

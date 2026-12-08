@@ -32,7 +32,7 @@ pub use response::{
     VisaDecision, VisaResponse,
 };
 pub use services::{AuthServicesList, OidcClientConfig, ServiceDescriptor, ServiceT};
-pub use topo::{Link, LinkRole, LinkState, LinkStateReport};
+pub use topo::{Link, LinkRole, LinkState, LinkStateReport, ZBOLT_KEY_LEN, ZboltKey};
 pub use util::ip::ip_addr_from_vec;
 pub use util::time::visa_expiration_timestamp_to_system_time;
 pub use visa::{

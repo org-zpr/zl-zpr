@@ -17,6 +17,11 @@ pub mod pname {
 
     /// Used for A2A Diffie-Hellman public key exchange.
     pub const A2A_DH_PUBKEY: &str = "a2a_dh_pubkey";
+
+    /// A Zode's own LAN candidate (ZBOLT v1.1), a string in `SocketAddr` form
+    /// such as `10.1.0.5:5001`. Accepted on `connect` and `open`; a value that is
+    /// not a LAN candidate is ignored, never refused.
+    pub const LAN_ADDR: &str = "lan_addr";
 }
 
 #[derive(Debug)]

@@ -75,9 +75,10 @@ pub struct LinkStateTable {
     last_departure_token: u64,
 }
 
-/// The key of the unordered pair {a, b} in [LinkStateTable::failed_pairs] and
-/// [LinkStateTable::pending_repropose].
-fn pair_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr) {
+/// The key of the unordered pair {a, b} in [LinkStateTable::failed_pairs],
+/// [LinkStateTable::pending_repropose] and the ZBOLT pair-key map
+/// (`TopologyMgr::zbolt_key`).
+pub(crate) fn pair_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr) {
     if a <= b { (a, b) } else { (b, a) }
 }
 

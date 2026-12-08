@@ -362,7 +362,9 @@
 # ###################################################
 
 interface VisaService {
-  # params - node should pass 'zpr_addr' (IpAddr)
+  # params - node should pass 'zpr_addr' (IpAddr). A node may also pass one
+  # 'lan_addr' (string, its own LAN candidate, ZBOLT v1.1) on connect or open;
+  # see VSHandle below.
   connect   @0 (req :VSConnectRequest) -> (resp :Result(VSGate));    # used in bootstrap
   open      @1 (req :VSConnectRequest) -> (resp :Result(VSHandle));  # used post bootstrap, skip auth
 }
@@ -391,6 +393,12 @@ interface VSGate {
 # With neither, the node has no known address and gets no direct links
 # (ZODE_LINKS.md rule 13b). There is no connect param for it: a `connect` or
 # `open` that carries a `substrate_addr` param is refused with paramError.
+#
+# `connect` and `open` accept one optional param `lan_addr` (ParamT.string, a
+# SocketAddr such as "10.1.0.5:5001"): the node's own LAN candidate (ZBOLT
+# v1.1). It is not a substrate address and never becomes one: the visa service
+# passes it only to peers observed at the same public IP, as Link.lanPeer. A
+# value that is not a private address is ignored and logged, never refused.
 #
 # A node whose substrate address changes loses its initial link and joins again;
 # the relay's request for that rejoin carries the new observation. There is no
@@ -933,6 +941,30 @@ struct Link {
                          # only from a peer whose verified certificate carries
                          # exactly this CN. A link without it is rejected and
                          # logged, and the rest of the topology is applied.
+
+  # ZBOLT v1.1 LAN fields (org-zpr/zl-zipline#338; hard requirements H1-H5 in
+  # docs/plans/2026-12-08-zbolt-v1.1.md, "Hard requirement"). Both optional:
+  # old Zodes ignore them, and a visa service that sends neither gives ZBOLT v1
+  # behaviour.
+  lanPeer  @5 :SockAddr; # The peer's LAN candidate, a private address the peer
+                         # reported for itself. Set only when both ends are
+                         # observed at the same public IP and neither has a
+                         # policy address (the same-public-IP gate), never on a
+                         # relay link, and only when the peer reported one.
+                         # Unverified: the receiving Zode may send it only
+                         # metered ZBOLT probes, and dials it only after an
+                         # authenticated reply came back from exactly that
+                         # address (H1, H3). It is never a claim. A set lanPeer
+                         # must be a private address (zpr::addrs::
+                         # is_lan_candidate) and needs zboltKey; a link that
+                         # breaks either rule fails to decode.
+  zboltKey @6 :Data;     # The pair key: exactly 32 random bytes, the same at
+                         # both ends. Set whenever either end of the link has a
+                         # lanPeer (an end with no candidate still answers
+                         # probes). The visa service mints a new one at every
+                         # VS-API session start of either end. Never logged,
+                         # never shown, never written to disk (H2). Any other
+                         # length fails to decode.
 }
 
 enum LinkRole {

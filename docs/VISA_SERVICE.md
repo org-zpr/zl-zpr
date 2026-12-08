@@ -78,6 +78,7 @@ background work.
 | `router` | The in-memory node graph and route cache. Knows nothing of adapters — resolve actors to their docking nodes first. |
 | `net_mgr` | Addressing. |
 | `connection_control` | New connections to the ZPRnet, node and adapter: authenticate, then authorize against policy. |
+| `lan_candidates` | Each Zode's LAN candidate for its current VS-API session, and the change history that limits it (ZBOLT v1.1, see "LAN candidates and pair keys" below). In memory; not a claim. |
 | `login_nonce` | Visa-service-minted OIDC login nonces for a Zode's own login (`getLoginNonce`): bound to actor and VS-API session, single-use, short-lived. In memory. |
 | `event_mgr` | High-level events with system-wide consequences, such as actor joins and leaves. Fire-and-forget: it cannot report success back to a caller. Runs the revocation reconciler (`reconcile_obligations`) on its worker. |
 | `revocation` | Durable revocation obligations (`RevocationLedger`, store in `db/revocation.rs`), the barrier that orders their writers against the reconciler, and the revocation generation (zl-zipline#289), which a visa request's commit check reads (zl-zipline#248); a disconnect records one, and a policy obligation names its vinst (zl-zipline#290). |
@@ -416,8 +417,11 @@ and `open` then record the node's `zpr.substrate_addr` claim through one rule,
 `substrate_addr_for` (`vs/src/connection_control.rs`): policy's address, else
 the observation, else the claim already stored on the node's actor, else none
 (no claim, no direct links). A differing observation under a policy address
-is logged at `info`. `connect` refuses any parameter it does not know, and
-`open` takes none. A rejoin's bootstrap request updates the stored claim at
+is logged at `info`. `connect` and `open` accept only `lan_addr` besides
+their existing params (`connect`: `zpr_addr`, `a2a_dh_pubkey`; `open`: none),
+and refuse any other, `substrate_addr` included; `lan_addr` is not a
+substrate address and never becomes one (see "LAN candidates and pair keys"
+below). A rejoin's bootstrap request updates the stored claim at
 once, and a node's observation is forgotten when it disconnects. The stored
 claim counts as known while the node is registered, that is while its node
 actor is stored (zl-zipline#287). It decides
@@ -458,6 +462,76 @@ a bootstrap key removed from policy takes effect for a connected actor:
 within one `reauth_deadline` of the install. Node culling at visa-service
 startup is by last-seen age (the 4-hour default lifetime), since with
 non-expiring bootstrap authentication expiry can no longer be the criterion.
+
+### LAN candidates and pair keys (ZBOLT v1.1)
+
+Two Zodes behind the same NAT often cannot reach each other at their public
+address: many NATs do not hairpin. ZBOLT v1.1
+([#338](https://github.com/org-zpr/zl-zipline/issues/338), master plan
+`docs/plans/2026-12-08-zbolt-v1.1.md`) lets them try their LAN addresses
+instead. The visa service's part
+([#340](https://github.com/org-zpr/zl-zipline/issues/340)) is to collect each
+Zode's **LAN candidate**, pass it only to peers that sit behind the same NAT,
+and give each such pair a key to authenticate its probes with. The Zode side
+(probing, and dialling a candidate only after an authenticated reply) is not
+built yet.
+
+- **Validation.** A Zode reports its candidate as the optional `lan_addr`
+  param of `connect` or `open` (a `string` in `SocketAddr` form, such as
+  `10.1.0.5:5001`). It counts only when there is exactly one, it parses, and
+  it passes `zpr::addrs::is_lan_candidate`: a nonzero port and an address in
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`, outside ZPR
+  space, not the macOS TUN placeholder, with no IPv6 scope id. Anything else
+  is logged at `warn` and ignored: the session opens with no candidate, never
+  with a `paramError` (`vs/src/lan_candidates.rs`, `lan_addr_from_params`).
+- **Storage.** In memory, in `Assembly::lan_candidates` beside
+  `observed_substrate`, keyed by ZPR address. A candidate is **not** a claim
+  and **not** an actor attribute, so policy cannot read it and it is never
+  persisted. It is recorded at session start (`authenticate`, or `open`),
+  forgotten when the session ends or is rolled back, and lost on restart: the
+  Zode reports it again on its next `connect` or `open`.
+- **Change limit.** The visa service also remembers each node's last
+  accepted candidate and when it accepted it, **across disconnects**, for
+  `LAN_CANDIDATE_MIN_CHANGE` (60 s, `vs/src/config.rs`). A session that
+  reports a different candidate within that time gets none, logged at `info`;
+  so does every accepted candidate (the audit trail of every address a Zode
+  asked its peers to probe). A disconnect and rejoin loop therefore reaches at
+  most one new address per minute per Zode.
+- **The same-public-IP gate.** In `proposed_links`
+  (`vs/src/vss_worker.rs`), a direct link gets `Link.lanPeer` and
+  `Link.zboltKey` only when neither end has a policy address, both ends'
+  known addresses have the same IP after canonicalization (an IPv4-mapped
+  observation equals its IPv4 form), and at least one end has a candidate.
+  `lanPeer` is the peer's candidate, unset if only this end has one. The
+  known address without a policy address is the stored `SUBSTRATE_ADDR`
+  claim, the relay's observation, so the gate still works after a
+  visa-service restart. A relay link never gets the fields.
+- **The pair key.** `TopologyMgr` holds one 32-byte key per unordered pair,
+  minted with `openssl::rand::rand_bytes` the first time a topology for the
+  pair needs one, under the map's own lock, so both ends' topologies carry
+  the same key. It is rotated at a session start of either end
+  (`session_start_pair_change` in `vs/src/vsapi_worker.rs`, under the topology
+  guard and before any topology is built for the session). The re-proposal to
+  the peers that every session start already sends hands them the new key, and
+  the node's own topology follows at its VSS worker's first sync. That first
+  sync clears failed pairs but does **not** rotate: it sends the node its
+  topology before re-proposing to the peers, so a rotation there would split
+  the keys. A node's keys are also dropped when its session ends (a
+  disconnect, or a rejoin that ends the previous session:
+  `session_end_pair_change`), and a pair's key when a topology build no longer
+  gives the pair the LAN fields (the pair left the topology, or failed the
+  gate). Only a build from the current policy evicts, and only keys minted
+  before it started, so neither a queued build from an older policy nor a
+  build that waited on a lookup can undo a key the other end already holds. A restart mints fresh keys. Keys are never logged (`ZboltKey`'s
+  `Debug` prints `ZboltKey(..)`). "Both ends hold the same key" is best
+  effort: a Zode left with a stale key fails its probes and falls back to v1
+  behaviour.
+- **Deployment order: the visa service first.** A visa service from before
+  this change refuses `lan_addr` (an unknown `connect` param, and any `open`
+  param, is a `paramError`), so a v1.1 Zode cannot join it. This change is
+  released and deployed before any v1.1 Zode. A v1.1 visa service with v1
+  Zodes behaves as before: they send no `lan_addr`, and ignore the new
+  `Link` fields.
 
 ### Granting a visa
 

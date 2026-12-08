@@ -33,6 +33,7 @@ mod deny_log;
 mod error;
 mod event_mgr;
 mod http_util;
+mod lan_candidates;
 mod link_state;
 mod listeners;
 mod loaded_policy;
@@ -434,6 +435,7 @@ async fn main() -> std::process::ExitCode {
         ts_mgr,
         deny_log: Default::default(),
         observed_substrate: Default::default(),
+        lan_candidates: Default::default(),
         revocations,
     });
     // Policy installs commit under the topology operation lock (TopoOps invariant),
@@ -1750,6 +1752,6 @@ mod version_tests {
             version.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
             "version is not '<vs version> (<suffix>)': {version}"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.22.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.23.0");
     }
 }
