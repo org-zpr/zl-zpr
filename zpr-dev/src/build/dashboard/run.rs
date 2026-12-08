@@ -23,7 +23,7 @@ use std::any::Any;
 use std::ffi::c_int;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, PanicHookInfo};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -56,6 +56,10 @@ impl Listener for DashboardListener {
 /// The signals that would otherwise end the process with the terminal still
 /// in raw mode: an interrupt, a termination request and a hang-up.
 const SIGNALS: [c_int; 3] = [SIGINT, SIGTERM, SIGHUP];
+
+/// How long the dashboard has, after one of [`SIGNALS`], to end the run
+/// itself before the signal takes its default action anyway.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// What a key press, or a signal, asks the dashboard to do.
 #[derive(Debug, PartialEq)]
@@ -235,38 +239,74 @@ fn interrupt() -> ! {
 /// releases them: from then on each signal takes its default action again
 /// (emulated by signal-hook, which cannot uninstall its handler), so a
 /// plain fallback and the abort's own SIGINT end the process as usual.
+///
+/// A watchdog thread backs the UI loop up: a terminal that hung up can leave
+/// the UI stuck in crossterm's input read, never seeing the flag, so if the
+/// signals are still held [`GRACE`] after one arrived, the watchdog releases
+/// them and raises that signal again, which then ends the process.
 struct Interrupts {
-    /// Set by any of the signals while they are held.
-    pending: Arc<AtomicBool>,
+    /// The number of the last signal that arrived while they are held; 0
+    /// for none (no signal is numbered 0).
+    pending: Arc<AtomicUsize>,
     /// Set once the signals are released to their default action.
     released: Arc<AtomicBool>,
 }
 
 impl Interrupts {
-    /// Installs the handlers for [`SIGNALS`]. Signal-hook keeps them for the
-    /// life of the process, so this is meant to run once per run.
+    /// Installs the handlers for [`SIGNALS`] and starts the watchdog.
+    /// Signal-hook keeps the handlers for the life of the process, so this
+    /// is meant to run once per run.
     fn register() -> std::io::Result<Interrupts> {
         let interrupts = Interrupts {
-            pending: Arc::new(AtomicBool::new(false)),
+            pending: Arc::new(AtomicUsize::new(0)),
             released: Arc::new(AtomicBool::new(false)),
         };
         for signal in SIGNALS {
-            signal_hook::flag::register(signal, Arc::clone(&interrupts.pending))?;
+            // Signal numbers are small and positive, so the cast is exact.
+            signal_hook::flag::register_usize(
+                signal,
+                Arc::clone(&interrupts.pending),
+                signal as usize,
+            )?;
             signal_hook::flag::register_conditional_default(
                 signal,
                 Arc::clone(&interrupts.released),
             )?;
         }
+        let pending = Arc::clone(&interrupts.pending);
+        let released = Arc::clone(&interrupts.released);
+        std::thread::spawn(move || watchdog(&pending, &released));
         Ok(interrupts)
     }
 
     /// `Action::Abort` once one of the signals has arrived, else `None`.
     fn action(&self) -> Action {
-        if self.pending.load(Ordering::SeqCst) {
+        if self.pending.load(Ordering::SeqCst) != 0 {
             Action::Abort
         } else {
             Action::None
         }
+    }
+}
+
+/// The [`Interrupts`] watchdog: waits, a frame at a time, for a signal or
+/// the release. After a signal it gives the UI [`GRACE`] to end the run;
+/// if the signals are still held then, it releases them and raises the
+/// signal again, so its default action ends the process. It ends once the
+/// signals are released.
+fn watchdog(pending: &AtomicUsize, released: &AtomicBool) {
+    // ponytail: polls once a frame; signal-hook's blocking iterator would
+    // avoid the wake-ups at the cost of its pipe and another feature.
+    while !released.load(Ordering::SeqCst) {
+        let signal = pending.load(Ordering::SeqCst);
+        if signal != 0 {
+            std::thread::sleep(GRACE);
+            if !released.swap(true, Ordering::SeqCst) {
+                let _ = signal_hook::low_level::raise(signal as c_int);
+            }
+            return;
+        }
+        std::thread::sleep(FRAME);
     }
 }
 
@@ -301,14 +341,30 @@ impl Screen {
         })
     }
 
+    /// Runs the UI loop ([`Screen::frames`]) and returns the action that
+    /// ended it. A signal wins over a terminal error: if one arrived, the
+    /// run is aborted rather than left to the plain fallback, since a
+    /// hung-up terminal both raises SIGHUP and fails the next draw.
+    fn run(
+        mut self,
+        rx: &Receiver<(Event, Instant)>,
+        state: &mut DashboardState,
+    ) -> std::io::Result<Action> {
+        let result = self.frames(rx, state);
+        match self.interrupts.action() {
+            Action::Abort => Ok(Action::Abort),
+            _ => result,
+        }
+    }
+
     /// The UI loop: folds in events, rings the bell once the run is done,
     /// draws a frame, and waits up to one frame for a key. Returns the
     /// action that ends the dashboard: `Abort` (Ctrl-C or a signal, at any
-    /// time; a signal is seen within a frame) or
-    /// `Exit` (a key after `Done`). Frames keep coming after `Done`, for
-    /// the banner's pulse and a resize.
-    fn run(
-        mut self,
+    /// time; a signal is seen within a frame) or `Exit` (a key after
+    /// `Done`). Frames keep coming after `Done`, for the banner's pulse and
+    /// a resize.
+    fn frames(
+        &mut self,
         rx: &Receiver<(Event, Instant)>,
         state: &mut DashboardState,
     ) -> std::io::Result<Action> {
@@ -589,11 +645,51 @@ mod tests {
     fn a_held_signal_is_an_abort() {
         let interrupts = Interrupts::register().expect("signals register");
         for signal in SIGNALS {
-            interrupts.pending.store(false, Ordering::SeqCst);
+            interrupts.pending.store(0, Ordering::SeqCst);
             assert_eq!(interrupts.action(), Action::None);
             signal_hook::low_level::raise(signal).expect("signal raised");
             assert_eq!(interrupts.action(), Action::Abort, "signal {signal}");
         }
+    }
+
+    /// A dashboard stuck in terminal I/O after a signal (a hung-up terminal
+    /// can keep crossterm's input read spinning) still ends: after
+    /// [`GRACE`] the signal takes its default action. Run in a child copy
+    /// of this test binary, since the signal kills the process.
+    #[test]
+    fn a_stuck_dashboard_still_dies_of_the_signal() {
+        const CHILD: &str = "ZPR_DEV_TEST_STUCK_DASHBOARD";
+        if std::env::var_os(CHILD).is_some() {
+            let _interrupts = Interrupts::register().expect("signals register");
+            signal_hook::low_level::raise(SIGHUP).expect("signal raised");
+            // A UI that never looks at the flag again.
+            std::thread::sleep(GRACE * 10);
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "build::dashboard::run::tests::a_stuck_dashboard_still_dies_of_the_signal",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("child test runs");
+        let deadline = Instant::now() + GRACE * 5;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("child status") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the stuck dashboard did not end");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(SIGHUP), "{status}");
     }
 
     /// While a capture is active a panic's message is held, not printed;
