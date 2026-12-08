@@ -473,10 +473,14 @@ its counterpart through NATs the test does not control.
 
 Three machines, none on another's LAN:
 
-* **The relay host**: a public IPv4 address with UDP 5000 open inbound. It
-  runs the relay Zode, valkey and the visa service as in section 1. It
-  must not share a LAN with either Zode: a relay on a Zode's LAN observes
-  that Zode's LAN address and hands its peer an address it cannot reach.
+* **The relay host**: a public IPv4 address with UDP 5000 open inbound,
+  to the two NATs' public addresses only. It runs the relay Zode, valkey
+  and the visa service as in section 1. It must not share a LAN with
+  either Zode: a relay on a Zode's LAN observes that Zode's LAN address
+  and hands its peer an address it cannot reach. The test CA and keys are
+  checked-in fixtures, so anyone could join a relay that trusts them: use
+  a relay host dedicated to the run, restrict its ingress as above, and
+  tear it down afterwards.
 * **The Linux Zode** (`zb`), behind NAT B: any Linux machine that can run
   `ph` with sudo, whose public address differs from NAT A's. Nothing may
   let unsolicited UDP 5000 in: no port forward, no DMZ, no open inbound
@@ -487,12 +491,13 @@ Three machines, none on another's LAN:
 
 **Both NATs must map endpoint-independently** (ZBOLT v1 covers no other
 kind, `docs/ZBOLT.md`): a datagram from one local port must leave with the
-same external port whatever its destination, because the peer is told the
-port the relay saw. Check each NAT before the run, from the Zode's
-machine: send a STUN binding request from one local port to two STUN
-servers at different IP addresses (for example `stunclient --localport
-<port> <server>` twice, with the same `<port>`). The mapped port must be
-the same in both answers. A NAT that maps a different port per
+same external address and port whatever its destination, because the peer
+is told the address and port the relay saw. Check each NAT before the
+run, from the Zode's machine: send a STUN binding request from one local
+port to two STUN servers at different IP addresses (for example
+`stunclient --localport <port> <server>` twice, with the same `<port>`).
+The mapped address and port must be the same in both answers; that is
+evidence of endpoint-independent mapping, not proof. A NAT that maps a different port per
 destination (address-dependent, "symmetric") is expected to fail this
 check: the punches and the owner's dial go to ports that are not mapped
 for them, the link ends `failed`, and traffic stays on the relay.
@@ -583,13 +588,21 @@ New-NetFirewallRule -DisplayName zpr-zode-ping -Direction Inbound `
 
 No inbound rule for UDP 5000: zc's punches to zb's observed address make
 zb's dial a reply, for NAT A and for Windows' stateful filter alike. If
-zc sends punches and the handshake still never arrives, add a UDP 5000
-allow rule for `ph.exe`, retry once, and record both attempts.
+zc sends punches and the handshake still never arrives, add the rule
+below, restart zc (the visa service does not propose a failed pair again
+until a Zode of it rejoins, `docs/ZODE_LINKS.md` rule 13a), check that
+`vs.log` proposes zb-zc again, and record both attempts:
+
+```powershell
+New-NetFirewallRule -DisplayName zpr-zode-udp -Direction Inbound `
+  -Protocol UDP -LocalPort 5000 -Program "$PWD\ph.exe" -Action Allow
+```
 
 ### 6d. Evidence
 
 Within about 15 s of zc joining, `vs.log` shows `link zb-zc between ... is
-now up`.
+now up`. On zb, run `ph-cli` as `sudo <dist>/ph-cli -p zb.sock` from the
+directory zb was started in.
 
 | Check | How | Pass |
 |---|---|---|
@@ -608,7 +621,8 @@ failed handshake. Keep both Zodes' logs and `vs.log`.
 ### 6e. Teardown
 
 Section 5 on the VM and the relay host, plus `Remove-NetFirewallRule
--DisplayName zpr-zode-ping` on the VM. On the Linux Zode: stop `ph` with
+-DisplayName zpr-zode-ping` on the VM (and `zpr-zode-udp`, if it was
+added). On the Linux Zode: stop `ph` with
 SIGINT (`sudo kill -INT <pid>`), `sudo ip link del zpr-zb`, and delete the
 copied keys.
 
@@ -616,7 +630,10 @@ copied keys.
 
 Paste the transcript (Zode startup lines, `ph-cli` output, ping output,
 shutdown and the post-exit `Get-NetAdapter`) on the PR or issue the run
-verifies, and fill in **Findings** below in the same PR. For section 4,
+verifies, and fill in **Findings** below in the same PR. Section 6's
+output carries the test sites' public addresses: replace every one with
+a role placeholder (`<natA-public>`, `<relay-ip>`) before publishing, and
+keep the unredacted logs private. For section 4,
 paste the ticked checklist with each check's `ph-cli` output and the `ph`
 startup line for the group.
 
