@@ -176,9 +176,15 @@ Fastpath counters (`counters.rs`), summed over the fastpath workers:
 - **Built (org-zpr/zl-zipline#331):** punching (P1-P4): the Puncher, its
   send function, `punch_target` and the link-layer hooks. Unit and
   link-layer tests only.
-- **Not built yet:** the netns test with two Zodes behind two NATs,
-  org-zpr/zl-zipline#332. Until it lands, nothing has shown a direct link
-  coming up through a NAT.
+- **Built (org-zpr/zl-zipline#332):** the netns test with two Zodes behind
+  two NATs, `core/integration-test/zode-nat-test.sh`, in the build's netns
+  tier. Two nftables NAT namespaces that keep a Zode's source port for every
+  destination, and drop unsolicited input on their public side: the direct
+  link comes up, only the non-owner punches, and the link survives a minute
+  idle. A NAT that maps each destination to a random port (`fully-random`,
+  address-dependent mapping) is the negative control: the link fails,
+  traffic takes the relay, and punching stops within `LINK_UP_WINDOW`. This
+  is Linux NAT only; no run through a real home router is recorded yet.
 - ZBOLT datagrams are not captured by the packet-capture facility.
 - There is no per-link "punching" state in `ph-cli link show`; the counters
   are the only view.
@@ -207,3 +213,4 @@ All paths under `core/adapter/ph/src/` unless noted.
 | The Puncher's owner | `assembly.rs` (`Assembly::puncher`) |
 | Counters | `counters.rs` |
 | Fuzz target | `core/fuzz/fuzz_targets/fuzz_zbolt_wire.rs` |
+| The netns test: two Zodes behind two NATs | `core/integration-test/zode-nat-test.sh`, fixture `core/integration-test/pregen/zodes-nat.zplc` |

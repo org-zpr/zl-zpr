@@ -27,10 +27,11 @@ FROM ${BASE_IMAGE}
 # valkey-server    backing store for the visa service
 # libssl3t64 libzstd1 zlib1g   linked by vs, vs-admin, zpdump
 # libpcap0.8t64    linked by ph-cli
+# nftables         the NATs of zode-nat-test.sh
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       util-linux iproute2 iputils-ping psmisc procps jq curl openssl tcpdump python3 \
-      valkey-server libssl3t64 libzstd1 zlib1g libpcap0.8t64 ca-certificates \
+      valkey-server libssl3t64 libzstd1 zlib1g libpcap0.8t64 ca-certificates nftables \
  && rm -rf /var/lib/apt/lists/*
 
 # Docker does not set USER; set it for anything that reads it under `set -u`.

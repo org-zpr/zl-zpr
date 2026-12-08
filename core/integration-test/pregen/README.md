@@ -20,3 +20,5 @@ the Zodes work on). Like every other fixture, `zodes-pair.bin2` and
 compiler `feature/zodes`).
 `zodes-ping.bin2` (zl-zipline#234) was compiled with zpc 0.21.0
 (v0.18.1-23-g3e16a94, compiler `feature/zodes`).
+`zodes-nat.bin2` (zl-zipline#332) was compiled with this repository's
+zpc 0.21.0 (`feature/zbolt` at 357577e7).

@@ -40,7 +40,7 @@ commit sha, and the check that the staged `ph` is not a security-testing build
 Implemented as specified. The history of the multi-repository version (build
 sets, compatibility gates, the B1–B6 stages) is summarized in §9.1.
 
-### 1.3 Out of scope (recorded, not scheduled; see §9.5)
+### 1.3 Out of scope (recorded, not scheduled; see §9.6)
 
 No container build; no CI wiring; no `target/` reuse across builds; no
 signing or publishing; no fetch.
@@ -226,7 +226,7 @@ risk.
 | Tier | What runs | Prerequisites | Default |
 |---|---|---|---|
 | `unit` | the root `make test` in the `zl-zpr` worktree; `make test` in the CoreDNS worktree | none beyond the build | runs |
-| `netns` | the listed `core/integration-test/` scripts (`NETNS_SCRIPTS`) against `dist/` | Linux, and either (unprivileged user namespaces — `unshare -nr true` succeeds — `valkey-server`, `python3`) or a reachable Docker daemon | runs; skipped with the reason when the probe fails |
+| `netns` | the listed `core/integration-test/` scripts (`NETNS_SCRIPTS`) against `dist/` | Linux, and either (unprivileged user namespaces — `unshare -nr true` succeeds — `valkey-server`, `python3`, nftables NAT in a user namespace) or a reachable Docker daemon | runs; skipped with the reason when the probe fails |
 | `docker` | `demo/dns-demo` deploy, `test-dns.sh`, `docker compose down -v` | `docker`, `docker compose` | runs; skipped with the reason when the probe fails |
 
 - **Default** is the selection with no `--test` flag, or `--test default`:
@@ -257,7 +257,7 @@ risk.
   `unused_or_outdated/` are invisible, matching the Makefile's own
   `$(wildcard *-test.sh)`. Every listed script is required: one the
   worktree lacks is still planned, so its run fails the tier rather than
-  the tier quietly shrinking. The list is fifteen scripts:
+  the tier quietly shrinking. The list is sixteen scripts:
   `oidc-file-interplay-test.sh`, `fake-idp-smoke-test.sh`,
   `a2a-pubkey-test.sh` and `attr-query-test.sh` (#234 rewrote the first
   three onto Zodes under the same names); `zode-link-test.sh`
@@ -266,14 +266,16 @@ risk.
   `zode-login-test.sh` (zl-zipline#233); `zode-rejoin-test.sh`
   (zl-zipline#271); #234's ports of the deleted adapter-docked scripts,
   `zode-ping-test.sh`, `zode-oidc-test.sh` and `zode-policy-reauth-test.sh`;
-  and `zode-relay-restart-test.sh` (zl-zipline#276).
+  `zode-relay-restart-test.sh` (zl-zipline#276); and `zode-nat-test.sh`
+  (zl-zipline#332).
 - The netns tier selects its route **host → container → skip**
   (zipline#92/#93/#192). The host route wins whenever its own prerequisites
   — unprivileged user namespaces (the probe is `unshare -nr true`; on Ubuntu
   24.04+ AppArmor blocks them until
   `kernel.apparmor_restrict_unprivileged_userns=0`), `valkey-server`,
-  `python3` — all hold. The scripts need no sudo: each re-execs itself
-  under `unshare -nr` and runs as that namespace's mapped root
+  `python3`, and nftables NAT in a user namespace (§9.5) — all hold. The
+  scripts need no sudo: each re-execs itself under `unshare -nr` and runs
+  as that namespace's mapped root
   (zipline#189). Otherwise, when a Docker daemon is reachable (`docker info`
   succeeds), the same scripts run as root inside the privileged container of
   `core/integration-test/`'s `make docker-test`, one `make` invocation per
@@ -468,7 +470,7 @@ build to reproduce is the one that broke.
 **Automatic fallback, no flag.** Host route runnable → host; otherwise a
 reachable Docker daemon → container; otherwise skip or error as before. The
 fallback covers any host-route miss (user namespaces, `valkey-server`,
-`python3`), not only the privilege one.
+`python3`, nftables NAT), not only the privilege one.
 ([zipline#92](https://github.com/org-zpr/zl-zipline/issues/92))
 
 **`zpr-dev` drives `core/integration-test/`'s Makefile; it never owns
@@ -619,7 +621,41 @@ whatever they launch. The first Zodes build green on `unit`, `netns`
 (fourteen scripts) and `docker` dates from 2026-11-19.
 ([zl-zipline#235](https://github.com/org-zpr/zl-zipline/issues/235))
 
-### 9.5 Deferred
+### 9.5 nftables NAT probe (zl-zipline#332)
+
+**`zode-nat-test.sh` needs NAT inside the user namespace, so the host route
+probes for it.** The script puts two Zodes behind `nft` NAT namespaces
+(ZBOLT, `docs/ZBOLT.md`). The probe, `Probes::nft_nat`, runs
+`unshare -nr nft '<ruleset>'` with what the script's rules use: a masquerade
+with `fully-random` and a `ct state` match. It is asked only when
+`unshare -nr true` passed, and a failure is reported only then, since without
+user namespaces it could not run and that gap is already named. A failure is
+one more host-route gap (`MISSING_NFT_NAT`), worded with the remedy:
+install nftables, and load `nf_nat`, `nf_conntrack`, `nft_chain_nat`,
+`nft_masq` and `nft_ct` when the kernel does not load them on demand. Like the
+other gaps it selects the container, whose image installs `nftables`, or
+skips, or fails an explicit request. The container shares the host's
+kernel, so it supplies the `nft` binary but not a missing module; still, a
+failed probe on the host cannot be told apart from a broken or old host
+`nft`, which the container would replace. So the container stays a route
+on any probe failure. If the kernel is the gap, the run fails in the
+container at the script's own check, with the remedy, after the build: the
+accepted cost of never skipping a tier that could have run. (A review pass
+had the selector refuse the container when `nft` was installed and the
+probe failed; review of the PR reversed it for this reason.) The probe exists because a user namespace may not load a
+module itself; on the kernel the script was written on, the nf_tables
+expression modules were loaded on demand for it, so the probe passes there
+without any setup. Because it can load a module, the probe is not
+read-only: a dry run leaves it out and plans the host route with
+`(nftables NAT: would probe)` (§6.2). The two read-only facts it depends
+on are still used: without user namespaces, or without `nft` on `PATH`, the
+probe cannot pass, and a dry run reports that gap as a real run would. The script checks again for runs outside `zpr-dev`: if
+its rules do not load it stops at once with the same remedy, rather than
+running every check against Zodes that are not behind NATs. CI's
+integration job loads the modules with `modprobe` before every script.
+([zl-zipline#332](https://github.com/org-zpr/zl-zipline/issues/332))
+
+### 9.6 Deferred
 
 Recorded, not scheduled; none has an open issue.
 
