@@ -14,11 +14,10 @@ egress, or the ZPI that ZBOLT reserves. Read it with
 13b), [ZDP.md](ZDP.md) ("Packet format", "Security") and
 [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
-**Status.** ZBOLT v1 is being built under the in-flight master plan
-[plans/2026-12-07-zbolt.md](plans/2026-12-07-zbolt.md) (umbrella
-org-zpr/zl-zipline#329). While that plan is in flight it wins where it and
-this document disagree; when it completes, its decisions move into
-"Design decisions" below. See "Implementation status" for what runs today.
+**Status.** ZBOLT v1 is built (umbrella org-zpr/zl-zipline#329). Its
+master plan is retired; its decisions are in "Design decisions" below and
+the work it left open is under "Deferred". See "Implementation status" for
+what runs today.
 
 ---
 
@@ -34,7 +33,7 @@ the owner's next dial gets through.
 v1 targets NATs with endpoint-independent mapping (RFC 4787), with any
 filtering behaviour. Same-LAN Zodes, address-dependent ("symmetric") NATs,
 port-mapping protocols and relaying other than through the relay are out of
-scope; the master plan records why.
+scope; "Design decisions" records why.
 
 ## A separate protocol on the ZDP socket
 
@@ -168,6 +167,131 @@ Fastpath counters (`counters.rs`), summed over the fastpath workers:
 | `ZBOLT Packets Dropped (Unknown Type)` | received ZBOLT datagrams of a type this Zode does not know |
 | `ZBOLT Egress Refused` | packets on the ZBOLT egress that are not a ZBOLT message |
 
+## Design decisions
+
+The master plan these decisions come from is retired; its text is
+`git show 0672e02b:docs/plans/2026-12-07-zbolt.md`, umbrella
+[org-zpr/zl-zipline#329](https://github.com/org-zpr/zl-zipline/issues/329).
+Still-open items are under "Deferred" at the end of this section.
+
+**The non-owner punches; nothing else changes** (approach A, operator,
+2026-12-07). The relay already observes each joiner's public address and the
+visa service already proposes the link with it (ZODE_LINKS.md rule 13b); a
+direct link between two NATed Zodes failed only because the non-owner never
+sends (rule 2). So the non-owner sends small punches toward the owner while
+the owner dials as before. Ownership, acceptance, keying, the return-address
+check, reporting and the visa service's retry policy are unchanged, and
+nothing crosses a component or schema boundary. Rejected: a punch timed by
+the visa service through a new VSS message (approach B, libp2p DCUtR
+style), because a flag day across vsapi, the visa service and core buys
+timing precision the owner's 10 s of redials does not need; and a punch as
+a Key Management message under ZPI 0 (approach C), because it would put NAT
+traversal into ZDP's unknown-source, pre-keying path. A relay other than
+the visa service's (TURN-like) is out of scope: the relay stays the
+fallback (rule 14).
+[zl-zipline#329](https://github.com/org-zpr/zl-zipline/issues/329)
+
+**A separate protocol behind a reserved first byte** (operator,
+2026-12-07). ZBOLT shares the ZDP socket but reserves one ZPI value, so the
+demux is one byte at the top of substrate ingress and ZBOLT packets never
+touch ZDP state. ZDP pays two small rules: it never assigns the value, and
+its handshake refuses a peer that asks to be sent it. Later ZBOLT messages
+(same-LAN discovery, NAT-type probing) have room without touching ZDP.
+[zl-zipline#330](https://github.com/org-zpr/zl-zipline/issues/330)
+
+**`ZPI_ZBOLT = 0x5A`, `Punch = 0x80`, two bytes and no body.** `0x5A` has
+its high bit clear, so it never reads as encrypted. Every type has its
+high bit set, because the Linux `SO_REUSEPORT` steering program reads byte
+1 as a ZDP packet type, and a set high bit sends the datagram to hash
+steering instead of a stream-ID read. A punch carries no identity.
+[zl-zipline#330](https://github.com/org-zpr/zl-zipline/issues/330)
+
+**The egress guard checks the whole message, and counts the punch**
+(operator, Z1's plan gate). The unencrypted ZBOLT egress refuses any packet
+that is not a well-formed ZBOLT message, not only one whose first byte is
+wrong, so it can never emit ZDP bytes. `ZBOLT Punches Sent` is counted at
+that guard in the fastpath, not by the Puncher, so it counts what was
+queued for the socket.
+[zl-zipline#330](https://github.com/org-zpr/zl-zipline/issues/330)
+
+**One punch a second for one `LINK_UP_WINDOW`; the owner is unchanged.**
+The run reuses the owner's 10 s window rather than a second constant that
+would need its own justification. The two windows are offset by however
+late the non-owner learns the link, and a restart can stretch the run past
+the owner's window; both are harmless, and the run stays bounded per
+`setTopology`. The owner does not redial early when a punch arrives: that
+would cut latency, but an unauthenticated packet must not trigger a dial.
+[zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
+
+**A dial or punch never crosses address families.** `dial_interface`
+refuses a destination of the other family unless `self_addr` is the IPv6
+wildcard, and an IPv4-mapped bind counts as IPv4: a cross-family send is
+fatal to the fastpath, and the visa service does not filter `Link.peer` by
+family. The macOS IPv4-mapped bind gap is its own issue,
+[zl-zipline#336](https://github.com/org-zpr/zl-zipline/issues/336).
+[zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
+
+**No visa-service change, so a same-NAT pair still gets a proposal.** Two
+Zodes behind one NAT are both observed at its public address. The link
+comes up if the NAT hairpins and otherwise fails into the relay after 10 s,
+during which traffic already uses the relay. Filtering such pairs out
+would deny the hairpin case for no gain.
+[zl-zipline#329](https://github.com/org-zpr/zl-zipline/issues/329)
+
+**The NAT test is part of the netns tier** (operator, 2026-12-07).
+`zode-nat-test.sh` counts toward a known-good build; the tier probes for
+`nft` and the NAT modules first and names what is missing, and the Docker
+fallback image carries `nftables`. Its negative control is a separate leg
+started clean with a `fully-random` NAT, not a switch and restart in the
+middle of the run: live conntrack entries would keep the port-keeping
+mappings, and `conntrack-tools` is not a prerequisite. On the development
+kernel the nf_tables expression modules do auto-load from an unprivileged
+user namespace; the probe stays for hosts where they don't.
+[zl-zipline#332](https://github.com/org-zpr/zl-zipline/issues/332)
+
+**The Linux-NAT pitfall.** If the owner's packet reaches a Linux NAT before
+the non-owner has punched, and the NAT accepts it into its own input path,
+conntrack confirms an entry for it; the punch then collides with that entry
+and MASQUERADE picks another external port, in effect a symmetric NAT for
+this peer. Routers that drop unsolicited WAN input, the usual default, are
+unaffected, and the netns NATs drop it too. If it shows up in the field,
+the fix is to delay the owner's first dial (see "Deferred").
+[zl-zipline#332](https://github.com/org-zpr/zl-zipline/issues/332)
+
+**The timing margin.** The non-owner can learn the link up to about 4 s
+after the owner, and the owner tries about every 3 s (a 2 s keying timeout
+plus the redial interval), so as few as two owner attempts may land after
+the first punch. That is enough for the target case; it is the margin to
+watch if field results disappoint.
+[zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
+
+**Acceptance beyond Linux is one manual real-NAT run** (operator,
+2026-12-07). It was run on 2026-12-08, through two symmetric NATs, the
+only kind available, and failed as v1 expects (see "Implementation
+status"). The direct-link pass rests on the netns test; a real
+endpoint-independent pass is
+[zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337).
+[zl-zipline#333](https://github.com/org-zpr/zl-zipline/issues/333)
+
+**Left out of v1: capture and per-link state.** ZBOLT datagrams are not
+captured, because the capture facility assumes ZDP, and `ph-cli link show`
+has no per-link punching state; the counters are the view.
+[zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
+
+### Deferred
+
+- **Two Zodes on the same LAN.** Who may say which LAN address to dial
+  (#264 decided a Zode never names its own address), LAN discovery versus
+  visa-service-relayed candidates, and ranking a LAN candidate against a
+  public one.
+  [zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
+- **Address-dependent ("symmetric") NATs, port-mapping protocols (UPnP IGD,
+  NAT-PMP, PCP), and delaying the owner's first dial** if the Linux-NAT
+  pitfall shows up in the field.
+  [zl-zipline#339](https://github.com/org-zpr/zl-zipline/issues/339)
+- **A real-NAT pass on endpoint-independent NATs.**
+  [zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337)
+
 ## Implementation status
 
 - **Built (org-zpr/zl-zipline#330):** the reserved ZPI and the handshake's
@@ -183,17 +307,22 @@ Fastpath counters (`counters.rs`), summed over the fastpath workers:
   link comes up, only the non-owner punches, and the link survives a minute
   idle. A NAT that maps each destination to a random port (`fully-random`,
   address-dependent mapping) is the negative control: the link fails,
-  traffic takes the relay, and punching stops within `LINK_UP_WINDOW`. This
-  is Linux NAT only; no run through a real home router is recorded yet.
+  traffic takes the relay, and punching stops within `LINK_UP_WINDOW`.
+- **Real NATs (org-zpr/zl-zipline#333, 2026-12-08):** one run of two Linux
+  Zodes behind two real NATs, joined through a relay on the internet. Both
+  NATs turned out to be address-dependent ("symmetric"), which v1 does not
+  cover, so the run is a real-NAT run of a v1 non-goal: the non-owner
+  punched and the owner dialed the relay-observed addresses, nothing
+  crossed between the NATs, the link ended `failed` at the end of the
+  link-up window, and traffic stayed on the relay. That is the expected
+  failure. The direct-link pass rests on `zode-nat-test.sh`; a pass through
+  real endpoint-independent NATs is still to be recorded,
+  [org-zpr/zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337).
+  Findings and the procedure: `core/integration-test/windows-zode-test.md`
+  (section 6). No Windows or macOS Zode has punched through a real NAT yet.
 - ZBOLT datagrams are not captured by the packet-capture facility.
 - There is no per-link "punching" state in `ph-cli link show`; the counters
   are the only view.
-
-## Design decisions
-
-Recorded in the in-flight master plan
-([plans/2026-12-07-zbolt.md](plans/2026-12-07-zbolt.md), "Design decisions")
-until it is retired, when they move here.
 
 ## Where the code lives
 
