@@ -99,10 +99,7 @@ fn run_to_log(
 ) -> Result<()> {
     let (log, log_error) = match File::create(log_path) {
         Ok(file) => (Some(file), None),
-        Err(e) => (
-            None,
-            Some(anyhow!("cannot create {}: {e}", log_path.display())),
-        ),
+        Err(e) => (None, Some(e)),
     };
     let log = Mutex::new(log);
 
@@ -139,8 +136,13 @@ fn run_to_log(
         (copied_out.and(copied_err), child.wait())
     });
     let status = status.map_err(|e| anyhow!("cannot wait for {}: {e}", spec.program))?;
-    if let Some(error) = log_error {
-        return Err(error);
+    if let Some(e) = log_error {
+        // The step's own exit status is kept: for the teardown it says
+        // whether the cleanup itself needs retrying.
+        bail!(
+            "cannot create {}: {e} (the step ran without a log; {status})",
+            log_path.display()
+        );
     }
     copied.map_err(|e| anyhow!("cannot write {}: {e}", log_path.display()))?;
 
@@ -295,11 +297,9 @@ mod tests {
                 seen
             })
         };
-        let script = format!(
-            "echo first; while [ ! -e '{}' ]; do sleep 0.02; done; echo second",
-            go.display()
-        );
-        let (result, _, _) = run_sh(&logs, "grow", &script);
+        // The child runs in `logs`, where the watcher writes `go`.
+        let script = "echo first; while [ ! -e go ]; do sleep 0.02; done; echo second";
+        let (result, _, _) = run_sh(&logs, "grow", script);
         result.unwrap();
 
         let during = watcher.join().unwrap();
@@ -397,6 +397,8 @@ mod tests {
             error.contains(&format!("cannot create {}", log_path.display())),
             "{error}"
         );
+        // How the command itself ended is not lost behind the log error.
+        assert!(error.contains("exit status: 0"), "{error}");
         assert!(
             matches!(events.last(), Some(Event::StepFinished { ok: false, .. })),
             "{events:?}"
