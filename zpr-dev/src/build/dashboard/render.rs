@@ -336,12 +336,17 @@ fn draw_gauges(frame: &mut Frame, area: Rect, state: &DashboardState, now: Insta
         .iter()
         .map(|phase| (*phase, state.phase(*phase, now)))
         .collect();
-    // A skipped gauge may grow to show its reason, but leaves every other
-    // gauge at least MIN_GAUGE_WIDTH.
-    let others = views.len().saturating_sub(1) as u16;
-    let room = area
+    // Every gauge gets MIN_GAUGE_WIDTH first; a skipped gauge may grow to
+    // show its reason into an equal share of the width left over.
+    let skipped = views
+        .iter()
+        .filter(|(_, view)| matches!(view, PhaseView::Skipped(_)))
+        .count()
+        .max(1) as u16;
+    let spare = area
         .width
-        .saturating_sub(MIN_GAUGE_WIDTH.saturating_mul(others));
+        .saturating_sub(MIN_GAUGE_WIDTH.saturating_mul(views.len() as u16));
+    let room = MIN_GAUGE_WIDTH + spare / skipped;
     let constraints = views.iter().map(|(_, view)| match view {
         PhaseView::Skipped(reason) => {
             let wanted = skipped_text(reason).chars().count() as u16 + 2;
@@ -422,8 +427,11 @@ fn draw_unit_grid(frame: &mut Frame, area: Rect, state: &DashboardState) {
             .nth(FRESH_RESULTS - 1)
             .unwrap_or(0)
     };
+    // Only the characters the panel can show are built.
+    let visible = usize::from(inner.width) * usize::from(inner.height);
     let chars: Vec<Span> = cells
         .chunks(CELLS_PER_CHAR)
+        .take(visible)
         .enumerate()
         .map(|(n, chunk)| {
             let position = n as f64 / cells.len().div_ceil(CELLS_PER_CHAR).max(1) as f64;
@@ -1305,6 +1313,29 @@ mod tests {
             assert!(gauges[0].contains(name), "{name}\n{text}");
         }
         assert!(gauges[1].contains("skipped: missing"), "{text}");
+    }
+
+    /// Two long skip reasons share the spare width, so the other gauges
+    /// keep at least their minimum.
+    #[test]
+    fn two_long_skip_reasons_share_the_spare_width() {
+        let mut s = state(&ALL, None);
+        let t0 = Instant::now();
+        let reason =
+            "missing: valkey-server; docker fallback unavailable: docker daemon not reachable";
+        for phase in [Phase::Netns, Phase::Docker] {
+            s.apply(
+                &Event::PhaseFinished(phase, PhaseOutcome::Skipped(reason.into())),
+                t0,
+            );
+        }
+        let text = render(&s, t0, 80, 20);
+        let titles = text.lines().nth(1).unwrap_or_default();
+        let build = titles.find("build").unwrap_or(0);
+        let unit = titles.find("unit").unwrap_or(0);
+        // Character offsets: the box-drawing characters are three bytes.
+        let between = titles[build..unit].chars().count();
+        assert!(between >= usize::from(MIN_GAUGE_WIDTH), "{text}");
     }
 
     /// The verdict is in the top bar at every size, and the banner never
