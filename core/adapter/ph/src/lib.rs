@@ -57,6 +57,7 @@ pub mod visa_show;
 pub mod visa_table;
 pub mod vs_worker;
 pub mod vss_worker;
+pub mod zbolt;
 pub mod zdp;
 pub mod zdp_ll;
 pub mod zdpr;

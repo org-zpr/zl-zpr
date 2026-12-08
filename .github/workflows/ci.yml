@@ -347,13 +347,19 @@ jobs:
           mv ph-security-testing target/debug/ph
         fi
 
-    - name: Install valkey and jq
+    - name: Install valkey, jq and nftables
       timeout-minutes: 5
       run: |
         sudo apt-get update
-        sudo apt-get install -y valkey jq
+        sudo apt-get install -y valkey jq nftables
         sudo systemctl stop valkey-server
         sudo systemctl disable valkey-server
+
+    - name: Load the NAT modules
+      # zode-nat-test.sh's NATs need these inside `unshare -nr`, where the
+      # kernel may refuse to load a module on demand; loading them here
+      # makes the job independent of that. Harmless for the other scripts.
+      run: sudo modprobe -a nf_nat nf_conntrack nft_chain_nat nft_masq nft_ct
 
     - name: Allow unprivileged user namespaces
       # The integration tests run inside `unshare -nr` instead of sudo;

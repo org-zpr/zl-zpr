@@ -101,6 +101,12 @@ pub struct Assembly {
     /// (zl-zipline#250, [crate::zode_links]).
     pub zode_links: crate::zode_links::ZodeLinkTable,
 
+    /// The ZBOLT punch runs toward the peers of topology links this Zode
+    /// does not own (zl-zipline#331, docs/ZBOLT.md "Punching"). The link
+    /// layer decides when to start and stop them
+    /// ([crate::zode_links::punch_target]).
+    pub puncher: crate::zbolt::puncher::Puncher,
+
     /// This Zode's own login: the user logged in on the machine with
     /// `ph-cli connect` / `auth-agent` (zl-zipline#233, [crate::zode_login]).
     pub zode_login: crate::zode_login::ZodeLogin,
@@ -769,10 +775,32 @@ impl Assembly {
 /// A concrete `self_addr` is that address: the substrate sockets are bound to
 /// it. Only a wildcard `self_addr` is resolved, by asking the kernel which
 /// local address routes to `peer`.
+///
+/// A `peer` of the other address family is refused, unless `self_addr` is
+/// the IPv6 wildcard (a dual-stack socket): a socket bound to IPv4, or to a
+/// concrete IPv6 address, cannot send there, and the fastpath treats that
+/// send error as fatal. The visa service does not filter a link's address
+/// by family, so this is where a dial or a punch to one is stopped. An IPv6
+/// socket bound to an IPv4-mapped address (`::ffff:a.b.c.d`) is an IPv4
+/// sender: it reaches a plain or IPv4-mapped IPv4 peer, and no real IPv6
+/// one. An IPv4 socket takes only a plain IPv4 socket address.
 pub(crate) fn dial_interface(
     self_addr: std::net::SocketAddr,
     peer: std::net::SocketAddr,
 ) -> std::io::Result<ScopedIpAddr> {
+    let reachable = match self_addr {
+        std::net::SocketAddr::V4(_) => peer.is_ipv4(),
+        std::net::SocketAddr::V6(_) if self_addr.ip().is_unspecified() => true,
+        std::net::SocketAddr::V6(_) => {
+            self_addr.ip().to_canonical().is_ipv4() == peer.ip().to_canonical().is_ipv4()
+        }
+    };
+    if !reachable {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("substrate address {self_addr} cannot reach {peer}: another address family"),
+        ));
+    }
     if !self_addr.ip().is_unspecified() {
         return Ok(self_addr.scoped_ip());
     }
@@ -1210,6 +1238,50 @@ pub mod test {
         );
     }
 
+    /// p104 codex review: a substrate socket bound to an IPv4 address, or
+    /// to a concrete IPv6 one, cannot send to the other family, and the
+    /// fastpath treats that send error as fatal. So no dial and no punch may
+    /// pick such a destination: `dial_interface` refuses it, and the dial or
+    /// punch is dropped instead. Only the IPv6 wildcard may reach IPv4
+    /// (dual-stack), so it is left to the route probe.
+    #[test]
+    fn test_dial_interface_refuses_the_other_address_family() {
+        let v4_peer: std::net::SocketAddr = "192.0.2.9:7011".parse().unwrap();
+        let v6_peer: std::net::SocketAddr = "[2001:db8::9]:7011".parse().unwrap();
+        for (self_addr, peer) in [
+            ("192.0.2.77:5000", v6_peer),
+            ("0.0.0.0:5000", v6_peer),
+            ("[2001:db8::77]:5000", v4_peer),
+        ] {
+            let self_addr: std::net::SocketAddr = self_addr.parse().unwrap();
+            assert!(
+                dial_interface(self_addr, peer).is_err(),
+                "{self_addr} -> {peer}"
+            );
+        }
+    }
+
+    /// p104 codex review pass 2: an IPv6 socket bound to an IPv4-mapped
+    /// address (`::ffff:a.b.c.d`) sends IPv4, so it may dial or punch a
+    /// plain IPv4 peer or an IPv4-mapped one. An IPv4 socket still takes only
+    /// a plain IPv4 destination: the kernel refuses an IPv6 socket address
+    /// on it, mapped or not.
+    #[test]
+    fn test_dial_interface_accepts_ipv4_mapped_addresses() {
+        let mapped_self: std::net::SocketAddr = "[::ffff:192.0.2.77]:5000".parse().unwrap();
+        let v4_peer: std::net::SocketAddr = "192.0.2.9:7011".parse().unwrap();
+        assert!(dial_interface(mapped_self, v4_peer).is_ok());
+
+        let mapped_peer: std::net::SocketAddr = "[::ffff:192.0.2.9]:7011".parse().unwrap();
+        assert!(dial_interface(mapped_self, mapped_peer).is_ok());
+        let v4_self: std::net::SocketAddr = "192.0.2.77:5000".parse().unwrap();
+        assert!(dial_interface(v4_self, mapped_peer).is_err());
+
+        // An IPv4-mapped bind still cannot reach real IPv6.
+        let v6_peer: std::net::SocketAddr = "[2001:db8::9]:7011".parse().unwrap();
+        assert!(dial_interface(mapped_self, v6_peer).is_err());
+    }
+
     /// Give `asm` a sample of the visa service's clock that puts it
     /// `vs_ahead_secs` seconds ahead of the local wall clock (negative:
     /// behind), as a VS-API reply with no round trip would (zl-zipline#281).
@@ -1288,9 +1360,15 @@ pub mod test {
             reload_handle
         });
 
+        let puncher = crate::zbolt::puncher::Puncher::new(crate::zbolt::punch_sender(
+            mgmt_substrate_egress.clone(),
+            config.get().self_addr,
+        ));
+
         Assembly {
             topology_config,
             mgmt_substrate_egress,
+            puncher,
             actor_output_requeue,
             vsconn,
             vs_clock: builder.vs_clock.unwrap_or_default(),

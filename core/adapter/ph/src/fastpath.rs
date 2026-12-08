@@ -155,6 +155,14 @@ impl FastpathWorker {
         interface_addr: &net_defs::ScopedIpAddr,
         mut pkt: Packet,
     ) {
+        // A datagram under the ZPI reserved for ZBOLT is not ZDP: it goes to
+        // ZBOLT before the peer lookup, and ZDP never sees it (docs/ZBOLT.md).
+        if pkt.body().first() == Some(&ZPI_ZBOLT) {
+            crate::zbolt::receive(pkt.body(), &self.batch_counters);
+            self.buffers.push(pkt.destroy());
+            return;
+        }
+
         // Lookup peer by its substrate address.
         pkt.metadata_mut().ingress_link_id = self
             .asm
@@ -692,7 +700,8 @@ impl FastpathWorker {
     /// Egress a ZDP packet on the given link ID, according to the given ZPI.
     /// The ZPI header will be added to the packet. A packet marked
     /// `TO_ADDR` goes to the address it names instead
-    /// ([Self::substrate_egress_to_addr]).
+    /// ([Self::substrate_egress_to_addr]), and one also marked `ZBOLT` is a
+    /// ZBOLT datagram, sent verbatim ([Self::zbolt_egress]).
     pub fn substrate_egress(&mut self, mut pkt: Packet) {
         if pkt.metadata().flags & crate::packet::flags::TO_ADDR != 0 {
             return self.substrate_egress_to_addr(pkt);
@@ -728,16 +737,21 @@ impl FastpathWorker {
         });
     }
 
-    /// Egress a key-management packet that names its own destination in an
-    /// [crate::queues::EgressAddrs] header and belongs to no link
-    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_to_addr]). It goes
+    /// Egress a packet that names its own destination in an
+    /// [crate::queues::EgressAddrs] header and belongs to no link. A ZBOLT
+    /// datagram ([crate::queues::MgmtSubstrateEgress::try_enqueue_zbolt_to_addr])
+    /// goes to [Self::zbolt_egress]. Anything else must be key management
+    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_to_addr]): it goes
     /// out under ZPI 0 with the null checksum, as key management on a link
-    /// does. Anything but key management is dropped: ZPI 0 carries nothing
-    /// else.
+    /// does, and anything but key management is dropped, since ZPI 0 carries
+    /// nothing else.
     fn substrate_egress_to_addr(&mut self, mut pkt: Packet) {
         let Ok(addrs) = crate::queues::EgressAddrs::read_from_buf(&mut pkt) else {
             return self.drop_and_count(pkt, FastpathCounterType::BadStructure);
         };
+        if pkt.metadata().flags & crate::packet::flags::ZBOLT != 0 {
+            return self.zbolt_egress(pkt, addrs);
+        }
         let is_km = matches!(zdp::ZdpBaseHeader::ref_from_prefix(pkt.body()),
             Ok((hdr, _)) if hdr.packet_type == zdp::ZdpPacketType::KeyManagement);
         if !is_km {
@@ -751,6 +765,25 @@ impl FastpathWorker {
             &self.batch_counters,
         );
         encrypt_null(&mut pkt);
+        self.substrate_egress_q.push(QueuedEgressPacket {
+            pkt,
+            dst: addrs.dst(),
+            src: addrs.src(),
+        });
+    }
+
+    /// Egress a ZBOLT datagram to the address in `addrs`
+    /// ([crate::queues::MgmtSubstrateEgress::try_enqueue_zbolt_to_addr]). It
+    /// goes out verbatim: no ZPI header, no encryption or checksum, and no
+    /// capture, which assumes ZDP. This is the one unencrypted send path that
+    /// carries no ZDP, so ZBOLT checks the bytes first and anything that is
+    /// not a ZBOLT message is refused (docs/ZBOLT.md).
+    fn zbolt_egress(&mut self, pkt: Packet, addrs: crate::queues::EgressAddrs) {
+        if !crate::zbolt::check_egress(pkt.body(), &self.batch_counters) {
+            debug!(target: DATAPATH, "refusing a ZBOLT egress packet that is not a ZBOLT message");
+            self.buffers.push(pkt.destroy());
+            return;
+        }
         self.substrate_egress_q.push(QueuedEgressPacket {
             pkt,
             dst: addrs.dst(),
@@ -1432,6 +1465,213 @@ mod test {
         );
         worker.substrate_egress(recv());
         assert!(worker.substrate_egress_q.is_empty());
+    }
+
+    /// What a ZBOLT ingress test sends from: an address with no link, or
+    /// the address of a link that is still keying (no established SA).
+    #[derive(Debug, Clone, Copy)]
+    enum ZboltSender {
+        UnknownAddress,
+        KeyingLink,
+    }
+
+    /// Feed `datagram` to substrate ingress from `sender` on a fresh
+    /// worker. Returns the worker's counters, whether anything was queued
+    /// for management dispatch, and whether the packet's buffer went back
+    /// to the worker's pool.
+    fn zbolt_ingress(sender: ZboltSender, datagram: &[u8]) -> (FastpathCounters, bool, bool) {
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let (dispatch_factory, mut dispatch_rx) = two_way_queue::two_way_queue(8);
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+            mgmt_dispatch_factory: Some(crate::queues::MgmtDispatchFactory::new(dispatch_factory)),
+            ..TestAssemblyBuilder::new()
+        }));
+        let peer_sa = SubstrateAddr::from(([192, 0, 2, 9], 5000));
+        let interface = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
+        if let ZboltSender::KeyingLink = sender {
+            let entry = asm.peer_table.vacant_entry().unwrap();
+            let peer = crate::peer_table::test::create_dummy_peer_state(
+                entry.key(),
+                crate::link_state::LinkType::NodeToNode,
+                peer_sa,
+                interface,
+            );
+            let link_id = entry.insert(peer).get();
+            asm.peer_table
+                .get(link_id)
+                .unwrap()
+                .link_state_machine
+                .test_set_state(crate::link_state::LinkState::Keying);
+        }
+        let mut worker = test_worker(asm);
+        let pool = worker.buffers.len();
+        let mut pkts = Vec::new();
+        worker.get_fresh_packets(1, &mut pkts);
+        let mut pkt = pkts.pop().unwrap();
+        pkt.put(datagram);
+
+        worker.substrate_ingress(&peer_sa, &interface, pkt);
+
+        let dispatched = dispatch_rx.try_recv().is_some();
+        let returned = worker.buffers.len() == pool;
+        (
+            std::mem::take(&mut worker.batch_counters),
+            dispatched,
+            returned,
+        )
+    }
+
+    /// A datagram that starts with `ZPI_ZBOLT` followed by `body` and a
+    /// valid null checksum: today's ZDP would read it as a ZPI 0-style null
+    /// packet from an unknown address and hand it to management dispatch.
+    fn zbolt_marked_null_packet(body: &[u8]) -> Vec<u8> {
+        let mut pkt = Packet::new(Box::new([0u8; PACKET_BUFFER_SIZE]), 64);
+        pkt.put(&[ZPI_ZBOLT][..]);
+        pkt.put(body);
+        encrypt_null(&mut pkt);
+        pkt.body().to_vec()
+    }
+
+    /// zl-zipline#330: a datagram that starts with `ZPI_ZBOLT` goes to ZBOLT
+    /// before the peer lookup, and moves only its ZBOLT counter: ZDP's
+    /// `BadStructure`, `UnknownZpi`, `BadChecksum` and `DispatchedToMgmt`
+    /// stay flat and nothing reaches management dispatch. That holds from
+    /// an address with no link and from one whose link is keying, including
+    /// a longer datagram with a valid null checksum that ZDP would otherwise
+    /// dispatch. The buffer goes back to the pool.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_zbolt_datagram_moves_only_zbolt_counters() {
+        let null_marked = zbolt_marked_null_packet(b"a key-management message");
+        let cases: [(&[u8], FastpathCounterType); 4] = [
+            (&[0x5A, 0x80], FastpathCounterType::ZboltPunchesReceived),
+            (&[0x5A, 0x81], FastpathCounterType::ZboltDroppedUnknownType),
+            (&[0x5A, 0x00], FastpathCounterType::ZboltDroppedMalformed),
+            (&null_marked, FastpathCounterType::ZboltDroppedMalformed),
+        ];
+        for sender in [ZboltSender::UnknownAddress, ZboltSender::KeyingLink] {
+            for (datagram, expected) in cases {
+                let what = format!("{datagram:02x?} from {sender:?}");
+                let (counters, dispatched, returned) = zbolt_ingress(sender, datagram);
+                for (counter, value) in counters.iter() {
+                    let want = u64::from(counter == expected);
+                    assert_eq!(value.get_count(), want, "{counter} for {what}");
+                }
+                assert!(!dispatched, "nothing is dispatched for {what}");
+                assert!(returned, "the buffer is returned for {what}");
+            }
+        }
+    }
+
+    /// zl-zipline#330: a ZBOLT punch enqueued to an address goes out to that
+    /// address, from the given interface, exactly as the two bytes it is: no
+    /// ZPI byte in front, no null checksum behind. It counts as a punch sent.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_zbolt_punch_to_an_address_goes_out_verbatim() {
+        let (asm, mut worker, mut recv) = zbolt_egress_worker();
+        let (dst, src) = zbolt_egress_addrs();
+        let mut punch = crate::mgmt::core::new_heap_packet();
+        punch.put(&crate::zbolt::wire::encode(crate::zbolt::wire::Message::Punch)[..]);
+        assert!(
+            asm.mgmt_substrate_egress
+                .try_enqueue_zbolt_to_addr(&dst, &src, &mut punch)
+        );
+
+        worker.substrate_egress(recv());
+
+        let out = worker.substrate_egress_q.pop().expect("sent");
+        assert_eq!((out.dst, out.src), (dst, src));
+        assert_eq!(out.pkt.body(), [ZPI_ZBOLT, 0x80]);
+        for (counter, value) in worker.batch_counters.iter() {
+            let want = u64::from(counter == FastpathCounterType::ZboltPunchesSent);
+            assert_eq!(value.get_count(), want, "{counter}");
+        }
+    }
+
+    /// zl-zipline#330: the ZBOLT egress is the one path that sends without
+    /// encryption, so it refuses anything that is not a ZBOLT message: ZDP
+    /// bytes (a key-management packet under ZPI 0), a `ZPI_ZBOLT` byte with
+    /// a malformed or unknown message behind it, and an empty packet. Each
+    /// is dropped, counted as `ZBOLT Egress Refused`, and nothing is sent.
+    #[tokio::test(flavor = "local")]
+    async fn test_the_zbolt_egress_refuses_anything_but_a_zbolt_message() {
+        let not_zbolt: [&[u8]; 5] = [
+            &[ZPI_0, 0x01, 0x02],
+            &[ZPI_ZBOLT],
+            &[ZPI_ZBOLT, 0x80, 0x00],
+            &[ZPI_ZBOLT, 0x81],
+            &[],
+        ];
+        for bytes in not_zbolt {
+            let (asm, mut worker, mut recv) = zbolt_egress_worker();
+            let (dst, src) = zbolt_egress_addrs();
+            let mut pkt = crate::mgmt::core::new_heap_packet();
+            pkt.put(bytes);
+            assert!(
+                asm.mgmt_substrate_egress
+                    .try_enqueue_zbolt_to_addr(&dst, &src, &mut pkt)
+            );
+            let pool = worker.buffers.len();
+
+            worker.substrate_egress(recv());
+
+            assert!(worker.substrate_egress_q.is_empty(), "{bytes:02x?} is sent");
+            assert_eq!(worker.buffers.len(), pool + 1, "{bytes:02x?}: buffer kept");
+            for (counter, value) in worker.batch_counters.iter() {
+                let want = u64::from(counter == FastpathCounterType::ZboltEgressRefused);
+                assert_eq!(value.get_count(), want, "{counter} for {bytes:02x?}");
+            }
+        }
+    }
+
+    /// PR #26 review: a ZBOLT packet's buffer goes back to the worker's pool
+    /// still marked `TO_ADDR` and `ZBOLT`. The next packet the worker builds
+    /// on it must not be: a stale `TO_ADDR` would send an ordinary packet
+    /// down the to-address path, where it is dropped.
+    #[tokio::test(flavor = "local")]
+    async fn test_a_recycled_zbolt_buffer_does_not_mark_the_next_packet() {
+        let (asm, mut worker, mut recv) = zbolt_egress_worker();
+        let (dst, src) = zbolt_egress_addrs();
+        let mut refused = crate::mgmt::core::new_heap_packet();
+        refused.put(&[ZPI_0][..]);
+        assert!(
+            asm.mgmt_substrate_egress
+                .try_enqueue_zbolt_to_addr(&dst, &src, &mut refused)
+        );
+        worker.substrate_egress(recv());
+        assert!(worker.substrate_egress_q.is_empty(), "refused");
+
+        let mut pkts = Vec::new();
+        while worker.get_fresh_packets(1, &mut pkts) > 0 {}
+        for pkt in &pkts {
+            assert_eq!(pkt.metadata().flags, 0);
+        }
+    }
+
+    /// A worker whose assembly's management egress queue the test can read,
+    /// with a function that takes the next packet off that queue, as the
+    /// fastpath does before [FastpathWorker::substrate_egress].
+    fn zbolt_egress_worker() -> (Arc<Assembly>, FastpathWorker, impl FnMut() -> Packet) {
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let (mgmt_tx, mut mgmt_rx) = crate::packet_queue::packet_queue(8);
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder {
+            mgmt_substrate_egress: Some(crate::queues::MgmtSubstrateEgress::new(mgmt_tx)),
+            ..TestAssemblyBuilder::new()
+        }));
+        let worker = test_worker(asm.clone());
+        let recv = move || {
+            mgmt_rx
+                .try_recv(vec![0u8; PACKET_BUFFER_SIZE].into_boxed_slice())
+                .unwrap()
+        };
+        (asm, worker, recv)
+    }
+
+    /// The destination and source the ZBOLT egress tests send with.
+    fn zbolt_egress_addrs() -> (SubstrateAddr, net_defs::ScopedIpAddr) {
+        (
+            SubstrateAddr::from(([192, 0, 2, 9], 5000)),
+            net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into()),
+        )
     }
 
     /// A fastpath worker on `asm` with a few buffers and no security

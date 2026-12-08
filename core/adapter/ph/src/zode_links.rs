@@ -33,7 +33,7 @@ use crate::link_state::{LinkEvent, LinkType, ZodeEnd};
 use crate::prelude::*;
 use crate::zdp::TerminateReason;
 use crate::zode_link_record::{
-    Action, Event, Kind, LinkRecord, Timer, WINDOW_ENDED, system_jitter,
+    Action, Event, Kind, LinkRecord, RecordState, Timer, WINDOW_ENDED, system_jitter,
 };
 use libnode::error::VSApiError;
 use std::collections::{HashMap, VecDeque};
@@ -103,6 +103,23 @@ pub fn link_owner(config: &Config, peer_cn: &str, peer_addr: IpAddr) -> Result<O
     }
     let self_addr = *config.zpr_addr.first().ok_or(OwnerError::NoSelfAddress)?;
     owner_of(self_addr, peer_addr)
+}
+
+/// Where this Zode punches for the link `record` (P1, docs/ZBOLT.md
+/// "Punching", zl-zipline#331): the peer's `Link.peer` address when the link
+/// is a topology link the peer owns, this Zode is not a relay, and the link
+/// is not up; otherwise `None`.
+///
+/// The owner never punches: its dial opens its own NAT. A relay never
+/// punches: it is publicly reachable, and every link of a relay is owned by
+/// its peer ([link_owner]), so the ownership test alone would not exclude
+/// it. The initial link is never a topology record ([apply_topology]).
+pub fn punch_target(config: &Config, record: &LinkRecord) -> Option<SocketAddr> {
+    let eligible = record.kind == Kind::Topology
+        && record.owner == Owner::Peer
+        && !config.relay
+        && record.state != RecordState::Up;
+    if eligible { record.dial_addr } else { None }
 }
 
 /// Why a keyed Zode link is refused. Each is logged with the link.
@@ -601,10 +618,12 @@ pub fn start_initial_link(asm: &Arc<Assembly>) {
 
 /// Apply the topology just stored in `asm.topology` (rules 12 and 13):
 ///
-/// - a link that left it is closed and its record forgotten;
+/// - a link that left it is closed, its record forgotten and its punch run
+///   stopped;
 /// - every link in it is started: the owner dials a new, failed or down
 ///   link once more (rule 6), an up link is left alone, and the non-owner
-///   waits;
+///   waits, punching toward the owner while it does (P1-P4, docs/ZBOLT.md
+///   "Punching");
 /// - a link whose owner cannot be decided (equal addresses), or one this
 ///   Zode owns that has no `peer` to dial (rule 13b), is logged and
 ///   skipped, and the rest is applied;
@@ -643,6 +662,8 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
     }
 
     let mut closes = Vec::new();
+    // The peer CNs whose records were forgotten (rule 12).
+    let mut forgotten = Vec::new();
     // Whether a forgotten record was listed in the report: if so, the next
     // snapshot leaves it out (rule 12) and must be sent.
     let mut unlisted = false;
@@ -657,6 +678,7 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
                     .is_some_and(|(owner, _)| *owner == record.owner);
             if !keep {
                 info!(target: LINK_STATE, "Zode link to {cn:?} left the topology; forgetting it");
+                forgotten.push(cn.clone());
                 closes.extend(record.link_id);
                 unlisted |= record.outcome.is_some();
             }
@@ -671,6 +693,10 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
     if unlisted {
         asm.zode_links.request_report();
     }
+    for cn in &forgotten {
+        // P4: a link that left the topology is no longer punched.
+        asm.puncher.cancel(cn);
+    }
     for link_id in closes {
         close_link(asm, link_id, "its peer left the topology");
     }
@@ -682,6 +708,7 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
             );
         }
         drive(asm, &cn, None, Event::Start);
+        punch_if_eligible(asm, &config, &cn);
     }
     close_refused_zode_links(asm);
 
@@ -702,6 +729,22 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
     if let Some(cn) = initial_link_missing_from_topology(&config, &asm.topology.read().unwrap()) {
         warn!(target: LINK_STATE,
             "the topology has no entry for the initial link's CN {cn:?}: F1 cannot reach the relay through it; the policy must peer this Zode with its relay");
+    }
+}
+
+/// P2 and P4 (docs/ZBOLT.md "Punching"): (re)start the punch run for the
+/// link to `peer_cn` if this Zode should punch it ([punch_target]), and stop
+/// it otherwise. Every `setTopology` that keeps an eligible link restarts its
+/// run, and a link no longer eligible (for example one that lost its `peer`
+/// address) stops being punched.
+fn punch_if_eligible(asm: &Arc<Assembly>, config: &Config, peer_cn: &str) {
+    match asm
+        .zode_links
+        .record(peer_cn)
+        .and_then(|record| punch_target(config, &record))
+    {
+        Some(dst) => asm.puncher.open_path(peer_cn, dst),
+        None => asm.puncher.cancel(peer_cn),
     }
 }
 
@@ -847,6 +890,8 @@ pub fn link_up(asm: &Arc<Assembly>, link_id: LinkId) {
         return;
     };
     drive(asm, &peer_cn, None, Event::Up(link_id));
+    // P4 (docs/ZBOLT.md "Punching"): an up link needs no more punching.
+    asm.puncher.cancel(&peer_cn);
     // J2: a relay asks for the joiner's bootstrap visas, after Hello.
     crate::bootstrap_handoff::start_relay_hand_off(asm, link_id, &peer_cn);
 }
@@ -991,6 +1036,66 @@ pub(crate) mod tests {
         );
     }
 
+    /// P1 (docs/ZBOLT.md, zl-zipline#331): a link is punched only when it
+    /// is a topology link the peer owns, with a `peer` address, on a Zode
+    /// that is not a relay, and is not up. Its target is that address.
+    #[test]
+    fn test_punch_target() {
+        let dst: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+        let endpoint = zode_config("fd5a::10");
+        let mut relay = zode_config("fd5a::10");
+        relay.relay = true;
+        let record = |kind, owner, dial_addr, state| {
+            let mut record = LinkRecord::new(
+                kind,
+                owner,
+                dial_addr,
+                system_jitter,
+                std::time::Instant::now(),
+            );
+            record.state = state;
+            record
+        };
+
+        // Eligible: waiting for the owner, or down again after it was up.
+        for state in [RecordState::Idle, RecordState::Down] {
+            let eligible = record(Kind::Topology, Owner::Peer, Some(dst), state);
+            assert_eq!(punch_target(&endpoint, &eligible), Some(dst), "{state:?}");
+        }
+
+        let not_eligible = [
+            (
+                "an owned link",
+                record(
+                    Kind::Topology,
+                    Owner::ThisZode,
+                    Some(dst),
+                    RecordState::Idle,
+                ),
+            ),
+            (
+                "the initial link",
+                record(Kind::Initial, Owner::Peer, Some(dst), RecordState::Idle),
+            ),
+            (
+                "an up link",
+                record(Kind::Topology, Owner::Peer, Some(dst), RecordState::Up),
+            ),
+            (
+                "no peer address",
+                record(Kind::Topology, Owner::Peer, None, RecordState::Idle),
+            ),
+        ];
+        for (what, record) in &not_eligible {
+            assert_eq!(punch_target(&endpoint, record), None, "{what}");
+        }
+
+        // A relay punches nothing, although every link of a relay is owned
+        // by its peer.
+        let relay_link = record(Kind::Topology, Owner::Peer, Some(dst), RecordState::Idle);
+        assert_eq!(punch_target(&relay, &relay_link), None);
+    }
+
     /// A Zode assembly with `config` and a topology of (CN, ZPR address)
     /// links.
     fn zode(config: Config, topology: &[(&str, &str)]) -> Assembly {
@@ -1086,7 +1191,7 @@ pub(crate) mod tests {
     // ---- the driver: records, connections and setTopology (rules 6-13) ----
 
     use crate::link_state::LinkState;
-    use crate::zode_link_record::{Outcome, RecordState};
+    use crate::zode_link_record::Outcome;
     use std::time::Duration;
     use tokio::task::LocalSet;
 
@@ -1671,15 +1776,16 @@ pub(crate) mod tests {
             .await
     }
 
-    /// Rule 4, zl-zipline#264 hard requirement: a relay never dials, even
+    /// Rule 4, zl-zipline#264 hard requirement: a relay never dials (nor
+    /// punches, zl-zipline#331), even
     /// when the topology gives every link a `peer` address, whichever end
     /// the ZPR addresses would make the owner. No message from the visa
     /// service can aim a relay's traffic at a host.
     #[tokio::test(start_paused = true)]
-    async fn test_relay_dials_nothing_even_with_peer_set() {
+    async fn test_relay_dials_and_punches_nothing_even_with_peer_set() {
         LocalSet::new()
             .run_until(async {
-                let (asm, _egress) = driven_relay("fd5a::10", "relay");
+                let (asm, mut egress) = driven_relay("fd5a::10", "relay");
                 set_topology(
                     &asm,
                     vec![peer("za", "fd5a::1", 7231), peer("zb", "fd5a::20", 7232)],
@@ -1698,6 +1804,11 @@ pub(crate) mod tests {
                     vec![peer("za", "fd5a::1", 7231), peer("zb", "fd5a::20", 7232)],
                 );
                 assert!(zode_connections(&asm).is_empty(), "the relay dialed");
+
+                // Nor does it punch (P1, zl-zipline#331): a relay is
+                // publicly reachable and is dialed.
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert!(punches_sent(&mut egress).is_empty(), "the relay punched");
             })
             .await
     }
@@ -1714,6 +1825,116 @@ pub(crate) mod tests {
                 assert_eq!(record.owner, Owner::Peer);
                 assert_eq!(record.state, RecordState::Idle);
                 assert!(zode_connections(&asm).is_empty());
+            })
+            .await
+    }
+
+    /// The destinations of the ZBOLT punches waiting in `egress`, oldest
+    /// first; every other packet there is dropped. Each punch must be a
+    /// datagram the fastpath's egress guard lets out.
+    fn punches_sent(egress: &mut EgressRx) -> Vec<SocketAddr> {
+        let counters = crate::counters::FastpathCounters::default();
+        let mut punches = Vec::new();
+        while let Ok(mut pkt) =
+            egress.try_recv(vec![0u8; crate::config::PACKET_BUFFER_SIZE].into_boxed_slice())
+        {
+            if pkt.metadata().flags & crate::packet::flags::ZBOLT == 0 {
+                continue;
+            }
+            let dst =
+                crate::queues::take_egress_addr(&mut pkt).expect("a punch goes to an address");
+            assert!(
+                crate::zbolt::check_egress(pkt.body(), &counters),
+                "the egress guard refuses a punch: {:?}",
+                pkt.body()
+            );
+            punches.push(dst);
+        }
+        punches
+    }
+
+    /// The address [peer] gives a link at `port`.
+    fn peer_addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// P1-P3 (zl-zipline#331): the non-owner of a topology link with a
+    /// `peer` punches that address once a second for the link-up window;
+    /// the owner of a link punches nothing (its dial opens its NAT).
+    #[tokio::test(start_paused = true)]
+    async fn test_non_owner_punches_and_owner_does_not() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(
+                    &asm,
+                    vec![peer("b", "fd5a::9", 7301), peer("c", "fd5a::20", 7302)],
+                );
+                assert_eq!(record_of(&asm, "b").owner, Owner::Peer);
+                assert_eq!(record_of(&asm, "c").owner, Owner::ThisZode);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7301); 10]);
+            })
+            .await
+    }
+
+    /// P2: every setTopology that keeps an eligible link restarts its run,
+    /// with a fresh window.
+    #[tokio::test(start_paused = true)]
+    async fn test_repeat_topology_restarts_the_punch_run() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7303)]);
+                tokio::time::sleep(Duration::from_millis(5500)).await;
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7303)]);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                // 0..5 s from the first run, then a whole new window.
+                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7303); 6 + 10]);
+            })
+            .await
+    }
+
+    /// P4: the link coming up stops its run, and a later setTopology does
+    /// not punch an up link.
+    #[tokio::test(start_paused = true)]
+    async fn test_link_up_cancels_the_punch_run() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7304)]);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                let link_id = answered_up(&asm, "b", 7305);
+                sleep_answering_keep_alives(&asm, link_id, PAST_THE_WINDOW_AND_CLOSE).await;
+                assert_eq!(record_of(&asm, "b").state, RecordState::Up);
+                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7304); 3]);
+
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7304)]);
+                sleep_answering_keep_alives(&asm, link_id, PAST_THE_WINDOW_AND_CLOSE).await;
+                assert_eq!(record_of(&asm, "b").state, RecordState::Up);
+                assert!(punches_sent(&mut egress).is_empty());
+            })
+            .await
+    }
+
+    /// P4: a link leaving the topology (rule 12) stops its run, and so does
+    /// a link that stays but loses its `peer` address.
+    #[tokio::test(start_paused = true)]
+    async fn test_leaving_the_topology_cancels_the_punch_run() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7306)]);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                set_topology(&asm, vec![]);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7306); 3]);
+
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7306)]);
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                set_topology(&asm, vec![unaddressed("b", "fd5a::9")]);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7306); 2]);
             })
             .await
     }

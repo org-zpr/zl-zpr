@@ -13,6 +13,13 @@ pub type Zpi = u8;
 /// ZPI 0, used for keying and early ZARP.
 pub const ZPI_0: Zpi = 0;
 
+/// ZPI reserved for ZBOLT, the NAT traversal protocol that shares the ZDP
+/// socket (docs/ZBOLT.md). It is never assigned to a security association:
+/// substrate ingress hands every datagram that starts with it to ZBOLT before
+/// ZDP sees it, and the key-management handshake refuses a peer that asks to
+/// be sent it. Its high bit is clear, so it never reads as encrypted.
+pub const ZPI_ZBOLT: Zpi = 0x5A;
+
 /// Proposed value to allow easily distinguishing packets with plaintext payloads.
 pub const ZPI_ENCRYPTED_HEADER_FLAG: Zpi = 0x80;
 

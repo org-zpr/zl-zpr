@@ -90,6 +90,7 @@ Read these before making the change, not after.
 | Changing authentication, identity, attributes, or trusted services | `docs/SECURITY_MODEL.md`, `docs/VISA_SERVICE.md` |
 | Changing packet formats, links, forwarding, or compression | `docs/ZDP.md` |
 | Changing Zode links: who dials, acceptance, link lifecycle, link-state reports, forwarding (traffic over Zode links), or how the relay hosts the visa service | `docs/ZODE_LINKS.md`, `docs/ZDP.md`, `docs/ROUTING.md` |
+| Working on ZBOLT (NAT traversal for Zode links: punching, the ZBOLT wire format, the reserved ZPI) | `docs/ZBOLT.md`, `docs/ZODE_LINKS.md`, `docs/ZDP.md`, `docs/SECURITY_MODEL.md` |
 | Changing routing, topology, or address assignment | `docs/ROUTING.md`, `docs/SYSTEM_OVERVIEW.md`, `docs/ZDP.md` |
 | Changing DNS resolution, the CoreDNS `zpr` plugin, machine hostnames, or a demo's `Corefile` | `docs/DNS.md` |
 | Changing anything cryptographic, or touching the enforcement path | `docs/SECURITY_MODEL.md` |

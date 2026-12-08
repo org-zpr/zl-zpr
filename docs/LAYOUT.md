@@ -97,6 +97,11 @@ diagrams/           architecture diagrams
 fuzz/               fuzz targets
 ```
 
+Inside `adapter/ph/src/`, `zbolt/` is ZBOLT, the NAT traversal protocol
+that shares the ZDP socket ([ZBOLT.md](ZBOLT.md)); the rest of that directory
+is ZDP, the link layer and the management plane ([ZDP.md](ZDP.md)). `fuzz/`
+holds `fuzz_substrate_ingress` and `fuzz_zbolt_wire`.
+
 `ph` and `ph-cli` ship with the `release-ph` profile (`panic = "abort"`).
 
 > Pre-release: breaking changes may land without notice, and the end-to-end

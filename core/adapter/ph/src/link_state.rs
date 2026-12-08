@@ -17,6 +17,25 @@ use thiserror::Error;
 use zpr::addrs::ZPRNET_PREFIX_LEN;
 use zpr_utils::net_defs::IpAddress;
 
+/// The ZPIs (full-encryption, transit-HMAC) a dialing Zode asks its peer to
+/// send it under: the same split as an adapter.
+const ZODE_DIALER_ZPIS: [Zpi; 2] = [ZPI_ENCRYPTED_HEADER_FLAG | 5, 6];
+
+/// The ZPIs an answering Zode asks its peer to send it under: the same split
+/// as a node.
+const ZODE_ANSWERER_ZPIS: [Zpi; 2] = [ZPI_ENCRYPTED_HEADER_FLAG | 3, 4];
+
+// A Zode never asks a peer to send it the ZPI reserved for ZBOLT: substrate
+// ingress hands every datagram under it to ZBOLT, so ZDP would never see it.
+const _: () = {
+    let zpis = [ZODE_DIALER_ZPIS, ZODE_ANSWERER_ZPIS];
+    let mut i = 0;
+    while i < zpis.len() {
+        assert!(zpis[i][0] != ZPI_ZBOLT && zpis[i][1] != ZPI_ZBOLT);
+        i += 1;
+    }
+};
+
 /// Encrypted link lifecycle.
 ///
 /// Zipline additions to upstream #1410's link layer (search "zipline#"):
@@ -598,13 +617,13 @@ impl LinkStateWrapper {
                     return Err(LinkStateError::InvalidOperation("Zode end not set".into()));
                 };
                 let dialer = matches!(end, ZodeEnd::Dialer { .. });
-                // The ZPIs this end asks its peer to use: the same split as
-                // an adapter (the dialer) and a node (the answerer).
-                let zpis = if dialer {
-                    ZPIPair::new(ZPI_ENCRYPTED_HEADER_FLAG | 5, 6)
+                // The ZPIs this end asks its peer to use.
+                let [encr, hmac] = if dialer {
+                    ZODE_DIALER_ZPIS
                 } else {
-                    ZPIPair::new(ZPI_ENCRYPTED_HEADER_FLAG | 3, 4)
+                    ZODE_ANSWERER_ZPIS
                 };
+                let zpis = ZPIPair::new(encr, hmac);
                 let (Some(keypair), Some(certx)) =
                     (asm.self_noise_keypair.clone(), asm.certx.clone())
                 else {

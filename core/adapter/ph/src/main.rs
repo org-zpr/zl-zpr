@@ -68,6 +68,7 @@ mod visa_show;
 mod visa_table;
 mod vs_worker;
 mod vss_worker;
+mod zbolt;
 mod zdp;
 mod zdp_ll;
 mod zdpr;
@@ -419,9 +420,16 @@ fn main() -> ExitCode {
     // create system assembly
     //
 
+    let mgmt_substrate_egress = MgmtSubstrateEgress::new(mgmt_substrate_inq);
     let asm = Arc::new(Assembly {
         topology_config,
-        mgmt_substrate_egress: MgmtSubstrateEgress::new(mgmt_substrate_inq),
+        // The Puncher sends on its own handle to the same egress queue, so
+        // it holds no reference back to the Assembly that owns it.
+        puncher: zbolt::puncher::Puncher::new(zbolt::punch_sender(
+            mgmt_substrate_egress.clone(),
+            config.self_addr,
+        )),
+        mgmt_substrate_egress,
         actor_output_requeue: ActorOutputRequeue::new(actor_requeue_inqs),
         vsconn: Some(vsconn.handle()),
         // One estimate of the visa service's clock per process: the one the

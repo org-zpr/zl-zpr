@@ -36,9 +36,14 @@ handling.
 
 ## Non-goals (v1)
 
-- Reaching a Zode that can't be dialed (NAT traversal, ZBOLT, rendezvous). That is
-  v2. **In v1 a direct (non-relay) link exists only between two Zodes that can each
-  reach the other.** Everything else goes through the relay.
+- Reaching a Zode that can't be dialed beyond what ZBOLT v1 covers
+  ([ZBOLT.md](ZBOLT.md)): address-dependent ("symmetric") NATs, two Zodes
+  behind one NAT that does not hairpin, port-mapping protocols and
+  rendezvous. That is v2. **In v1 a direct (non-relay) link exists only
+  between two Zodes that can each reach the other, or whose NATs ZBOLT can
+  open: each behind a NAT with endpoint-independent mapping, where the
+  non-owner's punches (rule 2) let the owner's dial in.** Everything else
+  goes through the relay.
 - Unbounded background retries of direct links. A direct link reported `down`
   gets **one** re-proposal from the visa service (rules 10, 13 and 13a,
   zl-zipline#268). If that attempt fails, the link stays down until something
@@ -78,7 +83,11 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
 ### Who dials
 
 1. Only the owner dials, and only the owner ever redials.
-2. The non-owner never dials that peer. It only answers.
+2. The non-owner never dials that peer. It only answers, and it punches
+   (ZBOLT.md, "Punching"): while it waits it sends small ZBOLT `Punch`
+   datagrams to `Link.peer`, which open its own NAT to the owner's dial. A
+   punch is not a dial: it starts no handshake and creates no state at
+   either end.
 
 ### What is accepted (inbound)
 
@@ -187,7 +196,9 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
       service cannot check that the address is reachable. An unreachable address
       (an observation behind a NAT that does not hairpin, or one that a source
       NAT in front of the relay rewrote) gives a failed dial, and the pair falls
-      to rule 13a. A policy address is the operator's fix.
+      to rule 13a. So does an address of the other family than the Zode's
+      substrate address (unless that is the IPv6 wildcard): `dial_interface`
+      refuses it, for a dial and for a punch alike. A policy address is the operator's fix.
     - A Zode cannot choose the address its peers dial
       ([#264](https://github.com/org-zpr/zl-zipline/issues/264)). And a
       wrong address only steers where a peer dials: the link still needs the
@@ -195,7 +206,7 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
 13a. **The visa service owns the retry policy.** It remembers links reported
     `failed` and leaves them out of the topology it proposes until something about
     that pair changes: a peer reconnects, a peer's VSS worker first syncs its
-    topology (zl-zipline#287), or in v2 a ZBOLT/rendezvous step says the pair can
+    topology (zl-zipline#287), or in v2 a rendezvous step says the pair can
     try again. A peer's substrate address changes only that way:
     it is fixed for the life of a VS-API session, and a new one arrives with a
     rejoin, when the relay reports the address it observed on the new initial
@@ -210,8 +221,9 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
     without clearing again. A link's outcome never starts a worker (workers start only on
     `registerVss` and on a VS-API `ping` that finds none), so link outcomes and
     retries cannot loop.
-    This is also the v2 hook: once both sides have holes open, the visa service just
-    proposes the link again.
+    ZBOLT works inside this policy, not beside it ([ZBOLT.md](ZBOLT.md)):
+    each proposal, the first or a re-proposal, is one window in which the
+    owner dials and the non-owner punches, and the visa service is unchanged.
 
     **A `down` report gets one re-proposal** (zl-zipline#268, visaservice#71).
     When either end of a direct link newly reports it `down` (its previous
@@ -1153,7 +1165,9 @@ any host and port. Now:
   sends to a substrate address only if it is its own configured initial link,
   a policy address, a relay observation of a link that keyed with a verified
   CN, or the source of an inbound packet it answers. The relay never dials
-  (rule 4); only the owner dials, and only to `Link.peer` (rules 1, 2, 6, 13a);
+  (rule 4); only the owner dials, and only to `Link.peer` (rules 1, 2, 6, 13a),
+  and only the non-owner punches, and only to `Link.peer` (rule 2,
+  ZBOLT.md);
   a link never roams to a later packet's source; and an observed address counts
   only while its Zode has a live session, so once the visa service sees a
   vanished Zode's session end, its old IP, perhaps reassigned, is no longer
@@ -1175,7 +1189,8 @@ any host and port. Now:
 - **No backwards compatibility.** `connect` refuses a leftover
   `substrate_addr`, and `ph` refuses `advertised_substrate_addr` as an unknown
   key.
-- **Not done.** NAT traversal (TBOLT/ZBOLT, v2), and the issue's mitigations
+- **Not done.** NAT traversal beyond ZBOLT v1's case (ZBOLT.md,
+  "Why"), and the issue's mitigations
   2-4 (rate-limiting changes, a public-address check, protecting rule 13a from
   re-reports), which defend against a Zode choosing its address, which it no
   longer can. Mitigation 1, the dialer's CN check, already existed.
@@ -1393,6 +1408,7 @@ handshake. The visa service runs behind the relay, never as a docked adapter.
 | Concern | Location |
 |---|---|
 | Who owns a link (`link_owner`), acceptance after keying (`check_keyed_peer`, rules 3 and 4), replacing an established link (rule 5) | `core/adapter/ph/src/zode_links.rs` |
+| Whether the non-owner punches (`punch_target`) and the hooks that start and stop its punch runs (rule 2, ZBOLT.md) | `core/adapter/ph/src/zode_links.rs`; the runs in `core/adapter/ph/src/zbolt/puncher.rs` |
 | The per-peer link record and its state machine (rules 6–8, 10, 11, 13): kind, owner, dial address, current connection, state, timers | `core/adapter/ph/src/zode_link_record.rs` |
 | Driving the records: connection events, `setTopology` (rules 12, 13), dials, closes and timers; the link-state snapshot builder (`ZodeLinkTable::snapshot`) and reporter (`run_link_state_reporter`) | `core/adapter/ph/src/zode_links.rs` |
 | The per-connection state machine (`LinkType::NodeToNode`, `ZodeEnd::Dialer`/`Answerer`) | `core/adapter/ph/src/link_state.rs` |
@@ -2339,7 +2355,8 @@ between answered pings.
   (SECURITY_MODEL.md, "Design decisions").
 - **org-zpr/zipline#278** the generated policy allows DNS on UDP 53 only, so
   a resolver's TCP fallback is denied.
-- **v2**: dialing a Zode that can't be reached (ZBOLT, rendezvous), unbounded
+- **v2**: dialing a Zode that ZBOLT v1 can't reach (symmetric NATs,
+  rendezvous), unbounded
   background retries of direct links, more than one relay, and relays that
   don't host the visa service. The bounded retry, one re-proposal per `down`
   report, is in v1 (zl-zipline#268, visaservice#71, visa service
@@ -2350,4 +2367,4 @@ between answered pings.
 - #251 node-to-node forwarding, #252 relay join, #253 gap 7, #254 netns
   scripts. These build on this lifecycle.
 - #242 (removing "never reported = up") is folded into rule 14.
-- v2: dialing a Zode that can't be reached, ZBOLT and rendezvous, unbounded retries.
+- v2: dialing a Zode that ZBOLT v1 can't reach (rendezvous), unbounded retries.

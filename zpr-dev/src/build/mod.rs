@@ -331,7 +331,7 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
     // after (approved Q1 on zipline#62). A default-selected tier's failure
     // becomes its skip reason.
     let gates = if selection.contains("netns") || selection.contains("docker") {
-        gate_tiers(&selection, &tiers::Probes::gather())
+        gate_tiers(&selection, &tiers::Probes::gather(false))
     } else {
         TierGates::default()
     };
@@ -539,7 +539,7 @@ fn report_dry_run(
     println!();
 
     println!("tiers (planned):");
-    let probes = tiers::Probes::gather();
+    let probes = tiers::Probes::gather(true);
     for (tier, gate) in [
         ("unit", tiers::TierGate::Run),
         ("netns", tiers::netns_gate(&probes)),
@@ -2662,6 +2662,7 @@ mod tests {
             unprivileged_userns: true,
             valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
             python3: true,
+            nft_nat: Some(true),
             docker: false,
             docker_compose: false,
             docker_daemon: false,

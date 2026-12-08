@@ -18,7 +18,9 @@ It exercises:
 * logging a person in on the Zode with `ph-cli` over the named pipe
   (section 3, zl-zipline#233);
 * who may open the control pipe (section 4, zipline#154);
-* graceful Ctrl-C shutdown that leaves no Wintun adapter behind.
+* graceful Ctrl-C shutdown that leaves no Wintun adapter behind;
+* a direct Zode link to a Linux Zode, both behind NATs, opened by the
+  Windows Zode's ZBOLT punches (section 6, zl-zipline#329).
 
 Two machines:
 
@@ -458,11 +460,206 @@ sudo ip link del zrelay
 sudo rm -rf "$WORK"
 ```
 
+## 6. Direct link through two NATs (ZBOLT, zl-zipline#329)
+
+The real-router check of ZBOLT (`docs/ZBOLT.md`): the Windows Zode and a
+Linux Zode, each behind a NAT, join through a relay on the internet, and
+the visa service proposes the link between them from the addresses the
+relay observes. The Linux Zode `zb` (`fd5a:5052::3`, the lower ZPR address)
+owns the link and dials; the Windows Zode `zc` (`fd5a:5052::4`) is the
+non-owner, so its punch egress is what this tests. `zode-nat-test.sh` runs
+the same topology with Linux NATs in network namespaces; this section is
+its counterpart through NATs the test does not control.
+
+Three machines, none on another's LAN:
+
+* **The relay host**: a public IPv4 address with UDP 5000 open inbound,
+  to the two NATs' public addresses only. It runs the relay Zode, valkey
+  and the visa service as in section 1. It must not share a LAN with
+  either Zode: a relay on a Zode's LAN observes that Zode's LAN address
+  and hands its peer an address it cannot reach. The test CA and keys are
+  checked-in fixtures, so anyone could join a relay that trusts them: use
+  a relay host dedicated to the run, restrict its ingress as above, and
+  tear it down afterwards.
+* **The Linux Zode** (`zb`), behind NAT B: any Linux machine that can run
+  `ph` with sudo, whose public address differs from NAT A's. Nothing may
+  let unsolicited UDP 5000 in: no port forward, no DMZ, no open inbound
+  rule.
+* **The Windows VM** (`zc`), behind NAT A, with no port forward either.
+  On libvirt NAT the VM sits behind two NATs, libvirt's and the home
+  router's; the Findings record which.
+
+**Both NATs must map endpoint-independently** (ZBOLT v1 covers no other
+kind, `docs/ZBOLT.md`): a datagram from one local port must leave with the
+same external address and port whatever its destination, because the peer
+is told the address and port the relay saw. Check each NAT before the
+run, from the Zode's machine: send a STUN binding request from one local
+port to two STUN servers at different IP addresses, over IPv4 from UDP
+5000, the port the Zode will use, before `ph` starts (for example
+`stunclient --localport 5000 <server>` once per server).
+The mapped address and port must be the same in both answers; that is
+evidence of endpoint-independent mapping, not proof. A NAT that maps a different port per
+destination (address-dependent, "symmetric") is expected to fail this
+check: the punches and the owner's dial go to ports that are not mapped
+for them, the link ends `failed`, and traffic stays on the relay.
+
+```
+  Windows VM (zc, non-owner)                   Linux Zode (zb, owner)
+  fd5a:5052::4, 0.0.0.0:5000                    fd5a:5052::3, 0.0.0.0:5000
+         │                                              │
+       NAT A ── punches ──▶ <natB-public>  <natA-public> ◀── dials ── NAT B
+         │                                              │
+         └──────────▶  relay host, <relay-ip>:5000  ◀────┘
+                       relay Zode, valkey, vs
+```
+
+### 6a. Relay host
+
+Binaries: one `zpr-dev build` set (`dist/`) at the commit under test, on
+the relay host and the Linux Zode; `ph.exe` and `ph-cli.exe` built on the
+VM at the same commit (Prerequisites). Point section 1's helpers at the
+build set: `export PH_BIN=<dist>/ph PH_DEBUG_BIN=<dist>/ph-cli
+VS_BIN=<dist>/vs VS_ADMIN_BIN=<dist>/vs-admin` in the container before
+sourcing them, and add `-v <dist>:<dist>` to its `docker run`.
+
+The policy is `pregen/zodes-nat.zplc`: neither Zode has a substrate
+address, so the visa service proposes zb-zc with the addresses the relay
+observes (the NATs' public addresses). Only the relay's address changes.
+From the `core/` directory:
+
+```sh
+export WORK=$(mktemp -d /tmp/zpr-zode.XXXX)
+cp -r integration-test/pregen "$WORK/pregen" && cd "$WORK/pregen"
+sed -i 's/i0 = "10.2.0.1:5000"/i0 = "<relay-ip>:5000"/' zodes-nat.zplc
+<dist>/zplc -c zodes-nat.zplc -k zpr-rsa-key.pem -f v2 -o zodes-nat-remote.bin2 zodes-pair.zpl
+cd -
+```
+
+Then run section 1 from `docker run` on, with
+`ZODE_POLICY_BIN=zodes-nat-remote.bin2` (the IdP CA lines may be skipped),
+and in place of its last line create both Zodes' identities:
+
+```sh
+create_actor_key_and_cert ca zb; create_actor_key_and_cert ca zc
+```
+
+Copy `ca.crt`, `zb.crt`, `zb.key` and `pregen/zb-rsa-key.pem` to the Linux
+Zode, and `ca.crt`, `zc.crt`, `zc.key` and `pregen/zc-rsa-key.pem` to the
+VM. The relay's substrate counter, which counts every datagram the relay
+receives, shows whether traffic crossed the relay:
+
+```sh
+# Prints the count, or fails when ph-cli or the counter is missing: a blank
+# sample must never read as zero.
+relay_in() { "$PH_DEBUG_BIN" -p relay.sock counters |
+  awk -F': ' '$1 == "Inbound Packets Received" { s += $2; f = 1 }
+    END { if (!f) exit 1; print s }'; }
+```
+
+Both samples around a transfer must be numbers, and the second no smaller
+than the first (a smaller one means the relay restarted: redo the check).
+
+### 6b. Linux Zode (zb, the owner)
+
+Start zb only after zc is up with its firewall rules (6c): the link is
+proposed as soon as both have joined, and zc must be able to take the
+topology then. If zc misses the proposal, zb's window runs out and the
+pair is not proposed again until a Zode rejoins: restart both and
+start over.
+
+On the default wildcard bind, so it reports no substrate address:
+
+```sh
+sudo ip tuntap add name zpr-zb mode tun multi_queue && sudo ip link set zpr-zb up
+sudo <dist>/ph zode -l all=INFO --control-path zb.sock \
+  --initial-link relay@<relay-ip>:5000 --tun-if zpr-zb --zpr-addr fd5a:5052::3 \
+  --ca-file ca.crt --certificate-file zb.crt --private-key-file zb.key \
+  --auth-private-key zb-rsa-key.pem --km-impl noise > zb.log 2>&1 &
+```
+
+Expect `registered VSS` in `zb.log`, and in `relay.log` `Started Zode link
+with <natB-public>:<port> as the answerer`. A host firewall that drops
+inbound by default must allow TCP 8183 on `zpr-zb` (the visa service's
+connection to zb's VSS, which carries the topology); leave substrate UDP
+5000 closed.
+
+### 6c. Windows VM (zc, the non-owner)
+
+Start the capture first: the punches stop when the link comes up or the
+window ends, so a capture started after zc joins can miss them all.
+Capture where zc's packets are not yet translated: on the libvirt host's
+bridge, `sudo tcpdump -ni <bridge> -w zc-punch.pcap udp src port 5000`
+(a capture behind a NAT would see whatever port that NAT mapped to).
+
+Then, as section 2, with zc's identity and address:
+
+```powershell
+.\ph.exe zode -l all=INFO --initial-link relay@<relay-ip>:5000 `
+  --tun-if zpr-zode --zpr-addr fd5a:5052::4 `
+  --ca-file ca.crt --certificate-file zc.crt -k zc.key `
+  --auth-private-key zc-rsa-key.pem
+```
+
+Once the adapter exists, add section 2's VSS rule, and one for zb's echo
+requests (the Public profile drops them otherwise):
+
+```powershell
+New-NetFirewallRule -DisplayName zpr-zode-ping -Direction Inbound `
+  -Protocol ICMPv6 -IcmpType 128 -InterfaceAlias zpr-zode -Action Allow
+```
+
+No inbound rule for UDP 5000: zc's punches to zb's observed address make
+zb's dial a reply, for NAT A and for Windows' stateful filter alike. If
+zc sends punches and the handshake still never arrives, add the rule
+below, restart zc (the visa service does not propose a failed pair again
+until a Zode of it rejoins, `docs/ZODE_LINKS.md` rule 13a), check that both
+Zodes' `ph-cli link show` list zb-zc again, and record both attempts:
+
+```powershell
+New-NetFirewallRule -DisplayName zpr-zode-udp -Direction Inbound `
+  -Protocol UDP -LocalPort 5000 -Program "$PWD\ph.exe" -Action Allow
+```
+
+### 6d. Evidence
+
+Within about 15 s of zc joining, `vs.log` shows `link zb-zc between ... is
+now up`. On zb, run `ph-cli` as `sudo <dist>/ph-cli -p zb.sock` from the
+directory zb was started in.
+
+| Check | How | Pass |
+|---|---|---|
+| link up at both ends | `ph-cli link show` on zb and zc | zb's row for zc: `topology us up`, address `<natA-public>:<port>`; zc's row for zb: `topology peer up`, address `<natB-public>:<port>` |
+| the non-owner punched | `ph-cli counters` on zc; the capture started in 6c | `ZBOLT Punches Sent` > 0, and unchanged when read again 30 s later. The counter counts punches queued, so the capture shows 2-byte datagrams from zc's port 5000 to `<natB-public>` leaving |
+| the owner did not | `ph-cli counters` on zb | `ZBOLT Punches Sent` 0. Record `ZBOLT Punches Received`: > 0 if a punch got through NAT B, 0 if NAT B dropped them all; either passes |
+| ping, direct | on zb: `ping -6 -c 3 fd5a:5052::4` first (it sets up the visas; replies not counted), then `ping -6 -c 5 fd5a:5052::4` | 5/5 |
+| bulk transfer, direct | `relay_in` on the relay; on zb `sudo ping -6 -n -c 2000 -s 1000 -i 0.005 -w 60 fd5a:5052::4`; `relay_in` again | at least 1900 answered; the relay's count rose by less than 200 |
+| idle | 60 s with no traffic, then the first row and the bulk transfer again | still up at both ends, same results, and no new `reported Zode link states` entry `zc=Down` or `zc=Failed` in zb's log, nor `zb=Down` or `zb=Failed` in zc's, during the minute |
+
+A pass shows that zc sent punches and that the link came up; it does not
+by itself show that the punches opened NAT A (a NAT that filters
+endpoint-independently admits zb's dial anyway). A failure is recorded as
+faithfully as a pass, with where it stopped: no
+proposal (`vs.log`), no punch sent (zc's counters and log), punches sent
+but no handshake (zb's dial attempts end `failed` in `zb.log`), or a
+failed handshake. Keep both Zodes' logs and `vs.log`.
+
+### 6e. Teardown
+
+Section 5 on the VM and the relay host, plus `Remove-NetFirewallRule
+-DisplayName zpr-zode-ping` on the VM (and `zpr-zode-udp`, if it was
+added). On the Linux Zode: stop `ph` with
+SIGINT (`sudo kill -INT <pid>`), `sudo ip link del zpr-zb`, and delete the
+copied keys.
+
 ## Recording the result
 
 Paste the transcript (Zode startup lines, `ph-cli` output, ping output,
 shutdown and the post-exit `Get-NetAdapter`) on the PR or issue the run
-verifies, and fill in **Findings** below in the same PR. For section 4,
+verifies, and fill in **Findings** below in the same PR. Section 6's
+output carries the test sites' addresses, and a failed run's logs may
+also carry host names and local paths: sanitize the whole excerpt before
+publishing, with role placeholders (`<natA-public>`, `<relay-ip>`, "the
+relay host"), and keep the raw logs private. For section 4,
 paste the ticked checklist with each check's `ph-cli` output and the `ph`
 startup line for the group.
 
@@ -473,6 +670,43 @@ service runs beside the relay).
 ## Findings
 
 *(keep one dated subsection per run)*
+
+### 2026-12-08 — Direct link through two real NATs, both address-dependent (section 6, zl-zipline#333)
+
+* Build: `0672e02b` (`feature/zbolt` tip, the commit whose netns tier
+  passed 16/16, `zode-nat-test.sh` included), `ph 0.8.0 (0672e02)` on both
+  Zodes. The relay, valkey and the visa service ran from a test deployment
+  pinned to `0672e02b`, not the section 6a procedure, with a policy of the
+  `zodes-nat.zplc` shape: neither Zode has a substrate address, pings are
+  allowed both ways.
+* Deviations from section 6: **no Windows Zode**. Both Zodes were Linux
+  (Ubuntu) VMs. Zode A (the owner, the lower ZPR address, dials) sat
+  behind libvirt NAT and a home router. Zode B (the non-owner, punches) sat
+  in a private network behind a site NAT. The relay host had a public
+  address on neither Zode's LAN.
+* NATs: a STUN binding test from one local port to two STUN servers at
+  different addresses gave **different mapped ports on both NATs**: both
+  are address-dependent ("symmetric"), which ZBOLT v1 does not cover
+  (`docs/ZBOLT.md`). Both NATs also rewrote the Zodes' port 5000 to other
+  external ports. No endpoint-independent pair was available, so this run
+  records ZBOLT's behaviour on a pair it is expected to fail on.
+
+| Check | Result | Evidence |
+|---|---|---|
+| visa service proposes the direct link from the relay's observations | PASS | the link appeared in both Zodes' topology, at the addresses the relay observed |
+| the non-owner punches | PASS | Zode B: `ZBOLT Punches Sent` 17 per link-up attempt (34 after two), `ZBOLT Punches Received` 0. A capture on Zode B: 17 two-byte datagrams from port 5000 to Zode A's relay-observed address, nothing received from that address |
+| the owner dials, does not punch | PASS | Zode A: `ZBOLT Punches Sent` 0, `ZBOLT Punches Received` 0. A capture on Zode A: 9 datagrams (3 × 46 B, 6 × 15 B) from port 5000 to Zode B's relay-observed address, nothing received from it |
+| direct link up | FAIL, expected for this NAT pair | Zode A: `topology us failed`, last failure `the link-up window ended`, last attempt `closed before keying finished`. Zode B: `topology peer waiting`. Restarting Zode A gave a second proposal and the same result about 20 s later |
+| fallback over the relay | PASS | ping from Zode A to Zode B over ZPR: 5/5, through the relay |
+
+Both sides did what ZBOLT v1 specifies: the non-owner punched and the
+owner dialed the relay-observed addresses. Each NAT gives a new
+destination a different external port from the one the relay saw, so
+neither side's datagrams reached a mapping the other side had opened, and
+both directions were dropped between the NATs. The direct-link pass rests
+on `zode-nat-test.sh` (netns, endpoint-independent NATs). A pass through
+real endpoint-independent NATs is
+[zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337).
 
 ### 2026-11-25 — Host ND no longer reaches the visa service (section 2, zl-zipline#297)
 
