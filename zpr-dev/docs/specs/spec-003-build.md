@@ -213,7 +213,8 @@ risk.
 - The repository's own build files stay authoritative; recipes here are thin
   wrappers. No build input is ever rewritten: no `[patch]`, no path
   dependency, no `Cargo.lock` edit.
-- Per-step output goes to `<build dir>/logs/`, one file per step; the last 40
+- Per-step output goes to `<build dir>/logs/`, one file per step, written as
+  it arrives, with stdout and stderr interleaved in arrival order; the last 40
   lines are echoed on failure.
 - Worktrees are removed after a successful run unless `--keep` is given.
   Deliberately retained worktrees remain until something — `--force`,

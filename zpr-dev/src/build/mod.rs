@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Serialize;
 
+pub mod command;
 pub mod recipes;
 pub mod tiers;
 
