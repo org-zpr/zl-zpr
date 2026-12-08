@@ -1,6 +1,39 @@
+use crate::addrs;
 use crate::vsapi::v1;
 use crate::vsapi_types::{SockAddr, VsapiTypeError};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+
+/// Length in bytes of a ZBOLT pair key (`Link.zboltKey`).
+pub const ZBOLT_KEY_LEN: usize = 32;
+
+/// A ZBOLT pair key (vs.capnp `Link.zboltKey`): 32 random bytes the visa
+/// service mints for one pair of Zodes and sends to both ends. The Zodes
+/// authenticate their ZBOLT probes with keys derived from it.
+///
+/// It is a secret (hard requirement H2 in `docs/plans/2026-12-08-zbolt-v1.1.md`):
+/// never logged, never shown, never written to disk. So `Debug` prints
+/// `ZboltKey(..)` and nothing of the key, and there is no `Display` and no serde.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ZboltKey([u8; ZBOLT_KEY_LEN]);
+
+impl ZboltKey {
+    /// Wrap `bytes` as a pair key.
+    pub fn from_bytes(bytes: [u8; ZBOLT_KEY_LEN]) -> Self {
+        ZboltKey(bytes)
+    }
+
+    /// The key's bytes, for writing it to the wire and deriving subkeys from it.
+    pub fn as_bytes(&self) -> &[u8; ZBOLT_KEY_LEN] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ZboltKey {
+    /// Redacted: the key is a secret and must never reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ZboltKey(..)")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkRole {
@@ -25,6 +58,18 @@ pub struct Link {
     /// CN the peer's CA-signed link certificate must carry. Required and non-empty:
     /// the decoder rejects a link without it.
     pub peer_cn: String,
+    /// The peer's LAN candidate (vs.capnp `Link.lanPeer`, ZBOLT v1.1): a private
+    /// address the peer reported for itself. Set only when both ends are
+    /// observed at the same public IP and neither has a policy address, never on
+    /// a relay link, and only when the peer reported one. Unverified, never a
+    /// claim: the receiving Zode may send it only metered ZBOLT probes. The
+    /// decoder guarantees it passes `addrs::is_lan_candidate` and comes with
+    /// `zbolt_key`.
+    pub lan_peer: Option<SockAddr>,
+    /// The pair key (vs.capnp `Link.zboltKey`), set whenever either end of the
+    /// link has a LAN candidate. The same at both ends in steady state; a stale
+    /// key is possible across races and fails closed.
+    pub zbolt_key: Option<ZboltKey>,
 }
 
 /// State of one link as a node reports it (vs.capnp `LinkState`).
@@ -122,12 +167,41 @@ impl TryFrom<v1::link::Reader<'_>> for Link {
             ));
         }
 
+        // ZBOLT v1.1 LAN fields, both optional. A key must be exactly
+        // ZBOLT_KEY_LEN bytes; a LAN peer must be a LAN candidate and needs a key.
+        let zbolt_key = if reader.has_zbolt_key() {
+            let bytes: [u8; ZBOLT_KEY_LEN] = reader.get_zbolt_key()?.try_into().map_err(|_| {
+                VsapiTypeError::DeserializationError("link zboltKey must be 32 bytes")
+            })?;
+            Some(ZboltKey::from_bytes(bytes))
+        } else {
+            None
+        };
+        let lan_peer = if reader.has_lan_peer() {
+            let lan_peer = SockAddr::try_from(reader.get_lan_peer()?)?;
+            if !addrs::is_lan_candidate(&SocketAddr::from(lan_peer.clone())) {
+                return Err(VsapiTypeError::DeserializationError(
+                    "link lanPeer must be a private LAN address",
+                ));
+            }
+            if zbolt_key.is_none() {
+                return Err(VsapiTypeError::DeserializationError(
+                    "link lanPeer needs a zboltKey",
+                ));
+            }
+            Some(lan_peer)
+        } else {
+            None
+        };
+
         Ok(Link {
             link_id,
             peer,
             role,
             zpr_addr,
             peer_cn,
+            lan_peer,
+            zbolt_key,
         })
     }
 }
@@ -292,6 +366,8 @@ mod tests {
             role: LinkRole::Active,
             zpr_addr: TEST_ZPR_ADDR.parse().unwrap(),
             peer_cn: "relay.zpr".to_string(),
+            lan_peer: None,
+            zbolt_key: None,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result, original);
@@ -310,6 +386,8 @@ mod tests {
             role: LinkRole::Backup,
             zpr_addr: IpAddr::V6("fd5a:5052::7".parse().unwrap()),
             peer_cn: "host-b.zpr".to_string(),
+            lan_peer: None,
+            zbolt_key: None,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result, original);
@@ -328,6 +406,8 @@ mod tests {
             role: LinkRole::Active,
             zpr_addr: zpr_ip,
             peer_cn: TEST_PEER_CN.to_string(),
+            lan_peer: None,
+            zbolt_key: None,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result.zpr_addr, zpr_ip);
@@ -361,6 +441,8 @@ mod tests {
             role: LinkRole::Active,
             zpr_addr: TEST_ZPR_ADDR.parse().unwrap(),
             peer_cn: "endpoint-a.zpr".to_string(),
+            lan_peer: None,
+            zbolt_key: None,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result.peer_cn, "endpoint-a.zpr");
@@ -442,6 +524,8 @@ mod tests {
             role: LinkRole::Active,
             zpr_addr: TEST_ZPR_ADDR.parse().unwrap(),
             peer_cn: TEST_PEER_CN.to_string(),
+            lan_peer: None,
+            zbolt_key: None,
         };
         let mut msg = capnp::message::Builder::new_default();
         {
@@ -472,6 +556,140 @@ mod tests {
     fn test_link_tryfrom_peer_port_0_is_rejected() {
         let peer = (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 0);
         assert!(decode_link_with_peer(Some(peer)).is_err());
+    }
+
+    /// A distinctive test key: every byte differs, so a leak of any byte is visible.
+    fn test_zbolt_key() -> ZboltKey {
+        let mut bytes = [0u8; ZBOLT_KEY_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = 0xa0 + i as u8;
+        }
+        ZboltKey::from_bytes(bytes)
+    }
+
+    /// A valid link with the given LAN fields.
+    fn link_with_lan(lan_peer: Option<SockAddr>, zbolt_key: Option<ZboltKey>) -> Link {
+        Link {
+            link_id: "rt-lan".to_string(),
+            peer: Some(SockAddr {
+                addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                port: 40002,
+            }),
+            role: LinkRole::Active,
+            zpr_addr: TEST_ZPR_ADDR.parse().unwrap(),
+            peer_cn: TEST_PEER_CN.to_string(),
+            lan_peer,
+            zbolt_key,
+        }
+    }
+
+    /// Write `link` with the writer, then set or clear the raw LAN fields on the
+    /// wire as given (so the decoder sees what no well-formed writer produces),
+    /// and decode it.
+    fn decode_with_raw_lan(
+        lan_peer: Option<(IpAddr, u16)>,
+        zbolt_key: Option<&[u8]>,
+    ) -> Result<Link, VsapiTypeError> {
+        let mut msg = capnp::message::Builder::new_default();
+        {
+            let mut root: v1::link::Builder<'_> = msg.init_root();
+            link_with_lan(None, None).write_to(&mut root);
+            if let Some((ip, port)) = lan_peer {
+                let mut bldr = root.reborrow().init_lan_peer();
+                SockAddr { addr: ip, port }.write_to(&mut bldr);
+            }
+            if let Some(key) = zbolt_key {
+                root.set_zbolt_key(key);
+            }
+        }
+        let reader: v1::link::Reader<'_> = msg.get_root_as_reader().unwrap();
+        Link::try_from(reader)
+    }
+
+    /// True if `text` shows any two consecutive bytes of `key`: in hex (either
+    /// case, as a hex dump prints them) or in decimal (as `Debug` of a byte array
+    /// prints them). Single bytes are not checked: two hex digits such as `ad`
+    /// occur in ordinary words.
+    fn leaks_key_bytes(text: &str, key: &ZboltKey) -> bool {
+        key.as_bytes().windows(2).any(|w| {
+            text.contains(&format!("{:02x}{:02x}", w[0], w[1]))
+                || text.contains(&format!("{:02X}{:02X}", w[0], w[1]))
+                || text.contains(&format!("{}, {}", w[0], w[1]))
+        })
+    }
+
+    #[test]
+    fn test_link_roundtrip_lan_fields() {
+        for lan in ["10.1.0.5:5001", "[fd00::5]:5001"] {
+            let lan: std::net::SocketAddr = lan.parse().unwrap();
+            let original = link_with_lan(
+                Some(SockAddr {
+                    addr: lan.ip(),
+                    port: lan.port(),
+                }),
+                Some(test_zbolt_key()),
+            );
+            assert_eq!(roundtrip_link(&original), original);
+        }
+    }
+
+    // A message without the LAN fields, as a v1 visa service sends it, decodes
+    // to `None` for both.
+    #[test]
+    fn test_link_lan_fields_unset_decode_to_none() {
+        let link = decode_with_raw_lan(None, None).unwrap();
+        assert_eq!(link.lan_peer, None);
+        assert_eq!(link.zbolt_key, None);
+    }
+
+    // The end without a candidate of its own still gets the key: it answers probes.
+    #[test]
+    fn test_link_key_without_lan_peer_is_accepted() {
+        let key = test_zbolt_key();
+        let link = decode_with_raw_lan(None, Some(key.as_bytes())).unwrap();
+        assert_eq!(link.lan_peer, None);
+        assert_eq!(link.zbolt_key, Some(key));
+    }
+
+    #[test]
+    fn test_link_lan_peer_without_key_is_rejected() {
+        let lan = (IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5)), 5001);
+        assert!(decode_with_raw_lan(Some(lan), None).is_err());
+    }
+
+    #[test]
+    fn test_link_key_of_wrong_length_is_rejected() {
+        for len in [0, 31, 33] {
+            let bytes = vec![7u8; len];
+            assert!(
+                decode_with_raw_lan(None, Some(&bytes)).is_err(),
+                "a {len}-byte key must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_link_public_lan_peer_is_rejected() {
+        let key = test_zbolt_key();
+        let lan = (IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 5001);
+        assert!(decode_with_raw_lan(Some(lan), Some(key.as_bytes())).is_err());
+    }
+
+    #[test]
+    fn test_zbolt_key_debug_is_redacted() {
+        let key = test_zbolt_key();
+        let text = format!("{key:?}");
+        assert_eq!(text, "ZboltKey(..)");
+        assert!(!leaks_key_bytes(&text, &key));
+    }
+
+    #[test]
+    fn test_link_debug_hides_the_key() {
+        let key = test_zbolt_key();
+        let link = link_with_lan(None, Some(key.clone()));
+        let text = format!("{link:?}");
+        assert!(text.contains("ZboltKey(..)"));
+        assert!(!leaks_key_bytes(&text, &key));
     }
 
     /// Every pairing between the capnp link state and ours, asserted as explicit

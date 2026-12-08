@@ -733,6 +733,8 @@ pub mod test {
             role: zpr::vsapi_types::LinkRole::Active,
             zpr_addr,
             peer_cn: peer_cn.to_owned(),
+            lan_peer: None,
+            zbolt_key: None,
         }
     }
 }

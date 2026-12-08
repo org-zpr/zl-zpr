@@ -166,6 +166,17 @@ pub const LINK_REPROPOSE_DELAY: Duration = Duration::from_secs(5);
 /// session, and the check removes only the session it was scheduled for.
 pub const ZODE_DEPARTURE_GRACE: Duration = Duration::from_secs(10);
 
+/// How long after accepting a node's LAN candidate the visa service refuses a
+/// different one from that node (ZBOLT v1.1 hard requirement H5,
+/// `docs/plans/2026-12-08-zbolt-v1.1.md`, "Constants"). A refused node has no
+/// candidate for that session; the history outlives disconnects
+/// ([crate::lan_candidates::LanCandidates]).
+///
+/// Why 60 s: a laptop that changes networks loses its LAN links for at most a
+/// minute, and a disconnect and rejoin loop reaches at most one new target per
+/// minute per Zode.
+pub const LAN_CANDIDATE_MIN_CHANGE: Duration = Duration::from_secs(60);
+
 pub const MAX_VISA_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
 
 /// A visa must be valid for at least this long to be worth issuing. Below this the node

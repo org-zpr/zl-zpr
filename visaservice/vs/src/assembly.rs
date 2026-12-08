@@ -46,6 +46,13 @@ pub struct Assembly {
     /// relay's policy peers (the request refuses any other CN). A restart forgets it; the
     /// node actor's persisted claim stands in until the next rejoin observes again.
     pub observed_substrate: dashmap::DashMap<std::net::IpAddr, std::net::SocketAddr>,
+    /// Each node's LAN candidate for its current VS-API session, and the change
+    /// history that limits it (ZBOLT v1.1, org-zpr/zl-zipline#340). Set at session
+    /// start from the `lan_addr` param, forgotten when the session ends; read by the
+    /// same-public-IP gate in `vss_worker::proposed_links`. In memory only, not a
+    /// claim and not an actor attribute: a restart forgets it, and the Zode reports
+    /// it again on its next `open` or `connect`. See [crate::lan_candidates].
+    pub lan_candidates: crate::lan_candidates::LanCandidates,
     /// Durable visa-revocation obligations and the barrier that orders their writers
     /// against the reconciler (zl-zipline#289). See [crate::revocation].
     pub revocations: Arc<RevocationLedger>,
@@ -240,6 +247,7 @@ pub mod tests {
             ts_mgr,
             deny_log: Default::default(),
             observed_substrate: Default::default(),
+            lan_candidates: Default::default(),
             revocations: Arc::new(RevocationLedger::new(db_handle_for_tests.clone())),
         };
         asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
