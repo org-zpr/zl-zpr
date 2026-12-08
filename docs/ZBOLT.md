@@ -17,7 +17,9 @@ egress, or the ZPI that ZBOLT reserves. Read it with
 **Status.** ZBOLT v1 is built (umbrella org-zpr/zl-zipline#329). Its
 master plan is retired; its decisions are in "Design decisions" below and
 the work it left open is under "Deferred". See "Implementation status" for
-what runs today.
+what runs today. ZBOLT v1.1 (direct links between Zodes behind the same
+NAT, umbrella org-zpr/zl-zipline#338) is in progress: its probe protocol is
+described below, its link-layer rules are not built yet.
 
 ---
 
@@ -76,13 +78,87 @@ Every ZBOLT datagram starts with two bytes:
 - **`Punch` = `0x80`, no body.** The datagram is exactly 2 bytes; any other
   length is malformed. It carries no identity: no CN, no ZPR address, nothing
   that tells an observer more than the UDP header already does.
+- **`Probe` = `0x81` and `ProbeReply` = `0x82`**, 42 bytes each; any other
+  length is malformed. Both have the same body:
+
+  ```text
+  +------+------+----------+----------+----------+
+  | 0x5A | type | key_id   | nonce    | tag      |
+  | 1 B  | 1 B  | 8 B      | 16 B     | 16 B     |
+  +------+------+----------+----------+----------+
+  ```
+
+  A Probe's nonce is fresh random (`aws_lc_rs::rand::fill`); a ProbeReply
+  copies the nonce of the probe it answers. Nothing in either comes from
+  outside `ph`: a type, a key id, a random nonce and a tag.
+
+**Probe authentication** (`zbolt/probe.rs`). With `K` the 32-byte pair key
+the visa service gives both Zodes of a pair:
+
+| Value | Computation |
+|---|---|
+| `key_id` | `blake3::derive_key(KEY_ID_CONTEXT, K)[..8]` |
+| probe tag key `Kp` | `blake3::derive_key(PROBE_TAG_CONTEXT, K)` |
+| reply tag key `Kr` | `blake3::derive_key(REPLY_TAG_CONTEXT, K)` |
+| Probe `tag` | `blake3::keyed_hash(Kp, nonce)[..16]` |
+| ProbeReply `tag` | `blake3::keyed_hash(Kr, nonce)[..16]` |
+
+```text
+KEY_ID_CONTEXT    = "org-zpr zpr-core 2026-12-08 zbolt probe key id"
+PROBE_TAG_CONTEXT = "org-zpr zpr-core 2026-12-08 zbolt probe tag"
+REPLY_TAG_CONTEXT = "org-zpr zpr-core 2026-12-08 zbolt probe reply tag"
+```
+
+Three derive-key contexts give three independent keys, so a probe's tag is
+never a valid reply tag for the same nonce: a reflected probe cannot pass as
+a reply. The key id lets a receiver find the key without trying every pair;
+it is public, compared with `==`, and reveals only that datagrams belong to
+the same pair. Tags are compared in constant time
+(`zode_check::is_equal`). `PairKey` keeps only the three derived values,
+never the raw key, and its `Debug` prints the key id only. A unit test pins
+the key id and both tags for a fixed key and nonce.
 
 ## Receiving
 
-A received ZBOLT datagram is decoded, counted and dropped
-(`zbolt::receive`). It never creates a peer-table entry, never starts a link,
-never triggers a dial and never gets an answer. A punch's only job is done on
-the sender's NAT before it arrives.
+A received ZBOLT datagram is decoded and counted (`zbolt::receive`). It never
+creates a peer-table entry, never starts a link and never triggers a dial. A
+punch is dropped: its only job is done on the sender's NAT before it
+arrives. The one answer ZBOLT ever sends is a ProbeReply to a Probe.
+
+**Answering a Probe** (`probe::Answering`). A Zode keeps an answering window
+per peer CN, open for `LINK_UP_WINDOW` (10 s) under that pair's key. A Probe
+is answered only if its key id names the key of a window that is open, its
+tag verifies under that key, and its nonce has not been answered in that
+window. The nonce is then recorded in the window's replay cache, which holds
+at most `ANSWERED_NONCES_MAX` (64) nonces; a 65th distinct nonce is refused
+and nothing is evicted (fail closed). Expired windows are removed when a
+probe is checked. Opening a window again under the same key only extends it
+and keeps its replay cache, so a replayed probe gets no second reply after a
+reopen; a different key replaces the window and its cache.
+
+The reply carries the probe's key id and nonce and the reply tag. The
+fastpath writes it into the probe's own buffer (the same 42 bytes) and sends
+it to the probe's source, from the address the probe arrived at, through the
+guarded egress and its budget (below), like every probe. So a reply is the
+same size as its probe, goes only to the probe's source, and is sent at most
+once per nonce: no amplification. Each answered probe is also reported, with
+the window's CN and the probe's source, on a bounded channel
+(`Probes::incoming`, 64 entries, `try_send`) for the link layer; a full or
+closed channel loses the report, never blocks the fastpath, and the reply is
+still sent.
+
+**Verifying a ProbeReply** (`probe::ProbeRuns`). A Zode that probes a peer's
+LAN candidate starts a run for that peer CN, toward that address, under the
+pair key. A run mints at most `PROBES_PER_RUN` (3) probes and remembers
+their nonces; there is at most one run per CN, and starting one replaces the
+old run, whose nonces then stop verifying. A received ProbeReply verifies
+only if its nonce is pending in a run, its key id and tag verify under that
+run's key, and it came from exactly that run's address (IPs compared after
+`to_canonical()`, ports equal). The run is then marked verified and its
+nonces are dropped. A reply is never answered.
+
+Fastpath workers share all of this through `Assembly::probes`: the steering
+program hashes ZBOLT datagrams to any worker, so nothing is per worker.
 
 ## Sending
 
@@ -97,6 +173,34 @@ This is the only unencrypted send path that carries no ZDP, so it is guarded:
 the fastpath asks ZBOLT to check the bytes (`zbolt::check_egress`) and
 refuses, drops and counts anything that is not a well-formed ZBOLT message.
 It can never emit ZDP bytes. The caller chooses the source interface.
+
+**The probe budget.** Every ZBOLT datagram that leaves a Zode passes
+`check_egress` (ZDP egress always prepends a link ZPI, the non-ZBOLT
+to-address path carries only key management, and the handshake refuses
+`ZPI_ZBOLT`), so that guard is the one point where every Probe and
+ProbeReply is metered (`zbolt/budget.rs`, `ProbeBudget`). A punch passes
+unmetered; a malformed datagram is refused before it can spend budget. A
+Probe or ProbeReply goes only if both limits allow it:
+
+| Constant | Value | Limit |
+|---|---|---|
+| `PROBE_BUDGET_RATE`, `PROBE_BUDGET_BURST` | 20/s, burst 120 | per Zode: a token bucket |
+| `PROBE_DEST_MAX`, `PROBE_DEST_WINDOW` | 24 per 60 s | per destination IP (after `to_canonical()`): a sliding window |
+
+Both limits are checked before either is consumed, so a refused datagram
+changes neither, and a peer cannot drain the per-Zode budget by aiming at
+one destination. Probes and replies share both budgets. The bucket uses
+integer arithmetic, so over any interval `[a, b]` it admits at most
+`BURST + floor((b - a) * RATE)`. The per-destination limit is a log of the
+sends admitted in the last 60 s, which by the bucket's bound never holds
+more than `BURST + RATE * 60` = 1320 entries; nothing is evicted, so the
+limit holds exactly. A datagram over either limit is dropped and counted.
+The limits are compiled in: there is no setter, no configuration and no
+reset, and the budget lives on the `Assembly`, which a VS-API reconnect
+never rebuilds. Running out of budget costs only a direct link. A property
+test drives random sequences of runs, restarts, received probes and
+reconnect storms through the budget and checks both bounds over every
+window; two more tests show that check fails with either limit removed.
 
 ## Punching
 
@@ -182,6 +286,14 @@ Fastpath counters (`counters.rs`), summed over the fastpath workers:
 | `ZBOLT Packets Dropped (Malformed)` | received ZBOLT datagrams that are not well formed |
 | `ZBOLT Packets Dropped (Unknown Type)` | received ZBOLT datagrams of a type this Zode does not know |
 | `ZBOLT Egress Refused` | packets on the ZBOLT egress that are not a ZBOLT message |
+| `ZBOLT Probes Sent` | Probes that passed the egress guard and its budget |
+| `ZBOLT Probe Replies Sent` | ProbeReplies that passed the egress guard and its budget |
+| `ZBOLT Probes Received` | well-formed Probes received |
+| `ZBOLT Probe Replies Received` | well-formed ProbeReplies received |
+| `ZBOLT Probes Dropped (Bad Tag)` | a received Probe or ProbeReply that is not authentic: a key id no window or run holds, a tag that fails, or a reply from the wrong source |
+| `ZBOLT Probes Dropped (Replay)` | a Probe whose nonce was already answered, or a ProbeReply whose nonce is pending in no run (stale, replaced, already verified, never sent) |
+| `ZBOLT Probes Dropped (Budget)` | a Probe or ProbeReply over the probe budget on egress, or a received Probe refused because its window's replay cache is full |
+| `ZBOLT LAN Candidates Verified` | ProbeReplies that verified a probe run |
 
 ## Design decisions
 
@@ -339,6 +451,13 @@ has no per-link punching state; the counters are the view.
   [org-zpr/zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337).
   Findings and the procedure: `core/integration-test/windows-zode-test.md`
   (section 6). No Windows or macOS Zode has punched through a real NAT yet.
+- **Built (org-zpr/zl-zipline#341):** `Probe` and `ProbeReply` on the wire,
+  their authentication, the answering windows and replay caches, the probe
+  runs and reply verification, the probe budget at the egress guard, the
+  eight probe counters, and the fuzz target's receive stage. Nothing opens
+  an answering window or starts a run yet, so a Zode sends no probe and
+  answers none until the link layer uses them
+  ([org-zpr/zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)).
 - ZBOLT datagrams are not captured by the packet-capture facility.
 - There is no per-link "punching" state in `ph-cli link show`; the counters
   are the only view.
@@ -352,11 +471,15 @@ All paths under `core/adapter/ph/src/` unless noted.
 | The reserved ZPI | `common/src/packet_info.rs` (`ZPI_ZBOLT`) |
 | Wire format: pure encode and decode | `zbolt/wire.rs` |
 | Receiving, and the egress check | `zbolt/mod.rs` (`receive`, `check_egress`) |
+| Probe keys, tags, answering windows, probe runs | `zbolt/probe.rs` (`PairKey`, `Answering`, `ProbeRuns`) |
+| The probe budget | `zbolt/budget.rs` (`ProbeBudget`) |
+| Probe state shared by the fastpath workers | `zbolt/mod.rs` (`Probes`), `assembly.rs` (`Assembly::probes`) |
+| Answering a probe in the fastpath | `fastpath.rs` (`zbolt_ingress`) |
 | The first-byte demux | `fastpath.rs` (`substrate_ingress`) |
 | The to-address egress and its flag | `queues.rs` (`try_enqueue_zbolt_to_addr`), `packet.rs` (`flags::ZBOLT`), `fastpath.rs` (`zbolt_egress`) |
 | Refusing a requested `ZPI_ZBOLT` | `km_noise.rs` (`parse_km_payload`); the ZPIs a Zode asks for, `link_state.rs` |
 | Punch runs: cadence, window, cancellation | `zbolt/puncher.rs` (`Puncher`, `PUNCH_INTERVAL`) |
-| Sending one punch (fresh packet, source interface, to-address egress) | `zbolt/mod.rs` (`punch_sender`) |
+| Sending one punch or probe (fresh packet, source interface, to-address egress) | `zbolt/mod.rs` (`send`, `punch_sender`) |
 | Whether to punch (P1) and when to start and stop (P2, P4) | `zode_links.rs` (`punch_target`, `apply_topology`, `link_up`) |
 | The Puncher's owner | `assembly.rs` (`Assembly::puncher`) |
 | Counters | `counters.rs` |
