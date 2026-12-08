@@ -13,13 +13,6 @@ use serde::Serialize;
 use progress::{Event, Listener, Phase, PhaseOutcome};
 
 pub mod command;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the dashboard state and renderer are used once `--exciting` is wired in (p107 t519)"
-    )
-)]
 mod dashboard;
 pub mod progress;
 pub mod recipes;
@@ -186,6 +179,10 @@ pub struct BuildArgs {
     /// `--force`: remove a build directory left by a previous run instead
     /// of refusing it.
     pub force: bool,
+    /// `--exciting`: show the real build as a live dashboard (spec-003 §6)
+    /// when stdout is a terminal. clap has already refused it with
+    /// `--clean`, `--quiet` and `--dry-run`.
+    pub exciting: bool,
 }
 
 /// The repository containing the current directory, from
@@ -286,6 +283,10 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
         return run_clean(ctx, args, &root, &coredns);
     }
 
+    // Decided up front, so the warning that the dashboard cannot be shown
+    // comes before anything the run prints.
+    let exciting = exciting_on_a_terminal(args.exciting);
+
     // The tier selection is parsed up front so an unknown name is a usage
     // error (exit 2 through the Err path) before anything touches the
     // filesystem.
@@ -335,32 +336,70 @@ pub fn run(ctx: &crate::Ctx, args: &BuildArgs) -> Result<std::process::ExitCode>
         TierGates::default()
     };
 
-    let plain = progress::PlainListener::new(ctx.quiet);
     let timings_path = timings::timings_path(&root);
-    let ok = execute_build(&BuildInputs {
-        name: &name,
-        reference: &args.reference,
-        resolved: &resolved,
-        build_dir: &build_dir,
-        recipes: recipes::RECIPES,
-        keep: args.keep,
-        listener: &plain,
-        no_tarball: args.no_tarball,
-        selection: &selection,
-        netns_runner: gates.netns_runner,
-        docker_skip: gates.docker_skip,
-        valkey: gates.valkey,
-        refused: gates.refused,
-        verbose: ctx.verbose,
-        jobs: args.jobs,
-        notes: &args.note,
-        timings: Some(&timings_path),
-    })?;
+    // Every line printed so far (the gate refusals above) went out before
+    // the dashboard takes the terminal; from here on the run reports only
+    // through its listener, so the dashboard replays all of it once the
+    // terminal is restored, and an `Err` reaches `main` after that.
+    let build = |listener: &dyn Listener| {
+        execute_build(&BuildInputs {
+            name: &name,
+            reference: &args.reference,
+            resolved: &resolved,
+            build_dir: &build_dir,
+            recipes: recipes::RECIPES,
+            keep: args.keep,
+            listener,
+            no_tarball: args.no_tarball,
+            selection: &selection,
+            netns_runner: gates.netns_runner,
+            docker_skip: gates.docker_skip,
+            valkey: gates.valkey,
+            refused: gates.refused,
+            verbose: ctx.verbose,
+            jobs: args.jobs,
+            notes: &args.note,
+            timings: Some(&timings_path),
+        })
+    };
+    let ok = if exciting {
+        let selected = std::iter::once(Phase::Build)
+            .chain(
+                tiers::known()
+                    .iter()
+                    .filter(|tier| selection.contains(tier))
+                    .filter_map(|tier| Phase::of_tier(tier)),
+            )
+            .collect();
+        dashboard::run::run_with_dashboard(
+            dashboard::state::Header {
+                reference: args.reference.clone(),
+                short_sha: name.clone(),
+            },
+            selected,
+            timings::load(&timings_path),
+            build,
+        )?
+    } else {
+        build(&progress::PlainListener::new(ctx.quiet))?
+    };
     Ok(if ok {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::from(1)
     })
+}
+
+/// Whether `--exciting` (`requested`) can show the dashboard: only when
+/// stdout is a terminal. Otherwise it says so on stderr, and the run prints
+/// plainly — stdout is then exactly what a plain run prints.
+fn exciting_on_a_terminal(requested: bool) -> bool {
+    use std::io::IsTerminal;
+    if requested && !std::io::stdout().is_terminal() {
+        eprintln!("warning: --exciting needs a terminal on stdout; showing plain output");
+        return false;
+    }
+    requested
 }
 
 /// What the end-to-end tiers' prerequisite probes decided for one run,

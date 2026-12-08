@@ -40,7 +40,7 @@ commit sha, and the check that the staged `ph` is not a security-testing build
 Implemented as specified. The history of the multi-repository version (build
 sets, compatibility gates, the B1–B6 stages) is summarized in §9.1.
 
-### 1.3 Out of scope (recorded, not scheduled; see §9.5)
+### 1.3 Out of scope (recorded, not scheduled; see §9.6)
 
 No container build; no CI wiring; no `target/` reuse across builds; no
 signing or publishing; no fetch.
@@ -318,7 +318,7 @@ risk.
 ```text
 zpr-dev [-v|--verbose] [-q|--quiet] [--dry-run] build [REF] [--coredns <path>]
         [--test <list>] [--build-dir <path>] [--keep] [--no-tarball]
-        [--jobs <n>] [--note <text>]... [--clean] [--force]
+        [--jobs <n>] [--note <text>]... [--clean] [--force] [--exciting]
 
 REF                 commit of this repository to build: tag, branch, short or
                     full sha; default HEAD (§2.1)
@@ -335,7 +335,24 @@ REF                 commit of this repository to build: tag, branch, short or
 --clean             remove the build directory and clear its worktree
                     registrations, then exit (zipline#71)
 --force             remove an existing build directory before building
+--exciting          live terminal dashboard; plain output when stdout is not
+                    a terminal
 ```
+
+`--exciting` shows the run as a full-screen dashboard (§9.5): one cell per
+unit-test result, a tile per netns script, an elapsed clock and, from the
+timing history (§2.3), an estimate of the time remaining. It changes
+nothing else: what is built and tested, the report and the exit code are
+those of a plain run. When the run ends the terminal bell rings and the
+final screen stays up until a key is pressed; then the terminal is
+restored and everything a plain run would have printed — every message and
+failure tail, ending with the report path — is printed to the scrollback.
+Ctrl-C restores the terminal, prints the output so far and interrupts the
+whole process group, as Ctrl-C does in a plain run. With stdout not a
+terminal, `--exciting` prints `warning: --exciting needs a terminal on
+stdout; showing plain output` to stderr and the run is plain. Errors
+printed before the run starts (an unresolvable ref, a refused tier) print
+plainly before the dashboard takes the terminal.
 
 `--clean` is a mode, not a modifier: it conflicts with `REF`, `--test`,
 `--keep`, `--no-tarball`, `--jobs`, `--note` and `--force` (usage error,
@@ -354,7 +371,8 @@ an already-clean repository is a success (exit 0), not an error.
 ### 6.1 Global options and exit codes
 
 `--verbose`, `--quiet` and `--dry-run` are global and may appear before or
-after `build`. Exit codes:
+after `build`. `--exciting` conflicts with `--clean`, `--quiet` and
+`--dry-run`, in either position (usage error, exit 2). Exit codes:
 
 ```text
 0   success
@@ -402,12 +420,32 @@ tests:
   executables of §4.
 - Recipe and tier tests (staging, route selection, the script-list drift
   guard, the `ph` check, coverage notes) live beside the code they test.
+- **Progress and `--exciting`**: the command runner (the log grows while
+  the child runs, both streams reach it, stdin is null, a failing step's
+  error names the step and the log); the plain listener (each event prints
+  today's line, the 40-line failure tail); the shared output parser
+  (libtest, Go and script markers, garbage lines ignored); the timing
+  history (round trip, missing or malformed files are no history, failed
+  work keeps the old value, a plain run writes it); the dashboard state (a
+  skipped tier is never passed, failure counts, ETA with and without
+  history, grid growth); rendering on ratatui's `TestBackend` at every
+  supported size and below it (each part drops at its height, failures stay
+  named); the run loop (key mapping, a worker that panics or drops its
+  listener without `Done` is a failed run whose output is still printed and
+  whose panic is resumed); the CLI conflicts; and, in the integration
+  tests, `--exciting` with stdout piped warning and printing plainly.
 
 ## 8. Dependencies
 
 `clap`, `serde`, `serde_yaml_ng`, `anyhow` and `sha2` (binary digests, §3),
 plus `tempfile` for tests — each recorded in `Cargo.toml` with the reason it
 is there. No `cargo-metadata`, no `git2`, no async runtime.
+
+One exception to "no terminal crates": `ratatui` draws the `--exciting`
+dashboard (§9.5), which needs layout, resize handling and a reliable
+terminal restore. Only its re-exported `crossterm` is used, never a direct
+`crossterm` dependency, and both were already in the workspace
+`Cargo.lock` (through `core/libnode2`), so the workspace gains no crates.
 
 ---
 
@@ -632,7 +670,54 @@ whatever they launch. The first Zodes build green on `unit`, `netns`
 (fourteen scripts) and `docker` dates from 2026-11-19.
 ([zl-zipline#235](https://github.com/org-zpr/zl-zipline/issues/235))
 
-### 9.5 Deferred
+### 9.5 Live dashboard (`--exciting`)
+
+From pd plan p107.
+
+**Events and listeners.** The build reports progress as events (phases,
+steps, each output line, the messages a person reads, and a final `Done`)
+to a listener instead of printing. The plain output is one listener
+(`PlainListener`), and it is the only code that prints a run's progress; the
+dashboard is another, and the timing recorder a third. Two alternatives
+were rejected: tailing the log files guesses state from file names and
+still needs every print silenced, which is most of the event work anyway;
+a wrapper process parsing a child `zpr-dev build` still needs streaming and
+adds a cross-process text contract. A consequence of streaming is that a
+step's log interleaves stdout and stderr in arrival order (§4).
+
+**The run loop.** The build runs on a worker thread; the dashboard folds
+its events into a pure state (all interpretation is unit tested there)
+and draws about 20 frames a second. Child processes get a null stdin, so
+none can read the terminal while it is in raw mode. In raw mode Ctrl-C
+arrives as a key, not a signal, so the dashboard restores the terminal and
+then sends SIGINT to its own process group — every child the build started
+— which ends the run as Ctrl-C does in a plain run. The terminal is
+restored on every exit path; while the dashboard is up, panic messages are
+held back and printed after the restore, so they are neither drawn over nor
+lost, and the panic is resumed. A worker that panics or ends without
+`Done` is a failed run.
+
+**The `ratatui` exception.** See §8.
+
+**The timing history** (`timings.yaml`, §2.3) is local machine state, not
+part of the report. It holds only the last run's good values, so one bad
+run cannot erase a good estimate; plain runs write it too, so the first
+`--exciting` run after plain ones already has an estimate; `--clean`
+without `--build-dir` removes it with the rest of `.zpr-build/`, which is
+accepted. No history means no estimate, never a guessed one.
+
+**Shrink to fit.** The full layout needs about 80×38 with every tier
+selected; a larger terminal gives the room to the activity graph. As the
+terminal gets shorter, parts drop away in this order: the activity graph
+(with the "now" panel), the running scripts' live lines, the key hints, and
+then the netns tiles compact to one line. The top bar (clock, ETA, failure
+count), the phase gauges, the unit grid and the name of every failed test
+and script always stay. Below 80×20 only an "enlarge the terminal" line
+shows, and the build carries on. A skipped tier is shown skipped with its
+reason, and a passing run with a skipped tier is never "ALL GREEN"
+(§5: a green run must never overstate coverage).
+
+### 9.6 Deferred
 
 Recorded, not scheduled; none has an open issue.
 

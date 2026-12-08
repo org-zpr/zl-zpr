@@ -213,6 +213,8 @@ to widen it:
 zpr-dev build --test netns --jobs 8 --no-tarball
 ```
 
+Add `--exciting` for a live dashboard.
+
 On a host where unprivileged user namespaces work (`unshare -nr true`
 succeeds) and `valkey-server` is on `PATH`, it runs the scripts directly on
 the host, **with no sudo**; otherwise it falls back automatically to
