@@ -485,6 +485,18 @@ Three machines, none on another's LAN:
   On libvirt NAT the VM sits behind two NATs, libvirt's and the home
   router's; the Findings record which.
 
+**Both NATs must map endpoint-independently** (ZBOLT v1 covers no other
+kind, `docs/ZBOLT.md`): a datagram from one local port must leave with the
+same external port whatever its destination, because the peer is told the
+port the relay saw. Check each NAT before the run, from the Zode's
+machine: send a STUN binding request from one local port to two STUN
+servers at different IP addresses (for example `stunclient --localport
+<port> <server>` twice, with the same `<port>`). The mapped port must be
+the same in both answers. A NAT that maps a different port per
+destination (address-dependent, "symmetric") is expected to fail this
+check: the punches and the owner's dial go to ports that are not mapped
+for them, the link ends `failed`, and traffic stays on the relay.
+
 ```
   Windows VM (zc, non-owner)                   Linux Zode (zb, owner)
   fd5a:5052::4, 0.0.0.0:5000                    fd5a:5052::3, 0.0.0.0:5000
@@ -615,6 +627,43 @@ service runs beside the relay).
 ## Findings
 
 *(keep one dated subsection per run)*
+
+### 2026-12-08 — Direct link through two real NATs, both address-dependent (section 6, zl-zipline#333)
+
+* Build: `0672e02b` (`feature/zbolt` tip, the commit whose netns tier
+  passed 16/16, `zode-nat-test.sh` included), `ph 0.8.0 (0672e02)` on both
+  Zodes. The relay, valkey and the visa service ran from a test deployment
+  pinned to `0672e02b`, not the section 6a procedure, with a policy of the
+  `zodes-nat.zplc` shape: neither Zode has a substrate address, pings are
+  allowed both ways.
+* Deviations from section 6: **no Windows Zode**. Both Zodes were Linux
+  (Ubuntu) VMs. Zode A (the owner, the lower ZPR address, dials) sat
+  behind libvirt NAT and a home router. Zode B (the non-owner, punches) sat
+  in a private network behind a site NAT. The relay host had a public
+  address on neither Zode's LAN.
+* NATs: a STUN binding test from one local port to two STUN servers at
+  different addresses gave **different mapped ports on both NATs**: both
+  are address-dependent ("symmetric"), which ZBOLT v1 does not cover
+  (`docs/ZBOLT.md`). Both NATs also rewrote the Zodes' port 5000 to other
+  external ports. No endpoint-independent pair was available, so this run
+  records ZBOLT's behaviour on a pair it is expected to fail on.
+
+| Check | Result | Evidence |
+|---|---|---|
+| visa service proposes the direct link from the relay's observations | PASS | the link appeared in both Zodes' topology, at the addresses the relay observed |
+| the non-owner punches | PASS | Zode B: `ZBOLT Punches Sent` 17 per proposal (34 after two), `ZBOLT Punches Received` 0. A capture on Zode B: 17 two-byte datagrams from port 5000 to Zode A's relay-observed address, nothing received from that address |
+| the owner dials, does not punch | PASS | Zode A: `ZBOLT Punches Sent` 0, `ZBOLT Punches Received` 0. A capture on Zode A: 9 datagrams (3 × 46 B, 6 × 15 B) from port 5000 to Zode B's relay-observed address, nothing received from it |
+| direct link up | FAIL, expected for this NAT pair | Zode A: `topology us failed`, last failure `the link-up window ended`, last attempt `closed before keying finished`. Zode B: `topology peer waiting`. Restarting Zode A gave a second proposal and the same result about 20 s later |
+| fallback over the relay | PASS | ping from Zode A to Zode B over ZPR: 5/5, through the relay |
+
+Both sides did what ZBOLT v1 specifies: the non-owner punched and the
+owner dialed the relay-observed addresses. Each NAT gives a new
+destination a different external port from the one the relay saw, so
+neither side's datagrams reached a mapping the other side had opened, and
+both directions were dropped between the NATs. The direct-link pass rests
+on `zode-nat-test.sh` (netns, endpoint-independent NATs). A pass through
+real endpoint-independent NATs is
+[zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337).
 
 ### 2026-11-25 — Host ND no longer reaches the visa service (section 2, zl-zipline#297)
 
