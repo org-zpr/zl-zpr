@@ -1,7 +1,7 @@
 ---
 name: zpr-project
 description: Use when working on ZPR in the org-zpr/zl-zpr monorepo — taking a task from a pd plan or a GitHub issue to merged PR. Also use on "work on the next issue" / "what is next", which takes ready pd work first, else picks the next unblocked issue from the tracker, and runs the pickup sequence.
-version: 3.0.0
+version: 3.1.0
 license: proprietary
 metadata:
   tags: [zpr, rust, capnp, networking, zero-trust]
@@ -126,7 +126,7 @@ second target for `org-zpr/zl-zpr-coredns`.
 |---|---|
 | plan | One feature. The body holds the scope, the interface contracts between components, the acceptance criteria, and the GitHub issue it comes from, if any. |
 | target | One repository. `name` is `zl-zpr` (or `coredns`); `repo` is `https://github.com/org-zpr/zl-zpr.git`; `branch` is `feature/<topic>`; `base` is `main`. |
-| task | Belongs to one target. Its branch is `<target-branch>--tN`, made from the target branch. `pd resume tN` prints it under `TARGET`. |
+| task | Belongs to one target. Its branch is `<target-branch>--tN`, made from the target branch. `pd task context tN` prints it under `TARGET`. |
 | pointer | `pd pointer tN "<repo>:<task-branch> @ <sha>"`, after you push. |
 | review | One PR per target: target branch into its base (see "Finishing a target"). |
 
@@ -143,11 +143,11 @@ commit.
 2. `pd ready`. If it lists a task, read its target name with
    `pd task show tN --json` (`.target`), and the target's repo and branches with
    `pd plan show pN`.
-3. Make the task's worktree (below) detached at `origin/<base>`, `cd` into it,
-   then `pd claim tN --lease 2h` and `pd resume tN`. Build gates and the netns
+3. In your working copy (below), detached at `origin/<base>`, run
+   `pd claim tN --lease 2h` and then `pd task context tN`. Build gates and the netns
    tier outlast the 15-minute default lease. If the server caps the lease lower,
-   claim with its maximum and `pd renew tN` during a long run. Check that `TARGET` in the resume output
-   matches the worktree. If the claim fails, remove the worktree and go back to
+   claim with its maximum and `pd renew tN` during a long run. Check that `TARGET` in the context output
+   matches the working copy's repository. If the claim fails, go back to
    step 2. Only after the claim succeeds, create the branches (see "The target
    branch") and do the required reading the task implies.
    Read the worktree's `AGENTS.md` (the "Coding conventions" source of truth),
@@ -165,11 +165,13 @@ commit.
    first. Only then fall back to `scripts/next-issue.py` and "Picking the next
    issue".
 
-**One worktree per claim.** `pd` stores a claim per working directory. Work each
-task in its own `git worktree` of the target's repository, and run every `pd`
-command for that task from there. Two agents never share a directory. Put the
-worktree at `<workspace>/.worktrees/<repo>--tN`, so `pd` still finds the
-`<workspace>/.pd/` directory. Remove it after `pd done` or `pd release`.
+**One working copy per agent.** `pd` stores a claim per working directory
+(the exact path, not a subdirectory). Each agent works in its own `git worktree`
+of the target's repository and runs every `pd` command from there. Two agents
+never share a directory. Put the worktree under `<workspace>/.worktrees/`, so
+`pd` still finds the `<workspace>/.pd/` directory. After `pd done`, reuse the
+same worktree for your next task: switch it to that task's branch and keep its
+build cache. Remove it when you stop working.
 
 **The target branch.** After a successful claim, if the repository does not have the
 target branch yet (`git ls-remote --heads origin <target-branch>`), create it from
@@ -252,18 +254,20 @@ which has no review does it too.
    (`gh pr edit --body`) and continue. Handle Copilot's comments like any other
    review ("Responding to review comments"). An unresolved Copilot thread still
    blocks done-condition 1. Copilot is not the merger and not a human approver.
-5. `pd plan review pN --pr <target-name>=<PR URL>`.
-6. The review loop and "Definition of done" apply to each PR, with one change:
-   review feedback that needs code does not go straight onto the PR branch. The
-   agent that polls the PR creates a new task on that target
-   (`pd task create --plan pN --target <name> ...`), and that task is worked
-   through the loop above. Its merge into the target branch updates the open PR.
-   Replies on the review threads and re-review requests still go on the PR.
-   pd accepts the new task only while the plan is `in-progress`. Once the plan is
-   `in-review` (every target has a review), pd has no way back, so the poller
-   fixes the feedback on the target branch directly, as in "Responding to review
-   comments", and quotes the gate result in a PR comment (a workaround for a
-   known pd limitation).
+5. `pd plan review pN --pr <target-name>=<PR URL> --note-file F`. The note tells
+   the operator what to look at: decisions to confirm, deviations from the plan,
+   deferred items.
+6. The review loop and "Definition of done" apply to each PR. Review feedback
+   that needs code is handled by size:
+   - A fix you finish in one go goes straight onto the target branch, as in
+     "Responding to review comments", with no task, claim or pointer. Run the
+     gate before you push.
+   - Anything bigger, which you could be interrupted in or might hand off,
+     becomes a new task on that target
+     (`pd task create --plan pN --target <name> --id-only ...`), worked through
+     the loop above. Its merge into the target branch updates the open PR. On an
+     `in-review` plan, the new task moves the plan back to `in-progress`.
+   Replies on the review threads and re-review requests go on the PR either way.
    To re-request Copilot, run the same GraphQL mutation again: `gh pr edit
    --add-reviewer` silently does nothing for it. For a plan with no issue,
    done-condition 4 is met when the PR has its assignee and its review is
