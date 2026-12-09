@@ -269,7 +269,7 @@ risk.
   `unused_or_outdated/` are invisible, matching the Makefile's own
   `$(wildcard *-test.sh)`. Every listed script is required: one the
   worktree lacks is still planned, so its run fails the tier rather than
-  the tier quietly shrinking. The list is sixteen scripts:
+  the tier quietly shrinking. The list is seventeen scripts:
   `oidc-file-interplay-test.sh`, `fake-idp-smoke-test.sh`,
   `a2a-pubkey-test.sh` and `attr-query-test.sh` (#234 rewrote the first
   three onto Zodes under the same names); `zode-link-test.sh`
@@ -278,8 +278,8 @@ risk.
   `zode-login-test.sh` (zl-zipline#233); `zode-rejoin-test.sh`
   (zl-zipline#271); #234's ports of the deleted adapter-docked scripts,
   `zode-ping-test.sh`, `zode-oidc-test.sh` and `zode-policy-reauth-test.sh`;
-  `zode-relay-restart-test.sh` (zl-zipline#276); and `zode-nat-test.sh`
-  (zl-zipline#332).
+  `zode-relay-restart-test.sh` (zl-zipline#276); `zode-nat-test.sh`
+  (zl-zipline#332); and `zode-samenat-test.sh` (zl-zipline#343).
 - The netns tier selects its route **host → container → skip**
   (zipline#92/#93/#192). The host route wins whenever its own prerequisites
   — unprivileged user namespaces (the probe is `unshare -nr true`; on Ubuntu
@@ -740,11 +740,12 @@ no tests run" for `--test none`, "passed: build, unit" for a subset).
 
 ### 9.6 nftables NAT probe (zl-zipline#332)
 
-**`zode-nat-test.sh` needs NAT inside the user namespace, so the host route
-probes for it.** The script puts two Zodes behind `nft` NAT namespaces
-(ZBOLT, `docs/ZBOLT.md`). The probe, `Probes::nft_nat`, runs
-`unshare -nr nft '<ruleset>'` with what the script's rules use: a masquerade
-with `fully-random` and a `ct state` match. It is asked only when
+**`zode-nat-test.sh` and `zode-samenat-test.sh` need NAT inside the user
+namespace, so the host route probes for it.** The scripts put two Zodes
+behind `nft` NAT namespaces (ZBOLT, `docs/ZBOLT.md`). The probe,
+`Probes::nft_nat`, runs `unshare -nr nft '<ruleset>'` with what the scripts'
+rules use: a masquerade with `fully-random` and a `ct state` match
+(`zode-samenat-test.sh`'s forward drop needs nothing more). It is asked only when
 `unshare -nr true` passed, and a failure is reported only then, since without
 user namespaces it could not run and that gap is already named. A failure is
 one more host-route gap (`MISSING_NFT_NAT`), worded with the remedy:

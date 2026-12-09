@@ -356,9 +356,9 @@ jobs:
         sudo systemctl disable valkey-server
 
     - name: Load the NAT modules
-      # zode-nat-test.sh's NATs need these inside `unshare -nr`, where the
-      # kernel may refuse to load a module on demand; loading them here
-      # makes the job independent of that. Harmless for the other scripts.
+      # The NATs of zode-nat-test.sh and zode-samenat-test.sh need these
+      # inside `unshare -nr`, where the kernel may refuse to load a module
+      # on demand; loading them here makes the job independent of that. Harmless for the other scripts.
       run: sudo modprobe -a nf_nat nf_conntrack nft_chain_nat nft_masq nft_ct
 
     - name: Allow unprivileged user namespaces
