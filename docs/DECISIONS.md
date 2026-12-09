@@ -81,6 +81,11 @@ run the issue flow. A pickup tool refuses to run under a login other than the
 one it was configured for, so a misconfigured agent stops instead of picking
 issues for someone else.
 
+**`main` is the default branch; a multi-issue feature gets an integration
+branch** (operator, 2026-12-09). A complicated feature lands its issues on
+`feature/<topic>` and reaches `main` in one final merge, so `main` never holds
+half a feature. Simple work targets `main` directly.
+
 ### The checkpoint and approval
 
 **A plan comes before code, and only a later `/go` approves it.** A misread
@@ -94,6 +99,14 @@ written.
 were missed more than once, and a bare `/go` then approved defaults the
 operator never saw. The section is in ASD Simplified Technical English so it
 reads fast.
+
+**A planner agent re-plans; it is reached by a gate** (operator, 2026-12-09).
+When implementation is stuck because the plan is wrong, more effort from the
+implementer does not help, and the operator should not have to re-plan. A
+gate opened for the planner routes the problem to an agent with context on
+the whole feature. Either the implementing or the coordinating agent may open
+it. The planner's note, not the failed session, is what the next agent starts
+from, because that session's context still holds the approach that failed.
 
 ### Review, merge and done
 
@@ -127,12 +140,37 @@ done** (org-zpr/zl-zipline#95 postmortem). An end-to-end run found both #102
 regressions the night they merged. They were reported as optional follow-ups,
 and the operator found the breakage the next morning.
 
+**A review gate opens only when the PR is ready to merge** (operator,
+2026-12-09). The operator treats an open review gate as permission to merge
+now. A gate opened at PR creation, while review is still running, invites a
+merge of code that review has not finished with.
+
+**A plan completes only after its PRs merge** (operator, 2026-12-09).
+Accepting a review gate permits the merge; it is not the merge. So
+`pd plan review --completes-plan`, which completes the plan on acceptance, is
+not used, and `pd plan complete` runs once every PR shows `MERGED`.
+
+**At most three hosted review rounds per PR** (operator). Findings that
+survive three rounds point at the plan, not at effort: P1 findings go to the
+planner, lower ones to the operator as fix now or follow-up issue. An
+unbounded loop grows the agent's context and the PR's commit list without
+converging.
+
+**A PR under review is updated by merging its base in, not by rebase.** A
+rebase needs a force-push, which detaches review threads from the commits they
+were written on and hides what changed between rounds.
+
+**Run the netns tier locally rather than waiting on CI** (operator,
+2026-12-09). A local `zpr-dev build --test netns` answers faster than hosted
+CI. CI still runs every netns script, and green CI is still required.
+
 ### Documents
 
 **Plans are temporary; specs keep the decisions.** A plan's line references
 and "code as it is today" snapshots go stale once the work ships, and an agent
 that reads a stale plan pays for wrong context. So a plan lives in
-`docs/plans/` only while in flight (pd plans never get a file). When it closes,
+`docs/plans/` only while in flight. A plan document is optional, for
+complicated multi-issue features; simple features are planned only in pd. When it closes,
 its lasting decisions move into the spec's `## Design decisions` and the file
 is deleted; git history keeps the text.
 
