@@ -20,7 +20,9 @@ It exercises:
 * who may open the control pipe (section 4, zipline#154);
 * graceful Ctrl-C shutdown that leaves no Wintun adapter behind;
 * a direct Zode link to a Linux Zode, both behind NATs, opened by the
-  Windows Zode's ZBOLT punches (section 6, zl-zipline#329).
+  Windows Zode's ZBOLT punches (section 6, zl-zipline#329);
+* a direct Zode link to a Linux Zode on the same site network, behind one
+  site firewall, over their LAN addresses (section 7, zl-zipline#338).
 
 Two machines:
 
@@ -651,15 +653,148 @@ added). On the Linux Zode: stop `ph` with
 SIGINT (`sudo kill -INT <pid>`), `sudo ip link del zpr-zb`, and delete the
 copied keys.
 
+## 7. Direct link between two Zodes behind one site firewall (ZBOLT v1.1, zl-zipline#338)
+
+The real-firewall check of ZBOLT v1.1's LAN candidates (`docs/ZBOLT.md`,
+"LAN candidates"): the Windows Zode and a Linux Zode on one site network,
+behind a site firewall that does not hairpin, join a relay off site. The
+relay observes both at the site's public address, so the visa service's
+same-public-IP gate hands each the other's LAN candidate and a pair key;
+both probe, both answer, and the owner dials the LAN address it verified.
+`zode-samenat-test.sh` runs the same topology with a Linux NAT router in
+network namespaces; this section is its counterpart through a firewall the
+test does not control.
+
+Roles as section 6: the Linux Zode `zb` (`fd5a:5052::3`) owns the link and
+dials; the Windows Zode `zc` (`fd5a:5052::4`) is the non-owner. Both report
+a candidate, both probe and both answer, so the Windows side exercises
+candidate discovery and the probe and reply egress.
+
+Three machines:
+
+* **The relay host**: as section 6, off site, with a public IPv4 address
+  and UDP 5000 open inbound to the site's public address only. Dedicated
+  to the run and torn down after it.
+* **The Linux Zode** (`zb`), on the site network behind the site firewall.
+* **The Windows VM** (`zc`), **bridged** onto the site network, not on
+  libvirt NAT: behind libvirt's NAT, zc's candidate would be an address zb
+  cannot reach, a different case.
+
+Both Zodes leave the site through the same site firewall and the same
+public address (a firewall that spreads outbound traffic over a pool of
+public addresses does not meet the visa service's gate). Put them on two
+routed subnets or VLANs of the site if it has them, else on one flat
+subnet; the Findings say which. No port forward, DMZ or inbound rule on
+the site firewall for either Zode. Each Zode's host firewall allows `ph`
+on UDP 5000 from the site network: a probe from the other Zode arrives
+unsolicited.
+
+```
+  Windows VM (zc, non-owner)                 Linux Zode (zb, owner)
+  fd5a:5052::4, <zc-lan>:5000                 fd5a:5052::3, <zb-lan>:5000
+         │      ◀── probes, replies, dial ──▶          │
+         └────────────── site firewall ────────────────┘
+                     <site-public> (no hairpin)
+                              │
+               relay host, <relay-ip>:5000
+               relay Zode, valkey, vs
+```
+
+### 7a. Relay host
+
+Binaries and relay as section 6a: one `zpr-dev build` set at the commit
+under test on the relay host and the Linux Zode, `ph.exe` and `ph-cli.exe`
+built on the VM at the same commit, the policy `zodes-nat.zplc` rewritten
+for `<relay-ip>`, both Zodes' identities, and `relay_in`. The visa service
+must be v1.1 from the same set: it goes first (`docs/ZBOLT.md`, "Design
+decisions"), and a Zode keeps no fallback for one that refuses its
+`lan_addr`. Restrict the relay's UDP 5000 to `<site-public>`.
+
+### 7b. Hairpin check, before the run
+
+Show that the site firewall does not hairpin before relying on it. Start
+zb as section 6b (with the host firewall rule of 7c), and leave zc's `ph`
+stopped. In `relay.log`, take zb's mapped port from the line `requesting
+bootstrap visas for "zb" observed at <site-public>:<port>`. On zb's
+machine, capture what arrives on its LAN interface for UDP 5000 from
+anywhere but the relay (inbound only: zb's own datagrams to the relay
+match the port too):
+
+```sh
+sudo tcpdump -Q in -ni <zb-lan-if> 'udp dst port 5000 and not src host <relay-ip>'
+```
+
+From zc's machine, send one datagram to that public address and port:
+
+```powershell
+$u = New-Object System.Net.Sockets.UdpClient
+$u.Send([byte[]](0x5a, 0x50, 0x52), 3, "<site-public>", <port>); $u.Close()
+```
+
+Nothing arriving at zb means the firewall does not hairpin. Record that,
+and the firewall's NAT loopback (hairpin) setting if it is visible. A
+hairpinning firewall does not void the run (the owner dials the verified
+LAN candidate first), but the Findings must say so. Stop zb with SIGINT
+before 7c: zc starts first.
+
+### 7c. Zodes
+
+Start zc first, as section 6c (zc's identity, its VSS and ping rules), and
+add its UDP rule up front rather than as a fallback: zb's probes and dial
+arrive at zc unsolicited.
+
+```powershell
+New-NetFirewallRule -DisplayName zpr-zode-udp -Direction Inbound `
+  -Protocol UDP -LocalPort 5000 -Program "$PWD\ph.exe" -Action Allow
+```
+
+Then start zb as section 6b. If its host firewall drops inbound by
+default, also allow UDP 5000 from the site network, for zc's probes:
+`sudo nft insert rule inet filter input udp dport 5000 ip saddr
+<site-subnet> accept` (or the equivalent for the firewall in use; record
+which).
+
+Expect in `vs.log`, for each Zode, `node fd5a:5052::3 LAN candidate
+<zb-lan>:5000 accepted for this session` (and the same for zc at
+`fd5a:5052::4`), and no `no LAN candidate` line. In zb's log, `LAN candidate <zc-lan>:5000 of Zode "zc" verified`.
+
+### 7d. Evidence
+
+On zb, run `ph-cli` as `sudo <dist>/ph-cli -p zb.sock` from the directory
+zb was started in.
+
+| Check | How | Pass |
+|---|---|---|
+| both observed at one public IP | `relay.log` `observed at` lines | the same `<site-public>` for zb and zc |
+| candidates accepted | `vs.log` | each Zode's `lan_addr` accepted (`LAN candidate ... accepted for this session`), none refused |
+| link up over the LAN | `ph-cli link show` on zb and zc | zb's row for zc: `topology us up`, address `<zc-lan>:5000`; zc's row for zb: `topology peer up`, address `<zb-lan>:5000` |
+| probing | `ph-cli counters` on both | `ZBOLT Probes Sent` > 0 on both; `ZBOLT Probe Replies Sent` > 0 on zc; `ZBOLT LAN Candidates Verified` > 0 on zb; `ZBOLT Probes Dropped (Budget)` 0 on both; `ZBOLT Probes Sent` unchanged when read again 30 s later |
+| ping, direct | section 6d's warm-up, then on zb `ping -6 -c 5 fd5a:5052::4` | 5/5 |
+| bulk transfer, direct | `relay_in` around section 6d's 2000 x 1000 B ping | at least 1900 answered; the relay's count rose by less than 200 |
+
+A failure is recorded as faithfully as a pass, with where it stopped: no
+candidate (`vs.log`, the Zode's log), no `lanPeer` in the topology (the
+gate was not met: the Zodes were observed at different public addresses),
+probes sent but none received (the site firewall drops between the
+subnets, or a host firewall drops them), replies received but not
+verified, or the LAN dial failed. Keep both Zodes' logs and `vs.log`
+private; publish only sanitized excerpts ("Recording the result").
+
+### 7e. Teardown
+
+Section 6e, plus removing zb's UDP 5000 host firewall rule if 7c added
+one. Tear down the relay host.
+
 ## Recording the result
 
 Paste the transcript (Zode startup lines, `ph-cli` output, ping output,
 shutdown and the post-exit `Get-NetAdapter`) on the PR or issue the run
-verifies, and fill in **Findings** below in the same PR. Section 6's
-output carries the test sites' addresses, and a failed run's logs may
-also carry host names and local paths: sanitize the whole excerpt before
-publishing, with role placeholders (`<natA-public>`, `<relay-ip>`, "the
-relay host"), and keep the raw logs private. For section 4,
+verifies, and fill in **Findings** below in the same PR. The output of
+sections 6 and 7 carries the test sites' addresses, and a failed run's logs
+may also carry host names and local paths: sanitize the whole excerpt
+before publishing, with role placeholders (`<natA-public>`, `<relay-ip>`,
+`<site-public>`, `<zb-lan>`, `<zc-lan>`, "the relay host", "the site
+firewall"), and keep the raw logs private. For section 4,
 paste the ticked checklist with each check's `ph-cli` output and the `ph`
 startup line for the group.
 
@@ -670,6 +805,51 @@ service runs beside the relay).
 ## Findings
 
 *(keep one dated subsection per run)*
+
+### 2026-12-09 — Direct link between two Zodes behind one emulated site NAT (section 7, zl-zipline#344)
+
+* Build: `78d6271a` (`feature/zbolt-v1.1` tip, the commit whose netns tier
+  passed 17/17, `zode-samenat-test.sh` included). The relay VM and the
+  Linux Zode ran task 1's `zpr-dev build` set (`ph 0.8.0
+  (v0.3.0-10-g78d6271a)`); `ph.exe` and `ph-cli.exe` were built on the
+  Windows VM from a source archive of the same commit, so they report
+  `0.8.0 (unknown)`. The relay, valkey and the visa service ran as
+  section 7a, natively on the relay VM rather than in the container.
+* OS: the Linux Zode and the relay VM Ubuntu 26.04.1 LTS; the Windows VM
+  Windows 11, build 10.0.26300.
+* **Shape: an emulated site, not a real site firewall or Internet path.**
+  All three were VMs on one libvirt host. The site was libvirt's NAT
+  network: the Linux Zode (zb) and the Windows VM (zc) on **one flat
+  subnet**, masqueraded by the host's Linux NAT (`MASQUERADE`) to the
+  host's address on a second, routed libvirt network, where the relay VM
+  sat (`<site-public>`, from the relay's side). No port forward or inbound
+  rule. zb's host firewall was empty, so it needed no rule; zc got
+  section 7c's three rules. The real site-firewall run over the Internet is
+  the operator's, after `feature/zbolt-v1.1` merges to `main`.
+* Hairpin check (7b): two datagrams from zc to zb's mapping at
+  `<site-public>:5000`; the capture on zb's LAN interface saw nothing. The
+  host's NAT has no DNAT for the mapping, so it does not hairpin.
+
+| Check | Result | Evidence |
+|---|---|---|
+| both observed at one public IP | PASS | relay log: zb `observed at <site-public>:5000`, zc `observed at <site-public>:<port>` (the NAT kept zb's port 5000 and gave zc another) |
+| candidates accepted | PASS | `vs.log`: `node fd5a:5052::3 LAN candidate <zb-lan>:5000 accepted for this session` and the same for `fd5a:5052::4` at `<zc-lan>:5000`; no refusal |
+| link up over the LAN | PASS | zb: `zc topology us up`, address `<zc-lan>:5000`; zc: `zb topology peer up`, address `<zb-lan>:5000`; `vs.log` `link zb-zc ... is now up` 5 s after zb joined |
+| probing | PASS | zb: `Probes Sent` 1, `Probe Replies Received` 1, `LAN Candidates Verified` 1, `Probes Received` 3, `Probes Dropped (Bad Tag)` 3. zc: `Probes Sent` 3, `Probes Received` 1, `Probe Replies Sent` 1. `Probes Dropped (Budget)` 0 on both; `Probes Sent` unchanged 30 s later on both |
+| ping, direct | PASS | 5/5 after the warm-up |
+| bulk transfer, direct | PASS | 2000/2000 answered; the relay's count rose by 25 |
+
+zc took the topology about 4 s before zb did, so its three probes reached
+zb before zb held the pair key and were dropped as `Bad Tag`; zb's own
+run, started when its topology arrived, verified zc's reply at once, and
+zb dialed `<zc-lan>:5000`. That is the ordering the netns test found (the
+owner's run is what brings the link up when the non-owner probes first).
+zc also sent 7 punches to zb's relay-observed address, as v1's non-owner
+does; the NAT does not hairpin, so none arrived (`Punches Received` 0 on
+zb). On shutdown, `ph.exe` started over SSH did not take a console Ctrl-C
+or Ctrl-Break sent from another session, so it was stopped hard and its
+Wintun adapter removed with `pnputil /remove-device`; section 5's Ctrl-C
+from an interactive console is unaffected.
 
 ### 2026-12-08 — Direct link through two real NATs, both address-dependent (section 6, zl-zipline#333)
 
