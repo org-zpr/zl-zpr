@@ -193,7 +193,8 @@ fn dial_target(record: &LinkRecord, lan: Option<&LanPath>) -> Option<SocketAddr>
 /// and the non-owner's late probe tells it the path may now answer. A run
 /// still in progress (in its reply wait, say) does not hold the check
 /// back: the new run replaces it (planner g366), since its probes will be
-/// answered and the old run's may never be.
+/// answered and the old run's may never be. [probe_received] keeps a run
+/// that a reply has already verified.
 fn triggered_check(record: &LinkRecord, lan: &LanPath, src: SocketAddr) -> bool {
     let Some(window) = window_of(record) else {
         return false;
@@ -1060,6 +1061,13 @@ fn probe_if_triggered(asm: &Arc<Assembly>, config: &Config, peer_cn: &str, trigg
 /// stop verifying. Must be called on the node's `LocalSet`.
 fn start_probing(asm: &Arc<Assembly>, peer_cn: &str, key: PairKey, dst: SocketAddr) {
     let run = asm.probes.runs.start(peer_cn, key, dst);
+    spawn_probe_task(asm, peer_cn, run, dst);
+}
+
+/// Run `run` toward `dst` for the link to `peer_cn` in its own task
+/// ([probe_task]), replacing the CN's earlier task. Must be called on the
+/// node's `LocalSet`.
+fn spawn_probe_task(asm: &Arc<Assembly>, peer_cn: &str, run: ProbeRun, dst: SocketAddr) {
     let task = probe_task(asm.clone(), peer_cn.to_owned(), run, dst);
     asm.zode_links.probe_tasks.start(peer_cn, task);
 }
@@ -1115,19 +1123,30 @@ async fn probe_task(asm: Arc<Assembly>, peer_cn: String, mut run: ProbeRun, dst:
 /// A2: this Zode answered an authenticated probe for the link to `peer_cn`
 /// from `src` ([crate::zbolt::IncomingProbe]). If the triggered check holds
 /// ([triggered_check]), the owner starts one more probe run toward its LAN
-/// candidate (which `src` is), replacing any run in progress, at most once
-/// per window and metered like every probe (H1). An
+/// candidate (which `src` is), replacing any run in progress that no reply
+/// has verified, at most once per window and metered like every probe
+/// (H1). An
 /// authenticated packet starts only probes, never a dial: a verification
 /// dials at once if the first dial is still held, and otherwise picks the
 /// next rule 6 redial's target (L5).
 pub fn probe_received(asm: &Arc<Assembly>, peer_cn: &str, src: SocketAddr) {
-    match asm.zode_links.claim_triggered_check(peer_cn, src) {
-        Some((key, lan_peer)) => {
+    let Some((key, lan_peer)) = asm.zode_links.claim_triggered_check(peer_cn, src) else {
+        debug!(target: LINK_STATE, "probe from {src} for Zode {peer_cn:?}: no triggered check");
+        return;
+    };
+    // A run in progress is replaced, unless the fastpath has already
+    // verified a reply to it that its task has yet to publish.
+    match asm
+        .probes
+        .runs
+        .start_unless_verified(peer_cn, key, lan_peer)
+    {
+        Some(run) => {
             info!(target: LINK_STATE, "probe from {src} for Zode {peer_cn:?}: probing its LAN candidate once more");
-            start_probing(asm, peer_cn, key, lan_peer);
+            spawn_probe_task(asm, peer_cn, run, lan_peer);
         }
         None => {
-            debug!(target: LINK_STATE, "probe from {src} for Zode {peer_cn:?}: no triggered check");
+            debug!(target: LINK_STATE, "probe from {src} for Zode {peer_cn:?}: the run in progress has verified");
         }
     }
 }
@@ -3213,6 +3232,29 @@ pub(crate) mod tests {
                 let redial = record_of(&a, "b").link_id.unwrap();
                 assert_ne!(redial, public);
                 assert_eq!(a.peer_table.get(redial).unwrap().substrate_addr, lan_b);
+            })
+            .await
+    }
+
+    /// A2 (L3a, L4): a peer probe that arrives after the fastpath verified
+    /// a reply to the owner's run, but before the run's task published the
+    /// verification, does not replace that run: the verification is kept
+    /// and the owner dials the LAN candidate at once.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_peer_probe_keeps_a_verified_run_it_would_replace() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, mut egress, b, _eb, lan_a, lan_b) = lan_pair(7457, 1);
+                settle().await;
+                let (_, probe) = probes_sent(&a, &mut egress).remove(0);
+                let reply = answer(&b, probe, lan_a).expect("b answers");
+                let counters = crate::counters::FastpathCounters::default();
+                // Verified by the fastpath; the run's task has not run yet.
+                deliver(&a, reply, lan_b, &counters);
+                probe_received(&a, "b", lan_b);
+                settle().await;
+                assert_eq!(verified(&counters), 1);
+                assert_eq!(connection_addrs(&a), vec![lan_b], "dialed at once");
             })
             .await
     }

@@ -344,6 +344,35 @@ impl ProbeRuns {
     /// replacing any run for that CN: the old run's nonces stop verifying
     /// and its [ProbeRun::verified] resolves `false`.
     pub fn start(&self, peer_cn: &str, key: PairKey, lan_peer: SocketAddr) -> ProbeRun {
+        self.start_locked(&mut lock(&self.runs), peer_cn, key, lan_peer)
+    }
+
+    /// As [Self::start], unless a reply has already verified the run for
+    /// `peer_cn`: then that run is kept, so its task still publishes the
+    /// verification, and `None` is returned. The A2 triggered run starts
+    /// this way. The check and the start hold the registry lock, which
+    /// [Self::verify_reply] takes too, so no verification falls between.
+    pub fn start_unless_verified(
+        &self,
+        peer_cn: &str,
+        key: PairKey,
+        lan_peer: SocketAddr,
+    ) -> Option<ProbeRun> {
+        let mut runs = lock(&self.runs);
+        let verified = runs
+            .values()
+            .any(|run| run.peer_cn == peer_cn && *run.verified.borrow());
+        (!verified).then(|| self.start_locked(&mut runs, peer_cn, key, lan_peer))
+    }
+
+    /// [Self::start], with the registry already locked as `runs`.
+    fn start_locked(
+        &self,
+        runs: &mut RunMap,
+        peer_cn: &str,
+        key: PairKey,
+        lan_peer: SocketAddr,
+    ) -> ProbeRun {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let key_id = key.key_id;
         let (verified, verified_rx) = watch::channel(false);
@@ -355,7 +384,6 @@ impl ProbeRuns {
             pending: Vec::new(),
             verified,
         };
-        let mut runs = lock(&self.runs);
         // A replaced entry, under this CN or this key, drops here, and with
         // it its sender.
         runs.retain(|_, run| run.peer_cn != peer_cn);
@@ -978,6 +1006,32 @@ mod tests {
             Ok(())
         );
         assert!(new.is_verified());
+    }
+
+    /// A2's replacing start: a run that a reply has verified is kept (its
+    /// task has yet to publish the verification), and nothing new starts;
+    /// a run that has not verified is replaced, as by [ProbeRuns::start].
+    #[tokio::test]
+    async fn test_start_unless_verified_keeps_a_verified_run() {
+        let runs = ProbeRuns::default();
+        let (mut verified_run, probe) = started_run(&runs);
+        assert_eq!(
+            runs.verify_reply(&reply(&key(), &probe), lan_peer()),
+            Ok(())
+        );
+        assert!(
+            runs.start_unless_verified("peer-c", key(), lan_peer())
+                .is_none()
+        );
+        assert!(verified_run.verified().await, "still verified");
+        drop(verified_run);
+
+        let (mut old, _) = started_run(&runs);
+        let mut new = runs
+            .start_unless_verified("peer-c", key(), lan_peer())
+            .expect("replaced");
+        assert!(!old.verified().await);
+        assert!(new.next_probe().is_some());
     }
 
     /// Planner gate g362 (A3): starting a run for a CN under a new key

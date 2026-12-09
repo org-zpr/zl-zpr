@@ -368,9 +368,10 @@ mechanics (wire, tags, budget, answering, runs and verification) are
     run can end before anyone answers. When the owner answers an
     authenticated Probe (`Probes::incoming`) whose source is exactly its
     `lanPeer`, in its link-up window, with nothing verified in that window,
-    it starts one more run, replacing any run in progress, at most once per
-    window (`triggered_check`, `probe_received`, as in ICE, RFC 8445
-    section 7.3.1.4). It does not wait for a run in progress to end
+    it starts one more run, replacing any run in progress that no reply has
+    verified yet, at most once per window (`triggered_check`,
+    `probe_received`, `ProbeRuns::start_unless_verified`, as in ICE, RFC
+    8445 section 7.3.1.4). It does not wait for a run in progress to end
     (planner g366): the peer's probe shows that the peer now holds the pair
     key, so fresh probes will be answered, while the old run's may all have
     gone out before that. An authenticated packet starts only metered
