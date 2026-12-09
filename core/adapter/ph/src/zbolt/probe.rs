@@ -1,6 +1,6 @@
 //! ZBOLT probe authentication (docs/ZBOLT.md, "Wire format" and
 //! "Receiving"): pair keys, key ids, tags and nonces, the answering
-//! windows with their replay caches (rule L3 of the ZBOLT v1.1 plan), and
+//! windows with their replay caches (rule L3 in docs/ZBOLT.md, "LAN candidates"), and
 //! the probe runs whose replies this Zode verifies (the mechanics of L4).
 //!
 //! A Probe proves its sender holds the pair key the visa service gave both

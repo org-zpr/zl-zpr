@@ -14,13 +14,11 @@ egress, or the ZPI that ZBOLT reserves. Read it with
 13b), [ZDP.md](ZDP.md) ("Packet format", "Security") and
 [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
-**Status.** ZBOLT v1 is built (umbrella org-zpr/zl-zipline#329). Its
-master plan is retired; its decisions are in "Design decisions" below and
-the work it left open is under "Deferred". See "Implementation status" for
-what runs today. ZBOLT v1.1 (direct links between Zodes behind the same
-NAT, umbrella org-zpr/zl-zipline#338) is in progress: its probe protocol
-and link-layer rules are described below ("LAN candidates"); its netns test
-and closure are still to come.
+**Status.** ZBOLT v1 (umbrella org-zpr/zl-zipline#329) and ZBOLT v1.1
+(direct links between Zodes behind the same NAT, "LAN candidates", umbrella
+org-zpr/zl-zipline#338) are built. Both master plans are retired; their
+decisions are in "Design decisions" below and the work they left open is
+under "Deferred". See "Implementation status" for what runs today.
 
 ---
 
@@ -291,8 +289,8 @@ behind their own NAT; the relay observed them at `B:pb` and `C:pc`.
 ## LAN candidates
 
 ZBOLT v1.1 (umbrella
-[org-zpr/zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338),
-master plan `docs/plans/2026-12-08-zbolt-v1.1.md` while it is in flight)
+[org-zpr/zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338);
+the rationale is in "Design decisions")
 brings up the direct link between two Zodes behind the same NAT, whether or
 not the NAT hairpins, over their private addresses. The relay sees both at
 the NAT's public address, so only the Zodes can say where they are on the
@@ -469,10 +467,13 @@ Fastpath counters (`counters.rs`), summed over the fastpath workers:
 
 ## Design decisions
 
-The master plan these decisions come from is retired; its text is
+The master plans these decisions come from are retired. v1's text is
 `git show 0672e02b:docs/plans/2026-12-07-zbolt.md`, umbrella
-[org-zpr/zl-zipline#329](https://github.com/org-zpr/zl-zipline/issues/329).
-Still-open items are under "Deferred" at the end of this section.
+[org-zpr/zl-zipline#329](https://github.com/org-zpr/zl-zipline/issues/329);
+v1.1's is `git show 1774d1d7:docs/plans/2026-12-08-zbolt-v1.1.md`, umbrella
+[org-zpr/zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338).
+v1's entries come first, then v1.1's, from "Same-site direct links are in
+scope". Still-open items are under "Deferred" at the end of this section.
 
 **The non-owner punches; nothing else changes** (approach A, operator,
 2026-12-07). The relay already observes each joiner's public address and the
@@ -496,7 +497,8 @@ fallback (rule 14).
 demux is one byte at the top of substrate ingress and ZBOLT packets never
 touch ZDP state. ZDP pays two small rules: it never assigns the value, and
 its handshake refuses a peer that asks to be sent it. Later ZBOLT messages
-(same-LAN discovery, NAT-type probing) have room without touching ZDP.
+(same-LAN discovery, NAT-type probing) have room without touching ZDP; v1.1's
+`Probe` and `ProbeReply` used that room.
 [zl-zipline#330](https://github.com/org-zpr/zl-zipline/issues/330)
 
 **`ZPI_ZBOLT = 0x5A`, `Punch = 0x80`, two bytes and no body.** `0x5A` has
@@ -535,7 +537,10 @@ family. The macOS IPv4-mapped bind gap is its own issue,
 Zodes behind one NAT are both observed at its public address. The link
 comes up if the NAT hairpins and otherwise fails into the relay after 10 s,
 during which traffic already uses the relay. Filtering such pairs out
-would deny the hairpin case for no gain.
+would deny the hairpin case for no gain. *Superseded in part by v1.1:* the
+pair still gets its proposal, but the visa service now adds the LAN fields
+under the same-public-IP gate, and the pair links over its LAN addresses
+when a probe verifies (below).
 [zl-zipline#329](https://github.com/org-zpr/zl-zipline/issues/329)
 
 **The NAT test is part of the netns tier** (operator, 2026-12-07).
@@ -578,6 +583,167 @@ the open run passes, the direct-link pass rests on the netns test.
 captured, because the capture facility assumes ZDP, and `ph-cli link show`
 has no per-link punching state; the counters are the view.
 [zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
+
+**Same-site direct links are in scope, and the site network is not
+assumed flat** (operator, 2026-12-08). Several Zodes on one site's private
+network, behind one firewall with the relay in the cloud, is a common
+deployment, and many site firewalls do not hairpin, so in v1 such a pair's
+traffic left the site and came back through the relay. The Zodes may sit on
+routed subnets or VLANs, so one-subnet discovery is not enough. Approach A,
+**LAN candidates through the visa service under a same-public-IP gate**, was
+chosen: the gate, the change limit (H5) and an audit trail of every reported
+address live in the one place the operator controls. Rejected: B, the Zodes
+swapping LAN addresses end to end over the relayed path, because the visa
+service could neither gate, limit nor record it, and it would add a control
+protocol inside ZPR traffic that policy must allow; C, multicast on the LAN
+plus A for routed sites, because it covers one subnet only and A covers flat
+subnets too. Policy addresses remain the tool for servers; they are useless
+for DHCP hosts.
+[zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
+
+**A narrow exception to #264, and its residual risk** (operator,
+2026-12-08). Since #264 a Zode never names its own substrate address. v1.1
+lets a Zode send metered ZBOLT probes, and the owner a dial after an
+authenticated reply, to a private address its peer reported for itself,
+handed out only under the same-public-IP gate (SECURITY_MODEL.md, "One
+exception: a LAN candidate"; ZODE_LINKS.md, "No Zode sends where it
+shouldn't"). Accepted, on condition that probing is benign and bounded: a
+compromised Zode that shares a peer's public IP (carrier-grade NAT, or one
+exit NAT shared by several sites) can make that peer send a bounded number of
+fixed-format probes to one private address the peer can reach. Within one
+real site it gains nothing, since it could send there itself.
+[zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
+
+**Probing is bounded and benign: a security requirement, not tuning**
+(operator, 2026-12-08). The hosts Zodes run on may run other software,
+autonomous agents included, that wants to communicate in ways policy does
+not allow; ZBOLT must never give it a channel and must never become a
+traffic generator. H1-H5 ("LAN candidates" above, and SECURITY_MODEL.md)
+are that requirement; H1 (every probe and reply metered at one point by
+compiled-in budgets) and H3 (no amplification, no handshake to an unproven
+address) carry it, and H4 and H5 narrow it further. The probe budget test is
+a property test shown to fail with either limit removed.
+[zl-zipline#341](https://github.com/org-zpr/zl-zipline/issues/341)
+
+**The visa service is deployed first, and the Zode keeps no fallback**
+(operator, 2026-12-08). A v1 visa service refuses the `lan_addr` param, so a
+v1.1 Zode that has a candidate to report cannot join it (one with no
+private candidate sends no `lan_addr` and joins, which proves nothing about
+the visa service's version). The visa-service change shipped to `main` on its
+own, ahead of the Zode work, and a v1.1 Zode does not retry without
+`lan_addr` on a `paramError`: no compatibility path is kept. A v1.1 visa
+service with v1 Zodes behaves as v1.
+[zl-zipline#340](https://github.com/org-zpr/zl-zipline/issues/340)
+
+**The candidate: one per Zode, private, never a claim** (coordinator
+calls). A Zode reports at most one candidate, the address of the interface
+its OS uses to reach the relay, through the same route lookup every dial
+uses, never from config. Only private ranges count; `100.64.0.0/10` is
+excluded, because carrier NATs and overlay VPNs use it, and so are ZPR space
+and the macOS TUN placeholder. It is kept out of claims and attributes so
+policy can never key on an unverified address. A refused `lan_addr` is
+ignored and logged, and the session opens without a candidate rather than
+failing.
+[zl-zipline#340](https://github.com/org-zpr/zl-zipline/issues/340)
+[zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)
+
+**The pair key and the change history** (coordinator calls). `TopologyMgr`
+holds one key per pair, from OpenSSL's CSPRNG, minted lazily when a topology
+first needs it, so both ends get the same key. A session start of either
+end rotates it before any topology is built for that session, so once
+each peer has applied the topology that carries the new key, a Zode that
+left holds no key a current peer still answers to (until then a peer may
+still hold the old one: delivery is best effort); rotating at the VSS
+worker's first sync instead would split the keys, because that sync sends
+the node its topology before the peers are re-proposed. Keys are also
+dropped when a session ends and when a topology build no longer gives the
+pair the LAN fields, and a fresh one is minted when the pair qualifies again
+(VISA_SERVICE.md, "LAN candidates and pair keys"). A key mismatch fails closed into v1
+behaviour. The change history behind H5 is kept across disconnects, so a
+rejoin loop cannot sweep a peer's network, and has no timer: the next
+session start after the interval reports the candidate again.
+[zl-zipline#340](https://github.com/org-zpr/zl-zipline/issues/340)
+
+**Probe mechanics** (coordinator calls). Both ends probe: the owner to find
+a path to dial, the non-owner to open stateful firewalls between the
+subnets in its direction. Answering has a window of its own, because the
+owner's `LinkRecord` window exists only on the owner, and it is reopened on
+every `setTopology` that keeps a keyed link non-up (A1), so a late
+non-owner or a re-proposal after `down` still answers. Runs are not
+restarted by every `setTopology`, since every peer's session start re-pushes
+topology and restarting on each would spend the per-destination budget on a
+busy site. Probes and replies share both budgets at the one chokepoint, and
+a datagram consumes from neither unless both allow it; because the kernel's
+`SO_REUSEPORT` steering sends a reply to any fastpath worker, the budgets,
+runs and replay caches are shared through `Assembly`, not per worker. The
+wire is a fixed 42-byte layout, tags keyed BLAKE3 over derived per-label
+keys, truncated to 16 bytes, with a 64-nonce replay cache per window. A link
+already up through a hairpin is left there.
+[zl-zipline#341](https://github.com/org-zpr/zl-zipline/issues/341)
+[zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)
+
+**The triggered run replaces a run in progress** (planner g366). The
+owner may learn a link before the non-owner, so its first run can end
+before anyone holds the key to answer. An authenticated probe from exactly
+the owner's `lanPeer` shows the peer now holds the key, so it starts one more
+run at once, at most once per window, replacing a run no reply has verified
+yet rather than waiting for it to end (A2). This was the same-NAT ordering
+that `zode-samenat-test.sh` found. The check and the replace happen under
+the run set's reply lock (`ProbeRuns::start_unless_verified`), so a reply
+that verifies the old run while the new one starts is not lost.
+[zl-zipline#343](https://github.com/org-zpr/zl-zipline/issues/343)
+
+**Two known limits, accepted** (planner g366). A verified LAN candidate
+whose ZDP handshake then fails keeps the window's redials on the LAN
+address; rule 13a still reaches the relay. The non-owner does not re-probe
+on an unchanged re-proposal; A1's reopened answering window and the owner's
+run cover that case.
+[zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)
+
+**The constants** (coordinator calls; see "Sending" and "LAN candidates"
+for where each applies). `PROBES_PER_RUN` 3: one loss on a LAN is rare, three
+covers it. `PROBE_INTERVAL` 500 ms: all three inside `LAN_PROBE_GRACE` plus
+one redial. `LAN_PROBE_GRACE` 1 s: a LAN round trip is milliseconds, and a
+second costs little against the 10 s window. `PROBE_BUDGET_RATE` /
+`_BURST` 20/s, burst 120: a policy install that proposes 20 same-site peers
+at once fits in the burst (3 probes and up to 3 replies each), and sustained
+output is at most about 7 kbit/s. `PROBE_DEST_MAX` / `PROBE_DEST_WINDOW` 24
+per 60 s: four exchanges to one address a minute, covering rule 13 retries.
+`LAN_CANDIDATE_MIN_CHANGE` 60 s: a Zode that reports a new candidate within
+a minute of its last has none for that session, and gets it at its next
+session start after the minute (a laptop normally changes networks far less
+often); a rejoin loop reaches one new target per minute per Zode.
+[zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
+
+**The same-NAT netns test runs separate legs from a clean start**
+(`zode-samenat-test.sh`). Routed, blocked (the negative control) and flat
+are separate runs, because a failed report's rule 13a mark survives until a
+session start and live conntrack entries would carry over. It reuses the
+`zodes-nat` policy, and its routed leg rejoins one Zode to check that an
+ordinary rejoin leaves neither end on a stale key. Accepted limits of the
+test, from review: its probe-count bound is loose (three per topology
+update naming the peer, not per run); the rejoin check proves that the two
+ends agree on a key after the rejoin, not that the key changed; and zc's
+counters are checked only after its restart.
+[zl-zipline#343](https://github.com/org-zpr/zl-zipline/issues/343)
+
+**Left out of v1.1.** More than one candidate per Zode (multi-homed hosts),
+IPv6 global and link-local candidates, multicast or broadcast discovery,
+moving a link already up onto a LAN path, and private paths between sites
+(a VPN or private WAN between two public IPs; policy addresses remain the
+tool there). Each is a decision, not deferred work.
+[zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
+
+**The same-site check ran on an emulated site** (operator, 2026-12-09).
+The master plan asked for a run behind a real site firewall before closure.
+The operator chose a local run instead: a Linux and a Windows Zode behind
+one emulated, non-hairpinning site NAT, which passed (see "Implementation
+status"), with the real site-firewall run over the Internet to follow on
+the operator's own deployment after v1.1 reaches `main`. In that run the
+non-owner learned the link first: its probes reached the owner before the
+owner held the key and were dropped as `Bad Tag`, and the owner's own first
+run brought the link up (the ordinary path; A2 covers the opposite order).
+[zl-zipline#344](https://github.com/org-zpr/zl-zipline/issues/344)
 
 ### Deferred
 
@@ -644,6 +810,15 @@ has no per-link punching state; the counters are the view.
   own run waited for a reply, which left an owner that learned the link
   first on the relay; the triggered run now replaces a run in progress
   (planner g366).
+- **Same-site check (org-zpr/zl-zipline#344, 2026-12-09):** a Linux and a
+  Windows Zode behind one emulated, non-hairpinning site NAT (libvirt's
+  Linux masquerade, one flat subnet, the relay on a routed network of the
+  same host) brought their direct link up over their LAN addresses, with
+  the owner's `ZBOLT LAN Candidates Verified` at 1 and bulk traffic off the
+  relay. Not a real site firewall or Internet path: that run is the
+  operator's, pending after `feature/zbolt-v1.1` merges to `main`. Findings
+  and the procedure: `core/integration-test/windows-zode-test.md`
+  (section 7).
 - ZBOLT datagrams are not captured by the packet-capture facility.
 - There is no per-link "punching" or "probing" state in `ph-cli link show`;
   the counters are the only view.

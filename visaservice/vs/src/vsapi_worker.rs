@@ -6885,7 +6885,7 @@ mod tests {
                 .await;
         }
 
-        /// The LAN candidate is never an actor claim (master plan anti-goals): after
+        /// The LAN candidate is never an actor claim (docs/VISA_SERVICE.md): after
         /// `open` with `lan_addr`, no attribute of the stored node actor carries the
         /// candidate's IP, and its `SUBSTRATE_ADDR` is unchanged.
         #[tokio::test]

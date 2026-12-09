@@ -10,7 +10,7 @@ pub const ZBOLT_KEY_LEN: usize = 32;
 /// service mints for one pair of Zodes and sends to both ends. The Zodes
 /// authenticate their ZBOLT probes with keys derived from it.
 ///
-/// It is a secret (hard requirement H2 in `docs/plans/2026-12-08-zbolt-v1.1.md`):
+/// It is a secret (hard requirement H2 in `docs/ZBOLT.md`, "LAN candidates"):
 /// never logged, never shown, never written to disk. So `Debug` prints
 /// `ZboltKey(..)` and nothing of the key, and there is no `Display` and no serde.
 #[derive(Clone, PartialEq, Eq)]

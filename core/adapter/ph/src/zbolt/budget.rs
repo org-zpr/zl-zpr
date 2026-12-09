@@ -1,5 +1,5 @@
-//! The probe budget (docs/ZBOLT.md, "Sending"; requirement H1 of the ZBOLT
-//! v1.1 plan): every Probe and ProbeReply a Zode sends counts against a
+//! The probe budget (docs/ZBOLT.md, "Sending"; hard requirement H1 in
+//! "LAN candidates"): every Probe and ProbeReply a Zode sends counts against a
 //! per-Zode token bucket and a per-destination limit, both compiled-in.
 //!
 //! [ProbeBudget::admit_at] is called from one place only, the ZBOLT egress

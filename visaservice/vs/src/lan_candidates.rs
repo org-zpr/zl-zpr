@@ -1,6 +1,6 @@
-//! LAN candidates of Zodes (ZBOLT v1.1, org-zpr/zl-zipline#340; master plan
-//! `docs/plans/2026-12-08-zbolt-v1.1.md`, "Design" section 2, hard requirements
-//! H4 and H5).
+//! LAN candidates of Zodes (ZBOLT v1.1, org-zpr/zl-zipline#340; `docs/ZBOLT.md`,
+//! "LAN candidates", hard requirements H4 and H5, and `docs/VISA_SERVICE.md`,
+//! "LAN candidates and pair keys").
 //!
 //! A Zode may report one LAN candidate, its own private address, as the
 //! `lan_addr` param of `connect` or `open`. The visa service passes it to a peer
