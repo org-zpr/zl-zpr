@@ -1,7 +1,7 @@
 ---
 name: zpr-project
 description: Use when working on ZPR in the org-zpr/zl-zpr monorepo — taking a task from a pd plan or a GitHub issue to merged PR. Also use on "work on the next issue" / "what is next", which takes ready pd work first, else picks the next unblocked issue from the tracker, and runs the pickup sequence.
-version: 3.2.0
+version: 3.3.0
 license: proprietary
 metadata:
   tags: [zpr, rust, capnp, networking, zero-trust]
@@ -38,8 +38,12 @@ The project board for tracker issues is the **org-owned project #6 "zl-zpr"**
 it is the **org-owned project #5 "zipline"** (https://github.com/orgs/org-zpr/projects/5).
 No other board tracks this work.
 
-`org-zpr/zl-zpr` has one long-lived branch, **`main`**: branches start from it
-and PRs target it. `zl-zpr-coredns` works the same way.
+**`main` is the default branch, not the only base.** A complicated,
+multi-issue feature gets an integration branch, `feature/<topic>`, cut from
+`main`: that feature's branches start from it, its PRs target it, and one final
+PR merges it into `main`. Other work starts from `main` and targets it. Where
+this skill says "the base", read whichever of the two the work targets (why:
+`docs/DECISIONS.md`). `zl-zpr-coredns` works the same way.
 
 This skill covers **process**: how a task gets from an issue to a merged PR, and
 the traps specific to this repository. It deliberately does *not* restate the
@@ -134,7 +138,7 @@ second target for `org-zpr/zl-zpr-coredns`.
 | pd | ZPR |
 |---|---|
 | plan | One feature. The body holds the scope, the interface contracts between components, the acceptance criteria, and the GitHub issue it comes from, if any. |
-| target | One repository. `name` is `zl-zpr` (or `coredns`); `repo` is `https://github.com/org-zpr/zl-zpr.git`; `branch` is `feature/<topic>`; `base` is `main`. |
+| target | One repository. `name` is `zl-zpr` (or `coredns`); `repo` is `https://github.com/org-zpr/zl-zpr.git`; `branch` is `feature/<topic>`; `base` is `main`, or the feature's integration branch when the plan is one issue of a multi-issue feature. |
 | task | Belongs to one target. Its branch is `<target-branch>--tN`, made from the target branch. `pd task context tN` prints it under `TARGET`. |
 | pointer | `pd pointer tN "<repo>:<task-branch> @ <sha>"`, after you push. |
 | review | One PR per target: target branch into its base (see "Finishing a target"). |
@@ -221,9 +225,31 @@ replaces the issue plan comment and the `/go` gate of the GitHub flow.
   plan onto the task with `pd note` before you write code. Start it with
   `## Notes for humans` in the format of "Plan comment format" below, but with no
   `OPEN QUESTIONS` block: pd has no `/go`, so a question goes in a gate.
-- Open a `questions` gate (see `pd skill`) only for a questionable decision, or
-  when the work must depart from the approved plan. Never infer assent: only an
-  answered gate decides.
+- Open a `questions` gate (see `pd skill`) only for a questionable decision
+  that is the operator's, or, as a planner gate (below), when the work must
+  depart from the approved plan. Never infer assent: only an answered gate
+  decides.
+
+**Planner gates.** The *planner* is an agent with more context on the whole
+feature (design, history, neighbouring work). It writes pd plans straight from
+issues, and it re-plans when implementation is stuck. You reach it with a gate
+opened `--for planner`; `pd skill` ("Gates for the planner") says how to write
+one. The operator is not involved, and you never answer a planner gate. The
+implementing agent or a coordinating agent may open it. Open one when the way
+forward needs a plan or design change, not more effort:
+
+- a task's premise does not match the code, or a needed decision is in neither
+  the plan nor the spec;
+- P0/P1 (or Copilot high) findings remain after the review-round limit
+  ("Responding to review comments"), or the same bug class returns two rounds
+  running and no single invariant within the task's scope fixes it;
+- the same task failed twice, with two different approaches.
+
+A call that is the operator's (scope, priority, fix now or file a follow-up)
+goes in an ordinary gate instead. When the planner resolves the gate, read its
+note (`pd gate show gN`, `pd task context tN`). The agent that continues starts
+from that note, the handoff note and the updated plan, not from the approach
+that failed. Why: `docs/DECISIONS.md`.
 
 **Finishing a target.** The agent that finishes the last task on a target does
 this, as soon as that target's tasks are done. It does not wait for the other
@@ -232,7 +258,8 @@ which has no review does it too.
 
 1. Check that no PR for the target branch exists yet
    (`gh pr list --repo org-zpr/<repo> --head <target-branch> --state all`). If one
-   does, record it with `pd plan review` and go to the review loop.
+   does, go to the review loop (step 6), and record its review gate per step 5
+   when it is ready.
 2. Run the full build gate on the target branch, plus "Gate escalation" (the
    netns tier) where it applies. See "Definition of done".
 3. Open the PR per "Git / PR conventions", target branch into the target's base.
@@ -263,9 +290,16 @@ which has no review does it too.
    (`gh pr edit --body`) and continue. Handle Copilot's comments like any other
    review ("Responding to review comments"). An unresolved Copilot thread still
    blocks done-condition 1. Copilot is not the merger and not a human approver.
-5. `pd plan review pN --pr <target-name>=<PR URL> --note-file F`. The note tells
+5. **Record the review gate only when the PR is ready to merge**: the last
+   review round had no P1 findings, CI is green on the head, and the
+   "Definition of done" conditions hold. Then run
+   `pd plan review pN --pr <target-name>=<PR URL> --note-file F`. The note tells
    the operator what to look at: decisions to confirm, deviations from the plan,
-   deferred items.
+   deferred items. Never pass `--completes-plan` (step 7). The operator treats
+   an open review gate as permission to merge now, so a gate opened while
+   review is still running invites a merge of unreviewed code (why:
+   `docs/DECISIONS.md`). If the operator answers "no", fix, then run the same
+   command again with the same link.
 6. The review loop and "Definition of done" apply to each PR. Review feedback
    that needs code is handled by size:
    - A fix you finish in one go goes straight onto the target branch, as in
@@ -282,7 +316,8 @@ which has no review does it too.
    done-condition 4 is met when the PR has its assignee and its review is
    recorded in `pd`; there is no board Status or issue comment.
 7. Keep polling every PR of the plan as the review loop says. When all of them
-   show `MERGED`, run `pd plan complete pN`. Never before.
+   show `MERGED`, run `pd plan complete pN`. Never before: an accepted review
+   gate permits the merge, it is not the merge.
 
 **A plan that comes from a GitHub issue.** The operator can start from an issue
 (`org-zpr/zl-zipline#N` or `org-zpr/zipline#N`) and have an agent brainstorm it
@@ -298,8 +333,12 @@ into a pd plan. Then:
   lists every PR of the plan, edited as each PR opens (see "Git / PR conventions"; a closing keyword
   cannot work across repositories). The operator closes the issue.
 
-**Where the plan text lives.** In the pd plan body, including the interface
-contracts between components. New work gets no `docs/plans/` file. A plan that makes
+**Where the plan text lives.** For a simple feature, only in the pd plan
+body, including the interface contracts between components. A complicated,
+multi-issue feature may also have a plan document in `docs/plans/`. It is
+optional and ephemeral: usually committed on the feature's integration branch for
+sharing, the source each issue's pd plan is written from, and retired ("Plan
+retirement" below) before the feature's final merge into `main`. A plan that makes
 design decisions worth keeping ends with a documentation task on the
 `zl-zpr` target. That task moves the lasting decisions into the spec's
 `## Design decisions` section, following "Plan retirement" below with two
@@ -353,7 +392,7 @@ Rules, all operator decisions (2026-10-07):
   `org-zpr/zpr-*` issues — never work for this agent. **Never touch an
   `org-zpr/zpr-*` repository**: no branches, no pushes, no PRs. Implementation for
   an org-zpr/zipline issue lands in `org-zpr/zl-zpr` under all the
-  same conventions (base `main`, CI gate, never merge). The plan comment,
+  same conventions (base branch, CI gate, never merge). The plan comment,
   `/go` polling and PR link comment go on the org-zpr/zipline issue itself.
 - **Tracker precedence:** every ready `org-zpr/zl-zipline` issue is picked before
   any org one. Among org candidates the tiebreak is lowest issue number (the org
@@ -525,7 +564,7 @@ up an issue while others are `underway`, check it against every underway issue:
 - **Disjoint repositories.** The issue names the repositories it touches, and you never
   touch one it does not name. If that set intersects an underway issue's set, do not
   pick it up — the sub-issue order is a topological sort, so consecutive issues
-  frequently share repositories, and a second branch off a `main` that is about to
+  frequently share repositories, and a second branch off a base that is about to
   move is a merge conflict you scheduled for yourself.
 - **No cross-repository interface contract in common.** Two issues on different
   repositories still collide if one defines the type, wire format or trait the other
@@ -581,7 +620,7 @@ read the issue's comments first:
    **Then re-read the assignees and confirm you are the only one.** Claiming is not
    atomic, so two agents can assign within the same second. If someone else is also
    on it, drop it, take the next ready issue, and say so. Then set the board Status to
-   `In progress` and branch `<login>/<issue#>-<topic>` off `main` in `org-zpr/zl-zpr` — after checking for an existing remote branch for that issue.
+   `In progress` and branch `<login>/<issue#>-<topic>` off the base (see "Base branch") in `org-zpr/zl-zpr` — after checking for an existing remote branch for that issue.
 4. **Post the bite-sized TDD plan as an issue comment, then STOP and wait for the
    go-ahead** (on the issue in its own repository — `org-zpr/zl-zipline` or
    `org-zpr/zipline`; approvers per "What counts as the go-ahead"). The comment must follow the plan comment format below —
@@ -719,9 +758,12 @@ What that does and does not mean for assignment:
 
 - Branch names: `<login>/<topic>` or `<login>/<issue#>-<topic>`,
   e.g. `mk/254-json`, `ort/update-deps`.
-- **Base branch is `main`.** Branch off `origin/main` and target `main` in
-  `org-zpr/zl-zpr` (and in `org-zpr/zl-zpr-coredns`). Merge subjects carry `(#NNN)`.
-  Pass `--repo org-zpr/<target repo> --base main` to `gh pr create` explicitly.
+- **Base branch: `main` by default, else the feature's integration branch.**
+  Branch off `origin/<base>` and target `<base>` in `org-zpr/zl-zpr` (and in
+  `org-zpr/zl-zpr-coredns`). For work on a multi-issue feature the base is its
+  `feature/<topic>` branch (see "Working in the repository"). Merge subjects
+  carry `(#NNN)`. Pass `--repo org-zpr/<target repo> --base <base>` to
+  `gh pr create` explicitly.
 - **CI is the gate.** `.github/workflows/ci.yml` runs on every PR and every push
   to `main`: format, build, `make test`, macOS and Windows builds of `ph`, the
   dashboard, every netns integration script, and `zpr-dev`'s tests
@@ -958,10 +1000,19 @@ and always re-check before declaring done).
   `gh pr edit <N> --repo org-zpr/<repo> --add-reviewer <login>` / a comment tagging
   the reviewer that the feedback is addressed.
 - If a review comment changes the agreed design, note the deviation on the issue.
-- If `mergeStateStatus` is `BEHIND`, update the branch (`gh pr update-branch <N>` or a
-  rebase onto the PR's base, `main`), re-run the build gate, and re-check.
+- If `mergeStateStatus` is `BEHIND`, merge the PR's base into the branch
+  (`gh pr update-branch <N>` does that), re-run the build gate, and re-check.
+  Do not rebase a PR under review: the force-push it needs detaches review
+  threads from their commits (why: `docs/DECISIONS.md`).
+- **At most three hosted review rounds per PR.** Each push before the next
+  round addresses all the feedback you can. After round 3, never start round 4
+  on your own. If P1 (or Copilot high) findings remain, stop and open a planner
+  gate ("Planner gates"). If only lower findings remain, stop and open an
+  operator gate: fix now, or file a follow-up issue. A PR that collects about
+  ten review-fix commits was under-planned: ask the planner before round 3.
+  Why: `docs/DECISIONS.md`.
 
-Only when the four done-conditions hold do you stop. Leave the merge to a human; do
+Only when the four done-conditions hold, or the round limit stops you, do you stop. Leave the merge to a human; do
 not run `gh pr merge`.
 
 ## Pointers
@@ -982,13 +1033,13 @@ not run `gh pr merge`.
 - Coordinating an epic across many issues (the gh-pd-dev orchestration skill, kept outside
   this repository): its monitors take, for this project, `GH_OWNER=org-zpr`, `GH_REPO` = the
   repository the epic issue lives in (`zl-zipline`, or `zipline` for a second-source epic),
-  the epic's issue number, `REPOS=zl-zpr` and `BASE=main`. Hosted Codex review is paused, so
-  run its `ready-watch.sh` with `REQUIRE_CODEX=0` (Copilot is the only hosted reviewer).
+  the epic's issue number, `REPOS=zl-zpr` and `BASE` = the epic's integration branch
+  (`main` only for an epic that has none).
   The full netns tier takes about 16 minutes (about 4 to build, about 12 to run the
-  scripts). CI runs one job per netns script, so a PR whose CI is green needs no extra
-  local run *of the PR*. That does not replace the integration run on the target branch's
-  head that "Integration runs" above requires for pd work. Run single scripts while
-  iterating, and `zpr-dev build <main sha> --test all` once on the exact commit to be
+  scripts), which is a faster answer than hosted CI. So run it locally
+  (`zpr-dev build <sha> --test netns`) where "Gate escalation" and "Integration runs"
+  call for it, and quote the result; green CI is still a done-condition. Run single
+  scripts while iterating, and `zpr-dev build <main sha> --test all` once on the exact commit to be
   tagged known-good, handing its tier summary to the operator for the tag message.
 
 ## Pitfalls
