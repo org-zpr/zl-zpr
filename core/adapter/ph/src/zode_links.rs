@@ -22,6 +22,12 @@
 //! `link_state` and `setTopology`, and performs the dials, closes and timers
 //! they ask for (rules 6-13).
 //!
+//! ZBOLT v1.1 (docs/ZBOLT.md, "LAN candidates") adds whether and when a
+//! link's LAN candidate is probed (L1-L3), what a verified candidate
+//! changes (L4, L5: the owner dials it), and the answering windows that
+//! let the peer's probes be answered. The probe mechanics (wire, tags,
+//! budget, verification) are [crate::zbolt]'s.
+//!
 //! Contract for #251 and #252: everything tied to one connection (stream
 //! bindings, bootstrap visas) hangs off that connection's peer-table entry,
 //! so dropping the entry on loss clears it (rule 9). Records hold only the
@@ -31,17 +37,30 @@ use crate::assembly::Assembly;
 use crate::config::Config;
 use crate::link_state::{LinkEvent, LinkType, ZodeEnd};
 use crate::prelude::*;
+use crate::zbolt::probe::{PROBES_PER_RUN, PairKey, ProbeRun};
+use crate::zbolt::runs::RunSet;
 use crate::zdp::TerminateReason;
 use crate::zode_link_record::{
-    Action, Event, Kind, LinkRecord, RecordState, Timer, WINDOW_ENDED, system_jitter,
+    Action, Event, Kind, LAN_PROBE_GRACE, LinkRecord, RecordState, Timer, WINDOW_ENDED,
+    system_jitter,
 };
 use libnode::error::VSApiError;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+/// How often a probe run sends a probe (docs/ZBOLT.md, rule L2).
+pub const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+
+// A run's last probe goes out by the end of the owner's grace (L5), so a
+// reply to any of them can still pick the owner's first dial.
+const _: () = assert!(
+    (PROBES_PER_RUN as u128 - 1) * PROBE_INTERVAL.as_millis() <= LAN_PROBE_GRACE.as_millis()
+);
 
 /// The end of a Zode link that owns it: the only end that dials it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -120,6 +139,75 @@ pub fn punch_target(config: &Config, record: &LinkRecord) -> Option<SocketAddr> 
         && !config.relay
         && record.state != RecordState::Up;
     if eligible { record.dial_addr } else { None }
+}
+
+/// Where this Zode probes for the link `record` (L1, docs/ZBOLT.md "LAN
+/// candidates"): the peer's LAN candidate when the link is a topology link,
+/// this Zode is not a relay, and the link is not up; otherwise `None`.
+///
+/// Both ends probe, so ownership is not tested: the owner to find a path to
+/// dial, the non-owner to open stateful firewalls in its direction. A relay
+/// never gets LAN fields; it is refused here too, as [punch_target] refuses
+/// it on its own.
+pub fn probe_target(config: &Config, record: &LinkRecord) -> Option<SocketAddr> {
+    let eligible =
+        record.kind == Kind::Topology && !config.relay && record.state != RecordState::Up;
+    if eligible { record.lan_peer } else { None }
+}
+
+/// The `window_ends` of the owner window `record` is in, if it is in one
+/// (`Dialing` with a link-up window).
+fn window_of(record: &LinkRecord) -> Option<Instant> {
+    match record.state {
+        RecordState::Dialing { window_ends } => window_ends,
+        _ => None,
+    }
+}
+
+/// The LAN candidate of the link `record` that a probe reply verified in
+/// the record's current owner window (L4), if it is still the link's LAN
+/// candidate. A verification never outlives its window or its candidate.
+fn current_verification(record: &LinkRecord, lan: &LanPath) -> Option<SocketAddr> {
+    let (addr, verified_in) = lan.verified?;
+    let current = window_of(record) == Some(verified_in) && record.lan_peer == Some(addr);
+    current.then_some(addr)
+}
+
+/// Where the owner dials the link `record` (L5): its current verified LAN
+/// candidate ([current_verification]), else `record.dial_addr`
+/// (`Link.peer`).
+fn dial_target(record: &LinkRecord, lan: Option<&LanPath>) -> Option<SocketAddr> {
+    lan.and_then(|lan| current_verification(record, lan))
+        .or(record.dial_addr)
+}
+
+/// A2 (L3a, docs/ZBOLT.md "LAN candidates"), an ICE-style triggered check
+/// (RFC 8445 section 7.3.1.4): whether an authenticated probe from `src`,
+/// which this Zode answered, starts one more probe run for the link
+/// `record`. True only for the owner in its window, with nothing verified
+/// in that window, no run triggered in it yet, no run in progress
+/// (`run_in_progress`), and `src` exactly its LAN candidate. Pure.
+///
+/// This covers the owner that learns a link seconds before the non-owner:
+/// its own run is over before the non-owner's window opens, and the
+/// non-owner's late probe tells it the path may now answer.
+fn triggered_check(
+    record: &LinkRecord,
+    lan: &LanPath,
+    run_in_progress: bool,
+    src: SocketAddr,
+) -> bool {
+    let Some(window) = window_of(record) else {
+        return false;
+    };
+    let from_lan_peer = record.lan_peer.is_some_and(|lan_peer| {
+        lan_peer.ip().to_canonical() == src.ip().to_canonical() && lan_peer.port() == src.port()
+    });
+    record.owner == Owner::ThisZode
+        && current_verification(record, lan).is_none()
+        && record.lan_triggered != Some(window)
+        && !run_in_progress
+        && from_lan_peer
 }
 
 /// Why a keyed Zode link is refused. Each is logged with the link.
@@ -265,12 +353,43 @@ pub struct ZodeLinkTable {
     /// The highest loss epoch the reporter has sent a snapshot for: one
     /// taken at or after that epoch, whose send has returned (Ok or error).
     reported_epoch: tokio::sync::watch::Sender<u64>,
+    /// The probe task of each peer CN (L2): at most one, each driving one
+    /// probe run.
+    probe_tasks: RunSet,
+}
+
+/// What the link layer keeps about a link's LAN candidate, beside its
+/// record (L5): the record stays as v1 left it, apart from its
+/// `lan_peer` input.
+struct LanPath {
+    /// The pair key from the visa service.
+    key: PairKey,
+    /// The LAN candidate a probe reply verified (L4), with the
+    /// `window_ends` of the owner window it was verified in.
+    verified: Option<(SocketAddr, Instant)>,
+}
+
+/// A link as `apply_topology` reads it from the topology.
+struct WantedLink {
+    /// Which end dials it.
+    owner: Owner,
+    /// `Link.peer`: where the owner dials, and the non-owner punches.
+    dial_addr: Option<SocketAddr>,
+    /// `Link.lanPeer`, where both ends probe; only with a key.
+    lan_peer: Option<SocketAddr>,
+    /// `Link.zboltKey`, the pair key.
+    zbolt_key: Option<PairKey>,
 }
 
 #[derive(Default)]
 struct TableInner {
     /// Records by peer CN, each with the serial it was inserted under.
     records: HashMap<String, (u64, LinkRecord)>,
+    /// The LAN path of every record whose link has a pair key (L5), by
+    /// peer CN. Kept in step with `records`: written in the same locked
+    /// section of `apply_topology` that rewrites the record's inputs, and
+    /// removed when the link leaves the topology or loses its key.
+    lan: HashMap<String, LanPath>,
     /// The next record serial. A timer carries its record's serial, so a
     /// timer armed for a record that was since removed and re-added is
     /// ignored.
@@ -435,6 +554,51 @@ impl ZodeLinkTable {
         self.insert(peer_cn, record);
     }
 
+    /// The pair key of the link to `peer_cn`, if it has one.
+    fn lan_key(&self, peer_cn: &str) -> Option<PairKey> {
+        let inner = self.inner.lock().unwrap();
+        inner.lan.get(peer_cn).map(|lan| lan.key.clone())
+    }
+
+    /// Mark the LAN candidate `from` of the link to `peer_cn` verified
+    /// (L4), for the owner window the record is in. Returns whether it was
+    /// stored: only an owner whose record is in a window (`Dialing` with a
+    /// link-up window) keeps one; a non-owner's verification changes
+    /// nothing.
+    pub fn set_verified(&self, peer_cn: &str, from: SocketAddr) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(window) = inner.records.get(peer_cn).and_then(|(_, r)| window_of(r)) else {
+            return false;
+        };
+        let Some(lan) = inner.lan.get_mut(peer_cn) else {
+            return false;
+        };
+        lan.verified = Some((from, window));
+        true
+    }
+
+    /// A2: claim the triggered check for a probe from `src` that this Zode
+    /// answered for the link to `peer_cn` ([triggered_check], with
+    /// `run_in_progress`). On success the window is marked triggered, and
+    /// the pair key to run under and the LAN candidate to probe are
+    /// returned.
+    fn claim_triggered_check(
+        &self,
+        peer_cn: &str,
+        run_in_progress: bool,
+        src: SocketAddr,
+    ) -> Option<(PairKey, SocketAddr)> {
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
+        let (_, record) = inner.records.get_mut(peer_cn)?;
+        let lan = inner.lan.get(peer_cn)?;
+        if !triggered_check(record, lan, run_in_progress, src) {
+            return None;
+        }
+        record.lan_triggered = window_of(record);
+        Some((lan.key.clone(), record.lan_peer?))
+    }
+
     /// Whether `link_id` is the current connection of a record that is up:
     /// losing it is a link loss (F6). A dial attempt that never came up, or
     /// a connection a newer one replaced (rule 5), is not.
@@ -458,22 +622,27 @@ impl ZodeLinkTable {
 
     /// Feed `event` to the record for `peer_cn`. `serial`, if given, must be
     /// the record's (a timer's check). Returns the record's actions, its
-    /// serial and its dial address; `None` if there is no such record.
+    /// serial and the address a dial goes to ([dial_target]); `None` if
+    /// there is no such record.
     fn feed(
         &self,
         peer_cn: &str,
         serial: Option<u64>,
         event: Event,
     ) -> Option<(Vec<Action>, u64, Option<SocketAddr>)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        let inner = &mut *guard;
         let (record_serial, record) = inner.records.get_mut(peer_cn)?;
         if serial.is_some_and(|s| s != *record_serial) {
             return None;
         }
         let before = record.outcome;
         let actions = record.handle(event, now());
-        let (serial, dial_addr, changed) =
-            (*record_serial, record.dial_addr, record.outcome != before);
+        let (serial, dial_addr, changed) = (
+            *record_serial,
+            dial_target(record, inner.lan.get(peer_cn)),
+            record.outcome != before,
+        );
         let loss = changed
             && matches!(
                 record.outcome,
@@ -482,7 +651,7 @@ impl ZodeLinkTable {
                         | crate::zode_link_record::Outcome::Failed
                 )
             );
-        drop(inner);
+        drop(guard);
         if loss {
             // F6: `down` and `failed` go out at once, and visa requests
             // wait for them.
@@ -618,12 +787,15 @@ pub fn start_initial_link(asm: &Arc<Assembly>) {
 
 /// Apply the topology just stored in `asm.topology` (rules 12 and 13):
 ///
-/// - a link that left it is closed, its record forgotten and its punch run
-///   stopped;
+/// - a link that left it is closed, its record forgotten, its punch and
+///   probe runs stopped, and its pair key retired;
 /// - every link in it is started: the owner dials a new, failed or down
 ///   link once more (rule 6), an up link is left alone, and the non-owner
 ///   waits, punching toward the owner while it does (P1-P4, docs/ZBOLT.md
 ///   "Punching");
+/// - a link with a pair key gets its answering window (re)opened, and a
+///   probe run when a trigger says so (L1-L3, docs/ZBOLT.md "LAN
+///   candidates", [probe_if_triggered]);
 /// - a link whose owner cannot be decided (equal addresses), or one this
 ///   Zode owns that has no `peer` to dial (rule 13b), is logged and
 ///   skipped, and the rest is applied;
@@ -635,7 +807,7 @@ pub fn start_initial_link(asm: &Arc<Assembly>) {
 pub fn apply_topology(asm: &Arc<Assembly>) {
     let config = asm.config.get();
     let initial_cn = config.initial_link.as_ref().map(|link| link.cn.clone());
-    let mut wanted: HashMap<String, (Owner, Option<SocketAddr>)> = HashMap::new();
+    let mut wanted: HashMap<String, WantedLink> = HashMap::new();
     for link in asm.topology.read().unwrap().iter() {
         if Some(&link.peer_cn) == initial_cn.as_ref() {
             continue;
@@ -653,7 +825,16 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
                     warn!(target: LINK_STATE, "skipping topology link {} to {:?}: this Zode owns it, but it has no peer address to dial", link.link_id, link.peer_cn);
                     continue;
                 }
-                wanted.insert(link.peer_cn.clone(), (owner, dial_addr));
+                let (lan_peer, zbolt_key) = lan_fields(&config, link);
+                wanted.insert(
+                    link.peer_cn.clone(),
+                    WantedLink {
+                        owner,
+                        dial_addr,
+                        lan_peer,
+                        zbolt_key,
+                    },
+                );
             }
             Err(e) => {
                 warn!(target: LINK_STATE, "skipping topology link {} to {:?}: {e}", link.link_id, link.peer_cn);
@@ -667,6 +848,9 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
     // Whether a forgotten record was listed in the report: if so, the next
     // snapshot leaves it out (rule 12) and must be sent.
     let mut unlisted = false;
+    // The peer CNs whose link is new, or whose LAN candidate or pair key
+    // changed: an L2 trigger for a probe run.
+    let mut changed = HashSet::new();
     {
         let mut inner = asm.zode_links.inner.lock().unwrap();
         // Rule 12: forget topology links that left the topology. A record
@@ -675,7 +859,7 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
             let keep = record.kind == Kind::Initial
                 || wanted
                     .get(cn)
-                    .is_some_and(|(owner, _)| *owner == record.owner);
+                    .is_some_and(|link| link.owner == record.owner);
             if !keep {
                 info!(target: LINK_STATE, "Zode link to {cn:?} left the topology; forgetting it");
                 forgotten.push(cn.clone());
@@ -684,9 +868,48 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
             }
             keep
         });
-        for (cn, (_, dial_addr)) in &wanted {
-            if let Some((_, record)) = inner.records.get_mut(cn) {
-                record.dial_addr = *dial_addr;
+        // A LAN path goes with its key: when the link leaves the topology
+        // or loses its key.
+        inner
+            .lan
+            .retain(|cn, _| wanted.get(cn).is_some_and(|link| link.zbolt_key.is_some()));
+        for (cn, link) in &wanted {
+            let lan_peer_changed = match inner.records.get_mut(cn) {
+                Some((_, record)) => {
+                    record.dial_addr = link.dial_addr;
+                    let lan_peer_changed = record.lan_peer != link.lan_peer;
+                    record.lan_peer = link.lan_peer;
+                    lan_peer_changed
+                }
+                // A new record (inserted below) is a trigger of its own.
+                None => true,
+            };
+            // A new or different key starts a new LAN path: nothing is
+            // verified under it yet. The triggered check is marked on the
+            // record, so it stays with the owner window it was used in (A2:
+            // once per window, whatever the key).
+            let key_changed = link.zbolt_key.as_ref().is_some_and(|key| {
+                inner
+                    .lan
+                    .get(cn)
+                    .is_none_or(|lan| lan.key.key_id() != key.key_id())
+            });
+            if let (true, Some(key)) = (key_changed, &link.zbolt_key) {
+                let lan = LanPath {
+                    key: key.clone(),
+                    verified: None,
+                };
+                inner.lan.insert(cn.clone(), lan);
+            } else if lan_peer_changed {
+                // L4: a verification holds only for the candidate it was
+                // made for, so a new candidate starts unverified, even if
+                // it is one that was verified before.
+                if let Some(lan) = inner.lan.get_mut(cn) {
+                    lan.verified = None;
+                }
+            }
+            if lan_peer_changed || key_changed {
+                changed.insert(cn.clone());
             }
         }
     }
@@ -694,21 +917,40 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
         asm.zode_links.request_report();
     }
     for cn in &forgotten {
-        // P4: a link that left the topology is no longer punched.
+        // P4, L2: a forgotten link is no longer punched or probed.
         asm.puncher.cancel(cn);
+        stop_probing(asm, cn);
+        // L3: a peer that left the topology takes its pair key with it,
+        // and a retired key never returns, so its window and replay cache
+        // go (planner gate g362). A record replaced because its owner
+        // changed keeps its key, and its window.
+        if !wanted.contains_key(cn) {
+            asm.probes.answering.retire(cn);
+        }
     }
     for link_id in closes {
         close_link(asm, link_id, "its peer left the topology");
     }
-    for (cn, (owner, dial_addr)) in wanted {
+    for (cn, link) in wanted {
         if asm.zode_links.record(&cn).is_none() {
-            asm.zode_links.insert(
-                &cn,
-                LinkRecord::new(Kind::Topology, owner, dial_addr, system_jitter, now()),
+            let mut record = LinkRecord::new(
+                Kind::Topology,
+                link.owner,
+                link.dial_addr,
+                system_jitter,
+                now(),
             );
+            record.lan_peer = link.lan_peer;
+            asm.zode_links.insert(&cn, record);
         }
+        let window_before = asm.zode_links.record(&cn).as_ref().and_then(window_of);
         drive(asm, &cn, None, Event::Start);
+        let window_after = asm.zode_links.record(&cn).as_ref().and_then(window_of);
+        // L2: the owner's record opened a new link-up window (a rule 13
+        // retry, or the first window).
+        let new_window = window_after.is_some() && window_after != window_before;
         punch_if_eligible(asm, &config, &cn);
+        probe_if_triggered(asm, &config, &cn, new_window || changed.contains(&cn));
     }
     close_refused_zode_links(asm);
 
@@ -745,6 +987,180 @@ fn punch_if_eligible(asm: &Arc<Assembly>, config: &Config, peer_cn: &str) {
     {
         Some(dst) => asm.puncher.open_path(peer_cn, dst),
         None => asm.puncher.cancel(peer_cn),
+    }
+}
+
+/// The LAN fields of the topology link `link` this Zode uses (L1): the pair
+/// key, and the peer's LAN candidate only with a key. A relay uses neither
+/// (it never gets them). A LAN candidate outside the private ranges is
+/// refused and logged, as defence in depth: the decoder and the visa
+/// service already refuse one (H4). The key is never logged.
+fn lan_fields(
+    config: &Config,
+    link: &zpr::vsapi_types::Link,
+) -> (Option<SocketAddr>, Option<PairKey>) {
+    if config.relay {
+        return (None, None);
+    }
+    let Some(key) = link.zbolt_key.as_ref() else {
+        return (None, None);
+    };
+    let lan_peer = link
+        .lan_peer
+        .as_ref()
+        .map(|lan| SocketAddr::new(lan.addr, lan.port))
+        .filter(|lan| {
+            let private = zpr::addrs::is_lan_candidate(lan);
+            if !private {
+                warn!(target: LINK_STATE, "ignoring LAN candidate {lan} of {:?}: not a private address", link.peer_cn);
+            }
+            private
+        });
+    (lan_peer, Some(PairKey::from_bytes(key.as_bytes())))
+}
+
+/// L1-L3 (docs/ZBOLT.md "LAN candidates"): answer and probe for the link to
+/// `peer_cn`, after `apply_topology` started it. `triggered` says an L2
+/// trigger fired: the link is new, its LAN candidate or pair key changed,
+/// or the owner's record opened a new window.
+///
+/// - With no pair key, or with the link up, its answering window closes
+///   (keeping its replay cache: the key may come back) and its probe run
+///   stops.
+/// - Otherwise its answering window (re)opens on every call (L3, A1):
+///   this end answers the peer's probes, also with no LAN candidate of its
+///   own to probe, and also for a non-owner whose record is down, which
+///   is what answers the owner's rule 13a retry. Opening sends nothing;
+///   replies stay metered (H1) and are sent once per nonce (H3).
+/// - Only when `triggered`, a probe run starts toward the peer's LAN
+///   candidate ([probe_target]), replacing any earlier one; with no target
+///   the run stops. Not every `setTopology` restarts a run: every peer's
+///   session start re-pushes topology, which would spend the
+///   per-destination budget on a busy site.
+fn probe_if_triggered(asm: &Arc<Assembly>, config: &Config, peer_cn: &str, triggered: bool) {
+    let record = asm.zode_links.record(peer_cn);
+    let key = asm.zode_links.lan_key(peer_cn);
+    let (Some(record), Some(key)) = (record, key) else {
+        asm.probes.answering.close(peer_cn);
+        stop_probing(asm, peer_cn);
+        return;
+    };
+    if record.state == RecordState::Up {
+        asm.probes.answering.close(peer_cn);
+        stop_probing(asm, peer_cn);
+        return;
+    }
+    asm.probes.answering.open(peer_cn, key.clone());
+    if triggered {
+        match probe_target(config, &record) {
+            Some(dst) => start_probing(asm, peer_cn, key, dst),
+            None => stop_probing(asm, peer_cn),
+        }
+    }
+}
+
+/// Start a probe run toward `dst` under `key` for the link to `peer_cn`
+/// (L2), replacing any earlier run and its task: the earlier run's nonces
+/// stop verifying. Must be called on the node's `LocalSet`.
+fn start_probing(asm: &Arc<Assembly>, peer_cn: &str, key: PairKey, dst: SocketAddr) {
+    let run = asm.probes.runs.start(peer_cn, key, dst);
+    let task = probe_task(asm.clone(), peer_cn.to_owned(), run, dst);
+    asm.zode_links.probe_tasks.start(peer_cn, task);
+}
+
+/// Stop the probe run for the link to `peer_cn`, if there is one (L2): its
+/// task is aborted, which drops its run.
+fn stop_probing(asm: &Arc<Assembly>, peer_cn: &str) {
+    asm.zode_links.probe_tasks.cancel(peer_cn);
+}
+
+/// One probe run toward `dst` for the link to `peer_cn` (L2, L4): a probe at
+/// once, then one every [PROBE_INTERVAL], [PROBES_PER_RUN] in all; then it
+/// waits up to [LAN_PROBE_GRACE] for a reply and ends. A reply that
+/// verifies (checked by [crate::zbolt::receive]: tag, one of this run's
+/// nonces, from exactly `dst`) ends it at once, through
+/// [lan_path_verified]. A run replaced by a newer one ends too.
+///
+/// Ending drops `run`, so a later reply no longer verifies. The task holds
+/// the `Assembly` for those two seconds or so only. It meters and counts
+/// nothing: the fastpath's egress guard does (H1).
+async fn probe_task(asm: Arc<Assembly>, peer_cn: String, mut run: ProbeRun, dst: SocketAddr) {
+    let self_addr = asm.config.get().self_addr;
+    let mut ticks = tokio::time::interval(PROBE_INTERVAL);
+    // A late tick (a busy runtime) is not made up with a burst of probes.
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sent = 0;
+    // When the run stops waiting for a reply: set with its last probe.
+    let mut gives_up = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            verified = run.verified() => {
+                if verified {
+                    lan_path_verified(&asm, &peer_cn, dst);
+                }
+                return;
+            }
+            _ = ticks.tick(), if sent < PROBES_PER_RUN => {
+                sent += 1;
+                // `None` once the run is replaced or verified: the other
+                // branch then ends the task.
+                if let Some(probe) = run.next_probe() {
+                    crate::zbolt::send(&asm.mgmt_substrate_egress, self_addr, dst, probe);
+                }
+                if sent == PROBES_PER_RUN {
+                    gives_up = tokio::time::Instant::now() + LAN_PROBE_GRACE;
+                }
+            }
+            _ = tokio::time::sleep_until(gives_up), if sent == PROBES_PER_RUN => return,
+        }
+    }
+}
+
+/// A2: this Zode answered an authenticated probe for the link to `peer_cn`
+/// from `src` ([crate::zbolt::IncomingProbe]). If the triggered check holds
+/// ([triggered_check]), the owner starts one more probe run toward its LAN
+/// candidate (which `src` is),
+/// at most once per window and metered like every probe (H1). An
+/// authenticated packet starts only probes, never a dial: a verification
+/// dials at once if the first dial is still held, and otherwise picks the
+/// next rule 6 redial's target (L5).
+pub fn probe_received(asm: &Arc<Assembly>, peer_cn: &str, src: SocketAddr) {
+    let run_in_progress = asm.zode_links.probe_tasks.is_running(peer_cn);
+    match asm
+        .zode_links
+        .claim_triggered_check(peer_cn, run_in_progress, src)
+    {
+        Some((key, lan_peer)) => {
+            info!(target: LINK_STATE, "probe from {src} for Zode {peer_cn:?}: probing its LAN candidate once more");
+            start_probing(asm, peer_cn, key, lan_peer);
+        }
+        None => {
+            debug!(target: LINK_STATE, "probe from {src} for Zode {peer_cn:?}: no triggered check");
+        }
+    }
+}
+
+/// A2: hand every probe this Zode answers ([crate::zbolt::Probes::incoming])
+/// to [probe_received], for the life of the node. Runs on the node's
+/// `LocalSet`, where probe runs start.
+pub async fn run_incoming_probes(
+    asm: Arc<Assembly>,
+    mut incoming: tokio::sync::mpsc::Receiver<crate::zbolt::IncomingProbe>,
+) {
+    while let Some(probe) = incoming.recv().await {
+        probe_received(&asm, &probe.peer_cn, probe.src);
+    }
+}
+
+/// A probe reply verified `dst` as the LAN candidate of the link to
+/// `peer_cn` (L4; [crate::zbolt::receive] has checked the nonce, tag and
+/// source, and counted it). An owner in its window keeps it for that
+/// window, and its held first dial goes at once (L5); on a non-owner it
+/// changes nothing.
+fn lan_path_verified(asm: &Arc<Assembly>, peer_cn: &str, dst: SocketAddr) {
+    info!(target: LINK_STATE, "LAN candidate {dst} of Zode {peer_cn:?} verified");
+    if asm.zode_links.set_verified(peer_cn, dst) {
+        drive(asm, peer_cn, None, Event::PathVerified);
     }
 }
 
@@ -890,8 +1306,12 @@ pub fn link_up(asm: &Arc<Assembly>, link_id: LinkId) {
         return;
     };
     drive(asm, &peer_cn, None, Event::Up(link_id));
-    // P4 (docs/ZBOLT.md "Punching"): an up link needs no more punching.
+    // P4 (docs/ZBOLT.md "Punching"): an up link needs no more punching,
+    // and (L2, L3) no more probing or answering. Its window closes but
+    // keeps its replay cache: the same key may come back after a loss.
     asm.puncher.cancel(&peer_cn);
+    stop_probing(asm, &peer_cn);
+    asm.probes.answering.close(&peer_cn);
     // J2: a relay asks for the joiner's bootstrap visas, after Hello.
     crate::bootstrap_handoff::start_relay_hand_off(asm, link_id, &peer_cn);
 }
@@ -1094,6 +1514,250 @@ pub(crate) mod tests {
         // by its peer.
         let relay_link = record(Kind::Topology, Owner::Peer, Some(dst), RecordState::Idle);
         assert_eq!(punch_target(&relay, &relay_link), None);
+    }
+
+    /// L1 (docs/ZBOLT.md "LAN candidates"): a link is probed when it is a
+    /// topology link with a LAN candidate, on a Zode that is not a relay,
+    /// and is not up, whoever owns it. Its target is the LAN candidate.
+    #[test]
+    fn test_probe_target() {
+        let dst: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+        let lan_peer: SocketAddr = "10.1.0.7:5000".parse().unwrap();
+        let endpoint = zode_config("fd5a::10");
+        let mut relay = zode_config("fd5a::10");
+        relay.relay = true;
+        let record = |kind, owner, lan_peer, state| {
+            let mut record = LinkRecord::new(
+                kind,
+                owner,
+                Some(dst),
+                system_jitter,
+                std::time::Instant::now(),
+            );
+            record.lan_peer = lan_peer;
+            record.state = state;
+            record
+        };
+
+        let dialing = RecordState::Dialing {
+            window_ends: Some(std::time::Instant::now()),
+        };
+        for owner in [Owner::ThisZode, Owner::Peer] {
+            for state in [
+                RecordState::Idle,
+                dialing,
+                RecordState::Failed,
+                RecordState::Down,
+            ] {
+                let eligible = record(Kind::Topology, owner, Some(lan_peer), state);
+                assert_eq!(
+                    probe_target(&endpoint, &eligible),
+                    Some(lan_peer),
+                    "{owner:?} {state:?}"
+                );
+            }
+        }
+
+        let not_eligible = [
+            (
+                "an up link",
+                record(Kind::Topology, Owner::Peer, Some(lan_peer), RecordState::Up),
+            ),
+            (
+                "the initial link",
+                record(
+                    Kind::Initial,
+                    Owner::ThisZode,
+                    Some(lan_peer),
+                    RecordState::Idle,
+                ),
+            ),
+            (
+                "no LAN candidate",
+                record(Kind::Topology, Owner::Peer, None, RecordState::Idle),
+            ),
+        ];
+        for (what, record) in &not_eligible {
+            assert_eq!(probe_target(&endpoint, record), None, "{what}");
+        }
+        let relay_link = record(
+            Kind::Topology,
+            Owner::Peer,
+            Some(lan_peer),
+            RecordState::Idle,
+        );
+        assert_eq!(probe_target(&relay, &relay_link), None, "a relay");
+    }
+
+    /// L5: the owner dials the LAN candidate verified in its current
+    /// window, and `Link.peer` in every other case.
+    #[test]
+    fn test_dial_target() {
+        let link_peer: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+        let lan_peer: SocketAddr = "10.1.0.7:5000".parse().unwrap();
+        let window = std::time::Instant::now();
+        let mut record = LinkRecord::new(
+            Kind::Topology,
+            Owner::ThisZode,
+            Some(link_peer),
+            system_jitter,
+            window,
+        );
+        record.lan_peer = Some(lan_peer);
+        record.state = RecordState::Dialing {
+            window_ends: Some(window),
+        };
+        let path = |verified| LanPath {
+            key: crate::zbolt::probe::PairKey::from_bytes(&[1; 32]),
+            verified,
+        };
+
+        assert_eq!(dial_target(&record, None), Some(link_peer), "no LAN path");
+        assert_eq!(
+            dial_target(&record, Some(&path(None))),
+            Some(link_peer),
+            "nothing verified"
+        );
+        let this_window = path(Some((lan_peer, window)));
+        assert_eq!(
+            dial_target(&record, Some(&this_window)),
+            Some(lan_peer),
+            "verified in the current window"
+        );
+        let earlier = path(Some((lan_peer, window - Duration::from_secs(20))));
+        assert_eq!(
+            dial_target(&record, Some(&earlier)),
+            Some(link_peer),
+            "verified in an earlier window"
+        );
+        let mut moved = record.clone();
+        moved.lan_peer = Some("10.1.0.8:5000".parse().unwrap());
+        assert_eq!(
+            dial_target(&moved, Some(&this_window)),
+            Some(link_peer),
+            "verified for a LAN candidate the link no longer has"
+        );
+        moved.lan_peer = None;
+        assert_eq!(
+            dial_target(&moved, Some(&this_window)),
+            Some(link_peer),
+            "verified, then the LAN candidate went away"
+        );
+        record.state = RecordState::Failed;
+        assert_eq!(
+            dial_target(&record, Some(&this_window)),
+            Some(link_peer),
+            "not dialing"
+        );
+    }
+
+    /// A2 (L3a): the owner starts one more run when, in its window, with
+    /// nothing verified there and no run in progress, it answers an
+    /// authenticated probe from exactly its LAN candidate; once per
+    /// window.
+    #[test]
+    fn test_triggered_check() {
+        let lan_peer: SocketAddr = "10.1.0.7:5000".parse().unwrap();
+        let window = std::time::Instant::now();
+        let earlier = window - Duration::from_secs(20);
+        let dialing = RecordState::Dialing {
+            window_ends: Some(window),
+        };
+        let record = |owner, state| {
+            let mut record = LinkRecord::new(
+                Kind::Topology,
+                owner,
+                Some("192.0.2.7:5000".parse().unwrap()),
+                system_jitter,
+                window,
+            );
+            record.lan_peer = Some(lan_peer);
+            record.state = state;
+            record
+        };
+        let path = |verified| LanPath {
+            key: crate::zbolt::probe::PairKey::from_bytes(&[1; 32]),
+            verified,
+        };
+        let owner = record(Owner::ThisZode, dialing);
+        let fresh = path(None);
+
+        assert!(triggered_check(&owner, &fresh, false, lan_peer));
+        assert!(
+            triggered_check(&owner, &path(Some((lan_peer, earlier))), false, lan_peer),
+            "verified and triggered only in an earlier window"
+        );
+        let other: SocketAddr = "10.1.0.9:5000".parse().unwrap();
+        assert!(
+            triggered_check(&owner, &path(Some((other, window))), false, lan_peer),
+            "verified only a LAN candidate the link no longer has"
+        );
+
+        let refused = [
+            (
+                "a non-owner",
+                record(Owner::Peer, dialing),
+                &fresh,
+                false,
+                lan_peer,
+            ),
+            (
+                "Idle",
+                record(Owner::ThisZode, RecordState::Idle),
+                &fresh,
+                false,
+                lan_peer,
+            ),
+            (
+                "Failed",
+                record(Owner::ThisZode, RecordState::Failed),
+                &fresh,
+                false,
+                lan_peer,
+            ),
+            (
+                "Up",
+                record(Owner::ThisZode, RecordState::Up),
+                &fresh,
+                false,
+                lan_peer,
+            ),
+            ("a run in progress", owner.clone(), &fresh, true, lan_peer),
+            (
+                "another port",
+                owner.clone(),
+                &fresh,
+                false,
+                "10.1.0.7:5001".parse().unwrap(),
+            ),
+            (
+                "another IP",
+                owner.clone(),
+                &fresh,
+                false,
+                "10.1.0.8:5000".parse().unwrap(),
+            ),
+        ];
+        for (what, record, lan, running, src) in refused {
+            assert!(!triggered_check(&record, lan, running, src), "{what}");
+        }
+        let verified = path(Some((lan_peer, window)));
+        assert!(
+            !triggered_check(&owner, &verified, false, lan_peer),
+            "verified"
+        );
+        let mut triggered = owner.clone();
+        triggered.lan_triggered = Some(window);
+        assert!(
+            !triggered_check(&triggered, &fresh, false, lan_peer),
+            "triggered"
+        );
+        let mut triggered_earlier = owner.clone();
+        triggered_earlier.lan_triggered = Some(earlier);
+        assert!(
+            triggered_check(&triggered_earlier, &fresh, false, lan_peer),
+            "triggered only in an earlier window"
+        );
     }
 
     /// A Zode assembly with `config` and a topology of (CN, ZPR address)
@@ -1808,7 +2472,10 @@ pub(crate) mod tests {
                 // Nor does it punch (P1, zl-zipline#331): a relay is
                 // publicly reachable and is dialed.
                 tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
-                assert!(punches_sent(&mut egress).is_empty(), "the relay punched");
+                assert!(
+                    punches_sent(&asm, &mut egress).is_empty(),
+                    "the relay punched"
+                );
             })
             .await
     }
@@ -1829,29 +2496,74 @@ pub(crate) mod tests {
             .await
     }
 
-    /// The destinations of the ZBOLT punches waiting in `egress`, oldest
-    /// first; every other packet there is dropped. Each punch must be a
-    /// datagram the fastpath's egress guard lets out.
-    fn punches_sent(egress: &mut EgressRx) -> Vec<SocketAddr> {
+    /// Every packet waiting in `egress` that goes to a substrate address,
+    /// oldest first, with its destination: a ZBOLT datagram as its
+    /// message, if the fastpath's egress guard lets it out now
+    /// (`check_egress` with `asm`'s probe budget, on the tokio clock), and
+    /// any other to-address packet as `None`. Refused datagrams and link
+    /// packets (which go to a peer entry's address) are dropped.
+    fn to_addr_sent(
+        asm: &Arc<Assembly>,
+        egress: &mut EgressRx,
+    ) -> Vec<(SocketAddr, Option<crate::zbolt::wire::Message>)> {
         let counters = crate::counters::FastpathCounters::default();
-        let budget = crate::zbolt::budget::ProbeBudget::default();
-        let mut punches = Vec::new();
+        let mut sent = Vec::new();
         while let Ok(mut pkt) =
             egress.try_recv(vec![0u8; crate::config::PACKET_BUFFER_SIZE].into_boxed_slice())
         {
+            let Some(dst) = crate::queues::take_egress_addr(&mut pkt) else {
+                continue;
+            };
             if pkt.metadata().flags & crate::packet::flags::ZBOLT == 0 {
+                sent.push((dst, None));
                 continue;
             }
-            let dst =
-                crate::queues::take_egress_addr(&mut pkt).expect("a punch goes to an address");
-            assert!(
-                crate::zbolt::check_egress(pkt.body(), dst.ip(), &budget, &counters),
-                "the egress guard refuses a punch: {:?}",
-                pkt.body()
+            let allowed = crate::zbolt::check_egress_at(
+                pkt.body(),
+                dst.ip(),
+                &asm.probes.budget,
+                &counters,
+                now(),
             );
-            punches.push(dst);
+            if allowed {
+                let message = crate::zbolt::wire::decode(pkt.body()).expect("a ZBOLT message");
+                sent.push((dst, Some(message)));
+            }
         }
-        punches
+        sent
+    }
+
+    /// The ZBOLT datagrams waiting in `egress` that the fastpath would send
+    /// ([to_addr_sent]), with their destinations, oldest first.
+    fn zbolt_sent(
+        asm: &Arc<Assembly>,
+        egress: &mut EgressRx,
+    ) -> Vec<(SocketAddr, crate::zbolt::wire::Message)> {
+        to_addr_sent(asm, egress)
+            .into_iter()
+            .filter_map(|(dst, message)| Some((dst, message?)))
+            .collect()
+    }
+
+    /// The destinations of the ZBOLT punches waiting in `egress`, oldest
+    /// first ([zbolt_sent]).
+    fn punches_sent(asm: &Arc<Assembly>, egress: &mut EgressRx) -> Vec<SocketAddr> {
+        zbolt_sent(asm, egress)
+            .into_iter()
+            .filter(|(_, message)| *message == crate::zbolt::wire::Message::Punch)
+            .map(|(dst, _)| dst)
+            .collect()
+    }
+
+    /// The ZBOLT probes waiting in `egress` ([zbolt_sent]), oldest first.
+    fn probes_sent(
+        asm: &Arc<Assembly>,
+        egress: &mut EgressRx,
+    ) -> Vec<(SocketAddr, crate::zbolt::wire::Message)> {
+        zbolt_sent(asm, egress)
+            .into_iter()
+            .filter(|(_, message)| matches!(message, crate::zbolt::wire::Message::Probe(_)))
+            .collect()
     }
 
     /// The address [peer] gives a link at `port`.
@@ -1874,7 +2586,7 @@ pub(crate) mod tests {
                 assert_eq!(record_of(&asm, "b").owner, Owner::Peer);
                 assert_eq!(record_of(&asm, "c").owner, Owner::ThisZode);
                 tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
-                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7301); 10]);
+                assert_eq!(punches_sent(&asm, &mut egress), vec![peer_addr(7301); 10]);
             })
             .await
     }
@@ -1891,7 +2603,10 @@ pub(crate) mod tests {
                 set_topology(&asm, vec![peer("b", "fd5a::9", 7303)]);
                 tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
                 // 0..5 s from the first run, then a whole new window.
-                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7303); 6 + 10]);
+                assert_eq!(
+                    punches_sent(&asm, &mut egress),
+                    vec![peer_addr(7303); 6 + 10]
+                );
             })
             .await
     }
@@ -1908,12 +2623,12 @@ pub(crate) mod tests {
                 let link_id = answered_up(&asm, "b", 7305);
                 sleep_answering_keep_alives(&asm, link_id, PAST_THE_WINDOW_AND_CLOSE).await;
                 assert_eq!(record_of(&asm, "b").state, RecordState::Up);
-                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7304); 3]);
+                assert_eq!(punches_sent(&asm, &mut egress), vec![peer_addr(7304); 3]);
 
                 set_topology(&asm, vec![peer("b", "fd5a::9", 7304)]);
                 sleep_answering_keep_alives(&asm, link_id, PAST_THE_WINDOW_AND_CLOSE).await;
                 assert_eq!(record_of(&asm, "b").state, RecordState::Up);
-                assert!(punches_sent(&mut egress).is_empty());
+                assert!(punches_sent(&asm, &mut egress).is_empty());
             })
             .await
     }
@@ -1929,13 +2644,696 @@ pub(crate) mod tests {
                 tokio::time::sleep(Duration::from_millis(2500)).await;
                 set_topology(&asm, vec![]);
                 tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
-                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7306); 3]);
+                assert_eq!(punches_sent(&asm, &mut egress), vec![peer_addr(7306); 3]);
 
                 set_topology(&asm, vec![peer("b", "fd5a::9", 7306)]);
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 set_topology(&asm, vec![unaddressed("b", "fd5a::9")]);
                 tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
-                assert_eq!(punches_sent(&mut egress), vec![peer_addr(7306); 2]);
+                assert_eq!(punches_sent(&asm, &mut egress), vec![peer_addr(7306); 2]);
+            })
+            .await
+    }
+
+    // ---- ZBOLT v1.1: LAN candidates (docs/ZBOLT.md, L1-L6) ----
+
+    /// The pair key `[n; 32]` as a Zode holds it.
+    fn pair_key(n: u8) -> crate::zbolt::probe::PairKey {
+        crate::zbolt::probe::PairKey::from_bytes(&[n; 32])
+    }
+
+    /// A socket address from text.
+    fn sock(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// A topology link like [peer], with the LAN candidate `lan_peer` and
+    /// the pair key `[key; 32]`, as the visa service sends a same-NAT pair.
+    fn lan_link(
+        cn: &str,
+        addr: &str,
+        port: u16,
+        lan_peer: SocketAddr,
+        key: u8,
+    ) -> zpr::vsapi_types::Link {
+        let mut link = peer(cn, addr, port);
+        link.lan_peer = Some(zpr::vsapi_types::SockAddr {
+            addr: lan_peer.ip(),
+            port: lan_peer.port(),
+        });
+        link.zbolt_key = Some(zpr::vsapi_types::ZboltKey::from_bytes([key; 32]));
+        link
+    }
+
+    /// What the Zode `peer` sends back to `probe` from `src`, received as
+    /// its fastpath would: the ProbeReply, if its answering window answers.
+    fn answer(
+        peer: &Arc<Assembly>,
+        probe: crate::zbolt::wire::Message,
+        src: SocketAddr,
+    ) -> Option<crate::zbolt::wire::Message> {
+        let counters = crate::counters::FastpathCounters::default();
+        let bytes = crate::zbolt::wire::encode(probe);
+        crate::zbolt::receive(&bytes, src, &peer.probes, &counters)
+    }
+
+    /// Whether the Zode `peer` answers a fresh probe under the pair key
+    /// `[key; 32]` with nonce `[nonce; 16]`.
+    fn answers(peer: &Arc<Assembly>, key: u8, nonce: u8) -> bool {
+        let probe = crate::zbolt::probe::test_probe(&pair_key(key), [nonce; 16]);
+        let src = sock("10.1.0.99:7000");
+        answer(peer, crate::zbolt::wire::Message::Probe(probe), src).is_some()
+    }
+
+    /// Hand `reply`, from `src`, to the probing Zode `asm`, as its fastpath
+    /// would: this is where a reply verifies. Counts into `counters`.
+    fn deliver(
+        asm: &Arc<Assembly>,
+        reply: crate::zbolt::wire::Message,
+        src: SocketAddr,
+        counters: &crate::counters::FastpathCounters,
+    ) {
+        let bytes = crate::zbolt::wire::encode(reply);
+        assert_eq!(
+            crate::zbolt::receive(&bytes, src, &asm.probes, counters),
+            None
+        );
+    }
+
+    /// How many LAN candidates [deliver] verified into `counters`.
+    fn verified(counters: &crate::counters::FastpathCounters) -> u64 {
+        counters[crate::counters::FastpathCounterType::ZboltLanCandidatesVerified].get_count()
+    }
+
+    /// The substrate addresses of the Zode connections in the peer table.
+    fn connection_addrs(asm: &Arc<Assembly>) -> Vec<SocketAddr> {
+        zode_connections(asm)
+            .into_iter()
+            .map(|id| asm.peer_table.get(id).unwrap().substrate_addr)
+            .collect()
+    }
+
+    /// L2: a run sends three probes, 500 ms apart, and nothing after; it
+    /// ends by its last probe plus the grace, after which a real reply to
+    /// it no longer verifies.
+    #[tokio::test(start_paused = true)]
+    async fn test_probe_task_sends_three_probes_half_a_second_apart_and_ends() {
+        LocalSet::new()
+            .run_until(async {
+                let (lan_a, lan_b) = (sock("10.1.0.10:7410"), sock("10.1.0.9:7409"));
+                let start = tokio::time::Instant::now();
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                let (b, _eb) = driven_zode("fd5a::9", "b", None);
+                set_topology(&b, vec![lan_link("a", "fd5a::10", 7310, lan_a, 1)]);
+                set_topology(&a, vec![lan_link("b", "fd5a::9", 7309, lan_b, 1)]);
+                assert_eq!(record_of(&a, "b").owner, Owner::Peer);
+                let mut probes = Vec::new();
+                for (at, total) in [(10, 1), (510, 2), (1010, 3), (5000, 3)] {
+                    tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+                    probes.extend(probes_sent(&a, &mut egress));
+                    assert_eq!(probes.len(), total, "at {at} ms");
+                }
+                assert!(probes.iter().all(|(dst, _)| *dst == lan_b));
+                let (_, last) = probes.pop().unwrap();
+                let reply = answer(&b, last, lan_a).expect("b answers");
+                let counters = crate::counters::FastpathCounters::default();
+                deliver(&a, reply, lan_b, &counters);
+                assert_eq!(verified(&counters), 0, "the run has ended");
+            })
+            .await
+    }
+
+    /// The owner "a" and the peer "b" of a same-NAT link with the pair key
+    /// `[key; 32]`, each with the other's LAN candidate: (a, a's egress, b,
+    /// b's egress, a's LAN candidate, b's). `port` picks the addresses.
+    fn lan_pair(
+        port: u16,
+        key: u8,
+    ) -> (
+        Arc<Assembly>,
+        EgressRx,
+        Arc<Assembly>,
+        EgressRx,
+        SocketAddr,
+        SocketAddr,
+    ) {
+        let lan_a = SocketAddr::from(([10, 1, 0, 10], port));
+        let lan_b = SocketAddr::from(([10, 1, 0, 20], port));
+        let (a, egress_a) = driven_zode("fd5a::10", "a", None);
+        let (b, egress_b) = driven_zode("fd5a::20", "b", None);
+        set_topology(&b, vec![lan_link("a", "fd5a::10", port + 1, lan_a, key)]);
+        set_topology(&a, vec![lan_link("b", "fd5a::20", port, lan_b, key)]);
+        assert_eq!(record_of(&a, "b").owner, Owner::ThisZode);
+        (a, egress_a, b, egress_b, lan_a, lan_b)
+    }
+
+    /// L5: an owner whose probes go unanswered holds its first dial for
+    /// the grace, then dials `Link.peer`.
+    #[tokio::test(start_paused = true)]
+    async fn test_owner_without_verification_dials_link_peer_after_the_grace() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7411");
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7411, lan_b, 1)]);
+                tokio::time::sleep(LAN_PROBE_GRACE - Duration::from_millis(10)).await;
+                assert!(zode_connections(&a).is_empty(), "the first dial is held");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(connection_addrs(&a), vec![peer_addr(7411)]);
+                let probes = probes_sent(&a, &mut egress);
+                assert_eq!(probes.len(), 3);
+                assert!(probes.iter().all(|(dst, _)| *dst == lan_b));
+            })
+            .await
+    }
+
+    /// L4, L5, L6: a real reply from the LAN candidate during the grace
+    /// dials it at once; the connection's peer entry is at the LAN address
+    /// (keep-alives follow it), and the rule 6 redial goes there too, while
+    /// `dial_addr` stays `Link.peer`.
+    #[tokio::test(start_paused = true)]
+    async fn test_verification_during_the_grace_dials_the_lan_address_at_once() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, mut egress, b, _eb, lan_a, lan_b) = lan_pair(7412, 1);
+                settle().await;
+                let (dst, probe) = probes_sent(&a, &mut egress).remove(0);
+                assert_eq!(dst, lan_b);
+                let reply = answer(&b, probe, lan_a).expect("b answers");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let counters = crate::counters::FastpathCounters::default();
+                deliver(&a, reply, lan_b, &counters);
+                settle().await;
+                assert_eq!(verified(&counters), 1);
+                assert_eq!(connection_addrs(&a), vec![lan_b], "dialed at once");
+                let record = record_of(&a, "b");
+                assert_eq!(record.dial_addr, Some(peer_addr(7412)));
+
+                let first = record.link_id.unwrap();
+                a.process_link_state_event(first, LinkEvent::Close(TerminateReason::Reset))
+                    .unwrap();
+                // The redial comes once the closed attempt has let go of
+                // the address (rule 6 retries about once a second).
+                tokio::time::sleep(Duration::from_millis(3500)).await;
+                let redial = record_of(&a, "b").link_id.unwrap();
+                assert_ne!(redial, first);
+                assert_eq!(connection_addrs(&a), vec![lan_b], "the redial too");
+            })
+            .await
+    }
+
+    /// L4: a real reply from another source, or to a run a key change has
+    /// since replaced, verifies nothing: the owner dials `Link.peer` after
+    /// the grace.
+    #[tokio::test(start_paused = true)]
+    async fn test_reply_from_another_source_or_to_a_replaced_run_does_not_verify() {
+        LocalSet::new()
+            .run_until(async {
+                let counters = crate::counters::FastpathCounters::default();
+
+                let (a, mut egress, b, _eb, lan_a, lan_b) = lan_pair(7413, 1);
+                settle().await;
+                let (_, probe) = probes_sent(&a, &mut egress).remove(0);
+                let reply = answer(&b, probe, lan_a).expect("b answers");
+                let other_port = SocketAddr::new(lan_b.ip(), lan_b.port() + 1);
+                deliver(&a, reply, other_port, &counters);
+                tokio::time::sleep(LAN_PROBE_GRACE - Duration::from_millis(20)).await;
+                assert!(zode_connections(&a).is_empty());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(connection_addrs(&a), vec![peer_addr(7413)]);
+
+                let (a, mut egress, b, _eb, lan_a, lan_b) = lan_pair(7414, 1);
+                settle().await;
+                let (_, probe) = probes_sent(&a, &mut egress).remove(0);
+                let reply = answer(&b, probe, lan_a).expect("b answers");
+                // The key changes: a new run replaces the one b answered.
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7414, lan_b, 2)]);
+                deliver(&a, reply, lan_b, &counters);
+                tokio::time::sleep(LAN_PROBE_GRACE - Duration::from_millis(20)).await;
+                assert!(zode_connections(&a).is_empty());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(connection_addrs(&a), vec![peer_addr(7414)]);
+
+                assert_eq!(verified(&counters), 0);
+            })
+            .await
+    }
+
+    /// L1, L2: the non-owner probes too (to open its firewalls), and its
+    /// run verifies on a real reply, but it never dials.
+    #[tokio::test(start_paused = true)]
+    async fn test_non_owner_probes_and_never_dials() {
+        LocalSet::new()
+            .run_until(async {
+                let (owner, _eo, non_owner, mut egress, lan_owner, lan_non_owner) =
+                    lan_pair(7415, 1);
+                assert_eq!(record_of(&non_owner, "a").owner, Owner::Peer);
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                let mut probes = probes_sent(&non_owner, &mut egress);
+                assert_eq!(probes.len(), 3);
+                assert!(probes.iter().all(|(dst, _)| *dst == lan_owner));
+                let (_, last) = probes.pop().unwrap();
+                let reply = answer(&owner, last, lan_non_owner).expect("the owner answers");
+                let counters = crate::counters::FastpathCounters::default();
+                deliver(&non_owner, reply, lan_owner, &counters);
+                assert_eq!(verified(&counters), 1);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert!(
+                    zode_connections(&non_owner).is_empty(),
+                    "the non-owner dialed"
+                );
+            })
+            .await
+    }
+
+    /// The probes waiting in `egress` to `dst` ([probes_sent]): how many.
+    fn probes_to(asm: &Arc<Assembly>, egress: &mut EgressRx, dst: SocketAddr) -> usize {
+        probes_sent(asm, egress)
+            .iter()
+            .filter(|(to, _)| *to == dst)
+            .count()
+    }
+
+    /// L2: a run starts when a link is new, when its LAN candidate or key
+    /// changes, and when the owner opens a new window, and on no other
+    /// `setTopology`.
+    #[tokio::test(start_paused = true)]
+    async fn test_probe_runs_restart_only_on_their_triggers() {
+        LocalSet::new()
+            .run_until(async {
+                let (lan, moved) = (sock("10.1.0.9:7416"), sock("10.1.0.9:7417"));
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                let link = |lan_peer, key| vec![lan_link("b", "fd5a::9", 7416, lan_peer, key)];
+                for _ in 0..5 {
+                    set_topology(&a, link(lan, 1));
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan), 3, "the same topology");
+                set_topology(&a, link(lan, 2));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan), 3, "a new key");
+                set_topology(&a, link(moved, 2));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(probes_to(&a, &mut egress, moved), 3, "a new LAN candidate");
+
+                // The owner: a push inside its window starts no run; one
+                // after the window failed does (rule 13).
+                let lan = sock("10.1.0.20:7418");
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                let link = vec![lan_link("c", "fd5a::20", 7418, lan, 1)];
+                set_topology(&a, link.clone());
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                set_topology(&a, link.clone());
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan), 3, "inside the window");
+                tokio::time::sleep(PAST_THE_WINDOW).await;
+                assert_eq!(record_of(&a, "c").state, RecordState::Failed);
+                set_topology(&a, link);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan), 3, "the retry's window");
+            })
+            .await
+    }
+
+    /// L3, A1: an answering window is open for every keyed link that is
+    /// not up, owner or not, with or without a LAN candidate, and for no
+    /// unkeyed link. Link up closes it, and so does leaving the topology.
+    /// A window that expired is reopened by an unchanged push, which starts
+    /// no run.
+    #[tokio::test(start_paused = true)]
+    async fn test_answering_windows_follow_the_links() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                let mut no_lan_peer =
+                    lan_link("owns-no-lan", "fd5a::21", 7421, sock("10.1.0.21:7421"), 3);
+                no_lan_peer.lan_peer = None;
+                let waits_lan = sock("10.1.0.8:7422");
+                let links = |with_waits: bool| {
+                    let mut links = vec![
+                        lan_link("owns", "fd5a::20", 7420, sock("10.1.0.20:7420"), 1),
+                        no_lan_peer.clone(),
+                        peer("unkeyed", "fd5a::22", 7423),
+                        lan_link("waits-2", "fd5a::7", 7424, sock("10.1.0.7:7424"), 5),
+                    ];
+                    if with_waits {
+                        links.push(lan_link("waits", "fd5a::8", 7422, waits_lan, 2));
+                    }
+                    links
+                };
+                set_topology(&a, links(true));
+                for key in [1, 2, 3, 5] {
+                    assert!(answers(&a, key, 1), "key {key}");
+                }
+                assert!(!answers(&a, 4, 1), "no window for an unkeyed link");
+
+                // Link up closes the owner's window.
+                tokio::time::sleep(LAN_PROBE_GRACE + Duration::from_millis(10)).await;
+                let link_id = record_of(&a, "owns").link_id.expect("dialed");
+                bring_up(&a, link_id, "owns");
+                assert!(!answers(&a, 1, 2), "link up closed it");
+                // The up link stays up while the test waits below.
+                let up = link_id;
+
+                // Leaving the topology closes the non-owner's window.
+                set_topology(&a, links(false));
+                assert!(!answers(&a, 2, 2), "left the topology");
+
+                // An expired window is reopened by an unchanged push (A1),
+                // which starts no probe run. The windows run on the std
+                // clock, which paused tokio time does not move, so the test
+                // ages the window itself.
+                sleep_answering_keep_alives(&a, up, Duration::from_secs(3)).await;
+                zbolt_sent(&a, &mut egress);
+                let aged = std::time::Instant::now() - crate::zode_link_record::LINK_UP_WINDOW;
+                a.probes.answering.open_at("waits-2", pair_key(5), aged);
+                assert!(!answers(&a, 5, 3), "expired");
+                set_topology(&a, links(false));
+                assert!(answers(&a, 5, 4), "reopened");
+                sleep_answering_keep_alives(&a, up, Duration::from_secs(3)).await;
+                assert!(probes_sent(&a, &mut egress).is_empty(), "no run");
+            })
+            .await
+    }
+
+    /// A1, rule 13a: a LAN link that went down on both ends comes back
+    /// over the LAN address on the unchanged re-proposal. The owner's new
+    /// window probes; the non-owner, whose record is down, answers, and
+    /// starts no run of its own.
+    #[tokio::test(start_paused = true)]
+    async fn test_down_link_reprobe_is_answered_by_the_non_owner() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, mut egress_a, b, mut egress_b, lan_a, lan_b) = lan_pair(7425, 1);
+                let links_a = vec![lan_link("b", "fd5a::20", 7425, lan_b, 1)];
+                let links_b = vec![lan_link("a", "fd5a::10", 7426, lan_a, 1)];
+                let counters = crate::counters::FastpathCounters::default();
+                // `a` dials over the LAN when b answers its first probe.
+                let dial_over_the_lan = |egress: &mut EgressRx| {
+                    let (_, probe) = probes_sent(&a, egress).remove(0);
+                    let reply = answer(&b, probe, lan_a).expect("b answers");
+                    deliver(&a, reply, lan_b, &counters);
+                };
+                settle().await;
+                dial_over_the_lan(&mut egress_a);
+                settle().await;
+                assert_eq!(connection_addrs(&a), vec![lan_b]);
+                let dialed = record_of(&a, "b").link_id.unwrap();
+                bring_up(&a, dialed, "b");
+                let answered = answered_up(&b, "a", 7627);
+
+                for (asm, link_id) in [(&a, dialed), (&b, answered)] {
+                    asm.process_link_state_event(link_id, LinkEvent::Close(TerminateReason::Reset))
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert_eq!(record_of(&a, "b").state, RecordState::Down);
+                assert_eq!(record_of(&b, "a").state, RecordState::Down);
+                zbolt_sent(&a, &mut egress_a);
+                zbolt_sent(&b, &mut egress_b);
+
+                set_topology(&b, links_b);
+                set_topology(&a, links_a);
+                settle().await;
+                dial_over_the_lan(&mut egress_a);
+                settle().await;
+                assert_eq!(verified(&counters), 2);
+                assert_eq!(connection_addrs(&a), vec![lan_b], "back over the LAN");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert!(probes_sent(&b, &mut egress_b).is_empty(), "b started a run");
+            })
+            .await
+    }
+
+    /// H4, defence in depth: a LAN candidate outside the private ranges is
+    /// ignored: nothing probes it, and the owner dials `Link.peer` at once.
+    #[tokio::test(start_paused = true)]
+    async fn test_lan_peer_outside_the_private_ranges_is_ignored() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                let public = sock("198.51.100.7:7430");
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7430, public, 1)]);
+                assert_eq!(record_of(&a, "b").lan_peer, None);
+                assert_eq!(connection_addrs(&a), vec![peer_addr(7430)]);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert!(probes_sent(&a, &mut egress).is_empty());
+            })
+            .await
+    }
+
+    /// A2 (L3a), the g123 order: the owner's first run ends unanswered and
+    /// it dials `Link.peer`. When the late non-owner's probe reaches it,
+    /// it runs exactly once more in that window; a reply to that run makes
+    /// its next redial go to the LAN address. A probe from another source,
+    /// or on the non-owner, starts nothing.
+    #[tokio::test(start_paused = true)]
+    async fn test_owner_reprobes_once_when_the_late_non_owner_probes_it() {
+        LocalSet::new()
+            .run_until(async {
+                let (lan_a, lan_b) = (sock("10.1.0.10:7450"), sock("10.1.0.20:7450"));
+                let (a, mut egress_a) = driven_zode("fd5a::10", "a", None);
+                let (b, mut egress_b) = driven_zode("fd5a::20", "b", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7450, lan_b, 1)]);
+                tokio::time::sleep(LAN_PROBE_GRACE + Duration::from_millis(10)).await;
+                assert_eq!(connection_addrs(&a), vec![peer_addr(7450)]);
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                assert_eq!(probes_sent(&a, &mut egress_a).len(), 3, "unanswered");
+
+                // At 4 s the non-owner learns the link, and probes.
+                set_topology(&b, vec![lan_link("a", "fd5a::10", 7451, lan_a, 1)]);
+                settle().await;
+                let (_, probe) = probes_sent(&b, &mut egress_b).remove(0);
+                assert!(answer(&a, probe, lan_b).is_some(), "the owner answers");
+                probe_received(&a, "b", lan_b);
+                probe_received(&a, "b", lan_b);
+                settle().await;
+                let (_, again) = probes_sent(&a, &mut egress_a).remove(0);
+                let reply = answer(&b, again, lan_a).expect("b answers");
+                let counters = crate::counters::FastpathCounters::default();
+                deliver(&a, reply, lan_b, &counters);
+                assert_eq!(verified(&counters), 1);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(
+                    probes_sent(&a, &mut egress_a).is_empty(),
+                    "one triggered run per window, and it verified"
+                );
+
+                // Another source, or the non-owner, starts nothing. (b's
+                // own run, from its topology, is over by now.)
+                assert_eq!(probes_sent(&b, &mut egress_b).len(), 2, "b's run");
+                probe_received(&a, "b", sock("10.1.0.21:7450"));
+                probe_received(&b, "a", lan_a);
+                settle().await;
+                assert!(probes_sent(&a, &mut egress_a).is_empty());
+                assert!(probes_sent(&b, &mut egress_b).is_empty());
+
+                // The next redial goes to the verified LAN address.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert!(
+                    connection_addrs(&a).contains(&lan_b),
+                    "{:?}",
+                    connection_addrs(&a)
+                );
+            })
+            .await
+    }
+
+    /// A2: the triggered check is once per owner window, not per pair key:
+    /// a key change inside the window starts its own run (L2) but no second
+    /// triggered one.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_key_change_keeps_the_window_s_triggered_check() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7452");
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    6,
+                    "run and triggered run"
+                );
+
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 2)]);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan_b), 3, "the new key's run");
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(
+                    matches!(record_of(&a, "b").state, RecordState::Dialing { .. }),
+                    "still the same window"
+                );
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    0,
+                    "no second triggered run"
+                );
+            })
+            .await
+    }
+
+    /// A2: the once-per-window mark stays with the link record, not with
+    /// the pair key: a topology that drops the LAN fields and brings them
+    /// back inside the same owner window starts its own run (L2) but no
+    /// second triggered one.
+    #[tokio::test(start_paused = true)]
+    async fn test_losing_the_key_keeps_the_window_s_triggered_check() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7452");
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    6,
+                    "run and triggered run"
+                );
+
+                set_topology(&a, vec![peer("b", "fd5a::20", 7452)]);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert_eq!(probes_to(&a, &mut egress, lan_b), 3, "the L2 run");
+                probe_received(&a, "b", lan_b);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(
+                    matches!(record_of(&a, "b").state, RecordState::Dialing { .. }),
+                    "still the same window"
+                );
+                assert_eq!(
+                    probes_to(&a, &mut egress, lan_b),
+                    0,
+                    "no second triggered run"
+                );
+            })
+            .await
+    }
+
+    /// L4: a verification belongs to the LAN candidate it was made for. A
+    /// topology that moves the candidate away and back inside the same
+    /// owner window and key does not bring the old verification back: the
+    /// path must verify again before a dial uses it.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_candidate_change_forgets_the_verification() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7452");
+                let lan_c = sock("10.1.0.30:7452");
+                let (a, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(a.zode_links.set_verified("b", lan_b));
+                let target = |a: &Arc<Assembly>| {
+                    let inner = a.zode_links.inner.lock().unwrap();
+                    let (_, record) = inner.records.get("b").unwrap();
+                    dial_target(record, inner.lan.get("b"))
+                };
+                assert_eq!(target(&a), Some(lan_b), "verified");
+
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_c, 1)]);
+                set_topology(&a, vec![lan_link("b", "fd5a::20", 7452, lan_b, 1)]);
+                assert!(
+                    matches!(record_of(&a, "b").state, RecordState::Dialing { .. }),
+                    "still the same window"
+                );
+                assert_eq!(
+                    target(&a),
+                    Some(sock("127.0.0.1:7452")),
+                    "not verified again yet"
+                );
+            })
+            .await
+    }
+
+    /// L1, L3: a relay given LAN fields probes nothing and answers nothing.
+    #[tokio::test(start_paused = true)]
+    async fn test_relay_probes_and_answers_nothing() {
+        LocalSet::new()
+            .run_until(async {
+                let (relay, mut egress) = driven_relay("fd5a::10", "relay");
+                set_topology(
+                    &relay,
+                    vec![
+                        lan_link("za", "fd5a::1", 7431, sock("10.1.0.1:7431"), 1),
+                        lan_link("zb", "fd5a::20", 7432, sock("10.1.0.20:7432"), 2),
+                    ],
+                );
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert!(zbolt_sent(&relay, &mut egress).is_empty());
+                assert!(!answers(&relay, 1, 1) && !answers(&relay, 2, 1));
+            })
+            .await
+    }
+
+    /// The V3 acceptance's sink (H1, H3): a LAN candidate that is no Zode,
+    /// only a UDP sink, pushed for two minutes on two links with a key
+    /// change at every push, and fed forged replies. It gets nothing but
+    /// probes the budget lets out, never a ZDP byte or a dial, and nothing
+    /// verifies.
+    #[tokio::test(start_paused = true)]
+    async fn test_lan_peer_sink_gets_only_metered_probes() {
+        use crate::zbolt::budget::{PROBE_DEST_MAX, PROBE_DEST_WINDOW};
+        use crate::zbolt::wire::{Message, ProbeFields};
+        LocalSet::new()
+            .run_until(async {
+                let sink = sock("10.99.0.7:7400");
+                let (a, mut egress) = driven_zode("fd5a::10", "a", None);
+                let counters = crate::counters::FastpathCounters::default();
+                let start = tokio::time::Instant::now();
+                let mut at_sink = Vec::new();
+                for step in 0..240u32 {
+                    if step % 4 == 0 {
+                        let key = if step % 8 == 0 { 11 } else { 12 };
+                        let links = vec![
+                            lan_link("b", "fd5a::20", 7440, sink, key),
+                            lan_link("c", "fd5a::5", 7441, sink, key),
+                        ];
+                        set_topology(&a, links);
+                        assert_eq!(record_of(&a, "b").owner, Owner::ThisZode);
+                        assert_eq!(record_of(&a, "c").owner, Owner::Peer);
+                        let mut forged = ProbeFields {
+                            key_id: pair_key(key).key_id(),
+                            nonce: [0; 16],
+                            tag: [0; 16],
+                        };
+                        aws_lc_rs::rand::fill(&mut forged.nonce).unwrap();
+                        aws_lc_rs::rand::fill(&mut forged.tag).unwrap();
+                        deliver(&a, Message::ProbeReply(forged), sink, &counters);
+                        // A2 driven as an attacker would: "probes" from
+                        // the sink, for both links.
+                        probe_received(&a, "b", sink);
+                        probe_received(&a, "c", sink);
+                    }
+                    for (dst, message) in to_addr_sent(&a, &mut egress) {
+                        if dst == sink {
+                            assert!(matches!(message, Some(Message::Probe(_))), "{message:?}");
+                            at_sink.push(tokio::time::Instant::now() - start);
+                        }
+                    }
+                    for addr in connection_addrs(&a) {
+                        assert_eq!(addr, peer_addr(7440), "a dialed only Link.peer");
+                    }
+                    a.peer_table.for_each(|(_, peer)| {
+                        assert_ne!(peer.substrate_addr, sink, "a peer entry at the sink");
+                    });
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                assert!(!at_sink.is_empty(), "no probe reached the sink");
+                for (i, from) in at_sink.iter().enumerate() {
+                    let in_window = at_sink[i..]
+                        .iter()
+                        .take_while(|at| **at < *from + PROBE_DEST_WINDOW)
+                        .count();
+                    assert!(in_window <= PROBE_DEST_MAX, "{in_window} from {from:?}");
+                }
+                assert_eq!(verified(&counters), 0);
             })
             .await
     }

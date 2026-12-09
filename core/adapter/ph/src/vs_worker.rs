@@ -76,6 +76,8 @@ pub async fn launch(
                 zpr_addr: node_zpr_addr,
                 state,
                 a2a_dh_pubkey,
+                // Afresh at every connect: the host may have moved networks.
+                lan_addr: crate::zbolt::lan_candidate(&asm.config.get()),
             };
 
             // Race the connect call against lifecycle events. We use a bool here because

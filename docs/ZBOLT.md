@@ -18,8 +18,9 @@ egress, or the ZPI that ZBOLT reserves. Read it with
 master plan is retired; its decisions are in "Design decisions" below and
 the work it left open is under "Deferred". See "Implementation status" for
 what runs today. ZBOLT v1.1 (direct links between Zodes behind the same
-NAT, umbrella org-zpr/zl-zipline#338) is in progress: its probe protocol is
-described below, its link-layer rules are not built yet.
+NAT, umbrella org-zpr/zl-zipline#338) is in progress: its probe protocol
+and link-layer rules are described below ("LAN candidates"); its netns test
+and closure are still to come.
 
 ---
 
@@ -33,7 +34,8 @@ small `Punch` datagrams toward the owner, which open the non-owner's NAT so
 the owner's next dial gets through.
 
 v1 targets NATs with endpoint-independent mapping (RFC 4787), with any
-filtering behaviour. Same-LAN Zodes, address-dependent ("symmetric") NATs,
+filtering behaviour; v1.1 adds two Zodes behind the same NAT ("LAN
+candidates"). Address-dependent ("symmetric") NATs,
 port-mapping protocols and relaying other than through the relay are out of
 scope; "Design decisions" records why.
 
@@ -286,6 +288,131 @@ behind their own NAT; the relay observed them at `B:pb` and `C:pc`.
 5. Echo keep-alives hold both NAT mappings open, and the visa service
    routes over the link (rule 14).
 
+## LAN candidates
+
+ZBOLT v1.1 (umbrella
+[org-zpr/zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338),
+master plan `docs/plans/2026-12-08-zbolt-v1.1.md` while it is in flight)
+brings up the direct link between two Zodes behind the same NAT, whether or
+not the NAT hairpins, over their private addresses. The relay sees both at
+the NAT's public address, so only the Zodes can say where they are on the
+site network. The site network need not be flat: the two may be on routed
+subnets.
+
+**The candidate (H4).** A Zode's LAN candidate is the local address its OS
+uses to reach the relay (its initial link's address), with its substrate
+port: `zbolt::lan_candidate`, through `dial_interface`, the same route
+lookup every dial and punch uses (a concrete `self_addr` is its own answer).
+It is reported only when it is private (`is_lan_candidate`: `10/8`,
+`172.16/12`, `192.168/16`, ULA `fc00::/7` minus ZPR space and the macOS
+placeholder; not `100.64/10`), and never by a relay or a Zode with no
+initial link or no route to it. No config key or CLI option sets it. It is
+computed afresh at every VS-API `connect`, including a self
+re-authentication, and sent as the `lan_addr` param; no Zode sends `open`.
+The visa service hands it, with a per-pair key, only to a peer observed at
+the same public IP (VISA_SERVICE.md, "LAN candidates and pair keys"), as
+`Link.lanPeer` and `Link.zboltKey`.
+
+**Hard requirement: probing is bounded and benign** (operator,
+2026-12-08). The hosts Zodes run on may run other software, autonomous
+agents included, that wants to communicate in ways policy does not allow.
+ZBOLT must never give it a channel, and must never become a traffic
+generator.
+
+- **H1. Bounded, always.** Every Probe and ProbeReply a Zode sends counts
+  against a fixed per-Zode and a fixed per-destination budget, enforced at
+  one point every probe and reply passes ("Sending"). Exceeding either drops
+  the datagram and counts it. Nothing can raise or reset the budgets: they
+  are compiled in and meter wall-clock time. Running out costs only a
+  direct link.
+- **H2. Nothing chosen by the host goes on the wire.** A probe is a type, a
+  key id, a random nonce and a tag under the pair key. The key is never
+  logged, never shown by `ph-cli` and never written to disk.
+- **H3. No amplification, no handshake to an unproven address.** A Zode
+  answers only a Probe that verifies under the key of a pair in its
+  answering window, once per nonce, with a same-size reply to the probe's
+  source. The owner sends a ZDP handshake to a LAN candidate only after an
+  authenticated ProbeReply came from exactly that address, in answer to one
+  of its own nonces.
+- **H4. The candidate is `ph`'s own observation**, at most one, private
+  only (above). Software with root on the host already controls the Zode;
+  H1 and H3 still hold for it.
+- **H5. Few distinct targets.** The visa service holds at most one
+  candidate per Zode, fixed for a session, and refuses a different one
+  within `LAN_CANDIDATE_MIN_CHANGE` (60 s) of the last, across disconnects.
+
+**Who probes, when** (the L-rules, mirroring the P-rules). The probe
+mechanics (wire, tags, budget, answering, runs and verification) are
+`zbolt`'s, above; the link layer (`zode_links.rs`) decides whether and when.
+
+- **L1. Eligibility.** A topology link is probed when it has `lanPeer` and
+  `zboltKey`, this Zode is not a relay, the link is not the initial link,
+  and its record is not `Up` (`probe_target`). Both ends probe: the owner to
+  find a path to dial, the non-owner to open stateful firewalls between the
+  subnets in its direction. A `lanPeer` outside the private ranges is
+  ignored and logged (defence in depth: the decoder refuses one too).
+- **L2. Trigger and run.** A run starts when an eligible link first
+  appears, when its `lanPeer` or key changes (by key id), and when the
+  owner's record opens a new link-up window (the first, or a rule 13
+  retry); not on every `setTopology`, since every peer's session start
+  re-pushes topology and restarting on each would spend the
+  per-destination budget on a busy site. A run (`probe_task`) sends
+  `PROBES_PER_RUN` (3) probes `PROBE_INTERVAL` (500 ms) apart, then waits up
+  to `LAN_PROBE_GRACE` for a reply and ends: about 2 s. It stops early when
+  a reply verifies, when the link comes up or leaves the topology, when a
+  new run replaces it, or when the Zode stops. At most one run per peer CN;
+  the run tasks live in a `RunSet`, the per-CN task registry the Puncher
+  uses too.
+  - **A2, the triggered check** (L3a, a coordinator call). The owner may
+    learn a link up to about 4 s before the non-owner (gate g123), so its
+    run can end before anyone answers. When the owner answers an
+    authenticated Probe (`Probes::incoming`) whose source is exactly its
+    `lanPeer`, in its link-up window, with nothing verified in that window
+    and no run in progress, it starts one more run, at most once per window
+    (`triggered_check`, `probe_received`, as in ICE, RFC 8445 section
+    7.3.1.4). An authenticated packet starts only metered probes, never a
+    dial.
+- **L3. Answering.** Every `setTopology` that keeps a keyed link non-up
+  opens (or reopens) its answering window (A1, a coordinator call), whether
+  or not this end has a `lanPeer` to probe: an end with no candidate must
+  still answer, and a non-owner that learns a link late, or whose record is
+  `down` when the link is re-proposed (rule 13a), must answer the owner's
+  retry. Opening sends nothing. The window closes, keeping its replay cache,
+  when the link comes up, has no key, or is up; it is retired, cache and
+  all, when the peer leaves the topology ("Receiving").
+- **L4. Verification.** A ProbeReply verifies when its tag checks, its
+  nonce is one of the current run's, and its source is exactly that run's
+  `lanPeer` ("Receiving"). For the owner, the candidate is then verified for
+  the link-up window it was verified in (`set_verified`); a new window needs
+  a new verification. A non-owner's verification changes nothing.
+- **L5. Dial target and timing (owner).** The owner dials the candidate
+  verified in its current window, if there is one, else `Link.peer`
+  (`dial_target`): the first dial and every rule 6 redial alike. When a link
+  has `lanPeer`, the owner's record holds each window's first dial, the
+  rule 13 retry's too, until the candidate verifies (it dials at once) or
+  `LAN_PROBE_GRACE` (1 s) passes (`Timer::LanGrace`, `Event::PathVerified`).
+  A verification after that changes no timing; the next redial picks the
+  target. The verified candidate is kept beside the record (`LanPath`), not
+  in it.
+- **L6. Nothing else changes.** A link that comes up over a LAN candidate
+  is an ordinary Zode link: the return-address check, Noise, the CN check,
+  Hello, reporting and rules 12-14 are as today, and its keep-alives follow
+  the peer entry's address, the LAN address. `LinkRecord.dial_addr` stays
+  `Link.peer`. A link that fails over every path is reported `failed` once.
+
+**Walkthrough.** zb (the owner) on `10.1.0.5`, zc on `10.2.0.7`, two subnets
+routed by one site firewall at public address `P`, which does not hairpin.
+
+1. The visa service sees both at `P` and sends zb `peer = P:pc`,
+   `lanPeer = 10.2.0.7:pz` and key `K`, and zc the mirror image.
+2. Both start a run. zc's probe to `10.1.0.5:pz` opens the firewall's
+   inter-subnet state, if any, in its direction; zb answers it.
+3. zb's probe reaches zc; zc answers. zb verifies the reply and dials
+   `10.2.0.7:pz` at once, inside its 1 s hold.
+4. Noise, the CN check and Hello run as for any link; both report `up`.
+5. Had no reply verified, zb would dial `P:pc` after 1 s, and the pair would
+   end on the hairpin or the relay as in v1.
+
 ## Security
 
 - **Sending.** A Zode punches only addresses the visa service gave it as
@@ -301,8 +428,18 @@ behind their own NAT; the relay observed them at `B:pb` and `C:pc`.
   handshake that would set that up fails.
 - **No identity on the wire.** A punch says nothing an observer of the UDP
   header doesn't already know.
-- **Link authentication is unchanged.** A hole in a NAT only lets the owner's
-  handshake arrive. The return-address check, CA-signed certificates and the
+- **Probing** (H1-H5 above). A Zode probes only a peer's own report, passed
+  on only under the visa service's same-public-IP gate, one private address
+  per Zode, rate-limited in its changes; every probe and reply is metered.
+  A probe carries nothing from outside `ph`. Without the pair key a probe
+  or reply cannot be forged; a replayed probe gets at most one same-size
+  reply per nonce, inside the window and the budget; a replayed reply has a
+  nonce the owner no longer awaits. A compromised Zode holds the keys of its
+  own pairs only. What is left is accepted (operator, 2026-12-08): a
+  compromised Zode that shares a peer's public IP can make that peer send a
+  few fixed-format probes to one private address the peer can reach.
+- **Link authentication is unchanged.** A hole in a NAT, or a LAN path,
+  only lets the owner's handshake arrive. The return-address check, CA-signed certificates and the
   CN rules still decide whether a link exists.
 
 ## Counters
@@ -439,11 +576,6 @@ has no per-link punching state; the counters are the view.
 
 ### Deferred
 
-- **Two Zodes on the same LAN.** Who may say which LAN address to dial
-  (#264 decided a Zode never names its own address), LAN discovery versus
-  visa-service-relayed candidates, and ranking a LAN candidate against a
-  public one.
-  [zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
 - **Address-dependent ("symmetric") NATs, port-mapping protocols (UPnP IGD,
   NAT-PMP, PCP), and delaying the owner's first dial** if the Linux-NAT
   pitfall shows up in the field.
@@ -484,13 +616,19 @@ has no per-link punching state; the counters are the view.
 - **Built (org-zpr/zl-zipline#341):** `Probe` and `ProbeReply` on the wire,
   their authentication, the answering windows and replay caches, the probe
   runs and reply verification, the probe budget at the egress guard, the
-  eight probe counters, and the fuzz target's receive stage. Nothing opens
-  an answering window or starts a run yet, so a Zode sends no probe and
-  answers none until the link layer uses them
-  ([org-zpr/zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)).
+  eight probe counters, and the fuzz target's receive stage.
+- **Built (org-zpr/zl-zipline#342):** the LAN candidate and its report on
+  `connect` (`zbolt::lan_candidate`), the L-rules in the link layer
+  (`probe_target`, `probe_task`, the answering-window hooks, A1),
+  verification and the owner's held first dial and dial target (L4, L5),
+  and the triggered check (A2: `triggered_check`, `probe_received`,
+  `run_incoming_probes`). Unit and link-layer tests only, among them a
+  sink test: a `lanPeer` that is no Zode gets only metered probes, never a
+  ZDP byte or a dial. The netns test of two Zodes on two subnets behind one
+  NAT is [org-zpr/zl-zipline#343](https://github.com/org-zpr/zl-zipline/issues/343).
 - ZBOLT datagrams are not captured by the packet-capture facility.
-- There is no per-link "punching" state in `ph-cli link show`; the counters
-  are the only view.
+- There is no per-link "punching" or "probing" state in `ph-cli link show`;
+  the counters are the only view.
 
 ## Where the code lives
 
@@ -511,6 +649,12 @@ All paths under `core/adapter/ph/src/` unless noted.
 | Punch runs: cadence, window, cancellation | `zbolt/puncher.rs` (`Puncher`, `PUNCH_INTERVAL`) |
 | Sending one punch or probe (fresh packet, source interface, to-address egress) | `zbolt/mod.rs` (`send`, `punch_sender`) |
 | Whether to punch (P1) and when to start and stop (P2, P4) | `zode_links.rs` (`punch_target`, `apply_topology`, `link_up`) |
+| The per-CN task registry of punch runs and probe tasks | `zbolt/runs.rs` (`RunSet`) |
+| The LAN candidate | `zbolt/mod.rs` (`lan_candidate`); sent by `vs_worker.rs` and `vss_worker.rs` (`spawn_self_reauth`) through `libnode2/src/vsconn.rs` (`NodeConnect::lan_addr`) |
+| Whether and when to probe and answer (L1-L3, A1) | `zode_links.rs` (`probe_target`, `probe_if_triggered`, `probe_task`, `PROBE_INTERVAL`, `apply_topology`, `link_up`) |
+| Verification and the owner's dial target (L4, L5) | `zode_links.rs` (`lan_path_verified`, `set_verified`, `dial_target`, `LanPath`) |
+| The owner's held first dial (L5) | `zode_link_record.rs` (`LAN_PROBE_GRACE`, `Timer::LanGrace`, `Event::PathVerified`) |
+| The triggered check (A2) | `zode_links.rs` (`triggered_check`, `probe_received`, `run_incoming_probes`), spawned in `main.rs` |
 | The Puncher's owner | `assembly.rs` (`Assembly::puncher`) |
 | Counters | `counters.rs` |
 | Fuzz target | `core/fuzz/fuzz_targets/fuzz_zbolt_wire.rs` |

@@ -92,6 +92,9 @@ pub struct NodeConnect {
     pub zpr_addr: IpAddr,
     pub state: StateFlag,
     pub a2a_dh_pubkey: x25519_dalek::PublicKey, // node's own public key
+    /// This Zode's LAN candidate (ZBOLT v1.1, docs/ZBOLT.md), its own
+    /// observation, sent as the `lan_addr` param. `None` reports none.
+    pub lan_addr: Option<SocketAddr>,
 }
 
 #[derive(Debug)]
@@ -903,14 +906,19 @@ impl VSConn {
         vs_service: &vsapi2::visa_service::Client,
         req: NodeConnect,
     ) -> Result<vsapi2::v_s_handle::Client, VSApiError> {
+        let mut params = vec![
+            Param::new_ip(pname::ZPR_ADDR.into(), req.zpr_addr),
+            // adding node's own public key as param
+            Param::new_x25519_pubkey(pname::A2A_DH_PUBKEY.into(), req.a2a_dh_pubkey),
+        ];
+        // ZBOLT v1.1: the Zode's own LAN candidate, when it has one.
+        if let Some(lan_addr) = req.lan_addr {
+            params.push(Param::new_str(pname::LAN_ADDR.into(), lan_addr.to_string()));
+        }
         let vs_cr = VSConnectRequest {
             cn: self.node_cn.clone(),
             ctype: req.connect_type(),
-            params: Some(vec![
-                Param::new_ip(pname::ZPR_ADDR.into(), req.zpr_addr),
-                // adding node's own public key as param
-                Param::new_x25519_pubkey(pname::A2A_DH_PUBKEY.into(), req.a2a_dh_pubkey),
-            ]),
+            params: Some(params),
         };
 
         debug!(target: VS_RPC, "VS-API -> connect (type = {:?})", vs_cr.ctype);
@@ -1722,6 +1730,7 @@ pub(crate) fn tls_connect() -> TlsConnector {
 mod tests {
     use super::*;
     use aws_lc_rs::rsa::KeySize;
+    use zpr::vsapi_types::ParamValue;
 
     impl VSConn {
         /// Construct a VSConn with a custom connect function.
@@ -2012,6 +2021,8 @@ mod tests {
         reauth_requests: Vec<ReauthRequest>,
         /// The param names of every `connect` the fake served, in order.
         connect_param_names: Vec<Vec<String>>,
+        /// The value of every `lan_addr` param the fake was sent, in order.
+        connect_lan_addrs: Vec<String>,
         /// The reason of every `notifyDisconnect` the fake served, in order
         /// (zl-zipline#284).
         disconnects: Vec<zpr::vsapi_types::DisconnectReason>,
@@ -2068,13 +2079,17 @@ mod tests {
         ) -> Result<(), capnp::Error> {
             let req = VSConnectRequest::try_from(params.get()?.get_req()?)
                 .map_err(|e| capnp::Error::failed(format!("bad connect request: {e:?}")))?;
-            let names = req
-                .params
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.name)
-                .collect();
-            self.state.borrow_mut().connect_param_names.push(names);
+            let params = req.params.unwrap_or_default();
+            let mut state = self.state.borrow_mut();
+            for p in &params {
+                if let (pname::LAN_ADDR, ParamValue::StrParam(value)) = (p.name.as_str(), &p.value)
+                {
+                    state.connect_lan_addrs.push(value.clone());
+                }
+            }
+            let names = params.into_iter().map(|p| p.name).collect();
+            state.connect_param_names.push(names);
+            drop(state);
             let gate: vsapi2::v_s_gate::Client = capnp_rpc::new_client(FakeVsGate {
                 state: self.state.clone(),
             });
@@ -2305,6 +2320,7 @@ mod tests {
             login_nonce_error: None,
             reauth_requests: Vec::new(),
             connect_param_names: Vec::new(),
+            connect_lan_addrs: Vec::new(),
             disconnects: Vec::new(),
             ping_delay: Duration::ZERO,
             pings_started: 0,
@@ -2416,6 +2432,7 @@ mod tests {
             zpr_addr: "10.1.1.1".parse().unwrap(),
             state: StateFlag::NoState,
             a2a_dh_pubkey: x25519_dalek::PublicKey::from([7u8; 32]),
+            lan_addr: None,
         }
     }
 
@@ -2434,6 +2451,40 @@ mod tests {
                         pname::A2A_DH_PUBKEY.to_string()
                     ]],
                 );
+
+                handle.stop().await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+            })
+            .await;
+    }
+
+    /// ZBOLT v1.1: a node given a LAN candidate reports it as one
+    /// `lan_addr` param after its ZPR address and A2A key, and nothing else.
+    #[tokio::test]
+    async fn connect_reports_the_lan_addr_it_is_given() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (handle, mut lifecycle_rx, state, task) =
+                    running_vsconn_against_fake_vs().await;
+                wait_for_run_loop(&mut lifecycle_rx).await;
+                let lan_addr: SocketAddr = "10.1.0.5:6123".parse().unwrap();
+                handle
+                    .connect(NodeConnect {
+                        lan_addr: Some(lan_addr),
+                        ..test_node_connect()
+                    })
+                    .await
+                    .expect("connect against the fake VS failed");
+
+                assert_eq!(
+                    state.borrow().connect_param_names,
+                    vec![vec![
+                        pname::ZPR_ADDR.to_string(),
+                        pname::A2A_DH_PUBKEY.to_string(),
+                        pname::LAN_ADDR.to_string(),
+                    ]],
+                );
+                assert_eq!(state.borrow().connect_lan_addrs, vec![lan_addr.to_string()]);
 
                 handle.stop().await.unwrap();
                 let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -2598,6 +2649,7 @@ mod tests {
                         zpr_addr: "10.1.1.1".parse().unwrap(),
                         state: StateFlag::HasState,
                         a2a_dh_pubkey: x25519_dalek::PublicKey::from([7u8; 32]),
+                        lan_addr: None,
                     })
                     .await
                     .expect("reauthenticate must succeed against the fake VS");
@@ -2720,6 +2772,7 @@ mod tests {
                         zpr_addr: "10.1.1.1".parse().unwrap(),
                         state: StateFlag::HasState,
                         a2a_dh_pubkey: x25519_dalek::PublicKey::from([7u8; 32]),
+                        lan_addr: None,
                     })
                     .await
                     .expect("reauthenticate must succeed against the fake VS");
@@ -2757,6 +2810,7 @@ mod tests {
                         zpr_addr: "10.1.1.1".parse().unwrap(),
                         state: StateFlag::HasState,
                         a2a_dh_pubkey: x25519_dalek::PublicKey::from([7u8; 32]),
+                        lan_addr: None,
                     })
                     .await;
                 assert!(res.is_err(), "reauthenticate must report the VS rejection");

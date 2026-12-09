@@ -385,6 +385,7 @@ pub async fn connected_vsconn(
             zpr_addr,
             state: StateFlag::NoState,
             a2a_dh_pubkey: x25519_dalek::PublicKey::from([7u8; 32]),
+            lan_addr: None,
         })
         .await
         .expect("connect against the fake VS");
