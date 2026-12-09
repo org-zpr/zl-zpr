@@ -467,14 +467,14 @@ non-expiring bootstrap authentication expiry can no longer be the criterion.
 
 Two Zodes behind the same NAT often cannot reach each other at their public
 address: many NATs do not hairpin. ZBOLT v1.1
-([#338](https://github.com/org-zpr/zl-zipline/issues/338), master plan
-`docs/plans/2026-12-08-zbolt-v1.1.md`) lets them try their LAN addresses
-instead. The visa service's part
+([#338](https://github.com/org-zpr/zl-zipline/issues/338); ZBOLT.md, "LAN
+candidates", and its "Design decisions" for the rationale) lets them try
+their LAN addresses instead. The visa service's part
 ([#340](https://github.com/org-zpr/zl-zipline/issues/340)) is to collect each
 Zode's **LAN candidate**, pass it only to peers that sit behind the same NAT,
 and give each such pair a key to authenticate its probes with. The Zode side
-(probing, and dialling a candidate only after an authenticated reply) is not
-built yet.
+(probing, and dialling a candidate only after an authenticated reply) is
+ZBOLT.md's.
 
 - **Validation.** A Zode reports its candidate as the optional `lan_addr`
   param of `connect` or `open` (a `string` in `SocketAddr` form, such as

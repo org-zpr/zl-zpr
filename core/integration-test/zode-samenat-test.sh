@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Two Zodes behind the same NAT bring up their direct link over their LAN
-# addresses (ZBOLT v1.1, zl-zipline#343): docs/ZBOLT.md, and the master
-# plan docs/plans/2026-12-08-zbolt-v1.1.md ("V4", "Who probes, when").
+# addresses (ZBOLT v1.1, zl-zipline#343): docs/ZBOLT.md, "LAN candidates"
+# ("Who probes, when").
 #
 #   zpr-relay ---- br0 ---- zpr-site (router, veth0 = SITE_WAN_ADDR)
 #   (relay Zode             |-- lan2 (192.168.2.1/24) ---- zpr-zb
@@ -70,7 +70,7 @@ ZC_FLAT_HOST=3
 
 # zbolt/probe.rs: the most probes one probe run sends.
 PROBES_PER_RUN=3
-# The ZBOLT probe counters (counters.rs; master plan "Counters").
+# The ZBOLT probe counters (counters.rs; docs/ZBOLT.md, "Counters").
 # PROBES_SENT is in lib/zode_funcs.sh.
 PROBES_RECEIVED='ZBOLT Probes Received'
 PROBE_REPLIES_SENT='ZBOLT Probe Replies Sent'

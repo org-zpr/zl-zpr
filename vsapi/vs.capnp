@@ -943,7 +943,7 @@ struct Link {
                          # logged, and the rest of the topology is applied.
 
   # ZBOLT v1.1 LAN fields (org-zpr/zl-zipline#338; hard requirements H1-H5 in
-  # docs/plans/2026-12-08-zbolt-v1.1.md, "Hard requirement"). Both optional:
+  # docs/ZBOLT.md, "LAN candidates"). Both optional:
   # old Zodes ignore them, and a visa service that sends neither gives ZBOLT v1
   # behaviour.
   lanPeer  @5 :SockAddr; # The peer's LAN candidate, a private address the peer

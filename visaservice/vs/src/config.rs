@@ -168,7 +168,7 @@ pub const ZODE_DEPARTURE_GRACE: Duration = Duration::from_secs(10);
 
 /// How long after accepting a node's LAN candidate the visa service refuses a
 /// different one from that node (ZBOLT v1.1 hard requirement H5,
-/// `docs/plans/2026-12-08-zbolt-v1.1.md`, "Constants"). A refused node has no
+/// `docs/ZBOLT.md`, "LAN candidates"). A refused node has no
 /// candidate for that session; the history outlives disconnects
 /// ([crate::lan_candidates::LanCandidates]).
 ///
