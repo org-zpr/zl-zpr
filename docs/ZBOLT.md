@@ -628,8 +628,21 @@ has no per-link punching state; the counters are the view.
   and the triggered check (A2: `triggered_check`, `probe_received`,
   `run_incoming_probes`). Unit and link-layer tests only, among them a
   sink test: a `lanPeer` that is no Zode gets only metered probes, never a
-  ZDP byte or a dial. The netns test of two Zodes on two subnets behind one
-  NAT is [org-zpr/zl-zipline#343](https://github.com/org-zpr/zl-zipline/issues/343).
+  ZDP byte or a dial.
+- **Built (org-zpr/zl-zipline#343):** the netns test of two Zodes behind one
+  non-hairpinning NAT, `core/integration-test/zode-samenat-test.sh`, in the
+  build's netns tier, three legs each from a clean start:
+  - routed (two subnets the router forwards between): the link comes up
+    over the LAN addresses with the relay's bytes flat, and again after an
+    ordinary rejoin, under the new pair key;
+  - blocked (LAN-to-LAN forwarding dropped), the negative control: no
+    probe crosses, the link fails and traffic takes the relay;
+  - flat (one bridged subnet): as routed, without the rejoin.
+
+  The test found that A2's triggered check was refused while the owner's
+  own run waited for a reply, which left an owner that learned the link
+  first on the relay; the triggered run now replaces a run in progress
+  (planner g366).
 - ZBOLT datagrams are not captured by the packet-capture facility.
 - There is no per-link "punching" or "probing" state in `ph-cli link show`;
   the counters are the only view.
@@ -663,3 +676,4 @@ All paths under `core/adapter/ph/src/` unless noted.
 | Counters | `counters.rs` |
 | Fuzz target | `core/fuzz/fuzz_targets/fuzz_zbolt_wire.rs` |
 | The netns test: two Zodes behind two NATs | `core/integration-test/zode-nat-test.sh`, fixture `core/integration-test/pregen/zodes-nat.zplc` |
+| The netns test: two Zodes behind one NAT (LAN candidates) | `core/integration-test/zode-samenat-test.sh`, fixture `core/integration-test/pregen/zodes-nat.zplc` (shared with `zode-nat-test.sh`) |
