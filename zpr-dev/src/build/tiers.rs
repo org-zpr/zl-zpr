@@ -693,6 +693,11 @@ const NETNS_SCRIPTS: &[&str] = &[
     // ZBOLT punching; an address-dependent NAT is the negative control
     // (zl-zipline#332).
     "zode-nat-test.sh",
+    // Two Zodes on two routed subnets behind one non-hairpinning NAT, and
+    // on one flat subnet, bring up their direct link over their LAN
+    // addresses; LAN-to-LAN forwarding dropped is the negative control
+    // (zl-zipline#343).
+    "zode-samenat-test.sh",
 ];
 
 /// Top-level `integration-test/*-test.sh` scripts the netns tier
@@ -2111,6 +2116,7 @@ mod tests {
                 "zode-policy-reauth-test.sh",
                 "zode-relay-restart-test.sh",
                 "zode-nat-test.sh",
+                "zode-samenat-test.sh",
             ]
         );
         assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core/integration-test"));
