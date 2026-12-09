@@ -54,7 +54,7 @@ When unsure whether something is safe to publish, leave it out and ask.
 Paths are relative to the root of this repository.
 
 - `docs/` -> technical knowledge loaded when relevant. `docs/LAYOUT.md` maps every directory.
-- `docs/plans/` -> master plans that are **in flight**: ordering, interface contracts, per-issue scope and acceptance criteria. Work planned in `pd` has no file here; its plan is the pd plan body. A plan is retired when its umbrella closes -- decisions moved into the spec, file deleted -- so there is usually little or nothing here; `docs/plans/README.md` has the lifecycle and where each retired plan's rationale went.
+- `docs/plans/` -> master plans that are **in flight**: ordering, interface contracts, per-issue scope and acceptance criteria. A simple feature planned in `pd` has no file here; its plan is the pd plan body. Master plans are optional, for complicated multi-issue features. A plan is retired when its umbrella closes -- decisions moved into the spec, file deleted -- so there is usually little or nothing here; `docs/plans/README.md` has the lifecycle and where each retired plan's rationale went.
 - `skills/` -> specialized, repeatable agent workflows.
 - `zpr-dev/` -> `zpr-dev build`, which builds and tests the whole binary set from one commit.
 - `common/`, `policy/`, `vsapi/`, `utils/`, `compiler/`, `visaservice/`, `core/`, `demo/`, `dev-tools/` -> the components (see `docs/LAYOUT.md`). A component may carry its own `AGENTS.md` (for example `visaservice/AGENTS.md`).
