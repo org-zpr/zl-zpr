@@ -225,12 +225,19 @@ fn print_new(state: &DashboardState, plain: &dyn Listener, printed: &mut usize) 
 /// process group, which holds this process and every child the build
 /// started. A shell sends it (`kill -INT 0` signals the sender's group,
 /// which the shell shares): signal-hook can raise a signal only in this
-/// process, and a direct `kill(2)` binding would need libc. If SIGINT does
-/// not end this process, it exits with the status a shell reports for it.
+/// process, and a direct `kill(2)` binding would need libc.
+///
+/// The group's SIGINT is pending here once the shell is done, but the
+/// kernel may hand it to another thread, which under load may not run
+/// before this one goes on. So this process then ends itself by SIGINT's
+/// default action on this thread (signal-hook resets the handler and
+/// raises it), whether or not the signals are still held. Should that
+/// return, it exits with the status a shell reports for SIGINT.
 fn interrupt() -> ! {
     let _ = std::process::Command::new("sh")
         .args(["-c", "kill -INT 0"])
         .status();
+    let _ = signal_hook::low_level::emulate_default_handler(SIGINT);
     std::process::exit(130);
 }
 
