@@ -482,7 +482,12 @@ impl ProbeRun {
     /// Whether a reply to this run has verified. The link layer awaits
     /// [Self::verified] instead; the tests and the fuzz target check it
     /// directly.
+    ///
+    /// The `ph` binary compiles its modules itself (`main.rs` declares them),
+    /// and a workspace build turns `fuzzing` on for it through `core/fuzz`, so
+    /// there the method exists but is unused: allow that, not a warning.
     #[cfg(any(test, feature = "fuzzing"))]
+    #[cfg_attr(feature = "fuzzing", allow(dead_code))]
     pub fn is_verified(&self) -> bool {
         *self.verified.borrow()
     }
