@@ -712,8 +712,9 @@ decisions"), and a Zode keeps no fallback for one that refuses its
 
 ### 7b. Hairpin check, before the run
 
-Show that the site firewall does not hairpin before relying on it. Start
-zb as section 6b (with the host firewall rule of 7c), and leave zc's `ph`
+Check that the site firewall does not hairpin before relying on it. If
+zb's host firewall drops unsolicited input, add 7c's UDP rule for zb now and
+keep it through the run. Start zb as section 6b, and leave zc's `ph`
 stopped. In `relay.log`, take zb's mapped port from the line `requesting
 bootstrap visas for "zb" observed at <site-public>:<port>`. On zb's
 machine, capture what arrives on its LAN interface for UDP 5000 from
@@ -731,9 +732,11 @@ $u = New-Object System.Net.Sockets.UdpClient
 $u.Send([byte[]](0x5a, 0x50, 0x52), 3, "<site-public>", <port>); $u.Close()
 ```
 
-Nothing arriving at zb means the firewall does not hairpin. Record that,
-and the firewall's NAT loopback (hairpin) setting if it is visible. A
-hairpinning firewall does not void the run (the owner dials the verified
+Nothing arriving at zb is evidence that the firewall does not hairpin, not
+proof: a firewall that hairpins but filters each mapping by the peer it was
+opened for would drop this datagram too, since zb's mapping was opened
+toward the relay. So record the firewall's NAT loopback (hairpin) setting as
+well, and name the check that settled it. A hairpinning firewall does not void the run (the owner dials the verified
 LAN candidate first), but the Findings must say so. Stop zb with SIGINT
 before 7c: zc starts first.
 
@@ -748,11 +751,12 @@ New-NetFirewallRule -DisplayName zpr-zode-udp -Direction Inbound `
   -Protocol UDP -LocalPort 5000 -Program "$PWD\ph.exe" -Action Allow
 ```
 
-Then start zb as section 6b. If its host firewall drops inbound by
-default, also allow UDP 5000 from the site network, for zc's probes:
+If zb's host firewall drops inbound by default, allow UDP 5000 from the
+site network, for zc's probes, **before** zb starts (7b may already have):
 `sudo nft insert rule inet filter input udp dport 5000 ip saddr
 <site-subnet> accept` (or the equivalent for the firewall in use; record
-which).
+which). A rule added after zb joins can miss zc's whole probe run. Then
+start zb as section 6b.
 
 Expect in `vs.log`, for each Zode, `node fd5a:5052::3 LAN candidate
 <zb-lan>:5000 accepted for this session` (and the same for zc at
@@ -774,7 +778,9 @@ zb was started in.
 
 A failure is recorded as faithfully as a pass, with where it stopped: no
 candidate (`vs.log`, the Zode's log), no `lanPeer` in the topology (the
-gate was not met: the Zodes were observed at different public addresses),
+gate was not met: check both Zodes' accepted candidates in `vs.log`, that
+neither has a policy address, and the relay's `observed at` lines for
+different public addresses),
 probes sent but none received (the site firewall drops between the
 subnets, or a host firewall drops them), replies received but not
 verified, or the LAN dial failed. Keep both Zodes' logs and `vs.log`
@@ -841,9 +847,11 @@ service runs beside the relay).
 
 zc took the topology about 4 s before zb did, so its three probes reached
 zb before zb held the pair key and were dropped as `Bad Tag`; zb's own
-run, started when its topology arrived, verified zc's reply at once, and
-zb dialed `<zc-lan>:5000`. That is the ordering the netns test found (the
-owner's run is what brings the link up when the non-owner probes first).
+first run, started when its topology arrived, verified zc's reply at once,
+and zb dialed `<zc-lan>:5000`. That is the ordinary probe path with the
+non-owner first, the opposite order to the one A2's triggered run covers;
+A2 did not fire. The host's NAT carries no DNAT rule for the mapping, which
+settles the hairpin check by configuration as well as by capture.
 zc also sent 7 punches to zb's relay-observed address, as v1's non-owner
 does; the NAT does not hairpin, so none arrived (`Punches Received` 0 on
 zb). On shutdown, `ph.exe` started over SSH did not take a console Ctrl-C

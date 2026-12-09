@@ -646,12 +646,15 @@ failing.
 [zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)
 
 **The pair key and the change history** (coordinator calls). `TopologyMgr`
-holds one key per pair, from OpenSSL's CSPRNG, so both ends get the same
-key. It is rotated only at a session start of either end, before any
-topology is built for that session, so a Zode that left holds no key a
-current peer still answers to; rotating at the VSS worker's first sync
-instead would split the keys, because that sync sends the node its topology
-before the peers are re-proposed. A key mismatch fails closed into v1
+holds one key per pair, from OpenSSL's CSPRNG, minted lazily when a topology
+first needs it, so both ends get the same key. A session start of either
+end rotates it before any topology is built for that session, so a Zode
+that left holds no key a current peer still answers to; rotating at the VSS
+worker's first sync instead would split the keys, because that sync sends
+the node its topology before the peers are re-proposed. Keys are also
+dropped when a session ends and when a topology build no longer gives the
+pair the LAN fields, and a fresh one is minted when the pair qualifies again
+(VISA_SERVICE.md, "LAN candidates and pair keys"). A key mismatch fails closed into v1
 behaviour. The change history behind H5 is kept across disconnects, so a
 rejoin loop cannot sweep a peer's network, and has no timer: the next
 session start after the interval reports the candidate again.
@@ -702,9 +705,10 @@ second costs little against the 10 s window. `PROBE_BUDGET_RATE` /
 at once fits in the burst (3 probes and up to 3 replies each), and sustained
 output is at most about 7 kbit/s. `PROBE_DEST_MAX` / `PROBE_DEST_WINDOW` 24
 per 60 s: four exchanges to one address a minute, covering rule 13 retries.
-`LAN_CANDIDATE_MIN_CHANGE` 60 s: a laptop that changes networks loses LAN
-links for at most a minute, and a rejoin loop reaches one new target per
-minute per Zode.
+`LAN_CANDIDATE_MIN_CHANGE` 60 s: a Zode that reports a new candidate within
+a minute of its last has none for that session, and gets it at its next
+session start after the minute (a laptop normally changes networks far less
+often); a rejoin loop reaches one new target per minute per Zode.
 [zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
 
 **The same-NAT netns test runs separate legs from a clean start**
@@ -727,12 +731,14 @@ tool there). Each is a decision, not deferred work.
 [zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338)
 
 **The same-site check ran on an emulated site** (operator, 2026-12-09).
-The closure's check ran with a Linux and a Windows Zode behind one emulated,
-non-hairpinning site NAT, and passed (see "Implementation status"). It also
-showed the A2 ordering outside the netns test: the non-owner's probes
-arrived before the owner held the key and were dropped as `Bad Tag`, and the
-owner's own run brought the link up. The run through a real site firewall
-over the Internet is the operator's, after v1.1 reaches `main`.
+The master plan asked for a run behind a real site firewall before closure.
+The operator chose a local run instead: a Linux and a Windows Zode behind
+one emulated, non-hairpinning site NAT, which passed (see "Implementation
+status"), with the real site-firewall run over the Internet to follow on
+the operator's own deployment after v1.1 reaches `main`. In that run the
+non-owner learned the link first: its probes reached the owner before the
+owner held the key and were dropped as `Bad Tag`, and the owner's own first
+run brought the link up (the ordinary path; A2 covers the opposite order).
 [zl-zipline#344](https://github.com/org-zpr/zl-zipline/issues/344)
 
 ### Deferred
