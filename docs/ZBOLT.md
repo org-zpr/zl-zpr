@@ -627,7 +627,9 @@ a property test shown to fail with either limit removed.
 
 **The visa service is deployed first, and the Zode keeps no fallback**
 (operator, 2026-12-08). A v1 visa service refuses the `lan_addr` param, so a
-v1.1 Zode cannot join it. The visa-service change shipped to `main` on its
+v1.1 Zode that has a candidate to report cannot join it (one with no
+private candidate sends no `lan_addr` and joins, which proves nothing about
+the visa service's version). The visa-service change shipped to `main` on its
 own, ahead of the Zode work, and a v1.1 Zode does not retry without
 `lan_addr` on a `paramError`: no compatibility path is kept. A v1.1 visa
 service with v1 Zodes behaves as v1.
@@ -648,8 +650,10 @@ failing.
 **The pair key and the change history** (coordinator calls). `TopologyMgr`
 holds one key per pair, from OpenSSL's CSPRNG, minted lazily when a topology
 first needs it, so both ends get the same key. A session start of either
-end rotates it before any topology is built for that session, so a Zode
-that left holds no key a current peer still answers to; rotating at the VSS
+end rotates it before any topology is built for that session, so once
+each peer has applied the topology that carries the new key, a Zode that
+left holds no key a current peer still answers to (until then a peer may
+still hold the old one: delivery is best effort); rotating at the VSS
 worker's first sync instead would split the keys, because that sync sends
 the node its topology before the peers are re-proposed. Keys are also
 dropped when a session ends and when a topology build no longer gives the

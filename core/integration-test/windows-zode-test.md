@@ -714,7 +714,8 @@ decisions"), and a Zode keeps no fallback for one that refuses its
 
 Check that the site firewall does not hairpin before relying on it. If
 zb's host firewall drops unsolicited input, add 7c's UDP rule for zb now and
-keep it through the run. Start zb as section 6b, and leave zc's `ph`
+keep it through the run. Start zb with section 6b's commands (6b's rule
+that zc starts first does not apply to this check), and leave zc's `ph`
 stopped. In `relay.log`, take zb's mapped port from the line `requesting
 bootstrap visas for "zb" observed at <site-public>:<port>`. On zb's
 machine, capture what arrives on its LAN interface for UDP 5000 from
@@ -738,7 +739,8 @@ opened for would drop this datagram too, since zb's mapping was opened
 toward the relay. So record the firewall's NAT loopback (hairpin) setting as
 well, and name the check that settled it. A hairpinning firewall does not void the run (the owner dials the verified
 LAN candidate first), but the Findings must say so. Stop zb with SIGINT
-before 7c: zc starts first.
+before 7c (zc starts first there); keep `zpr-zb`, and skip 6b's `ip tuntap`
+line when zb starts again.
 
 ### 7c. Zodes
 
@@ -748,10 +750,11 @@ arrive at zc unsolicited.
 
 ```powershell
 New-NetFirewallRule -DisplayName zpr-zode-udp -Direction Inbound `
-  -Protocol UDP -LocalPort 5000 -Program "$PWD\ph.exe" -Action Allow
+  -Protocol UDP -LocalPort 5000 -Program "$PWD\ph.exe" `
+  -RemoteAddress <zb-lan> -Action Allow
 ```
 
-If zb's host firewall drops inbound by default, allow UDP 5000 from the
+(`<zb-lan>` without the port; zb's subnet works too.) If zb's host firewall drops inbound by default, allow UDP 5000 from the
 site network, for zc's probes, **before** zb starts (7b may already have):
 `sudo nft insert rule inet filter input udp dport 5000 ip saddr
 <site-subnet> accept` (or the equivalent for the firewall in use; record
