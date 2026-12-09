@@ -644,6 +644,15 @@ has no per-link punching state; the counters are the view.
   own run waited for a reply, which left an owner that learned the link
   first on the relay; the triggered run now replaces a run in progress
   (planner g366).
+- **Same-site check (org-zpr/zl-zipline#344, 2026-12-09):** a Linux and a
+  Windows Zode behind one emulated, non-hairpinning site NAT (libvirt's
+  Linux masquerade, one flat subnet, the relay on a routed network of the
+  same host) brought their direct link up over their LAN addresses, with
+  the owner's `ZBOLT LAN Candidates Verified` at 1 and bulk traffic off the
+  relay. Not a real site firewall or Internet path: that run is the
+  operator's, pending after `feature/zbolt-v1.1` merges to `main`. Findings
+  and the procedure: `core/integration-test/windows-zode-test.md`
+  (section 7).
 - ZBOLT datagrams are not captured by the packet-capture facility.
 - There is no per-link "punching" or "probing" state in `ph-cli link show`;
   the counters are the only view.

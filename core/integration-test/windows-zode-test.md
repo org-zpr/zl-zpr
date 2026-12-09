@@ -716,10 +716,12 @@ Show that the site firewall does not hairpin before relying on it. Start
 zb as section 6b (with the host firewall rule of 7c), and leave zc's `ph`
 stopped. In `relay.log`, take zb's mapped port from the line `requesting
 bootstrap visas for "zb" observed at <site-public>:<port>`. On zb's
-machine, capture what arrives on UDP 5000 from anywhere but the relay:
+machine, capture what arrives on its LAN interface for UDP 5000 from
+anywhere but the relay (inbound only: zb's own datagrams to the relay
+match the port too):
 
 ```sh
-sudo tcpdump -ni any 'udp dst port 5000 and not src host <relay-ip>'
+sudo tcpdump -Q in -ni <zb-lan-if> 'udp dst port 5000 and not src host <relay-ip>'
 ```
 
 From zc's machine, send one datagram to that public address and port:
@@ -803,6 +805,51 @@ service runs beside the relay).
 ## Findings
 
 *(keep one dated subsection per run)*
+
+### 2026-12-09 — Direct link between two Zodes behind one emulated site NAT (section 7, zl-zipline#344)
+
+* Build: `78d6271a` (`feature/zbolt-v1.1` tip, the commit whose netns tier
+  passed 17/17, `zode-samenat-test.sh` included). The relay VM and the
+  Linux Zode ran task 1's `zpr-dev build` set (`ph 0.8.0
+  (v0.3.0-10-g78d6271a)`); `ph.exe` and `ph-cli.exe` were built on the
+  Windows VM from a source archive of the same commit, so they report
+  `0.8.0 (unknown)`. The relay, valkey and the visa service ran as
+  section 7a, natively on the relay VM rather than in the container.
+* OS: the Linux Zode and the relay VM Ubuntu 26.04.1 LTS; the Windows VM
+  Windows 11, build 10.0.26300.
+* **Shape: an emulated site, not a real site firewall or Internet path.**
+  All three were VMs on one libvirt host. The site was libvirt's NAT
+  network: the Linux Zode (zb) and the Windows VM (zc) on **one flat
+  subnet**, masqueraded by the host's Linux NAT (`MASQUERADE`) to the
+  host's address on a second, routed libvirt network, where the relay VM
+  sat (`<site-public>`, from the relay's side). No port forward or inbound
+  rule. zb's host firewall was empty, so it needed no rule; zc got
+  section 7c's three rules. The real site-firewall run over the Internet is
+  the operator's, after `feature/zbolt-v1.1` merges to `main`.
+* Hairpin check (7b): two datagrams from zc to zb's mapping at
+  `<site-public>:5000`; the capture on zb's LAN interface saw nothing. The
+  host's NAT has no DNAT for the mapping, so it does not hairpin.
+
+| Check | Result | Evidence |
+|---|---|---|
+| both observed at one public IP | PASS | relay log: zb `observed at <site-public>:5000`, zc `observed at <site-public>:<port>` (the NAT kept zb's port 5000 and gave zc another) |
+| candidates accepted | PASS | `vs.log`: `node fd5a:5052::3 LAN candidate <zb-lan>:5000 accepted for this session` and the same for `fd5a:5052::4` at `<zc-lan>:5000`; no refusal |
+| link up over the LAN | PASS | zb: `zc topology us up`, address `<zc-lan>:5000`; zc: `zb topology peer up`, address `<zb-lan>:5000`; `vs.log` `link zb-zc ... is now up` 5 s after zb joined |
+| probing | PASS | zb: `Probes Sent` 1, `Probe Replies Received` 1, `LAN Candidates Verified` 1, `Probes Received` 3, `Probes Dropped (Bad Tag)` 3. zc: `Probes Sent` 3, `Probes Received` 1, `Probe Replies Sent` 1. `Probes Dropped (Budget)` 0 on both; `Probes Sent` unchanged 30 s later on both |
+| ping, direct | PASS | 5/5 after the warm-up |
+| bulk transfer, direct | PASS | 2000/2000 answered; the relay's count rose by 25 |
+
+zc took the topology about 4 s before zb did, so its three probes reached
+zb before zb held the pair key and were dropped as `Bad Tag`; zb's own
+run, started when its topology arrived, verified zc's reply at once, and
+zb dialed `<zc-lan>:5000`. That is the ordering the netns test found (the
+owner's run is what brings the link up when the non-owner probes first).
+zc also sent 7 punches to zb's relay-observed address, as v1's non-owner
+does; the NAT does not hairpin, so none arrived (`Punches Received` 0 on
+zb). On shutdown, `ph.exe` started over SSH did not take a console Ctrl-C
+or Ctrl-Break sent from another session, so it was stopped hard and its
+Wintun adapter removed with `pnputil /remove-device`; section 5's Ctrl-C
+from an interactive console is unaffected.
 
 ### 2026-12-08 — Direct link through two real NATs, both address-dependent (section 6, zl-zipline#333)
 
