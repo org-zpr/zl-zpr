@@ -367,11 +367,15 @@ mechanics (wire, tags, budget, answering, runs and verification) are
     learn a link up to about 4 s before the non-owner (gate g123), so its
     run can end before anyone answers. When the owner answers an
     authenticated Probe (`Probes::incoming`) whose source is exactly its
-    `lanPeer`, in its link-up window, with nothing verified in that window
-    and no run in progress, it starts one more run, at most once per window
-    (`triggered_check`, `probe_received`, as in ICE, RFC 8445 section
-    7.3.1.4). An authenticated packet starts only metered probes, never a
-    dial.
+    `lanPeer`, in its link-up window, with nothing verified in that window,
+    it starts one more run, replacing any run in progress, at most once per
+    window (`triggered_check`, `probe_received`, as in ICE, RFC 8445
+    section 7.3.1.4). It does not wait for a run in progress to end
+    (planner g366): the peer's probe shows that the peer now holds the pair
+    key, so fresh probes will be answered, while the old run's may all have
+    gone out before that. An authenticated packet starts only metered
+    probes, never a dial; a verification from this run picks the next rule
+    6 redial's target (L5).
 - **L3. Answering.** Every `setTopology` that keeps a keyed link non-up
   opens (or reopens) its answering window (A1, a coordinator call), whether
   or not this end has a `lanPeer` to probe: an end with no candidate must
