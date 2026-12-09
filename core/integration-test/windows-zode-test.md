@@ -757,7 +757,7 @@ New-NetFirewallRule -DisplayName zpr-zode-udp -Direction Inbound `
 (`<zb-lan>` without the port; zb's subnet works too.) If zb's host firewall drops inbound by default, allow UDP 5000 from the
 site network, for zc's probes, **before** zb starts (7b may already have):
 `sudo nft insert rule inet filter input udp dport 5000 ip saddr
-<site-subnet> accept` (or the equivalent for the firewall in use; record
+<zc-lan> accept` (zc's address without the port, or zc's subnet) (or the equivalent for the firewall in use; record
 which). A rule added after zb joins can miss zc's whole probe run. Then
 start zb as section 6b.
 
@@ -791,8 +791,9 @@ private; publish only sanitized excerpts ("Recording the result").
 
 ### 7e. Teardown
 
-Section 6e, plus removing zb's UDP 5000 host firewall rule if 7c added
-one. Tear down the relay host.
+Section 6e (which removes `zpr-zode-udp` on the VM), plus removing zb's
+UDP 5000 host firewall rule, whether 7b or 7c added it. Tear down the relay
+host.
 
 ## Recording the result
 
