@@ -108,10 +108,6 @@ links its issue by a comment on the issue, and never writes `Closes #N`.
 every task unfinishable. Done is: threads resolved, CI green, the PR clean
 against its base, and the issue linked.
 
-**Copilot is the hosted reviewer; hosted Codex review is paused.** An
-unresolved Copilot thread blocks done like a human's, but Copilot is never the
-merger or a human approver.
-
 **Changes to authorization or addressing need the netns integration tier,
 not only unit tests** (org-zpr/zl-zipline#95 postmortem). Three visa-service
 PRs merged on green unit tests while another change had broken every netns
