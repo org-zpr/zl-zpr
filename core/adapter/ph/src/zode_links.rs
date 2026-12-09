@@ -3146,14 +3146,16 @@ pub(crate) mod tests {
     /// unanswered, so its first dial went to `Link.peer` at the grace. At
     /// the grace plus 80 ms, while that run still waits for a reply, the
     /// late "b" learns the link and "a" answers b's first probe, as its
-    /// fastpath would. Returns (a, a's egress, b, lan_a, lan_b), with a's
-    /// egress drained of its first run's probes.
+    /// fastpath would. Returns (a, a's egress, b, b's egress, lan_a,
+    /// lan_b), with a's egress drained of its first run's probes. The
+    /// caller keeps b's egress alive: b's run still sends.
     async fn owner_answers_a_probe_in_its_reply_wait(
         port: u16,
     ) -> (
         Arc<Assembly>,
         EgressRx,
         Arc<Assembly>,
+        EgressRx,
         SocketAddr,
         SocketAddr,
     ) {
@@ -3171,7 +3173,7 @@ pub(crate) mod tests {
         let (_, probe) = probes_sent(&b, &mut egress_b).remove(0);
         assert!(answer(&a, probe, lan_b).is_some(), "the owner answers");
         probe_received(&a, "b", lan_b);
-        (a, egress_a, b, lan_a, lan_b)
+        (a, egress_a, b, egress_b, lan_a, lan_b)
     }
 
     /// A2 (L3a, planner g366): a probe from the LAN candidate that reaches
@@ -3182,7 +3184,7 @@ pub(crate) mod tests {
     async fn test_a_peer_probe_during_the_owner_s_reply_wait_triggers_a_run() {
         LocalSet::new()
             .run_until(async {
-                let (a, mut egress, _b, _lan_a, lan_b) =
+                let (a, mut egress, _b, _eb, _lan_a, lan_b) =
                     owner_answers_a_probe_in_its_reply_wait(7453).await;
                 settle().await;
                 assert_eq!(probes_to(&a, &mut egress, lan_b), 1, "a new run");
@@ -3209,7 +3211,7 @@ pub(crate) mod tests {
     async fn test_a_late_verification_moves_the_next_redial_to_the_lan() {
         LocalSet::new()
             .run_until(async {
-                let (a, mut egress, b, lan_a, lan_b) =
+                let (a, mut egress, b, _eb, lan_a, lan_b) =
                     owner_answers_a_probe_in_its_reply_wait(7455).await;
                 settle().await;
                 let (_, probe) = probes_sent(&a, &mut egress).remove(0);
