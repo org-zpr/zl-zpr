@@ -40,16 +40,6 @@ impl RunSet {
         }
     }
 
-    /// Whether the task for `peer_cn` is still running: started, and not
-    /// yet ended, replaced or cancelled.
-    pub fn is_running(&self, peer_cn: &str) -> bool {
-        self.tasks
-            .lock()
-            .unwrap()
-            .get(peer_cn)
-            .is_some_and(|task| !task.is_finished())
-    }
-
     /// Abort the task for `peer_cn`, if there is one.
     pub fn cancel(&self, peer_cn: &str) {
         if let Some(task) = self.tasks.lock().unwrap().remove(peer_cn) {
@@ -64,33 +54,5 @@ impl Drop for RunSet {
         for task in self.tasks.lock().unwrap().values() {
             task.abort();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    /// A CN's task is running from its start until it ends or is
-    /// cancelled; a CN with no task is not.
-    #[tokio::test(start_paused = true)]
-    async fn test_is_running_follows_the_task() {
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let runs = RunSet::default();
-                assert!(!runs.is_running("nobody"));
-                runs.start("zb", tokio::time::sleep(Duration::from_secs(1)));
-                assert!(runs.is_running("zb"));
-                tokio::time::sleep(Duration::from_millis(1100)).await;
-                assert!(!runs.is_running("zb"), "it ended");
-
-                runs.start("zc", tokio::time::sleep(Duration::from_secs(10)));
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(runs.is_running("zc"));
-                runs.cancel("zc");
-                assert!(!runs.is_running("zc"), "cancelled");
-            })
-            .await
     }
 }
