@@ -78,6 +78,7 @@ Read these before making the change, not after.
 | Picking up work from `pd`, or turning a GitHub issue into a pd plan | `skills/zpr/SKILL.md` ("Work source: pd first"), `pd skill` |
 | New to ZPR, or unsure how the pieces fit | `docs/SYSTEM_OVERVIEW.md`, `docs/TERMINOLOGY.md` |
 | Unsure which directory owns something | `docs/LAYOUT.md` |
+| Asking why something was decided, or recording a decision | `docs/DECISIONS.md` |
 | Building or testing, or changing a dependency, the workspace or CI | `docs/BUILD.md` |
 | Building a tested binary set with `zpr-dev build`, moving `coredns.ref`, or proving a known-good commit | `docs/BUILD.md` ("`zpr-dev build`"), `zpr-dev/docs/specs/spec-003-build.md` |
 | Changing how `zpr-dev build` runs the netns test tier, or its Docker fallback | `zpr-dev/docs/specs/spec-003-build.md` ("Test tiers"), `docs/BUILD.md` |

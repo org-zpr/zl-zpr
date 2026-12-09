@@ -235,3 +235,6 @@ PDFs live under `pdf/`; they build from source via the Docker image in
 
 Instructions for one component belong in that component's `README.md` or
 `AGENTS.md`. Cross-cutting architecture belongs in this `docs/` directory.
+A design decision belongs in the `## Design decisions` section of the spec that
+owns it; one that spans components, or is about process, belongs in
+[DECISIONS.md](DECISIONS.md), which also indexes the specs' sections.
