@@ -31,7 +31,7 @@ pub fn is_zpr_addr(addr: &IpAddr) -> bool {
 }
 
 /// True if `addr` may be a Zode's LAN candidate (ZBOLT v1.1, hard requirement H4
-/// in `docs/plans/2026-12-08-zbolt-v1.1.md`, org-zpr/zl-zipline#338): a private
+/// in `docs/ZBOLT.md`, "LAN candidates", org-zpr/zl-zipline#338): a private
 /// address a peer behind the same NAT may probe.
 ///
 /// Accepted are exactly the private ranges, with a nonzero port:
