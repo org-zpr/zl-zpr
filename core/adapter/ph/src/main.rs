@@ -453,6 +453,7 @@ fn main() -> ExitCode {
         tun_ctl,
         peer_table: peer_table::PeerTable::new(),
         zode_check: Default::default(),
+        probes: Default::default(),
         elt: adapter_tables::EndpointLookupTable::new(),
         dlt: adapter_tables::DockLookupTable::new(),
         mgmt_dispatch_factory: MgmtDispatchFactory::new(md_inq_factory),
@@ -691,6 +692,15 @@ fn main() -> ExitCode {
             async move { handle.report_link_states(reports).await }
         },
     ));
+
+    // A2 (docs/ZBOLT.md "LAN candidates"): the probes this Zode answers may
+    // start a triggered probe run.
+    if let Some(incoming) = asm.probes.take_incoming() {
+        js.spawn_local(crate::zode_links::run_incoming_probes(
+            asm.clone(),
+            incoming,
+        ));
+    }
 
     //
     // drive the local set, and handle worker termination

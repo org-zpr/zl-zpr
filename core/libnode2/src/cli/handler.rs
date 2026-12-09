@@ -47,6 +47,7 @@ pub async fn run_handler(
         zpr_addr: node_zpr_addr,
         state: StateFlag::NoState,
         a2a_dh_pubkey: x25519_dalek::PublicKey::from(a2a_key_bytes),
+        lan_addr: None,
     };
 
     info!("requesting a connect");

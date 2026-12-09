@@ -389,6 +389,31 @@ mod test {
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
+    /// ZBOLT v1.1 H4: a Zode's LAN candidate is its own observation, so no
+    /// option sets it: clap refuses `--lan-addr`, and `[node] lan_addr` is
+    /// refused as an unknown key.
+    #[test]
+    #[parallel(env)]
+    fn test_main_args_argparse_refuses_lan_addr() {
+        let (cfg, _keys) = node_config_file("");
+        let path = cfg.get_path().to_str().unwrap();
+        let err = Control::try_parse_from(vec![
+            "ph",
+            "zode",
+            "-c",
+            path,
+            "--lan-addr",
+            "10.0.0.1:5000",
+        ])
+        .expect_err("--lan-addr must be refused");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+
+        let (cfg, _keys) = node_config_file("lan_addr = \"10.0.0.1:5000\"");
+        let err = argparse_zode(vec!["ph", "zode", "-c", cfg.get_path().to_str().unwrap()])
+            .expect_err("[node] lan_addr must be refused");
+        assert!(err.to_string().contains("lan_addr"), "{err}");
+    }
+
     // CLI --forwarding wins over [node] forwarding in either direction, and an
     // omitted flag keeps the config file value (zl-zipline#219).
     #[test]

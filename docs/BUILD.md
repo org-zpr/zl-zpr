@@ -22,7 +22,7 @@ contains.
 | `libpcap-dev` | packet capture in `ph-cli` | `core/adapter/cli` |
 | Go | the `zpr-dashboard` CLI | `visaservice/` |
 | Valkey or Redis | required by `vs` **at runtime** | running a ZPRnet, `core/` integration tests |
-| `nftables` (the `nft` binary), and NAT and conntrack in the kernel | the NATs of `zode-nat-test.sh` | `core/` integration tests |
+| `nftables` (the `nft` binary), and NAT and conntrack in the kernel | the NATs of `zode-nat-test.sh` and `zode-samenat-test.sh` | `core/` integration tests |
 | `openssl` CLI | generating keys and certificates | running a ZPRnet |
 | `plantuml` | architecture diagrams | `core/` (`make diagrams`) |
 | Docker | reproducible build env, RFC PDFs, the DNS demo | optional |
@@ -354,7 +354,7 @@ zpr-dev --dry-run build                      # resolve and print the plan only
 | Tier | What runs | Prerequisites | Probe-gated |
 |---|---|---|---|
 | `unit` | the root `make test` in this repository's worktree, and `make test` in CoreDNS | none beyond the build | no |
-| `netns` | the sixteen `core/integration-test/` scripts listed in `zpr-dev/src/build/tiers.rs`, against `dist/` binaries | Linux, and either (unprivileged user namespaces, `valkey-server`, `python3`, nftables NAT in a user namespace) or a reachable Docker daemon; also `io_uring`, which `zode-ping-test.sh` requires and which the runner does not probe | yes |
+| `netns` | the seventeen `core/integration-test/` scripts listed in `zpr-dev/src/build/tiers.rs`, against `dist/` binaries | Linux, and either (unprivileged user namespaces, `valkey-server`, `python3`, nftables NAT in a user namespace) or a reachable Docker daemon; also `io_uring`, which `zode-ping-test.sh` requires and which the runner does not probe | yes |
 | `docker` | `demo/dns-demo` deploy + `test-dns.sh` + `docker compose down -v` | `docker`, `docker compose` | yes |
 
 The `docker` tier is the DNS demo; it is not the Docker fallback of the
@@ -430,14 +430,15 @@ ZPR_TEST_VERBOSE=1 VALKEY_SERVER_BIN=/usr/bin/valkey-server \
 `zode-ping-test.sh` starts one Zode with `--io-engine io_uring` and checks
 that it uses it, so it also needs a kernel and sandbox that allow `io_uring`.
 
-`zode-nat-test.sh` builds its NATs with `nft` inside the user namespace, so
-it needs `nftables` and, in the kernel, `nf_nat`, `nf_conntrack`,
-`nft_chain_nat`, `nft_masq` and `nft_ct`. A user namespace cannot load a
-module itself; whether the kernel loads these on demand for it varies, and
-on a current Ubuntu kernel it does. Where it does not, load them once with
+`zode-nat-test.sh` and `zode-samenat-test.sh` build their NATs with `nft`
+inside the user namespace, so they need `nftables` and, in the kernel,
+`nf_nat`, `nf_conntrack`, `nft_chain_nat`, `nft_masq` and `nft_ct`. A user
+namespace cannot load a module itself; whether the kernel loads these on
+demand for it varies, and on a current Ubuntu kernel it does. Where it does
+not, load them once with
 `sudo modprobe -a nf_nat nf_conntrack nft_chain_nat nft_masq nft_ct`, as CI
-does; the Docker fallback shares the host's kernel, so it needs the same. The
-script stops at once with that remedy if its rules do not load, and
+does; the Docker fallback shares the host's kernel, so it needs the same.
+Each script stops at once with that remedy if its rules do not load, and
 `zpr-dev build --test netns` probes for it first (`Probes::nft_nat`).
 
 Other entry points, each a standalone script:
@@ -459,6 +460,7 @@ Other entry points, each a standalone script:
 | `zode-rejoin-test.sh` | a Zode never matches a new flow to an expired visa (zl-zipline#271, `docs/ZODE_LINKS.md` "Visa expiry at match time (#271)"). zb - relay - zc, with a UDP/53 service on zc that zb may reach only while it holds a `device.hostname` attribute from a file trusted service with a 90 s lifetime (fixture `pregen/zodes-rejoin`), so every visa for it expires during the run, as a ZIPLINE network's DNS visas do. After the visas expire, zb is killed and rejoins (A), then zc is stopped and rejoins (B); each time zb gets every reply, and the other Zode logs that it ejected its expired visa (since zl-zipline#274 the expiry sweep may eject it first, so the ejection baselines are taken before the expiry wait). It failed on core 6e7baba with "visa N not found". Takes about four minutes, most of it waiting for visas to expire |
 | `zode-relay-restart-test.sh` | the relay Zode restarting while the visa service it hosts keeps running (zl-zipline#276, `docs/ZODE_LINKS.md` "The relay hosts the visa service (#229)"). zb and zc join through the relay; then the relay's `ph` is killed (SIGKILL) three times and stopped (SIGINT) once, and started again each time. Each round checks that a SIGINT deregisters the relay (NodeShutdown), that `vs.zpr` stays on the relay's TUN and the visa service keeps its PID while `ph` is down, that the relay registers its VSS and reports zb and zc up again, that each end has exactly one Active link, that zb and zc register their VSS again and ping each other and the visa service, and that no Zode refuses a Stream ID Request. It replaces the coverage of the deleted `node-restart-test.sh`. Takes about three minutes |
 | `zode-nat-test.sh` | ZBOLT (zl-zipline#332, `docs/ZBOLT.md`): zb and zc each behind its own nftables NAT (masquerade, and a drop for unsolicited input on the public side), with no substrate address in the policy, so the visa service proposes their link with the NAT addresses the relay observed. With NATs that keep a Zode's source port for every destination, the link comes up: zc, the non-owner, punched and zb did not, a bulk transfer leaves the relay's received bytes flat, and the link survives a minute idle. In a second leg from a clean start natc picks a random port for each destination (`fully-random`): zb reports the link failed, traffic crosses the relay, and zc's punching stops within `LINK_UP_WINDOW`. Needs `nftables` (above) |
+| `zode-samenat-test.sh` | ZBOLT LAN candidates (zl-zipline#343, `docs/ZBOLT.md`): zb and zc behind one nftables NAT router that does not hairpin, with no substrate address in the policy, so the visa service sees both at one public address and gives each the other's LAN candidate and a pair key. Three legs, each from a clean start. Routed (zb and zc on two subnets the router forwards between without NAT): the link comes up over the LAN addresses (the ADDRESS column of `ph-cli link show` on both ends), zb verified zc's candidate, a ping and a bulk transfer leave the relay's received bytes flat, and after zc rejoins all of that holds again under the new pair key. Blocked, the negative control (the router drops LAN-to-LAN forwarding): no probe crosses, zb reports the link failed and traffic crosses the relay. Flat (both on one bridged subnet): as routed, without the rejoin. In every leg both Zodes were observed at the router's public address, each sent at most 3 probes per topology update naming its peer, and the probe budget dropped none. Needs `nftables` (above) |
 | `fake-idp-smoke-test.sh` | the fake IdP's own endpoints. **Needs no root and no netns** — run it first when an OIDC test misbehaves |
 
 Useful overrides: `DEBUG_TARGETS` (default `all=INFO`), `PH_BIN`, `VS_BIN`,

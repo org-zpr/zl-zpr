@@ -209,6 +209,9 @@ pub fn spawn_self_reauth(asm: &Arc<Assembly>) {
             // adapters, visas and router links undisturbed.
             state: StateFlag::HasState,
             a2a_dh_pubkey,
+            // A re-authenticating connect reports it too; the same value is
+            // not a change to the visa service (H5).
+            lan_addr: crate::zbolt::lan_candidate(&asm.config.get()),
         };
         match vsconn.reauthenticate(req).await {
             Ok(()) => {
@@ -301,7 +304,18 @@ fn process_topology(asm: &Arc<Assembly>, links: Vec<Link>) -> SetTopologyRespons
             Some(peer) => std::net::SocketAddr::new(peer.addr, peer.port).to_string(),
             None => "unset".to_owned(),
         };
-        info!(target: VSS_RPC, "[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}", link.zpr_addr, link.peer_cn);
+        // ZBOLT v1.1: the peer's LAN candidate, and whether there is a
+        // pair key. The key itself is never logged (H2).
+        let lan_peer = match &link.lan_peer {
+            Some(lan) => std::net::SocketAddr::new(lan.addr, lan.port).to_string(),
+            None => "unset".to_owned(),
+        };
+        let pair_key = if link.zbolt_key.is_some() {
+            "set"
+        } else {
+            "unset"
+        };
+        info!(target: VSS_RPC, "[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}, lan peer {lan_peer}, pair key {pair_key}", link.zpr_addr, link.peer_cn);
     }
     *asm.topology.write().unwrap() = links;
     crate::zode_links::apply_topology(asm);

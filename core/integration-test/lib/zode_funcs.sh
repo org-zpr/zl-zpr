@@ -742,6 +742,52 @@ function assert_counter_zero() {
   fi
 }
 
+# Assert that Zode $1's counter $2 is at least $3 ($4 is the message).
+# A missing counter (no value) fails.
+function assert_counter_at_least() {
+  local VALUE
+  VALUE=$(zode_counter "$1" "$2")
+  if [[ "$VALUE" =~ ^[0-9]+$ ]] && ((VALUE >= $3)); then
+    echo "assertion OK: $4 ($1's '$2' counter is $VALUE)"
+  else
+    echo "ASSERTION FAILED: $4 ($1's '$2' counter is '$VALUE', not at least $3)"
+    return 1
+  fi
+}
+
+# Assert that Zode $1's counter $2 does not move over $3 seconds ($4 is
+# the message): whatever drives it has stopped. A missing counter fails.
+function assert_counter_steady() {
+  local BEFORE AFTER
+  BEFORE=$(zode_counter "$1" "$2")
+  sleep "$3"
+  AFTER=$(zode_counter "$1" "$2")
+  if [[ -n "$AFTER" && "$AFTER" == "$BEFORE" ]]; then
+    echo "assertion OK: $4 ($1's '$2' counter stays at $AFTER)"
+  else
+    echo "ASSERTION FAILED: $4 ($1's '$2' counter went from '$BEFORE' to '$AFTER' in $3 s)"
+    return 1
+  fi
+}
+
+# Assert that Zode $1's counter $2 stays within $3 per run, where a run is
+# started only by a topology update naming the Zode's peer, so the runs
+# are counted as the Zode's TOPOLOGY_WITH_PEER lines ($4 is the message).
+# Used for ZBOLT punch and probe runs (docs/ZBOLT.md). A run that sent
+# more than $3 fails this even if it has stopped by the time the counter
+# is read. A missing counter fails.
+function assert_counter_within_runs() {
+  local VALUE RUNS
+  VALUE=$(zode_counter "$1" "$2")
+  RUNS=$(log_count "$1.log" "$TOPOLOGY_WITH_PEER")
+  if [[ "$VALUE" =~ ^[0-9]+$ ]] && ((VALUE <= RUNS * $3)); then
+    echo "assertion OK: $4 ($1's '$2' counter is $VALUE for $RUNS topology updates naming its peer)"
+  else
+    echo "ASSERTION FAILED: $4 ($1's '$2' counter is '$VALUE', more than $3 for each of $RUNS topology updates naming its peer)"
+    return 1
+  fi
+}
+
 # Assert that no Zode named in the arguments refused a Stream ID Request:
 # none as not from the visa's previous hop (gap 7) and none for any other
 # reason in its log, and its `Stream ID Request Rejected` counter, which
@@ -896,6 +942,151 @@ function block_substrate() {
 function unblock_substrate() {
   in_ns "zpr-$1" tc qdisc del dev veth0 root
   in_ns zpr-relay tc qdisc del dev "veth-$1" root
+}
+
+#
+# NAT helpers (ZBOLT): Zodes behind NAT routers on the br0 segment
+# (zode-nat-test.sh, zode-samenat-test.sh; docs/ZBOLT.md). A NAT router
+# is a namespace that create_zode_network put on br0 in place of a Zode.
+#
+
+# What a Zode logs, once at INFO, for each topology update it applies that
+# names its link to its peer, under pregen/zodes-nat.zplc: its links are
+# relay-to-it and zb-zc, so two (vss_worker.rs process_topology; under
+# all=DEBUG a second, DEBUG line precedes it, which this does not match).
+# Each such update can start a ZBOLT punch or probe run toward the peer.
+TOPOLOGY_WITH_PEER='INFO.*received topology update with 2 links'
+# nat_up's `symmetric` public port ranges: one for traffic to the relay,
+# one for everything else, so a random pick can never give a Zode's other
+# traffic the port the relay observed.
+SYMMETRIC_RELAY_PORTS=10000-19999
+SYMMETRIC_OTHER_PORTS=20000-29999
+# How long nat_up's NATs keep an established UDP mapping that sees no
+# traffic (conntrack's default is 120 s). Short, so a link that outlives
+# it is held open by keep-alives (every 3 s, docs/ZDP.md).
+NAT_UDP_STREAM_TIMEOUT=20
+# The ZBOLT counter of LAN-candidate probes a Zode sent (counters.rs): no
+# probe leaves without a LAN candidate from the visa service's
+# same-public-IP gate (docs/ZBOLT.md).
+PROBES_SENT='ZBOLT Probes Sent'
+
+# Put Zode NAME ($1) in a new namespace zpr-NAME behind the NAT namespace
+# zpr-NAT ($2), on the private network $3.0/24, as host $3.$4 (default
+# $3.2) on its veth0, with a default route through the NAT. The NAT side
+# of each private network is a bridge lan<last octet of $3> (lan2 for
+# 192.168.2) holding $3.1, made on the network's first use; the Zode's
+# veth peer veth-NAME is a port of it, so several Zodes can share one
+# network.
+function put_behind_nat() {
+  local NAME=$1 NAT=$2 LAN=$3 HOST=${4:-2}
+  local BRIDGE=lan${LAN##*.}
+  if ! in_ns "zpr-$NAT" ip link show "$BRIDGE" > /dev/null 2>&1; then
+    in_ns "zpr-$NAT" ip link add "$BRIDGE" type bridge
+    in_ns "zpr-$NAT" ip addr add "$LAN.1/24" dev "$BRIDGE"
+    in_ns "zpr-$NAT" ip link set "$BRIDGE" up
+  fi
+  new_netns "zpr-$NAME"
+  connect_ns "zpr-$NAME" veth0 "zpr-$NAT" "veth-$NAME"
+  in_ns "zpr-$NAT" ip link set "veth-$NAME" master "$BRIDGE"
+  in_ns "zpr-$NAT" ip link set "veth-$NAME" up
+  in_ns "zpr-$NAME" ip addr add "$LAN.$HOST/24" dev veth0
+  in_ns "zpr-$NAME" ip link set veth0 up
+  in_ns "zpr-$NAME" ip route add default via "$LAN.1"
+  init_zode_ns "zpr-$NAME"
+}
+
+# Make namespace zpr-NAT ($1) a NAT router between its LAN bridges and its
+# veth0 on br0. $2 is empty for a NAT that keeps the source port for every
+# destination when it can (masquerade's default), or `symmetric` for one
+# that picks a random port for each new destination (`fully-random`):
+# from SYMMETRIC_RELAY_PORTS for traffic to the relay, and from
+# SYMMETRIC_OTHER_PORTS for the rest.
+#
+# Unsolicited packets on veth0 are dropped in the input hook, before
+# conntrack confirms them; replies to masqueraded flows are forwarded, not
+# input, so they pass. The NAT's own address on br0 answers nothing else.
+# There is no prerouting (DNAT) chain, so the NAT does not hairpin: a
+# packet from a LAN to the NAT's own public address reaches its input and
+# nothing answers. Traffic between two of its LANs is forwarded without
+# masquerade (it does not leave by veth0).
+#
+# It also shortens how long an idle established UDP mapping lives
+# (NAT_UDP_STREAM_TIMEOUT).
+#
+# Exits the test at once if nft cannot load the rules, or the timeout
+# cannot be set: without the rules the Zodes would not be behind NATs at
+# all, and with conntrack's default timeout an idle check would pass
+# without keep-alives; either way the checks after this would test
+# something else. (Callers run on the left of `||`, so errexit is off in
+# here: each such step is checked by hand. A failed `ip` step needs no
+# check: nothing would join, and the test fails.) zpr-dev's netns tier
+# probes for the nft support (zpr-dev/src/build/tiers.rs, MISSING_NFT_NAT).
+function nat_up() {
+  local NAT=$1 MASQUERADE='oifname "veth0" masquerade'
+  if [[ "${2:-}" == symmetric ]]; then
+    # nft applies the first rule that matches: the relay's first. A port
+    # range needs a transport-protocol match; the Zodes' substrate is UDP,
+    # and anything else gets a plain random mapping.
+    MASQUERADE="oifname \"veth0\" ip daddr $RELAY_SUBSTRATE_ADDR meta l4proto udp masquerade to :$SYMMETRIC_RELAY_PORTS fully-random
+    oifname \"veth0\" meta l4proto udp masquerade to :$SYMMETRIC_OTHER_PORTS fully-random
+    oifname \"veth0\" masquerade fully-random"
+  fi
+  in_ns "zpr-$NAT" sysctl -qw net.ipv4.ip_forward=1
+  if ! in_ns "zpr-$NAT" nft -f - << EOF
+table ip nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat;
+    $MASQUERADE
+  }
+}
+table ip filter {
+  chain input {
+    type filter hook input priority filter;
+    iifname "veth0" ct state established,related accept
+    iifname "veth0" drop
+  }
+}
+EOF
+  then
+    echo "ERROR: nft could not load the NAT rules in zpr-$NAT." >&2
+    echo "Install nftables, and load the nf_nat, nf_conntrack, nft_chain_nat, nft_masq" >&2
+    echo "and nft_ct modules if the kernel does not load them on demand." >&2
+    exit 1
+  fi
+  if ! in_ns "zpr-$NAT" sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=$NAT_UDP_STREAM_TIMEOUT"
+  then
+    echo "ERROR: cannot set the UDP conntrack timeout in zpr-$NAT." >&2
+    exit 1
+  fi
+}
+
+# The ADDRESS column of Zode NAME's ($1) `ph-cli link show` row for peer
+# CN $2: the live connection's peer address if there is one, else the
+# address it dials (link_show.rs).
+function zode_link_address() {
+  "$PH_DEBUG_BIN" -p "$1.sock" link show 2> /dev/null |
+    awk -v cn="$2" '$1 == cn { print $6; exit }'
+}
+
+# Assert that Zode $1's address for peer CN $2 is $3 ($4 is the message).
+function assert_link_address() {
+  local ADDRESS
+  ADDRESS=$(zode_link_address "$1" "$2")
+  if [[ "$ADDRESS" == "$3" ]]; then
+    echo "assertion OK: $4"
+  else
+    echo "ASSERTION FAILED: $4 ($1's address for $2 is '$ADDRESS', not '$3')"
+    return 1
+  fi
+}
+
+# Print the port at which the relay last observed Zode CN $1 at public
+# address $2 when it joined, from relay.log (bootstrap_handoff.rs:
+# `requesting bootstrap visas for "CN" observed at ADDR:PORT`). Prints
+# nothing if there is no such line.
+function relay_observed_port() {
+  grep -oE "requesting bootstrap visas for \"$(ere_escape "$1")\" observed at $(ere_escape "$2"):[0-9]+" relay.log |
+    tail -n 1 | sed -E 's/.*://'
 }
 
 # Cut the relay off from its visa service: stop the visa service's process

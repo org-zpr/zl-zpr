@@ -50,6 +50,12 @@ pub const WINDOW_ENDED: &str = "the link-up window ended";
 /// the first attempt under rule 3.
 pub const OWNER_REDIAL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long the owner of a link with a LAN candidate holds each window's
+/// first dial, waiting for a probe reply to verify the candidate
+/// (docs/ZBOLT.md, rule L5). A LAN round trip takes milliseconds; one
+/// second is generous and costs little against [LINK_UP_WINDOW].
+pub const LAN_PROBE_GRACE: Duration = Duration::from_secs(1);
+
 /// The first delay before redialing the initial link (rule 11). Each failed
 /// attempt doubles it, up to [INITIAL_LINK_BACKOFF_MAX].
 pub const INITIAL_LINK_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -108,6 +114,8 @@ pub enum Timer {
     WindowEnd,
     /// Time to redial (rule 6 inside the window, rule 11 for the initial link).
     Redial,
+    /// The owner's held first dial may wait no longer (docs/ZBOLT.md, L5).
+    LanGrace,
 }
 
 /// What happened to a link, fed to [LinkRecord::handle].
@@ -129,6 +137,9 @@ pub enum Event {
     Closed(LinkId, String),
     /// A timer fired, armed when the record's logical clock was `clock`.
     Timer { timer: Timer, clock: u64 },
+    /// A probe reply verified the link's LAN candidate in the current
+    /// window (docs/ZBOLT.md, L4).
+    PathVerified,
 }
 
 /// What the driver must do for a record.
@@ -158,6 +169,17 @@ pub struct LinkRecord {
     /// when the peer owns the link: the visa service may not know the
     /// address of a Zode that dials in (ZODE_LINKS.md rule 13b).
     pub dial_addr: Option<SocketAddr>,
+    /// The peer's LAN candidate (`Link.lanPeer`, docs/ZBOLT.md), which both
+    /// ends probe. Like `dial_addr` it is an input, rewritten by every
+    /// `setTopology`; while it is set, the owner holds each window's first
+    /// dial for up to [LAN_PROBE_GRACE] (L5).
+    pub lan_peer: Option<SocketAddr>,
+    /// The `window_ends` of the owner window in which a triggered check
+    /// (A2, see `zode_links`) last started a probe run: at most one per
+    /// window. Kept on the record, not with the pair key, so a topology
+    /// that drops and restores the LAN fields inside a window does not
+    /// allow a second one.
+    pub lan_triggered: Option<Instant>,
     /// The connection currently serving the link: an attempt or the up
     /// link. `None` when there is none.
     pub link_id: Option<LinkId>,
@@ -183,6 +205,10 @@ pub struct LinkRecord {
     /// The logical clock when `last_failure` was set: equal to `clock` when
     /// it failed in the current state (an attempt in this window).
     failure_clock: u64,
+    /// Set while the owner holds the current window's first dial (L5),
+    /// until [Timer::LanGrace] or [Event::PathVerified]. Any state change
+    /// clears it.
+    holding_first_dial: bool,
     /// Jitter source: a uniform number in [0, 1).
     jitter: fn() -> f64,
 }
@@ -201,6 +227,8 @@ impl LinkRecord {
             kind,
             owner,
             dial_addr,
+            lan_peer: None,
+            lan_triggered: None,
             link_id: None,
             state: RecordState::Idle,
             outcome: None,
@@ -210,6 +238,7 @@ impl LinkRecord {
             clock: 0,
             failure_clock: 0,
             aborted: None,
+            holding_first_dial: false,
             jitter,
         }
     }
@@ -264,6 +293,11 @@ impl LinkRecord {
                 timer: Timer::Redial,
                 ..
             } => self.redial(),
+            Event::Timer {
+                timer: Timer::LanGrace,
+                ..
+            }
+            | Event::PathVerified => self.release_first_dial(),
         }
     }
 
@@ -285,6 +319,11 @@ impl LinkRecord {
     /// window and dials (rules 6 and 13); the initial link dials once at
     /// startup (rule 11). The non-owner never dials (rule 2), and a link
     /// already up or under way is left alone.
+    ///
+    /// With a LAN candidate, the owner's window opens the same way but its
+    /// first dial is held until the candidate verifies or
+    /// [LAN_PROBE_GRACE] passes (L5), so the dial can go to the verified
+    /// address.
     fn start(&mut self, now: Instant) -> Vec<Action> {
         if self.owner != Owner::ThisZode {
             return Vec::new();
@@ -305,14 +344,13 @@ impl LinkRecord {
                     },
                     now,
                 );
-                vec![
-                    Action::Dial,
-                    Action::Arm {
-                        timer: Timer::WindowEnd,
-                        after: LINK_UP_WINDOW,
-                        clock: self.clock,
-                    },
-                ]
+                let window_end = self.arm(Timer::WindowEnd, LINK_UP_WINDOW);
+                if self.lan_peer.is_some() {
+                    self.holding_first_dial = true;
+                    vec![self.arm(Timer::LanGrace, LAN_PROBE_GRACE), window_end]
+                } else {
+                    vec![Action::Dial, window_end]
+                }
             }
             (Kind::Initial, RecordState::Idle) => {
                 self.enter(RecordState::Dialing { window_ends: None }, now);
@@ -362,6 +400,18 @@ impl LinkRecord {
         } else {
             Vec::new()
         }
+    }
+
+    /// The held first dial goes now (L5): its grace ended, or the LAN
+    /// candidate verified, whichever came first. Anything else (no dial
+    /// held, or the hold already over) changes nothing: a later
+    /// verification only changes where the next redial goes.
+    fn release_first_dial(&mut self) -> Vec<Action> {
+        if !self.holding_first_dial || !matches!(self.state, RecordState::Dialing { .. }) {
+            return Vec::new();
+        }
+        self.holding_first_dial = false;
+        vec![Action::Dial]
     }
 
     /// The owner's window ended without the link up: abort any attempt in
@@ -437,12 +487,14 @@ impl LinkRecord {
     }
 
     /// Change state at `now`, bumping the logical clock so older timers go
-    /// stale. `since` moves only when the state actually changes.
+    /// stale, and ending any held dial. `since` moves only when the state
+    /// actually changes.
     fn enter(&mut self, state: RecordState, now: Instant) {
         if state != self.state {
             self.since = now;
         }
         self.state = state;
+        self.holding_first_dial = false;
         self.clock = self.clock.wrapping_add(1);
     }
 
@@ -1249,5 +1301,137 @@ mod tests {
         r.handle(Event::Start, now);
         r.handle(dial_failed(), now);
         assert_eq!(last_failure(&r), None);
+    }
+
+    // ---- the owner's held first dial (ZBOLT v1.1 L5, docs/ZBOLT.md) ----
+
+    /// A record of `owner` with a LAN candidate, as `apply_topology`
+    /// makes one for a link with `lanPeer`.
+    fn record_with_lan_peer(owner: Owner) -> LinkRecord {
+        let mut r = record(Kind::Topology, owner);
+        r.lan_peer = Some("10.1.0.7:5000".parse().unwrap());
+        r
+    }
+
+    /// A timer event for `timer` at `clock`.
+    fn timer(timer: Timer, clock: u64) -> Event {
+        Event::Timer { timer, clock }
+    }
+
+    /// L5: an owner whose link has a LAN candidate opens its window but
+    /// holds the first dial for up to `LAN_PROBE_GRACE`.
+    #[test]
+    fn owner_with_lan_peer_holds_its_first_dial() {
+        let now = Instant::now();
+        let mut r = record_with_lan_peer(Owner::ThisZode);
+        let actions = r.handle(Event::Start, now);
+        assert_eq!(
+            r.state,
+            RecordState::Dialing {
+                window_ends: Some(now + LINK_UP_WINDOW)
+            }
+        );
+        assert!(!actions.contains(&Action::Dial), "{actions:?}");
+        assert_eq!(armed(&actions, Timer::LanGrace).0, LAN_PROBE_GRACE);
+        assert_eq!(armed(&actions, Timer::WindowEnd).0, LINK_UP_WINDOW);
+    }
+
+    /// L5: with no verification, the held dial goes when the grace ends;
+    /// a verification after that changes nothing.
+    #[test]
+    fn owner_held_dial_goes_at_the_grace_end() {
+        let now = Instant::now();
+        let mut r = record_with_lan_peer(Owner::ThisZode);
+        let (_, clock) = armed(&r.handle(Event::Start, now), Timer::LanGrace);
+        assert_eq!(
+            r.handle(timer(Timer::LanGrace, clock), now + LAN_PROBE_GRACE),
+            vec![Action::Dial]
+        );
+        assert!(
+            r.handle(Event::PathVerified, now + LAN_PROBE_GRACE)
+                .is_empty()
+        );
+    }
+
+    /// L5: a verification during the grace dials at once, and the grace
+    /// timer then does nothing: one dial.
+    #[test]
+    fn owner_path_verified_during_the_grace_dials_at_once() {
+        let now = Instant::now();
+        let mut r = record_with_lan_peer(Owner::ThisZode);
+        let (_, clock) = armed(&r.handle(Event::Start, now), Timer::LanGrace);
+        let at = now + Duration::from_millis(200);
+        assert_eq!(r.handle(Event::PathVerified, at), vec![Action::Dial]);
+        assert!(
+            r.handle(timer(Timer::LanGrace, clock), now + LAN_PROBE_GRACE)
+                .is_empty()
+        );
+    }
+
+    /// L5: a verification is only ever an early end to a held dial: an
+    /// owner without a LAN candidate (dialing already), a non-owner and
+    /// an up record ignore it.
+    #[test]
+    fn path_verified_outside_a_held_dial_does_nothing() {
+        let now = Instant::now();
+        let mut plain = record(Kind::Topology, Owner::ThisZode);
+        plain.handle(Event::Start, now);
+        assert!(plain.handle(Event::PathVerified, now).is_empty());
+
+        let mut non_owner = record_with_lan_peer(Owner::Peer);
+        non_owner.handle(Event::Start, now);
+        assert!(non_owner.handle(Event::PathVerified, now).is_empty());
+
+        let mut up = record_with_lan_peer(Owner::ThisZode);
+        up.handle(Event::Start, now);
+        up.handle(Event::Up(7), now);
+        assert!(up.handle(Event::PathVerified, now).is_empty());
+    }
+
+    /// L5: every window's first dial is held, a rule 13 retry's too.
+    #[test]
+    fn owner_retry_with_lan_peer_holds_again() {
+        let now = Instant::now();
+        let mut r = record_with_lan_peer(Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, clock) = armed(&start, Timer::WindowEnd);
+        r.handle(
+            timer(Timer::LanGrace, armed(&start, Timer::LanGrace).1),
+            now + LAN_PROBE_GRACE,
+        );
+        r.handle(timer(Timer::WindowEnd, clock), now + LINK_UP_WINDOW);
+        assert_eq!(r.state, RecordState::Failed);
+
+        let later = now + LINK_UP_WINDOW * 2;
+        let actions = r.handle(Event::Start, later);
+        assert!(!actions.contains(&Action::Dial), "{actions:?}");
+        let (_, clock) = armed(&actions, Timer::LanGrace);
+        assert_eq!(
+            r.handle(Event::PathVerified, later),
+            vec![Action::Dial],
+            "the retry's hold ends on a verification"
+        );
+        assert!(
+            r.handle(timer(Timer::LanGrace, clock), later + LAN_PROBE_GRACE)
+                .is_empty()
+        );
+    }
+
+    /// L5: a grace timer from an earlier window is stale.
+    #[test]
+    fn stale_lan_grace_is_ignored() {
+        let now = Instant::now();
+        let mut r = record_with_lan_peer(Owner::ThisZode);
+        let start = r.handle(Event::Start, now);
+        let (_, old_grace) = armed(&start, Timer::LanGrace);
+        let (_, window) = armed(&start, Timer::WindowEnd);
+        r.handle(Event::PathVerified, now);
+        r.handle(timer(Timer::WindowEnd, window), now + LINK_UP_WINDOW);
+        let later = now + LINK_UP_WINDOW * 2;
+        r.handle(Event::Start, later);
+        assert!(
+            r.handle(timer(Timer::LanGrace, old_grace), later)
+                .is_empty()
+        );
     }
 }

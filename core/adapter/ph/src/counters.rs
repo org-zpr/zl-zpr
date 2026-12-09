@@ -115,6 +115,14 @@ pub enum FastpathCounterType {
     ZboltDroppedMalformed,
     ZboltDroppedUnknownType,
     ZboltEgressRefused, // a ZBOLT egress packet that is not a ZBOLT message
+    ZboltProbesReceived,
+    ZboltProbeRepliesReceived,
+    ZboltProbesSent,
+    ZboltProbeRepliesSent,
+    ZboltProbesDroppedBudget, // over the probe budget, or a full replay cache
+    ZboltProbesDroppedBadTag, // no key it could be under, a bad tag, or (a reply) the wrong source
+    ZboltProbesDroppedReplay, // a nonce already answered, or not awaited
+    ZboltLanCandidatesVerified,
 
     #[cfg(debug_assertions)]
     ActorPacketsOutOfOrder,
@@ -241,6 +249,14 @@ impl FastpathCounterType {
             Self::ZboltDroppedMalformed => "ZBOLT Packets Dropped (Malformed)",
             Self::ZboltDroppedUnknownType => "ZBOLT Packets Dropped (Unknown Type)",
             Self::ZboltEgressRefused => "ZBOLT Egress Refused",
+            Self::ZboltProbesReceived => "ZBOLT Probes Received",
+            Self::ZboltProbeRepliesReceived => "ZBOLT Probe Replies Received",
+            Self::ZboltProbesSent => "ZBOLT Probes Sent",
+            Self::ZboltProbeRepliesSent => "ZBOLT Probe Replies Sent",
+            Self::ZboltProbesDroppedBudget => "ZBOLT Probes Dropped (Budget)",
+            Self::ZboltProbesDroppedBadTag => "ZBOLT Probes Dropped (Bad Tag)",
+            Self::ZboltProbesDroppedReplay => "ZBOLT Probes Dropped (Replay)",
+            Self::ZboltLanCandidatesVerified => "ZBOLT LAN Candidates Verified",
 
             #[cfg(debug_assertions)]
             Self::ActorPacketsOutOfOrder => "Actor Packets Out-Of-Order",

@@ -1,15 +1,18 @@
 # -*- mode: toml -*-
 #
 # zodes-direct.zplc without substrate addresses for zb and zc (ZBOLT,
-# zl-zipline#332), used by zode-nat-test.sh. Compiles zodes-pair.zpl.
+# zl-zipline#332), used by zode-nat-test.sh and zode-samenat-test.sh
+# (zl-zipline#343). Compiles zodes-pair.zpl.
 #
-# zb and zc each sit behind their own NAT there, so no address in this
-# file could reach them. The visa service learns each one's address from
-# what the relay observes on its initial link (the NAT's public address
-# and port) and proposes the zb-zc link with those (ZODE_LINKS.md rule
-# 13b); zb, the lower ZPR address, owns it and dials, and zc punches its
-# NAT open for it (docs/ZBOLT.md). Otherwise identical to
-# zodes-direct.zplc.
+# zb and zc sit behind NATs there (each behind its own in
+# zode-nat-test.sh, both behind one in zode-samenat-test.sh), so no
+# address in this file could reach them. The visa service learns each
+# one's address from what the relay observes on its initial link (the
+# NAT's public address and port) and proposes the zb-zc link with those
+# (ZODE_LINKS.md rule 13b); zb, the lower ZPR address, owns it and dials.
+# Behind two NATs zc punches its NAT open for it; behind one, the
+# same-public-IP gate gives both their LAN candidates to probe
+# (docs/ZBOLT.md). Otherwise identical to zodes-direct.zplc.
 #
 # The relay's substrate address below matches lib/zode_funcs.sh.
 

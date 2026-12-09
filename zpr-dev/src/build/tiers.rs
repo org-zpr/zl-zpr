@@ -182,7 +182,8 @@ pub struct Probes {
     pub python3: bool,
     /// Whether `unshare -nr nft <NFT_NAT_PROBE>` succeeded: `nft` is
     /// installed and the kernel gives an unprivileged network namespace the
-    /// NAT and conntrack support `zode-nat-test.sh` needs (zl-zipline#332).
+    /// NAT and conntrack support `zode-nat-test.sh` (zl-zipline#332) and
+    /// `zode-samenat-test.sh` (zl-zipline#343) need.
     /// The modules must already be loaded, or loaded on demand, since a
     /// user namespace may not load them itself. See [`nft_nat_probe_result`]
     /// for when it is `None` (not probed, in a dry run) and when it is
@@ -236,9 +237,12 @@ impl Probes {
 }
 
 /// The ruleset [`Probes::gather`] loads to probe for nftables NAT: what
-/// `zode-nat-test.sh`'s NATs use (a UDP masquerade to a port range with
-/// `fully-random` for its negative control, and a `ct state` match for the
-/// input drop), so a pass means the script's own `nft` calls will load.
+/// the NATs of `zode-nat-test.sh` and `zode-samenat-test.sh` use (a UDP
+/// masquerade to a port range with `fully-random` for the former's negative
+/// control, and a `ct state` match for the input drop), so a pass means the
+/// scripts' own `nft` calls will load. `zode-samenat-test.sh`'s forward
+/// drop uses only a filter-hook chain and `iifname`/`oifname` matches,
+/// which the input chain here already exercises.
 /// One argument, commands separated by `;`, so the probe needs no stdin or
 /// file.
 const NFT_NAT_PROBE: &str = "add table ip zpr_probe; \
@@ -339,7 +343,8 @@ pub const MISSING_USERNS: &str = "unprivileged user namespaces (unshare -nr fail
 
 /// The host route's missing nftables NAT prerequisite (zl-zipline#332),
 /// worded with the remedy: the `nft` binary, and on a kernel that does not
-/// load them on demand, the modules the NAT test's rules need.
+/// load them on demand, the modules the rules of `zode-nat-test.sh` and
+/// `zode-samenat-test.sh` (zl-zipline#343) need.
 pub const MISSING_NFT_NAT: &str = "nftables NAT in a user namespace (no nft on PATH, or unshare -nr nft failed; \
      install nftables, and load the nf_nat, nf_conntrack, nft_chain_nat, nft_masq and nft_ct modules \
      if the kernel does not load them on demand)";
@@ -693,6 +698,11 @@ const NETNS_SCRIPTS: &[&str] = &[
     // ZBOLT punching; an address-dependent NAT is the negative control
     // (zl-zipline#332).
     "zode-nat-test.sh",
+    // Two Zodes on two routed subnets behind one non-hairpinning NAT, and
+    // on one flat subnet, bring up their direct link over their LAN
+    // addresses; LAN-to-LAN forwarding dropped is the negative control
+    // (zl-zipline#343).
+    "zode-samenat-test.sh",
 ];
 
 /// Top-level `integration-test/*-test.sh` scripts the netns tier
@@ -1547,7 +1557,8 @@ mod tests {
     }
 
     /// Without nftables NAT in a user namespace the host route cannot run
-    /// zode-nat-test.sh (zl-zipline#332): the gap is named with its remedy,
+    /// zode-nat-test.sh (zl-zipline#332) or zode-samenat-test.sh
+    /// (zl-zipline#343): the gap is named with its remedy,
     /// and like any other host gap it selects the docker fallback when a
     /// daemon answers, or no route at all, naming it, when none does.
     #[test]
@@ -2075,7 +2086,9 @@ mod tests {
     /// wrong CA), `zode-login-test.sh` (zl-zipline#233),
     /// `zode-rejoin-test.sh` (zl-zipline#271), and the three Zode ports of
     /// the deleted adapter-docked scripts (zl-zipline#234: ping, OIDC,
-    /// policy re-auth), and `zode-relay-restart-test.sh` (zl-zipline#276).
+    /// policy re-auth), `zode-relay-restart-test.sh` (zl-zipline#276),
+    /// `zode-nat-test.sh` (zl-zipline#332) and `zode-samenat-test.sh`
+    /// (zl-zipline#343).
     #[test]
     fn netns_plan_lists_the_scripts_in_order() {
         let plan = netns_plan(
@@ -2111,6 +2124,7 @@ mod tests {
                 "zode-policy-reauth-test.sh",
                 "zode-relay-restart-test.sh",
                 "zode-nat-test.sh",
+                "zode-samenat-test.sh",
             ]
         );
         assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core/integration-test"));

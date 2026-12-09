@@ -1047,8 +1047,8 @@ pub(crate) async fn proposed_links(
     Ok(links)
 }
 
-/// The same-public-IP gate of ZBOLT v1.1 (`docs/plans/2026-12-08-zbolt-v1.1.md`,
-/// "Design" section 2): true when a direct link may carry LAN fields. Neither end has a
+/// The same-public-IP gate of ZBOLT v1.1 (`docs/VISA_SERVICE.md`, "LAN candidates
+/// and pair keys"): true when a direct link may carry LAN fields. Neither end has a
 /// policy address on any of its links ([has_policy_addr], the same test for both ends, so
 /// the answer is the same from either end; the peer's is evaluated last, only when the
 /// rest holds), and both ends' known addresses (`*_addr`, from [known_substrate_addr],
