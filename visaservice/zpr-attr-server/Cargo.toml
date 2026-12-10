@@ -7,26 +7,26 @@ rust-version.workspace = true
 description = "Reference implementation of the zpr-attr/1 attribute-service protocol (development and test tool)"
 
 [dependencies]
-axum = "0.8.6"
+axum = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
-hyper = "1.7.0"
-hyper-util = "0.1.17"
-percent-encoding = "2.3.2"
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+percent-encoding = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-rustls = "0.23.36"
-rustls-pemfile = "2"
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { version = "1.48.0", features = ["full"] }
-tokio-rustls = "0.26.4"
-tower-service = "0.3.3"
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls = { workspace = true }
+tower-service = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-http-body-util = "0.1.3"
+http-body-util = { workspace = true }
 serde_yaml = "0.9"
-rcgen = "0.14.7"
-tower = "0.5.3"
+rcgen = { workspace = true }
+tower = { workspace = true }

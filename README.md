@@ -61,10 +61,33 @@ cargo install --path zpr-dev    # install zpr-dev
 zpr-dev build                   # build and test HEAD and the CoreDNS commit in coredns.ref
 ```
 
+The Rust version is pinned in `rust-toolchain.toml`; rustup installs it on
+the first `cargo` run in this tree.
+
 `zpr-dev build` never fetches: the CoreDNS checkout beside this one (or the
 one named with `--coredns`) must already contain the commit `coredns.ref`
 names. `zpr-dev build --help` lists its options, and
 [`zpr-dev/README.md`](zpr-dev/README.md) explains a run and its report.
+
+---
+
+## Changing the Rust version
+
+The toolchain version is written in four places. Change all four in one PR:
+
+1. `rust-toolchain.toml`: `channel`. This is the compiler that local builds
+   and every CI job use.
+2. The root `Cargo.toml`: `rust-version` under `[workspace.package]`. Every
+   workspace crate inherits it.
+3. `utils/cbpf-rs/fuzz/Cargo.toml`: `rust-version`. This fuzz crate is
+   outside the workspace, so it cannot inherit.
+4. `dev-tools/docker/dev-env/Dockerfile`: `ARG RUST_VERSION`. Also bump
+   `this.version` beside it. Merging the change to `main` publishes the
+   image.
+
+Then build with the new compiler (`make build`, `make test`, and
+`cargo clippy --workspace --all-targets`) and fix what it reports before you
+push.
 
 ---
 

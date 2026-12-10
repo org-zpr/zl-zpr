@@ -24,7 +24,7 @@ use std::time::Duration;
 use admin_api::v1 as cli;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -128,7 +128,7 @@ pub struct Pkce {
 /// challenge = base64url-nopad(SHA-256(verifier)).
 pub fn pkce_s256() -> Pkce {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
     let challenge = pkce_challenge_for(&verifier);
     Pkce {
@@ -677,7 +677,7 @@ async fn login_flow(
     let discovery = discover(&issuer, &http).await?;
     let pkce = pkce_s256();
     let mut state_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut state_bytes);
+    rand::rng().fill_bytes(&mut state_bytes);
     let state = URL_SAFE_NO_PAD.encode(state_bytes);
     let (listener, redirect_uri) = bind_loopback()?;
 

@@ -10,7 +10,7 @@ description = "Packet/Actor evaluator library; a component of the ZPR visa servi
 base64.workspace = true
 bytes.workspace = true
 capnp.workspace = true
-enumset = "1.1.10"
+enumset = { workspace = true }
 openssl.workspace = true
 serde.workspace = true
 thiserror.workspace = true

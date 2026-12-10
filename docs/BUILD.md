@@ -14,7 +14,7 @@ contains.
 
 | Tool | Why | Needed by |
 |---|---|---|
-| Rust ([rustup](https://rustup.rs/)), the version in the root `Cargo.toml` (`rust-version`) | Edition 2024 | the whole workspace |
+| Rust via [rustup](https://rustup.rs/); rustup installs the version `rust-toolchain.toml` names on first use | Edition 2024 | the whole workspace |
 | `make` | drives the builds | the root and each component |
 | `build-essential` / Xcode CLI tools | C toolchain for native crates | the whole workspace |
 | `pkg-config`, `libssl-dev` | the `openssl` crate | `visaservice/`, `compiler/` |
@@ -66,7 +66,10 @@ mandatory `rcu-*` backend selection and fails to compile).
 The whole repository is **one Cargo workspace** (the root `Cargo.toml`, one
 `Cargo.lock`, one `target/`). Crates depend on each other by path, so a change
 in `common/` is seen by `core/` and `visaservice/` in the same build, with no
-tag or pin to move. From the root:
+tag or pin to move. Every crate inherits `edition`, `license` and
+`rust-version` from `[workspace.package]`. A dependency that more than one
+crate uses is declared once in `[workspace.dependencies]`, and members use it
+with `<name> = { workspace = true }`. From the root:
 
 ```bash
 make            # same as make build
@@ -571,7 +574,7 @@ procedure is runtime setup rather than build, so it is not duplicated here.
 
 ## Building in the container
 
-For a build environment identical to CI, use the dev-env image from
+For a known build environment, use the dev-env image from
 `dev-tools/docker/dev-env` — Debian 12 with the toolchain, `capnproto`,
 `libpcap`, and Valkey already installed. Published images are in the
 [org-zpr packages area](https://github.com/orgs/org-zpr/packages).

@@ -1,7 +1,8 @@
 [package]
 name = "ph-fuzz"
 version = "0.0.0"
-edition = "2021"
+edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish = false
 
