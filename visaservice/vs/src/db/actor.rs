@@ -283,27 +283,39 @@ impl ActorReader {
     }
 
     /// Specific attributes of the actor, by name. Only found attributes are
-    /// returned, in the order asked for; an unknown or undecodable actor has none.
-    pub fn get_actor_attrs(&self, zpr_addr: &IpAddr, attr_keys: &[&str]) -> Vec<Attribute> {
+    /// returned, in the order asked for; an unknown actor has none.
+    ///
+    /// ## Errors
+    /// - `StoreError::InvalidData` if the actor's persisted record did not
+    ///   decode: its attributes are unknown, not absent.
+    pub fn get_actor_attrs(
+        &self,
+        zpr_addr: &IpAddr,
+        attr_keys: &[&str],
+    ) -> Result<Vec<Attribute>, StoreError> {
         let image = self.image();
-        let Some(actor) = image.actors.get(zpr_addr).and_then(|e| e.actor.as_ref()) else {
-            return Vec::new();
+        let Some(entry) = image.actors.get(zpr_addr) else {
+            return Ok(Vec::new());
         };
-        attr_keys
+        let actor = entry.actor.as_ref().ok_or_else(|| {
+            StoreError::InvalidData(format!("actor record does not decode: {zpr_addr}"))
+        })?;
+        Ok(attr_keys
             .iter()
             .filter_map(|key| actor.get_attribute(key).cloned())
-            .collect()
+            .collect())
     }
 
     /// Decode the actor's A2A DH public key. Returns Ok(None) when no key is stored.
     ///
     /// ## Errors
-    /// - `StoreError::InvalidData` if the stored value does not decode.
+    /// - `StoreError::InvalidData` if the stored value, or the actor's record,
+    ///   does not decode.
     pub fn get_a2a_dh_pubkey_by_zpr_addr(
         &self,
         zpra: &IpAddr,
     ) -> Result<Option<PublicKey>, StoreError> {
-        let attrs = self.get_actor_attrs(zpra, &[key::A2A_DH_PUBKEY]);
+        let attrs = self.get_actor_attrs(zpra, &[key::A2A_DH_PUBKEY])?;
         let Some(attr) = attrs.first() else {
             return Ok(None);
         };
@@ -1970,7 +1982,7 @@ mod test {
             ActorRepo::new(db).await.unwrap().snapshot()
         );
         assert_eq!(
-            repo.get_actor_attrs(&addr, &["user.dept"]).len(),
+            repo.get_actor_attrs(&addr, &["user.dept"]).unwrap().len(),
             1,
             "the attribute rewrite reached ValKey, so it is in the image"
         );
@@ -2146,7 +2158,9 @@ mod test {
             .await
             .unwrap();
 
-        let attrs = repo.get_actor_attrs(&zpr_addr, &[key::CN, "missing.key", key::ROLE]);
+        let attrs = repo
+            .get_actor_attrs(&zpr_addr, &[key::CN, "missing.key", key::ROLE])
+            .unwrap();
 
         assert_eq!(attrs.len(), 2);
         assert_eq!(attrs[0].get_key(), key::CN);

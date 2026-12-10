@@ -4131,7 +4131,7 @@ mod tests {
     /// GET /admin/services/{name} and GET /admin/hosts/{name} for a malformed
     /// `service:`/`host:` entry (zl-zipline#347): an owner that does not parse,
     /// or a key of the wrong type, is a store error, so the answer is a 500,
-    /// never a 404. CoreDNS turns the 500 into SERVFAIL, so a hostname can
+    /// never a 404. So is a valid entry whose holder's record does not decode. CoreDNS turns the 500 into SERVFAIL, so a hostname can
     /// never stand in for a service whose entry is broken (`docs/DNS.md`).
     #[tokio::test]
     async fn test_malformed_service_and_host_entries_are_server_errors() {
@@ -4148,6 +4148,24 @@ mod tests {
             .await
             .unwrap();
         db.set("host:wrongtype", "not a hash").await.unwrap();
+        let node = make_node_actor_defexp("fd5a:5052::10", "node-1", "[fd5a:5052::100]:1234");
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+        let adapter = make_actor_with_services_defexp(
+            ROLE_ADAPTER,
+            "fd5a:5052::3",
+            &["svc:undecodable"],
+            "actor-1",
+        );
+        asm.actor_mgr
+            .add_adapter_via_node(&adapter, node.get_zpr_addr().unwrap(), &Default::default())
+            .await
+            .unwrap();
+        db.hset("actor:fd5a-5052--3:attrs", "user.dept", "{not json")
+            .await
+            .unwrap();
         // The store loads its image at startup; load these entries as a
         // restart over them would.
         asm.actor_mgr.reload_actor_store().await;
@@ -4159,6 +4177,7 @@ mod tests {
             "/admin/services/wrongtype",
             "/admin/hosts/badaddr",
             "/admin/hosts/wrongtype",
+            "/admin/services/svc:undecodable",
         ] {
             let response = app
                 .clone()

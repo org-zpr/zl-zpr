@@ -621,7 +621,7 @@ impl ActorMgr {
         if let Some(addr) = self.actor_db.get_zpr_addr_for_service(service_name)? {
             let attrs = self
                 .actor_db
-                .get_actor_attrs(&addr, &[key::CN, key::CONNECT_VIA]);
+                .get_actor_attrs(&addr, &[key::CN, key::CONNECT_VIA])?;
 
             if attrs.is_empty() {
                 warn!(target: ACTOR, "get_service_detail: service '{}': attributes not found", service_name);
