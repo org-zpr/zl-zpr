@@ -1489,7 +1489,7 @@ mod tests {
     /// (ZODE_LINKS.md rule 13b, zl-zipline#255).
     mod proposed {
         use super::*;
-        use crate::db::{FakeDb, FaultMode};
+        use crate::db::FakeDb;
         use crate::test_helpers::{make_node_actor_defexp, make_peering};
         use std::collections::HashMap;
         use zpr::policy_types::{NetAddr, Peering};
@@ -2036,11 +2036,13 @@ mod tests {
 
         /// A session lookup that fails is an error, never a guessed or missing address:
         /// the send fails and the topology stays unsynced, so the worker retries it.
+        /// Actor reads come from memory (zl-zipline#347), so the failing lookup
+        /// reads an undecodable actor record.
         #[tokio::test]
         async fn a_failed_lookup_fails_the_topology() {
             let (asm, db) = build().await;
             connect(&asm, A, "192.0.2.10:7000").await;
-            db.set_exists_fault(FaultMode::Reject);
+            crate::test_helpers::make_actor_records_undecodable(&asm, &db).await;
             let psnap = asm.policy_mgr.get_current_snapshot();
             assert!(proposed_links(&asm, &psnap, &ip(R)).await.is_err());
         }

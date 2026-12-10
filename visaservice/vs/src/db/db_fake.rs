@@ -142,9 +142,20 @@ fn op_key(op: &DbOp) -> &str {
     }
 }
 
-/// A generic redis-shaped error to surface an injected fault.
+/// The error an injected fault surfaces: a transport error (a reset
+/// connection), as a store that stopped answering gives. Never a per-key data
+/// error, so a fault reads as "the store failed", not "this key is malformed".
 fn injected_fault_err() -> redis::RedisError {
-    redis::RedisError::from((redis::ErrorKind::UnexpectedReturnType, "injected fault"))
+    std::io::Error::new(std::io::ErrorKind::ConnectionReset, "injected fault").into()
+}
+
+/// The error a real server returns for a command run against a key holding
+/// the wrong kind of value: a `WRONGTYPE` reply about that one key.
+fn wrong_type_err() -> redis::RedisError {
+    redis::make_extension_error(
+        "WRONGTYPE".to_string(),
+        Some("Operation against a key holding the wrong kind of value".to_string()),
+    )
 }
 
 impl Entry {
@@ -203,10 +214,7 @@ impl FakeDb {
                 h.insert(field.to_string(), value.to_string());
                 Ok(())
             }
-            _ => Err(redis::RedisError::from((
-                redis::ErrorKind::UnexpectedReturnType,
-                "value is not a hash",
-            ))),
+            _ => Err(wrong_type_err()),
         }
     }
 
@@ -226,10 +234,7 @@ impl FakeDb {
                 }
                 Ok(())
             }
-            _ => Err(redis::RedisError::from((
-                redis::ErrorKind::UnexpectedReturnType,
-                "value is not a hash",
-            ))),
+            _ => Err(wrong_type_err()),
         }
     }
 
@@ -244,10 +249,7 @@ impl FakeDb {
                     s.remove(member);
                     Ok(())
                 }
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not a set",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Ok(())
@@ -324,10 +326,7 @@ impl DbConnection for FakeDb {
             match &entry.value {
                 FakeDbValue::Str(s) => Ok(Some(s.clone())),
                 FakeDbValue::Bin(b) => Ok(Some(String::from_utf8_lossy(b).to_string())),
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not string",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Ok(None)
@@ -364,10 +363,7 @@ impl DbConnection for FakeDb {
             match &entry.value {
                 FakeDbValue::Bin(b) => Ok(b.clone()),
                 FakeDbValue::Str(s) => Ok(s.as_bytes().to_vec()),
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not binary",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Err(redis::RedisError::from((
@@ -406,10 +402,7 @@ impl DbConnection for FakeDb {
                     }
                     Ok(result)
                 }
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not a set",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Ok(HashSet::new())
@@ -424,10 +417,7 @@ impl DbConnection for FakeDb {
         if let Some(entry) = self.store.get(key) {
             match &entry.value {
                 FakeDbValue::Set(s) => Ok(s.contains(member)),
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not a set",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Ok(false)
@@ -446,10 +436,7 @@ impl DbConnection for FakeDb {
         if let Some(entry) = self.store.get(key) {
             match &entry.value {
                 FakeDbValue::Hash(h) => Ok(h.get(field).map(|v| v.value().clone())),
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not a hash",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Ok(None)
@@ -471,10 +458,7 @@ impl DbConnection for FakeDb {
                     }
                     Ok(result)
                 }
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not a hash",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Ok(HashMap::new())
@@ -514,10 +498,7 @@ impl DbConnection for FakeDb {
                     h.remove(field);
                     Ok(())
                 }
-                _ => Err(redis::RedisError::from((
-                    redis::ErrorKind::UnexpectedReturnType,
-                    "value is not a hash",
-                ))),
+                _ => Err(wrong_type_err()),
             }
         } else {
             Ok(())
@@ -544,10 +525,7 @@ impl DbConnection for FakeDb {
                 });
                 Ok(set_by_this_call)
             }
-            _ => Err(redis::RedisError::from((
-                redis::ErrorKind::UnexpectedReturnType,
-                "value is not a hash",
-            ))),
+            _ => Err(wrong_type_err()),
         }
     }
 
@@ -573,10 +551,7 @@ impl DbConnection for FakeDb {
                 s.insert(member.to_string());
                 Ok(())
             }
-            _ => Err(redis::RedisError::from((
-                redis::ErrorKind::UnexpectedReturnType,
-                "value is not a set",
-            ))),
+            _ => Err(wrong_type_err()),
         }
     }
 
@@ -599,10 +574,7 @@ impl DbConnection for FakeDb {
                 entry.value = FakeDbValue::Str(num.to_string());
                 Ok(num)
             }
-            _ => Err(redis::RedisError::from((
-                redis::ErrorKind::UnexpectedReturnType,
-                "value is not a string",
-            ))),
+            _ => Err(wrong_type_err()),
         }
     }
 
@@ -910,7 +882,7 @@ mod test {
         // Wrong type returns an error.
         db.set("string:key", "value").await.unwrap();
         let err = db.sismember("string:key", "a").await.unwrap_err();
-        assert_eq!(err.kind(), redis::ErrorKind::UnexpectedReturnType);
+        assert_eq!(err.code(), Some("WRONGTYPE"));
     }
 
     #[tokio::test]
@@ -919,10 +891,10 @@ mod test {
         db.set("string:key", "value").await.unwrap();
 
         let err = db.hget("string:key", "field").await.unwrap_err();
-        assert_eq!(err.kind(), redis::ErrorKind::UnexpectedReturnType);
+        assert_eq!(err.code(), Some("WRONGTYPE"));
 
         let err = db.smembers("string:key").await.unwrap_err();
-        assert_eq!(err.kind(), redis::ErrorKind::UnexpectedReturnType);
+        assert_eq!(err.code(), Some("WRONGTYPE"));
     }
 
     fn make_lock(ident: &str) -> LockDescriptor {

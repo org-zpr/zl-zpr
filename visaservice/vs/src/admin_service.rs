@@ -1065,10 +1065,10 @@ async fn get_host(
         Ok(Some(addr)) => addr,
     };
 
-    // A hit in the hostname index whose holder no longer loads is a departing
-    // actor observed mid-`clean_up`: the base record is deleted before the
-    // `host:<NAME>` entries are released (see `ActorRepo::clean_up`), so the
-    // index can briefly name a holder that is already gone. That window is a
+    // A hit in the hostname index whose holder no longer loads is left by a
+    // departure that failed part-way: `ActorRepo::clean_up` deletes the base
+    // record before it releases the `host:<NAME>` entries, so the index can
+    // name a holder that is already gone. That state is a
     // miss — same 404 as an unclaimed name — never a 200 carrying a dead ZPR
     // address. A *present* actor's CN is a display label and may legitimately
     // be absent; only that case yields an empty `actor_cn`.
@@ -4066,15 +4066,18 @@ mod tests {
         }
     }
 
-    /// GET /admin/hosts/{name} while the holder is departing (PR #26 review):
+    /// GET /admin/hosts/{name} when the holder's record is gone (PR #26 review):
     /// `ActorRepo::clean_up` deletes the actor's base record before releasing
-    /// its `host:<NAME>` entries, so the hostname index can name a holder
-    /// whose record is already gone. That window must read as a miss — 404,
-    /// the same answer as an unclaimed name — never a 200 carrying a dead
-    /// ZPR address and an empty `actor_cn`.
+    /// its `host:<NAME>` entries, so a departure that fails in between leaves
+    /// the hostname index naming a holder whose record is gone (the actor
+    /// store reloads both from ValKey after the failed write, zl-zipline#347).
+    /// That state must read as a miss — 404, the same answer as an unclaimed
+    /// name — never a 200 carrying a dead ZPR address and an empty `actor_cn`.
     #[tokio::test]
     async fn test_get_host_missing_holder_is_not_found() {
-        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
         let api_key = setup_test_api_resolve_key(&asm);
         let node = make_node_actor_defexp("fd5a:5052::10", "node-1", "[fd5a:5052::100]:1234");
         asm.actor_mgr
@@ -4090,10 +4093,24 @@ mod tests {
             .await
             .unwrap();
 
-        // Reproduce the mid-departure window: the base record is deleted
-        // (clean_up's first pipeline) while the host:<NAME> entry is still
-        // in the index (released later in clean_up).
-        asm.state_db.del("actor:fd5a-5052--3").await.unwrap();
+        // The departure fails after clean_up's first pipeline deleted the base
+        // record, on the DEL that would release the host:<NAME> entry.
+        let adapter_addr: IpAddr = "fd5a:5052::3".parse().unwrap();
+        db.set_del_fault(crate::db::FaultMode::Reject);
+        let removed = asm.actor_mgr.remove_actor_by_zpr_addr(&adapter_addr).await;
+        db.set_del_fault(crate::db::FaultMode::None);
+        assert!(
+            removed.is_err(),
+            "the injected fault must fail the departure"
+        );
+        assert_eq!(
+            asm.actor_mgr
+                .get_zpr_addr_for_hostname("somename")
+                .await
+                .unwrap(),
+            Some(adapter_addr),
+            "precondition: the index still names the departed holder"
+        );
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);
@@ -4109,6 +4126,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// GET /admin/services/{name} and GET /admin/hosts/{name} for a malformed
+    /// `service:`/`host:` entry (zl-zipline#347): an owner that does not parse,
+    /// or a key of the wrong type, is a store error, so the answer is a 500,
+    /// never a 404. So is a valid entry whose holder's record does not decode. CoreDNS turns the 500 into SERVFAIL, so a hostname can
+    /// never stand in for a service whose entry is broken (`docs/DNS.md`).
+    #[tokio::test]
+    async fn test_malformed_service_and_host_entries_are_server_errors() {
+        use crate::db::DbConnection;
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let api_key = setup_test_api_resolve_key(&asm);
+        db.hset("service:badaddr", "zpr_addr", "not-an-ip")
+            .await
+            .unwrap();
+        db.set("service:wrongtype", "not a hash").await.unwrap();
+        db.hset("host:badaddr", "zpr_addr", "not-an-ip")
+            .await
+            .unwrap();
+        db.set("host:wrongtype", "not a hash").await.unwrap();
+        let node = make_node_actor_defexp("fd5a:5052::10", "node-1", "[fd5a:5052::100]:1234");
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+        let adapter = make_actor_with_services_defexp(
+            ROLE_ADAPTER,
+            "fd5a:5052::3",
+            &["svc:undecodable"],
+            "actor-1",
+        );
+        asm.actor_mgr
+            .add_adapter_via_node(&adapter, node.get_zpr_addr().unwrap(), &Default::default())
+            .await
+            .unwrap();
+        db.hset("actor:fd5a-5052--3:attrs", "user.dept", "{not json")
+            .await
+            .unwrap();
+        // The store loads its image at startup; load these entries as a
+        // restart over them would.
+        asm.actor_mgr.reload_actor_store().await;
+
+        let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
+        let app = admin_app(shared_state);
+        for path in [
+            "/admin/services/badaddr",
+            "/admin/services/wrongtype",
+            "/admin/hosts/badaddr",
+            "/admin/hosts/wrongtype",
+            "/admin/services/svc:undecodable",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .header("X-API-Key", &api_key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "for {path}"
+            );
+        }
     }
 
     /// GET /admin/hosts/{name} sits on the resolve surface (zipline#54): like

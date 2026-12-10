@@ -271,10 +271,10 @@ pub struct PolicyMgr {
     /// Directory holding the `<service-id>.token` bearer-token files for
     /// `api = "zpr-attr/1"` trusted services (config `ts_secrets_dir`).
     ts_secrets_dir: PathBuf,
-    /// Actor database handle backing the JWKS proxy resolver: each proxied
+    /// Read-only actor store handle backing the JWKS proxy resolver: each proxied
     /// refresh re-resolves the actor currently providing the policy-named
     /// `jwks_proxy_service` (zipline#19).
-    actor_repo: Arc<db::ActorRepo>,
+    actor_reader: db::ActorReader,
     /// The visa service's own ZPR address (`vs_addr`). Proxied JWKS fetches
     /// bind to it, because the CONNECT proxy is an actor on the ZPRnet and a
     /// relay Zode's TUN also carries the relay's address (zl-zipline#240).
@@ -443,7 +443,7 @@ impl PolicyMgr {
         ts_mgr: Arc<TrustedServicesMgr>,
         file_ts_dir: PathBuf,
         ts_secrets_dir: PathBuf,
-        actor_repo: Arc<db::ActorRepo>,
+        actor_reader: db::ActorReader,
         oidc_refresh: Option<Duration>,
         vs_addr: IpAddr,
     ) -> Result<Self, ServiceError> {
@@ -480,7 +480,7 @@ impl PolicyMgr {
             &loaded,
             &file_ts_dir,
             &ts_secrets_dir,
-            &actor_repo,
+            &actor_reader,
             vs_addr,
             None,
         )
@@ -496,7 +496,7 @@ impl PolicyMgr {
             ts_mgr,
             file_ts_dir,
             ts_secrets_dir,
-            actor_repo,
+            actor_reader,
             oidc_refresh,
             vs_addr,
         ))
@@ -516,7 +516,7 @@ impl PolicyMgr {
         ts_mgr: Arc<TrustedServicesMgr>,
         file_ts_dir: PathBuf,
         ts_secrets_dir: PathBuf,
-        actor_repo: Arc<db::ActorRepo>,
+        actor_reader: db::ActorReader,
         oidc_refresh: Option<Duration>,
         vs_addr: IpAddr,
     ) -> Result<Self, ServiceError> {
@@ -540,7 +540,7 @@ impl PolicyMgr {
             &loaded,
             &file_ts_dir,
             &ts_secrets_dir,
-            &actor_repo,
+            &actor_reader,
             vs_addr,
             None,
         )
@@ -555,7 +555,7 @@ impl PolicyMgr {
             ts_mgr,
             file_ts_dir,
             ts_secrets_dir,
-            actor_repo,
+            actor_reader,
             oidc_refresh,
             vs_addr,
         ))
@@ -594,7 +594,7 @@ impl PolicyMgr {
         loaded: &LoadedPolicy,
         file_ts_dir: &Path,
         ts_secrets_dir: &Path,
-        actor_repo: &Arc<db::ActorRepo>,
+        actor_reader: &db::ActorReader,
         vs_addr: IpAddr,
         previous: Option<&PolicyState>,
     ) -> Result<CandidateState, ServiceError> {
@@ -664,7 +664,7 @@ impl PolicyMgr {
                         &policy.lookup_identity_keys(),
                         &|_id| {
                             proxy_resolver_for(
-                                actor_repo.clone(),
+                                actor_reader.clone(),
                                 definition
                                     .oidc_config()
                                     .and_then(|cfg| cfg.jwks_proxy_service.as_deref()),
@@ -710,7 +710,7 @@ impl PolicyMgr {
         ts_mgr: Arc<TrustedServicesMgr>,
         file_ts_dir: PathBuf,
         ts_secrets_dir: PathBuf,
-        actor_repo: Arc<db::ActorRepo>,
+        actor_reader: db::ActorReader,
         oidc_refresh: Option<Duration>,
         vs_addr: IpAddr,
     ) -> Self {
@@ -728,7 +728,7 @@ impl PolicyMgr {
             ts_mgr,
             file_ts_dir,
             ts_secrets_dir,
-            actor_repo,
+            actor_reader,
             vs_addr,
             oidc_refresh,
         }
@@ -825,7 +825,7 @@ impl PolicyMgr {
             loaded,
             &self.file_ts_dir,
             &self.ts_secrets_dir,
-            &self.actor_repo,
+            &self.actor_reader,
             self.vs_addr,
             Some(&previous),
         )
@@ -1005,17 +1005,17 @@ impl PolicyResolver {
 /// `proxy_service` is the policy-named `jwks_proxy_service`; `None` (direct
 /// egress) yields a resolver that always answers "no proxy". Otherwise each
 /// invocation — one per refresh, per the C3 re-resolution guardrail — looks up
-/// the actor currently providing that service in the actor database and pairs
+/// the actor currently providing that service in the actor store and pairs
 /// its ZPR address with `port`, the port pinned by the policy
 /// `Service.endpoints` scope (exactly one scope, with a port), pre-captured into the
 /// [TrustedServiceDefinition] so it also participates in store-reuse equality
 /// (PR #7 review, P1). No connected provider, a missing or port-less service
-/// declaration, or a DB error all resolve to `None`: the refresh then fails
+/// declaration resolve to `None`: the refresh then fails
 /// "proxy not reachable" and the seed/last-good keys keep serving. A policy
 /// changing the proxy declaration rebuilds the store (definition equality
 /// breaks), so the resolver never outlives the port it pinned.
 fn proxy_resolver_for(
-    actor_repo: Arc<db::ActorRepo>,
+    actor_reader: db::ActorReader,
     proxy_service: Option<&str>,
     port: Option<u16>,
 ) -> ProxyResolver {
@@ -1038,11 +1038,11 @@ fn proxy_resolver_for(
     }
 
     Arc::new(move || {
-        let actor_repo = actor_repo.clone();
+        let actor_reader = actor_reader.clone();
         let service_id = service_id.clone();
         Box::pin(async move {
             let port = port?;
-            let addr = match actor_repo.get_zpr_addr_for_service(&service_id).await {
+            let addr = match actor_reader.get_zpr_addr_for_service(&service_id) {
                 Ok(addr) => addr?,
                 Err(e) => {
                     warn!(
@@ -1147,7 +1147,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db)),
+            db::ActorRepo::new(db).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -1170,7 +1170,7 @@ mod tests {
             ts_mgr,
             dir.to_path_buf(),
             dir.to_path_buf(),
-            Arc::new(db::ActorRepo::new(db)),
+            db::ActorRepo::new(db).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -1348,9 +1348,9 @@ mod tests {
     async fn make_policy_mgr_with_actors(
         container_bytes: Vec<u8>,
         oidc_refresh: Option<std::time::Duration>,
-    ) -> (PolicyMgr, Arc<db::ActorRepo>) {
+    ) -> (PolicyMgr, db::ActorRepo) {
         let db = Arc::new(FakeDb::new());
-        let actor_repo = Arc::new(db::ActorRepo::new(db.clone()));
+        let actor_repo = db::ActorRepo::new(db.clone()).await.unwrap();
         let mgr = PolicyMgr::new_with_initial_policy(
             container_bytes,
             PolicyRepo::new(db),
@@ -1358,7 +1358,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            actor_repo.clone(),
+            actor_repo.reader(),
             oidc_refresh,
             TEST_VS_ADDR,
         )
@@ -1911,7 +1911,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db.clone())),
+            db::ActorRepo::new(db.clone()).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -2180,7 +2180,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db.clone())),
+            db::ActorRepo::new(db.clone()).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -2198,7 +2198,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db)),
+            db::ActorRepo::new(db).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -2221,7 +2221,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db.clone())),
+            db::ActorRepo::new(db.clone()).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -2237,7 +2237,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db.clone())),
+            db::ActorRepo::new(db.clone()).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -2254,7 +2254,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db)),
+            db::ActorRepo::new(db).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -2277,7 +2277,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db.clone())),
+            db::ActorRepo::new(db.clone()).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )
@@ -2293,7 +2293,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(db::ActorRepo::new(db)),
+            db::ActorRepo::new(db).await.unwrap().reader(),
             None,
             TEST_VS_ADDR,
         )

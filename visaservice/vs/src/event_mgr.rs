@@ -2865,9 +2865,11 @@ mod tests {
             .unwrap();
         asm.topo_mgr.add_node(addr).unwrap();
 
-        let repo = crate::db::ActorRepo::new(asm.state_db.clone());
         assert_eq!(
-            repo.get_zpr_addr_for_hostname("svc-x").await.unwrap(),
+            asm.actor_mgr
+                .get_zpr_addr_for_hostname("svc-x")
+                .await
+                .unwrap(),
             Some(addr),
             "precondition: the hostname is held before the policy names it"
         );
@@ -2881,12 +2883,18 @@ mod tests {
         policy_pass(&asm).await.unwrap();
 
         assert_eq!(
-            repo.get_zpr_addr_for_hostname("svc-x").await.unwrap(),
+            asm.actor_mgr
+                .get_zpr_addr_for_hostname("svc-x")
+                .await
+                .unwrap(),
             None,
             "policy install must release a held hostname matching a new policy service"
         );
         assert_eq!(
-            repo.get_zpr_addr_for_hostname("keep-name").await.unwrap(),
+            asm.actor_mgr
+                .get_zpr_addr_for_hostname("keep-name")
+                .await
+                .unwrap(),
             Some(addr),
             "reconciliation must not cost the actor its other names"
         );

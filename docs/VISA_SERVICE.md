@@ -89,7 +89,7 @@ background work.
 | `signal_worker` | Emits policy-triggered signals. |
 | `deny_log` | A bounded in-memory window of recent denials (500 entries), collapsed per flow and deny code (the exact key is under `GET /admin/visas/denies` below; it leaves out the TCP/UDP source port) so a chatty source cannot flush it. Not persisted. |
 | `trusted_services/` | Attribute sources and the mapping from their names onto ZPL attribute names. File-backed (`api = "file"`), OIDC (`api = "oidc"`), and networked `api = "zpr-attr/1"` stores — the latter query an external attribute service over HTTPS (see ATTRIBUTE_SERVICE.md). |
-| `db/` | State: actors, visas, nodes, links, policy. Valkey/Redis backed, with a fake for tests. |
+| `db/` | State: actors, visas, nodes, links, policy. Valkey/Redis backed, with a fake for tests. Actors and visas are write-through: reads come from an in-memory image, writes go to Valkey first (see "Actor state is write-through" below). |
 
 ---
 
@@ -2075,6 +2075,55 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
 - **Not decided here.** Which value wins when an OIDC claim and a queryable
   source map to the same ZPR key is still undefined (the refresh's source
   order is a `HashSet`).
+
+### Actor state is write-through (#347)
+
+From pd plan p116,
+[zl-zipline#347](https://github.com/org-zpr/zl-zipline/issues/347), step 1 of
+umbrella [zl-zipline#349](https://github.com/org-zpr/zl-zipline/issues/349).
+Before it, `ActorRepo` (`db/actor.rs`) read ValKey on every call: every read
+was a round trip that could fail, and write decisions (service owner checks,
+the surviving-claimant scan, hostname claims) came from ValKey reads
+interleaved with writes that nothing serialized. The decisions:
+
+- **Memory is authoritative, ValKey is the backing.** `ActorRepo` follows
+  `VisaRepo` (`db/visa.rs`): an in-memory image of every actor (attributes,
+  identity keys, role, services, hostnames, hostname conflicts) and of the
+  `service:`/`host:` owner indexes, loaded in one pass at startup. Every read is
+  served from the image and is synchronous; `ActorMgr`'s async API is
+  unchanged. One `backing` lock serializes every write across its ValKey I/O.
+- **Single instance.** This is sound only because one visa service instance is
+  active at a time (`lock:vsinstance`, kept by `db_worker`, which exits when it
+  loses the lock) and every actor key is written through the one `ActorRepo`
+  that `main` builds. Nothing else changes the keys behind the image.
+- **A read-only handle.** `PolicyMgr` and the JWKS proxy resolver hold an
+  `ActorReader`, which has only the read methods, so the compiler refuses a
+  write through them.
+- **`service:` and `host:` stay persisted.** The image could rebuild them from
+  the actor records, but they record which actor claimed a name first, which
+  the actor records alone cannot reproduce.
+- **A malformed record loads as invalid, never as absent.** An actor whose
+  record does not decode, or one of whose keys holds the wrong kind of value
+  (`WRONGTYPE`), stays listed (its address stays reserved) and reads as
+  `InvalidData`. A `service:`/`host:` entry whose owner does not parse, or
+  whose key has the wrong type, loads as an invalid owner, and a lookup of
+  the name is a store error: the admin API answers 500 and CoreDNS answers
+  SERVFAIL, so a hostname never stands in for a service whose entry is broken
+  (DNS.md, "Query semantics"). Per-key data errors are told from transport
+  errors by the redis reply; a transport error or a failed SCAN fails the load.
+- **A write never drops an entry from memory.** Until #327, writes keep their
+  old ValKey command sequences and then reload the entries they touched (the
+  actor, and every `service:`/`host:` name it held before, as memory or its
+  persisted name sets record it, or holds after).
+  The reload is all or nothing: if any load fails, none is applied, the image
+  keeps its pre-write entries, and the write returns an error. Dropping the
+  entry instead would not fail closed, because callers such as the visa
+  reconciler read a missing actor as departed. ValKey may then be ahead of
+  memory until the next write of that actor reloads it. A cancelled write
+  leaves the same state. This reload is interim:
+  [zl-zipline#327](https://github.com/org-zpr/zl-zipline/issues/327) makes
+  each write one transaction planned from the image and committed detached
+  from its caller.
 
 ### Deferred
 

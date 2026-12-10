@@ -186,7 +186,7 @@ pub mod tests {
         let policy_repo = PolicyRepo::new(db_handle.clone());
         let policy_container_bytes = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
 
-        let actor_repo = ActorRepo::new(db_handle.clone());
+        let actor_repo = ActorRepo::new(db_handle.clone()).await.unwrap();
         let node_repo = NodeRepo::new(db_handle.clone());
         let visa_repo = VisaRepo::new(db_handle.clone(), 1).await.unwrap();
 
@@ -199,7 +199,7 @@ pub mod tests {
         let ts_mgr = Arc::new(TrustedServicesMgr::new());
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
-        let policy_actor_repo = Arc::new(ActorRepo::new(db_handle.clone()));
+        let policy_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
         let policy_mgr = if from_state {
             PolicyMgr::new_from_state(
@@ -208,7 +208,7 @@ pub mod tests {
                 ts_mgr.clone(),
                 PathBuf::from("."),
                 PathBuf::from("."),
-                policy_actor_repo,
+                policy_actor_reader,
                 None,
                 vs_addr,
             )
@@ -221,7 +221,7 @@ pub mod tests {
                 ts_mgr.clone(),
                 PathBuf::from("."),
                 PathBuf::from("."),
-                policy_actor_repo,
+                policy_actor_reader,
                 None,
                 vs_addr,
             )
