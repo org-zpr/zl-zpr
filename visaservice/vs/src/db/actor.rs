@@ -168,13 +168,24 @@ struct Touched {
 
 impl Touched {
     /// Record the actor at `addr` and every name it holds in `image` before the
-    /// write, so names the write releases are reloaded too.
+    /// write, so names the write releases are reloaded too. The names include
+    /// those the owner indexes still give to `addr` when the actor itself is
+    /// gone from the image (a departure that failed part-way, then retried).
     fn add_held(&mut self, image: &ActorImage, addr: &IpAddr) {
         self.actors.insert(*addr);
         if let Some(entry) = image.actors.get(addr) {
             self.services.extend(entry.services.iter().cloned());
             self.hosts.extend(entry.hostnames.iter().cloned());
         }
+        let owned_by = |owners: &HashMap<String, IpAddr>| -> Vec<String> {
+            owners
+                .iter()
+                .filter(|(_, owner)| *owner == addr)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        self.services.extend(owned_by(&image.service_owner));
+        self.hosts.extend(owned_by(&image.host_owner));
     }
 
     /// Record the names `actor` asks for, so names the write claims are
@@ -184,6 +195,49 @@ impl Touched {
             .extend(actor.services_iter().map(str::to_string));
         if let Some(attr) = actor.get_attribute(ATTR_DEVICE_HOSTNAME) {
             self.hosts.extend(attr.get_value().iter().cloned());
+        }
+    }
+}
+
+/// An in-flight write's record of what it touches. [ActorRepo::resync]
+/// consumes it once the write is done. If it is dropped first, because the
+/// write's caller was cancelled part-way, the write cannot reload what it
+/// touched, so the guard forgets those entries from the image instead: memory
+/// then claims nothing about them that ValKey may lack (fail closed). They
+/// come back on the next write that touches them, or on restart.
+///
+/// INTERIM, with [ActorRepo::resync]: org-zpr/zl-zipline#327 makes each write
+/// one transaction that a cancelled caller cannot split.
+struct WriteGuard<'a> {
+    repo: &'a ActorRepo,
+    touched: Option<Touched>,
+}
+
+impl WriteGuard<'_> {
+    /// The record of what the write touches; present until resync consumes it.
+    fn touched(&mut self) -> &mut Touched {
+        self.touched
+            .as_mut()
+            .expect("write guard used after resync consumed it")
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    /// Forget what an unfinished write touched (see [WriteGuard]).
+    fn drop(&mut self) {
+        let Some(touched) = self.touched.take() else {
+            return;
+        };
+        warn!(target: DB, "actor write dropped before it finished, forgetting {} actors from memory", touched.actors.len());
+        let mut image = self.repo.image_mut();
+        for addr in &touched.actors {
+            image.actors.remove(addr);
+        }
+        for name in &touched.services {
+            image.service_owner.remove(name);
+        }
+        for name in &touched.hosts {
+            image.host_owner.remove(name);
         }
     }
 }
@@ -362,12 +416,7 @@ impl ActorRepo {
     pub async fn reload(&self) -> Result<(), StoreError> {
         let _backing = self.reader.inner.backing.lock().await;
         let image = load_image(self.db()).await?;
-        *self
-            .reader
-            .inner
-            .image
-            .write()
-            .expect("actor image lock poisoned") = image;
+        *self.image_mut() = image;
         Ok(())
     }
 
@@ -376,15 +425,28 @@ impl ActorRepo {
         &self.reader.inner.db
     }
 
-    /// Start collecting what a write on the actor at `addr` touches: the actor
-    /// and the names it holds now, plus the names `actor` asks for.
-    fn touched_by(&self, addr: &IpAddr, actor: Option<&Actor>) -> Touched {
-        let mut touched = Touched::default();
-        touched.add_held(&self.image(), addr);
+    /// Take the image write lock. Never held across an `.await`.
+    fn image_mut(&self) -> std::sync::RwLockWriteGuard<'_, ActorImage> {
+        self.reader
+            .inner
+            .image
+            .write()
+            .expect("actor image lock poisoned")
+    }
+
+    /// Start a write on the actor at `addr`: a guard recording the actor and
+    /// the names it holds now, plus the names `actor` asks for. The caller
+    /// holds `backing`.
+    fn begin_write(&self, addr: &IpAddr, actor: Option<&Actor>) -> WriteGuard<'_> {
+        let mut guard = WriteGuard {
+            repo: self,
+            touched: Some(Touched::default()),
+        };
+        guard.touched().add_held(&self.image(), addr);
         if let Some(actor) = actor {
-            touched.add_wanted(actor);
+            guard.touched().add_wanted(actor);
         }
-        touched
+        guard
     }
 
     /// Bring the image back in line with ValKey after a write, whether or not
@@ -392,38 +454,43 @@ impl ActorRepo {
     /// `service:`/`host:` entry, including the names the reloaded actors hold
     /// now. An entry whose reload fails is dropped from the image and logged,
     /// so the image never claims state ValKey may lack (a missing actor is not
-    /// authorized). The caller holds `backing`.
+    /// authorized), and the first such failure is returned: the write must not
+    /// report success for state the image does not hold. The caller holds
+    /// `backing`.
     ///
     /// INTERIM: the writes still run today's ValKey command sequences, which a
     /// failure can stop part-way, so the image is reloaded rather than planned.
     /// org-zpr/zl-zipline#327 replaces this with one transaction per write,
     /// planned from the image.
-    async fn resync(&self, mut touched: Touched) {
+    async fn resync(&self, mut guard: WriteGuard<'_>) -> Result<(), StoreError> {
         let db = self.db();
         let mut actors = Vec::new();
-        for addr in &touched.actors {
-            let loaded = load_actor(db, addr).await;
+        let addrs: Vec<IpAddr> = guard.touched().actors.iter().copied().collect();
+        for addr in addrs {
+            let loaded = load_actor(db, &addr).await;
             if let Ok(Some(entry)) = &loaded {
+                let touched = guard.touched();
                 touched.services.extend(entry.services.iter().cloned());
                 touched.hosts.extend(entry.hostnames.iter().cloned());
             }
-            actors.push((*addr, loaded));
+            actors.push((addr, loaded));
         }
         let mut services = Vec::new();
-        for name in &touched.services {
-            services.push((name.clone(), load_owner(db, &service_key_for(name)).await));
+        for name in guard.touched().services.clone() {
+            let loaded = load_owner(db, &service_key_for(&name)).await;
+            services.push((name, loaded));
         }
         let mut hosts = Vec::new();
-        for name in &touched.hosts {
-            hosts.push((name.clone(), load_owner(db, &host_key_for(name)).await));
+        for name in guard.touched().hosts.clone() {
+            let loaded = load_owner(db, &host_key_for(&name)).await;
+            hosts.push((name, loaded));
         }
 
-        let mut image = self
-            .reader
-            .inner
-            .image
-            .write()
-            .expect("actor image lock poisoned");
+        // Everything is loaded: the write is finished, so disarm the guard.
+        guard.touched = None;
+        let mut first_err = None;
+        let mut image_guard = self.image_mut();
+        let image = &mut *image_guard;
         for (addr, loaded) in actors {
             match loaded {
                 Ok(Some(entry)) => {
@@ -435,11 +502,19 @@ impl ActorRepo {
                 Err(e) => {
                     error!(target: DB, "actor reload failed, dropping it from memory: addr={addr}: {e}");
                     image.actors.remove(&addr);
+                    first_err.get_or_insert(e);
                 }
             }
         }
-        apply_owners(&mut image.service_owner, services, "service");
-        apply_owners(&mut image.host_owner, hosts, "host");
+        for (owners, loaded, kind) in [
+            (&mut image.service_owner, services, "service"),
+            (&mut image.host_owner, hosts, "host"),
+        ] {
+            if let Err(e) = apply_owners(owners, loaded, kind) {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Undo all the redis additions performed by `add_actor`.
@@ -658,9 +733,9 @@ impl ActorRepo {
     ) -> Result<(), StoreError> {
         let _backing = self.reader.inner.backing.lock().await;
         // An actor with no address writes nothing (try_add_actor refuses it).
-        let touched = actor
+        let guard = actor
             .get_zpr_addr()
-            .map(|addr| self.touched_by(addr, Some(actor)));
+            .map(|addr| self.begin_write(addr, Some(actor)));
         let result = match self
             .try_add_actor(actor, policy_service_names, counters, replace)
             .await
@@ -685,10 +760,11 @@ impl ActorRepo {
                 Err(e)
             }
         };
-        if let Some(touched) = touched {
-            self.resync(touched).await;
-        }
-        result
+        let synced = match guard {
+            Some(guard) => self.resync(guard).await,
+            None => Ok(()),
+        };
+        result.and(synced)
     }
 
     /// Update existing actor data. The passed actor is authoritative: attributes it no
@@ -710,12 +786,12 @@ impl ActorRepo {
             ));
         };
         let _backing = self.reader.inner.backing.lock().await;
-        let touched = self.touched_by(zpraddr, Some(actor));
+        let guard = self.begin_write(zpraddr, Some(actor));
         let result = self
             .try_update_actor(zpraddr, actor, policy_service_names, counters)
             .await;
-        self.resync(touched).await;
-        result
+        let synced = self.resync(guard).await;
+        result.and(synced)
     }
 
     /// The ValKey writes of [Self::update_actor], for the actor at `zpraddr`.
@@ -955,7 +1031,10 @@ impl ActorRepo {
         counters: &Counters,
     ) -> Result<(), StoreError> {
         let _backing = self.reader.inner.backing.lock().await;
-        let mut touched = Touched::default();
+        let mut guard = WriteGuard {
+            repo: self,
+            touched: Some(Touched::default()),
+        };
         for (zpr_addr, _cn) in self.list_actors(None) {
             let actor = match self.get_actor_by_zpr_addr(&zpr_addr) {
                 Ok(actor) => actor,
@@ -964,8 +1043,8 @@ impl ActorRepo {
                     continue;
                 }
             };
-            touched.add_held(&self.image(), &zpr_addr);
-            touched.add_wanted(&actor);
+            guard.touched().add_held(&self.image(), &zpr_addr);
+            guard.touched().add_wanted(&actor);
             if let Err(e) = self
                 .claim_hostnames_for_actor(&actor, policy_service_names, counters)
                 .await
@@ -973,8 +1052,7 @@ impl ActorRepo {
                 warn!(target: DB, "hostname reconcile: claim pass failed for actor {zpr_addr}, skipping: {e}");
             }
         }
-        self.resync(touched).await;
-        Ok(())
+        self.resync(guard).await
     }
 
     /// Add an actor record which must only be called after initial authentication (there
@@ -1093,10 +1171,10 @@ impl ActorRepo {
     /// Remove actor from the state database, including all services.
     pub async fn rm_actor_by_zpr_addr(&self, zpra: &IpAddr) -> Result<(), StoreError> {
         let _backing = self.reader.inner.backing.lock().await;
-        let touched = self.touched_by(zpra, None);
+        let guard = self.begin_write(zpra, None);
         let result = self.clean_up(zpra).await;
-        self.resync(touched).await;
-        result?;
+        let synced = self.resync(guard).await;
+        result.and(synced)?;
         debug!(target: DB, "removed actor from DB: addr={zpra}");
         Ok(())
     }
@@ -1254,12 +1332,13 @@ async fn load_owner(db: &Arc<dyn DbConnection>, key: &str) -> Result<Option<IpAd
 }
 
 /// Apply reloaded owner entries to one owner index of the image. An entry whose
-/// reload failed is dropped and logged.
+/// reload failed is dropped and logged, and the first such failure returned.
 fn apply_owners(
     owners: &mut HashMap<String, IpAddr>,
     loaded: Vec<(String, Result<Option<IpAddr>, StoreError>)>,
     kind: &str,
-) {
+) -> Result<(), StoreError> {
+    let mut first_err = None;
     for (name, result) in loaded {
         match result {
             Ok(Some(addr)) => {
@@ -1271,9 +1350,11 @@ fn apply_owners(
             Err(e) => {
                 error!(target: DB, "{kind} entry reload failed, dropping it from memory: name={name}: {e}");
                 owners.remove(&name);
+                first_err.get_or_insert(e);
             }
         }
     }
+    first_err.map_or(Ok(()), Err)
 }
 
 /// returns 'actor:<ZADDR>'
@@ -1808,6 +1889,87 @@ mod test {
                 .get_actor_by_zpr_addr(&addr)
                 .is_ok()
         );
+    }
+
+    /// A write whose ValKey sequence succeeds but whose reload fails reports an
+    /// error, not success: the entry is missing from the image (fail closed),
+    /// so the caller must not believe the write took effect. A fresh load,
+    /// once the store answers again, has it.
+    #[tokio::test]
+    async fn test_add_whose_reload_fails_reports_an_error() {
+        let db = Arc::new(FakeDb::new());
+        let repo = ActorRepo::new(db.clone()).await.unwrap();
+        let actor =
+            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::f8", &["web"], "unsynced");
+        let addr: IpAddr = "fd5a:5052::f8".parse().unwrap();
+
+        // `add_actor` writes `service:web` with HSET, which this fault spares;
+        // the reload reads it back with HGET, which it fails.
+        db.set_key_fault("service:", FaultMode::Reject);
+        let result = repo
+            .add_actor(&actor, &no_services(), &Default::default())
+            .await;
+        db.set_key_fault("service:", FaultMode::None);
+
+        assert!(result.is_err(), "an unsynced write must not report success");
+        assert_eq!(repo.get_zpr_addr_for_service("web"), None);
+        assert_eq!(
+            ActorRepo::new(db)
+                .await
+                .unwrap()
+                .get_zpr_addr_for_service("web"),
+            Some(addr)
+        );
+    }
+
+    /// A departure that failed after deleting the base record leaves the names
+    /// the actor held in ValKey and in the image. Retrying it releases them in
+    /// ValKey, and the image must follow, although the actor itself is no
+    /// longer in the image to say which names it held.
+    #[tokio::test]
+    async fn test_retried_removal_refreshes_the_name_indexes() {
+        let db = Arc::new(FakeDb::new());
+        let repo = ActorRepo::new(db.clone()).await.unwrap();
+        let actor =
+            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::f9", &["web"], "gone");
+        let addr: IpAddr = "fd5a:5052::f9".parse().unwrap();
+        repo.add_actor(&actor, &no_services(), &Default::default())
+            .await
+            .unwrap();
+
+        db.set_del_fault(FaultMode::Reject);
+        assert!(repo.rm_actor_by_zpr_addr(&addr).await.is_err());
+        db.set_del_fault(FaultMode::None);
+        assert_eq!(repo.get_zpr_addr_for_service("web"), Some(addr));
+
+        repo.rm_actor_by_zpr_addr(&addr).await.unwrap();
+        assert_eq!(repo.get_zpr_addr_for_service("web"), None);
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
+        );
+    }
+
+    /// A write dropped part-way (its caller cancelled) cannot reload what it
+    /// touched, so its guard forgets those entries from the image instead:
+    /// memory then claims nothing about them that ValKey may lack.
+    #[tokio::test]
+    async fn test_dropped_write_forgets_what_it_touched() {
+        let repo = ActorRepo::new(Arc::new(FakeDb::new())).await.unwrap();
+        let actor =
+            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::fa", &["web"], "cancelled");
+        let addr: IpAddr = "fd5a:5052::fa".parse().unwrap();
+        repo.add_actor(&actor, &no_services(), &Default::default())
+            .await
+            .unwrap();
+
+        drop(repo.begin_write(&addr, None));
+
+        assert!(matches!(
+            repo.get_actor_by_zpr_addr(&addr),
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(repo.get_zpr_addr_for_service("web"), None);
     }
 
     /// The read-only handle shares the store: it sees a write made through the
