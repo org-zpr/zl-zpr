@@ -258,7 +258,7 @@ async fn end_previous_join(
     peer: &IpAddr,
 ) -> Result<(), ServiceError> {
     let has_session = {
-        let _commit = asm.policy_mgr.node_commit_lock.lock().await;
+        let _commit = asm.policy_mgr.lock_node_commit().await;
         match asm.actor_mgr.get_actor_by_zpr_addr(peer).await? {
             Some(mut actor) if actor.is_node() => {
                 // The old session's LAN candidate and pair keys go first, before the new

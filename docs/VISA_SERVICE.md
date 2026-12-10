@@ -1657,7 +1657,9 @@ decisions (gate g234):
 - **The barrier.** A writer holds the read side of a lock
   (`RevocationLedger::begin` returns the guard) from recording its obligation
   until its write has committed or failed. A pass takes the write side only to
-  list the obligations, then releases it before it sweeps. So every listed
+  list the obligations, then releases it before it sweeps. Under it, the pass
+  first waits for actor writes in flight, whose cancelled callers dropped
+  their guards early (zl-zipline#327). So every listed
   obligation's write has landed, and a pass never deletes an obligation whose
   write lands after it read the state. The guard is the innermost of the visa
   service's coordination locks: taken after the topology operation lock and
@@ -2138,9 +2140,21 @@ same shape. The decisions:
   success is the change applied to the image. On an error nothing is
   applied, and there is nothing to roll back. Each write rewrites every key
   of the actors it touches.
-- **Detached.** The lock, plan, commit and apply run in a spawned task that
-  the caller awaits, so a cancelled caller cannot stop a write between ValKey
-  and memory.
+- **Detached.** The caller takes `backing`; the plan, commit and apply then
+  run in a spawned task that holds it and that the caller awaits, so a
+  cancelled caller cannot stop a write between ValKey and memory (a caller
+  cancelled while still waiting for `backing` writes nothing).
+- **Locks that order actor writes settle in-flight writes.** A caller
+  cancelled mid-write releases its own locks while its write is still in
+  flight. So `PolicyMgr::lock_node_commit` takes the node commit lock and then
+  waits for every actor write already started (`ActorReader::settle`), and a
+  reconciler pass settles under the revocation barrier before it lists the
+  obligations. A recheck never reads around such a write (a refresh read
+  before a cancelled logout cannot undo the logout), and a pass never reads
+  the state before a listed obligation's write has landed.
+- **Role sets are checked at load.** Every write rewrites both `nodes` and
+  `adapters`, and a command that fails inside MULTI/EXEC does not stop the
+  others, so a role set of the wrong type fails the load.
 - **Lost reply.** If the transaction applies but its reply is lost, ValKey
   holds the new state, memory the old, and the caller gets an error. While
   the service runs memory is authoritative: a renewal's anchor has not

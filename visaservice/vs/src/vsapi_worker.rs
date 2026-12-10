@@ -502,7 +502,7 @@ async fn resume_node_actor_for_open(
             "internal error during open".to_string(),
         )
     };
-    let _guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let _guard = asm.policy_mgr.lock_node_commit().await;
     let mut existing_actor = match asm.actor_mgr.get_actor_by_zpr_addr(&node_zpr_addr).await {
         Ok(Some(actor)) => actor,
         Ok(None) => return Err((vsapi::ErrorCode::OutOfSync, "no state".to_string())),
@@ -558,7 +558,7 @@ async fn mint_login_nonce_for_handle(
     node_addr: IpAddr,
     session: &str,
 ) -> Result<(String, SystemTime), MintError> {
-    let _guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let _guard = asm.policy_mgr.lock_node_commit().await;
     if recheck_before_commit(asm, &node_addr, Expect::Session(session), None)
         .await
         .is_err()
@@ -607,7 +607,7 @@ async fn add_node_serialized(
     node_actor: &Actor,
     reconnect: bool,
 ) -> Result<(), ServiceError> {
-    let _guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let _guard = asm.policy_mgr.lock_node_commit().await;
     if let Some(addr) = node_actor.get_zpr_addr()
         && recheck_before_commit(asm, addr, Expect::None, actor_prepared_vinst(node_actor)).await?
             == CommitRecheck::PolicyMoved
@@ -6582,7 +6582,7 @@ mod tests {
             let asm = Arc::new(new_assembly_for_tests(None).await);
             let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
             stamp_new_session(&mut node);
-            let guard = asm.policy_mgr.node_commit_lock.lock().await;
+            let guard = asm.policy_mgr.lock_node_commit().await;
             let task = tokio::spawn({
                 let asm = asm.clone();
                 async move {
@@ -6682,7 +6682,7 @@ mod tests {
                 .add_node(&node, false, &Default::default())
                 .await
                 .unwrap();
-            let guard = asm.policy_mgr.node_commit_lock.lock().await;
+            let guard = asm.policy_mgr.lock_node_commit().await;
             let task = tokio::spawn({
                 let asm = asm.clone();
                 async move {

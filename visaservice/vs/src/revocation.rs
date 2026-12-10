@@ -51,7 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{RwLock, RwLockReadGuard};
 
-use crate::db::{DbConnection, Obligation, RevocationRepo};
+use crate::db::{ActorReader, DbConnection, Obligation, RevocationRepo};
 use crate::error::StoreError;
 
 /// The durable obligation store plus the barrier and generation that order
@@ -59,6 +59,9 @@ use crate::error::StoreError;
 /// `revocations`.
 pub struct RevocationLedger {
     repo: RevocationRepo,
+    /// The actor store, settled by every pass before it lists (see
+    /// [RevocationLedger::start_pass]).
+    actors: ActorReader,
     barrier: RwLock<()>,
     generation: AtomicU64,
 }
@@ -97,9 +100,11 @@ pub struct ObligationGuard<'ledger> {
 }
 
 impl RevocationLedger {
-    pub fn new(db: Arc<dyn DbConnection>) -> Self {
+    /// A ledger over `db`, whose passes settle the actor store `actors`.
+    pub fn new(db: Arc<dyn DbConnection>, actors: ActorReader) -> Self {
         RevocationLedger {
             repo: RevocationRepo::new(db),
+            actors,
             barrier: RwLock::new(()),
             generation: AtomicU64::new(0),
         }
@@ -119,10 +124,13 @@ impl RevocationLedger {
     /// Start a reconciler pass: wait until no writer holds a guard, list the
     /// pending obligations and, if there are any, bump the generation (to odd),
     /// then release the barrier. Every listed obligation's write has committed or
-    /// been abandoned by the time this returns. The pass ends when the returned
-    /// [Pass] is dropped.
+    /// been abandoned by the time this returns. A writer cancelled mid-write
+    /// drops its guard while its actor write, which runs detached, may still be
+    /// in flight (zl-zipline#327), so the pass settles the actor store under the
+    /// barrier first. The pass ends when the returned [Pass] is dropped.
     pub async fn start_pass(&self) -> Result<Pass<'_>, StoreError> {
         let _write = self.barrier.write().await;
+        self.actors.settle().await;
         let pending = self.repo.list().await?;
         if !pending.is_empty() {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -176,7 +184,10 @@ mod tests {
     /// read the generation before the pass sees it overlapped.
     #[tokio::test]
     async fn test_pass_waits_for_the_guard_and_bumps_the_generation() {
-        let ledger = Arc::new(RevocationLedger::new(Arc::new(FakeDb::new())));
+        let ledger = Arc::new(RevocationLedger::new(
+            Arc::new(FakeDb::new()),
+            test_actors().await,
+        ));
         let guard = ledger.begin(Obligation::attributes(vec![])).await.unwrap();
         let before = ledger.generation();
         assert!(ledger.no_pass_overlapped(before));
@@ -212,10 +223,53 @@ mod tests {
         assert!(ledger.start_pass().await.unwrap().is_empty());
     }
 
+    /// zl-zipline#327: an actor write runs detached from its caller, so a writer
+    /// cancelled mid-write drops its guard while the write is still in flight. A
+    /// pass must not read the state before that write lands: it settles the
+    /// actor store before it lists the obligations.
+    #[tokio::test]
+    async fn test_pass_waits_for_an_actor_write_in_flight() {
+        let repo = crate::db::ActorRepo::new(Arc::new(FakeDb::new()))
+            .await
+            .unwrap();
+        let ledger = RevocationLedger::new(Arc::new(FakeDb::new()), repo.reader());
+        let actor = crate::test_helpers::make_adapter_actor_defexp("fd5a:5052::77", "late");
+        let addr: std::net::IpAddr = "fd5a:5052::77".parse().unwrap();
+        {
+            let guard = ledger
+                .begin(Obligation::attributes(vec![addr]))
+                .await
+                .unwrap();
+            let (no_services, counters) = (Default::default(), Default::default());
+            let write = repo.add_actor(&actor, &no_services, &counters);
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                _ = &mut write => {}
+                _ = std::future::ready(()) => {}
+            }
+            drop(guard); // the RPC is cancelled: guard and write future dropped
+        }
+        let pass = ledger.start_pass().await.unwrap();
+        assert_eq!(pass.len(), 1);
+        assert!(
+            repo.get_actor_by_zpr_addr(&addr).is_ok(),
+            "the pass starts only once the cancelled write has landed"
+        );
+    }
+
+    /// An empty actor store, for a ledger whose test writes no actor.
+    async fn test_actors() -> ActorReader {
+        crate::db::ActorRepo::new(Arc::new(FakeDb::new()))
+            .await
+            .unwrap()
+            .reader()
+    }
+
     /// A pass with nothing pending does not bump the generation.
     #[tokio::test]
     async fn test_empty_pass_keeps_the_generation() {
-        let ledger = RevocationLedger::new(Arc::new(FakeDb::new()));
+        let ledger = RevocationLedger::new(Arc::new(FakeDb::new()), test_actors().await);
         assert!(ledger.start_pass().await.unwrap().is_empty());
         assert_eq!(ledger.generation(), 0);
     }

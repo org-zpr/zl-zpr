@@ -424,7 +424,10 @@ async fn main() -> std::process::ExitCode {
             admin_api_keys.get_path().display());
     }
 
-    let revocations = Arc::new(RevocationLedger::new(db_handle.clone()));
+    let revocations = Arc::new(RevocationLedger::new(
+        db_handle.clone(),
+        actor_repo.reader(),
+    ));
     let asm = Arc::new(Assembly {
         config: cfg.clone(),
         counters,

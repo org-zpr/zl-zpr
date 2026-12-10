@@ -154,8 +154,10 @@ struct ActorRepoInner {
     /// Readers never take it.
     ///
     /// INVARIANT: every public write takes `backing` before it touches ValKey
-    /// or the image.
-    backing: Mutex<()>,
+    /// or the image. A write takes it in its caller, before it detaches, and
+    /// holds it until the write is applied, so [ActorReader::settle] waits for
+    /// every write already started, also one whose caller was cancelled.
+    backing: Arc<Mutex<()>>,
     /// The image. A `std::sync::RwLock`, taken briefly and never held across an
     /// `.await` (its guard is `!Send`, so doing so does not compile in a spawned
     /// task).
@@ -347,6 +349,17 @@ impl ActorReader {
             .collect()
     }
 
+    /// Wait until every actor write already started has been applied to the
+    /// image, or has failed (zl-zipline#327). A write runs detached from its
+    /// caller, so a caller that is cancelled mid-write releases its own locks
+    /// while the write is still in flight. A holder of a lock that orders
+    /// actor writes (the node commit lock, the revocation barrier) settles
+    /// once it holds the lock, before it reads actor state, so it never reads
+    /// around such a write.
+    pub async fn settle(&self) {
+        drop(self.inner.backing.lock().await);
+    }
+
     /// A copy of the whole image, for tests that compare two stores.
     #[cfg(test)]
     fn snapshot(&self) -> ActorImage {
@@ -368,7 +381,7 @@ impl ActorRepo {
             reader: ActorReader {
                 inner: Arc::new(ActorRepoInner {
                     db: db_handle,
-                    backing: Mutex::new(()),
+                    backing: Arc::new(Mutex::new(())),
                     image: RwLock::new(image),
                 }),
             },
@@ -507,9 +520,12 @@ impl ActorRepo {
     /// image. On any error nothing is applied and there is nothing to roll
     /// back (see the module doc for a lost reply).
     ///
-    /// The whole write runs in a spawned task that the caller awaits, so a
-    /// caller whose future is dropped (a cancelled RPC) cannot stop it between
-    /// ValKey and memory. The hostname claims the write refused are counted on
+    /// `backing` is taken here, in the caller, and the rest of the write runs
+    /// in a spawned task that holds it and that the caller awaits. A caller
+    /// cancelled while it waits for `backing` writes nothing; once it holds
+    /// it, dropping the caller's future (a cancelled RPC) cannot stop the
+    /// write between ValKey and memory, and [ActorReader::settle] waits for
+    /// it. The hostname claims the write refused are counted on
     /// `counters` once it has committed; a cancelled caller skips the count,
     /// which is statistics only.
     ///
@@ -521,8 +537,9 @@ impl ActorRepo {
         F: FnOnce(&mut Planner<'_>) -> Result<(), StoreError> + Send + 'static,
     {
         let inner = Arc::clone(&self.reader.inner);
+        let backing = Arc::clone(&inner.backing).lock_owned().await;
         let task = tokio::spawn(async move {
-            let _backing = inner.backing.lock().await;
+            let _backing = backing;
             // The image read guard is dropped before the commit's `.await`.
             let change = {
                 let image = inner.image.read().expect("actor image lock poisoned");
@@ -1097,11 +1114,18 @@ fn encode_actor(actor: &Actor) -> Result<(HashMap<String, String>, String), Stor
 /// base record, then every `service:` and `host:` entry. A malformed record
 /// never aborts the load and is never dropped silently: it is logged and loaded
 /// as invalid (an actor with no decoded actor, an [Owner::Invalid] entry), so
-/// it reads as a store error. Only a transport error or a failed SCAN fails the
-/// load. A key whose name itself does not decode cannot be indexed, and is
+/// it reads as a store error. Only a transport error, a failed SCAN or a role
+/// set of the wrong type fails the load. A key whose name itself does not decode cannot be indexed, and is
 /// logged and skipped.
 async fn load_image(db: &Arc<dyn DbConnection>) -> Result<ActorImage, StoreError> {
     let mut image = ActorImage::default();
+
+    // The role sets are shared, not one actor's keys, and every write rewrites
+    // both: one of the wrong type would fail a command inside a MULTI/EXEC
+    // whose other commands still apply. So it fails the load.
+    for role_set in [KEY_NODES, KEY_ADAPTERS] {
+        db.smembers(role_set).await?;
+    }
 
     for key in db.scan_match_all(format!("{KEY_ACTOR}:*")).await? {
         // Only the base records: `actor:<ZADDR>` with no further `:<suffix>`
@@ -1730,6 +1754,23 @@ mod test {
         );
     }
 
+    /// A role set (`nodes`, `adapters`) of the wrong type fails the load,
+    /// even when no actor's role lookup reaches it: every write rewrites both
+    /// sets, and a MULTI/EXEC applies the rest of its commands around one that
+    /// fails, so such a write would report an error after it had committed
+    /// (codex review, zl-zipline#327).
+    #[tokio::test]
+    async fn test_malformed_role_set_fails_the_load() {
+        for role_set in [KEY_NODES, KEY_ADAPTERS] {
+            let db = Arc::new(FakeDb::new());
+            db.set(role_set, "not a set").await.unwrap();
+            assert!(
+                ActorRepo::new(db).await.is_err(),
+                "{role_set} of the wrong type"
+            );
+        }
+    }
+
     /// A transport error while loading fails the load (zl-zipline#347): an
     /// image that silently missed records would read them as absent.
     #[tokio::test]
@@ -2005,8 +2046,9 @@ mod test {
     }
 
     /// zl-zipline#327: a write runs detached from its caller. Dropping the
-    /// caller's future right after it starts (a cancelled RPC) does not stop
-    /// it between ValKey and memory: it lands in both.
+    /// caller's future once the write has started (a cancelled RPC) does not
+    /// stop it between ValKey and memory: it lands in both, and [ActorReader::settle]
+    /// returns only once it has.
     #[tokio::test]
     async fn test_cancelled_write_still_lands_in_both_stores() {
         for path in WRITE_PATHS {
@@ -2014,34 +2056,62 @@ mod test {
             let repo = seed_for_write(&db).await;
             let before = repo.snapshot();
 
-            // Poll the write once, while another write holds `backing` so it
-            // cannot finish in that poll, then drop it.
-            {
-                let _other_write = repo.reader.inner.backing.lock().await;
-                let write = run_write(&repo, path);
-                tokio::pin!(write);
-                let finished = tokio::select! {
-                    biased;
-                    _ = &mut write => true,
-                    _ = std::future::ready(()) => false,
-                };
-                assert!(!finished, "{path:?}: the write was still running");
-            }
+            poll_once_and_drop(run_write(&repo, path)).await;
+            repo.settle().await;
 
-            let mut landed = false;
-            for _ in 0..200 {
-                if repo.snapshot() != before {
-                    landed = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            assert!(landed, "{path:?}: the cancelled write still lands");
+            assert_ne!(
+                repo.snapshot(),
+                before,
+                "{path:?}: the cancelled write lands"
+            );
             assert_eq!(
                 repo.snapshot(),
                 ActorRepo::new(db).await.unwrap().snapshot(),
                 "{path:?}: memory equals a fresh load"
             );
+        }
+    }
+
+    /// A write cancelled while it still waits for `backing` (another write is
+    /// in flight) has not started: it writes nothing, in either store.
+    #[tokio::test]
+    async fn test_write_cancelled_before_it_starts_writes_nothing() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+        let before = repo.snapshot();
+        {
+            let _in_flight = repo.reader.inner.backing.lock().await;
+            poll_once_and_drop(run_write(&repo, WritePath::Update)).await;
+        }
+        repo.settle().await;
+        assert_eq!(repo.snapshot(), before);
+        assert_eq!(ActorRepo::new(db).await.unwrap().snapshot(), before);
+    }
+
+    /// `settle` waits for a write in flight, and only for that.
+    #[tokio::test]
+    async fn test_settle_waits_for_a_write_in_flight() {
+        let repo = ActorRepo::new(Arc::new(FakeDb::new())).await.unwrap();
+        repo.settle().await;
+        let in_flight = repo.reader.inner.backing.lock().await;
+        let reader = repo.reader();
+        let settle = tokio::spawn(async move { reader.settle().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !settle.is_finished(),
+            "settle waits for the write in flight"
+        );
+        drop(in_flight);
+        settle.await.unwrap();
+    }
+
+    /// Poll `write` once and drop it, as a cancelled RPC drops its future.
+    async fn poll_once_and_drop(write: impl std::future::Future) {
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = &mut write => {}
+            _ = std::future::ready(()) => {}
         }
     }
 

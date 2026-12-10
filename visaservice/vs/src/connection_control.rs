@@ -1423,7 +1423,7 @@ impl ConnectionControl {
         // are validated (and before a login's nonce is spent).
         let (loaded, _renewal_marker) = {
             let load_guard = if zpr_addr == *connect_via {
-                Some(asm.policy_mgr.node_commit_lock.lock().await)
+                Some(asm.policy_mgr.lock_node_commit().await)
             } else {
                 None
             };
@@ -1719,7 +1719,7 @@ impl ConnectionControl {
         // policy, with no attribute enriched under a superseded snapshot or
         // from a superseded actor.
         let mut changed_meanwhile: Option<Actor> = None;
-        let reauth_guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let reauth_guard = asm.policy_mgr.lock_node_commit().await;
         let recheck = recheck_before_commit(
             &asm,
             &zpr_addr,
@@ -2582,7 +2582,7 @@ impl ConnectionControl {
         // order: topology lock, then node commit lock -- and never by a path
         // that already holds the node commit lock (`reauthorize` disconnects
         // only after releasing it).
-        let removal_guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let removal_guard = asm.policy_mgr.lock_node_commit().await;
 
         let maybe_actor = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?;
         if maybe_actor.is_none() {
@@ -9855,7 +9855,7 @@ pub(crate) mod tests {
         let cn = "zode-s.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
-        let guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let guard = asm.policy_mgr.lock_node_commit().await;
         let task = tokio::spawn({
             let (asm, cc) = (asm.clone(), cc.clone());
             let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
@@ -10105,7 +10105,7 @@ pub(crate) mod tests {
         let cn = "zode-z.zpr";
         let (asm, cc, addr, _privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
-        let guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let guard = asm.policy_mgr.lock_node_commit().await;
         let task = tokio::spawn({
             let (asm, cc) = (asm.clone(), cc.clone());
             async move {
@@ -10639,7 +10639,7 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         let cc = Arc::new(cc);
         let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthEnrichment);
-        let guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let guard = asm.policy_mgr.lock_node_commit().await;
         let renewal = tokio::spawn({
             let (asm, cc) = (asm.clone(), cc.clone());
             let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
@@ -11097,7 +11097,7 @@ pub(crate) mod tests {
         let (asm, _cc, _addr, privkey) = zode_fixture(cn).await;
         let before = asm.policy_mgr.get_current_snapshot().vinst();
         let pubkey_der = privkey.public_key_to_der().unwrap();
-        let guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let guard = asm.policy_mgr.lock_node_commit().await;
         let task = tokio::spawn({
             let asm = asm.clone();
             let bytes = make_zode_oidc_policy(cn, &pubkey_der);
@@ -11478,6 +11478,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// zl-zipline#327: an actor write runs detached from its caller, so a commit
+    /// cancelled mid-write releases the node commit lock while its write is in
+    /// flight. The next holder of the lock must see that write before it
+    /// rechecks the stored actor, or it could commit over it (say, a refresh
+    /// read before a logout undoing that logout).
+    #[tokio::test]
+    async fn test_node_commit_lock_waits_for_an_actor_write_in_flight() {
+        let cn = "zode-327s.zpr";
+        let (asm, _cc, addr, _privkey) = zode_fixture(cn).await;
+        let mut changed = stored_actor(&asm, addr).await;
+        changed
+            .add_attribute(Attribute::builder("device.color").value("blue"))
+            .unwrap();
+        {
+            let no_services = std::collections::HashSet::new();
+            let write = asm.actor_mgr.update_actor(&changed, &no_services);
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                _ = &mut write => {}
+                _ = std::future::ready(()) => {}
+            }
+        }
+        let _commit = asm.policy_mgr.lock_node_commit().await;
+        assert!(
+            stored_actor(&asm, addr)
+                .await
+                .get_attribute("device.color")
+                .is_some(),
+            "the write in flight landed before the lock was granted"
+        );
+    }
+
     /// #224 merge: the lock order is topology lock, then node commit lock. A
     /// renewal holding the node commit lock that must then disconnect (its CN
     /// was denylisted mid-renewal) releases the commit lock first, so it
@@ -11514,7 +11547,7 @@ pub(crate) mod tests {
             let asm = asm.clone();
             async move {
                 let _topology = asm.topo_mgr.ops().await;
-                let _commit = asm.policy_mgr.node_commit_lock.lock().await;
+                let _commit = asm.policy_mgr.lock_node_commit().await;
             }
         });
         // Let the task take the topology lock before the renewal continues.
@@ -11555,7 +11588,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        let guard = asm.policy_mgr.node_commit_lock.lock().await;
+        let guard = asm.policy_mgr.lock_node_commit().await;
         let task = tokio::spawn({
             let asm = asm.clone();
             async move {

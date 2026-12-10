@@ -200,6 +200,7 @@ pub mod tests {
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
         let policy_actor_reader = actor_repo.reader();
+        let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
         let policy_mgr = if from_state {
             PolicyMgr::new_from_state(
@@ -248,7 +249,10 @@ pub mod tests {
             deny_log: Default::default(),
             observed_substrate: Default::default(),
             lan_candidates: Default::default(),
-            revocations: Arc::new(RevocationLedger::new(db_handle_for_tests.clone())),
+            revocations: Arc::new(RevocationLedger::new(
+                db_handle_for_tests.clone(),
+                ledger_actor_reader,
+            )),
         };
         asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
         asm.policy_mgr.bind_revocations(asm.revocations.clone());
