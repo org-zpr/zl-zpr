@@ -1032,7 +1032,8 @@ fn resolve_dialable_addr(key: &str, addr_str: &str) -> Result<SocketAddr, ArgsEr
              (IPv6 in square brackets, e.g. \"[2001:db8::1]:5000\"): {e}"
         ))
     })?;
-    if resolved.ip().is_unspecified() {
+    // Canonical, so a mapped `::ffff:0.0.0.0` is reported as unspecified.
+    if resolved.ip().to_canonical().is_unspecified() {
         return Err(ArgsError::ParseError(format!(
             "{key} {addr_str:?} is an unspecified address; it cannot be dialed"
         )));
@@ -1436,6 +1437,13 @@ mod test {
             assert!(msg.contains(plain), "{msg}");
         }
         assert!(resolve_dialable("[::ffff:0.0.0.0]:0").is_err());
+        // A mapped unspecified IP is refused as unspecified, not with
+        // advice to use 0.0.0.0, which nobody can dial either.
+        let msg = match resolve_dialable("[::ffff:0.0.0.0]:5000") {
+            Err(ArgsError::ParseError(msg)) => msg,
+            other => panic!("expected a ParseError, got {other:?}"),
+        };
+        assert!(msg.contains("unspecified"), "{msg}");
         // Garbage rejected.
         assert!(resolve_dialable("not an address").is_err());
         assert!(resolve_dialable("203.0.113.7").is_err());
