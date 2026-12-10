@@ -879,10 +879,14 @@ impl PolicyMgr {
     /// Take the node commit lock ([PolicyMgr::node_commit_lock]), then wait
     /// for every actor write already in flight to land ([db::ActorReader::settle]),
     /// so the holder's recheck reads the actor a cancelled holder's detached
-    /// write left behind (zl-zipline#327).
+    /// write left behind (zl-zipline#327). A failed settle repair is logged and
+    /// the lock is granted anyway: memory is authoritative for the recheck, and
+    /// the holder's own write repairs the unsure keys too.
     pub(crate) async fn lock_node_commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
         let guard = self.node_commit_lock.lock().await;
-        self.actor_reader.settle().await;
+        if let Err(e) = self.actor_reader.settle().await {
+            warn!(target: MAIN, "actor store repair failed under the node commit lock: {e}");
+        }
         guard
     }
 

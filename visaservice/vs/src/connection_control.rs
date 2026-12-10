@@ -1804,9 +1804,25 @@ impl ConnectionControl {
         } else {
             None
         };
+        // A logout persisted without re-enrichment dropped trusted-service
+        // attributes it could not re-fetch -- possibly ones a deny rule
+        // depends on. Invalidate the actor's source revisions so the next
+        // refresh re-fetches every source; while one is still down that
+        // request is indeterminate and denied, instead of proceeding as if the
+        // dropped attributes were known to be absent (#63 review). It runs
+        // whatever the write's outcome, as the write's post-commit step, so a
+        // cancelled RPC cannot skip it (zl-zipline#327).
+        let after_write = {
+            let ts_mgr = asm.ts_mgr.clone();
+            move |_committed: bool| {
+                if logout_without_enrichment {
+                    ts_mgr.invalidate_actor_revisions(&zpr_addr);
+                }
+            }
+        };
         let written = asm
             .actor_mgr
-            .update_actor(&renewed, &asm.policy_service_names())
+            .update_actor_then(&renewed, &asm.policy_service_names(), after_write)
             .await;
         // The obligation guard is held across the write only.
         if obligation.is_some() {
@@ -1822,11 +1838,8 @@ impl ConnectionControl {
             // (ValKey committed, the reply lost) leaves memory, which is
             // authoritative, at the stored actor. The follow-up is not dropped
             // with the error (#63 review): the visa re-check is the obligation
-            // recorded above, and the revisions a reduced logout dropped are
-            // invalidated.
-            if user_change != UserNamespaceChange::Keep && logout_without_enrichment {
-                asm.ts_mgr.invalidate_actor_revisions(&zpr_addr);
-            }
+            // recorded above, and the post-commit step invalidated the
+            // revisions a reduced logout dropped.
             return Err(e);
         }
 
@@ -1862,16 +1875,6 @@ impl ConnectionControl {
                 "authentication rejected",
             )
             .into());
-        }
-
-        // A logout persisted without re-enrichment dropped trusted-service
-        // attributes it could not re-fetch -- possibly ones a deny rule
-        // depends on. Forget the actor's source revisions so the next refresh
-        // re-fetches every source; while one is still down that request is
-        // indeterminate and denied, instead of proceeding as if the dropped
-        // attributes were known to be absent (#63 review).
-        if logout_without_enrichment {
-            asm.ts_mgr.invalidate_actor_revisions(&zpr_addr);
         }
 
         drop(reauth_guard);
@@ -2622,16 +2625,29 @@ impl ConnectionControl {
         )
         .await;
 
-        match asm.actor_mgr.remove_actor_by_zpr_addr(&zpr_addr).await {
+        // Once the removal commits, purge recorded trusted-service revisions before
+        // the address returns to the pool: addresses are recycled, and a later actor
+        // at this address must not inherit them. Its relay observation goes too: the
+        // node is gone, and its next join through the relay records a new one
+        // (zl-zipline#264). Both run as the removal's post-commit step, so a
+        // cancelled disconnect cannot skip them (zl-zipline#327).
+        let after_removal = {
+            let asm = asm.clone();
+            move |committed: bool| {
+                if committed {
+                    asm.ts_mgr.forget_actor_revisions(&zpr_addr);
+                    asm.observed_substrate.remove(&zpr_addr);
+                }
+            }
+        };
+        match asm
+            .actor_mgr
+            .remove_actor_by_zpr_addr_then(&zpr_addr, after_removal)
+            .await
+        {
             Ok(()) => {
-                // Purge recorded trusted-service revisions before the address returns to
-                // the pool: addresses are recycled, and a later actor at this address
-                // must not inherit them.
-                asm.ts_mgr.forget_actor_revisions(&zpr_addr);
-                // Its relay observation goes too: the node is gone, and its next join
-                // through the relay records a new one (zl-zipline#264).
-                asm.observed_substrate.remove(&zpr_addr);
-                // So do its LAN candidate and pair keys (ZBOLT v1.1).
+                // Its LAN candidate and pair keys go too (ZBOLT v1.1). This needs the
+                // topology guard, so it stays here.
                 crate::vsapi_worker::session_end_pair_change(asm, ops, &zpr_addr);
             }
             Err(e) => {
@@ -11307,6 +11323,104 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(source, _)| source == "hr"),
             "the source stays stale until a post-logout pass commits"
+        );
+    }
+
+    /// zl-zipline#327: a fallback logout cancelled once its
+    /// actor write has started still invalidates the actor's source revisions.
+    /// The invalidation runs in the write task, not in the cancelled handler.
+    #[tokio::test]
+    async fn test_cancelled_fallback_logout_invalidates_revisions() {
+        use crate::visareq_worker::race_gate;
+        let cn = "zode-327h.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        crate::test_helpers::register_ts(&asm, &[("device.blocked", "true")]);
+        let mut stored = stored_actor(&asm, addr).await;
+        crate::actor_attributes::refresh_and_persist_actor(
+            &asm,
+            &mut stored,
+            crate::actor_attributes::DuringRenewal::Commit,
+        )
+        .await
+        .expect("a healthy refresh records the source revision");
+        let captured = asm.ts_mgr.invalidation_generation(&addr, "hr");
+
+        let current = asm.policy_mgr.get_current_snapshot();
+        let mut services = current.trusted_services().to_vec();
+        services.push(Arc::new(FailingTrustedService));
+        asm.policy_mgr
+            .set_current_snapshot_for_tests(&PolicySnapshot::for_tests(
+                current.policy_arc(),
+                services,
+            ));
+        let (parked, _resume) = race_gate::arm(addr, race_gate::Point::AfterActorWrite);
+        let cc = Arc::new(cc);
+        let logout = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
+            async move {
+                cc.reauthorize_actor(asm, addr, blobs, &addr, Some(ZODE_SESSION))
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the logout must reach its write");
+        logout.abort();
+        let _ = logout.await;
+        race_gate::disarm(&addr);
+
+        assert!(
+            !has_user_attrs(&stored_actor(&asm, addr).await),
+            "the logout write landed"
+        );
+        assert!(
+            !asm.ts_mgr
+                .record_revision_at_generation(&addr, "hr", 1, captured),
+            "the cancelled logout still invalidated the revisions"
+        );
+    }
+
+    /// zl-zipline#327: a logout whose reply is lost leaves
+    /// ValKey ahead of memory. The reconciler pass that follows must not clear
+    /// the obligation on memory's word alone: either it repairs ValKey back to
+    /// memory, or it keeps the obligation. Either way, after a restart no visa
+    /// outlives the actor state that loads.
+    #[tokio::test]
+    async fn test_lost_logout_reply_then_pass_then_restart_keeps_no_stale_visa() {
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let cn = "zode-327r.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+        zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let id = create_zode_files_visa(&asm, addr).await;
+        crate::event_mgr::reconcile_obligations(&asm).await;
+
+        db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenErrorOnce);
+        cc.reauthorize_actor(
+            asm.clone(),
+            addr,
+            vec![make_fresh_ss_blob(&privkey, cn)],
+            &addr,
+            Some(ZODE_SESSION),
+        )
+        .await
+        .expect_err("the lost reply is reported");
+        crate::event_mgr::reconcile_obligations(&asm).await;
+
+        // Restart: the actor store loads from ValKey.
+        asm.actor_mgr.reload_actor_store().await;
+        let loaded = stored_actor(&asm, addr).await;
+        let revoked = asm
+            .visa_mgr
+            .get_pending_revoke_visa_ids_for_node(&addr)
+            .await
+            .unwrap()
+            .contains(&id);
+        assert!(
+            has_user_attrs(&loaded) || revoked || has_attribute_obligation(&asm).await,
+            "the visa outlives the logged-out actor that loads"
         );
     }
 

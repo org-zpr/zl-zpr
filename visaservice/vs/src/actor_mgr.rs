@@ -240,8 +240,22 @@ impl ActorMgr {
         actor: &Actor,
         policy_service_names: &HashSet<String>,
     ) -> Result<(), ServiceError> {
+        self.update_actor_then(actor, policy_service_names, |_| {})
+            .await
+    }
+
+    /// As [Self::update_actor], with the post-commit step `after`, which runs
+    /// in the detached write task whatever the outcome, so a cancelled caller
+    /// cannot skip it (zl-zipline#327). It must be synchronous and in-memory
+    /// only; see [db::ActorRepo::update_actor_then].
+    pub async fn update_actor_then(
+        &self,
+        actor: &Actor,
+        policy_service_names: &HashSet<String>,
+        after: impl FnOnce(bool) + Send + 'static,
+    ) -> Result<(), ServiceError> {
         self.actor_db
-            .update_actor(actor, policy_service_names, &self.counters)
+            .update_actor_then(actor, policy_service_names, &self.counters, after)
             .await?;
         Ok(())
     }
@@ -452,7 +466,20 @@ impl ActorMgr {
     /// teardown of that node (a Reset or a disconnect cascade) remove whichever actor
     /// holds the address next, even one docked at another node (PR #45 review).
     pub async fn remove_actor_by_zpr_addr(&self, zpra: &IpAddr) -> Result<(), ServiceError> {
-        self.actor_db.rm_actor_by_zpr_addr(zpra).await?;
+        self.remove_actor_by_zpr_addr_then(zpra, |_| {}).await
+    }
+
+    /// As [Self::remove_actor_by_zpr_addr], with the post-commit step `after`,
+    /// which runs in the detached removal task whatever the outcome and is
+    /// told whether the removal committed, so a cancelled caller cannot skip
+    /// it (zl-zipline#327). It must be synchronous and in-memory only; see
+    /// [db::ActorRepo::rm_actor_by_zpr_addr].
+    pub async fn remove_actor_by_zpr_addr_then(
+        &self,
+        zpra: &IpAddr,
+        after: impl FnOnce(bool) + Send + 'static,
+    ) -> Result<(), ServiceError> {
+        self.actor_db.rm_actor_by_zpr_addr(zpra, after).await?;
         if let Some((_, node_addr)) = self.connection_table.remove(zpra) {
             // The actor record is already gone, so report success either way; a
             // leftover entry is logged rather than failing the removal.
@@ -1329,7 +1356,10 @@ mod test {
         .unwrap();
 
         // Losing the node's actor record makes the reconnect's update fail.
-        mgr.actor_db.rm_actor_by_zpr_addr(&node_addr).await.unwrap();
+        mgr.actor_db
+            .rm_actor_by_zpr_addr(&node_addr, |_| {})
+            .await
+            .unwrap();
         assert!(
             mgr.add_node(&node_actor, true, &Default::default())
                 .await

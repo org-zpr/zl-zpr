@@ -128,9 +128,15 @@ impl RevocationLedger {
     /// drops its guard while its actor write, which runs detached, may still be
     /// in flight (zl-zipline#327), so the pass settles the actor store under the
     /// barrier first. The pass ends when the returned [Pass] is dropped.
+    ///
+    /// Settling also re-commits the actor keys a lost reply left unsure, so the
+    /// pass judges state that ValKey holds too. If that repair fails the pass
+    /// fails, and every obligation stays pending for the next pass: an
+    /// obligation is deleted only by a completed pass ([Self::complete]), never
+    /// while ValKey may hold actor state that memory does not.
     pub async fn start_pass(&self) -> Result<Pass<'_>, StoreError> {
         let _write = self.barrier.write().await;
-        self.actors.settle().await;
+        self.actors.settle().await?;
         let pending = self.repo.list().await?;
         if !pending.is_empty() {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -255,6 +261,44 @@ mod tests {
         assert!(
             repo.get_actor_by_zpr_addr(&addr).is_ok(),
             "the pass starts only once the cancelled write has landed"
+        );
+    }
+
+    /// zl-zipline#327: a pass first repairs the keys a lost
+    /// reply left unsure. If that repair fails, the pass fails and every
+    /// obligation stays pending, so none is cleared while ValKey may disagree
+    /// with memory.
+    #[tokio::test]
+    async fn test_pass_fails_and_keeps_obligations_when_the_repair_fails() {
+        let actor_db = Arc::new(FakeDb::new());
+        let repo = crate::db::ActorRepo::new(actor_db.clone()).await.unwrap();
+        let ledger = RevocationLedger::new(Arc::new(FakeDb::new()), repo.reader());
+        let actor = crate::test_helpers::make_adapter_actor_defexp("fd5a:5052::78", "lost");
+        let addr: std::net::IpAddr = "fd5a:5052::78".parse().unwrap();
+        let (no_services, counters) = (Default::default(), Default::default());
+
+        let guard = ledger
+            .begin(Obligation::attributes(vec![addr]))
+            .await
+            .unwrap();
+        actor_db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenError);
+        assert!(
+            repo.add_actor(&actor, &no_services, &counters)
+                .await
+                .is_err()
+        );
+        drop(guard);
+
+        actor_db.set_key_fault("actor:", crate::db::FaultMode::Reject);
+        assert!(
+            ledger.start_pass().await.is_err(),
+            "a failed repair fails the pass"
+        );
+        actor_db.set_key_fault("actor:", crate::db::FaultMode::None);
+        assert_eq!(
+            ledger.start_pass().await.unwrap().len(),
+            1,
+            "the obligation is still pending"
         );
     }
 

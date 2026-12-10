@@ -261,9 +261,10 @@ actor (the `reauthorize` target is the calling node's address):
   the stored actor as it was: no half-written login or renewal is left
   active, and a failed renewal leaves the session anchors where they were, so
   the same token can renew again. Nothing is rolled back and nobody is
-  disconnected. The visa service invalidates a reduced logout's revisions,
-  releases the lock, and reports the error; the revocation obligation it
-  recorded before the write stays pending for the reconciler.
+  disconnected. A reduced logout's revisions are invalidated by the write's
+  post-commit step, whatever its outcome; the visa service releases the lock
+  and reports the error, and the revocation obligation it recorded before the
+  write stays pending for the reconciler.
 - **Role kept.** The node role is fixed at connect: if the policy re-run no
   longer matches a node join policy (say the only one needs the user attribute
   a logout drops), the actor stays a node and gets the services a node would
@@ -1659,7 +1660,9 @@ decisions (gate g234):
   until its write has committed or failed. A pass takes the write side only to
   list the obligations, then releases it before it sweeps. Under it, the pass
   first waits for actor writes in flight, whose cancelled callers dropped
-  their guards early (zl-zipline#327). So every listed
+  their guards early, and re-commits the actor keys a lost reply left unsure;
+  if that repair fails the pass fails and every obligation stays pending
+  (zl-zipline#327). So every listed
   obligation's write has landed, and a pass never deletes an obligation whose
   write lands after it read the state. The guard is the innermost of the visa
   service's coordination locks: taken after the topology operation lock and
@@ -2152,6 +2155,14 @@ same shape. The decisions:
   obligations. A recheck never reads around such a write (a refresh read
   before a cancelled logout cannot undo the logout), and a pass never reads
   the state before a listed obligation's write has landed.
+- **Post-commit step.** A write can carry a synchronous, in-memory step that
+  runs in the write task once the write is done, still under `backing`, and
+  is told whether it committed. A cancelled caller cannot skip it. A reduced
+  logout invalidates the actor's trusted-service revisions this way, whatever
+  the outcome, and a disconnect's removal forgets them and drops the relay
+  observation once it commits. The step never awaits and never takes another
+  lock, so it cannot grow into a second transaction system; anything that
+  needs the topology or obligation guards stays in the caller.
 - **Role sets are checked at load.** Every write rewrites both `nodes` and
   `adapters`, and a command that fails inside MULTI/EXEC does not stop the
   others, so a role set of the wrong type fails the load.
@@ -2161,9 +2172,14 @@ same shape. The decisions:
   advanced, so the same token can renew again. The store remembers every key
   the uncertain commit wrote (the actors and the `service:`/`host:` names),
   and the next write, of any actor, rewrites them from memory too, so the two
-  converge and no orphaned claim is left in ValKey. After
-  a restart ValKey's newer state loads, and the same token is refused as a
-  replay, which fails closed.
+  converge and no orphaned claim is left in ValKey. `ActorReader::settle`
+  runs that repair as an empty write, so a reconciler pass (and the node
+  commit lock) re-commits the keys before it reads; a pass whose repair fails
+  fails and keeps its obligations, since obligations are deleted only by a
+  completed pass. So no obligation is cleared while ValKey may hold actor
+  state that memory does not. If the service restarts before any repair,
+  ValKey's newer state loads, and the same token is refused as a replay,
+  which fails closed; the obligation is still pending.
 - **Invalid entries stay put.** A malformed `service:`/`host:` entry is held
   by no actor: no write claims, releases or promotes over it, so the name
   stays blocked until an operator repairs it, and a refused hostname claim is
@@ -2172,9 +2188,7 @@ same shape. The decisions:
 - **No compensation in the callers.** The login/renewal rollback and its
   disconnect are gone, and so is the revocation obligation a Reset recorded
   only because its failed replacing write used to delete the stored actor.
-- **Not covered.** The node-join undo in `vsapi_worker.rs`
-  (`AuthenticateUndo`) spans the address pool, the router and the actor
-  store; a cancelled `authenticate` RPC still skips it.
+- **Follow-up.** [zl-zipline#350](https://github.com/org-zpr/zl-zipline/issues/350).
 
 ### Deferred
 
