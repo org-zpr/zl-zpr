@@ -282,14 +282,15 @@ it, and what a tag means:
    { printf '<title>\n\n' && cat .zpr-build/<first 12 chars of sha>/dist/tag-message.txt; } > tag.msg || rm -f tag.msg
    # read tag.msg and add what changed: a tag is public, and its Notes:
    # carry any --note text verbatim
-   grep -q '^Validated with `zpr-dev build ' tag.msg && git tag -a vX.Y.Z <sha> -F tag.msg
+   sha=<full 40-char sha>
+   grep -q "^Validated with \`zpr-dev build $sha " tag.msg && git tag -a vX.Y.Z "$sha" -F tag.msg
    ```
 
    Each step guards the tag on its own, because the two are run apart
    (with an edit between) and nothing stops a pasted second line when the
    first failed: a missing `tag-message.txt` (an unproven run) leaves no
    `tag.msg`, and `git tag` runs only when the file holds the validation
-   line. Never pipe the body straight into `git tag`: a failed `cat` in a
+   line for the very commit being tagged. Never pipe the body straight into `git tag`: a failed `cat` in a
    pipe or a process substitution still makes a tag with only the title.
 
 2. **A crate version means compatibility, not activity.** Bump it when
