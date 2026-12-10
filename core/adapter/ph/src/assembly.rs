@@ -782,13 +782,18 @@ impl Assembly {
 /// local address routes to `peer`.
 ///
 /// A `peer` of the other address family is refused, unless `self_addr` is
-/// the IPv6 wildcard (a dual-stack socket): a socket bound to IPv4, or to a
-/// concrete IPv6 address, cannot send there, and the fastpath treats that
-/// send error as fatal. The visa service does not filter a link's address
-/// by family, so this is where a dial or a punch to one is stopped. An IPv6
-/// socket bound to an IPv4-mapped address (`::ffff:a.b.c.d`) is an IPv4
-/// sender: it reaches a plain or IPv4-mapped IPv4 peer, and no real IPv6
-/// one. An IPv4 socket takes only a plain IPv4 socket address.
+/// the IPv6 wildcard: a socket bound to IPv4, or to a concrete IPv6 address,
+/// cannot send there, and the fastpath treats that send error as fatal. The
+/// visa service does not filter a link's address by family, so this is where
+/// a dial or a punch to one is stopped. An IPv4-mapped peer
+/// (`::ffff:a.b.c.d`) counts as IPv4, so only an IPv4 socket could send to
+/// it, and that takes only a plain IPv4 socket address: it is refused. `ph`
+/// refuses an IPv4-mapped `self_addr` at startup (zl-zipline#336), so a
+/// concrete one is plain IPv4 or real IPv6.
+///
+/// The IPv6 wildcard is left to the route probe. On Linux its dual-stack
+/// socket reaches IPv4 peers too; on macOS the probe's `connect()` refuses
+/// an IPv4 peer, so the dial or punch is dropped as having no route.
 pub(crate) fn dial_interface(
     self_addr: std::net::SocketAddr,
     peer: std::net::SocketAddr,
@@ -796,9 +801,7 @@ pub(crate) fn dial_interface(
     let reachable = match self_addr {
         std::net::SocketAddr::V4(_) => peer.is_ipv4(),
         std::net::SocketAddr::V6(_) if self_addr.ip().is_unspecified() => true,
-        std::net::SocketAddr::V6(_) => {
-            self_addr.ip().to_canonical().is_ipv4() == peer.ip().to_canonical().is_ipv4()
-        }
+        std::net::SocketAddr::V6(_) => peer.ip().to_canonical().is_ipv6(),
     };
     if !reachable {
         return Err(std::io::Error::new(
@@ -1266,25 +1269,24 @@ pub mod test {
         }
     }
 
-    /// p104 codex review pass 2: an IPv6 socket bound to an IPv4-mapped
-    /// address (`::ffff:a.b.c.d`) sends IPv4, so it may dial or punch a
-    /// plain IPv4 peer or an IPv4-mapped one. An IPv4 socket still takes only
-    /// a plain IPv4 destination: the kernel refuses an IPv6 socket address
-    /// on it, mapped or not.
+    /// zl-zipline#336: `ph` refuses an IPv4-mapped `self_addr` at startup,
+    /// so a concrete substrate address is plain IPv4 or real IPv6, and
+    /// neither can send to an IPv4-mapped peer (`::ffff:a.b.c.d`): an IPv4
+    /// socket takes no IPv6 socket address, and a real IPv6 bind sends no
+    /// IPv4. Such a peer is refused; a real IPv6 one is still reached.
     #[test]
-    fn test_dial_interface_accepts_ipv4_mapped_addresses() {
-        let mapped_self: std::net::SocketAddr = "[::ffff:192.0.2.77]:5000".parse().unwrap();
-        let v4_peer: std::net::SocketAddr = "192.0.2.9:7011".parse().unwrap();
-        assert!(dial_interface(mapped_self, v4_peer).is_ok());
-
+    fn test_dial_interface_refuses_an_ipv4_mapped_peer() {
         let mapped_peer: std::net::SocketAddr = "[::ffff:192.0.2.9]:7011".parse().unwrap();
-        assert!(dial_interface(mapped_self, mapped_peer).is_ok());
         let v4_self: std::net::SocketAddr = "192.0.2.77:5000".parse().unwrap();
+        let v6_self: std::net::SocketAddr = "[2001:db8::77]:5000".parse().unwrap();
         assert!(dial_interface(v4_self, mapped_peer).is_err());
+        assert!(dial_interface(v6_self, mapped_peer).is_err());
 
-        // An IPv4-mapped bind still cannot reach real IPv6.
         let v6_peer: std::net::SocketAddr = "[2001:db8::9]:7011".parse().unwrap();
-        assert!(dial_interface(mapped_self, v6_peer).is_err());
+        assert_eq!(
+            dial_interface(v6_self, v6_peer).unwrap(),
+            v6_self.scoped_ip()
+        );
     }
 
     /// Give `asm` a sample of the visa service's clock that puts it
