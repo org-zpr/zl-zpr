@@ -422,9 +422,9 @@ impl ActorMgr {
         Ok(())
     }
 
-    /// A read-only handle on the actor store, for tests that build a
-    /// replacement policy manager over an existing assembly.
-    #[cfg(test)]
+    /// A read-only handle on the actor store: for a caller that must settle
+    /// actor writes in flight ([db::ActorReader::settle]), and for tests that
+    /// build a replacement policy manager over an existing assembly.
     pub fn actor_reader(&self) -> db::ActorReader {
         self.actor_db.reader()
     }

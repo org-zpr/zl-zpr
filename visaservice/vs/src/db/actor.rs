@@ -372,11 +372,25 @@ impl ActorReader {
     /// which is why a read-only handle may run it. With no such keys it
     /// commits nothing.
     ///
+    /// The one key it does not repair is an actor record memory holds as
+    /// undecodable: a write never rewrites a record it could not decode, so
+    /// there is nothing to rewrite it from. Memory keeps it listed (its
+    /// address reserved) and never serves it as an actor, and ValKey's version
+    /// loads at the next restart, as after any lost reply.
+    ///
     /// ## Errors
     /// A store error if the repair commit fails. The keys then stay unsure,
     /// and the next write or settle repairs them again.
     pub async fn settle(&self) -> Result<(), StoreError> {
         self.write(&Counters::default(), |_| Ok(()), |_| {}).await
+    }
+
+    /// Hold off every actor write until the returned guard drops, as a write
+    /// in flight does. Test-only: lets a test reach the window in which a
+    /// write is in flight.
+    #[cfg(test)]
+    pub(crate) async fn hold_writes(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.inner.backing).lock_owned().await
     }
 
     /// Run one write (zl-zipline#327): take `backing`, let `plan` decide the

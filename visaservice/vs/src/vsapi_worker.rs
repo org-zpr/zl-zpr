@@ -7517,6 +7517,34 @@ mod tests {
                 .await;
         }
 
+        /// zl-zipline#327: a cancelled disconnect's actor removal may still be in flight,
+        /// and once it commits its post-commit step drops the joiner's observation. So the
+        /// request records the new observation only after every actor write in flight has
+        /// landed; otherwise that step could erase it.
+        #[tokio::test]
+        async fn bootstrap_records_the_observation_after_actor_writes_in_flight() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, relay, zode) = join_net_unconnected_joiner().await;
+                    let handle = handle_for(&asm, &relay).await;
+                    let in_flight = asm.actor_mgr.actor_reader().hold_writes().await;
+                    let call =
+                        tokio::task::spawn_local(async move { request(&handle, "zode.zpr").await });
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    assert!(
+                        !asm.observed_substrate.contains_key(&zode),
+                        "no observation is recorded while an actor write is in flight"
+                    );
+                    drop(in_flight);
+                    assert!(call.await.unwrap().is_ok());
+                    assert_eq!(
+                        asm.observed_substrate.get(&zode).map(|e| *e),
+                        Some(OBSERVED.parse().unwrap())
+                    );
+                })
+                .await;
+        }
+
         /// J6: every request is a new join. Two requests mint distinct visas, and the
         /// second revokes the first pair: the relay's new request is the proof that the
         /// link those were for is gone (R5).

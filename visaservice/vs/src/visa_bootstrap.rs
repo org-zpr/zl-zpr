@@ -203,6 +203,14 @@ pub(crate) async fn request_bootstrap_visas(
     let observed = SocketAddr::new(observed.ip().to_canonical(), observed.port());
     crate::connection_control::require_dialable_substrate(observed)
         .map_err(Refusal::UndialableAddr)?;
+    // A cancelled disconnect of the joiner may have left its actor removal in flight, and
+    // that removal drops the joiner's observation once it commits (zl-zipline#327). Wait for
+    // it first, so it cannot erase the observation recorded below. The topology guard keeps
+    // a new disconnect from starting meanwhile. A failed repair only means ValKey is still
+    // behind memory, which the next actor write repairs, so it does not refuse the join.
+    if let Err(e) = asm.actor_mgr.actor_reader().settle().await {
+        warn!(target: API, "relay {relay}: actor store repair failed before recording an observation: {e}");
+    }
     // Granted: record the observation before the teardown, which rewrites the joiner's
     // stored claim from it.
     info!(target: API, "relay {relay}: joiner {peer_cn} at {peer} observed at {observed}");
