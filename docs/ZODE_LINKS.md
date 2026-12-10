@@ -874,8 +874,9 @@ happen, and every joiner would rejoin each time its bootstrap pair expired.
 The visa service applies this to every flow between itself and a node, in
 one place (`session_key_for`). Visas between two nodes keep their keys. This
 traffic is the VS-API and VSS connections, which have their own TLS. That
-TLS authenticates neither end today; see SECURITY_MODEL.md, "Design
-decisions", and [#259](https://github.com/org-zpr/zl-zipline/issues/259).
+TLS authenticates neither end, by decision while the visa service runs on
+the relay and the relay is the only transit node; see SECURITY_MODEL.md,
+"Design decisions", and [#335](https://github.com/org-zpr/zl-zipline/issues/335).
 Rejected: letting core rebind across a key change for node-to-VS flows only
 (a special case in J11's guard), and accepting a rejoin every 5 minutes.
 
@@ -2381,13 +2382,14 @@ between answered pings.
   finds the bindings to move in O(1). Today an insert skips the scan in O(1)
   when this Zode holds no other visa for the five-tuple (gate g98), and scans
   the bindings otherwise.
-- **#259** end-to-end authentication of both ends of the VS-API and VSS
-  connections, needed once a node's path to the visa service can cross a host
-  other than the visa service's own. Since gate g100 their TLS is the only
-  end-to-end protection of a node's traffic to and from the visa service: its
-  core visas carry no A2A keys. Done already: a node's VSS listener accepts
-  only `vs.zpr` as the source, and a failed TLS handshake no longer stops it
-  (SECURITY_MODEL.md, "Design decisions").
+- **#335 (not planned)** end-to-end authentication of both ends of the VS-API
+  and VSS connections. Since gate g100 their TLS is the only end-to-end
+  protection of a node's traffic to and from the visa service: its core visas
+  carry no A2A keys. Not needed while the visa service runs on the relay and
+  the relay is the only transit node; a second transit node, or the visa
+  service on a host of its own, reopens it. Done already (#259): a node's VSS
+  listener accepts only `vs.zpr` as the source, and a failed TLS handshake no
+  longer stops it (SECURITY_MODEL.md, "Design decisions").
 - **org-zpr/zipline#278** the generated policy allows DNS on UDP 53 only, so
   a resolver's TCP fallback is denied.
 - **v2**: dialing a Zode that ZBOLT v1 can't reach (symmetric NATs,
