@@ -1256,6 +1256,10 @@ pub fn stage_dist_into_demo(dist: &Path, bin: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The docker tier's steps in run order, as [`run_docker`] keys them in
+/// its outcome: the tag message lists them in this order (zl-zipline#328).
+pub const DOCKER_STEPS: [&str; 4] = ["stage", "deploy", "test", "teardown"];
+
 /// Runs a docker plan: stage, deploy, test — each failure skipping the rest
 /// — then teardown **unconditionally**, recorded separately from a test
 /// failure (zipline#62). Compose down is safe when nothing is up, so
@@ -2890,6 +2894,12 @@ mod tests {
             marker.exists(),
             "teardown did not run after the test failed"
         );
+        // DOCKER_STEPS names every step the tier records, in run order.
+        let mut recorded: Vec<&str> = outcome.repos.keys().map(String::as_str).collect();
+        let mut steps = DOCKER_STEPS.to_vec();
+        recorded.sort_unstable();
+        steps.sort_unstable();
+        assert_eq!(recorded, steps);
     }
 
     /// A teardown failure is its own recorded failure — a passing test with

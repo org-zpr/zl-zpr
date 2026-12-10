@@ -88,8 +88,11 @@ In order, a run:
    `<build dir>/logs/`.
 3. runs the selected test tiers against those exact binaries.
 4. writes `dist/zpr-build-report.yaml`, which records both shas, the
-   toolchain, binary digests and tier results — including recorded skips —
-   and, on full success, the tarball `dist/zpr-build-<name>-linux-<arch>.tar.gz`.
+   toolchain, binary digests and versions, and tier results — including
+   recorded skips — and, on full success, the tarball
+   `dist/zpr-build-<name>-linux-<arch>.tar.gz`. A run that proves the
+   commit known-good (no tier skipped, every tier passed) also writes
+   `dist/tag-message.txt`, the body of its `v*` tag message.
 
 The report states what was *not* covered: `tests_requested` is the literal
 `--test` value, `tests_skipped` names every tier that did not run and why

@@ -273,7 +273,25 @@ it, and what a tag means:
    any crate's version. "What am I running?" is answered by the `git
    describe` suffix every binary stamps into its `--version` output
    (`utils/build-info`, which describes against `v<digit>` tags only), not by
-   a crate version.
+   a crate version. The message body is not typed by hand: a `zpr-dev
+   build <sha> --test all` run that proves the commit writes it to
+   `dist/tag-message.txt` in its build directory (the run prints the path),
+   and the operator adds the title line and what changed:
+
+   ```bash
+   { printf '<title>\n\n' && cat .zpr-build/<first 12 chars of sha>/dist/tag-message.txt; } > tag.msg || rm -f tag.msg
+   # read tag.msg and add what changed: a tag is public, and its Notes:
+   # carry any --note text verbatim
+   sha=<full 40-char sha>
+   grep -q "^Validated with \`zpr-dev build $sha " tag.msg && git tag -a --cleanup=verbatim vX.Y.Z "$sha" -F tag.msg
+   ```
+
+   Each step guards the tag on its own, because the two are run apart
+   (with an edit between) and nothing stops a pasted second line when the
+   first failed: a missing `tag-message.txt` (an unproven run) leaves no
+   `tag.msg`, and `git tag` runs only when the file holds the validation
+   line for the very commit being tagged. Never pipe the body straight into `git tag`: a failed `cat` in a
+   pipe or a process substitution still makes a tag with only the title.
 
 2. **A crate version means compatibility, not activity.** Bump it when
    something *outside* the crate has to care (a wire format, a container
@@ -339,9 +357,16 @@ in full.
   sha256, and the tier results, including every tier that did not run and
   why. The report is a run artefact and is not committed. `zpr-dev build <the
   sha in a report>` rebuilds the same sources.
+- The report also records the `--version` line of each binary that stamps
+  one (`utils/build-info`: `ph`, `ph-cli`, `vs`, `vs-admin`, `vsapikey`,
+  `zpt`, `zplc`, `zpdump`).
 - **Known good** is an annotated `v*` tag on the commit, whose message carries
-  the report's tier summary (`resolved.tiers`). Cite the tag, not a report
-  file, as the reference for a working set.
+  the report's tier summary (`resolved.tiers`) and the binary versions. A run
+  that proves the commit (build succeeded, no tier skipped, every tier
+  passed, so in practice `--test all`) writes that message body to
+  **`dist/tag-message.txt`**; any other run writes no such file and prints
+  `no tag message: <why>`. Tag with it as in "Versions and tags" above. Cite
+  the tag, not a report file, as the reference for a working set.
 
 ```bash
 zpr-dev build                                # HEAD, default tiers

@@ -1040,7 +1040,7 @@ not run `gh pr merge`.
   (`zpr-dev build <sha> --test netns`) where "Gate escalation" and "Integration runs"
   call for it, and quote the result; green CI is still a done-condition. Run single
   scripts while iterating, and `zpr-dev build <main sha> --test all` once on the exact commit to be
-  tagged known-good, handing its tier summary to the operator for the tag message.
+  tagged known-good, handing its `dist/tag-message.txt` to the operator for the tag message.
 
 ## Pitfalls
 

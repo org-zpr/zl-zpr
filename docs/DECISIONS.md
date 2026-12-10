@@ -46,7 +46,7 @@ quote it (see "Public code, private discussion" in `AGENTS.md`).
 | `docs/DNS.md` | No new admin surface; `zpr_addr` answers; SERVFAIL for failures; hostnames from a trusted service; claims (first wins, one authority, one namespace, atomic) |
 | `docs/ATTRIBUTE_SERVICE.md` | HTTPS + JSON; a new `api` value; ZPR key names on the wire; no new store abstraction; a reference server |
 | `docs/BUILD.md` | Windows crypto and `pcap`; mainline capnp, capture over fd passing; the monorepo (permanent divergence, history import, public code with a private tracker, no upstream workflows); the `release-ph` profile; a commit sha replaces the build set |
-| `zpr-dev/docs/specs/spec-003-build.md` §9 | One repository, no build sets; the netns container fallback; the unprivileged netns tier; `ph zode` only; the live dashboard (`--exciting`); the nftables NAT probe |
+| `zpr-dev/docs/specs/spec-003-build.md` §9 | One repository, no build sets; the netns container fallback; the unprivileged netns tier; `ph zode` only; the live dashboard (`--exciting`); the nftables NAT probe; the tag message |
 
 ---
 

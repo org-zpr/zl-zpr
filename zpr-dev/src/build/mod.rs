@@ -35,6 +35,10 @@ const REPORT_VERSION: u32 = 1;
 /// The build report's file name inside `dist/`.
 const REPORT_FILE: &str = "zpr-build-report.yaml";
 
+/// The tag message body's file name inside `dist/`, written only by a run
+/// that proves a known-good commit (zl-zipline#328).
+const TAG_MESSAGE_FILE: &str = "tag-message.txt";
+
 /// Parses the text of `coredns.ref`: exactly one line holding a full commit
 /// sha — 40 lowercase hex characters — with an optional trailing newline.
 /// Anything else is an error naming the file: a short sha, a branch name or
@@ -629,6 +633,11 @@ pub struct Binary {
     pub sha256: String,
     pub bytes: u64,
     pub from: String,
+    /// The first line `--version` printed, raw (zl-zipline#328): its
+    /// `git describe` suffix answers "what am I running". Only binaries
+    /// marked [`recipes::Staged::version`] are asked; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// One tier's outcome. A skipped tier always carries its reason. The
@@ -1361,7 +1370,167 @@ fn write_report(
     for note in &report.resolved.notes {
         inputs.listener.say(format!("note: {note}"));
     }
+
+    // The tag message, only for a run that proves the commit known-good
+    // (zl-zipline#328). A build failure after every tier passed (the dist/
+    // `ph` guard) is not visible in the report's tiers, so it is checked
+    // here, not in `tag_message`.
+    match tag_message(&report).filter(|_| !build_failed) {
+        Some(message) => {
+            // Written aside and renamed into place: the file's presence is
+            // the proof, so a partial write must never carry its name.
+            let message_file = dist.join(TAG_MESSAGE_FILE);
+            let partial = dist.join(format!("{TAG_MESSAGE_FILE}.partial"));
+            std::fs::write(&partial, message)
+                .and_then(|()| std::fs::rename(&partial, &message_file))
+                .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", message_file.display()))?;
+            inputs
+                .listener
+                .say(format!("tag message: {}", message_file.display()));
+        }
+        None => {
+            let reason = match report.resolved.notes.first() {
+                Some(note) if !build_failed => note.as_str(),
+                _ => "build failed",
+            };
+            inputs.listener.say(format!("no tag message: {reason}"));
+        }
+    }
     Ok(report)
+}
+
+/// The body of the annotated tag that marks this run's commit known-good
+/// (zl-zipline#328; `docs/BUILD.md`, "Versions and tags"), or `None` when
+/// the report does not prove it: a tier was skipped or not selected
+/// (`tests_skipped` is not empty), or a tier, or any repository or script
+/// within one, did not pass. Pure: it reads
+/// only the report, so the message cannot disagree with it. The title line
+/// and the prose on what changed are left to the operator.
+pub fn tag_message(report: &BuildReport) -> Option<String> {
+    let resolved = &report.resolved;
+    let proven = resolved.tests_skipped.is_empty()
+        && !resolved.tiers.is_empty()
+        && resolved.tiers.values().all(|tier| {
+            tier.status == "passed" && tier.repos.values().all(|entry| entry == "passed")
+        });
+    if !proven {
+        return None;
+    }
+    let sha = |repo: &str| report.repositories.get(repo).map_or("", String::as_str);
+
+    let mut text = format!(
+        "zl-zpr:         {}\ncoredns.ref:    {} ({COREDNS})\n\n",
+        sha(MONOREPO),
+        sha(COREDNS)
+    );
+
+    // The command that proves it names the sha, never the requested ref
+    // (`HEAD` means nothing in a tag), and the `--test` value without the
+    // whitespace the parser trims, so it copies as one shell argument.
+    let mut toolchain: Vec<String> = ["rustc", "go"]
+        .iter()
+        .filter_map(|tool| {
+            let version = resolved
+                .host
+                .get(*tool)?
+                .split_whitespace()
+                .find_map(|word| {
+                    let digits = word.trim_start_matches(|c: char| !c.is_ascii_digit());
+                    (!digits.is_empty()).then_some(digits)
+                })?;
+            Some(format!("{tool} {version}"))
+        })
+        .collect();
+    toolchain.push(format!(
+        "{} {}",
+        resolved.host.get("os").map_or("", String::as_str),
+        resolved.host.get("arch").map_or("", String::as_str)
+    ));
+    text.push_str(&format!(
+        "Validated with `zpr-dev build {} --test {}` at {}\n(no tier skipped; {}):\n",
+        sha(MONOREPO),
+        resolved
+            .tests_requested
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(","),
+        resolved.built_at,
+        toolchain.join(", ")
+    ));
+    for name in tiers::known() {
+        if let Some(tier) = resolved.tiers.get(*name) {
+            let label = format!("{name}:");
+            text.push_str(&format!(
+                "  {label:<8}{} ({})\n",
+                tier.status,
+                tier_detail(name, tier)
+            ));
+        }
+    }
+
+    // Versions are shown without the program's own name (zplc calls itself
+    // `zpc`), aligned under the longest binary name.
+    let versioned: Vec<(&str, &str)> = resolved
+        .binaries
+        .iter()
+        .filter_map(|binary| {
+            let line = binary.version.as_deref()?;
+            let version = line.split_once(' ').map_or(line, |(_, rest)| rest);
+            Some((binary.name.as_str(), version))
+        })
+        .collect();
+    if !versioned.is_empty() {
+        let width = versioned
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        text.push_str("\nBinary versions:\n");
+        for (name, version) in versioned {
+            text.push_str(&format!("  {name:<width$}{version}\n"));
+        }
+    }
+
+    let names: Vec<&str> = resolved.binaries.iter().map(|b| b.name.as_str()).collect();
+    text.push_str(&format!("\nBinary set: {}\n", names.join(", ")));
+
+    // On a proven run the notes hold only the container-route provenance
+    // and the operator's `--note` text.
+    if !resolved.notes.is_empty() {
+        text.push_str("\nNotes:\n");
+        for note in &resolved.notes {
+            text.push_str(&format!("- {note}\n"));
+        }
+    }
+    Some(text)
+}
+
+/// The parenthesised detail of one tier's line in the tag message: the
+/// repositories for `unit`, the script count and privilege for `netns`, the
+/// steps in run order for `docker`.
+fn tier_detail(name: &str, tier: &Tier) -> String {
+    match name {
+        "netns" => {
+            let privilege = match tier.privilege {
+                Some(tiers::Privilege::Userns) => "userns",
+                Some(tiers::Privilege::Container) => "container",
+                None => "unknown",
+            };
+            let scripts = tier.repos.len();
+            format!("{scripts}/{scripts} scripts, privilege: {privilege}")
+        }
+        "docker" => {
+            let steps: Vec<&str> = tiers::DOCKER_STEPS
+                .iter()
+                .copied()
+                .filter(|step| tier.repos.contains_key(*step))
+                .collect();
+            format!("dns-demo: {}", steps.join(", "))
+        }
+        _ => tier.repos.keys().cloned().collect::<Vec<_>>().join(", "),
+    }
 }
 
 /// The terminal summary for a run whose test tiers failed: one line per
@@ -1409,11 +1578,19 @@ fn digest_binaries(dist: &Path, worktrees: &[(&recipes::Recipe, PathBuf)]) -> Re
             if !path.is_file() {
                 continue;
             }
+            // Only the marked binaries are run: any other might start a
+            // server instead of printing a version.
+            let version = if staged.version {
+                first_stdout_line(path.as_os_str(), &["--version"])
+            } else {
+                None
+            };
             binaries.push(Binary {
                 name: staged.name.to_string(),
                 sha256: sha256_hex(&path)?,
                 bytes: std::fs::metadata(&path)?.len(),
                 from: recipe.repo.to_string(),
+                version,
             });
         }
     }
@@ -1434,22 +1611,27 @@ fn host_stamps() -> BTreeMap<String, String> {
         ("go", &["version"][..]),
         ("capnp", &["--version"][..]),
     ] {
-        let version = std::process::Command::new(name)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .map(str::to_string)
-            });
-        if let Some(version) = version {
+        if let Some(version) = first_stdout_line(name.as_ref(), args) {
             host.insert(name.to_string(), version);
         }
     }
     host
+}
+
+/// Runs `program` with `args` and returns the first line of its stdout, or
+/// `None` when it cannot be started, exits unsuccessfully, or prints
+/// nothing. Used for version lines, where an absent answer is recorded as
+/// absent rather than failing the build.
+fn first_stdout_line(program: &std::ffi::OsStr, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(str::to_string)
 }
 
 /// Writes `dist/zpr-build-<name>-linux-<arch>.tar.gz` holding everything in
@@ -1999,6 +2181,7 @@ mod tests {
             staged: &[recipes::Staged {
                 name: "bin1",
                 source: "out/bin1",
+                version: false,
             }],
         }
     }
@@ -2249,6 +2432,7 @@ mod tests {
                 staged: &[recipes::Staged {
                     name: "bin2",
                     source: "out/bin2",
+                    version: false,
                 }],
             },
         ];
@@ -2448,6 +2632,8 @@ mod tests {
         // The unit tier itself ran and is not listed as skipped.
         assert!(!text.contains("unit: not selected"), "{text}");
         assert!(!text.contains("unit tests did NOT run"), "{text}");
+        // A run that left tiers out proves nothing: no tag message.
+        assert!(!build_dir.join("dist").join(TAG_MESSAGE_FILE).exists());
     }
 
     /// Operator context from `--note` lands in `notes` after the generated
@@ -3214,6 +3400,347 @@ mod tests {
                 "zpr-dashboard",
                 "zpt"
             ]
+        );
+    }
+
+    // -- binary versions and the tag message (zl-zipline#328) ------------------
+
+    /// `digest_binaries` records the first stdout line of `--version` for a
+    /// binary marked `version`, raw, and never runs one that is not marked.
+    #[test]
+    fn digest_binaries_records_the_version_line_of_marked_binaries_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dist = tmp.path().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        // Both are symlinks to the checked-in fixture, which leaves
+        // `<name>.ran` behind when it is run.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-version");
+        for name in ["tool", "server"] {
+            std::os::unix::fs::symlink(&fixture, dist.join(name)).unwrap();
+        }
+        let recipe = recipes::Recipe {
+            repo: "zl-zpr",
+            steps: &[],
+            staged: &[
+                recipes::Staged {
+                    name: "tool",
+                    source: "unused",
+                    version: true,
+                },
+                recipes::Staged {
+                    name: "server",
+                    source: "unused",
+                    version: false,
+                },
+            ],
+        };
+        let worktrees = vec![(&recipe, tmp.path().join("wt"))];
+        let binaries = digest_binaries(&dist, &worktrees).unwrap();
+        assert_eq!(
+            binaries[0].version.as_deref(),
+            Some("tool 1.2.3 (v0.2.0-3-gabcdef12)")
+        );
+        assert_eq!(binaries[1].version, None);
+        assert!(
+            !dist.join("server.ran").exists(),
+            "a binary not marked `version` was run"
+        );
+    }
+
+    /// A version is skip-serialized when absent, so the report's shape is
+    /// unchanged for binaries that do not stamp one.
+    #[test]
+    fn binary_version_is_omitted_from_the_report_when_absent() {
+        let mut report = proven_report();
+        report.resolved.binaries.truncate(2);
+        let text = report_yaml(&report).unwrap();
+        assert!(
+            text.contains("version: zpc 0.21.0 (v0.2.0-33-g01234567)"),
+            "{text}"
+        );
+        // The report's own `version: 1` is at the top level.
+        assert_eq!(text.matches("\n    version: ").count(), 1, "{text}");
+    }
+
+    /// One passing tier with the given per-repository entries.
+    fn passed_with(repos: &[&str]) -> Tier {
+        Tier::from_outcome(&tiers::TierOutcome {
+            passed: true,
+            repos: repos
+                .iter()
+                .map(|repo| (repo.to_string(), "passed".to_string()))
+                .collect(),
+        })
+    }
+
+    /// A report that proves a known-good commit: `--test all`, nothing
+    /// skipped, every tier passed. Two binaries carry a version, two do not.
+    fn proven_report() -> BuildReport {
+        let resolved = vec![
+            Resolved {
+                repo: MONOREPO.to_string(),
+                source: PathBuf::from("unused"),
+                reference: "HEAD".to_string(),
+                sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            },
+            Resolved {
+                repo: COREDNS.to_string(),
+                source: PathBuf::from("unused"),
+                reference: "coredns.ref".to_string(),
+                sha: "39d49be4c019bbfd9bf535af171dbab0b3aa3d45".to_string(),
+            },
+        ];
+        let mut report = new_report("0123456789ab", "HEAD", &resolved);
+        report.resolved.built_at = "2026-12-07T15:41:26Z".to_string();
+        report.resolved.host = BTreeMap::from(
+            [
+                ("os", "linux"),
+                ("arch", "x86_64"),
+                ("rustc", "rustc 1.98.1 (48a229cea 2026-09-01)"),
+                ("cargo", "cargo 1.98.1 (797e8a9bc 2026-08-05)"),
+                ("go", "go version go1.27.0 linux/amd64"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        let binary = |name: &str, version: Option<&str>| Binary {
+            name: name.to_string(),
+            sha256: "00".repeat(32),
+            bytes: 1,
+            from: MONOREPO.to_string(),
+            version: version.map(str::to_string),
+        };
+        report.resolved.binaries = vec![
+            binary("zplc", Some("zpc 0.21.0 (v0.2.0-33-g01234567)")),
+            binary("zpdump", None),
+            binary("ph-cli", Some("ph-cli 0.8.0 (v0.2.0-33-g01234567)")),
+            binary("coredns", None),
+        ];
+        report.resolved.tests_requested = "all".to_string();
+        report.resolved.tiers = BTreeMap::from([
+            (
+                "unit".to_string(),
+                passed_with(&["zl-zpr", "zl-zpr-coredns"]),
+            ),
+            (
+                "netns".to_string(),
+                passed_with(&["a-test.sh", "b-test.sh"]).with_privilege(tiers::Privilege::Userns),
+            ),
+            (
+                "docker".to_string(),
+                passed_with(&["stage", "deploy", "test", "teardown"]),
+            ),
+        ]);
+        report
+    }
+
+    /// A proven run renders the whole tag message body: both shas, the
+    /// command that proves it (with the sha, never the requested ref), one
+    /// line per tier in run order, the versions of the binaries that have
+    /// one, the binary set, and the notes.
+    #[test]
+    fn tag_message_renders_a_proven_run() {
+        let mut report = proven_report();
+        report.resolved.notes = vec!["docker tier watched by hand".to_string()];
+        let expected = "\
+zl-zpr:         0123456789abcdef0123456789abcdef01234567
+coredns.ref:    39d49be4c019bbfd9bf535af171dbab0b3aa3d45 (zl-zpr-coredns)
+
+Validated with `zpr-dev build 0123456789abcdef0123456789abcdef01234567 --test all` at 2026-12-07T15:41:26Z
+(no tier skipped; rustc 1.98.1, go 1.27.0, linux x86_64):
+  unit:   passed (zl-zpr, zl-zpr-coredns)
+  netns:  passed (2/2 scripts, privilege: userns)
+  docker: passed (dns-demo: stage, deploy, test, teardown)
+
+Binary versions:
+  zplc    0.21.0 (v0.2.0-33-g01234567)
+  ph-cli  0.8.0 (v0.2.0-33-g01234567)
+
+Binary set: zplc, zpdump, ph-cli, coredns
+
+Notes:
+- docker tier watched by hand
+";
+        assert_eq!(tag_message(&report).as_deref(), Some(expected));
+    }
+
+    /// With no notes there is no `Notes:` block, and the message ends after
+    /// the binary set.
+    #[test]
+    fn tag_message_omits_an_empty_notes_block() {
+        let message = tag_message(&proven_report()).unwrap();
+        assert!(!message.contains("Notes:"), "{message}");
+        assert!(
+            message.ends_with("Binary set: zplc, zpdump, ph-cli, coredns\n"),
+            "{message}"
+        );
+    }
+
+    /// Any run that does not prove the commit gets no message: a failed
+    /// tier, a probe-skipped tier, a failed build (no tier ran), and a run
+    /// that did not select every tier.
+    #[test]
+    fn tag_message_refuses_an_unproven_run() {
+        let mut failed_tier = proven_report();
+        failed_tier
+            .resolved
+            .tiers
+            .insert("netns".to_string(), failed());
+        assert_eq!(tag_message(&failed_tier), None);
+
+        let mut skipped_tier = proven_report();
+        skipped_tier
+            .resolved
+            .tiers
+            .insert("docker".to_string(), Tier::skipped("no docker"));
+        skipped_tier
+            .resolved
+            .tests_skipped
+            .insert("docker".to_string(), "no docker".to_string());
+        assert_eq!(tag_message(&skipped_tier), None);
+
+        let mut build_failed = proven_report();
+        build_failed.resolved.tiers.clear();
+        for tier in tiers::known() {
+            build_failed
+                .resolved
+                .tests_skipped
+                .insert(tier.to_string(), "not run: build failed".to_string());
+        }
+        assert_eq!(tag_message(&build_failed), None);
+
+        let mut partial = proven_report();
+        partial.resolved.tests_requested = "unit".to_string();
+        partial.resolved.tiers.retain(|name, _| name == "unit");
+        for tier in ["netns", "docker"] {
+            partial
+                .resolved
+                .tests_skipped
+                .insert(tier.to_string(), "not selected (--test unit)".to_string());
+        }
+        assert_eq!(tag_message(&partial), None);
+
+        // A tier marked passed whose entries are not all `passed` would
+        // make the message claim more than ran.
+        let mut entry_not_passed = proven_report();
+        entry_not_passed
+            .resolved
+            .tiers
+            .get_mut("unit")
+            .unwrap()
+            .repos
+            .insert(
+                "zl-zpr-coredns".to_string(),
+                "skipped: no tests".to_string(),
+            );
+        assert_eq!(tag_message(&entry_not_passed), None);
+    }
+
+    /// `--test` accepts spaces after the commas; the rendered command drops
+    /// them, so it stays one shell argument when copied.
+    #[test]
+    fn tag_message_renders_the_test_value_as_one_argument() {
+        let mut spaced = proven_report();
+        spaced.resolved.tests_requested = "unit, netns, docker".to_string();
+        let message = tag_message(&spaced).unwrap();
+        assert!(
+            message.contains("--test unit,netns,docker` at"),
+            "{message}"
+        );
+        spaced.resolved.tests_requested = "unit,\tnetns ,docker".to_string();
+        let message = tag_message(&spaced).unwrap();
+        assert!(
+            message.contains("--test unit,netns,docker` at"),
+            "{message}"
+        );
+    }
+
+    /// The `Message` texts a recorder saw, in order.
+    fn messages(recorder: &Recorder) -> Vec<String> {
+        recorder
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Message(_, text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Calls `write_report` for a `--test <test>` run over `tier_results`
+    /// and returns the dist directory and the messages it sent.
+    fn write_fixture_report(
+        test: &str,
+        tier_results: BTreeMap<String, Tier>,
+        build_failed: bool,
+    ) -> (tempfile::TempDir, PathBuf, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dist = tmp.path().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        let resolved = proven_report_resolved();
+        let selection = tiers::Selection::parse(Some(test)).unwrap();
+        let recorder = Recorder::default();
+        let mut in_ = inputs(&resolved, tmp.path(), &[], true, false, &selection);
+        in_.listener = &recorder;
+        write_report(&in_, &dist, Vec::new(), tier_results, build_failed, None).unwrap();
+        let said = messages(&recorder);
+        (tmp, dist, said)
+    }
+
+    /// The resolution [`proven_report`] was made from.
+    fn proven_report_resolved() -> Vec<Resolved> {
+        proven_report()
+            .repositories
+            .into_iter()
+            .map(|(repo, sha)| Resolved {
+                repo,
+                source: PathBuf::from("unused"),
+                reference: "HEAD".to_string(),
+                sha,
+            })
+            .collect()
+    }
+
+    /// `write_report` writes `dist/tag-message.txt` beside the report when
+    /// the run proves the commit, and says where.
+    #[test]
+    fn write_report_writes_the_tag_message_for_a_proven_run() {
+        let (_tmp, dist, said) = write_fixture_report("all", proven_report().resolved.tiers, false);
+        let message = std::fs::read_to_string(dist.join(TAG_MESSAGE_FILE)).unwrap();
+        assert!(message.starts_with("zl-zpr:  "), "{message}");
+        // Nothing is left of the write-aside file.
+        assert_eq!(std::fs::read_dir(&dist).unwrap().count(), 2);
+        assert!(
+            said.contains(&format!(
+                "tag message: {}",
+                dist.join(TAG_MESSAGE_FILE).display()
+            )),
+            "{said:?}"
+        );
+    }
+
+    /// Otherwise there is no file, and one line says why: the first
+    /// coverage note, or the build failure when that is the cause.
+    #[test]
+    fn write_report_explains_a_missing_tag_message() {
+        let mut unit_only = proven_report().resolved.tiers;
+        unit_only.retain(|name, _| name == "unit");
+        let (_tmp, dist, said) = write_fixture_report("unit", unit_only, false);
+        assert!(!dist.join(TAG_MESSAGE_FILE).exists());
+        assert!(
+            said.contains(
+                &"no tag message: netns integration tests did NOT run: not selected (--test unit)"
+                    .to_string()
+            ),
+            "{said:?}"
+        );
+
+        // Every tier passed, but the build failed afterwards (the dist/ `ph`
+        // guard): the report alone looks proven, the run is not.
+        let (_tmp, dist, said) = write_fixture_report("all", proven_report().resolved.tiers, true);
+        assert!(!dist.join(TAG_MESSAGE_FILE).exists());
+        assert!(
+            said.contains(&"no tag message: build failed".to_string()),
+            "{said:?}"
         );
     }
 }
