@@ -23,11 +23,17 @@ pub struct Step {
 }
 
 /// One binary a recipe stages into `dist/`: the worktree-relative path it is
-/// built at, and the name it is staged under.
+/// built at, the name it is staged under, and whether the build report
+/// records its `--version` line.
 #[derive(Debug)]
 pub struct Staged {
     pub name: &'static str,
     pub source: &'static str,
+    /// True for exactly the binaries that print a version stamp
+    /// (`utils/build-info`) on `--version` and exit. An explicit list, never
+    /// "try every binary": a server that ignores unknown flags (such as
+    /// `zpr-dashboard` or `zpr-attr-server`) would start instead.
+    pub version: bool,
 }
 
 /// One repository's build recipe: the steps to run in order, and what to
@@ -79,42 +85,52 @@ pub const RECIPES: &[Recipe] = &[
             Staged {
                 name: "zplc",
                 source: "target/release/zplc",
+                version: true,
             },
             Staged {
                 name: "zpdump",
                 source: "target/release/zpdump",
+                version: false,
             },
             Staged {
                 name: "vs",
                 source: "target/release/vs",
+                version: true,
             },
             Staged {
                 name: "vs-admin",
                 source: "target/release/vs-admin",
+                version: true,
             },
             Staged {
                 name: "vsapikey",
                 source: "target/release/vsapikey",
+                version: false,
             },
             Staged {
                 name: "zpt",
                 source: "target/release/zpt",
+                version: true,
             },
             Staged {
                 name: "zpr-attr-server",
                 source: "target/release/zpr-attr-server",
+                version: false,
             },
             Staged {
                 name: "zpr-dashboard",
                 source: "visaservice/zpr-dashboard/bin/zpr-dashboard",
+                version: false,
             },
             Staged {
                 name: "ph",
                 source: "target/release-ph/ph",
+                version: true,
             },
             Staged {
                 name: "ph-cli",
                 source: "target/release-ph/ph-cli",
+                version: true,
             },
         ],
     },
@@ -128,6 +144,7 @@ pub const RECIPES: &[Recipe] = &[
         staged: &[Staged {
             name: "coredns",
             source: "bin/coredns",
+            version: false,
         }],
     },
 ];
@@ -228,6 +245,19 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
+    }
+
+    /// The build report records `--version` for exactly the six
+    /// `utils/build-info` users. Any other binary might not exit on
+    /// `--version`, so the list is pinned here.
+    #[test]
+    fn version_is_recorded_for_exactly_the_build_info_binaries() {
+        let mut names: Vec<&str> = RECIPES
+            .iter()
+            .flat_map(|r| r.staged.iter().filter(|s| s.version).map(|s| s.name))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["ph", "ph-cli", "vs", "vs-admin", "zplc", "zpt"]);
     }
 
     /// `ph` and `ph-cli` ship panic=abort: they are built with the

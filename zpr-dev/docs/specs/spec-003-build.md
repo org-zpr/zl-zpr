@@ -40,7 +40,7 @@ commit sha, and the check that the staged `ph` is not a security-testing build
 Implemented as specified. The history of the multi-repository version (build
 sets, compatibility gates, the B1–B6 stages) is summarized in §9.1.
 
-### 1.3 Out of scope (recorded, not scheduled; see §9.7)
+### 1.3 Out of scope (recorded, not scheduled; see §9.8)
 
 No container build; no CI wiring; no `target/` reuse across builds; no
 signing or publishing; no fetch.
@@ -140,7 +140,9 @@ resolved:                      # diagnostics
   host: { os: linux, arch: x86_64, rustc: "rustc 1.9x.y ...", cargo: "cargo 1.9x.y ...",
           go: "go version go1.2x.y linux/amd64", capnp: "Cap'n Proto version 1.0.2" }
   binaries:                    # one entry per staged binary
-    - { name: ph, sha256: "...", bytes: 18234512, from: zl-zpr }
+    - { name: ph, sha256: "...", bytes: 18234512, from: zl-zpr,
+        version: "ph 0.8.0 (v0.2.0-33-g522971a6)" }   # first --version line, raw
+    - { name: zpdump, sha256: "...", bytes: 1531424, from: zl-zpr }  # not asked
   tests_requested: unit,netns  # the literal --test value; "default" when absent
   tests_skipped:               # every known tier that did not execute, and why
     docker: "not selected (--test unit,netns)"
@@ -162,6 +164,13 @@ resolved:                      # diagnostics
 - The report is written **whenever resolution succeeded** (§2), even if a
   build step or a test tier fails, with the failure recorded in `tiers:`. The
   most interesting build to reproduce is the one that broke.
+- `version` per binary is the first line its `--version` printed, stored
+  raw: the `git describe` suffix in it answers "what am I running". Only
+  the six binaries that stamp one (`utils/build-info`: `ph`, `ph-cli`,
+  `vs`, `vs-admin`, `zpt`, `zplc`) are asked, from an explicit list in the
+  recipe table; any other binary might start a server instead of printing
+  a version. A binary not asked, or one that did not answer, has no
+  `version`.
 - `sha256` per binary is for *comparison*, not a reproducibility claim.
   Reproducible **inputs** are guaranteed — same sources, same `Cargo.lock`;
   byte-identical binaries are not, because cargo output varies with toolchain
@@ -179,6 +188,18 @@ resolved:                      # diagnostics
   Both `tests_skipped` and `notes` are omitted when empty, so their absence
   means a clean, full run. A report from `--test unit` alone therefore says,
   in its own words, that the integration tiers never ran.
+
+The **tag message** `dist/tag-message.txt` is the body of the annotated
+`v*` tag that marks the commit known-good (`docs/BUILD.md`, "Versions and
+tags"), rendered from the report in the same run. It is written **only**
+when the run proves the commit: the build succeeded, no tier was skipped
+(`tests_skipped` is empty, so every tier was selected and ran), and every
+tier `passed`. Any other run writes no file and prints one line,
+`no tag message: <the first note>` (or `build failed`). An absent file
+means the commit is not proven. The message holds both shas, the
+`zpr-dev build <sha> --test <value>` command with the time and toolchain,
+one line per tier, the versions, the binary set and the notes; the title
+line and what changed are the operator's (§9.7).
 
 The **tarball** `dist/zpr-build-<name>-linux-<arch>.tar.gz` holds everything
 in `dist/`, the report included. It is written only when every build step and
@@ -423,6 +444,11 @@ tests:
   executables of §4.
 - Recipe and tier tests (staging, route selection, the script-list drift
   guard, the `ph` check, coverage notes) live beside the code they test.
+- **Versions and the tag message**: exactly the six `build-info` binaries
+  are marked for `--version`, and only they are run; a proven run renders
+  the expected message; a failed tier, a skipped tier, a failed build and a
+  run that did not select every tier render none; `write_report` writes the
+  file for a proven run and otherwise prints why not.
 - **Progress and `--exciting`**: the command runner (the log grows while
   the child runs, both streams reach it, stdin is null, a failing step's
   error names the step and the log); the plain listener (each event prints
@@ -773,7 +799,29 @@ running every check against Zodes that are not behind NATs. CI's
 integration job loads the modules with `modprobe` before every script.
 ([zl-zipline#332](https://github.com/org-zpr/zl-zipline/issues/332))
 
-### 9.7 Deferred
+### 9.7 The tag message (zl-zipline#328)
+
+**`zpr-dev build` writes the tag message; no command reads a report
+back.** The issue proposed `zpr-dev tag-message`, which would read
+`zpr-build-report.yaml`, re-check each binary's sha256 and refuse a partial
+run. The operator chose instead to have the build record each binary's
+version in the report and write `dist/tag-message.txt` (§3). Rendering
+from the in-memory report in the same run needs no `Deserialize`, no
+compatibility story for old reports, and no sha256 re-check: a file
+written from the same digests cannot go stale. Retyping the message by
+hand is how a tag ends up claiming a tier that did not run. The file is
+written only for a proven run, so "no file" is the refusal; a
+`--allow-partial` escape was left out. Two details: the message names the
+commit by sha, never by the requested ref (`HEAD` means nothing in a
+tag), and its version lines drop the program's own name (`zplc` prints
+itself as `zpc`). The report's `version` field is optional and additive,
+so the report stays `version: 1`. Not checked: that the `git describe`
+suffix names the built sha. The binaries are built in a clean worktree at
+that sha, so the check would only test `build-info`; add it if a
+mismatched stamp ever shows up.
+([zl-zipline#328](https://github.com/org-zpr/zl-zipline/issues/328))
+
+### 9.8 Deferred
 
 Recorded, not scheduled; none has an open issue.
 
