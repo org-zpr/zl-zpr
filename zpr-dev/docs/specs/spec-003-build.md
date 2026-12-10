@@ -166,8 +166,8 @@ resolved:                      # diagnostics
   most interesting build to reproduce is the one that broke.
 - `version` per binary is the first line its `--version` printed, stored
   raw: the `git describe` suffix in it answers "what am I running". Only
-  the six binaries that stamp one (`utils/build-info`: `ph`, `ph-cli`,
-  `vs`, `vs-admin`, `zpt`, `zplc`) are asked, from an explicit list in the
+  the eight binaries that stamp one (`utils/build-info`: `ph`, `ph-cli`,
+  `vs`, `vs-admin`, `vsapikey`, `zpt`, `zplc`, `zpdump`) are asked, from an explicit list in the
   recipe table; any other binary might start a server instead of printing
   a version. A binary not asked, or one that did not answer, has no
   `version`.
@@ -444,7 +444,7 @@ tests:
   executables of §4.
 - Recipe and tier tests (staging, route selection, the script-list drift
   guard, the `ph` check, coverage notes) live beside the code they test.
-- **Versions and the tag message**: exactly the six `build-info` binaries
+- **Versions and the tag message**: exactly the eight `build-info` binaries
   are marked for `--version`, and only they are run; a proven run renders
   the expected message; a failed tier, a skipped tier, a failed build and a
   run that did not select every tier render none; `write_report` writes the
@@ -814,7 +814,11 @@ written only for a proven run, so "no file" is the refusal; a
 `--allow-partial` escape was left out. Two details: the message names the
 commit by sha, never by the requested ref (`HEAD` means nothing in a
 tag), and its version lines drop the program's own name (`zplc` prints
-itself as `zpc`). The report's `version` field is optional and additive,
+itself as `zpc`). Every binary that stamps `utils/build-info` is asked
+for its version, eight in all: the issue named six, but `zpdump` (in the
+compiler crate) and `vsapikey` (in `vs`) stamp one too. The notes, which
+include any `--note` text, go into the message verbatim, so the operator
+reads the file before tagging: a tag is public. The report's `version` field is optional and additive,
 so the report stays `version: 1`. Not checked: that the `git describe`
 suffix names the built sha. The binaries are built in a clean worktree at
 that sha, so the check would only test `build-info`; add it if a

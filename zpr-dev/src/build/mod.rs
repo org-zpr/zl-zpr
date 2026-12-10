@@ -1420,8 +1420,9 @@ pub fn tag_message(report: &BuildReport) -> Option<String> {
         sha(COREDNS)
     );
 
-    // The command that proves it names the sha, never the requested ref:
-    // `HEAD` means nothing in a tag.
+    // The command that proves it names the sha, never the requested ref
+    // (`HEAD` means nothing in a tag), and the `--test` value without the
+    // spaces the parser tolerates, so it copies as one shell argument.
     let mut toolchain: Vec<String> = ["rustc", "go"]
         .iter()
         .filter_map(|tool| {
@@ -1444,7 +1445,7 @@ pub fn tag_message(report: &BuildReport) -> Option<String> {
     text.push_str(&format!(
         "Validated with `zpr-dev build {} --test {}` at {}\n(no tier skipped; {}):\n",
         sha(MONOREPO),
-        resolved.tests_requested,
+        resolved.tests_requested.replace(' ', ""),
         resolved.built_at,
         toolchain.join(", ")
     ));
@@ -3631,6 +3632,19 @@ Notes:
                 "skipped: no tests".to_string(),
             );
         assert_eq!(tag_message(&entry_not_passed), None);
+    }
+
+    /// `--test` accepts spaces after the commas; the rendered command drops
+    /// them, so it stays one shell argument when copied.
+    #[test]
+    fn tag_message_renders_the_test_value_as_one_argument() {
+        let mut spaced = proven_report();
+        spaced.resolved.tests_requested = "unit, netns, docker".to_string();
+        let message = tag_message(&spaced).unwrap();
+        assert!(
+            message.contains("--test unit,netns,docker` at"),
+            "{message}"
+        );
     }
 
     /// The `Message` texts a recorder saw, in order.

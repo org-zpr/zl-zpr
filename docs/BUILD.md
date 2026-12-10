@@ -275,14 +275,18 @@ it, and what a tag means:
    (`utils/build-info`, which describes against `v<digit>` tags only), not by
    a crate version. The message body is not typed by hand: a `zpr-dev
    build <sha> --test all` run that proves the commit writes it to
-   `dist/tag-message.txt` (below), and the operator adds the title line and
-   what changed:
+   `dist/tag-message.txt` in its build directory (the run prints the path),
+   and the operator adds the title line and what changed. Read the file
+   first: a tag is public, and the file's `Notes:` carry any `--note` text
+   verbatim. Then:
 
    ```bash
-   git tag -a vX.Y.Z <sha> -F <(printf '<title>\n\n'; cat dist/tag-message.txt)
+   msg=.zpr-build/<first 12 chars of sha>/dist/tag-message.txt
+   test -s "$msg" && git tag -a vX.Y.Z <sha> -F <(printf '<title>\n\n'; cat "$msg")
    ```
 
-   or edits a copy of the file and tags with `-F <copy>`.
+   or edit a copy of the file and tag with `-F <copy>`. The `test -s` guard
+   matters: without it a missing file makes a tag with only a title.
 
 2. **A crate version means compatibility, not activity.** Bump it when
    something *outside* the crate has to care (a wire format, a container
@@ -349,7 +353,8 @@ in full.
   why. The report is a run artefact and is not committed. `zpr-dev build <the
   sha in a report>` rebuilds the same sources.
 - The report also records the `--version` line of each binary that stamps
-  one (`ph`, `ph-cli`, `vs`, `vs-admin`, `zpt`, `zplc`).
+  one (`utils/build-info`: `ph`, `ph-cli`, `vs`, `vs-admin`, `vsapikey`,
+  `zpt`, `zplc`, `zpdump`).
 - **Known good** is an annotated `v*` tag on the commit, whose message carries
   the report's tier summary (`resolved.tiers`) and the binary versions. A run
   that proves the commit (build succeeded, no tier skipped, every tier

@@ -90,7 +90,7 @@ pub const RECIPES: &[Recipe] = &[
             Staged {
                 name: "zpdump",
                 source: "target/release/zpdump",
-                version: false,
+                version: true,
             },
             Staged {
                 name: "vs",
@@ -105,7 +105,7 @@ pub const RECIPES: &[Recipe] = &[
             Staged {
                 name: "vsapikey",
                 source: "target/release/vsapikey",
-                version: false,
+                version: true,
             },
             Staged {
                 name: "zpt",
@@ -247,8 +247,9 @@ mod tests {
         assert_eq!(names, expected);
     }
 
-    /// The build report records `--version` for exactly the six
-    /// `utils/build-info` users. Any other binary might not exit on
+    /// The build report records `--version` for exactly the eight binaries
+    /// that stamp `utils/build-info` (zpdump and vsapikey come from the
+    /// compiler and vs crates). Any other binary might not exit on
     /// `--version`, so the list is pinned here.
     #[test]
     fn version_is_recorded_for_exactly_the_build_info_binaries() {
@@ -257,7 +258,12 @@ mod tests {
             .flat_map(|r| r.staged.iter().filter(|s| s.version).map(|s| s.name))
             .collect();
         names.sort_unstable();
-        assert_eq!(names, ["ph", "ph-cli", "vs", "vs-admin", "zplc", "zpt"]);
+        assert_eq!(
+            names,
+            [
+                "ph", "ph-cli", "vs", "vs-admin", "vsapikey", "zpdump", "zplc", "zpt"
+            ]
+        );
     }
 
     /// `ph` and `ph-cli` ship panic=abort: they are built with the
