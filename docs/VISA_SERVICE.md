@@ -2158,8 +2158,10 @@ same shape. The decisions:
 - **Lost reply.** If the transaction applies but its reply is lost, ValKey
   holds the new state, memory the old, and the caller gets an error. While
   the service runs memory is authoritative: a renewal's anchor has not
-  advanced, so the same token can renew again, and the next write of that
-  actor, planned from memory, rewrites its keys and converges the two. After
+  advanced, so the same token can renew again. The store remembers every key
+  the uncertain commit wrote (the actors and the `service:`/`host:` names),
+  and the next write, of any actor, rewrites them from memory too, so the two
+  converge and no orphaned claim is left in ValKey. After
   a restart ValKey's newer state loads, and the same token is refused as a
   replay, which fails closed.
 - **Invalid entries stay put.** A malformed `service:`/`host:` entry is held

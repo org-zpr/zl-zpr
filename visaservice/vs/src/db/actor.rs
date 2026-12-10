@@ -17,9 +17,9 @@
 //! **Lost reply.** If the transaction applies but its reply is lost, ValKey
 //! holds the new state, memory the old, and the caller gets an error. While the
 //! service runs memory is authoritative: for an OIDC renewal the session
-//! anchor has not advanced, so the same token can renew again. The next write
-//! of that actor is planned from memory and rewrites all of the actor's keys,
-//! which converges the two. After a restart ValKey's newer state loads, and the
+//! anchor has not advanced, so the same token can renew again. The store
+//! remembers every key the uncertain commit wrote, and the next write, of any
+//! actor, rewrites them from memory as well, which converges the two. After a restart ValKey's newer state loads, and the
 //! same token is refused as a replay, which fails closed.
 //!
 //! This is sound only because a single visa service instance is active at a
@@ -158,6 +158,11 @@ struct ActorRepoInner {
     /// holds it until the write is applied, so [ActorReader::settle] waits for
     /// every write already started, also one whose caller was cancelled.
     backing: Arc<Mutex<()>>,
+    /// The keys a commit that failed may have written anyway (a lost reply):
+    /// ValKey may hold them ahead of memory. Every write also rewrites them
+    /// from memory, until one commits ([Change::repair]). Only touched under
+    /// `backing`.
+    unsure: std::sync::Mutex<Keys>,
     /// The image. A `std::sync::RwLock`, taken briefly and never held across an
     /// `.await` (its guard is `!Send`, so doing so does not compile in a spawned
     /// task).
@@ -382,6 +387,7 @@ impl ActorRepo {
                 inner: Arc::new(ActorRepoInner {
                     db: db_handle,
                     backing: Arc::new(Mutex::new(())),
+                    unsure: Default::default(),
                     image: RwLock::new(image),
                 }),
             },
@@ -541,16 +547,37 @@ impl ActorRepo {
         let task = tokio::spawn(async move {
             let _backing = backing;
             // The image read guard is dropped before the commit's `.await`.
+            // The locks below are std locks, dropped before the commit's `.await`.
             let change = {
                 let image = inner.image.read().expect("actor image lock poisoned");
                 let mut planner = Planner::new(&image);
                 plan(&mut planner)?;
-                planner.change
+                let mut change = planner.change;
+                let unsure = inner
+                    .unsure
+                    .lock()
+                    .expect("actor unsure keys lock poisoned");
+                change.repair(&unsure, &image);
+                change
             };
             let ops = change.ops(&gen_timestamp())?;
-            if !ops.is_empty() {
-                inner.db.atomic_pipeline(&ops).await?;
+            let committed = match ops.is_empty() {
+                true => Ok(()),
+                false => inner.db.atomic_pipeline(&ops).await,
+            };
+            let mut unsure = inner
+                .unsure
+                .lock()
+                .expect("actor unsure keys lock poisoned");
+            if let Err(e) = committed {
+                // The reply may be lost with the commit applied: remember
+                // every key it wrote, so the next write repairs them.
+                unsure.add(&change);
+                return Err(e.into());
             }
+            // This commit rewrote every unsure key from memory.
+            *unsure = Keys::default();
+            drop(unsure);
             let rejected_claims = change.rejected_claims;
             change.apply(&mut inner.image.write().expect("actor image lock poisoned"));
             Ok::<_, StoreError>(rejected_claims)
@@ -585,7 +612,56 @@ struct Change {
     rejected_claims: usize,
 }
 
+/// The actors and `service:`/`host:` names a commit wrote, by key.
+#[derive(Default)]
+struct Keys {
+    actors: HashSet<IpAddr>,
+    services: HashSet<String>,
+    hosts: HashSet<String>,
+}
+
+impl Keys {
+    /// Add every key `change` writes.
+    fn add(&mut self, change: &Change) {
+        self.actors.extend(change.actors.keys().copied());
+        self.services.extend(change.services.keys().cloned());
+        self.hosts.extend(change.hosts.keys().cloned());
+    }
+}
+
 impl Change {
+    /// Also rewrite every key in `unsure` from `image` (zl-zipline#327): after
+    /// a lost reply ValKey may hold a newer value there, which this write
+    /// overwrites with memory's, so the two converge. A key this change
+    /// already sets is left to it. The repair entries equal the image, so
+    /// applying them changes nothing in memory. An actor record that does not
+    /// decode and an invalid owner entry are never rewritten.
+    fn repair(&mut self, unsure: &Keys, image: &ActorImage) {
+        for addr in &unsure.actors {
+            let entry = image.actors.get(addr);
+            if !self.actors.contains_key(addr) && entry.is_none_or(|e| e.actor.is_some()) {
+                self.actors.insert(*addr, entry.cloned());
+            }
+        }
+        for (names, owners, planned) in [
+            (&unsure.services, &image.service_owner, &mut self.services),
+            (&unsure.hosts, &image.host_owner, &mut self.hosts),
+        ] {
+            for name in names {
+                match owners.get(name) {
+                    _ if planned.contains_key(name) => {}
+                    Some(Owner::Invalid(_)) => {}
+                    Some(Owner::Addr(addr)) => {
+                        planned.insert(name.clone(), Some(*addr));
+                    }
+                    None => {
+                        planned.insert(name.clone(), None);
+                    }
+                }
+            }
+        }
+    }
+
     /// The ValKey ops that make the persisted state match this change. Every
     /// actor it sets has all its keys rewritten, whatever ValKey held before,
     /// so a write after a lost reply converges ValKey on memory.
@@ -2043,6 +2119,47 @@ mod test {
                 "{path:?}: the next write converges"
             );
         }
+    }
+
+    /// zl-zipline#327, lost reply followed by a different write: the lost
+    /// update claimed `h2` and `api`, which memory never learned. The next
+    /// write, here the actor's removal, also repairs every key the uncertain
+    /// commit touched, so no orphaned claim is left in ValKey.
+    #[tokio::test]
+    async fn test_next_write_repairs_keys_of_a_lost_reply() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
+
+        db.set_key_fault("actor:", FaultMode::ApplyThenError);
+        assert!(run_write(&repo, WritePath::Update).await.is_err());
+        db.set_key_fault("actor:", FaultMode::None);
+        repo.rm_actor_by_zpr_addr(&seeded).await.unwrap();
+
+        assert!(!db.exists(&host_key_for("h2")).await.unwrap());
+        assert!(!db.exists(&service_key_for("api")).await.unwrap());
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
+        );
+    }
+
+    /// As above, when the next write is of another actor: a lost add leaves an
+    /// actor in ValKey that memory does not have, and any next write removes it.
+    #[tokio::test]
+    async fn test_any_next_write_repairs_a_lost_add() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+
+        db.set_key_fault("actor:", FaultMode::ApplyThenError);
+        assert!(run_write(&repo, WritePath::Add).await.is_err());
+        db.set_key_fault("actor:", FaultMode::None);
+        run_write(&repo, WritePath::Update).await.unwrap();
+
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
+        );
     }
 
     /// zl-zipline#327: a write runs detached from its caller. Dropping the
