@@ -89,7 +89,7 @@ background work.
 | `signal_worker` | Emits policy-triggered signals. |
 | `deny_log` | A bounded in-memory window of recent denials (500 entries), collapsed per flow and deny code (the exact key is under `GET /admin/visas/denies` below; it leaves out the TCP/UDP source port) so a chatty source cannot flush it. Not persisted. |
 | `trusted_services/` | Attribute sources and the mapping from their names onto ZPL attribute names. File-backed (`api = "file"`), OIDC (`api = "oidc"`), and networked `api = "zpr-attr/1"` stores — the latter query an external attribute service over HTTPS (see ATTRIBUTE_SERVICE.md). |
-| `db/` | State: actors, visas, nodes, links, policy. Valkey/Redis backed, with a fake for tests. Actors and visas are write-through: reads come from an in-memory image, writes go to Valkey first (see "Actor state is write-through" below). |
+| `db/` | State: actors, visas, nodes, links, policy. Valkey/Redis backed, with a fake for tests. Actors and visas are write-through: reads come from an in-memory image, writes go to Valkey first (see "Actor state is write-through" and "Actor writes are one transaction" below). |
 
 ---
 
@@ -257,11 +257,11 @@ actor (the `reauthorize` target is the calling node's address):
   recheck (which then sees the new generation) or after its write (which the
   install's reconciliation and re-authentication obligation then cover). The
   identity token is minted after the recheck has chosen the actor to persist.
-  If an actor write fails part-way (the attributes may already be
-  committed), the visa service rolls a login or renewal back to the actor it
-  replaced (disconnecting the actor if the rollback fails too, so no
-  half-written login or renewal stays active; a rolled-back renewal leaves the
-  session anchors where they were, so the same token can renew again), invalidates a reduced logout's revisions,
+  An actor write is one transaction (zl-zipline#327), so a failed one leaves
+  the stored actor as it was: no half-written login or renewal is left
+  active, and a failed renewal leaves the session anchors where they were, so
+  the same token can renew again. Nothing is rolled back and nobody is
+  disconnected. The visa service invalidates a reduced logout's revisions,
   releases the lock, and reports the error; the revocation obligation it
   recorded before the write stays pending for the reconciler.
 - **Role kept.** The node role is fixed at connect: if the policy re-run no
@@ -2091,7 +2091,8 @@ interleaved with writes that nothing serialized. The decisions:
   identity keys, role, services, hostnames, hostname conflicts) and of the
   `service:`/`host:` owner indexes, loaded in one pass at startup. Every read is
   served from the image and is synchronous; `ActorMgr`'s async API is
-  unchanged. One `backing` lock serializes every write across its ValKey I/O.
+  unchanged. One `backing` lock serializes every write, from its plan through
+  its commit (see "Actor writes are one transaction (#327)").
 - **Single instance.** This is sound only because one visa service instance is
   active at a time (`lock:vsinstance`, kept by `db_worker`, which exits when it
   loses the lock) and every actor key is written through the one `ActorRepo`
@@ -2111,19 +2112,53 @@ interleaved with writes that nothing serialized. The decisions:
   SERVFAIL, so a hostname never stands in for a service whose entry is broken
   (DNS.md, "Query semantics"). Per-key data errors are told from transport
   errors by the redis reply; a transport error or a failed SCAN fails the load.
-- **A write never drops an entry from memory.** Until #327, writes keep their
-  old ValKey command sequences and then reload the entries they touched (the
-  actor, and every `service:`/`host:` name it held before, as memory or its
-  persisted name sets record it, or holds after).
-  The reload is all or nothing: if any load fails, none is applied, the image
-  keeps its pre-write entries, and the write returns an error. Dropping the
-  entry instead would not fail closed, because callers such as the visa
-  reconciler read a missing actor as departed. ValKey may then be ahead of
-  memory until the next write of that actor reloads it. A cancelled write
-  leaves the same state. This reload is interim:
-  [zl-zipline#327](https://github.com/org-zpr/zl-zipline/issues/327) makes
-  each write one transaction planned from the image and committed detached
-  from its caller.
+
+### Actor writes are one transaction (#327)
+
+From pd plan p117,
+[zl-zipline#327](https://github.com/org-zpr/zl-zipline/issues/327), step 2 of
+umbrella [zl-zipline#349](https://github.com/org-zpr/zl-zipline/issues/349).
+Before it, an actor write ran several ValKey commands in turn, so a failure
+or a cancelled RPC could stop it part-way. Login and renewal depended on a
+best-effort rollback that a cancelled RPC skipped (and a renewal's advanced
+`iat` anchor then made a retry with the same token look like a replay), that
+did not undo `service:<name>` registrations, and whose fallback disconnect ran
+after the commit lock was dropped and found the actor by address, so it could
+tear down a newer reconnect. A failed add cleaned up best-effort, with the
+same shape. The decisions:
+
+- **Plan, commit, apply.** Every write (add, replacing add, update, removal,
+  and the hostname reconcile, one transaction per actor) is planned by a pure
+  function over the image under `backing`. The plan makes the decisions the
+  store used to make from ValKey reads: the address claim (`AddressOccupied`
+  when a record holds the address and the write is not a replacing add), the
+  role check, service ownership with release of dropped names and promotion
+  of a surviving claimant, and first-claim-wins hostname claims with
+  owner-checked release. Its ops go to ValKey as one MULTI/EXEC; only on
+  success is the change applied to the image. On an error nothing is
+  applied, and there is nothing to roll back. Each write rewrites every key
+  of the actors it touches.
+- **Detached.** The lock, plan, commit and apply run in a spawned task that
+  the caller awaits, so a cancelled caller cannot stop a write between ValKey
+  and memory.
+- **Lost reply.** If the transaction applies but its reply is lost, ValKey
+  holds the new state, memory the old, and the caller gets an error. While
+  the service runs memory is authoritative: a renewal's anchor has not
+  advanced, so the same token can renew again, and the next write of that
+  actor, planned from memory, rewrites its keys and converges the two. After
+  a restart ValKey's newer state loads, and the same token is refused as a
+  replay, which fails closed.
+- **Invalid entries stay put.** A malformed `service:`/`host:` entry is held
+  by no actor: no write claims, releases or promotes over it, so the name
+  stays blocked until an operator repairs it, and a refused hostname claim is
+  recorded as a conflict. A write never rewrites an actor record it could not
+  decode; an update of one is refused with `InvalidData`.
+- **No compensation in the callers.** The login/renewal rollback and its
+  disconnect are gone, and so is the revocation obligation a Reset recorded
+  only because its failed replacing write used to delete the stored actor.
+- **Not covered.** The node-join undo in `vsapi_worker.rs`
+  (`AuthenticateUndo`) spans the address pool, the router and the actor
+  store; a cancelled `authenticate` RPC still skips it.
 
 ### Deferred
 
