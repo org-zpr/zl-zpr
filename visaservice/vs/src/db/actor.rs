@@ -180,27 +180,14 @@ struct Touched {
 }
 
 impl Touched {
-    /// Record the actor at `addr` and every name it holds in `image` before the
-    /// write, so names the write releases are reloaded too. When the actor is
-    /// not in the image (a departure that failed part-way, then retried), its
-    /// names are the ones the owner indexes still give to `addr`. That scan of
-    /// the owner indexes is only needed then, so it is skipped otherwise.
+    /// Record the actor at `addr` and every name the image says it holds, so
+    /// the reload refreshes those names too.
     fn add_held(&mut self, image: &ActorImage, addr: &IpAddr) {
         self.actors.insert(*addr);
         if let Some(entry) = image.actors.get(addr) {
             self.services.extend(entry.services.iter().cloned());
             self.hosts.extend(entry.hostnames.iter().cloned());
-            return;
         }
-        let owned_by = |owners: &HashMap<String, Owner>| -> Vec<String> {
-            owners
-                .iter()
-                .filter(|(_, owner)| **owner == Owner::Addr(*addr))
-                .map(|(name, _)| name.clone())
-                .collect()
-        };
-        self.services.extend(owned_by(&image.service_owner));
-        self.hosts.extend(owned_by(&image.host_owner));
     }
 
     /// Record the names `actor` asks for, so names the write claims are
@@ -432,16 +419,37 @@ impl ActorRepo {
             .expect("actor image lock poisoned")
     }
 
-    /// What a write on the actor at `addr` may touch: the actor, the names it
-    /// holds now, and the names `actor` asks for, so a name the write releases
-    /// or claims is reloaded along with the actor (see [Self::resync]).
-    fn touched_by(&self, addr: &IpAddr, actor: Option<&Actor>) -> Touched {
-        let mut touched = Touched::default();
+    /// Record in `touched` what a write on the actor at `addr` may change, so
+    /// the reload after it covers every entry the write can reach (see
+    /// [Self::resync]): the actor, the names the image says it holds, the
+    /// names ValKey's `actor:<ZADDR>:services` and `:hostnames` sets record
+    /// for it, and the names `actor` asks for. The write's ValKey sequence
+    /// releases and promotes only names in those persisted sets and claims
+    /// only names it asks for. The persisted sets are read as well as the
+    /// image because after a failed reload they can hold names the image does
+    /// not (memory may lag ValKey); reading them is what lets the next write
+    /// of the actor converge. The caller holds `backing`.
+    ///
+    /// ## Errors
+    /// A store error reading the persisted sets. The caller has written
+    /// nothing yet and returns it.
+    async fn add_touched(
+        &self,
+        touched: &mut Touched,
+        addr: &IpAddr,
+        actor: Option<&Actor>,
+    ) -> Result<(), StoreError> {
         touched.add_held(&self.image(), addr);
+        touched
+            .services
+            .extend(self.db().smembers(&actor_services_key_for(addr)).await?);
+        touched
+            .hosts
+            .extend(self.db().smembers(&actor_hostnames_key_for(addr)).await?);
         if let Some(actor) = actor {
             touched.add_wanted(actor);
         }
-        touched
+        Ok(())
     }
 
     /// Bring the image in line with ValKey after a write, whether or not the
@@ -729,9 +737,14 @@ impl ActorRepo {
     ) -> Result<(), StoreError> {
         let _backing = self.reader.inner.backing.lock().await;
         // An actor with no address writes nothing (try_add_actor refuses it).
-        let touched = actor
-            .get_zpr_addr()
-            .map(|addr| self.touched_by(addr, Some(actor)));
+        let touched = match actor.get_zpr_addr() {
+            Some(addr) => {
+                let mut touched = Touched::default();
+                self.add_touched(&mut touched, addr, Some(actor)).await?;
+                Some(touched)
+            }
+            None => None,
+        };
         let result = match self
             .try_add_actor(actor, policy_service_names, counters, replace)
             .await
@@ -781,7 +794,8 @@ impl ActorRepo {
             ));
         };
         let _backing = self.reader.inner.backing.lock().await;
-        let touched = self.touched_by(zpraddr, Some(actor));
+        let mut touched = Touched::default();
+        self.add_touched(&mut touched, zpraddr, Some(actor)).await?;
         let result = self
             .try_update_actor(zpraddr, actor, policy_service_names, counters)
             .await;
@@ -1051,7 +1065,13 @@ impl ActorRepo {
                     continue;
                 }
             }
-            touched.add_wanted(&actor);
+            if let Err(e) = self
+                .add_touched(&mut touched, &zpr_addr, Some(&actor))
+                .await
+            {
+                warn!(target: DB, "hostname reconcile: failed to read actor {zpr_addr}'s names, skipping: {e}");
+                continue;
+            }
             if let Err(e) = self
                 .claim_hostnames_for_actor(&actor, policy_service_names, counters)
                 .await
@@ -1178,7 +1198,8 @@ impl ActorRepo {
     /// Remove actor from the state database, including all services.
     pub async fn rm_actor_by_zpr_addr(&self, zpra: &IpAddr) -> Result<(), StoreError> {
         let _backing = self.reader.inner.backing.lock().await;
-        let touched = self.touched_by(zpra, None);
+        let mut touched = Touched::default();
+        self.add_touched(&mut touched, zpra, None).await?;
         let result = self.clean_up(zpra).await;
         result.and(self.resync(touched).await)?;
         debug!(target: DB, "removed actor from DB: addr={zpra}");
@@ -2135,6 +2156,58 @@ mod test {
 
         repo.rm_actor_by_zpr_addr(&addr).await.unwrap();
         assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), None);
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
+        );
+    }
+
+    /// A write reloads every name its ValKey sequence can change, including
+    /// names only ValKey records for the actor (zl-zipline#347). Here A's
+    /// claim of `web` reached ValKey but its reload failed, so the image does
+    /// not list `web` among A's services. B then advertises `web` too, and
+    /// A's removal promotes B in ValKey. The removal succeeds, so the image
+    /// must follow: `web` belongs to B, not to the departed A.
+    #[tokio::test]
+    async fn test_write_reloads_names_only_the_store_records() {
+        let db = Arc::new(FakeDb::new());
+        let repo = ActorRepo::new(db.clone()).await.unwrap();
+        let a_addr: IpAddr = "fd5a:5052::fd".parse().unwrap();
+        let b_addr: IpAddr = "fd5a:5052::fe".parse().unwrap();
+        repo.add_actor(
+            &make_adapter_actor_defexp("fd5a:5052::fd", "a"),
+            &no_services(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let a_web = make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::fd", &["web"], "a");
+        db.set_key_fault("service:", FaultMode::Reject);
+        assert!(
+            repo.add_actor_replacing(&a_web, &no_services(), &Default::default())
+                .await
+                .is_err()
+        );
+        db.set_key_fault("service:", FaultMode::None);
+        assert!(repo.list_services_for_actor(&a_addr).is_empty());
+
+        // B gains `web` on a refresh, which does not steal it from A.
+        repo.add_actor(
+            &make_adapter_actor_defexp("fd5a:5052::fe", "b"),
+            &no_services(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let b = make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::fe", &["web"], "b");
+        repo.update_actor(&b, &no_services(), &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), Some(a_addr));
+
+        repo.rm_actor_by_zpr_addr(&a_addr).await.unwrap();
+
+        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), Some(b_addr));
         assert_eq!(
             repo.snapshot(),
             ActorRepo::new(db).await.unwrap().snapshot()

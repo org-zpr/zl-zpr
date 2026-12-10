@@ -2113,7 +2113,8 @@ interleaved with writes that nothing serialized. The decisions:
   errors by the redis reply; a transport error or a failed SCAN fails the load.
 - **A write never drops an entry from memory.** Until #327, writes keep their
   old ValKey command sequences and then reload the entries they touched (the
-  actor, and every `service:`/`host:` name it held before or holds after).
+  actor, and every `service:`/`host:` name it held before, as memory or its
+  persisted name sets record it, or holds after).
   The reload is all or nothing: if any load fails, none is applied, the image
   keeps its pre-write entries, and the write returns an error. Dropping the
   entry instead would not fail closed, because callers such as the visa
