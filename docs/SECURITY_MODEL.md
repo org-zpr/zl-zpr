@@ -731,7 +731,7 @@ service, and ends any session the visa service still holds for the joiner.
 [#252](https://github.com/org-zpr/zl-zipline/issues/252))
 
 **Control traffic between a node and the visa service carries no A2A keys; it
-relies on TLS, and that TLS does not authenticate either end yet.** A node's
+relies on TLS, and that TLS does not authenticate either end.** A node's
 core visas (its VS-API pair and the visa service's VSS visa to it, with their
 renewals) are minted with an empty `KeySet`, like the bootstrap visas they
 supersede (gate g100). The bootstrap visas cannot carry keys, because the
@@ -751,18 +751,26 @@ issued. A node's VSS listener accepts a connection only from `vs.zpr`
 a connection from the node's own host is not visa-enforced. This holds on the
 relay too: the visa service's VSS dial binds `vs.zpr` (#228, below). A failed
 TLS handshake is logged and the listener keeps accepting
-(`core/libnode2/src/vss.rs`, `serve_vss`). Still open in
-[#259](https://github.com/org-zpr/zl-zipline/issues/259): authentication of
-both ends, end to end, which is needed once a node's path to the visa service
-can cross a host other than the visa service's own (the visa service off the
-relay, several relays, or transit paths). How to provision it is not decided.
-ZIPLINE registration
-([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251)) issues
-only the link certificate; its per-network CA-key store and signing helper
-could be reused for TLS certificates (gate g113 q2).
+(`core/libnode2/src/vss.rs`, `serve_vss`).
 Rejected: letting the rebind cross a key change for node-to-VS flows only (a
 special case in J11's guard).
 ([#252](https://github.com/org-zpr/zl-zipline/issues/252))
+
+**Not authenticating either end of the control TLS is a decision, and it holds
+while the visa service runs on the relay and the relay is the only transit
+node** (`transit = true`). Then every node's path to the visa service crosses
+only the relay, which is the visa service's trusted base (below). A second
+transit node, or the visa service on a host of its own, would put another
+host on that path, and either reopens this decision. The candidate then needs
+almost no new provisioning: the visa service verifies a node's VSS
+certificate against the registration key it already holds for that node, and
+the node verifies a visa service certificate signed by the per-network CA
+(ZIPLINE registration,
+[org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), gate
+g113 q2) against the CA certificate it already has. Rejected: binding the TLS
+to the Noise link identity, which is per hop and so authenticates only the
+first link. ([#259](https://github.com/org-zpr/zl-zipline/issues/259),
+[#335](https://github.com/org-zpr/zl-zipline/issues/335))
 
 **On the relay host, traffic between the relay and the visa service is not
 visa-enforced.** The relay hosts the visa service on its own TUN, so `vs.zpr`
@@ -1381,7 +1389,9 @@ not read the RFCs as a description of current guarantees.
   the only end-to-end protection of a node's control traffic with the visa
   service. A node's VSS listener accepts only `vs.zpr` as the source, and a
   failed handshake does not stop it. End-to-end authentication of both ends
-  is still open in [#259](https://github.com/org-zpr/zl-zipline/issues/259).
+  is not planned while the visa service runs on the relay and the relay is
+  the only transit node (*Design decisions*, above;
+  [#335](https://github.com/org-zpr/zl-zipline/issues/335)).
 
 ---
 

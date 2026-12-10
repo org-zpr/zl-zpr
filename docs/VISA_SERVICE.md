@@ -1361,8 +1361,9 @@ a Zode refuses to rebind a live stream onto a visa whose keys differ (J11). So
 the J5a, J5b and J9 visas that supersede them carry none either; otherwise a
 joiner would rejoin every 5 minutes. Visas between two nodes keep their keys.
 That traffic is protected by the VS-API and VSS TLS alone, and that TLS does
-not authenticate either end yet (SECURITY_MODEL.md, "Design decisions";
-[#259](https://github.com/org-zpr/zl-zipline/issues/259)).
+not authenticate either end, by decision while the visa service runs on the
+relay and the relay is the only transit node (SECURITY_MODEL.md, "Design
+decisions"; [#335](https://github.com/org-zpr/zl-zipline/issues/335)).
 
 ### The relay hosts the visa service, with no adapter
 
