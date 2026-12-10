@@ -600,7 +600,7 @@ impl ActorMgr {
         &self,
         hostname: &str,
     ) -> Result<Option<IpAddr>, ServiceError> {
-        Ok(self.actor_db.get_zpr_addr_for_hostname(hostname))
+        Ok(self.actor_db.get_zpr_addr_for_hostname(hostname)?)
     }
 
     /// The actor's `hostname_conflicts` display field (zipline#54): claim
@@ -618,7 +618,7 @@ impl ActorMgr {
         &self,
         service_name: &str,
     ) -> Result<Option<ServiceDetail>, ServiceError> {
-        if let Some(addr) = self.actor_db.get_zpr_addr_for_service(service_name) {
+        if let Some(addr) = self.actor_db.get_zpr_addr_for_service(service_name)? {
             let attrs = self
                 .actor_db
                 .get_actor_attrs(&addr, &[key::CN, key::CONNECT_VIA]);

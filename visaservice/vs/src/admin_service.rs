@@ -4128,6 +4128,58 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    /// GET /admin/services/{name} and GET /admin/hosts/{name} for a malformed
+    /// `service:`/`host:` entry (zl-zipline#347): an owner that does not parse,
+    /// or a key of the wrong type, is a store error, so the answer is a 500,
+    /// never a 404. CoreDNS turns the 500 into SERVFAIL, so a hostname can
+    /// never stand in for a service whose entry is broken (`docs/DNS.md`).
+    #[tokio::test]
+    async fn test_malformed_service_and_host_entries_are_server_errors() {
+        use crate::db::DbConnection;
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let api_key = setup_test_api_resolve_key(&asm);
+        db.hset("service:badaddr", "zpr_addr", "not-an-ip")
+            .await
+            .unwrap();
+        db.set("service:wrongtype", "not a hash").await.unwrap();
+        db.hset("host:badaddr", "zpr_addr", "not-an-ip")
+            .await
+            .unwrap();
+        db.set("host:wrongtype", "not a hash").await.unwrap();
+        // The store loads its image at startup; load these entries as a
+        // restart over them would.
+        asm.actor_mgr.reload_actor_store().await;
+
+        let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
+        let app = admin_app(shared_state);
+        for path in [
+            "/admin/services/badaddr",
+            "/admin/services/wrongtype",
+            "/admin/hosts/badaddr",
+            "/admin/hosts/wrongtype",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .header("X-API-Key", &api_key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "for {path}"
+            );
+        }
+    }
+
     /// GET /admin/hosts/{name} sits on the resolve surface (zipline#54): like
     /// the two service-resolution endpoints it is gated by the existing
     /// `can_resolve()`, which admits ANY active key — so a read key gets the

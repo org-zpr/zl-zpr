@@ -1042,7 +1042,16 @@ fn proxy_resolver_for(
         let service_id = service_id.clone();
         Box::pin(async move {
             let port = port?;
-            let addr = actor_reader.get_zpr_addr_for_service(&service_id)?;
+            let addr = match actor_reader.get_zpr_addr_for_service(&service_id) {
+                Ok(addr) => addr?,
+                Err(e) => {
+                    warn!(
+                        target: MAIN,
+                        "jwks proxy lookup for service '{service_id}' failed: {e}"
+                    );
+                    return None;
+                }
+            };
             let url = match addr {
                 IpAddr::V4(v4) => format!("http://{v4}:{port}"),
                 IpAddr::V6(v6) => format!("http://[{v6}]:{port}"),
