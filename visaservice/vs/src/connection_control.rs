@@ -1808,52 +1808,26 @@ impl ConnectionControl {
             .actor_mgr
             .update_actor(&renewed, &asm.policy_service_names())
             .await;
-        if let Err(e) = written {
-            // The write can fail after the attributes were committed (a later
-            // metadata write failed). Do not drop the follow-up with the error
-            // (#63 review):
-            // - a login or renewal is rolled back to the loaded actor (the
-            //   recheck proved it is the one stored), so no half-written login
-            //   stays active and a renewal's session anchors do not advance
-            //   (zl-zipline#322: the same token can renew again); if the
-            //   rollback fails too, the actor is disconnected (fail closed) and
-            //   must re-authenticate;
-            // - the revisions a reduced logout dropped are invalidated;
-            // - the visa re-check is the obligation recorded above.
-            let mut disconnect_node = false;
-            if user_change != UserNamespaceChange::Drop
-                && let Err(re) = asm
-                    .actor_mgr
-                    .update_actor(&actor, &asm.policy_service_names())
-                    .await
-            {
-                error!(target: CC, "rollback of {zpr_addr}'s failed {user_change:?} write failed ({re}); disconnecting it");
-                disconnect_node = true;
-            }
-            // The rollback is a write too: release the obligation guard only now.
-            if obligation.is_some() {
-                drop(obligation);
-                asm.event_mgr.kick_reconcile();
-            }
-            if user_change != UserNamespaceChange::Keep && logout_without_enrichment {
-                asm.ts_mgr.invalidate_actor_revisions(&zpr_addr);
-            }
-            // Release the node commit lock before disconnecting: a disconnect
-            // takes the topology lock, and the lock order is topology lock, then
-            // node commit lock (see `PolicyMgr::node_commit_lock`).
-            drop(reauth_guard);
-            if disconnect_node
-                && let Err(de) = self
-                    .disconnect(asm.clone(), zpr_addr, vsapi::DisconnectReason::Admin)
-                    .await
-            {
-                error!(target: CC, "failed to disconnect {zpr_addr} after a failed rollback: {de}");
-            }
-            return Err(e);
-        }
+        // The obligation guard is held across the write only.
         if obligation.is_some() {
             drop(obligation);
             asm.event_mgr.kick_reconcile();
+        }
+        if let Err(e) = written {
+            // An actor write is one transaction (zl-zipline#327): a failed write
+            // left the stored actor as it was, so there is nothing to roll back
+            // and nobody to disconnect. A renewal's session anchors did not
+            // advance, so the same token can renew again; a login left no user
+            // attribute and no service registration behind. Even a lost reply
+            // (ValKey committed, the reply lost) leaves memory, which is
+            // authoritative, at the stored actor. The follow-up is not dropped
+            // with the error (#63 review): the visa re-check is the obligation
+            // recorded above, and the revisions a reduced logout dropped are
+            // invalidated.
+            if user_change != UserNamespaceChange::Keep && logout_without_enrichment {
+                asm.ts_mgr.invalidate_actor_revisions(&zpr_addr);
+            }
+            return Err(e);
         }
 
         // Test seam (zl-zipline#289): a gated test parks here, right after the
@@ -11379,16 +11353,20 @@ pub(crate) mod tests {
         );
     }
 
-    /// #63 review (Codex P1): a login whose actor write fails part-way never
-    /// leaves an active login behind: the visa service rolls back to the
-    /// pre-login actor or, if that fails too, disconnects the node.
+    /// #63 review (Codex P1), zl-zipline#327: a login whose actor write fails
+    /// commits nothing, so no active login is left behind: no user attribute
+    /// and no `service:<name>` registration, in memory or in ValKey (gap 3 of
+    /// the old rollback). Nothing is rolled back and the node is not
+    /// disconnected (gap 2).
     #[tokio::test]
     async fn test_failed_login_write_leaves_no_active_login() {
         let (asm, _event_rx, db) =
             crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
         let cn = "zode-am.zpr";
         let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
-        db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenError);
+        let before = stored_actor(&asm, addr).await;
+        let services_before = service_names(&asm).await;
+        db.set_key_fault("actor:", crate::db::FaultMode::Reject);
         let nonce = mint_zode_nonce(&cc, addr);
         let result = cc
             .reauthorize_actor(
@@ -11399,18 +11377,43 @@ pub(crate) mod tests {
                 Some(ZODE_SESSION),
             )
             .await;
+        db.set_key_fault("actor:", crate::db::FaultMode::None);
         assert!(result.is_err(), "the failed write is reported");
-        let stored = asm.actor_mgr.get_actor_by_zpr_addr(&addr).await.unwrap();
+        assert_eq!(stored_actor(&asm, addr).await, before, "memory unchanged");
+        assert_eq!(service_names(&asm).await, services_before);
+        asm.actor_mgr.reload_actor_store().await;
+        let reloaded = stored_actor(&asm, addr).await;
+        assert!(!has_user_attrs(&reloaded), "ValKey holds no user attribute");
+        assert_eq!(reloaded, before, "ValKey unchanged");
+        assert_eq!(service_names(&asm).await, services_before);
         assert!(
-            stored.as_ref().is_none_or(|a| !has_user_attrs(a)),
-            "no stored actor may hold the failed login's user attributes"
+            asm.actor_mgr
+                .get_node_last_seen(&addr)
+                .await
+                .unwrap()
+                .is_some(),
+            "the node is not disconnected"
         );
     }
 
-    /// zl-zipline#322 (local Codex review): a renewal whose actor write fails
-    /// part-way (the attributes written, a later write failing) is rolled back
-    /// to the actor it replaced, so its session anchors do not advance and the
-    /// same token can renew once the store recovers.
+    /// The names of every registered service, sorted.
+    async fn service_names(asm: &Arc<Assembly>) -> Vec<String> {
+        let mut names: Vec<String> = asm
+            .actor_mgr
+            .get_services_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// zl-zipline#322, zl-zipline#327 (gap 1): a renewal whose actor write
+    /// loses its reply (ValKey committed it) leaves memory, which is
+    /// authoritative, at the actor it replaced, so its session anchors do not
+    /// advance and the same token renews again; that write converges ValKey.
     #[tokio::test]
     async fn test_failed_renewal_write_does_not_advance_the_session() {
         let (asm, _event_rx, db) =
@@ -11444,29 +11447,34 @@ pub(crate) mod tests {
             .expect("the same token renews once the store recovers");
     }
 
-    /// zl-zipline#322, restated for atomic actor writes (zl-zipline#327): a
-    /// renewal whose actor write keeps failing (the reply lost every time)
-    /// leaves memory, which is authoritative, at the pre-renewal actor: the
-    /// session anchors do not advance.
+    /// zl-zipline#327 (gap 2): a renewal whose actor write fails is not rolled
+    /// back and does not disconnect the node: the stored actor is as it was,
+    /// so there is nothing to account for. (The old rollback-then-disconnect
+    /// ran after the commit lock was dropped and found the actor by address,
+    /// so it could tear down a newer reconnect.)
     #[tokio::test]
-    async fn test_renewal_lost_reply_keeps_the_session_anchors() {
+    async fn test_failed_renewal_write_does_not_disconnect() {
         let (asm, _event_rx, db) =
             crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
         let cn = "zode-322y.zpr";
         let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        let before = google_anchors(&stored_actor(&asm, addr).await);
+        let before = stored_actor(&asm, addr).await;
         let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
 
-        db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenError);
+        db.set_key_fault("actor:", crate::db::FaultMode::Reject);
         cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
             .await
             .expect_err("the failed write is reported");
         db.set_key_fault("actor:", crate::db::FaultMode::None);
-        assert_eq!(
-            google_anchors(&stored_actor(&asm, addr).await),
-            before,
-            "memory keeps the pre-renewal session anchors"
+        assert_eq!(stored_actor(&asm, addr).await, before);
+        assert!(
+            asm.actor_mgr
+                .get_node_last_seen(&addr)
+                .await
+                .unwrap()
+                .is_some(),
+            "the node is not disconnected"
         );
     }
 

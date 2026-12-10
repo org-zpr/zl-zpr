@@ -1416,9 +1416,7 @@ mod test {
             "the later writer must fail, not evict the live holder, got {result:?}"
         );
 
-        // The failed add must not have destroyed the holder's record either
-        // (the add_actor error path cleans up after itself, and that cleanup
-        // must not fire for an occupied address).
+        // The failed add must not have destroyed the holder's record either.
         let still = repo
             .get_actor_by_zpr_addr(&addr)
             .expect("the first actor's record must survive the failed add");

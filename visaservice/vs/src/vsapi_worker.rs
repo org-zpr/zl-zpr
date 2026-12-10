@@ -633,24 +633,18 @@ async fn add_node_serialized(
         Some(addr) => asm.actor_mgr.get_actor_by_zpr_addr(addr).await?,
         None => None,
     };
-    let stored_exists = stored.is_some();
     let attrs_dropped = stored.is_some_and(|stored| attributes_dropped(&stored, &node_actor));
     if !reconnect && let Some(addr) = node_actor.get_zpr_addr() {
         reset_node_state(asm, ops, addr).await?;
     }
     // A write that drops attributes records its revocation obligation first and
     // holds the guard across the write only -- innermost, inside the topology guard
-    // and the node commit lock (zl-zipline#289). The obligation names the node: if
-    // the write fails after cleaning the actor up, the reconciler revokes its visas
-    // although the sweep can no longer judge them. A Reset that replaces a stored
-    // actor records one too, drop or not: its replacing write deletes the stored
-    // actor first, so a failed one leaves the node's visas with no actor to judge
-    // them by (VS#79 review).
-    // ponytail: a Reset of a known node costs one full sweep; record only once the
-    // write has failed if Resets ever get frequent enough for that to matter.
-    let replaces_stored = !reconnect && stored_exists;
+    // and the node commit lock (zl-zipline#289). The obligation names the node. A
+    // failed write needs none: an actor write is one transaction (zl-zipline#327),
+    // so a failed one, a replacing write included, leaves the stored actor as it
+    // was.
     let obligation = match node_actor.get_zpr_addr() {
-        Some(addr) if attrs_dropped || replaces_stored => Some(
+        Some(addr) if attrs_dropped => Some(
             asm.revocations
                 .begin(Obligation::attributes(vec![*addr]))
                 .await?,
@@ -1667,7 +1661,7 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
         // A Reset's teardown of the node's old state runs inside
         // add_node_serialized, under the topology guard held here and the node
         // commit lock it takes, after the generation recheck (#63 review).
-        // The add_node call will clean up after ifself if it fails.
+        // A failed add_node leaves the stored actor as it was (zl-zipline#327).
         if let Err(e) = add_node_serialized(&self.asm, &ops, &node_actor, self.reconnect).await {
             undo.undo(&self.asm, Some(&ops)).await;
             drop(ops);
@@ -6364,12 +6358,12 @@ mod tests {
             );
         }
 
-        /// zl-zipline#289 (VS#79 Copilot r2): a Reset that replaces a stored actor
-        /// records an obligation naming the node before its write. Since actor
-        /// writes are atomic (zl-zipline#327), a failed replacing write leaves the
-        /// stored actor as it was, and the obligation stays recorded.
+        /// zl-zipline#289 (VS#79 Copilot r2), zl-zipline#327: a Reset whose replacing
+        /// write fails leaves the stored actor as it was, since an actor write is one
+        /// transaction. A Reset that drops no attribute therefore records no
+        /// obligation: there is no vanished actor whose visas need revoking.
         #[tokio::test]
-        async fn test_failed_reset_without_a_drop_records_an_obligation() {
+        async fn test_failed_reset_without_a_drop_records_no_obligation() {
             use crate::connection_control::tests::{create_zode_files_visa, zode_fixture_on};
             let (asm, _event_rx, db) =
                 crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
@@ -6393,10 +6387,9 @@ mod tests {
                     .is_some(),
                 "the failed replacing write leaves the stored actor as it was"
             );
-            assert_eq!(
-                attribute_obligation_actors(&asm).await,
-                vec![addr],
-                "the Reset must leave an obligation naming the vanished node"
+            assert!(
+                attribute_obligation_actors(&asm).await.is_empty(),
+                "a Reset that drops nothing records no obligation"
             );
         }
 

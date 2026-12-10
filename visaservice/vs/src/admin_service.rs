@@ -1065,10 +1065,9 @@ async fn get_host(
         Ok(Some(addr)) => addr,
     };
 
-    // A hit in the hostname index whose holder no longer loads is left by a
-    // departure that failed part-way: `ActorRepo::clean_up` deletes the base
-    // record before it releases the `host:<NAME>` entries, so the index can
-    // name a holder that is already gone. That state is a
+    // A hit in the hostname index whose holder no longer loads: actor writes
+    // are atomic (zl-zipline#327), but state persisted before that, or edited
+    // by hand, can name a holder that is already gone. That state is a
     // miss — same 404 as an unclaimed name — never a 200 carrying a dead ZPR
     // address. A *present* actor's CN is a display label and may legitimately
     // be absent; only that case yields an empty `actor_cn`.
