@@ -183,14 +183,15 @@ mod tests {
 
     /// #63 review: an actor-store read error is a sweep failure, not an
     /// unresolved actor -- otherwise a logout's sweep could report success and
-    /// stop retrying while a visa it should revoke stays live.
+    /// stop retrying while a visa it should revoke stays live. Actor reads come
+    /// from memory (zl-zipline#347), so the read error is an undecodable record.
     #[tokio::test]
     async fn test_actor_read_error_counts_as_sweep_failure() {
         let (asm, _event_rx, db) =
             crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
         let (asm, node_a) = crate::test_helpers::build_sweep_asm_on(asm, false).await;
         create_sweep_visa(&asm, &node_a, 0).await;
-        db.set_exists_fault(crate::db::FaultMode::Reject);
+        crate::test_helpers::make_actor_records_undecodable(&asm, &db).await;
 
         let psnap = asm.policy_mgr.get_current_snapshot();
         let failures = revalidate_visas(&asm, &psnap).await;

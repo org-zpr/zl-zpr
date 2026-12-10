@@ -106,7 +106,7 @@ impl ActorMgr {
     pub async fn refresh_state(&self) -> Result<Vec<CulledNode>, ServiceError> {
         let mut culled = Vec::new();
         for node_addr in &self.node_db.list_node_addrs().await? {
-            match self.actor_db.get_actor_by_zpr_addr(node_addr).await {
+            match self.actor_db.get_actor_by_zpr_addr(node_addr) {
                 Ok(_actor) => {}
                 Err(StoreError::NotFound(_)) => {
                     debug!(target: ACTOR, "refresh_state: node at {} not found in actor DB, removing from node DB", node_addr);
@@ -408,12 +408,29 @@ impl ActorMgr {
         Ok(())
     }
 
+    /// A read-only handle on the actor store, for tests that build a
+    /// replacement policy manager over an existing assembly.
+    #[cfg(test)]
+    pub fn actor_reader(&self) -> db::ActorReader {
+        self.actor_db.reader()
+    }
+
+    /// Reload the actor store from the database, as a restart would (see
+    /// [db::ActorRepo::reload]).
+    #[cfg(test)]
+    pub async fn reload_actor_store(&self) {
+        self.actor_db
+            .reload()
+            .await
+            .expect("actor store reload failed");
+    }
+
     /// Returns Ok(None) if not found.
     pub async fn get_actor_by_zpr_addr(
         &self,
         zpra: &IpAddr,
     ) -> Result<Option<Actor>, ServiceError> {
-        match self.actor_db.get_actor_by_zpr_addr(zpra).await {
+        match self.actor_db.get_actor_by_zpr_addr(zpra) {
             Ok(actor) => Ok(Some(actor)),
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(ServiceError::from(e)),
@@ -425,7 +442,7 @@ impl ActorMgr {
         &self,
         zpra: &IpAddr,
     ) -> Result<Option<PublicKey>, ServiceError> {
-        Ok(self.actor_db.get_a2a_dh_pubkey_by_zpr_addr(zpra).await?)
+        Ok(self.actor_db.get_a2a_dh_pubkey_by_zpr_addr(zpra)?)
     }
 
     /// Remove actor state from the database. If removing a node, also call [ActorMgr::remove_node].
@@ -563,8 +580,7 @@ impl ActorMgr {
     }
 
     pub async fn get_services_list(&self) -> Result<Vec<ServiceEntry>, ServiceError> {
-        let services = self.actor_db.list_services().await?;
-        Ok(services)
+        Ok(self.actor_db.list_services())
     }
 
     /// List the connected actors, optionally filtered by role. Each entry is the
@@ -574,8 +590,7 @@ impl ActorMgr {
         &self,
         by_role: Option<db::Role>,
     ) -> Result<Vec<(IpAddr, Option<String>)>, ServiceError> {
-        let actors = self.actor_db.list_actors(by_role).await?;
-        Ok(actors)
+        Ok(self.actor_db.list_actors(by_role))
     }
 
     /// Given a hostname, the ZPR address of the actor holding it in the
@@ -585,7 +600,7 @@ impl ActorMgr {
         &self,
         hostname: &str,
     ) -> Result<Option<IpAddr>, ServiceError> {
-        Ok(self.actor_db.get_zpr_addr_for_hostname(hostname).await?)
+        Ok(self.actor_db.get_zpr_addr_for_hostname(hostname))
     }
 
     /// The actor's `hostname_conflicts` display field (zipline#54): claim
@@ -595,7 +610,7 @@ impl ActorMgr {
         &self,
         zpr_addr: &IpAddr,
     ) -> Result<Vec<String>, ServiceError> {
-        Ok(self.actor_db.get_hostname_conflicts(zpr_addr).await?)
+        Ok(self.actor_db.get_hostname_conflicts(zpr_addr))
     }
 
     /// Get the service details for the named service.
@@ -603,11 +618,10 @@ impl ActorMgr {
         &self,
         service_name: &str,
     ) -> Result<Option<ServiceDetail>, ServiceError> {
-        if let Some(addr) = self.actor_db.get_zpr_addr_for_service(service_name).await? {
+        if let Some(addr) = self.actor_db.get_zpr_addr_for_service(service_name) {
             let attrs = self
                 .actor_db
-                .get_actor_attrs(&addr, &[key::CN, key::CONNECT_VIA])
-                .await?;
+                .get_actor_attrs(&addr, &[key::CN, key::CONNECT_VIA]);
 
             if attrs.is_empty() {
                 warn!(target: ACTOR, "get_service_detail: service '{}': attributes not found", service_name);
@@ -678,11 +692,7 @@ impl ActorMgr {
         asm: Arc<Assembly>,
         actor_zpr_addr: &IpAddr,
     ) -> Result<bool, ServiceError> {
-        let services = match self.actor_db.list_services_for_actor(actor_zpr_addr).await {
-            Ok(svcs) => svcs,
-            Err(StoreError::NotFound(_)) => return Ok(false),
-            Err(e) => return Err(ServiceError::from(e)),
-        };
+        let services = self.actor_db.list_services_for_actor(actor_zpr_addr);
         if services.is_empty() {
             return Ok(false);
         }
@@ -723,9 +733,9 @@ mod test {
     use zpr::policy_types::{JoinPolicy, PFlags, Service};
     use zpr::write_to::WriteTo;
 
-    fn make_mgr() -> ActorMgr {
+    async fn make_mgr() -> ActorMgr {
         let db = Arc::new(FakeDb::new());
-        let actor_repo = ActorRepo::new(db.clone());
+        let actor_repo = ActorRepo::new(db.clone()).await.unwrap();
         let node_repo = NodeRepo::new(db);
         ActorMgr::new(actor_repo, node_repo, Arc::new(Counters::default()))
     }
@@ -766,7 +776,7 @@ mod test {
 
     #[tokio::test]
     async fn test_add_node_and_set_vss() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let actor = make_node_actor_defexp("fd5a:5052::1", "node-1", "[fd5a:5052::100]:1234");
         let node_addr: IpAddr = "fd5a:5052::1".parse().unwrap();
 
@@ -782,7 +792,7 @@ mod test {
 
     #[tokio::test]
     async fn test_add_node_rejects_non_node() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let actor = make_adapter_actor_defexp("fd5a:5052::2", "adapter-1");
 
         let err = mgr
@@ -797,7 +807,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_actor_by_zpr_addr_none() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let addr: IpAddr = "fd5a:5052::3".parse().unwrap();
 
         let result = mgr.get_actor_by_zpr_addr(&addr).await.unwrap();
@@ -810,7 +820,7 @@ mod test {
     /// as an occupied address -- otherwise the VS can never finish connecting.
     #[tokio::test]
     async fn test_add_adapter_via_node_supersedes_vs_self_record() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let vs_addr = IpAddr::V6(config::VS_ZPR_ADDR);
         let node_addr: IpAddr = "fd5a:5052::4".parse().unwrap();
         let vs_actor = make_adapter_actor_defexp(&vs_addr.to_string(), config::VS_CN);
@@ -833,7 +843,7 @@ mod test {
     /// carve-out must not reopen the eviction PR #33 (P2) closed.
     #[tokio::test]
     async fn test_add_adapter_via_node_occupied_address_rejected() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::4".parse().unwrap();
         let holder = make_adapter_actor_defexp("fd5a:5052:8888::5", "holder");
         let intruder = make_adapter_actor_defexp("fd5a:5052:8888::5", "intruder");
@@ -850,7 +860,7 @@ mod test {
 
     #[tokio::test]
     async fn test_add_adapter_via_node_tracks_connections() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_actor = make_node_actor_defexp("fd5a:5052::4", "node-2", "[fd5a:5052::101]:1234");
         let adapter_actor = make_adapter_actor_defexp("fd5a:5052::5", "adapter-2");
         let node_addr: IpAddr = "fd5a:5052::4".parse().unwrap();
@@ -875,7 +885,7 @@ mod test {
 
     #[tokio::test]
     async fn test_remove_actor_by_zpr_addr() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_actor = make_node_actor_defexp("fd5a:5052::6", "node-3", "[fd5a:5052::102]:1234");
         let adapter_actor = make_adapter_actor_defexp("fd5a:5052::7", "adapter-3");
         let node_addr: IpAddr = "fd5a:5052::6".parse().unwrap();
@@ -895,7 +905,7 @@ mod test {
 
     #[tokio::test]
     async fn test_set_node_vss_missing_node() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::8".parse().unwrap();
         let vss_addr: SocketAddr = "[fd5a:5052::201]:4000".parse().unwrap();
 
@@ -912,7 +922,7 @@ mod test {
     /// `OidcClientConfig` carrying issuer/client_id/scopes.
     #[tokio::test]
     async fn test_auth_services_list_includes_oidc_descriptor() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
 
         let oidc_cfg = crate::test_helpers::make_test_oidc_config();
         let container_bytes = crate::test_helpers::make_oidc_policy(
@@ -951,7 +961,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_adapters_connected_to_node_single_adapter() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_actor =
             make_node_actor_defexp("fd5a:5052::20", "node-cn-1", "[fd5a:5052::120]:1234");
         let adapter_actor = make_adapter_actor_defexp("fd5a:5052::21", "adapter-cn-1");
@@ -981,7 +991,7 @@ mod test {
     /// it cannot drop a CN-less adapter.
     #[tokio::test]
     async fn test_get_adapters_includes_cn_less_adapter() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_actor =
             make_node_actor_defexp("fd5a:5052::60", "node-cn-f2", "[fd5a:5052::160]:1234");
         let cn_less_adapter = make_oidc_only_adapter_defexp("fd5a:5052::61");
@@ -1017,7 +1027,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_adapters_connected_to_node_multiple_adapters() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_actor =
             make_node_actor_defexp("fd5a:5052::20", "node-cn", "[fd5a:5052::120]:1234");
         let adapter1 = make_adapter_actor_defexp("fd5a:5052::21", "adapter-1");
@@ -1055,7 +1065,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_adapters_connected_to_node_no_adapters() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_actor =
             make_node_actor_defexp("fd5a:5052::20", "node-cn", "[fd5a:5052::120]:1234");
         let node_addr: IpAddr = "fd5a:5052::20".parse().unwrap();
@@ -1074,7 +1084,7 @@ mod test {
     #[tokio::test]
     async fn test_get_adapters_connected_to_node_only_returns_own_adapters() {
         // Two nodes, each with their own adapters — verify no cross-contamination.
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_a = make_node_actor_defexp("fd5a:5052::20", "node-a", "[fd5a:5052::120]:1234");
         let node_b = make_node_actor_defexp("fd5a:5052::21", "node-b", "[fd5a:5052::120]:1234");
         let adapter_on_a = make_adapter_actor_defexp("fd5a:5052::22", "adapter-for-a");
@@ -1116,7 +1126,7 @@ mod test {
         // entry there would let a later teardown of this node -- a Reset or a
         // disconnect cascade -- remove whatever actor holds the address next,
         // even one docked at a different node.
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_actor =
             make_node_actor_defexp("fd5a:5052::20", "node-cn-rm", "[fd5a:5052::120]:1234");
         let adapter1 = make_adapter_actor_defexp("fd5a:5052::21", "keep-me");
@@ -1162,7 +1172,7 @@ mod test {
     async fn test_get_adapters_connected_to_node_unknown_node() {
         // Querying a node address that was never added should return an empty vec
         // (or an error, depending on the NodeRepo implementation).
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let unknown_addr: IpAddr = "fd5a:5052::99".parse().unwrap();
 
         let result = mgr.get_adapters_connected_to_node(&unknown_addr).await;
@@ -1178,7 +1188,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_docking_node_for_node_actor_returns_self() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::30".parse().unwrap();
         let node_actor =
             make_node_actor_defexp("fd5a:5052::30", "node-self", "[fd5a:5052::130]:1234");
@@ -1193,7 +1203,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_docking_node_for_adapter_with_connection_returns_node() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::31".parse().unwrap();
         let node_actor =
             make_node_actor_defexp("fd5a:5052::31", "node-dock", "[fd5a:5052::131]:1234");
@@ -1212,7 +1222,7 @@ mod test {
 
     #[tokio::test]
     async fn test_get_docking_node_for_adapter_not_in_connection_table_returns_none() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         // Adapter added to actor DB but NOT via a node (so no connection_table entry).
         let adapter_actor = make_adapter_actor_defexp("fd5a:5052::33", "adapter-orphan");
         mgr.hack_add_adapter_no_node(&adapter_actor, &Default::default())
@@ -1223,9 +1233,9 @@ mod test {
         assert_eq!(docking, None);
     }
 
-    #[test]
-    fn test_get_docking_node_for_actor_without_zpr_addr_returns_none() {
-        let mgr = make_mgr();
+    #[tokio::test]
+    async fn test_get_docking_node_for_actor_without_zpr_addr_returns_none() {
+        let mgr = make_mgr().await;
         // Actor with no ZPR_ADDR attribute at all.
         let actor = make_actor_defexp(&[
             (
@@ -1241,7 +1251,7 @@ mod test {
 
     #[tokio::test]
     async fn test_remove_actor_clears_connection_table_entry() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::34".parse().unwrap();
         let adapter_addr: IpAddr = "fd5a:5052::35".parse().unwrap();
         let node_actor =
@@ -1269,7 +1279,7 @@ mod test {
 
     #[tokio::test]
     async fn test_remove_node_clears_adapters_from_connection_table() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::36".parse().unwrap();
         let node_actor =
             make_node_actor_defexp("fd5a:5052::36", "node-rm-node", "[fd5a:5052::136]:1234");
@@ -1302,7 +1312,7 @@ mod test {
     /// intact, or the Reset finds nothing and orphans the adapters.
     #[tokio::test]
     async fn test_failed_reconnect_keeps_connected_adapters() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::3a".parse().unwrap();
         let adapter_addr: IpAddr = "fd5a:5052::3b".parse().unwrap();
         let node_actor =
@@ -1337,7 +1347,7 @@ mod test {
 
     #[tokio::test]
     async fn test_remove_node_does_not_affect_other_nodes_connections() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_a_addr: IpAddr = "fd5a:5052::39".parse().unwrap();
         let node_b_addr: IpAddr = "fd5a:5052::40".parse().unwrap();
         let node_a = make_node_actor_defexp("fd5a:5052::39", "node-a-rm", "[fd5a:5052::139]:1234");
@@ -1370,7 +1380,7 @@ mod test {
 
     #[tokio::test]
     async fn test_hack_set_vs_docking_node_updates_connection_table() {
-        let mgr = make_mgr();
+        let mgr = make_mgr().await;
         let node_addr: IpAddr = "fd5a:5052::43".parse().unwrap();
         let node_actor =
             make_node_actor_defexp("fd5a:5052::43", "node-vs-hack", "[fd5a:5052::143]:1234");
@@ -1399,7 +1409,7 @@ mod test {
         // Set up state via one manager instance, then verify a fresh manager's
         // refresh_state repopulates the connection table from the DB.
         let db = Arc::new(crate::db::FakeDb::new());
-        let actor_repo = crate::db::ActorRepo::new(db.clone());
+        let actor_repo = crate::db::ActorRepo::new(db.clone()).await.unwrap();
         let node_repo = crate::db::NodeRepo::new(db.clone());
         let mgr1 = ActorMgr::new(actor_repo, node_repo, Arc::new(Counters::default()));
 
@@ -1416,7 +1426,7 @@ mod test {
             .unwrap();
 
         // Create a fresh manager over the same DB (no in-memory connection_table).
-        let actor_repo2 = crate::db::ActorRepo::new(db.clone());
+        let actor_repo2 = crate::db::ActorRepo::new(db.clone()).await.unwrap();
         let node_repo2 = crate::db::NodeRepo::new(db.clone());
         let mgr2 = ActorMgr::new(actor_repo2, node_repo2, Arc::new(Counters::default()));
 
@@ -1460,7 +1470,7 @@ mod test {
     async fn test_refresh_state_culls_node_last_seen_too_long_ago() {
         let db = Arc::new(crate::db::FakeDb::new());
         let mgr = ActorMgr::new(
-            crate::db::ActorRepo::new(db.clone()),
+            crate::db::ActorRepo::new(db.clone()).await.unwrap(),
             crate::db::NodeRepo::new(db.clone()),
             Arc::new(Counters::default()),
         );
@@ -1516,7 +1526,7 @@ mod test {
     async fn test_refresh_state_keeps_recently_seen_node() {
         let db = Arc::new(crate::db::FakeDb::new());
         let mgr = ActorMgr::new(
-            crate::db::ActorRepo::new(db.clone()),
+            crate::db::ActorRepo::new(db.clone()).await.unwrap(),
             crate::db::NodeRepo::new(db.clone()),
             Arc::new(Counters::default()),
         );
@@ -1554,7 +1564,7 @@ mod test {
     async fn test_refresh_state_culls_node_without_last_seen() {
         let db = Arc::new(crate::db::FakeDb::new());
         let mgr = ActorMgr::new(
-            crate::db::ActorRepo::new(db.clone()),
+            crate::db::ActorRepo::new(db.clone()).await.unwrap(),
             crate::db::NodeRepo::new(db.clone()),
             Arc::new(Counters::default()),
         );
@@ -1595,7 +1605,7 @@ mod test {
     async fn test_refresh_state_stale_node_cull_removes_node_record() {
         let db = Arc::new(crate::db::FakeDb::new());
         let mgr = ActorMgr::new(
-            crate::db::ActorRepo::new(db.clone()),
+            crate::db::ActorRepo::new(db.clone()).await.unwrap(),
             crate::db::NodeRepo::new(db.clone()),
             Arc::new(Counters::default()),
         );
@@ -1640,7 +1650,7 @@ mod test {
     async fn test_refresh_state_returns_stale_nodes_adapters() {
         let db = Arc::new(crate::db::FakeDb::new());
         let mgr = ActorMgr::new(
-            crate::db::ActorRepo::new(db.clone()),
+            crate::db::ActorRepo::new(db.clone()).await.unwrap(),
             crate::db::NodeRepo::new(db.clone()),
             Arc::new(Counters::default()),
         );
@@ -1701,7 +1711,7 @@ mod test {
     async fn test_refresh_state_cull_is_restart_recoverable() {
         let db = Arc::new(crate::db::FakeDb::new());
         let mgr = ActorMgr::new(
-            crate::db::ActorRepo::new(db.clone()),
+            crate::db::ActorRepo::new(db.clone()).await.unwrap(),
             crate::db::NodeRepo::new(db.clone()),
             Arc::new(Counters::default()),
         );
@@ -1743,7 +1753,7 @@ mod test {
         // Crash before teardown_culled_nodes: nothing else runs. A restart is
         // a fresh manager over the same DB.
         let mgr2 = ActorMgr::new(
-            crate::db::ActorRepo::new(db.clone()),
+            crate::db::ActorRepo::new(db.clone()).await.unwrap(),
             crate::db::NodeRepo::new(db.clone()),
             Arc::new(Counters::default()),
         );
@@ -1773,9 +1783,9 @@ mod test {
     /// The lookup is synchronous, so the deadlock would hang the VSAPI executor;
     /// here it would hang the test suite, so the lookup runs on its own thread
     /// and the test fails (rather than hangs) if it does not finish in time.
-    #[test]
-    fn test_get_docking_node_for_aaa_expired_entry_evicts_without_deadlock() {
-        let mgr = Arc::new(make_mgr());
+    #[tokio::test]
+    async fn test_get_docking_node_for_aaa_expired_entry_evicts_without_deadlock() {
+        let mgr = Arc::new(make_mgr().await);
         let aaa_addr: IpAddr = "fd5a:5052:aaa::1".parse().unwrap();
         let docking_node: IpAddr = "fd5a:5052::1".parse().unwrap();
 

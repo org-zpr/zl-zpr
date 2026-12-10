@@ -3027,7 +3027,7 @@ pub(crate) mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(crate::db::ActorRepo::new(asm.state_db.clone())),
+            asm.actor_mgr.actor_reader(),
             None,
             crate::config::VSConfig::default().get_vs_addr(),
         )
@@ -8389,7 +8389,7 @@ pub(crate) mod tests {
                 Arc::new(TrustedServicesMgr::new()),
                 PathBuf::from("."),
                 PathBuf::from("."),
-                Arc::new(crate::db::ActorRepo::new(asm_inner.state_db.clone())),
+                asm_inner.actor_mgr.actor_reader(),
                 None,
                 crate::config::VSConfig::default().get_vs_addr(),
             )
@@ -10688,44 +10688,6 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .expect("the renewal completes");
-    }
-
-    /// zl-zipline#247 (local Codex review, P2): a proven self-renewal does not
-    /// read the holder of its address again during the unlocked preparation.
-    /// An unlocked read can see another writer's update half done; the
-    /// commit-time recheck, under the node commit lock, is what proves the
-    /// actor is still there and unchanged. Here every read of the actor's
-    /// record fails while the renewal prepares, and succeeds again before it
-    /// can commit: the renewal must still commit.
-    #[tokio::test]
-    async fn test_self_renewal_does_not_reread_holder_while_preparing() {
-        let cn = "zode-247l.zpr";
-        let (asm, event_rx, db) =
-            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
-        std::mem::forget(event_rx);
-        let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
-        let cc = Arc::new(cc);
-        let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
-        let (renewal, resume) = park_reauth_before_enrichment(&asm, &cc, addr, blobs).await;
-
-        // The actor record key: an IPv6 address with its colons as dashes.
-        let actor_key = format!("actor:{}", addr.to_string().replace(':', "-"));
-        db.set_key_fault(&actor_key, crate::db::FaultMode::Reject);
-        let guard = asm.policy_mgr.node_commit_lock.lock().await;
-        resume.notify_one();
-        let mut renewal = renewal;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut renewal)
-                .await
-                .is_err(),
-            "the renewal must reach its commit, not fail on an unlocked holder read"
-        );
-        db.set_key_fault(&actor_key, crate::db::FaultMode::None);
-        drop(guard);
-        completes_promptly(renewal)
-            .await
-            .unwrap()
-            .expect("the renewal commits");
     }
 
     /// zl-zipline#247 (local Codex review, P2): an OIDC token that fails

@@ -1150,3 +1150,19 @@ pub async fn stored_attr(asm: &Arc<Assembly>, zpr_addr: &str, attr_key: &str) ->
         .find(|a| a.get_key() == attr_key)
         .map(|a| a.get_value_as_string())
 }
+
+/// Make every connected actor's persisted record undecodable and reload the
+/// actor store from it, as a restart over that state would. Every actor read
+/// then fails with a decode error. Actor reads are served from memory and
+/// cannot fail on the store itself (org-zpr/zl-zipline#347), so this is the
+/// read error a test can still produce.
+pub async fn make_actor_records_undecodable(asm: &Assembly, db: &crate::db::FakeDb) {
+    use crate::db::DbConnection;
+    for (addr, _cn) in asm.actor_mgr.list_actors(None).await.unwrap() {
+        let attrs_key = format!("actor:{}:attrs", addr.to_string().replace(':', "-"));
+        db.hset(&attrs_key, "user.broken", "{not json")
+            .await
+            .unwrap();
+    }
+    asm.actor_mgr.reload_actor_store().await;
+}
