@@ -553,6 +553,34 @@ pub(crate) mod test_support {
         });
         (addr, rx)
     }
+
+    /// Drains every request line a [spawn_connect_stub] recorded and returns
+    /// how many are CONNECTs whose request target is exactly `upstream`.
+    ///
+    /// Panics, listing every line, if any recorded line is not a CONNECT: a
+    /// plaintext request through the proxy would expose the fetch, so that
+    /// check covers every line, including strays. CONNECTs to other targets
+    /// are tolerated, because a test running at the same time can dial a
+    /// port this stub happened to bind (zl-zipline#345).
+    pub(crate) fn connects_to_upstream(
+        lines: &mut mpsc::UnboundedReceiver<String>,
+        upstream: SocketAddr,
+    ) -> usize {
+        let mut seen = Vec::new();
+        while let Ok(line) = lines.try_recv() {
+            seen.push(line);
+        }
+        assert!(
+            seen.iter().all(|l| l.starts_with("CONNECT ")),
+            "proxy saw a non-CONNECT request, which would expose the fetch: {seen:?}"
+        );
+        // Request line: `CONNECT <target> HTTP/1.1`. Compare the whole
+        // target token, so a port that merely starts with ours never counts.
+        let target = upstream.to_string();
+        seen.iter()
+            .filter(|l| l.split_whitespace().nth(1) == Some(target.as_str()))
+            .count()
+    }
 }
 
 #[cfg(test)]
@@ -619,24 +647,10 @@ mod tests {
         ks.extra_roots.lock().unwrap().push(cert);
         ks.refresh().await.unwrap();
         assert!(kids(&ks.current()).contains(&"k2".to_string()));
-
-        let mut seen = Vec::new();
-        while let Ok(l) = lines.try_recv() {
-            seen.push(l);
-        }
         assert_eq!(
-            seen.len(),
+            connects_to_upstream(&mut lines, upstream),
             1,
-            "proxy must see exactly one request: {seen:?}"
-        );
-        assert!(
-            seen[0].starts_with(&format!("CONNECT 127.0.0.1:{} ", upstream.port())),
-            "expected a CONNECT to the upstream, got: {:?}",
-            seen[0]
-        );
-        assert!(
-            !seen.iter().any(|l| l.starts_with("GET ")),
-            "a plaintext GET through the proxy would expose the request: {seen:?}"
+            "proxy must see exactly one CONNECT to the upstream"
         );
     }
 
@@ -733,10 +747,18 @@ mod tests {
         // instead of hitting the stale address forever.
         let (upstream, cert) = spawn_tls_jwks_server(k2_jwks_json()).await;
 
-        // A dead proxy address: bind and immediately drop the listener.
+        // A dead proxy address: accept each connection and drop it at once,
+        // so the refresh fails fast. The listener is held for the whole test
+        // rather than dropped: a released port can be bound by another test's
+        // CONNECT stub, which would then record our stray CONNECT
+        // (zl-zipline#345).
         let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead.local_addr().unwrap();
-        drop(dead);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = dead.accept().await {
+                drop(sock);
+            }
+        });
 
         let slot: Arc<std::sync::Mutex<Option<reqwest::Url>>> = Arc::new(std::sync::Mutex::new(
             Some(reqwest::Url::parse(&format!("http://{dead_addr}")).unwrap()),
@@ -769,8 +791,49 @@ mod tests {
         *slot.lock().unwrap() = Some(reqwest::Url::parse(&format!("http://{new_proxy}")).unwrap());
         ks.refresh().await.unwrap();
         assert!(kids(&ks.current()).contains(&"k2".to_string()));
-        let first = lines.try_recv().expect("new proxy must see the CONNECT");
-        assert!(first.starts_with("CONNECT "), "{first:?}");
+        assert_eq!(
+            connects_to_upstream(&mut lines, upstream),
+            1,
+            "new proxy must see the CONNECT"
+        );
+    }
+
+    /// zl-zipline#345: a stray CONNECT to another target (another test
+    /// dialing a recycled port) is tolerated; only CONNECTs naming the
+    /// upstream exactly are counted. The old exactly-one-line assertion
+    /// failed on this input.
+    #[test]
+    fn test_connects_to_upstream_ignores_stray_connect() {
+        let upstream: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Another port with `upstream`'s port as a prefix must not count.
+        tx.send("CONNECT 127.0.0.1:44431 HTTP/1.1".to_string())
+            .unwrap();
+        tx.send("CONNECT 127.0.0.1:4443 HTTP/1.1".to_string())
+            .unwrap();
+        assert_eq!(connects_to_upstream(&mut rx, upstream), 1);
+    }
+
+    /// zl-zipline#345: a plaintext request among CONNECTs still fails the
+    /// check; the proxy must never see a request it could read.
+    #[test]
+    #[should_panic(expected = "non-CONNECT")]
+    fn test_connects_to_upstream_panics_on_plaintext_line() {
+        let upstream: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send("CONNECT 127.0.0.1:4443 HTTP/1.1".to_string())
+            .unwrap();
+        tx.send("GET http://127.0.0.1:4443/jwks HTTP/1.1".to_string())
+            .unwrap();
+        connects_to_upstream(&mut rx, upstream);
+    }
+
+    /// zl-zipline#345: a stub that recorded nothing counts zero.
+    #[test]
+    fn test_connects_to_upstream_counts_zero_without_lines() {
+        let upstream: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(connects_to_upstream(&mut rx, upstream), 0);
     }
 
     #[tokio::test]

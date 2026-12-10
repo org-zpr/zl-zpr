@@ -1389,7 +1389,8 @@ mod tests {
     #[tokio::test]
     async fn test_proxied_refresh_succeeds_via_actor_backed_resolver() {
         use crate::oidc::test_support::{
-            k2_jwks_json, kids, seed_jwks_json, spawn_connect_stub, spawn_tls_jwks_server,
+            connects_to_upstream, k2_jwks_json, kids, seed_jwks_json, spawn_connect_stub,
+            spawn_tls_jwks_server,
         };
         use crate::test_helpers::{make_oidc_policy_with_proxy_service, make_test_oidc_config};
 
@@ -1417,8 +1418,11 @@ mod tests {
 
         store.keys().refresh().await.unwrap();
         assert!(kids(&store.keys().current()).contains(&"k2".to_string()));
-        let first = lines.try_recv().expect("proxy stub must see the fetch");
-        assert!(first.starts_with("CONNECT "), "{first:?}");
+        assert_eq!(
+            connects_to_upstream(&mut lines, upstream),
+            1,
+            "proxy stub must see the fetch"
+        );
     }
 
     /// No provider connected for the policy-named proxy service: the refresh
@@ -1458,7 +1462,8 @@ mod tests {
     #[tokio::test]
     async fn test_resolver_follows_provider_reconnect() {
         use crate::oidc::test_support::{
-            k2_jwks_json, kids, seed_jwks_json, spawn_connect_stub, spawn_tls_jwks_server,
+            connects_to_upstream, k2_jwks_json, kids, seed_jwks_json, spawn_connect_stub,
+            spawn_tls_jwks_server,
         };
         use crate::test_helpers::{make_oidc_policy_with_proxy_service, make_test_oidc_config};
 
@@ -1495,8 +1500,11 @@ mod tests {
         connect_provider(&actor_repo, &proxy_addr.ip().to_string(), "egress-proxy").await;
         store.keys().refresh().await.unwrap();
         assert!(kids(&store.keys().current()).contains(&"k2".to_string()));
-        let first = lines.try_recv().expect("proxy stub must see the CONNECT");
-        assert!(first.starts_with("CONNECT "), "{first:?}");
+        assert_eq!(
+            connects_to_upstream(&mut lines, upstream),
+            1,
+            "proxy stub must see the CONNECT"
+        );
     }
 
     /// A provider with no `jwks_proxy_service` still refreshes direct: the
@@ -1670,7 +1678,8 @@ mod tests {
     #[tokio::test]
     async fn test_proxy_service_change_rebuilds_oidc_store() {
         use crate::oidc::test_support::{
-            k2_jwks_json, kids, seed_jwks_json, spawn_connect_stub, spawn_tls_jwks_server,
+            connects_to_upstream, k2_jwks_json, kids, seed_jwks_json, spawn_connect_stub,
+            spawn_tls_jwks_server,
         };
         use crate::test_helpers::{make_oidc_policy_with_proxy_service, make_test_oidc_config};
 
@@ -1723,12 +1732,14 @@ mod tests {
         store.keys().add_extra_root(cert);
         store.keys().refresh().await.unwrap();
         assert!(kids(&store.keys().current()).contains(&"k2".to_string()));
-        let line = new_lines
-            .try_recv()
-            .expect("refresh after the update must dial the NEW proxy endpoint");
-        assert!(line.starts_with("CONNECT "), "{line:?}");
-        assert!(
-            old_lines.try_recv().is_err(),
+        assert_eq!(
+            connects_to_upstream(&mut new_lines, upstream),
+            1,
+            "refresh after the update must dial the NEW proxy endpoint"
+        );
+        assert_eq!(
+            connects_to_upstream(&mut old_lines, upstream),
+            0,
             "the OLD proxy endpoint must not be dialed after the update"
         );
     }
