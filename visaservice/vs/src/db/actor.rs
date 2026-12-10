@@ -3,8 +3,27 @@
 //! `ActorRepo` is a **write-through store** (org-zpr/zl-zipline#347), modelled
 //! on `VisaRepo` (`db/visa.rs`): an in-memory image is authoritative for every
 //! read, and ValKey is the persistence backing. At startup [ActorRepo::new]
-//! loads the image from ValKey in one pass. Every write runs under one
-//! `backing` lock, writes ValKey first, and then brings the image in line.
+//! loads the image from ValKey in one pass.
+//!
+//! Every write is one transaction (org-zpr/zl-zipline#327). Under one
+//! `backing` lock a pure planner ([Planner]) decides the write from the image:
+//! the address claim, the role check, service ownership and hostname claims.
+//! Its ops are committed as one MULTI/EXEC, and only on success is the change
+//! applied to the image. On an error nothing is applied, and there is nothing
+//! to roll back. The lock, the plan, the commit and the apply run in a spawned
+//! task that the caller awaits, so a cancelled caller cannot stop a write
+//! between ValKey and memory.
+//!
+//! **Lost reply.** If the transaction applies but its reply is lost, ValKey
+//! holds the new state, memory the old, and the caller gets an error. While the
+//! service runs memory is authoritative: for an OIDC renewal the session
+//! anchor has not advanced, so the same token can renew again. The store
+//! remembers every key the uncertain commit wrote, and the next write, of any
+//! actor, rewrites them from memory as well, which converges the two.
+//! [ActorReader::settle] runs that repair on its own, so a reconciler pass
+//! does not judge memory while ValKey holds something else. After a restart
+//! before any repair, ValKey's newer state loads, and the same token is
+//! refused as a replay, which fails closed.
 //!
 //! This is sound only because a single visa service instance is active at a
 //! time: it holds the exclusive DB instance lock (`lock:vsinstance`, kept by
@@ -133,12 +152,20 @@ struct ActorImage {
 /// State shared by every [ActorRepo] and [ActorReader] handle.
 struct ActorRepoInner {
     db: Arc<dyn DbConnection>,
-    /// Serializes every write. Held across the ValKey I/O so that writes reach
-    /// ValKey and then the image in one global order. Readers never take it.
+    /// Serializes every write. Held from the plan through the commit and the
+    /// apply, so writes reach ValKey and then the image in one global order.
+    /// Readers never take it.
     ///
     /// INVARIANT: every public write takes `backing` before it touches ValKey
-    /// or the image.
-    backing: Mutex<()>,
+    /// or the image. A write takes it in its caller, before it detaches, and
+    /// holds it until the write is applied, so [ActorReader::settle] waits for
+    /// every write already started, also one whose caller was cancelled.
+    backing: Arc<Mutex<()>>,
+    /// The keys a commit that failed may have written anyway (a lost reply):
+    /// ValKey may hold them ahead of memory. Every write also rewrites them
+    /// from memory, until one commits ([Change::repair]). Only touched under
+    /// `backing`.
+    unsure: std::sync::Mutex<Keys>,
     /// The image. A `std::sync::RwLock`, taken briefly and never held across an
     /// `.await` (its guard is `!Send`, so doing so does not compile in a spawned
     /// task).
@@ -167,37 +194,6 @@ impl std::ops::Deref for ActorRepo {
     /// The reads of a read-write handle are those of its reader.
     fn deref(&self) -> &ActorReader {
         &self.reader
-    }
-}
-
-/// The parts of the store an interim write may have changed, collected so the
-/// write can reload them afterwards (see [ActorRepo::resync]).
-#[derive(Default)]
-struct Touched {
-    actors: HashSet<IpAddr>,
-    services: HashSet<String>,
-    hosts: HashSet<String>,
-}
-
-impl Touched {
-    /// Record the actor at `addr` and every name the image says it holds, so
-    /// the reload refreshes those names too.
-    fn add_held(&mut self, image: &ActorImage, addr: &IpAddr) {
-        self.actors.insert(*addr);
-        if let Some(entry) = image.actors.get(addr) {
-            self.services.extend(entry.services.iter().cloned());
-            self.hosts.extend(entry.hostnames.iter().cloned());
-        }
-    }
-
-    /// Record the names `actor` asks for, so names the write claims are
-    /// reloaded even when the write fails before recording them on the actor.
-    fn add_wanted(&mut self, actor: &Actor) {
-        self.services
-            .extend(actor.services_iter().map(str::to_string));
-        if let Some(attr) = actor.get_attribute(ATTR_DEVICE_HOSTNAME) {
-            self.hosts.extend(attr.get_value().iter().cloned());
-        }
     }
 }
 
@@ -259,7 +255,7 @@ impl ActorReader {
 
     /// Read the actor's `hostname_conflicts` display field (zipline#54): the
     /// claim values refused because another actor or a policy service already
-    /// held them, written by [ActorRepo::claim_hostnames_for_actor]. Display data
+    /// held them, written by the claim pass ([Planner::claim_hostnames]). Display data
     /// only — a missing or unparseable field is an empty list, never an error.
     pub fn get_hostname_conflicts(&self, zpr_addr: &IpAddr) -> Vec<String> {
         self.image()
@@ -361,6 +357,89 @@ impl ActorReader {
             .collect()
     }
 
+    /// Wait until every actor write already started has been applied to the
+    /// image, or has failed, then bring ValKey back in line with memory
+    /// (zl-zipline#327). A write runs detached from its caller, so a caller
+    /// that is cancelled mid-write releases its own locks while the write is
+    /// still in flight. A holder of a lock that orders actor writes (the node
+    /// commit lock, the revocation barrier) settles once it holds the lock,
+    /// before it reads actor state, so it never reads around such a write.
+    ///
+    /// If a commit lost its reply, ValKey may hold keys ahead of memory.
+    /// Settling re-commits those keys from memory, as an empty write through
+    /// [Self::write] (the same repair every write does, [Change::repair]).
+    /// That write changes no state, it only makes ValKey match memory again,
+    /// which is why a read-only handle may run it. With no such keys it
+    /// commits nothing.
+    ///
+    /// The one key it does not repair is an actor record memory holds as
+    /// undecodable: a write never rewrites a record it could not decode, so
+    /// there is nothing to rewrite it from. Memory keeps it listed (its
+    /// address reserved) and never serves it as an actor, and ValKey's version
+    /// loads at the next restart, as after any lost reply.
+    ///
+    /// ## Errors
+    /// A store error if the repair commit fails. The keys then stay unsure,
+    /// and the next write or settle repairs them again.
+    pub async fn settle(&self) -> Result<(), StoreError> {
+        self.write(&Counters::default(), |_| Ok(()), |_| {}).await
+    }
+
+    /// Hold off every actor write until the returned guard drops, as a write
+    /// in flight does. Test-only: lets a test reach the window in which a
+    /// write is in flight.
+    #[cfg(test)]
+    pub(crate) async fn hold_writes(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.inner.backing).lock_owned().await
+    }
+
+    /// Run one write (zl-zipline#327): take `backing`, let `plan` decide the
+    /// write from the image ([Planner]), commit the resulting ops to ValKey as
+    /// one MULTI/EXEC transaction, and on success apply the change to the
+    /// image. On any error nothing is applied and there is nothing to roll
+    /// back (see the module doc for a lost reply).
+    ///
+    /// `backing` is taken here, in the caller, and the rest of the write runs
+    /// in a spawned task that holds it and that the caller awaits. A caller
+    /// cancelled while it waits for `backing` writes nothing; once it holds
+    /// it, dropping the caller's future (a cancelled RPC) cannot stop the
+    /// write between ValKey and memory, and [ActorReader::settle] waits for
+    /// it. The hostname claims the write refused are counted on
+    /// `counters` once it has committed; a cancelled caller skips the count,
+    /// which is statistics only.
+    ///
+    /// `after` is the write's post-commit step. It runs in the write task once
+    /// the write is done (planned, committed and applied, or failed), still
+    /// under `backing`, and is told whether the write committed. So a
+    /// cancelled caller cannot skip it. It MUST be synchronous and touch
+    /// memory only: no `.await`, no async lock, no store write. Anything more
+    /// belongs in the caller.
+    ///
+    /// ## Errors
+    /// The error `plan` returns, a store error from the commit, or
+    /// `StoreError::Internal` if the write task panicked.
+    async fn write<F, A>(&self, counters: &Counters, plan: F, after: A) -> Result<(), StoreError>
+    where
+        F: FnOnce(&mut Planner<'_>) -> Result<(), StoreError> + Send + 'static,
+        A: FnOnce(bool) + Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        let backing = Arc::clone(&inner.backing).lock_owned().await;
+        let task = tokio::spawn(async move {
+            let _backing = backing;
+            let outcome = commit(&inner, plan).await;
+            after(outcome.is_ok());
+            outcome
+        });
+        let rejected_claims = task
+            .await
+            .map_err(|e| StoreError::Internal(format!("actor write task failed: {e}")))??;
+        for _ in 0..rejected_claims {
+            counters.incr(CounterType::HostnameClaimRejected);
+        }
+        Ok(())
+    }
+
     /// A copy of the whole image, for tests that compare two stores.
     #[cfg(test)]
     fn snapshot(&self) -> ActorImage {
@@ -382,7 +461,8 @@ impl ActorRepo {
             reader: ActorReader {
                 inner: Arc::new(ActorRepoInner {
                     db: db_handle,
-                    backing: Mutex::new(()),
+                    backing: Arc::new(Mutex::new(())),
+                    unsure: Default::default(),
                     image: RwLock::new(image),
                 }),
             },
@@ -399,288 +479,11 @@ impl ActorRepo {
     /// from state that only a store edit can produce (an undecodable record).
     #[cfg(test)]
     pub async fn reload(&self) -> Result<(), StoreError> {
-        let _backing = self.reader.inner.backing.lock().await;
-        let image = load_image(self.db()).await?;
-        *self.image_mut() = image;
+        let inner = &self.reader.inner;
+        let _backing = inner.backing.lock().await;
+        let image = load_image(&inner.db).await?;
+        *inner.image.write().expect("actor image lock poisoned") = image;
         Ok(())
-    }
-
-    /// The database handle.
-    fn db(&self) -> &Arc<dyn DbConnection> {
-        &self.reader.inner.db
-    }
-
-    /// Take the image write lock. Never held across an `.await`.
-    fn image_mut(&self) -> std::sync::RwLockWriteGuard<'_, ActorImage> {
-        self.reader
-            .inner
-            .image
-            .write()
-            .expect("actor image lock poisoned")
-    }
-
-    /// Record in `touched` what a write on the actor at `addr` may change, so
-    /// the reload after it covers every entry the write can reach (see
-    /// [Self::resync]): the actor, the names the image says it holds, the
-    /// names ValKey's `actor:<ZADDR>:services` and `:hostnames` sets record
-    /// for it, and the names `actor` asks for. The write's ValKey sequence
-    /// releases and promotes only names in those persisted sets and claims
-    /// only names it asks for. The persisted sets are read as well as the
-    /// image because after a failed reload they can hold names the image does
-    /// not (memory may lag ValKey); reading them is what lets the next write
-    /// of the actor converge. The caller holds `backing`.
-    ///
-    /// ## Errors
-    /// A store error reading the persisted sets. The caller has written
-    /// nothing yet and returns it.
-    async fn add_touched(
-        &self,
-        touched: &mut Touched,
-        addr: &IpAddr,
-        actor: Option<&Actor>,
-    ) -> Result<(), StoreError> {
-        touched.add_held(&self.image(), addr);
-        touched
-            .services
-            .extend(self.db().smembers(&actor_services_key_for(addr)).await?);
-        touched
-            .hosts
-            .extend(self.db().smembers(&actor_hostnames_key_for(addr)).await?);
-        if let Some(actor) = actor {
-            touched.add_wanted(actor);
-        }
-        Ok(())
-    }
-
-    /// Bring the image in line with ValKey after a write, whether or not the
-    /// write succeeded. The caller holds `backing`.
-    ///
-    /// All or nothing: every touched actor is loaded, then every touched
-    /// `service:`/`host:` entry, including the names the loaded actors hold
-    /// now. Only if every load succeeds are they applied, under one image
-    /// write lock. If any load fails none is applied: the image keeps its
-    /// pre-write entries, the failure is logged, and the error is returned.
-    /// An entry is never removed from the image because a load failed; callers
-    /// read a missing actor as departed, so a drop would not fail closed.
-    /// ValKey may then be ahead of memory; memory stays authoritative, and the
-    /// next write of that actor reloads its entries and converges.
-    ///
-    /// INTERIM: the writes still run today's ValKey command sequences, which a
-    /// failure can stop part-way, so the image is reloaded rather than planned.
-    /// A cancelled write future also stops part-way and skips this reload,
-    /// leaving the image at its pre-write entries, the same state as a failed
-    /// reload. org-zpr/zl-zipline#327 replaces this with one transaction per
-    /// write, planned from the image and committed detached from the caller.
-    async fn resync(&self, mut touched: Touched) -> Result<(), StoreError> {
-        let loaded = async {
-            let db = self.db();
-            let mut actors = Vec::new();
-            for addr in &touched.actors {
-                let entry = load_actor(db, addr).await?;
-                if let Some(entry) = &entry {
-                    touched.services.extend(entry.services.iter().cloned());
-                    touched.hosts.extend(entry.hostnames.iter().cloned());
-                }
-                actors.push((*addr, entry));
-            }
-            let mut services = Vec::new();
-            for name in &touched.services {
-                services.push((name.clone(), load_owner(db, &service_key_for(name)).await?));
-            }
-            let mut hosts = Vec::new();
-            for name in &touched.hosts {
-                hosts.push((name.clone(), load_owner(db, &host_key_for(name)).await?));
-            }
-            Ok::<_, StoreError>((actors, services, hosts))
-        }
-        .await;
-        let (actors, services, hosts) = loaded.inspect_err(|e| {
-            error!(target: DB, "actor store reload after a write failed, memory keeps the pre-write entries: actors={:?}: {e}", touched.actors);
-        })?;
-
-        let mut image_guard = self.image_mut();
-        let image = &mut *image_guard;
-        for (addr, entry) in actors {
-            match entry {
-                Some(entry) => image.actors.insert(addr, entry),
-                None => image.actors.remove(&addr),
-            };
-        }
-        for (owners, loaded) in [
-            (&mut image.service_owner, services),
-            (&mut image.host_owner, hosts),
-        ] {
-            for (name, owner) in loaded {
-                match owner {
-                    Some(owner) => owners.insert(name, owner),
-                    None => owners.remove(&name),
-                };
-            }
-        }
-        Ok(())
-    }
-
-    /// Undo all the redis additions performed by `add_actor`.
-    async fn clean_up(&self, zpraddr: &IpAddr) -> Result<(), StoreError> {
-        let zpraddr_str = zpraddr.to_string();
-
-        let base_key = actor_key_for(&zpraddr);
-        let attrs_key = attrs_key_for(&zpraddr);
-        let services_key = actor_services_key_for(&zpraddr);
-
-        // Sanity check- remove any existing records for this actor.
-        // Including any stale service records.
-
-        let ops = vec![
-            DbOp::Del(base_key.clone()),
-            DbOp::Del(attrs_key.clone()),
-            DbOp::SRem {
-                set_key: KEY_NODES.into(),
-                member: zpraddr_str.clone(),
-            },
-            DbOp::SRem {
-                set_key: KEY_ADAPTERS.into(),
-                member: zpraddr_str.clone(),
-            },
-        ];
-        self.db().atomic_pipeline(&ops).await?;
-
-        if self.db().exists(&services_key).await? {
-            let service_names: HashSet<String> = self.db().smembers(&services_key).await?;
-            self.release_owned_service_entries(&zpraddr_str, &service_names)
-                .await?;
-            self.db().del(&services_key).await?;
-        }
-
-        // host:<NAME> entries follow the actor record (zipline#53): release the
-        // names this actor holds, owner-checked, when the record goes away.
-        let hostnames_key = actor_hostnames_key_for(&zpraddr);
-        if self.db().exists(&hostnames_key).await? {
-            let host_names: HashSet<String> = self.db().smembers(&hostnames_key).await?;
-            self.release_owned_host_entries(&zpraddr_str, &host_names)
-                .await?;
-            self.db().del(&hostnames_key).await?;
-        }
-        Ok(())
-    }
-
-    /// Release each `host:<name>` entry in `names` if and only if its `zpr_addr`
-    /// still points at `zpraddr_str` — the owner check from zipline#31, restated
-    /// for hostnames: a non-holder's departure must never destroy the holder's
-    /// live entry. Unlike [Self::release_owned_service_entries] there is
-    /// deliberately NO promotion of a surviving claimant: a hostname lost to
-    /// first-claim-wins is only re-claimed by the loser's next normal attribute
-    /// refresh (zipline#53 — no re-claim on release).
-    async fn release_owned_host_entries(
-        &self,
-        zpraddr_str: &str,
-        names: impl IntoIterator<Item = &String>,
-    ) -> Result<(), StoreError> {
-        for name in names {
-            let host_key = host_key_for(name);
-            let owner: Option<String> = self.db().hget(&host_key, "zpr_addr").await?;
-            if owner.as_deref() == Some(zpraddr_str) {
-                self.db().del(&host_key).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Release each `service:<name>` key in `names` if and only if its `zpr_addr`
-    /// still points at `zpraddr_str`. Names re-claimed by another actor are left
-    /// alone (the stale names may actually be valid names on new actors, so the
-    /// owner is checked before touching the entry). Releasing an owned entry
-    /// promotes another live claimant when one exists (zipline#51 review: with
-    /// refreshes no longer clobbering their way to ownership, deleting the
-    /// owner's entry outright would orphan the name until a survivor's next
-    /// timed refresh) and deletes it only when nobody else claims the name.
-    /// Shared by `clean_up` (actor departure) and `try_update_actor` (re-auth /
-    /// attribute refresh) so the two release paths cannot drift apart again
-    /// (zipline#51). Takes the names rather than re-reading the actor's set so
-    /// the hostname index (H1) can reuse it for `host:<NAME>` entries.
-    async fn release_owned_service_entries(
-        &self,
-        zpraddr_str: &str,
-        names: impl IntoIterator<Item = &String>,
-    ) -> Result<(), StoreError> {
-        // The releasing actor must never be picked as its own successor; its
-        // services set may still exist at this point on both call paths.
-        let own_services_key = zpraddr_str
-            .parse::<IpAddr>()
-            .map(|addr| actor_services_key_for(&addr))
-            .map_err(|e| {
-                StoreError::InvalidData(format!("invalid ZPR address {zpraddr_str}: {e}"))
-            })?;
-        for name in names {
-            let svc_key = service_key_for(name);
-            let actor_addr_str: Option<String> = self.db().hget(&svc_key, "zpr_addr").await?;
-            if let Some(actor_addr) = actor_addr_str {
-                if actor_addr != zpraddr_str {
-                    continue;
-                }
-                match self
-                    .find_surviving_claimant(name, &own_services_key)
-                    .await?
-                {
-                    Some(claimant_addr) => {
-                        debug!(target: DB, "promoting surviving claimant for service: service={name} new_owner={claimant_addr}");
-                        self.db().hset(&svc_key, "zpr_addr", &claimant_addr).await?;
-                    }
-                    None => {
-                        self.db().del(&svc_key).await?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Find another live actor still claiming `service_name` in its private
-    /// `actor:<ZADDR>:services` set, skipping `excluded_services_key` (the
-    /// releasing actor's own set). An actor is live when its `actor:<ZADDR>`
-    /// base record still exists. Candidates are sorted by address string so
-    /// the promotion is deterministic. Returns the claimant's `zpr_addr`
-    /// value for the `service:<name>` entry.
-    async fn find_surviving_claimant(
-        &self,
-        service_name: &str,
-        excluded_services_key: &str,
-    ) -> Result<Option<String>, StoreError> {
-        let keys = self
-            .db()
-            .scan_match_all(format!("{KEY_ACTOR}:*:services"))
-            .await?;
-        let mut candidates = Vec::new();
-        for key in keys {
-            if key == excluded_services_key {
-                continue;
-            }
-            let Some(zaddr_enc) = key
-                .strip_prefix(&format!("{KEY_ACTOR}:"))
-                .and_then(|s| s.strip_suffix(":services"))
-            else {
-                continue;
-            };
-            if !self.db().sismember(&key, service_name).await? {
-                continue;
-            }
-            // Only a live actor is promotable: its base record must still exist
-            // (a departing actor's base key is deleted before its services set).
-            if !self
-                .db()
-                .exists(&format!("{KEY_ACTOR}:{zaddr_enc}"))
-                .await?
-            {
-                continue;
-            }
-            let Ok(addr) = IpAddr::try_from(ZAddr::new_from_encoded(zaddr_enc)) else {
-                warn!(target: DB, "unparseable ZPR address in services key, skipping claimant: {key}");
-                continue;
-            };
-            candidates.push(addr.to_string());
-        }
-        candidates.sort();
-        Ok(candidates.into_iter().next())
     }
 
     /// Add an actor and claim its `device.hostname` values (zipline#53).
@@ -689,10 +492,9 @@ impl ActorRepo {
     /// passed as a parameter so this layer stays testable against `FakeDb`
     /// with no global state. Claim rejections are counted on `counters`.
     ///
-    /// **The address claim is atomic and this NEVER evicts a live record**
-    /// (PR #33 review, P2): the ZPR address is claimed with an HSETNX before
-    /// anything is written, so of two concurrent writers racing for the same
-    /// address exactly one wins and the other gets
+    /// **This NEVER evicts a live record** (PR #33 review, P2): the address
+    /// claim is decided from the image under `backing`, so of two concurrent
+    /// writers racing for the same address exactly one wins and the other gets
     /// [StoreError::AddressOccupied] — the check-then-persist window in
     /// `authorize_connection` cannot be exploited to silently replace the
     /// earlier winner. A caller that legitimately re-adds an actor at its own
@@ -705,8 +507,13 @@ impl ActorRepo {
         policy_service_names: &HashSet<String>,
         counters: &Counters,
     ) -> Result<(), StoreError> {
-        self.add_actor_with_mode(actor, policy_service_names, counters, false)
-            .await
+        let (actor, names) = (actor.clone(), policy_service_names.clone());
+        self.write(
+            counters,
+            move |plan| plan.add_actor(&actor, &names, false),
+            |_| {},
+        )
+        .await
     }
 
     /// As [Self::add_actor], but REPLACES any existing record at the address
@@ -720,59 +527,13 @@ impl ActorRepo {
         policy_service_names: &HashSet<String>,
         counters: &Counters,
     ) -> Result<(), StoreError> {
-        self.add_actor_with_mode(actor, policy_service_names, counters, true)
-            .await
-    }
-
-    /// The body of [Self::add_actor] and [Self::add_actor_replacing]: run the
-    /// add under `backing`, clean up after a failed add, then bring the image
-    /// in line with ValKey ([Self::resync]). Returns the add's own error if it
-    /// failed, else the reload's.
-    async fn add_actor_with_mode(
-        &self,
-        actor: &Actor,
-        policy_service_names: &HashSet<String>,
-        counters: &Counters,
-        replace: bool,
-    ) -> Result<(), StoreError> {
-        let _backing = self.reader.inner.backing.lock().await;
-        // An actor with no address writes nothing (try_add_actor refuses it).
-        let touched = match actor.get_zpr_addr() {
-            Some(addr) => {
-                let mut touched = Touched::default();
-                self.add_touched(&mut touched, addr, Some(actor)).await?;
-                Some(touched)
-            }
-            None => None,
-        };
-        let result = match self
-            .try_add_actor(actor, policy_service_names, counters, replace)
-            .await
-        {
-            Ok(_) => Ok(()),
-            // The address is held by a live actor and nothing was written:
-            // there is nothing to clean up, and cleaning up here would
-            // destroy the HOLDER's record — the exact eviction this error
-            // exists to prevent.
-            Err(e @ StoreError::AddressOccupied(_)) => Err(e),
-            Err(e) => {
-                // Attempt to clean up after ourselves...
-                warn!(target: DB, "add_actor failed, attempting cleanup");
-                if let Some(zpraddr) = actor.get_zpr_addr() {
-                    match self.clean_up(zpraddr).await {
-                        Ok(_) => (),
-                        Err(cleanup_err) => {
-                            error!(target: DB, "actor insert failed and so did clean up for addr={}: {}", zpraddr, cleanup_err);
-                        }
-                    }
-                }
-                Err(e)
-            }
-        };
-        match touched {
-            Some(touched) => result.and(self.resync(touched).await),
-            None => result,
-        }
+        let (actor, names) = (actor.clone(), policy_service_names.clone());
+        self.write(
+            counters,
+            move |plan| plan.add_actor(&actor, &names, true),
+            |_| {},
+        )
+        .await
     }
 
     /// Update existing actor data. The passed actor is authoritative: attributes it no
@@ -782,194 +543,665 @@ impl ActorRepo {
     /// Re-claims the actor's `device.hostname` values into the `host:<NAME>`
     /// index (zipline#53) — idempotent for names it already holds; see
     /// [Self::add_actor] for the `policy_service_names` / `counters` contract.
+    ///
+    /// ## Errors
+    /// - `StoreError::MissingRequired` if the actor has no ZPR address.
+    /// - `StoreError::NotFound` if no actor is stored at its address.
+    /// - `StoreError::InvalidData` if the stored record does not decode, or
+    ///   the actor would change role.
+    /// - A store error from the commit (see the module doc on a lost reply).
     pub async fn update_actor(
         &self,
         actor: &Actor,
         policy_service_names: &HashSet<String>,
         counters: &Counters,
     ) -> Result<(), StoreError> {
-        let Some(zpraddr) = actor.get_zpr_addr() else {
-            return Err(StoreError::MissingRequired(
-                "attempt to update actor with no ZPR address".into(),
-            ));
-        };
-        let _backing = self.reader.inner.backing.lock().await;
-        let mut touched = Touched::default();
-        self.add_touched(&mut touched, zpraddr, Some(actor)).await?;
-        let result = self
-            .try_update_actor(zpraddr, actor, policy_service_names, counters)
-            .await;
-        result.and(self.resync(touched).await)
+        self.update_actor_then(actor, policy_service_names, counters, |_| {})
+            .await
     }
 
-    /// The ValKey writes of [Self::update_actor], for the actor at `zpraddr`.
-    /// The caller holds `backing` and resyncs the image afterwards.
-    async fn try_update_actor(
+    /// As [Self::update_actor], with the post-commit step `after`: it runs in
+    /// the write task once the write is done, committed or not, and is told
+    /// whether it committed. See [ActorReader::write] for the rules it must
+    /// follow (synchronous, memory only).
+    pub async fn update_actor_then(
         &self,
-        zpraddr: &IpAddr,
         actor: &Actor,
         policy_service_names: &HashSet<String>,
         counters: &Counters,
+        after: impl FnOnce(bool) + Send + 'static,
     ) -> Result<(), StoreError> {
-        let zpraddr_str = zpraddr.to_string();
-        let base_key = actor_key_for(&zpraddr);
-        let attrs_key = attrs_key_for(&zpraddr);
-        let services_key = actor_services_key_for(&zpraddr);
+        let (actor, names) = (actor.clone(), policy_service_names.clone());
+        self.write(
+            counters,
+            move |plan| plan.update_actor(&actor, &names),
+            after,
+        )
+        .await
+    }
 
-        if !self.db().exists(&base_key).await? {
-            return Err(StoreError::NotFound(format!(
-                "update called on non-existant actor: {zpraddr}"
-            )));
+    /// Rebuild the `host:<NAME>` claim index from persisted actor attributes
+    /// (zipline#53, PR #24 review): run the claim pass over every actor, one
+    /// transaction per actor. Idempotent — re-claiming a held name changes
+    /// nothing — so it serves both callers: startup (backfill for actors
+    /// persisted before the index existed, satisfying the no-migration
+    /// invariant by reconstruction rather than migration) and policy install
+    /// (a new policy service name evicts a matching held hostname, because
+    /// the claim pass treats a policy-name match as a drop). A per-actor
+    /// failure is logged and the pass goes on — one bad record must not abort
+    /// it — and the last such error is returned once the pass is done.
+    pub async fn reconcile_hostname_claims(
+        &self,
+        policy_service_names: &HashSet<String>,
+        counters: &Counters,
+    ) -> Result<(), StoreError> {
+        let mut result = Ok(());
+        for (zpr_addr, _cn) in self.list_actors(None) {
+            let names = policy_service_names.clone();
+            let write = self.write(
+                counters,
+                move |plan| {
+                    plan.reclaim_hostnames(&zpr_addr, &names);
+                    Ok(())
+                },
+                |_| {},
+            );
+            if let Err(e) = write.await {
+                warn!(target: DB, "hostname reconcile: claim pass failed for actor {zpr_addr}: {e}");
+                result = Err(e);
+            }
         }
+        result
+    }
 
-        let ts = gen_timestamp();
+    /// Remove actor from the state database, including all services, then run
+    /// the post-commit step `after`: it runs in the write task once the
+    /// removal is done, committed or not, and is told whether it committed.
+    /// See [ActorReader::write] for the rules it must follow (synchronous,
+    /// memory only).
+    pub async fn rm_actor_by_zpr_addr(
+        &self,
+        zpra: &IpAddr,
+        after: impl FnOnce(bool) + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let zpra = *zpra;
+        self.write(
+            &Counters::default(),
+            move |plan| {
+                plan.remove_actor(&zpra);
+                Ok(())
+            },
+            after,
+        )
+        .await?;
+        debug!(target: DB, "removed actor from DB: addr={zpra}");
+        Ok(())
+    }
+}
 
-        // The actor is not allowed to change roles:
-        if actor.is_node() {
-            if !self.db().sismember(KEY_NODES, &zpraddr_str).await? {
-                return Err(StoreError::InvalidData(format!(
-                    "update fails since node actor not already in node role: {zpraddr}"
+/// The body of one write ([ActorReader::write]), run by its task under
+/// `backing`: plan the write from the image, add the repair of every unsure
+/// key, commit the ops as one transaction, and on success apply the change to
+/// the image. Returns the number of hostname claims the write refused.
+///
+/// ## Errors
+/// The error `plan` returns, or a store error from the commit. On a commit
+/// error every key the commit wrote is remembered as unsure.
+async fn commit<F>(inner: &ActorRepoInner, plan: F) -> Result<usize, StoreError>
+where
+    F: FnOnce(&mut Planner<'_>) -> Result<(), StoreError>,
+{
+    // The image read guard and the unsure lock are std locks, dropped before
+    // the commit's `.await`.
+    let change = {
+        let image = inner.image.read().expect("actor image lock poisoned");
+        let mut planner = Planner::new(&image);
+        plan(&mut planner)?;
+        let mut change = planner.change;
+        let unsure = inner
+            .unsure
+            .lock()
+            .expect("actor unsure keys lock poisoned");
+        change.repair(&unsure, &image);
+        change
+    };
+    let ops = change.ops(&gen_timestamp())?;
+    let committed = match ops.is_empty() {
+        true => Ok(()),
+        false => inner.db.atomic_pipeline(&ops).await,
+    };
+    let mut unsure = inner
+        .unsure
+        .lock()
+        .expect("actor unsure keys lock poisoned");
+    if let Err(e) = committed {
+        // The reply may be lost with the commit applied: remember every key
+        // it wrote, so the next write repairs them.
+        unsure.add(&change);
+        return Err(e.into());
+    }
+    // This commit rewrote every unsure key from memory.
+    *unsure = Keys::default();
+    drop(unsure);
+    let rejected_claims = change.rejected_claims;
+    change.apply(&mut inner.image.write().expect("actor image lock poisoned"));
+    Ok(rejected_claims)
+}
+
+/// What one planned write changes, built by [Planner] from the image and
+/// applied to it only once ValKey has committed [Change::ops].
+#[derive(Default)]
+struct Change {
+    /// The actors the write sets, by address; `None` removes the actor.
+    actors: HashMap<IpAddr, Option<ActorEntry>>,
+    /// The `service:<name>` entries the write sets; `None` deletes the entry.
+    /// A write only ever records a valid owner: it never writes an
+    /// [Owner::Invalid] entry, and never replaces one.
+    services: HashMap<String, Option<IpAddr>>,
+    /// The `host:<name>` entries the write sets, as for `services`.
+    hosts: HashMap<String, Option<IpAddr>>,
+    /// Actors the write adds afresh: their base record is rewritten from
+    /// scratch, with a new `ctime`.
+    fresh: HashSet<IpAddr>,
+    /// The hostname claims the write refused, for
+    /// `CounterType::HostnameClaimRejected`.
+    rejected_claims: usize,
+}
+
+/// The actors and `service:`/`host:` names a commit wrote, by key.
+#[derive(Default)]
+struct Keys {
+    actors: HashSet<IpAddr>,
+    services: HashSet<String>,
+    hosts: HashSet<String>,
+}
+
+impl Keys {
+    /// Add every key `change` writes.
+    fn add(&mut self, change: &Change) {
+        self.actors.extend(change.actors.keys().copied());
+        self.services.extend(change.services.keys().cloned());
+        self.hosts.extend(change.hosts.keys().cloned());
+    }
+}
+
+impl Change {
+    /// Also rewrite every key in `unsure` from `image` (zl-zipline#327): after
+    /// a lost reply ValKey may hold a newer value there, which this write
+    /// overwrites with memory's, so the two converge. A key this change
+    /// already sets is left to it. The repair entries equal the image, so
+    /// applying them changes nothing in memory. An actor record that does not
+    /// decode and an invalid owner entry are never rewritten.
+    fn repair(&mut self, unsure: &Keys, image: &ActorImage) {
+        for addr in &unsure.actors {
+            let entry = image.actors.get(addr);
+            if !self.actors.contains_key(addr) && entry.is_none_or(|e| e.actor.is_some()) {
+                self.actors.insert(*addr, entry.cloned());
+            }
+        }
+        for (names, owners, planned) in [
+            (&unsure.services, &image.service_owner, &mut self.services),
+            (&unsure.hosts, &image.host_owner, &mut self.hosts),
+        ] {
+            for name in names {
+                match owners.get(name) {
+                    _ if planned.contains_key(name) => {}
+                    Some(Owner::Invalid(_)) => {}
+                    Some(Owner::Addr(addr)) => {
+                        planned.insert(name.clone(), Some(*addr));
+                    }
+                    None => {
+                        planned.insert(name.clone(), None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The ValKey ops that make the persisted state match this change. Every
+    /// actor it sets has all its keys rewritten, whatever ValKey held before,
+    /// so a write after a lost reply converges ValKey on memory.
+    fn ops(&self, ts: &str) -> Result<Vec<DbOp>, StoreError> {
+        let mut ops = Vec::new();
+        for (addr, entry) in &self.actors {
+            match entry {
+                None => actor_removal_ops(addr, &mut ops),
+                Some(entry) => {
+                    actor_write_ops(addr, entry, self.fresh.contains(addr), ts, &mut ops)?
+                }
+            }
+        }
+        for (owners, key_for) in [
+            (&self.services, service_key_for as fn(&str) -> String),
+            (&self.hosts, host_key_for),
+        ] {
+            for (name, owner) in owners {
+                ops.push(match owner {
+                    None => DbOp::Del(key_for(name)),
+                    Some(addr) => DbOp::HSet {
+                        hash_key: key_for(name),
+                        field: "zpr_addr".into(),
+                        value: addr.to_string(),
+                    },
+                });
+            }
+        }
+        Ok(ops)
+    }
+
+    /// Apply this change to the image, after ValKey has committed it.
+    fn apply(self, image: &mut ActorImage) {
+        for (addr, entry) in self.actors {
+            match entry {
+                Some(entry) => image.actors.insert(addr, entry),
+                None => image.actors.remove(&addr),
+            };
+        }
+        for (owners, changes) in [
+            (&mut image.service_owner, self.services),
+            (&mut image.host_owner, self.hosts),
+        ] {
+            for (name, owner) in changes {
+                match owner {
+                    Some(addr) => owners.insert(name, Owner::Addr(addr)),
+                    None => owners.remove(&name),
+                };
+            }
+        }
+    }
+}
+
+/// The ops that delete every key of the actor at `addr` and take it out of
+/// both role sets.
+fn actor_removal_ops(addr: &IpAddr, ops: &mut Vec<DbOp>) {
+    for key in [
+        actor_key_for(addr),
+        attrs_key_for(addr),
+        actor_services_key_for(addr),
+        actor_hostnames_key_for(addr),
+    ] {
+        ops.push(DbOp::Del(key));
+    }
+    for set_key in [KEY_NODES, KEY_ADAPTERS] {
+        ops.push(DbOp::SRem {
+            set_key: set_key.into(),
+            member: addr.to_string(),
+        });
+    }
+}
+
+/// The ops that write every key of the actor at `addr` from `entry`:
+///
+/// ```text
+/// actor:<ZADDR>           |- identity_keys -> JSON(<IdentityKeysVec>)
+///                         |- ctime -> string (set once, unless `fresh`)
+///                         |- utime -> string
+///                         |- hostname_conflicts -> JSON([<name>])
+/// actor:<ZADDR>:attrs     |- <key> -> JSON(<Attribute>)
+/// actor:<ZADDR>:services  -> SET[ <service_name> ]
+/// actor:<ZADDR>:hostnames -> SET[ <hostname> ]
+/// nodes | adapters        -> SET[ <zpr_address_string> ]
+/// ```
+///
+/// The attrs and sets are deleted first, so a name or attribute the actor no
+/// longer carries does not linger. A `fresh` actor (an add) has its base
+/// record deleted too and gets a new `ctime`.
+///
+/// ## Errors
+/// `StoreError::InvalidData` if `entry` has no decoded actor (a plan never
+/// rewrites a record it could not decode), or a serialization error.
+fn actor_write_ops(
+    addr: &IpAddr,
+    entry: &ActorEntry,
+    fresh: bool,
+    ts: &str,
+    ops: &mut Vec<DbOp>,
+) -> Result<(), StoreError> {
+    let actor = entry.actor.as_ref().ok_or_else(|| {
+        StoreError::InvalidData(format!("refusing to rewrite an undecodable actor: {addr}"))
+    })?;
+    let (attrs, identity_keys) = encode_actor(actor)?;
+    let base_key = actor_key_for(addr);
+    let attrs_key = attrs_key_for(addr);
+    let services_key = actor_services_key_for(addr);
+    let hostnames_key = actor_hostnames_key_for(addr);
+
+    if fresh {
+        ops.push(DbOp::Del(base_key.clone()));
+    }
+    for key in [&attrs_key, &services_key, &hostnames_key] {
+        ops.push(DbOp::Del(key.clone()));
+    }
+    // The create time is kept across updates.
+    let (hash_key, field, value) = (base_key.clone(), "ctime".to_string(), ts.to_string());
+    ops.push(if fresh {
+        DbOp::HSet {
+            hash_key,
+            field,
+            value,
+        }
+    } else {
+        DbOp::HSetNx {
+            hash_key,
+            field,
+            value,
+        }
+    });
+    ops.push(DbOp::HSetMultiple {
+        hash_key: base_key,
+        field_values: vec![
+            ("identity_keys".into(), identity_keys),
+            ("utime".into(), ts.to_string()),
+            (
+                "hostname_conflicts".into(),
+                serde_json::to_string(&entry.hostname_conflicts)?,
+            ),
+        ],
+    });
+    if !attrs.is_empty() {
+        ops.push(DbOp::HSetMultiple {
+            hash_key: attrs_key,
+            field_values: attrs.into_iter().collect(),
+        });
+    }
+    for (set_key, members) in [
+        (&services_key, &entry.services),
+        (&hostnames_key, &entry.hostnames),
+    ] {
+        for member in members {
+            ops.push(DbOp::SAdd {
+                set_key: set_key.clone(),
+                member: member.clone(),
+            });
+        }
+    }
+    for set_key in [KEY_NODES, KEY_ADAPTERS] {
+        ops.push(DbOp::SRem {
+            set_key: set_key.into(),
+            member: addr.to_string(),
+        });
+    }
+    if let Some(role) = entry.role {
+        ops.push(DbOp::SAdd {
+            set_key: match role {
+                Role::Node => KEY_NODES,
+                Role::Adapter => KEY_ADAPTERS,
+            }
+            .into(),
+            member: addr.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Plans one write (zl-zipline#327): reads the image as it stands plus the
+/// changes planned so far, and records the write's changes in a [Change].
+/// Pure: it does no I/O, so the decisions below cannot race, as they ran
+/// under `backing` against the authoritative image. They are the decisions
+/// the store used to make from ValKey reads: the address claim, the role
+/// check, service ownership and promotion (zipline#31/#51) and hostname
+/// claims (zipline#53).
+struct Planner<'img> {
+    image: &'img ActorImage,
+    change: Change,
+}
+
+impl<'img> Planner<'img> {
+    /// A planner over `image` with nothing planned yet.
+    fn new(image: &'img ActorImage) -> Self {
+        Planner {
+            image,
+            change: Change::default(),
+        }
+    }
+
+    /// The actor at `addr` as this write leaves it so far.
+    fn actor(&self, addr: &IpAddr) -> Option<&ActorEntry> {
+        match self.change.actors.get(addr) {
+            Some(planned) => planned.as_ref(),
+            None => self.image.actors.get(addr),
+        }
+    }
+
+    /// The owner of the `service:<name>` entry as this write leaves it so far.
+    fn service_owner(&self, name: &str) -> Option<Owner> {
+        match self.change.services.get(name) {
+            Some(planned) => planned.map(Owner::Addr),
+            None => self.image.service_owner.get(name).cloned(),
+        }
+    }
+
+    /// The holder of the `host:<name>` entry as this write leaves it so far.
+    fn host_owner(&self, name: &str) -> Option<Owner> {
+        match self.change.hosts.get(name) {
+            Some(planned) => planned.map(Owner::Addr),
+            None => self.image.host_owner.get(name).cloned(),
+        }
+    }
+
+    /// Plan an add of `actor` (see [ActorRepo::add_actor]). With `replace`, an
+    /// existing record at the address is removed first; without it, an
+    /// existing record refuses the add with `AddressOccupied` and is left
+    /// alone. Services are claimed last-add-wins, except over an invalid
+    /// entry; hostnames are claimed by [Self::claim_hostnames].
+    fn add_actor(
+        &mut self,
+        actor: &Actor,
+        policy_service_names: &HashSet<String>,
+        replace: bool,
+    ) -> Result<(), StoreError> {
+        let addr = *actor.get_zpr_addr().ok_or_else(|| {
+            StoreError::MissingRequired("attempt to add actor with no ZPR address".into())
+        })?;
+        if self.actor(&addr).is_some() {
+            if !replace {
+                return Err(StoreError::AddressOccupied(format!(
+                    "zpr address already held by a live actor: {addr}"
                 )));
             }
-        } else {
-            if !self.db().sismember(KEY_ADAPTERS, &zpraddr_str).await? {
-                return Err(StoreError::InvalidData(format!(
-                    "update fails since adapter actor not already in adapter role: {zpraddr}"
-                )));
-            }
+            self.remove_actor(&addr);
         }
 
-        //
-        // actor:<ZADDR>:attrs
-        //                |- <key> -> JSON(<Attribute>)
-        //
-        // Write the attributes. We write out the attributes in JSON.
-        // There may be a bunch of attributes so we take the time to set up a pipeline.
-        // The hash is dropped first so removed attributes do not linger; the pipeline is
-        // atomic, so no reader sees the actor without its attributes.
-        let mut ops = vec![DbOp::Del(attrs_key.clone())];
-        ops.extend(actor.attrs_iter().map(|attr| DbOp::HSet {
-            hash_key: attrs_key.clone(),
-            field: attr.get_key().to_string(),
-            value: serde_json::to_string(attr).unwrap_or_default(),
-        }));
-        self.db().atomic_pipeline(&ops).await?;
-
-        //
-        // actor:<ZADDR>
-        //         |- identity_keys -> JSON(<IdentityKeysVec>)
-        //         |- ctime -> string
-        //         |- utime -> string
-        //
-
-        // Get the identity keys as a vec, write as JSON array
-        let identity_keys = actor
-            .identity_keys_iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        self.db()
-            .hset(
-                &base_key,
-                "identity_keys",
-                &serde_json::to_string(&identity_keys)?,
-            )
-            .await?;
-        self.db().hset_nx(&base_key, "ctime", &ts).await?; // set create time only if not already there.
-        self.db().hset(&base_key, "utime", &ts).await?; // always set update time
-
-        //
-        // service:<NAME>
-        //           |- zpr_addr -> string
-        //
-        // actor:<ZADDR>:services -> SET[ <service_name> ]
-        //
-
-        // Release entries the actor stopped advertising and still owns; entries
-        // re-claimed by another actor are left alone (zipline#51 -- an
-        // unconditional delete here destroyed the other actor's live entry on
-        // re-auth/refresh). Only DROPPED names are released: releasing a name
-        // the actor still advertises would promote a co-claimant away from a
-        // perfectly live owner on every timed refresh. Owned entries the actor
-        // keeps advertising are re-asserted by the loop below.
-        let existing_services: HashSet<String> = self.db().smembers(&services_key).await?;
-        let current_services: HashSet<String> = actor.services_iter().map(str::to_string).collect();
-        let dropped_services: Vec<&String> = existing_services
-            .iter()
-            .filter(|name| !current_services.contains(*name))
-            .collect();
-        self.release_owned_service_entries(&zpraddr_str, dropped_services)
-            .await?;
-        self.db().del(&services_key).await?;
-
-        // Add services back based on what actor actually still has. A refresh
-        // must not steal a `service:<name>` entry another actor holds
-        // (zipline#51): the last-add-wins claim happens at connect
-        // (`try_add_actor`), not on every timed refresh. The name still goes
-        // into this actor's set, so a later refresh re-claims the entry once
-        // the current holder departs.
-        for service_name in actor.services_iter() {
-            debug!(target: DB, "adding service for actor: addr={zpraddr} service={service_name}");
-            let svc_key_str = service_key_for(&service_name);
-            let current_owner: Option<String> = self.db().hget(&svc_key_str, "zpr_addr").await?;
-            match current_owner {
-                Some(owner) if owner != zpraddr_str => {
-                    debug!(target: DB, "service entry held by another actor, not overwriting: service={service_name} holder={owner}");
-                }
-                _ => {
-                    self.db()
-                        .hset(&svc_key_str, "zpr_addr", &zpraddr_str)
-                        .await?;
-                }
+        // Each service name has one entry, and the latest connect takes it.
+        // The actor's own set records every name it advertises, so a release
+        // can promote it later (zipline#51).
+        let services: HashSet<String> = actor.services_iter().map(str::to_string).collect();
+        for name in &services {
+            debug!(target: DB, "adding service for actor: addr={addr} service={name}");
+            if let Some(Owner::Invalid(why)) = self.service_owner(name) {
+                warn!(target: DB, "service entry is malformed, not claiming it: service={name} actor={addr}: {why}");
+                continue;
             }
-            self.db().sadd(&services_key, &service_name).await?;
+            self.change.services.insert(name.clone(), Some(addr));
         }
-
-        // Reconcile and claim `device.hostname` values (zipline#53).
-        self.claim_hostnames_for_actor(actor, policy_service_names, counters)
-            .await?;
-
-        debug!(target: DB, "update actor in DB: addr={zpraddr} cn={:?} node?={}", actor.get_cn(), actor.is_node());
+        let (hostnames, conflicts) =
+            self.claim_hostnames(&addr, actor, policy_service_names, &HashSet::new());
+        let entry = entry_for(&addr, actor, services, hostnames, conflicts)?;
+        self.change.actors.insert(addr, Some(entry));
+        self.change.fresh.insert(addr);
+        debug!(target: DB, "add actor: addr={addr} cn={:?} node?={}", actor.get_cn(), actor.is_node());
         Ok(())
     }
 
-    /// Claim the actor's `device.hostname` values into the `host:<NAME>` index
-    /// (zipline#53). Shared by both write paths (`try_add_actor` and
-    /// `update_actor`) so claim semantics cannot drift apart. Per value:
-    /// first claim wins (atomic via [DbConnection::hset_nx]), a re-claim of a
-    /// name the actor already holds is idempotent, invalid values are rejected
-    /// and logged (never transformed), and a value equal to a policy service
-    /// name is rejected. Names the actor stopped claiming are released
-    /// owner-checked. Rejections are counted and the losing names are rewritten
-    /// into the actor's `hostname_conflicts` field (display data for #54,
-    /// never an input to a decision).
-    async fn claim_hostnames_for_actor(
-        &self,
+    /// Plan an update of the stored actor to `actor` (see
+    /// [ActorRepo::update_actor]).
+    fn update_actor(
+        &mut self,
         actor: &Actor,
         policy_service_names: &HashSet<String>,
-        counters: &Counters,
     ) -> Result<(), StoreError> {
-        let Some(zpraddr) = actor.get_zpr_addr() else {
-            // Both callers require an address before reaching this point.
-            return Ok(());
-        };
-        let zpraddr_str = zpraddr.to_string();
-        let hostnames_key = actor_hostnames_key_for(zpraddr);
-        let base_key = actor_key_for(zpraddr);
+        let addr = *actor.get_zpr_addr().ok_or_else(|| {
+            StoreError::MissingRequired("attempt to update actor with no ZPR address".into())
+        })?;
+        let stored = self.actor(&addr).cloned().ok_or_else(|| {
+            StoreError::NotFound(format!("update called on non-existant actor: {addr}"))
+        })?;
+        if stored.actor.is_none() {
+            return Err(StoreError::InvalidData(format!(
+                "update refused, the stored actor record does not decode: {addr}"
+            )));
+        }
+        // The actor is not allowed to change roles.
+        if stored.role != Some(role_of(actor)) {
+            return Err(StoreError::InvalidData(format!(
+                "update fails since actor not already in role {:?}: {addr}",
+                role_of(actor)
+            )));
+        }
 
-        // The names this actor may claim: validated values of the attribute,
-        // minus policy service names ("policy services win"). Invalid values
-        // are rejected and logged, never transformed.
+        // Release entries the actor stopped advertising and still owns;
+        // entries re-claimed by another actor are left alone (zipline#51 -- an
+        // unconditional delete here destroyed the other actor's live entry on
+        // re-auth/refresh). Only DROPPED names are released: releasing a name
+        // the actor still advertises would promote a co-claimant away from a
+        // perfectly live owner on every timed refresh.
+        let services: HashSet<String> = actor.services_iter().map(str::to_string).collect();
+        for name in stored.services.difference(&services) {
+            self.release_service(&addr, name);
+        }
+        // A refresh must not steal a `service:<name>` entry another actor
+        // holds (zipline#51): the last-add-wins claim happens at connect, not
+        // on every timed refresh. The name still goes into this actor's set,
+        // so a later release can promote it.
+        for name in &services {
+            match self.service_owner(name) {
+                Some(Owner::Addr(holder)) if holder != addr => {
+                    debug!(target: DB, "service entry held by another actor, not overwriting: service={name} holder={holder}");
+                }
+                Some(Owner::Invalid(why)) => {
+                    warn!(target: DB, "service entry is malformed, not claiming it: service={name} actor={addr}: {why}");
+                }
+                _ => {
+                    self.change.services.insert(name.clone(), Some(addr));
+                }
+            }
+        }
+        let (hostnames, conflicts) =
+            self.claim_hostnames(&addr, actor, policy_service_names, &stored.hostnames);
+        let entry = entry_for(&addr, actor, services, hostnames, conflicts)?;
+        self.change.actors.insert(addr, Some(entry));
+        debug!(target: DB, "update actor: addr={addr} cn={:?} node?={}", actor.get_cn(), actor.is_node());
+        Ok(())
+    }
+
+    /// Plan a re-run of the hostname claim pass for the stored actor at
+    /// `addr` (see [ActorRepo::reconcile_hostname_claims]). An actor that is
+    /// gone, or whose record does not decode, is skipped.
+    fn reclaim_hostnames(&mut self, addr: &IpAddr, policy_service_names: &HashSet<String>) {
+        let Some(stored) = self.actor(addr).cloned() else {
+            return;
+        };
+        let Some(actor) = &stored.actor else {
+            warn!(target: DB, "hostname reconcile: actor record does not decode, skipping: {addr}");
+            return;
+        };
+        let (hostnames, hostname_conflicts) =
+            self.claim_hostnames(addr, actor, policy_service_names, &stored.hostnames);
+        self.change.actors.insert(
+            *addr,
+            Some(ActorEntry {
+                hostnames,
+                hostname_conflicts,
+                ..stored
+            }),
+        );
+    }
+
+    /// Plan the removal of the actor at `addr`: release the names it holds,
+    /// owner-checked, then delete its keys. The keys are deleted even when
+    /// the image has no actor there, so a removal after a lost reply clears
+    /// whatever ValKey holds.
+    fn remove_actor(&mut self, addr: &IpAddr) {
+        let stored = self.actor(addr).cloned();
+        self.change.actors.insert(*addr, None);
+        let Some(stored) = stored else {
+            return;
+        };
+        for name in &stored.services {
+            self.release_service(addr, name);
+        }
+        // host:<NAME> entries follow the actor record (zipline#53).
+        for name in &stored.hostnames {
+            self.release_host(addr, name);
+        }
+    }
+
+    /// Release the `service:<name>` entry if and only if the actor at `addr`
+    /// owns it (zipline#31: a non-owner's departure must never destroy the
+    /// owner's entry). An owned entry passes to a surviving claimant when one
+    /// exists (zipline#51 review: deleting it outright would orphan the name
+    /// until a survivor's next timed refresh) and is deleted otherwise.
+    fn release_service(&mut self, addr: &IpAddr, name: &str) {
+        if self.service_owner(name) != Some(Owner::Addr(*addr)) {
+            return;
+        }
+        let successor = self.surviving_claimant(name, addr);
+        if let Some(successor) = successor {
+            debug!(target: DB, "promoting surviving claimant for service: service={name} new_owner={successor}");
+        }
+        self.change.services.insert(name.to_string(), successor);
+    }
+
+    /// Release the `host:<name>` entry if and only if the actor at `addr`
+    /// holds it, the owner check of [Self::release_service]. Unlike a service
+    /// there is deliberately NO promotion: a hostname lost to
+    /// first-claim-wins is only re-claimed by the loser's next attribute
+    /// refresh (zipline#53 — no re-claim on release).
+    fn release_host(&mut self, addr: &IpAddr, name: &str) {
+        if self.host_owner(name) == Some(Owner::Addr(*addr)) {
+            self.change.hosts.insert(name.to_string(), None);
+        }
+    }
+
+    /// Another actor, not `excluded`, that still lists `service_name` among
+    /// its services. Candidates are ordered by address string, so the
+    /// promotion is deterministic.
+    fn surviving_claimant(&self, service_name: &str, excluded: &IpAddr) -> Option<IpAddr> {
+        let addrs: HashSet<&IpAddr> = self
+            .image
+            .actors
+            .keys()
+            .chain(self.change.actors.keys())
+            .collect();
+        addrs
+            .into_iter()
+            .filter(|addr| *addr != excluded)
+            .filter(|addr| {
+                self.actor(addr)
+                    .is_some_and(|entry| entry.services.contains(service_name))
+            })
+            .min_by_key(|addr| addr.to_string())
+            .copied()
+    }
+
+    /// Plan the claim of `actor`'s `device.hostname` values into the
+    /// `host:<NAME>` index (zipline#53) and return the names it holds after
+    /// the write and its `hostname_conflicts` display field (#54). `held` is
+    /// what it held before. Per value: invalid values are rejected and logged,
+    /// never transformed; a value equal to a policy service name is rejected
+    /// ("policy services win"); otherwise the first claim wins, and a re-claim
+    /// of a name the actor already holds is idempotent. A name with a
+    /// malformed entry is held by no actor and is refused. Names in `held`
+    /// the actor stopped claiming are released, owner-checked. Each refused
+    /// claim is counted in `rejected_claims` and listed as a conflict.
+    fn claim_hostnames(
+        &mut self,
+        addr: &IpAddr,
+        actor: &Actor,
+        policy_service_names: &HashSet<String>,
+        held: &HashSet<String>,
+    ) -> (HashSet<String>, Vec<String>) {
         let mut desired: Vec<&str> = Vec::new();
         let mut conflicts: Vec<String> = Vec::new();
         if let Some(attr) = actor.get_attribute(ATTR_DEVICE_HOSTNAME) {
             for value in attr.get_value() {
                 if !is_valid_hostname_label(value) {
-                    error!(target: DB, "invalid {ATTR_DEVICE_HOSTNAME} value rejected (not a lowercase DNS label): actor={zpraddr} value={value:?}");
+                    error!(target: DB, "invalid {ATTR_DEVICE_HOSTNAME} value rejected (not a lowercase DNS label): actor={addr} value={value:?}");
                     continue;
                 }
                 if policy_service_names.contains(value.as_str()) {
-                    error!(target: DB, "{ATTR_DEVICE_HOSTNAME} claim rejected, name is a policy service: actor={zpraddr} name={value}");
-                    counters.incr(CounterType::HostnameClaimRejected);
+                    error!(target: DB, "{ATTR_DEVICE_HOSTNAME} claim rejected, name is a policy service: actor={addr} name={value}");
+                    self.change.rejected_claims += 1;
                     conflicts.push(value.clone());
                     continue;
                 }
@@ -977,245 +1209,95 @@ impl ActorRepo {
             }
         }
 
-        // Release names the actor stopped claiming — owner-checked, so a name
-        // lost to another actor is left alone. The set is rebuilt below from
-        // the claims that actually hold.
-        let existing: HashSet<String> = self.db().smembers(&hostnames_key).await?;
-        let dropped: Vec<&String> = existing
-            .iter()
-            .filter(|name| !desired.iter().any(|d| *d == name.as_str()))
-            .collect();
-        self.release_owned_host_entries(&zpraddr_str, dropped)
-            .await?;
-        self.db().del(&hostnames_key).await?;
+        for name in held {
+            if !desired.contains(&name.as_str()) {
+                self.release_host(addr, name);
+            }
+        }
 
         // Claim each value independently: losing one never costs the others.
+        let mut hostnames = HashSet::new();
         for name in desired {
-            let host_key = host_key_for(name);
-            let claimed = self
-                .db()
-                .hset_nx(&host_key, "zpr_addr", &zpraddr_str)
-                .await?;
-            if claimed {
-                debug!(target: DB, "claimed hostname for actor: addr={zpraddr} name={name}");
-                self.db().sadd(&hostnames_key, name).await?;
-                continue;
-            }
-            // Not set by this call: the claim test is "unset, or already mine".
-            let owner: Option<String> = self.db().hget(&host_key, "zpr_addr").await?;
-            if owner.as_deref() == Some(zpraddr_str.as_str()) {
-                self.db().sadd(&hostnames_key, name).await?;
-            } else {
-                error!(target: DB, "{ATTR_DEVICE_HOSTNAME} claim rejected, name held by another actor: actor={zpraddr} name={name} holder={owner:?}");
-                counters.incr(CounterType::HostnameClaimRejected);
-                conflicts.push(name.to_string());
-            }
-        }
-
-        // Display data for #54: rewritten on every claim attempt, never an
-        // input to a decision.
-        self.db()
-            .hset(
-                &base_key,
-                "hostname_conflicts",
-                &serde_json::to_string(&conflicts)?,
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Rebuild the `host:<NAME>` claim index from persisted actor attributes
-    /// (zipline#53, PR #24 review): run the claim pass over every persisted
-    /// actor. Idempotent — re-claiming a held name is a no-op — so it serves
-    /// both callers: startup (backfill for actors persisted before the index
-    /// existed, satisfying the no-migration invariant by reconstruction
-    /// rather than migration) and policy install (a new policy service name
-    /// evicts a matching held hostname, because [Self::claim_hostnames_for_actor]
-    /// treats a policy-name match as a drop). A per-actor failure is logged
-    /// and skipped — one bad record must not abort the whole pass. A failed
-    /// reload of the image afterwards is returned (see [Self::resync]).
-    pub async fn reconcile_hostname_claims(
-        &self,
-        policy_service_names: &HashSet<String>,
-        counters: &Counters,
-    ) -> Result<(), StoreError> {
-        let _backing = self.reader.inner.backing.lock().await;
-        let mut touched = Touched::default();
-        for (zpr_addr, _cn) in self.list_actors(None) {
-            let actor = match self.get_actor_by_zpr_addr(&zpr_addr) {
-                Ok(actor) => actor,
-                Err(e) => {
-                    warn!(target: DB, "hostname reconcile: failed to load actor {zpr_addr}, skipping: {e}");
-                    continue;
+            match self.host_owner(name) {
+                None => {
+                    debug!(target: DB, "claimed hostname for actor: addr={addr} name={name}");
+                    self.change.hosts.insert(name.to_string(), Some(*addr));
+                    hostnames.insert(name.to_string());
                 }
-            };
-            touched.add_held(&self.image(), &zpr_addr);
-            // Memory may lag ValKey after a failed reload (see [Self::resync]):
-            // an actor whose removal reached ValKey can still be in the image.
-            // Claiming for it would recreate its deleted base record, so it is
-            // only reloaded, by the resync below.
-            match self.db().exists(&actor_key_for(&zpr_addr)).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    warn!(target: DB, "hostname reconcile: actor {zpr_addr} is gone from the store, reloading it");
-                    continue;
+                Some(Owner::Addr(holder)) if holder == *addr => {
+                    hostnames.insert(name.to_string());
                 }
-                Err(e) => {
-                    warn!(target: DB, "hostname reconcile: failed to check actor {zpr_addr}, skipping: {e}");
-                    continue;
+                Some(holder) => {
+                    error!(target: DB, "{ATTR_DEVICE_HOSTNAME} claim rejected, name held by another actor or malformed: actor={addr} name={name} holder={holder:?}");
+                    self.change.rejected_claims += 1;
+                    conflicts.push(name.to_string());
                 }
             }
-            if let Err(e) = self
-                .add_touched(&mut touched, &zpr_addr, Some(&actor))
-                .await
-            {
-                warn!(target: DB, "hostname reconcile: failed to read actor {zpr_addr}'s names, skipping: {e}");
-                continue;
-            }
-            if let Err(e) = self
-                .claim_hostnames_for_actor(&actor, policy_service_names, counters)
-                .await
-            {
-                warn!(target: DB, "hostname reconcile: claim pass failed for actor {zpr_addr}, skipping: {e}");
-            }
         }
-        self.resync(touched).await
+        (hostnames, conflicts)
     }
+}
 
-    /// Add an actor record which must only be called after initial authentication (there
-    /// will likely be changes to an actor later from trusted services or re-authentication,
-    /// but the updates should use a different function.)
-    async fn try_add_actor(
-        &self,
-        actor: &Actor,
-        policy_service_names: &HashSet<String>,
-        counters: &Counters,
-        replace: bool,
-    ) -> Result<(), StoreError> {
-        let zpraddr = match actor.get_zpr_addr() {
-            Some(addr) => addr.clone(),
-            None => {
-                return Err(StoreError::MissingRequired(
-                    "attempt to add actor with no ZPR address".into(),
-                ));
-            }
-        };
-
-        let zpraddr_str = zpraddr.to_string();
-        let base_key = actor_key_for(&zpraddr);
-        let attrs_key = attrs_key_for(&zpraddr);
-        let services_key = actor_services_key_for(&zpraddr);
-
-        let ts = gen_timestamp();
-
-        if replace {
-            // The caller proved its right to this address upstream; clear any
-            // existing record before writing, as add_actor always did.
-            self.clean_up(&zpraddr).await?;
-        } else {
-            // Atomically claim the address (PR #33 review, P2): HSETNX on the
-            // base record's ctime succeeds for exactly one writer. A `false`
-            // here means a live actor already holds the address — a lost race
-            // or an occupied-address claim that slipped past the authorize-time
-            // holder lookup — and the holder must not be evicted.
-            if !self.db().hset_nx(&base_key, "ctime", &ts).await? {
-                return Err(StoreError::AddressOccupied(format!(
-                    "zpr address already held by a live actor: {zpraddr}"
-                )));
-            }
-        }
-
-        //
-        // actor:<ZADDR>:attrs
-        //                |- <key> -> JSON(<Attribute>)
-        //
-        // Write the attributes. We write out the attributes in JSON.
-        for attr in actor.attrs_iter() {
-            self.db()
-                .hset(&attrs_key, attr.get_key(), &serde_json::to_string(&attr)?)
-                .await?;
-        }
-
-        //
-        // actor:<ZADDR>
-        //         |- identity_keys -> JSON(<IdentityKeysVec>)
-        //         |- ctime -> string
-        //         |- utime -> string
-        //
-
-        // Get the identity keys as a vec, write as JSON array
-        let identity_keys = actor
-            .identity_keys_iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        self.db()
-            .hset(
-                &base_key,
-                "identity_keys",
-                &serde_json::to_string(&identity_keys)?,
-            )
-            .await?;
-        self.db().hset_nx(&base_key, "ctime", &ts).await?; // set create time only if not already there.
-        self.db().hset(&base_key, "utime", &ts).await?; // always set update time
-
-        //
-        // service:<NAME>
-        //           |- zpr_addr -> string
-        //
-        // actor:<ZADDR>:services -> SET[ <service_name> ]
-        //
-
-        // This means that each service can have just one entry here which we may want
-        // to reasses later -- for example a service may be provided by multiple actors.
-        for service_name in actor.services_iter() {
-            debug!(target: DB, "adding service for actor: addr={zpraddr} service={service_name}");
-            let svc_key_str = service_key_for(&service_name);
-            self.db()
-                .hset(&svc_key_str, "zpr_addr", &zpraddr.to_string())
-                .await?;
-            self.db().sadd(&services_key, &service_name).await?;
-        }
-
-        // Claim `device.hostname` values into the host:<NAME> index (zipline#53).
-        self.claim_hostnames_for_actor(actor, policy_service_names, counters)
-            .await?;
-
-        //
-        // One of:
-        //    nodes    -> SET [ <zpr_address_string> ]
-        //    adapters -> SET [ <zpr_address_string> ]
-        //
-        if actor.is_node() {
-            self.db().sadd(KEY_NODES, &zpraddr_str).await?;
-        } else {
-            self.db().sadd(KEY_ADAPTERS, &zpraddr_str).await?;
-        }
-
-        debug!(target: DB, "added actor to DB: addr={zpraddr} cn={:?} node?={}", actor.get_cn(), actor.is_node());
-        Ok(())
+/// The role an actor is stored in.
+fn role_of(actor: &Actor) -> Role {
+    if actor.is_node() {
+        Role::Node
+    } else {
+        Role::Adapter
     }
+}
 
-    /// Remove actor from the state database, including all services.
-    pub async fn rm_actor_by_zpr_addr(&self, zpra: &IpAddr) -> Result<(), StoreError> {
-        let _backing = self.reader.inner.backing.lock().await;
-        let mut touched = Touched::default();
-        self.add_touched(&mut touched, zpra, None).await?;
-        let result = self.clean_up(zpra).await;
-        result.and(self.resync(touched).await)?;
-        debug!(target: DB, "removed actor from DB: addr={zpra}");
-        Ok(())
+/// The image entry for `actor` at `addr` as a fresh load would read it back:
+/// the actor is encoded as it is written and decoded again.
+fn entry_for(
+    addr: &IpAddr,
+    actor: &Actor,
+    services: HashSet<String>,
+    hostnames: HashSet<String>,
+    hostname_conflicts: Vec<String>,
+) -> Result<ActorEntry, StoreError> {
+    let (attrs, identity_keys) = encode_actor(actor)?;
+    Ok(ActorEntry {
+        actor: Some(decode_actor(&attrs, Some(&identity_keys))?),
+        cn: cn_label(addr, attrs.get(key::CN)),
+        role: Some(role_of(actor)),
+        services,
+        hostnames,
+        hostname_conflicts,
+    })
+}
+
+/// Encode an actor as it is persisted: its attrs hash (attribute key -> JSON
+/// `Attribute`) and its base record's `identity_keys` field (a JSON array of
+/// attribute keys). The inverse of [decode_actor].
+fn encode_actor(actor: &Actor) -> Result<(HashMap<String, String>, String), StoreError> {
+    let mut attrs = HashMap::new();
+    for attr in actor.attrs_iter() {
+        attrs.insert(attr.get_key().to_string(), serde_json::to_string(attr)?);
     }
+    let identity_keys = actor
+        .identity_keys_iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    Ok((attrs, serde_json::to_string(&identity_keys)?))
 }
 
 /// Build the image from ValKey in one pass: every actor with an `actor:<ZADDR>`
 /// base record, then every `service:` and `host:` entry. A malformed record
 /// never aborts the load and is never dropped silently: it is logged and loaded
 /// as invalid (an actor with no decoded actor, an [Owner::Invalid] entry), so
-/// it reads as a store error. Only a transport error or a failed SCAN fails the
-/// load. A key whose name itself does not decode cannot be indexed, and is
+/// it reads as a store error. Only a transport error, a failed SCAN or a role
+/// set of the wrong type fails the load. A key whose name itself does not decode cannot be indexed, and is
 /// logged and skipped.
 async fn load_image(db: &Arc<dyn DbConnection>) -> Result<ActorImage, StoreError> {
     let mut image = ActorImage::default();
+
+    // The role sets are shared, not one actor's keys, and every write rewrites
+    // both: one of the wrong type would fail a command inside a MULTI/EXEC
+    // whose other commands still apply. So it fails the load.
+    for role_set in [KEY_NODES, KEY_ADAPTERS] {
+        db.smembers(role_set).await?;
+    }
 
     for key in db.scan_match_all(format!("{KEY_ACTOR}:*")).await? {
         // Only the base records: `actor:<ZADDR>` with no further `:<suffix>`
@@ -1530,9 +1612,7 @@ mod test {
             "the later writer must fail, not evict the live holder, got {result:?}"
         );
 
-        // The failed add must not have destroyed the holder's record either
-        // (the add_actor error path cleans up after itself, and that cleanup
-        // must not fire for an occupied address).
+        // The failed add must not have destroyed the holder's record either.
         let still = repo
             .get_actor_by_zpr_addr(&addr)
             .expect("the first actor's record must survive the failed add");
@@ -1600,7 +1680,7 @@ mod test {
         repo.add_actor(&actor, &Default::default(), &Default::default())
             .await
             .unwrap();
-        repo.rm_actor_by_zpr_addr(&zpr_addr).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&zpr_addr, |_| {}).await.unwrap();
 
         let base_key = actor_key_for(&zpr_addr);
         let attrs_key = attrs_key_for(&zpr_addr);
@@ -1846,6 +1926,23 @@ mod test {
         );
     }
 
+    /// A role set (`nodes`, `adapters`) of the wrong type fails the load,
+    /// even when no actor's role lookup reaches it: every write rewrites both
+    /// sets, and a MULTI/EXEC applies the rest of its commands around one that
+    /// fails, so such a write would report an error after it had committed
+    /// (codex review, zl-zipline#327).
+    #[tokio::test]
+    async fn test_malformed_role_set_fails_the_load() {
+        for role_set in [KEY_NODES, KEY_ADAPTERS] {
+            let db = Arc::new(FakeDb::new());
+            db.set(role_set, "not a set").await.unwrap();
+            assert!(
+                ActorRepo::new(db).await.is_err(),
+                "{role_set} of the wrong type"
+            );
+        }
+    }
+
     /// A transport error while loading fails the load (zl-zipline#347): an
     /// image that silently missed records would read them as absent.
     #[tokio::test]
@@ -1989,262 +2086,477 @@ mod test {
         assert_eq!(loaded.list_actors(Some(Role::Adapter)).len(), 2);
     }
 
-    /// Interim write sync (zl-zipline#347): a write that fails part-way leaves
-    /// the image equal to what ValKey holds, here after `update_actor` fails on
-    /// the write that follows its attribute rewrite. The attributes it already
-    /// rewrote are in the image; nothing it did not reach is.
-    #[tokio::test]
-    async fn test_failed_update_leaves_image_equal_to_store() {
-        let db = Arc::new(FakeDb::new());
-        let repo = ActorRepo::new(db.clone()).await.unwrap();
-        let mut actor = make_actor_with_hostnames("fd5a:5052::f4", "upd", &["h1"]);
-        let addr: IpAddr = "fd5a:5052::f4".parse().unwrap();
-        repo.add_actor(&actor, &no_services(), &Default::default())
-            .await
-            .unwrap();
-
-        actor
-            .add_attribute(Attribute::builder("user.dept").value("sales"))
-            .unwrap();
-        db.set_hset_fault(FaultMode::Reject);
-        let result = repo
-            .update_actor(&actor, &no_services(), &Default::default())
-            .await;
-        db.set_hset_fault(FaultMode::None);
-
-        assert!(result.is_err(), "the injected fault must fail the update");
-        assert_eq!(
-            repo.snapshot(),
-            ActorRepo::new(db).await.unwrap().snapshot()
-        );
-        assert_eq!(
-            repo.get_actor_attrs(&addr, &["user.dept"]).unwrap().len(),
-            1,
-            "the attribute rewrite reached ValKey, so it is in the image"
-        );
+    /// The write paths the atomic-write tests below drive, each as one call
+    /// on a store holding `fd5a:5052::f4` with `web` and hostname `h1`
+    /// (see [seed_for_write]). Each path changes that state, so a test can
+    /// tell "applied" from "not applied".
+    #[derive(Debug, Clone, Copy)]
+    enum WritePath {
+        Add,
+        AddReplacing,
+        Update,
+        Remove,
+        Reconcile,
     }
 
-    /// As above, with the update failing later: on its claim of a new hostname,
-    /// after it rewrote the actor's services and released its old hostname.
-    /// Every entry it touched is reloaded.
-    #[tokio::test]
-    async fn test_update_failing_on_hostname_claim_leaves_image_equal_to_store() {
-        let db = Arc::new(FakeDb::new());
+    const WRITE_PATHS: [WritePath; 5] = [
+        WritePath::Add,
+        WritePath::AddReplacing,
+        WritePath::Update,
+        WritePath::Remove,
+        WritePath::Reconcile,
+    ];
+
+    /// A store with one adapter at `fd5a:5052::f4` advertising `web` and
+    /// holding hostname `h1`.
+    async fn seed_for_write(db: &Arc<FakeDb>) -> ActorRepo {
         let repo = ActorRepo::new(db.clone()).await.unwrap();
-        let actor = make_actor_with_hostnames("fd5a:5052::f5", "upd2", &["h1"]);
+        let mut actor =
+            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::f4", &["web"], "seed");
+        actor
+            .add_attribute(Attribute::builder(ATTR_DEVICE_HOSTNAME).values(&["h1"]))
+            .unwrap();
         repo.add_actor(&actor, &no_services(), &Default::default())
             .await
             .unwrap();
+        repo
+    }
 
-        let mut refreshed =
-            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::f5", &["web"], "upd2");
-        refreshed
+    /// Run one write of `path` against a store from [seed_for_write].
+    async fn run_write(repo: &ActorRepo, path: WritePath) -> Result<(), StoreError> {
+        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
+        let mut changed =
+            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::f4", &["api"], "seed");
+        changed
             .add_attribute(Attribute::builder(ATTR_DEVICE_HOSTNAME).values(&["h2"]))
             .unwrap();
-        // Only the claim of the new name fails, on a key of the wrong type:
-        // the release of h1 goes through, and the reload still reads every
-        // entry (the bad key loads as an invalid owner).
-        db.set(&host_key_for("h2"), "not a hash").await.unwrap();
-        let result = repo
-            .update_actor(&refreshed, &no_services(), &Default::default())
-            .await;
+        match path {
+            WritePath::Add => {
+                let newcomer = make_actor_with_hostnames("fd5a:5052::f5", "new", &["h3"]);
+                repo.add_actor(&newcomer, &no_services(), &Default::default())
+                    .await
+            }
+            WritePath::AddReplacing => {
+                repo.add_actor_replacing(&changed, &no_services(), &Default::default())
+                    .await
+            }
+            WritePath::Update => {
+                repo.update_actor(&changed, &no_services(), &Default::default())
+                    .await
+            }
+            WritePath::Remove => repo.rm_actor_by_zpr_addr(&seeded, |_| {}).await,
+            // `h1` becomes a policy service name, which evicts the claim.
+            WritePath::Reconcile => {
+                let policy: HashSet<String> = ["h1".to_string()].into_iter().collect();
+                repo.reconcile_hostname_claims(&policy, &Default::default())
+                    .await
+            }
+        }
+    }
 
-        assert!(result.is_err(), "the injected fault must fail the update");
+    /// zl-zipline#327: every actor write is one MULTI/EXEC. A rejected
+    /// transaction changes nothing, in ValKey or in memory, so there is
+    /// nothing to roll back.
+    #[tokio::test]
+    async fn test_rejected_write_changes_nothing() {
+        for path in WRITE_PATHS {
+            let db = Arc::new(FakeDb::new());
+            let repo = seed_for_write(&db).await;
+            let before = repo.snapshot();
+
+            db.set_key_fault("actor:", FaultMode::Reject);
+            let result = run_write(&repo, path).await;
+            db.set_key_fault("actor:", FaultMode::None);
+
+            assert!(
+                result.is_err(),
+                "{path:?}: the rejected commit fails the write"
+            );
+            assert_eq!(repo.snapshot(), before, "{path:?}: memory unchanged");
+            assert_eq!(
+                ActorRepo::new(db).await.unwrap().snapshot(),
+                before,
+                "{path:?}: ValKey unchanged"
+            );
+        }
+    }
+
+    /// zl-zipline#327, lost reply: the transaction applies but its reply is
+    /// lost. ValKey holds the new state, memory the old, and the caller gets
+    /// an error. The next write of the actor is planned from memory and
+    /// overwrites its keys, so the two stores converge.
+    #[tokio::test]
+    async fn test_lost_reply_leaves_memory_old_and_next_write_converges() {
+        for path in WRITE_PATHS {
+            let db = Arc::new(FakeDb::new());
+            let repo = seed_for_write(&db).await;
+            let before = repo.snapshot();
+
+            db.set_key_fault("actor:", FaultMode::ApplyThenError);
+            let result = run_write(&repo, path).await;
+            db.set_key_fault("actor:", FaultMode::None);
+
+            assert!(result.is_err(), "{path:?}: the lost reply fails the write");
+            assert_eq!(
+                repo.snapshot(),
+                before,
+                "{path:?}: memory keeps the old state"
+            );
+            assert_ne!(
+                ActorRepo::new(db.clone()).await.unwrap().snapshot(),
+                before,
+                "{path:?}: ValKey holds the new state"
+            );
+
+            run_write(&repo, path).await.unwrap();
+            assert_eq!(
+                repo.snapshot(),
+                ActorRepo::new(db).await.unwrap().snapshot(),
+                "{path:?}: the next write converges"
+            );
+        }
+    }
+
+    /// zl-zipline#327, lost reply followed by a different write: the lost
+    /// update claimed `h2` and `api`, which memory never learned. The next
+    /// write, here the actor's removal, also repairs every key the uncertain
+    /// commit touched, so no orphaned claim is left in ValKey.
+    #[tokio::test]
+    async fn test_next_write_repairs_keys_of_a_lost_reply() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
+
+        db.set_key_fault("actor:", FaultMode::ApplyThenError);
+        assert!(run_write(&repo, WritePath::Update).await.is_err());
+        db.set_key_fault("actor:", FaultMode::None);
+        repo.rm_actor_by_zpr_addr(&seeded, |_| {}).await.unwrap();
+
+        assert!(!db.exists(&host_key_for("h2")).await.unwrap());
+        assert!(!db.exists(&service_key_for("api")).await.unwrap());
         assert_eq!(
             repo.snapshot(),
             ActorRepo::new(db).await.unwrap().snapshot()
         );
-        let addr: IpAddr = "fd5a:5052::f5".parse().unwrap();
-        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), Some(addr));
     }
 
-    /// A write whose ValKey sequence succeeds but whose reload fails returns
-    /// an error and applies nothing (zl-zipline#347, all or nothing): every
-    /// read keeps its pre-write value, and an actor that was present is never
-    /// dropped (a caller would read that as "departed"). The next successful
-    /// write of that actor reloads its entries and converges with ValKey.
+    /// As above, when the next write is of another actor: a lost add leaves an
+    /// actor in ValKey that memory does not have, and any next write removes it.
     #[tokio::test]
-    async fn test_failed_reload_keeps_pre_write_image() {
+    async fn test_any_next_write_repairs_a_lost_add() {
         let db = Arc::new(FakeDb::new());
-        let repo = ActorRepo::new(db.clone()).await.unwrap();
-        let actor = make_adapter_actor_defexp("fd5a:5052::f6", "kept");
-        let addr: IpAddr = "fd5a:5052::f6".parse().unwrap();
-        repo.add_actor(&actor, &no_services(), &Default::default())
-            .await
-            .unwrap();
-        let before = repo.snapshot();
+        let repo = seed_for_write(&db).await;
 
-        // The replacing add writes `service:web` with HSET, which this fault
-        // spares; the reload reads it back with HGET, which it fails.
-        let with_web =
-            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::f6", &["web"], "kept");
-        db.set_key_fault("service:", FaultMode::Reject);
-        let result = repo
-            .add_actor_replacing(&with_web, &no_services(), &Default::default())
-            .await;
-        db.set_key_fault("service:", FaultMode::None);
+        db.set_key_fault("actor:", FaultMode::ApplyThenError);
+        assert!(run_write(&repo, WritePath::Add).await.is_err());
+        db.set_key_fault("actor:", FaultMode::None);
+        run_write(&repo, WritePath::Update).await.unwrap();
 
-        assert!(result.is_err(), "the failed reload must fail the write");
-        assert_eq!(repo.snapshot(), before, "nothing is applied");
-        assert_eq!(repo.get_actor_by_zpr_addr(&addr).unwrap(), actor);
-        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), None);
-        assert_eq!(
-            ActorRepo::new(db.clone())
-                .await
-                .unwrap()
-                .get_zpr_addr_for_service("web")
-                .unwrap(),
-            Some(addr),
-            "ValKey is ahead of memory"
-        );
-
-        repo.update_actor(&with_web, &no_services(), &Default::default())
-            .await
-            .unwrap();
-        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), Some(addr));
         assert_eq!(
             repo.snapshot(),
             ActorRepo::new(db).await.unwrap().snapshot()
         );
     }
 
-    /// A write that fails and whose reload fails too returns the write's own
-    /// error and leaves the image at its pre-write entries: the actor is still
-    /// served, never dropped.
+    /// zl-zipline#327: a write runs detached from its caller. Dropping the
+    /// caller's future once the write has started (a cancelled RPC) does not
+    /// stop it between ValKey and memory: it lands in both, and [ActorReader::settle]
+    /// returns only once it has.
     #[tokio::test]
-    async fn test_failed_write_and_reload_keeps_actor() {
+    async fn test_cancelled_write_still_lands_in_both_stores() {
+        for path in WRITE_PATHS {
+            let db = Arc::new(FakeDb::new());
+            let repo = seed_for_write(&db).await;
+            let before = repo.snapshot();
+
+            poll_once_and_drop(run_write(&repo, path)).await;
+            repo.settle().await.unwrap();
+
+            assert_ne!(
+                repo.snapshot(),
+                before,
+                "{path:?}: the cancelled write lands"
+            );
+            assert_eq!(
+                repo.snapshot(),
+                ActorRepo::new(db).await.unwrap().snapshot(),
+                "{path:?}: memory equals a fresh load"
+            );
+        }
+    }
+
+    /// A write cancelled while it still waits for `backing` (another write is
+    /// in flight) has not started: it writes nothing, in either store.
+    #[tokio::test]
+    async fn test_write_cancelled_before_it_starts_writes_nothing() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+        let before = repo.snapshot();
+        {
+            let _in_flight = repo.reader.inner.backing.lock().await;
+            poll_once_and_drop(run_write(&repo, WritePath::Update)).await;
+        }
+        repo.settle().await.unwrap();
+        assert_eq!(repo.snapshot(), before);
+        assert_eq!(ActorRepo::new(db).await.unwrap().snapshot(), before);
+    }
+
+    /// `settle` waits for a write in flight, and only for that.
+    #[tokio::test]
+    async fn test_settle_waits_for_a_write_in_flight() {
+        let repo = ActorRepo::new(Arc::new(FakeDb::new())).await.unwrap();
+        repo.settle().await.unwrap();
+        let in_flight = repo.reader.inner.backing.lock().await;
+        let reader = repo.reader();
+        let settle = tokio::spawn(async move { reader.settle().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !settle.is_finished(),
+            "settle waits for the write in flight"
+        );
+        drop(in_flight);
+        settle.await.unwrap().unwrap();
+    }
+
+    /// zl-zipline#327: after a lost reply ValKey may be
+    /// ahead of memory. `settle` re-commits the unsure keys from memory, so a
+    /// restart then loads the state memory holds.
+    #[tokio::test]
+    async fn test_settle_repairs_keys_of_a_lost_reply() {
+        for path in WRITE_PATHS {
+            let db = Arc::new(FakeDb::new());
+            let repo = seed_for_write(&db).await;
+            let before = repo.snapshot();
+
+            db.set_key_fault("actor:", FaultMode::ApplyThenError);
+            assert!(run_write(&repo, path).await.is_err());
+            db.set_key_fault("actor:", FaultMode::None);
+            repo.settle().await.unwrap();
+
+            assert_eq!(repo.snapshot(), before, "{path:?}: memory unchanged");
+            assert_eq!(
+                ActorRepo::new(db).await.unwrap().snapshot(),
+                before,
+                "{path:?}: ValKey repaired to memory"
+            );
+        }
+    }
+
+    /// If the repair commit of `settle` fails too, `settle` reports it and the
+    /// keys stay unsure, so a later `settle` still repairs them.
+    #[tokio::test]
+    async fn test_settle_reports_a_failed_repair() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+        let before = repo.snapshot();
+
+        db.set_key_fault("actor:", FaultMode::ApplyThenError);
+        assert!(run_write(&repo, WritePath::Update).await.is_err());
+        db.set_key_fault("actor:", FaultMode::Reject);
+        assert!(
+            repo.settle().await.is_err(),
+            "the failed repair is reported"
+        );
+        db.set_key_fault("actor:", FaultMode::None);
+
+        repo.settle().await.unwrap();
+        assert_eq!(ActorRepo::new(db).await.unwrap().snapshot(), before);
+    }
+
+    /// zl-zipline#327: the post-commit step of a write runs
+    /// in the write task once the commit was tried, and is told whether it
+    /// committed.
+    #[tokio::test]
+    async fn test_post_commit_step_sees_the_outcome() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
+        let actor = repo.get_actor_by_zpr_addr(&seeded).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let step = {
+            let tx = tx.clone();
+            move |committed| tx.send(committed).unwrap()
+        };
+        repo.update_actor_then(&actor, &no_services(), &Default::default(), step)
+            .await
+            .unwrap();
+        assert_eq!(rx.try_recv(), Ok(true));
+
+        db.set_key_fault("actor:", FaultMode::Reject);
+        let step = move |committed| tx.send(committed).unwrap();
+        assert!(repo.rm_actor_by_zpr_addr(&seeded, step).await.is_err());
+        db.set_key_fault("actor:", FaultMode::None);
+        assert_eq!(rx.try_recv(), Ok(false));
+    }
+
+    /// The post-commit step runs even when the caller is cancelled once the
+    /// write has started: it belongs to the write, not to the caller.
+    #[tokio::test]
+    async fn test_post_commit_step_runs_for_a_cancelled_caller() {
+        let db = Arc::new(FakeDb::new());
+        let repo = seed_for_write(&db).await;
+        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let step = move |committed| tx.send(committed).unwrap();
+        poll_once_and_drop(repo.rm_actor_by_zpr_addr(&seeded, step)).await;
+        repo.settle().await.unwrap();
+        assert_eq!(rx.try_recv(), Ok(true));
+    }
+
+    /// Poll `write` once and drop it, as a cancelled RPC drops its future.
+    async fn poll_once_and_drop(write: impl std::future::Future) {
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = &mut write => {}
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    /// zl-zipline#327: claims are decided from memory under `backing`, so of
+    /// two concurrent claims of one hostname exactly one wins; the other
+    /// records the name in its `hostname_conflicts`.
+    #[tokio::test]
+    async fn test_concurrent_hostname_claims_have_one_owner() {
         let db = Arc::new(FakeDb::new());
         let repo = ActorRepo::new(db.clone()).await.unwrap();
-        let actor = make_adapter_actor_defexp("fd5a:5052::f8", "kept");
-        let addr: IpAddr = "fd5a:5052::f8".parse().unwrap();
+        let a = make_actor_with_hostnames("fd5a:5052::c1", "a", &["shared"]);
+        let b = make_actor_with_hostnames("fd5a:5052::c2", "b", &["shared"]);
+        let a_addr: IpAddr = "fd5a:5052::c1".parse().unwrap();
+        let b_addr: IpAddr = "fd5a:5052::c2".parse().unwrap();
+
+        let (policy, counters) = (no_services(), Counters::default());
+        let (ra, rb) = tokio::join!(
+            repo.add_actor(&a, &policy, &counters),
+            repo.add_actor(&b, &policy, &counters)
+        );
+        ra.unwrap();
+        rb.unwrap();
+
+        let owner = repo.get_zpr_addr_for_hostname("shared").unwrap().unwrap();
+        let loser = if owner == a_addr { b_addr } else { a_addr };
+        assert!(owner == a_addr || owner == b_addr);
+        assert_eq!(
+            repo.get_hostname_conflicts(&loser),
+            vec!["shared".to_string()]
+        );
+        assert!(repo.get_hostname_conflicts(&owner).is_empty());
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
+        );
+    }
+
+    /// zl-zipline#327 (PR #33 P2 restated): of two concurrent adds at one
+    /// address exactly one succeeds; the other gets `AddressOccupied` and
+    /// leaves the winner's record alone.
+    #[tokio::test]
+    async fn test_concurrent_adds_at_one_address_one_occupied() {
+        let db = Arc::new(FakeDb::new());
+        let repo = ActorRepo::new(db.clone()).await.unwrap();
+        let a = make_adapter_actor_defexp("fd5a:5052::c3", "a");
+        let b = make_adapter_actor_defexp("fd5a:5052::c3", "b");
+
+        let (policy, counters) = (no_services(), Counters::default());
+        let (ra, rb) = tokio::join!(
+            repo.add_actor(&a, &policy, &counters),
+            repo.add_actor(&b, &policy, &counters)
+        );
+        let occupied = [&ra, &rb]
+            .iter()
+            .filter(|r| matches!(r, Err(StoreError::AddressOccupied(_))))
+            .count();
+        assert_eq!(occupied, 1, "got {ra:?} and {rb:?}");
+        assert!(ra.is_ok() || rb.is_ok());
+        let addr: IpAddr = "fd5a:5052::c3".parse().unwrap();
+        let winner = if ra.is_ok() { "a" } else { "b" };
+        assert_eq!(
+            repo.get_actor_by_zpr_addr(&addr).unwrap().get_cn(),
+            Some(winner)
+        );
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
+        );
+    }
+
+    /// Invalid entries (zl-zipline#327, planner gate g379): a malformed
+    /// `service:` or `host:` entry is held by no actor. A write never claims,
+    /// releases or promotes over it, so the name stays blocked (a lookup is a
+    /// store error) until an operator repairs the entry. A hostname refused
+    /// this way is recorded as a conflict.
+    #[tokio::test]
+    async fn test_write_never_claims_over_an_invalid_owner_entry() {
+        let db = Arc::new(FakeDb::new());
+        db.hset(&service_key_for("web"), "zpr_addr", "not-an-ip")
+            .await
+            .unwrap();
+        db.hset(&host_key_for("h1"), "zpr_addr", "not-an-ip")
+            .await
+            .unwrap();
+        let repo = ActorRepo::new(db.clone()).await.unwrap();
+        let mut actor =
+            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::c4", &["web"], "c4");
+        actor
+            .add_attribute(Attribute::builder(ATTR_DEVICE_HOSTNAME).values(&["h1"]))
+            .unwrap();
+        let addr: IpAddr = "fd5a:5052::c4".parse().unwrap();
+
         repo.add_actor(&actor, &no_services(), &Default::default())
             .await
             .unwrap();
+        repo.update_actor(&actor, &no_services(), &Default::default())
+            .await
+            .unwrap();
+        repo.rm_actor_by_zpr_addr(&addr, |_| {}).await.unwrap();
+
+        let fresh = ActorRepo::new(db.clone()).await.unwrap();
+        for store in [&repo, &fresh] {
+            assert!(matches!(
+                store.get_zpr_addr_for_service("web"),
+                Err(StoreError::InvalidData(_))
+            ));
+            assert!(matches!(
+                store.get_zpr_addr_for_hostname("h1"),
+                Err(StoreError::InvalidData(_))
+            ));
+        }
+        assert_eq!(
+            db.hget(&service_key_for("web"), "zpr_addr").await.unwrap(),
+            Some("not-an-ip".to_string())
+        );
+    }
+
+    /// A write never rewrites an actor record it could not decode
+    /// (zl-zipline#327, planner gate g379): an update of it is refused with
+    /// `InvalidData` and leaves both stores alone.
+    #[tokio::test]
+    async fn test_update_refuses_an_undecodable_actor() {
+        let db = Arc::new(FakeDb::new());
+        let repo = ActorRepo::new(db.clone()).await.unwrap();
+        let actor = make_adapter_actor_defexp("fd5a:5052::c5", "c5");
+        repo.add_actor(&actor, &no_services(), &Default::default())
+            .await
+            .unwrap();
+        let addr: IpAddr = "fd5a:5052::c5".parse().unwrap();
+        db.hset(&attrs_key_for(&addr), "user.dept", "{not json")
+            .await
+            .unwrap();
+        repo.reload().await.unwrap();
         let before = repo.snapshot();
 
-        db.set_exists_fault(FaultMode::Reject);
         let result = repo
             .update_actor(&actor, &no_services(), &Default::default())
             .await;
-        db.set_exists_fault(FaultMode::None);
 
-        assert!(result.is_err());
-        assert_eq!(repo.snapshot(), before);
-        assert!(repo.get_actor_by_zpr_addr(&addr).is_ok());
-        assert_eq!(repo.list_actors(None).len(), 1);
-    }
-
-    /// A departure that failed after deleting the base record leaves the names
-    /// the actor held in ValKey and in the image. Retrying it releases them in
-    /// ValKey, and the image must follow, although the actor itself is no
-    /// longer in the image to say which names it held.
-    #[tokio::test]
-    async fn test_retried_removal_refreshes_the_name_indexes() {
-        let db = Arc::new(FakeDb::new());
-        let repo = ActorRepo::new(db.clone()).await.unwrap();
-        let actor =
-            make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::f9", &["web"], "gone");
-        let addr: IpAddr = "fd5a:5052::f9".parse().unwrap();
-        repo.add_actor(&actor, &no_services(), &Default::default())
-            .await
-            .unwrap();
-
-        db.set_del_fault(FaultMode::Reject);
-        assert!(repo.rm_actor_by_zpr_addr(&addr).await.is_err());
-        db.set_del_fault(FaultMode::None);
-        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), Some(addr));
-
-        repo.rm_actor_by_zpr_addr(&addr).await.unwrap();
-        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), None);
-        assert_eq!(
-            repo.snapshot(),
-            ActorRepo::new(db).await.unwrap().snapshot()
-        );
-    }
-
-    /// A write reloads every name its ValKey sequence can change, including
-    /// names only ValKey records for the actor (zl-zipline#347). Here A's
-    /// claim of `web` reached ValKey but its reload failed, so the image does
-    /// not list `web` among A's services. B then advertises `web` too, and
-    /// A's removal promotes B in ValKey. The removal succeeds, so the image
-    /// must follow: `web` belongs to B, not to the departed A.
-    #[tokio::test]
-    async fn test_write_reloads_names_only_the_store_records() {
-        let db = Arc::new(FakeDb::new());
-        let repo = ActorRepo::new(db.clone()).await.unwrap();
-        let a_addr: IpAddr = "fd5a:5052::fd".parse().unwrap();
-        let b_addr: IpAddr = "fd5a:5052::fe".parse().unwrap();
-        repo.add_actor(
-            &make_adapter_actor_defexp("fd5a:5052::fd", "a"),
-            &no_services(),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        let a_web = make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::fd", &["web"], "a");
-        db.set_key_fault("service:", FaultMode::Reject);
         assert!(
-            repo.add_actor_replacing(&a_web, &no_services(), &Default::default())
-                .await
-                .is_err()
+            matches!(result, Err(StoreError::InvalidData(_))),
+            "{result:?}"
         );
-        db.set_key_fault("service:", FaultMode::None);
-        assert!(repo.list_services_for_actor(&a_addr).is_empty());
-
-        // B gains `web` on a refresh, which does not steal it from A.
-        repo.add_actor(
-            &make_adapter_actor_defexp("fd5a:5052::fe", "b"),
-            &no_services(),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        let b = make_actor_with_services_defexp(ROLE_ADAPTER, "fd5a:5052::fe", &["web"], "b");
-        repo.update_actor(&b, &no_services(), &Default::default())
-            .await
-            .unwrap();
-        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), Some(a_addr));
-
-        repo.rm_actor_by_zpr_addr(&a_addr).await.unwrap();
-
-        assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), Some(b_addr));
-        assert_eq!(
-            repo.snapshot(),
-            ActorRepo::new(db).await.unwrap().snapshot()
-        );
-    }
-
-    /// After a failed reload memory may lag ValKey (zl-zipline#347): here an
-    /// actor whose removal reached ValKey is still in the image. The hostname
-    /// reconcile must not write a claim for it, which would recreate its
-    /// deleted base record; it reloads the entry instead, so the image
-    /// converges on the removal.
-    #[tokio::test]
-    async fn test_reconcile_skips_and_reloads_an_actor_gone_from_store() {
-        let db = Arc::new(FakeDb::new());
-        let repo = ActorRepo::new(db.clone()).await.unwrap();
-        let actor = make_actor_with_hostnames("fd5a:5052::fc", "gone", &["goneh"]);
-        let addr: IpAddr = "fd5a:5052::fc".parse().unwrap();
-        repo.add_actor(&actor, &no_services(), &Default::default())
-            .await
-            .unwrap();
-        // The removal as ValKey saw it, with the image left behind.
-        repo.clean_up(&addr).await.unwrap();
-
-        repo.reconcile_hostname_claims(&no_services(), &Default::default())
-            .await
-            .unwrap();
-
-        assert!(!db.exists(&actor_key_for(&addr)).await.unwrap());
-        assert!(!db.exists(&host_key_for("goneh")).await.unwrap());
-        assert!(matches!(
-            repo.get_actor_by_zpr_addr(&addr),
-            Err(StoreError::NotFound(_))
-        ));
-        assert_eq!(
-            repo.snapshot(),
-            ActorRepo::new(db).await.unwrap().snapshot()
-        );
+        assert_eq!(repo.snapshot(), before);
+        assert_eq!(ActorRepo::new(db).await.unwrap().snapshot(), before);
     }
 
     /// The read-only handle shares the store: it sees a write made through the
@@ -2432,7 +2744,7 @@ mod test {
     /// (actor_attributes.rs:73 -> actor_mgr.rs:156 -> update_actor), which must
     /// not destroy the SECOND actor's live `service:<name>` entry: the refresh
     /// releases only entries the refreshing actor still owns, same owner check
-    /// `clean_up` has always done on the departure path.
+    /// the departure path has always done.
     #[tokio::test]
     async fn test_update_actor_preserves_other_actors_service_entry() {
         let db = Arc::new(FakeDb::new());
@@ -2518,7 +2830,7 @@ mod test {
     /// zipline#51 review (Codex P1 on PR #23): when the owner of a shared
     /// service departs, another live claimant must be promoted. A and B both
     /// advertise "web"; B owns the live entry (last add wins); B disconnects.
-    /// `clean_up` deletes B's `service:web` key owner-checked, but with the
+    /// The removal releases B's `service:web` entry owner-checked, but with the
     /// refresh no longer clobbering its way to ownership, nothing re-installs
     /// A until A's next timed refresh -- the service resolves to `None` even
     /// though A is connected and advertising it. The departure path must
@@ -2543,7 +2855,7 @@ mod test {
 
         // B departs.
         let addr_b: IpAddr = "fd5a:5052::b4".parse().unwrap();
-        repo.rm_actor_by_zpr_addr(&addr_b).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&addr_b, |_| {}).await.unwrap();
 
         let addr_a: IpAddr = "fd5a:5052::a4".parse().unwrap();
         assert_eq!(
@@ -2681,7 +2993,7 @@ mod test {
             assert_eq!(loaded.get_zpr_addr(), Some(addr));
         }
 
-        repo.rm_actor_by_zpr_addr(&addr_b).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&addr_b, |_| {}).await.unwrap();
         let survivor = repo
             .get_actor_by_zpr_addr(&addr_a)
             .expect("actor_a must stay resolvable after the colliding actor_b disconnected");
@@ -2703,7 +3015,7 @@ mod test {
             .await
             .unwrap();
 
-        repo.rm_actor_by_zpr_addr(&addr_a).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&addr_a, |_| {}).await.unwrap();
         let survivor = repo
             .get_actor_by_zpr_addr(&addr_b)
             .expect("actor_b must stay resolvable after the colliding actor_a disconnected");
@@ -2900,7 +3212,9 @@ mod test {
             .await
             .unwrap();
 
-        repo.rm_actor_by_zpr_addr(&holder_addr).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&holder_addr, |_| {})
+            .await
+            .unwrap();
 
         assert_eq!(
             repo.get_zpr_addr_for_hostname("somename").unwrap(),
@@ -2929,7 +3243,9 @@ mod test {
             .unwrap();
 
         // The non-holder departs.
-        repo.rm_actor_by_zpr_addr(&loser_addr).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&loser_addr, |_| {})
+            .await
+            .unwrap();
 
         assert_eq!(
             repo.get_zpr_addr_for_hostname("somename").unwrap(),

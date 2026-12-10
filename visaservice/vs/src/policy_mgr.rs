@@ -252,6 +252,10 @@ pub struct PolicyMgr {
     /// could wait for the other forever.
     /// ponytail: one global lock; per-address locks if node commits become
     /// frequent (today: Zode logins/logouts, node authentications, refreshes).
+    ///
+    /// Take it with [PolicyMgr::lock_node_commit], which also settles the actor
+    /// store: actor writes run detached (zl-zipline#327), so a holder cancelled
+    /// mid-write may have released it with its write still in flight.
     pub(crate) node_commit_lock: tokio::sync::Mutex<()>,
     /// The nodes whose renewal of their own actor is in progress; a visa
     /// request's refresh of the node gives way to it (zl-zipline#247). Never
@@ -844,7 +848,7 @@ impl PolicyMgr {
         // node commit's recheck and its write (#63 review, zl-zipline#247). Lock
         // order: update_lock -> topology lock -> node_commit_lock (see the
         // `node_commit_lock` field) -> the revocation guard.
-        let _commit = self.node_commit_lock.lock().await;
+        let _commit = self.lock_node_commit().await;
 
         // The new policy can make live visas unacceptable: an install records the
         // policy obligation, naming its vinst, durably before anything is written,
@@ -870,6 +874,20 @@ impl PolicyMgr {
         };
         self.publish(candidate.commit(Some(&previous), self.oidc_refresh));
         Ok(())
+    }
+
+    /// Take the node commit lock ([PolicyMgr::node_commit_lock]), then wait
+    /// for every actor write already in flight to land ([db::ActorReader::settle]),
+    /// so the holder's recheck reads the actor a cancelled holder's detached
+    /// write left behind (zl-zipline#327). A failed settle repair is logged and
+    /// the lock is granted anyway: memory is authoritative for the recheck, and
+    /// the holder's own write repairs the unsure keys too.
+    pub(crate) async fn lock_node_commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let guard = self.node_commit_lock.lock().await;
+        if let Err(e) = self.actor_reader.settle().await {
+            warn!(target: MAIN, "actor store repair failed under the node commit lock: {e}");
+        }
+        guard
     }
 
     /// A consistent snapshot of policy, container, and resolved links taken in

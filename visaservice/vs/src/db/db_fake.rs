@@ -22,7 +22,8 @@ pub enum FaultMode {
     /// commit where the reply was lost).
     ApplyThenError,
     /// As `ApplyThenError`, for the next call only: the fault then clears.
-    /// Honoured by `hset` only.
+    /// Honoured by `hset`, and by `atomic_pipeline` as a key fault
+    /// ([FakeDb::set_key_fault]).
     ApplyThenErrorOnce,
 }
 
@@ -110,7 +111,8 @@ impl FakeDb {
     /// `hset_nx` (`Reject` only), by
     /// `atomic_pipeline` when any of its ops touches a matching key (`Reject` fails
     /// the whole pipeline before any op applies, `ApplyThenError` applies all of
-    /// it, then errors) and by `hget` (`Reject` only, a failed read). So a
+    /// it, then errors, and `ApplyThenErrorOnce` does so once and then clears
+    /// the key fault) and by `hget` (`Reject` only, a failed read). So a
     /// test can fail one kind of write -- the visa records, the policy -- while
     /// the rest of the store keeps working.
     #[allow(dead_code)]
@@ -137,7 +139,9 @@ fn op_key(op: &DbOp) -> &str {
         | DbOp::SetBin { key, .. }
         | DbOp::Expire { key, .. }
         | DbOp::SRem { set_key: key, .. }
+        | DbOp::SAdd { set_key: key, .. }
         | DbOp::HSet { hash_key: key, .. }
+        | DbOp::HSetNx { hash_key: key, .. }
         | DbOp::HSetMultiple { hash_key: key, .. } => key,
     }
 }
@@ -233,6 +237,42 @@ impl FakeDb {
                     h.insert(field.to_string(), value.to_string());
                 }
                 Ok(())
+            }
+            _ => Err(wrong_type_err()),
+        }
+    }
+
+    /// Add a member to a set, creating the set if it does not exist, without
+    /// taking the outer lock (caller holds it).
+    fn sadd_with_lock(&self, key: &str, member: &str) -> DbResult<()> {
+        let entry = self
+            .store
+            .entry(key.to_string())
+            .or_insert_with(|| Entry::new(FakeDbValue::Set(DashSet::new())));
+        match &entry.value {
+            FakeDbValue::Set(s) => {
+                s.insert(member.to_string());
+                Ok(())
+            }
+            _ => Err(wrong_type_err()),
+        }
+    }
+
+    /// Set a hash field only if it is absent, without taking the outer lock
+    /// (caller holds it). Returns true when this call set it.
+    fn hset_nx_with_lock(&self, key: &str, field: &str, value: &str) -> DbResult<bool> {
+        let entry = self
+            .store
+            .entry(key.to_string())
+            .or_insert_with(|| Entry::new(FakeDbValue::Hash(DashMap::new())));
+        match &entry.value {
+            FakeDbValue::Hash(h) => {
+                let mut set_by_this_call = false;
+                h.entry(field.to_string()).or_insert_with(|| {
+                    set_by_this_call = true;
+                    value.to_string()
+                });
+                Ok(set_by_this_call)
             }
             _ => Err(wrong_type_err()),
         }
@@ -512,21 +552,7 @@ impl DbConnection for FakeDb {
             return Err(injected_fault_err());
         }
         let _rlock = self.lock.read().await;
-        let entry = self
-            .store
-            .entry(key.to_string())
-            .or_insert_with(|| Entry::new(FakeDbValue::Hash(DashMap::new())));
-        match &entry.value {
-            FakeDbValue::Hash(h) => {
-                let mut set_by_this_call = false;
-                h.entry(field.to_string()).or_insert_with(|| {
-                    set_by_this_call = true;
-                    value.to_string()
-                });
-                Ok(set_by_this_call)
-            }
-            _ => Err(wrong_type_err()),
-        }
+        self.hset_nx_with_lock(key, field, value)
     }
 
     /// Set multiple hash fields at once.
@@ -542,17 +568,7 @@ impl DbConnection for FakeDb {
     /// Add a member to a set, creating the set if it does not exist.
     async fn sadd(&self, key: &str, member: &str) -> DbResult<()> {
         let _rlock = self.lock.read().await;
-        let entry = self
-            .store
-            .entry(key.to_string())
-            .or_insert_with(|| Entry::new(FakeDbValue::Set(DashSet::new())));
-        match &entry.value {
-            FakeDbValue::Set(s) => {
-                s.insert(member.to_string());
-                Ok(())
-            }
-            _ => Err(wrong_type_err()),
-        }
+        self.sadd_with_lock(key, member)
     }
 
     /// Increment number stored at key by `by` amount. If key does not exist, it is set to 0 before incrementing.
@@ -609,6 +625,16 @@ impl DbConnection for FakeDb {
                 DbOp::SRem { set_key, member } => {
                     self.srem_with_lock(set_key, member).await?;
                 }
+                DbOp::SAdd { set_key, member } => {
+                    self.sadd_with_lock(set_key, member)?;
+                }
+                DbOp::HSetNx {
+                    hash_key,
+                    field,
+                    value,
+                } => {
+                    self.hset_nx_with_lock(hash_key, field, value)?;
+                }
                 DbOp::HSet {
                     hash_key,
                     field,
@@ -627,10 +653,14 @@ impl DbConnection for FakeDb {
                 }
             }
         }
-        if keyed == FaultMode::ApplyThenError {
-            return Err(injected_fault_err());
+        match keyed {
+            FaultMode::ApplyThenError => Err(injected_fault_err()),
+            FaultMode::ApplyThenErrorOnce => {
+                *self.key_fault.lock().unwrap() = None;
+                Err(injected_fault_err())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Return the set of keys that match the pattern.

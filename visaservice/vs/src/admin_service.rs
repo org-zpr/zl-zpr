@@ -1065,10 +1065,9 @@ async fn get_host(
         Ok(Some(addr)) => addr,
     };
 
-    // A hit in the hostname index whose holder no longer loads is left by a
-    // departure that failed part-way: `ActorRepo::clean_up` deletes the base
-    // record before it releases the `host:<NAME>` entries, so the index can
-    // name a holder that is already gone. That state is a
+    // A hit in the hostname index whose holder no longer loads: actor writes
+    // are atomic (zl-zipline#327), but state persisted before that, or edited
+    // by hand, can name a holder that is already gone. That state is a
     // miss — same 404 as an unclaimed name — never a 200 carrying a dead ZPR
     // address. A *present* actor's CN is a display label and may legitimately
     // be absent; only that case yields an empty `actor_cn`.
@@ -4067,11 +4066,10 @@ mod tests {
     }
 
     /// GET /admin/hosts/{name} when the holder's record is gone (PR #26 review):
-    /// `ActorRepo::clean_up` deletes the actor's base record before releasing
-    /// its `host:<NAME>` entries, so a departure that fails in between leaves
-    /// the hostname index naming a holder whose record is gone (the actor
-    /// store reloads both from ValKey after the failed write, zl-zipline#347).
-    /// That state must read as a miss — 404, the same answer as an unclaimed
+    /// actor writes are atomic (zl-zipline#327), but persisted state written
+    /// before that, or edited by hand, can leave the hostname index naming a
+    /// holder whose record is gone, and the store loads it as it is. That
+    /// state must read as a miss — 404, the same answer as an unclaimed
     /// name — never a 200 carrying a dead ZPR address and an empty `actor_cn`.
     #[tokio::test]
     async fn test_get_host_missing_holder_is_not_found() {
@@ -4093,16 +4091,13 @@ mod tests {
             .await
             .unwrap();
 
-        // The departure fails after clean_up's first pipeline deleted the base
-        // record, on the DEL that would release the host:<NAME> entry.
+        // Delete the holder's base record behind the store, then load the
+        // store again, as a restart over that state would.
         let adapter_addr: IpAddr = "fd5a:5052::3".parse().unwrap();
-        db.set_del_fault(crate::db::FaultMode::Reject);
-        let removed = asm.actor_mgr.remove_actor_by_zpr_addr(&adapter_addr).await;
-        db.set_del_fault(crate::db::FaultMode::None);
-        assert!(
-            removed.is_err(),
-            "the injected fault must fail the departure"
-        );
+        crate::db::DbConnection::del(db.as_ref(), "actor:fd5a-5052--3")
+            .await
+            .unwrap();
+        asm.actor_mgr.reload_actor_store().await;
         assert_eq!(
             asm.actor_mgr
                 .get_zpr_addr_for_hostname("somename")

@@ -171,7 +171,7 @@ enum PassOutcome {
 ///    pass has to decide);
 /// 3. every visa of an actor an obligation names that no longer exists is revoked:
 ///    the sweep skips visas whose actor it cannot resolve, and an actor is gone when
-///    a failed write cleaned it up or an undo removed it.
+///    it disconnected or an undo removed it.
 async fn satisfy_obligations(asm: &Arc<Assembly>, pending: &[(u64, Obligation)]) -> PassOutcome {
     let Some(published) = catch_up_policy(asm, pending).await else {
         return PassOutcome::Pending;
@@ -994,8 +994,7 @@ mod tests {
     }
 
     /// zl-zipline#289 (VS#77 declined P2): an obligation names an actor that no
-    /// longer exists -- a failed Reset whose replacing add cleaned the old actor
-    /// up, or an undo -- so the sweep cannot judge its visas (it skips unresolved
+    /// longer exists -- a disconnect, or an undo -- so the sweep cannot judge its visas (it skips unresolved
     /// actors). The reconciler revokes every visa of that actor instead.
     #[tokio::test]
     async fn test_visas_of_a_vanished_actor_are_revoked() {
@@ -1078,9 +1077,9 @@ mod tests {
         }
         record_attribute_obligation(&asm, vec![]).await;
 
-        db.set_hset_fault(crate::db::FaultMode::Reject); // the refreshed actor's write fails
+        db.set_key_fault("actor:", crate::db::FaultMode::Reject); // the refreshed actor's write fails
         reconcile_obligations(&asm).await;
-        db.set_hset_fault(crate::db::FaultMode::None);
+        db.set_key_fault("actor:", crate::db::FaultMode::None);
         assert!(
             !pending(&asm).await.is_empty(),
             "a refresh that could not be persisted must leave the obligation pending"
