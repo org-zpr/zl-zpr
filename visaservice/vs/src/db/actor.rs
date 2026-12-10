@@ -130,6 +130,14 @@ struct ActorRepoInner {
     /// `.await` (its guard is `!Send`, so doing so does not compile in a spawned
     /// task).
     image: RwLock<ActorImage>,
+    /// Entries left out of the image because they may not match ValKey: their
+    /// reload after a write failed, or the write was dropped part-way. They
+    /// are absent from every read (fail closed) and the next write reloads
+    /// them along with its own. Only changed while `backing` is held.
+    ///
+    /// INVARIANT: every entry of the image matches ValKey, or is absent from
+    /// the image and recorded here.
+    dirty: std::sync::Mutex<Touched>,
 }
 
 /// Read-only handle on the actor store. It exposes only reads, all served from
@@ -167,15 +175,24 @@ struct Touched {
 }
 
 impl Touched {
+    /// Add everything `other` records.
+    fn extend(&mut self, other: Touched) {
+        self.actors.extend(other.actors);
+        self.services.extend(other.services);
+        self.hosts.extend(other.hosts);
+    }
+
     /// Record the actor at `addr` and every name it holds in `image` before the
-    /// write, so names the write releases are reloaded too. The names include
-    /// those the owner indexes still give to `addr` when the actor itself is
-    /// gone from the image (a departure that failed part-way, then retried).
+    /// write, so names the write releases are reloaded too. When the actor is
+    /// not in the image (a departure that failed part-way, then retried), its
+    /// names are the ones the owner indexes still give to `addr`. That scan of
+    /// the owner indexes is only needed then, so it is skipped otherwise.
     fn add_held(&mut self, image: &ActorImage, addr: &IpAddr) {
         self.actors.insert(*addr);
         if let Some(entry) = image.actors.get(addr) {
             self.services.extend(entry.services.iter().cloned());
             self.hosts.extend(entry.hostnames.iter().cloned());
+            return;
         }
         let owned_by = |owners: &HashMap<String, IpAddr>| -> Vec<String> {
             owners
@@ -202,9 +219,9 @@ impl Touched {
 /// An in-flight write's record of what it touches. [ActorRepo::resync]
 /// consumes it once the write is done. If it is dropped first, because the
 /// write's caller was cancelled part-way, the write cannot reload what it
-/// touched, so the guard forgets those entries from the image instead: memory
-/// then claims nothing about them that ValKey may lack (fail closed). They
-/// come back on the next write that touches them, or on restart.
+/// touched, so the guard takes those entries out of the image and marks them
+/// dirty instead: memory then claims nothing about them that ValKey may lack
+/// (fail closed), and the next write reloads them.
 ///
 /// INTERIM, with [ActorRepo::resync]: org-zpr/zl-zipline#327 makes each write
 /// one transaction that a cancelled caller cannot split.
@@ -228,7 +245,7 @@ impl Drop for WriteGuard<'_> {
         let Some(touched) = self.touched.take() else {
             return;
         };
-        warn!(target: DB, "actor write dropped before it finished, forgetting {} actors from memory", touched.actors.len());
+        warn!(target: DB, "actor write dropped before it finished, marking {} actors dirty", touched.actors.len());
         let mut image = self.repo.image_mut();
         for addr in &touched.actors {
             image.actors.remove(addr);
@@ -239,6 +256,8 @@ impl Drop for WriteGuard<'_> {
         for name in &touched.hosts {
             image.host_owner.remove(name);
         }
+        drop(image);
+        self.repo.dirty().extend(touched);
     }
 }
 
@@ -399,6 +418,7 @@ impl ActorRepo {
                     db: db_handle,
                     backing: Mutex::new(()),
                     image: RwLock::new(image),
+                    dirty: std::sync::Mutex::new(Touched::default()),
                 }),
             },
         })
@@ -417,6 +437,7 @@ impl ActorRepo {
         let _backing = self.reader.inner.backing.lock().await;
         let image = load_image(self.db()).await?;
         *self.image_mut() = image;
+        *self.dirty() = Touched::default();
         Ok(())
     }
 
@@ -434,14 +455,29 @@ impl ActorRepo {
             .expect("actor image lock poisoned")
     }
 
-    /// Start a write on the actor at `addr`: a guard recording the actor and
-    /// the names it holds now, plus the names `actor` asks for. The caller
-    /// holds `backing`.
-    fn begin_write(&self, addr: &IpAddr, actor: Option<&Actor>) -> WriteGuard<'_> {
-        let mut guard = WriteGuard {
+    /// The dirty entries (see [ActorRepoInner::dirty]).
+    fn dirty(&self) -> std::sync::MutexGuard<'_, Touched> {
+        self.reader
+            .inner
+            .dirty
+            .lock()
+            .expect("actor dirty set lock poisoned")
+    }
+
+    /// Start a write: a guard that takes over the dirty entries, so the
+    /// write's resync reloads them too. The caller holds `backing`.
+    fn begin_any_write(&self) -> WriteGuard<'_> {
+        WriteGuard {
             repo: self,
-            touched: Some(Touched::default()),
-        };
+            touched: Some(std::mem::take(&mut *self.dirty())),
+        }
+    }
+
+    /// Start a write on the actor at `addr` (see [Self::begin_any_write]),
+    /// recording the actor and the names it holds now, plus the names `actor`
+    /// asks for.
+    fn begin_write(&self, addr: &IpAddr, actor: Option<&Actor>) -> WriteGuard<'_> {
+        let mut guard = self.begin_any_write();
         guard.touched().add_held(&self.image(), addr);
         if let Some(actor) = actor {
             guard.touched().add_wanted(actor);
@@ -452,17 +488,16 @@ impl ActorRepo {
     /// Bring the image back in line with ValKey after a write, whether or not
     /// the write succeeded: reload every touched actor, then every touched
     /// `service:`/`host:` entry, including the names the reloaded actors hold
-    /// now. An entry whose reload fails is dropped from the image and logged,
-    /// so the image never claims state ValKey may lack (a missing actor is not
-    /// authorized), and the first such failure is returned: the write must not
-    /// report success for state the image does not hold. The caller holds
-    /// `backing`.
+    /// now. An entry whose reload fails is dropped from the image, logged and
+    /// marked dirty, so the image never claims state ValKey may lack (a
+    /// missing actor is not authorized) and the next write reloads it. The
+    /// write still reports its own ValKey outcome. The caller holds `backing`.
     ///
     /// INTERIM: the writes still run today's ValKey command sequences, which a
     /// failure can stop part-way, so the image is reloaded rather than planned.
     /// org-zpr/zl-zipline#327 replaces this with one transaction per write,
     /// planned from the image.
-    async fn resync(&self, mut guard: WriteGuard<'_>) -> Result<(), StoreError> {
+    async fn resync(&self, mut guard: WriteGuard<'_>) {
         let db = self.db();
         let mut actors = Vec::new();
         let addrs: Vec<IpAddr> = guard.touched().actors.iter().copied().collect();
@@ -488,7 +523,7 @@ impl ActorRepo {
 
         // Everything is loaded: the write is finished, so disarm the guard.
         guard.touched = None;
-        let mut first_err = None;
+        let mut failed = Touched::default();
         let mut image_guard = self.image_mut();
         let image = &mut *image_guard;
         for (addr, loaded) in actors {
@@ -502,19 +537,14 @@ impl ActorRepo {
                 Err(e) => {
                     error!(target: DB, "actor reload failed, dropping it from memory: addr={addr}: {e}");
                     image.actors.remove(&addr);
-                    first_err.get_or_insert(e);
+                    failed.actors.insert(addr);
                 }
             }
         }
-        for (owners, loaded, kind) in [
-            (&mut image.service_owner, services, "service"),
-            (&mut image.host_owner, hosts, "host"),
-        ] {
-            if let Err(e) = apply_owners(owners, loaded, kind) {
-                first_err.get_or_insert(e);
-            }
-        }
-        first_err.map_or(Ok(()), Err)
+        failed.services = apply_owners(&mut image.service_owner, services, "service");
+        failed.hosts = apply_owners(&mut image.host_owner, hosts, "host");
+        drop(image_guard);
+        self.dirty().extend(failed);
     }
 
     /// Undo all the redis additions performed by `add_actor`.
@@ -760,11 +790,10 @@ impl ActorRepo {
                 Err(e)
             }
         };
-        let synced = match guard {
-            Some(guard) => self.resync(guard).await,
-            None => Ok(()),
-        };
-        result.and(synced)
+        if let Some(guard) = guard {
+            self.resync(guard).await;
+        }
+        result
     }
 
     /// Update existing actor data. The passed actor is authoritative: attributes it no
@@ -790,8 +819,8 @@ impl ActorRepo {
         let result = self
             .try_update_actor(zpraddr, actor, policy_service_names, counters)
             .await;
-        let synced = self.resync(guard).await;
-        result.and(synced)
+        self.resync(guard).await;
+        result
     }
 
     /// The ValKey writes of [Self::update_actor], for the actor at `zpraddr`.
@@ -1031,10 +1060,7 @@ impl ActorRepo {
         counters: &Counters,
     ) -> Result<(), StoreError> {
         let _backing = self.reader.inner.backing.lock().await;
-        let mut guard = WriteGuard {
-            repo: self,
-            touched: Some(Touched::default()),
-        };
+        let mut guard = self.begin_any_write();
         for (zpr_addr, _cn) in self.list_actors(None) {
             let actor = match self.get_actor_by_zpr_addr(&zpr_addr) {
                 Ok(actor) => actor,
@@ -1052,7 +1078,8 @@ impl ActorRepo {
                 warn!(target: DB, "hostname reconcile: claim pass failed for actor {zpr_addr}, skipping: {e}");
             }
         }
-        self.resync(guard).await
+        self.resync(guard).await;
+        Ok(())
     }
 
     /// Add an actor record which must only be called after initial authentication (there
@@ -1173,8 +1200,8 @@ impl ActorRepo {
         let _backing = self.reader.inner.backing.lock().await;
         let guard = self.begin_write(zpra, None);
         let result = self.clean_up(zpra).await;
-        let synced = self.resync(guard).await;
-        result.and(synced)?;
+        self.resync(guard).await;
+        result?;
         debug!(target: DB, "removed actor from DB: addr={zpra}");
         Ok(())
     }
@@ -1332,13 +1359,13 @@ async fn load_owner(db: &Arc<dyn DbConnection>, key: &str) -> Result<Option<IpAd
 }
 
 /// Apply reloaded owner entries to one owner index of the image. An entry whose
-/// reload failed is dropped and logged, and the first such failure returned.
+/// reload failed is dropped and logged; the names of those are returned.
 fn apply_owners(
     owners: &mut HashMap<String, IpAddr>,
     loaded: Vec<(String, Result<Option<IpAddr>, StoreError>)>,
     kind: &str,
-) -> Result<(), StoreError> {
-    let mut first_err = None;
+) -> HashSet<String> {
+    let mut failed = HashSet::new();
     for (name, result) in loaded {
         match result {
             Ok(Some(addr)) => {
@@ -1350,11 +1377,11 @@ fn apply_owners(
             Err(e) => {
                 error!(target: DB, "{kind} entry reload failed, dropping it from memory: name={name}: {e}");
                 owners.remove(&name);
-                first_err.get_or_insert(e);
+                failed.insert(name);
             }
         }
     }
-    first_err.map_or(Ok(()), Err)
+    failed
 }
 
 /// returns 'actor:<ZADDR>'
@@ -1858,8 +1885,8 @@ mod test {
     }
 
     /// When the reload after a write itself fails, the touched actor is dropped
-    /// from the image (fail closed: a missing actor is not authorized). A fresh
-    /// load, once the store answers again, brings it back.
+    /// from the image (fail closed: a missing actor is not authorized). The
+    /// next write, once the store answers again, brings it back.
     #[tokio::test]
     async fn test_failed_reload_drops_actor_from_image() {
         let db = Arc::new(FakeDb::new());
@@ -1882,21 +1909,22 @@ mod test {
             Err(StoreError::NotFound(_))
         ));
         assert!(repo.list_actors(None).is_empty());
-        assert!(
-            ActorRepo::new(db)
-                .await
-                .unwrap()
-                .get_actor_by_zpr_addr(&addr)
-                .is_ok()
+        repo.rm_actor_by_zpr_addr(&"fd5a:5052::ff".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(repo.get_actor_by_zpr_addr(&addr).is_ok());
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
         );
     }
 
-    /// A write whose ValKey sequence succeeds but whose reload fails reports an
-    /// error, not success: the entry is missing from the image (fail closed),
-    /// so the caller must not believe the write took effect. A fresh load,
-    /// once the store answers again, has it.
+    /// A write whose ValKey sequence succeeds but whose reload fails reports
+    /// its own outcome (success), but the entry it could not reload is left
+    /// out of the image (fail closed) and marked dirty. The next write, on any
+    /// actor, reloads it.
     #[tokio::test]
-    async fn test_add_whose_reload_fails_reports_an_error() {
+    async fn test_failed_reload_is_repaired_by_the_next_write() {
         let db = Arc::new(FakeDb::new());
         let repo = ActorRepo::new(db.clone()).await.unwrap();
         let actor =
@@ -1906,19 +1934,20 @@ mod test {
         // `add_actor` writes `service:web` with HSET, which this fault spares;
         // the reload reads it back with HGET, which it fails.
         db.set_key_fault("service:", FaultMode::Reject);
-        let result = repo
-            .add_actor(&actor, &no_services(), &Default::default())
-            .await;
+        repo.add_actor(&actor, &no_services(), &Default::default())
+            .await
+            .expect("the ValKey writes succeeded");
         db.set_key_fault("service:", FaultMode::None);
-
-        assert!(result.is_err(), "an unsynced write must not report success");
         assert_eq!(repo.get_zpr_addr_for_service("web"), None);
+
+        let other = make_adapter_actor_defexp("fd5a:5052::f9", "other");
+        repo.add_actor(&other, &no_services(), &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(repo.get_zpr_addr_for_service("web"), Some(addr));
         assert_eq!(
-            ActorRepo::new(db)
-                .await
-                .unwrap()
-                .get_zpr_addr_for_service("web"),
-            Some(addr)
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
         );
     }
 
@@ -1951,8 +1980,9 @@ mod test {
     }
 
     /// A write dropped part-way (its caller cancelled) cannot reload what it
-    /// touched, so its guard forgets those entries from the image instead:
-    /// memory then claims nothing about them that ValKey may lack.
+    /// touched, so its guard takes those entries out of the image and marks
+    /// them dirty: memory claims nothing about them that ValKey may lack, and
+    /// the next write reloads them.
     #[tokio::test]
     async fn test_dropped_write_forgets_what_it_touched() {
         let repo = ActorRepo::new(Arc::new(FakeDb::new())).await.unwrap();
@@ -1970,6 +2000,14 @@ mod test {
             Err(StoreError::NotFound(_))
         ));
         assert_eq!(repo.get_zpr_addr_for_service("web"), None);
+
+        // The next write, on another actor, reloads them.
+        let other = make_adapter_actor_defexp("fd5a:5052::fb", "other");
+        repo.add_actor(&other, &no_services(), &Default::default())
+            .await
+            .unwrap();
+        assert!(repo.get_actor_by_zpr_addr(&addr).is_ok());
+        assert_eq!(repo.get_zpr_addr_for_service("web"), Some(addr));
     }
 
     /// The read-only handle shares the store: it sees a write made through the
