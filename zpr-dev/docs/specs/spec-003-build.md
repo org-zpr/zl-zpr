@@ -142,7 +142,7 @@ resolved:                      # diagnostics
   binaries:                    # one entry per staged binary
     - { name: ph, sha256: "...", bytes: 18234512, from: zl-zpr,
         version: "ph 0.8.0 (v0.2.0-33-g522971a6)" }   # first --version line, raw
-    - { name: zpdump, sha256: "...", bytes: 1531424, from: zl-zpr }  # not asked
+    - { name: zpr-dashboard, sha256: "...", bytes: 9433351, from: zl-zpr }  # not asked
   tests_requested: unit,netns  # the literal --test value; "default" when absent
   tests_skipped:               # every known tier that did not execute, and why
     docker: "not selected (--test unit,netns)"
