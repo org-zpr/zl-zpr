@@ -276,17 +276,18 @@ it, and what a tag means:
    a crate version. The message body is not typed by hand: a `zpr-dev
    build <sha> --test all` run that proves the commit writes it to
    `dist/tag-message.txt` in its build directory (the run prints the path),
-   and the operator adds the title line and what changed. Read the file
-   first: a tag is public, and the file's `Notes:` carry any `--note` text
-   verbatim. Then:
+   and the operator adds the title line and what changed:
 
    ```bash
-   msg=.zpr-build/<first 12 chars of sha>/dist/tag-message.txt
-   test -s "$msg" && git tag -a vX.Y.Z <sha> -F <(printf '<title>\n\n'; cat "$msg")
+   { printf '<title>\n\n' && cat .zpr-build/<first 12 chars of sha>/dist/tag-message.txt; } > tag.msg
+   # read tag.msg and add what changed: a tag is public, and its Notes:
+   # carry any --note text verbatim
+   git tag -a vX.Y.Z <sha> -F tag.msg
    ```
 
-   or edit a copy of the file and tag with `-F <copy>`. The `test -s` guard
-   matters: without it a missing file makes a tag with only a title.
+   Assemble the file first rather than piping it into `git tag`: if `cat`
+   fails inside a pipe or a process substitution, `git tag` still makes a
+   tag with only the title.
 
 2. **A crate version means compatibility, not activity.** Bump it when
    something *outside* the crate has to care (a wire format, a container

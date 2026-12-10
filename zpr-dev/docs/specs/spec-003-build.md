@@ -802,27 +802,27 @@ integration job loads the modules with `modprobe` before every script.
 ### 9.7 The tag message (zl-zipline#328)
 
 **`zpr-dev build` writes the tag message; no command reads a report
-back.** The issue proposed `zpr-dev tag-message`, which would read
-`zpr-build-report.yaml`, re-check each binary's sha256 and refuse a partial
-run. The operator chose instead to have the build record each binary's
-version in the report and write `dist/tag-message.txt` (§3). Rendering
-from the in-memory report in the same run needs no `Deserialize`, no
-compatibility story for old reports, and no sha256 re-check: a file
-written from the same digests cannot go stale. Retyping the message by
-hand is how a tag ends up claiming a tier that did not run. The file is
-written only for a proven run, so "no file" is the refusal; a
-`--allow-partial` escape was left out. Two details: the message names the
-commit by sha, never by the requested ref (`HEAD` means nothing in a
-tag), and its version lines drop the program's own name (`zplc` prints
-itself as `zpc`). Every binary that stamps `utils/build-info` is asked
-for its version, eight in all: the issue named six, but `zpdump` (in the
-compiler crate) and `vsapikey` (in `vs`) stamp one too. The notes, which
+back.** The build records each binary's version in the report and writes
+`dist/tag-message.txt` (§3), rendered from the in-memory report in the
+same run. A separate command that read the report back was the
+alternative: it would need `Deserialize`, a compatibility story for old
+reports, and a sha256 re-check of `dist/`, none of which is needed when the
+message is written from the same digests in the same run. Retyping the
+message by hand is how a tag ends up claiming a tier that did not run. The
+file is written only for a proven run, so "no file" is the refusal; there
+is no `--allow-partial` escape.
+
+Details: the message names the commit by sha, never by the requested ref
+(`HEAD` means nothing in a tag). Its version lines drop the program's own
+name (`zplc` prints itself as `zpc`). Every binary that stamps
+`utils/build-info` is asked for its version, eight in all, including
+`zpdump` (compiler crate) and `vsapikey` (`vs` crate). The notes, which
 include any `--note` text, go into the message verbatim, so the operator
-reads the file before tagging: a tag is public. The report's `version` field is optional and additive,
-so the report stays `version: 1`. Not checked: that the `git describe`
-suffix names the built sha. The binaries are built in a clean worktree at
-that sha, so the check would only test `build-info`; add it if a
-mismatched stamp ever shows up.
+reads the file before tagging: a tag is public. The report's `version`
+field is optional and additive, so the report stays `version: 1`. Not
+checked: that the `git describe` suffix names the built sha. The binaries
+are built in a clean worktree at that sha, so the check would only test
+`build-info`; add it if a mismatched stamp ever shows up.
 ([zl-zipline#328](https://github.com/org-zpr/zl-zipline/issues/328))
 
 ### 9.8 Deferred
