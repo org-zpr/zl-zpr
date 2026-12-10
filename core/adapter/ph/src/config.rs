@@ -552,6 +552,7 @@ impl Config {
             }
             _ => {}
         }
+        refuse_ipv4_mapped("self_addr", &self.self_addr)?;
         // The initial link is dialed from the substrate sockets, which are
         // bound to self_addr: an address of the other family could never be
         // dialed.
@@ -1031,7 +1032,8 @@ fn resolve_dialable_addr(key: &str, addr_str: &str) -> Result<SocketAddr, ArgsEr
              (IPv6 in square brackets, e.g. \"[2001:db8::1]:5000\"): {e}"
         ))
     })?;
-    if resolved.ip().is_unspecified() {
+    // Canonical, so a mapped `::ffff:0.0.0.0` is reported as unspecified.
+    if resolved.ip().to_canonical().is_unspecified() {
         return Err(ArgsError::ParseError(format!(
             "{key} {addr_str:?} is an unspecified address; it cannot be dialed"
         )));
@@ -1041,7 +1043,29 @@ fn resolve_dialable_addr(key: &str, addr_str: &str) -> Result<SocketAddr, ArgsEr
             "{key} {addr_str:?} has port 0; it cannot be dialed"
         )));
     }
+    refuse_ipv4_mapped(key, &resolved)?;
     Ok(resolved)
+}
+
+/// Refuse a substrate address written as an IPv4-mapped IPv6 address
+/// (`[::ffff:a.b.c.d]:port`), naming the plain IPv4 form to use instead.
+///
+/// No substrate socket can use one (zl-zipline#336): on macOS a socket bound
+/// to a mapped address cannot send to an IPv4 peer, and a peer at a mapped
+/// address is reachable from neither an IPv4 nor a real IPv6 socket. The
+/// plain IPv4 form does everything the mapped one would. `key` names the
+/// setting in the error message.
+fn refuse_ipv4_mapped(key: &str, addr: &SocketAddr) -> Result<(), ArgsError> {
+    let SocketAddr::V6(v6) = addr else {
+        return Ok(());
+    };
+    match v6.ip().to_ipv4_mapped() {
+        Some(v4) => Err(ArgsError::ParseError(format!(
+            "{key} {addr} is an IPv4-mapped IPv6 address; use {}",
+            SocketAddr::new(IpAddr::V4(v4), v6.port())
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Parse the `certificate_file` (a noise certificate) and return the CN value found within.
@@ -1232,6 +1256,42 @@ mod test {
         assert!(!ok("[fd00::1]:5000", "r@10.0.0.9:5000"));
     }
 
+    /// zl-zipline#336: an IPv4-mapped IPv6 `self_addr` (`[::ffff:a.b.c.d]`)
+    /// is refused, on a relay too, with the plain IPv4 form to use instead:
+    /// on macOS a socket bound to it cannot send to an IPv4 peer. Plain IPv4,
+    /// real IPv6 and both wildcards stay accepted.
+    #[test]
+    fn test_check_valid_refuses_ipv4_mapped_self_addr() {
+        let relay = |self_addr: &str| {
+            Config {
+                zpr_addr: vec!["fd5a:5052::2".parse().unwrap(), VISA_SERVICE_ADDR],
+                relay: true,
+                certificate_file: Some(std::env::temp_dir()),
+                auth_private_key: Some(std::env::temp_dir()),
+                private_key_data: Some("key".to_owned()),
+                control_path: std::env::temp_dir().join("ctl.sock"),
+                self_addr: self_addr.parse().unwrap(),
+                ..Config::default()
+            }
+            .check_valid()
+        };
+        for (mapped, plain) in [
+            ("[::ffff:10.0.0.1]:5000", "use 10.0.0.1:5000"),
+            ("[::ffff:0.0.0.0]:0", "use 0.0.0.0:0"),
+        ] {
+            let msg = match relay(mapped) {
+                Err(ArgsError::ParseError(msg)) => msg,
+                other => panic!("expected a ParseError for {mapped}, got {other:?}"),
+            };
+            assert!(msg.contains("self_addr"), "{msg}");
+            assert!(msg.contains("IPv4-mapped"), "{msg}");
+            assert!(msg.contains(plain), "{msg}");
+        }
+        for accepted in ["0.0.0.0:0", "10.0.0.1:5000", "[::]:5000", "[fd00::1]:5000"] {
+            assert!(relay(accepted).is_ok(), "{accepted}");
+        }
+    }
+
     /// A Zode is a relay or has an initial link, exactly one of them: a relay
     /// never dials (R4), and a Zode with neither reaches no visa service.
     #[test]
@@ -1363,6 +1423,27 @@ mod test {
         // Port 0 rejected (V4 and V6).
         assert!(resolve_dialable("203.0.113.7:0").is_err());
         assert!(resolve_dialable("[2001:db8::7]:0").is_err());
+        // IPv4-mapped IPv6 rejected, naming the plain IPv4 form
+        // (zl-zipline#336): no substrate socket could send to it.
+        for (mapped, plain) in [
+            ("[::ffff:10.0.0.1]:5000", "use 10.0.0.1:5000"),
+            ("[::ffff:203.0.113.7]:6000", "use 203.0.113.7:6000"),
+        ] {
+            let msg = match resolve_dialable(mapped) {
+                Err(ArgsError::ParseError(msg)) => msg,
+                other => panic!("expected a ParseError for {mapped}, got {other:?}"),
+            };
+            assert!(msg.contains("IPv4-mapped"), "{msg}");
+            assert!(msg.contains(plain), "{msg}");
+        }
+        assert!(resolve_dialable("[::ffff:0.0.0.0]:0").is_err());
+        // A mapped unspecified IP is refused as unspecified, not with
+        // advice to use 0.0.0.0, which nobody can dial either.
+        let msg = match resolve_dialable("[::ffff:0.0.0.0]:5000") {
+            Err(ArgsError::ParseError(msg)) => msg,
+            other => panic!("expected a ParseError, got {other:?}"),
+        };
+        assert!(msg.contains("unspecified"), "{msg}");
         // Garbage rejected.
         assert!(resolve_dialable("not an address").is_err());
         assert!(resolve_dialable("203.0.113.7").is_err());

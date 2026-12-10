@@ -527,11 +527,20 @@ would cut latency, but an unauthenticated packet must not trigger a dial.
 
 **A dial or punch never crosses address families.** `dial_interface`
 refuses a destination of the other family unless `self_addr` is the IPv6
-wildcard, and an IPv4-mapped bind counts as IPv4: a cross-family send is
-fatal to the fastpath, and the visa service does not filter `Link.peer` by
-family. The macOS IPv4-mapped bind gap is its own issue,
-[zl-zipline#336](https://github.com/org-zpr/zl-zipline/issues/336).
-[zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
+wildcard, and an IPv4-mapped destination counts as IPv4: a cross-family send
+is fatal to the fastpath, and the visa service does not filter `Link.peer` by
+family. [zl-zipline#331](https://github.com/org-zpr/zl-zipline/issues/331)
+The IPv6 wildcard is left to the route probe: on Linux its dual-stack socket
+reaches IPv4 peers; on macOS the probe refuses one, so that dial or punch is
+dropped and the pair gets no direct link.
+
+**`ph` refuses an IPv4-mapped substrate address at startup.** A `self_addr`
+or `initial_link` address written as `[::ffff:a.b.c.d]:port` is refused with
+the plain IPv4 form to use instead. On macOS a socket bound to a mapped
+address cannot send to a plain IPv4 peer, and converting destinations at
+egress would not help: the peer table keys links by exact address, so mapped
+and plain forms of one peer would not match. Plain IPv4 does everything the
+mapped form did. [zl-zipline#336](https://github.com/org-zpr/zl-zipline/issues/336)
 
 **No visa-service change, so a same-NAT pair still gets a proposal.** Two
 Zodes behind one NAT are both observed at its public address. The link
