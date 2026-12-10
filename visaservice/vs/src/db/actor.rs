@@ -1036,6 +1036,21 @@ impl ActorRepo {
                 }
             };
             touched.add_held(&self.image(), &zpr_addr);
+            // Memory may lag ValKey after a failed reload (see [Self::resync]):
+            // an actor whose removal reached ValKey can still be in the image.
+            // Claiming for it would recreate its deleted base record, so it is
+            // only reloaded, by the resync below.
+            match self.db().exists(&actor_key_for(&zpr_addr)).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(target: DB, "hostname reconcile: actor {zpr_addr} is gone from the store, reloading it");
+                    continue;
+                }
+                Err(e) => {
+                    warn!(target: DB, "hostname reconcile: failed to check actor {zpr_addr}, skipping: {e}");
+                    continue;
+                }
+            }
             touched.add_wanted(&actor);
             if let Err(e) = self
                 .claim_hostnames_for_actor(&actor, policy_service_names, counters)
@@ -2120,6 +2135,39 @@ mod test {
 
         repo.rm_actor_by_zpr_addr(&addr).await.unwrap();
         assert_eq!(repo.get_zpr_addr_for_service("web").unwrap(), None);
+        assert_eq!(
+            repo.snapshot(),
+            ActorRepo::new(db).await.unwrap().snapshot()
+        );
+    }
+
+    /// After a failed reload memory may lag ValKey (zl-zipline#347): here an
+    /// actor whose removal reached ValKey is still in the image. The hostname
+    /// reconcile must not write a claim for it, which would recreate its
+    /// deleted base record; it reloads the entry instead, so the image
+    /// converges on the removal.
+    #[tokio::test]
+    async fn test_reconcile_skips_and_reloads_an_actor_gone_from_store() {
+        let db = Arc::new(FakeDb::new());
+        let repo = ActorRepo::new(db.clone()).await.unwrap();
+        let actor = make_actor_with_hostnames("fd5a:5052::fc", "gone", &["goneh"]);
+        let addr: IpAddr = "fd5a:5052::fc".parse().unwrap();
+        repo.add_actor(&actor, &no_services(), &Default::default())
+            .await
+            .unwrap();
+        // The removal as ValKey saw it, with the image left behind.
+        repo.clean_up(&addr).await.unwrap();
+
+        repo.reconcile_hostname_claims(&no_services(), &Default::default())
+            .await
+            .unwrap();
+
+        assert!(!db.exists(&actor_key_for(&addr)).await.unwrap());
+        assert!(!db.exists(&host_key_for("goneh")).await.unwrap());
+        assert!(matches!(
+            repo.get_actor_by_zpr_addr(&addr),
+            Err(StoreError::NotFound(_))
+        ));
         assert_eq!(
             repo.snapshot(),
             ActorRepo::new(db).await.unwrap().snapshot()
