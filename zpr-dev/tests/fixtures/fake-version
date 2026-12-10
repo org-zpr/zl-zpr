@@ -1,0 +1,11 @@
+#!/bin/sh
+# Test fixture for zpr-dev's binary version probe (zl-zipline#328), used
+# through a symlink named after the binary it stands in for. It records
+# that it ran (`<link>.ran`), then answers `--version` the way a
+# utils/build-info binary does: one stamp line, then more output.
+# Checked in rather than written by the test: executing a script a test has
+# just written fails now and then with ETXTBSY while parallel tests fork.
+touch "$0.ran"
+[ "$1" = --version ] || exit 2
+echo "$(basename "$0") 1.2.3 (v0.2.0-3-gabcdef12)"
+echo second line

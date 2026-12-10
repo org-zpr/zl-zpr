@@ -1377,8 +1377,12 @@ fn write_report(
     // here, not in `tag_message`.
     match tag_message(&report).filter(|_| !build_failed) {
         Some(message) => {
+            // Written aside and renamed into place: the file's presence is
+            // the proof, so a partial write must never carry its name.
             let message_file = dist.join(TAG_MESSAGE_FILE);
-            std::fs::write(&message_file, message)
+            let partial = dist.join(format!("{TAG_MESSAGE_FILE}.partial"));
+            std::fs::write(&partial, message)
+                .and_then(|()| std::fs::rename(&partial, &message_file))
                 .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", message_file.display()))?;
             inputs
                 .listener
@@ -1422,7 +1426,7 @@ pub fn tag_message(report: &BuildReport) -> Option<String> {
 
     // The command that proves it names the sha, never the requested ref
     // (`HEAD` means nothing in a tag), and the `--test` value without the
-    // spaces the parser tolerates, so it copies as one shell argument.
+    // whitespace the parser trims, so it copies as one shell argument.
     let mut toolchain: Vec<String> = ["rustc", "go"]
         .iter()
         .filter_map(|tool| {
@@ -1445,7 +1449,12 @@ pub fn tag_message(report: &BuildReport) -> Option<String> {
     text.push_str(&format!(
         "Validated with `zpr-dev build {} --test {}` at {}\n(no tier skipped; {}):\n",
         sha(MONOREPO),
-        resolved.tests_requested.replace(' ', ""),
+        resolved
+            .tests_requested
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(","),
         resolved.built_at,
         toolchain.join(", ")
     ));
@@ -3396,14 +3405,6 @@ mod tests {
 
     // -- binary versions and the tag message (zl-zipline#328) ------------------
 
-    /// Writes an executable shell script at `path` with `body` after the
-    /// `#!/bin/sh` line.
-    fn fake_script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     /// `digest_binaries` records the first stdout line of `--version` for a
     /// binary marked `version`, raw, and never runs one that is not marked.
     #[test]
@@ -3411,15 +3412,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dist = tmp.path().join("dist");
         std::fs::create_dir_all(&dist).unwrap();
-        let marker = tmp.path().join("server-started");
-        fake_script(
-            &dist.join("tool"),
-            "[ \"$1\" = --version ] || exit 2\necho 'tool 1.2.3 (v0.2.0-3-gabcdef12)'\necho second line\n",
-        );
-        fake_script(
-            &dist.join("server"),
-            &format!("touch {}\n", marker.display()),
-        );
+        // Both are symlinks to the checked-in fixture, which leaves
+        // `<name>.ran` behind when it is run.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-version");
+        for name in ["tool", "server"] {
+            std::os::unix::fs::symlink(&fixture, dist.join(name)).unwrap();
+        }
         let recipe = recipes::Recipe {
             repo: "zl-zpr",
             steps: &[],
@@ -3443,7 +3441,10 @@ mod tests {
             Some("tool 1.2.3 (v0.2.0-3-gabcdef12)")
         );
         assert_eq!(binaries[1].version, None);
-        assert!(!marker.exists(), "a binary not marked `version` was run");
+        assert!(
+            !dist.join("server.ran").exists(),
+            "a binary not marked `version` was run"
+        );
     }
 
     /// A version is skip-serialized when absent, so the report's shape is
@@ -3645,6 +3646,12 @@ Notes:
             message.contains("--test unit,netns,docker` at"),
             "{message}"
         );
+        spaced.resolved.tests_requested = "unit,\tnetns ,docker".to_string();
+        let message = tag_message(&spaced).unwrap();
+        assert!(
+            message.contains("--test unit,netns,docker` at"),
+            "{message}"
+        );
     }
 
     /// The `Message` texts a recorder saw, in order.
@@ -3700,6 +3707,8 @@ Notes:
         let (_tmp, dist, said) = write_fixture_report("all", proven_report().resolved.tiers, false);
         let message = std::fs::read_to_string(dist.join(TAG_MESSAGE_FILE)).unwrap();
         assert!(message.starts_with("zl-zpr:  "), "{message}");
+        // Nothing is left of the write-aside file.
+        assert_eq!(std::fs::read_dir(&dist).unwrap().count(), 2);
         assert!(
             said.contains(&format!(
                 "tag message: {}",
