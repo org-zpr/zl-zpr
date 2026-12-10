@@ -283,7 +283,7 @@ it, and what a tag means:
    # read tag.msg and add what changed: a tag is public, and its Notes:
    # carry any --note text verbatim
    sha=<full 40-char sha>
-   grep -q "^Validated with \`zpr-dev build $sha " tag.msg && git tag -a vX.Y.Z "$sha" -F tag.msg
+   grep -q "^Validated with \`zpr-dev build $sha " tag.msg && git tag -a --cleanup=verbatim vX.Y.Z "$sha" -F tag.msg
    ```
 
    Each step guards the tag on its own, because the two are run apart
