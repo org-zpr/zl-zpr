@@ -11,7 +11,7 @@ mod reauth;
 mod revocation;
 mod visa;
 
-pub use actor::{ActorRepo, Role, ServiceEntry};
+pub use actor::{ActorReader, ActorRepo, Role, ServiceEntry};
 pub use db_redis::RedisDb;
 pub use denylist::BootstrapDenylist;
 pub use link::LinkRepo;
@@ -147,7 +147,17 @@ pub enum DbOp {
         set_key: String,
         member: String,
     },
+    SAdd {
+        set_key: String,
+        member: String,
+    },
     HSet {
+        hash_key: String,
+        field: String,
+        value: String,
+    },
+    /// Set `field` only if the hash has no such field yet (HSETNX).
+    HSetNx {
         hash_key: String,
         field: String,
         value: String,

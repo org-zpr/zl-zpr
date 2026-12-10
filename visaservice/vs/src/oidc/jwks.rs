@@ -9,7 +9,7 @@
 //! Proxy resolution is the caller's job (zipline#10, wired in zipline#19): when
 //! policy names a `jwks_proxy_service`, `PolicyMgr::build_state` builds a
 //! resolver that looks up the providing actor with
-//! `ActorRepo::get_zpr_addr_for_service` and pairs it with the port from the
+//! `ActorReader::get_zpr_addr_for_service` and pairs it with the port from the
 //! policy `Service.endpoints` scope, yielding `http://[zpr-addr]:port`.
 //! Because providers come and go, the key source takes a [`ProxyResolver`]
 //! callback and re-invokes it on **every** refresh rather than pinning

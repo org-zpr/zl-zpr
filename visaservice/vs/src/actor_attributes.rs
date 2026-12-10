@@ -181,7 +181,7 @@ pub(crate) async fn commit_refresh(
         return Err(conflict(None::<IpAddr>));
     };
     let ops = asm.topo_mgr.ops().await;
-    let commit_guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let commit_guard = asm.policy_mgr.lock_node_commit().await;
     let is_node = read_before.is_node();
     if is_node && asm.policy_mgr.get_current_snapshot().vinst() != prepared_vinst {
         debug!(target: VREQ, "not committing attribute refresh for node {zpr_addr}: the policy changed while it was fetched");
@@ -275,7 +275,7 @@ pub(crate) async fn restamp_node_services(
     policy: &Policy,
     zpr_addr: &IpAddr,
 ) -> Result<bool, ServiceError> {
-    let _node_commit = asm.policy_mgr.node_commit_lock.lock().await;
+    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let Some(mut node) = asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await? else {
         return Ok(false);
     };
@@ -2023,7 +2023,7 @@ mod refresh_commit {
         // The default test policy grants nothing, and the sweep nodes provide nothing.
         let (asm, node_a, db) = build_sweep_asm_with_db(false).await;
         let policy = asm.policy_mgr.get_current();
-        db.set_hset_fault(FaultMode::Reject);
+        db.set_key_fault("actor:", FaultMode::Reject);
 
         assert!(!restamp_node_services(&asm, &policy, &node_a).await.unwrap());
         let nobody: IpAddr = "fd5a:5052:3000::99".parse().unwrap();

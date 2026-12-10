@@ -502,7 +502,7 @@ async fn resume_node_actor_for_open(
             "internal error during open".to_string(),
         )
     };
-    let _guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let _guard = asm.policy_mgr.lock_node_commit().await;
     let mut existing_actor = match asm.actor_mgr.get_actor_by_zpr_addr(&node_zpr_addr).await {
         Ok(Some(actor)) => actor,
         Ok(None) => return Err((vsapi::ErrorCode::OutOfSync, "no state".to_string())),
@@ -558,7 +558,7 @@ async fn mint_login_nonce_for_handle(
     node_addr: IpAddr,
     session: &str,
 ) -> Result<(String, SystemTime), MintError> {
-    let _guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let _guard = asm.policy_mgr.lock_node_commit().await;
     if recheck_before_commit(asm, &node_addr, Expect::Session(session), None)
         .await
         .is_err()
@@ -607,7 +607,7 @@ async fn add_node_serialized(
     node_actor: &Actor,
     reconnect: bool,
 ) -> Result<(), ServiceError> {
-    let _guard = asm.policy_mgr.node_commit_lock.lock().await;
+    let _guard = asm.policy_mgr.lock_node_commit().await;
     if let Some(addr) = node_actor.get_zpr_addr()
         && recheck_before_commit(asm, addr, Expect::None, actor_prepared_vinst(node_actor)).await?
             == CommitRecheck::PolicyMoved
@@ -633,24 +633,18 @@ async fn add_node_serialized(
         Some(addr) => asm.actor_mgr.get_actor_by_zpr_addr(addr).await?,
         None => None,
     };
-    let stored_exists = stored.is_some();
     let attrs_dropped = stored.is_some_and(|stored| attributes_dropped(&stored, &node_actor));
     if !reconnect && let Some(addr) = node_actor.get_zpr_addr() {
         reset_node_state(asm, ops, addr).await?;
     }
     // A write that drops attributes records its revocation obligation first and
     // holds the guard across the write only -- innermost, inside the topology guard
-    // and the node commit lock (zl-zipline#289). The obligation names the node: if
-    // the write fails after cleaning the actor up, the reconciler revokes its visas
-    // although the sweep can no longer judge them. A Reset that replaces a stored
-    // actor records one too, drop or not: its replacing write deletes the stored
-    // actor first, so a failed one leaves the node's visas with no actor to judge
-    // them by (VS#79 review).
-    // ponytail: a Reset of a known node costs one full sweep; record only once the
-    // write has failed if Resets ever get frequent enough for that to matter.
-    let replaces_stored = !reconnect && stored_exists;
+    // and the node commit lock (zl-zipline#289). The obligation names the node. A
+    // failed write needs none: an actor write is one transaction (zl-zipline#327),
+    // so a failed one, a replacing write included, leaves the stored actor as it
+    // was.
     let obligation = match node_actor.get_zpr_addr() {
-        Some(addr) if attrs_dropped || replaces_stored => Some(
+        Some(addr) if attrs_dropped => Some(
             asm.revocations
                 .begin(Obligation::attributes(vec![*addr]))
                 .await?,
@@ -1667,7 +1661,7 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
         // A Reset's teardown of the node's old state runs inside
         // add_node_serialized, under the topology guard held here and the node
         // commit lock it takes, after the generation recheck (#63 review).
-        // The add_node call will clean up after ifself if it fails.
+        // A failed add_node leaves the stored actor as it was (zl-zipline#327).
         if let Err(e) = add_node_serialized(&self.asm, &ops, &node_actor, self.reconnect).await {
             undo.undo(&self.asm, Some(&ops)).await;
             drop(ops);
@@ -3370,7 +3364,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(crate::db::ActorRepo::new(asm.state_db.clone())),
+            asm.actor_mgr.actor_reader(),
             None,
             crate::config::VSConfig::default().get_vs_addr(),
         )
@@ -4836,7 +4830,7 @@ mod tests {
                 Arc::new(TrustedServicesMgr::new()),
                 PathBuf::from("."),
                 PathBuf::from("."),
-                Arc::new(crate::db::ActorRepo::new(asm.state_db.clone())),
+                asm.actor_mgr.actor_reader(),
                 None,
                 crate::config::VSConfig::default().get_vs_addr(),
             )
@@ -6314,11 +6308,12 @@ mod tests {
             session_replacement_drops_the_login(false).await;
         }
 
-        /// Local review (Codex P1): a reconnect whose write fails after the actor's
-        /// attributes were committed (here the services write) has already
-        /// dropped the login. It still reports the drop, so `authenticate` sweeps on
-        /// its error path too; a later authentication would compare against the
-        /// reduced actor and see no loss.
+        /// Local review (Codex P1), restated for atomic actor writes
+        /// (zl-zipline#327): a reconnect whose write fails commits nothing, so
+        /// the stored actor keeps its login. It still reports the possible
+        /// drop, so `authenticate` sweeps on its error path too: the sweep
+        /// judges the stored actor, and a pass with nothing to revoke is
+        /// harmless.
         #[tokio::test]
         async fn test_failed_reconnect_write_still_reports_the_drop() {
             use crate::connection_control::tests::{
@@ -6333,11 +6328,11 @@ mod tests {
 
             crate::event_mgr::reconcile_obligations(&asm).await;
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            db.set_del_fault(crate::db::FaultMode::Reject);
+            db.set_key_fault("actor:", crate::db::FaultMode::Reject);
             let ops = asm.topo_mgr.ops().await;
             let result = add_node_serialized(&asm, &ops, &fresh, true).await;
             drop(ops);
-            db.set_del_fault(crate::db::FaultMode::None);
+            db.set_key_fault("actor:", crate::db::FaultMode::None);
             assert!(result.is_err(), "the injected fault fails the write");
             let stored = asm
                 .actor_mgr
@@ -6345,7 +6340,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(!has_user_attrs(&stored), "the attributes were committed");
+            assert!(has_user_attrs(&stored), "nothing was committed");
             assert_eq!(
                 attribute_obligation_actors(&asm).await,
                 vec![addr],
@@ -6353,22 +6348,22 @@ mod tests {
             );
 
             crate::event_mgr::reconcile_obligations(&asm).await;
-            assert_eq!(
-                asm.visa_mgr
+            assert!(
+                !asm.visa_mgr
                     .get_pending_revoke_visa_ids_for_node(&addr)
                     .await
-                    .unwrap(),
-                vec![id]
+                    .unwrap()
+                    .contains(&id),
+                "the login is still stored, so its visa stands"
             );
         }
 
-        /// zl-zipline#289 (VS#79 Copilot r2): a `Reset` whose replacing write fails
-        /// deletes the stored actor even when it drops no attribute, and the sweep
-        /// skips visas of an actor it cannot resolve. So a Reset that replaces a
-        /// stored actor records an obligation naming the node before its write, and
-        /// the reconciler revokes the vanished actor's visas.
+        /// zl-zipline#289 (VS#79 Copilot r2), zl-zipline#327: a Reset whose replacing
+        /// write fails leaves the stored actor as it was, since an actor write is one
+        /// transaction. A Reset that drops no attribute therefore records no
+        /// obligation: there is no vanished actor whose visas need revoking.
         #[tokio::test]
-        async fn test_failed_reset_without_a_drop_records_an_obligation() {
+        async fn test_failed_reset_without_a_drop_records_no_obligation() {
             use crate::connection_control::tests::{create_zode_files_visa, zode_fixture_on};
             let (asm, _event_rx, db) =
                 crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
@@ -6378,24 +6373,23 @@ mod tests {
             crate::event_mgr::reconcile_obligations(&asm).await;
 
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            db.set_hset_fault(crate::db::FaultMode::Reject); // the replacing write fails
+            db.set_key_fault("actor:", crate::db::FaultMode::Reject); // the replacing write fails
             let ops = asm.topo_mgr.ops().await;
             let result = add_node_serialized(&asm, &ops, &fresh, false).await;
             drop(ops);
-            db.set_hset_fault(crate::db::FaultMode::None);
+            db.set_key_fault("actor:", crate::db::FaultMode::None);
             assert!(result.is_err(), "the injected fault fails the write");
             assert!(
                 asm.actor_mgr
                     .get_actor_by_zpr_addr(&addr)
                     .await
                     .unwrap()
-                    .is_none(),
-                "the failed replacing write deleted the stored actor"
+                    .is_some(),
+                "the failed replacing write leaves the stored actor as it was"
             );
-            assert_eq!(
-                attribute_obligation_actors(&asm).await,
-                vec![addr],
-                "the Reset must leave an obligation naming the vanished node"
+            assert!(
+                attribute_obligation_actors(&asm).await.is_empty(),
+                "a Reset that drops nothing records no obligation"
             );
         }
 
@@ -6588,7 +6582,7 @@ mod tests {
             let asm = Arc::new(new_assembly_for_tests(None).await);
             let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
             stamp_new_session(&mut node);
-            let guard = asm.policy_mgr.node_commit_lock.lock().await;
+            let guard = asm.policy_mgr.lock_node_commit().await;
             let task = tokio::spawn({
                 let asm = asm.clone();
                 async move {
@@ -6688,7 +6682,7 @@ mod tests {
                 .add_node(&node, false, &Default::default())
                 .await
                 .unwrap();
-            let guard = asm.policy_mgr.node_commit_lock.lock().await;
+            let guard = asm.policy_mgr.lock_node_commit().await;
             let task = tokio::spawn({
                 let asm = asm.clone();
                 async move {
@@ -7519,6 +7513,34 @@ mod tests {
                     );
                     drop(held);
                     assert!(call.await.unwrap().is_ok(), "then the mint goes ahead");
+                })
+                .await;
+        }
+
+        /// zl-zipline#327: a cancelled disconnect's actor removal may still be in flight,
+        /// and once it commits its post-commit step drops the joiner's observation. So the
+        /// request records the new observation only after every actor write in flight has
+        /// landed; otherwise that step could erase it.
+        #[tokio::test]
+        async fn bootstrap_records_the_observation_after_actor_writes_in_flight() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, relay, zode) = join_net_unconnected_joiner().await;
+                    let handle = handle_for(&asm, &relay).await;
+                    let in_flight = asm.actor_mgr.actor_reader().hold_writes().await;
+                    let call =
+                        tokio::task::spawn_local(async move { request(&handle, "zode.zpr").await });
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    assert!(
+                        !asm.observed_substrate.contains_key(&zode),
+                        "no observation is recorded while an actor write is in flight"
+                    );
+                    drop(in_flight);
+                    assert!(call.await.unwrap().is_ok());
+                    assert_eq!(
+                        asm.observed_substrate.get(&zode).map(|e| *e),
+                        Some(OBSERVED.parse().unwrap())
+                    );
                 })
                 .await;
         }
