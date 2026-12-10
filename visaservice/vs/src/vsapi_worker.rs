@@ -3370,7 +3370,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(crate::db::ActorRepo::new(asm.state_db.clone())),
+            asm.actor_mgr.actor_reader(),
             None,
             crate::config::VSConfig::default().get_vs_addr(),
         )
@@ -4836,7 +4836,7 @@ mod tests {
                 Arc::new(TrustedServicesMgr::new()),
                 PathBuf::from("."),
                 PathBuf::from("."),
-                Arc::new(crate::db::ActorRepo::new(asm.state_db.clone())),
+                asm.actor_mgr.actor_reader(),
                 None,
                 crate::config::VSConfig::default().get_vs_addr(),
             )

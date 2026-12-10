@@ -1383,7 +1383,7 @@ mod tests {
             Arc::new(TrustedServicesMgr::new()),
             PathBuf::from("."),
             PathBuf::from("."),
-            Arc::new(crate::db::ActorRepo::new(db)),
+            crate::db::ActorRepo::new(db).await.unwrap().reader(),
             None,
             crate::config::VSConfig::default().get_vs_addr(),
         )
@@ -1397,9 +1397,9 @@ mod tests {
     }
 
     /// Build an ActorMgr over the given db.
-    fn make_actor_mgr(db: Arc<FakeDb>) -> ActorMgr {
+    async fn make_actor_mgr(db: Arc<FakeDb>) -> ActorMgr {
         ActorMgr::new(
-            ActorRepo::new(db.clone()),
+            ActorRepo::new(db.clone()).await.unwrap(),
             NodeRepo::new(db),
             Arc::new(Counters::default()),
         )
@@ -1412,7 +1412,7 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone());
+        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         // connect_via node `a` must already exist in the router.
@@ -1443,7 +1443,7 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone());
+        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         // Pre-create both nodes and the router link directly, WITHOUT persisting an edge.
@@ -1483,7 +1483,7 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone());
+        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         topo.add_node(a).unwrap();
@@ -1530,7 +1530,7 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone());
+        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         // Pre-create both nodes and the router link so `b` is already connected over `a`
@@ -1574,7 +1574,7 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone());
+        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         topo.add_node(a).unwrap();
@@ -2227,7 +2227,7 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr_with_cns(db.clone(), a, b).await;
-        let actor_mgr = make_actor_mgr(db.clone());
+        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         topo.add_node(a).unwrap();
         let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
@@ -2603,7 +2603,7 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr_with_cns(db.clone(), a, b).await;
-        let actor_mgr = make_actor_mgr(db.clone());
+        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         topo.add_node(a).unwrap();
         // B is a router node already (it reported), but has no link yet.

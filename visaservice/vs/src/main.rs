@@ -287,13 +287,21 @@ async fn main() -> std::process::ExitCode {
     let (vreq_tx, vreq_rx) =
         mpsc::channel::<visareq_worker::VisaRequestJob>(config::VISA_REQUEST_QUEUE_DEPTH);
 
-    let actor_mgr = match create_actor_mgr(db_handle.clone(), counters.clone()).await {
-        Ok(adb) => adb,
+    // The one actor store of this process (zl-zipline#347): loaded here, after
+    // the instance lock and any --clear-state. The actor manager holds the
+    // read-write handle, the policy manager a read-only one.
+    let actor_repo = match db::ActorRepo::new(db_handle.clone()).await {
+        Ok(repo) => repo,
         Err(e) => {
             error!(target: MAIN, "failed to instantiate actor database: {}", e);
             return std::process::ExitCode::FAILURE;
         }
     };
+    let actor_mgr = ActorMgr::new(
+        actor_repo.clone(),
+        db::NodeRepo::new(db_handle.clone()),
+        counters.clone(),
+    );
 
     // The policy manager builds the trusted service stores as part of every policy
     // transaction, so it needs the manager and the attribute file directory up front.
@@ -321,10 +329,10 @@ async fn main() -> std::process::ExitCode {
 
     // Initialize the policy manager either from provided policy-container or from database.
     let policy_mgr = {
-        // The policy manager gets its own ActorRepo handle over the shared DB:
-        // the JWKS proxy resolver looks up the actor providing a policy-named
-        // proxy service on every refresh.
-        let actor_repo = Arc::new(db::ActorRepo::new(db_handle.clone()));
+        // The policy manager reads actor state only: the JWKS proxy resolver
+        // looks up the actor providing a policy-named proxy service on every
+        // refresh.
+        let actor_reader = actor_repo.reader();
         let policy_mgr_res = match initial_policy_bytes {
             Some(p) => {
                 PolicyMgr::new_with_initial_policy(
@@ -334,7 +342,7 @@ async fn main() -> std::process::ExitCode {
                     ts_mgr.clone(),
                     file_ts_dir,
                     ts_secrets_dir,
-                    actor_repo,
+                    actor_reader,
                     oidc_refresh,
                     cfg.get_vs_addr(),
                 )
@@ -347,7 +355,7 @@ async fn main() -> std::process::ExitCode {
                     ts_mgr.clone(),
                     file_ts_dir,
                     ts_secrets_dir,
-                    actor_repo,
+                    actor_reader,
                     oidc_refresh,
                     cfg.get_vs_addr(),
                 )
@@ -824,16 +832,6 @@ fn load_config(explicit: Option<&std::path::Path>) -> Result<VSConfig, ServiceEr
             }
         }
     }
-}
-
-async fn create_actor_mgr(
-    dbh: Arc<dyn DbConnection>,
-    counters: Arc<Counters>,
-) -> Result<ActorMgr, ServiceError> {
-    let adb = db::ActorRepo::new(dbh.clone());
-    let ndb = db::NodeRepo::new(dbh);
-    let mgr = ActorMgr::new(adb, ndb, counters);
-    Ok(mgr)
 }
 
 // TODO: This belongs somewhere else. Must be run every time we load a new policy.

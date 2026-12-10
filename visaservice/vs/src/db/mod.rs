@@ -11,7 +11,7 @@ mod reauth;
 mod revocation;
 mod visa;
 
-pub use actor::{ActorRepo, Role, ServiceEntry};
+pub use actor::{ActorReader, ActorRepo, Role, ServiceEntry};
 pub use db_redis::RedisDb;
 pub use denylist::BootstrapDenylist;
 pub use link::LinkRepo;
