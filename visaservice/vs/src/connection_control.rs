@@ -11354,7 +11354,7 @@ pub(crate) mod tests {
             .try_record_event_for_tests(crate::event_mgr::VsEvent::Reconcile)
         {}
 
-        db.set_hset_fault(crate::db::FaultMode::Reject);
+        db.set_key_fault("actor:", crate::db::FaultMode::Reject);
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             cc.reauthorize_actor(
@@ -11367,7 +11367,7 @@ pub(crate) mod tests {
         )
         .await
         .expect("a failed write must not wait on the full event queue");
-        db.set_hset_fault(crate::db::FaultMode::None);
+        db.set_key_fault("actor:", crate::db::FaultMode::None);
         assert!(result.is_err(), "the failed write is reported");
         assert!(
             asm.policy_mgr.node_commit_lock.try_lock().is_ok(),
@@ -11388,7 +11388,7 @@ pub(crate) mod tests {
             crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
         let cn = "zode-am.zpr";
         let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
-        db.set_hset_fault(crate::db::FaultMode::ApplyThenError);
+        db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenError);
         let nonce = mint_zode_nonce(&cc, addr);
         let result = cc
             .reauthorize_actor(
@@ -11425,7 +11425,7 @@ pub(crate) mod tests {
         };
         let token = token.id_token.clone();
 
-        db.set_hset_fault(crate::db::FaultMode::ApplyThenErrorOnce);
+        db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenErrorOnce);
         cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
             .await
             .expect_err("the failed write is reported");
@@ -11444,31 +11444,29 @@ pub(crate) mod tests {
             .expect("the same token renews once the store recovers");
     }
 
-    /// zl-zipline#322: a renewal whose actor write fails part-way and whose
-    /// rollback fails too leaves no session it cannot account for: the actor
-    /// is disconnected, as after a failed login rollback, and must
-    /// authenticate again.
+    /// zl-zipline#322, restated for atomic actor writes (zl-zipline#327): a
+    /// renewal whose actor write keeps failing (the reply lost every time)
+    /// leaves memory, which is authoritative, at the pre-renewal actor: the
+    /// session anchors do not advance.
     #[tokio::test]
-    async fn test_failed_renewal_rollback_disconnects() {
+    async fn test_renewal_lost_reply_keeps_the_session_anchors() {
         let (asm, _event_rx, db) =
             crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
         let cn = "zode-322y.zpr";
         let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
+        let before = google_anchors(&stored_actor(&asm, addr).await);
         let blobs = zode_renewal_blobs(&asm, addr, &privkey, cn).await;
 
-        db.set_hset_fault(crate::db::FaultMode::ApplyThenError);
+        db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenError);
         cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
             .await
             .expect_err("the failed write is reported");
-        db.set_hset_fault(crate::db::FaultMode::None);
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&addr)
-                .await
-                .unwrap()
-                .is_none(),
-            "the actor whose renewal could not be rolled back is disconnected"
+        db.set_key_fault("actor:", crate::db::FaultMode::None);
+        assert_eq!(
+            google_anchors(&stored_actor(&asm, addr).await),
+            before,
+            "memory keeps the pre-renewal session anchors"
         );
     }
 

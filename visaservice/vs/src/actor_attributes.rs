@@ -2023,7 +2023,7 @@ mod refresh_commit {
         // The default test policy grants nothing, and the sweep nodes provide nothing.
         let (asm, node_a, db) = build_sweep_asm_with_db(false).await;
         let policy = asm.policy_mgr.get_current();
-        db.set_hset_fault(FaultMode::Reject);
+        db.set_key_fault("actor:", FaultMode::Reject);
 
         assert!(!restamp_node_services(&asm, &policy, &node_a).await.unwrap());
         let nobody: IpAddr = "fd5a:5052:3000::99".parse().unwrap();

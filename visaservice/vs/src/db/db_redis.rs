@@ -275,6 +275,16 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
             DbOp::SRem { set_key, member } => {
                 piper.srem(set_key, member);
             }
+            DbOp::SAdd { set_key, member } => {
+                piper.sadd(set_key, member);
+            }
+            DbOp::HSetNx {
+                hash_key,
+                field,
+                value,
+            } => {
+                piper.hset_nx(hash_key, field, value);
+            }
             DbOp::HSet {
                 hash_key,
                 field,

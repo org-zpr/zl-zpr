@@ -6314,11 +6314,12 @@ mod tests {
             session_replacement_drops_the_login(false).await;
         }
 
-        /// Local review (Codex P1): a reconnect whose write fails after the actor's
-        /// attributes were committed (here the services write) has already
-        /// dropped the login. It still reports the drop, so `authenticate` sweeps on
-        /// its error path too; a later authentication would compare against the
-        /// reduced actor and see no loss.
+        /// Local review (Codex P1), restated for atomic actor writes
+        /// (zl-zipline#327): a reconnect whose write fails commits nothing, so
+        /// the stored actor keeps its login. It still reports the possible
+        /// drop, so `authenticate` sweeps on its error path too: the sweep
+        /// judges the stored actor, and a pass with nothing to revoke is
+        /// harmless.
         #[tokio::test]
         async fn test_failed_reconnect_write_still_reports_the_drop() {
             use crate::connection_control::tests::{
@@ -6333,11 +6334,11 @@ mod tests {
 
             crate::event_mgr::reconcile_obligations(&asm).await;
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            db.set_del_fault(crate::db::FaultMode::Reject);
+            db.set_key_fault("actor:", crate::db::FaultMode::Reject);
             let ops = asm.topo_mgr.ops().await;
             let result = add_node_serialized(&asm, &ops, &fresh, true).await;
             drop(ops);
-            db.set_del_fault(crate::db::FaultMode::None);
+            db.set_key_fault("actor:", crate::db::FaultMode::None);
             assert!(result.is_err(), "the injected fault fails the write");
             let stored = asm
                 .actor_mgr
@@ -6345,7 +6346,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(!has_user_attrs(&stored), "the attributes were committed");
+            assert!(has_user_attrs(&stored), "nothing was committed");
             assert_eq!(
                 attribute_obligation_actors(&asm).await,
                 vec![addr],
@@ -6353,20 +6354,20 @@ mod tests {
             );
 
             crate::event_mgr::reconcile_obligations(&asm).await;
-            assert_eq!(
-                asm.visa_mgr
+            assert!(
+                !asm.visa_mgr
                     .get_pending_revoke_visa_ids_for_node(&addr)
                     .await
-                    .unwrap(),
-                vec![id]
+                    .unwrap()
+                    .contains(&id),
+                "the login is still stored, so its visa stands"
             );
         }
 
-        /// zl-zipline#289 (VS#79 Copilot r2): a `Reset` whose replacing write fails
-        /// deletes the stored actor even when it drops no attribute, and the sweep
-        /// skips visas of an actor it cannot resolve. So a Reset that replaces a
-        /// stored actor records an obligation naming the node before its write, and
-        /// the reconciler revokes the vanished actor's visas.
+        /// zl-zipline#289 (VS#79 Copilot r2): a Reset that replaces a stored actor
+        /// records an obligation naming the node before its write. Since actor
+        /// writes are atomic (zl-zipline#327), a failed replacing write leaves the
+        /// stored actor as it was, and the obligation stays recorded.
         #[tokio::test]
         async fn test_failed_reset_without_a_drop_records_an_obligation() {
             use crate::connection_control::tests::{create_zode_files_visa, zode_fixture_on};
@@ -6378,19 +6379,19 @@ mod tests {
             crate::event_mgr::reconcile_obligations(&asm).await;
 
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            db.set_hset_fault(crate::db::FaultMode::Reject); // the replacing write fails
+            db.set_key_fault("actor:", crate::db::FaultMode::Reject); // the replacing write fails
             let ops = asm.topo_mgr.ops().await;
             let result = add_node_serialized(&asm, &ops, &fresh, false).await;
             drop(ops);
-            db.set_hset_fault(crate::db::FaultMode::None);
+            db.set_key_fault("actor:", crate::db::FaultMode::None);
             assert!(result.is_err(), "the injected fault fails the write");
             assert!(
                 asm.actor_mgr
                     .get_actor_by_zpr_addr(&addr)
                     .await
                     .unwrap()
-                    .is_none(),
-                "the failed replacing write deleted the stored actor"
+                    .is_some(),
+                "the failed replacing write leaves the stored actor as it was"
             );
             assert_eq!(
                 attribute_obligation_actors(&asm).await,

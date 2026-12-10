@@ -147,7 +147,17 @@ pub enum DbOp {
         set_key: String,
         member: String,
     },
+    SAdd {
+        set_key: String,
+        member: String,
+    },
     HSet {
+        hash_key: String,
+        field: String,
+        value: String,
+    },
+    /// Set `field` only if the hash has no such field yet (HSETNX).
+    HSetNx {
         hash_key: String,
         field: String,
         value: String,

@@ -1078,9 +1078,9 @@ mod tests {
         }
         record_attribute_obligation(&asm, vec![]).await;
 
-        db.set_hset_fault(crate::db::FaultMode::Reject); // the refreshed actor's write fails
+        db.set_key_fault("actor:", crate::db::FaultMode::Reject); // the refreshed actor's write fails
         reconcile_obligations(&asm).await;
-        db.set_hset_fault(crate::db::FaultMode::None);
+        db.set_key_fault("actor:", crate::db::FaultMode::None);
         assert!(
             !pending(&asm).await.is_empty(),
             "a refresh that could not be persisted must leave the obligation pending"
