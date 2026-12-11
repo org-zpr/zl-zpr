@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::error;
 
 use crate::actor_mgr::ActorMgr;
 use crate::admin_apikeys::ReloadableApiKeys;
@@ -80,11 +79,14 @@ impl Assembly {
             .collect()
     }
 
-    /// Graceful shutdown routine.  Not guaranteed to be called
-    pub async fn shutdown(self: &Arc<Self>) {
-        if let Err(e) = self.state_db.shutdown_cleanup().await {
-            error!("Error during DB shutdown cleanup: {e}");
-        }
+    /// Stop the visa service's writers and release its instance lock, on
+    /// every exit once the assembly exists (a signal, a listener that ended,
+    /// a startup error). The control journal's applier is stopped first, so
+    /// it can no longer write once a replacement instance takes the lock.
+    /// Not guaranteed to be called: a crash skips it, and the lock expires.
+    pub async fn shutdown(&self) {
+        self.journal.stop().await;
+        crate::release_held_locks(self.state_db.as_ref()).await;
     }
 }
 

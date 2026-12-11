@@ -515,13 +515,8 @@ impl ActorMgr {
     pub async fn get_adapters_connected_to_node(
         &self,
         node_addr: &IpAddr,
-    ) -> Result<Vec<IpAddr>, ServiceError> {
-        Ok(self
-            .node_db
-            .get_connected_adapters(node_addr)
-            .await?
-            .into_iter()
-            .collect())
+    ) -> Result<Vec<IpAddr>, StoreError> {
+        self.node_db.get_connected_adapters(node_addr).await
     }
 
     /// Get the node address that the actor is "docked" to.

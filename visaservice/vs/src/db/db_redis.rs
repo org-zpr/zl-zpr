@@ -198,12 +198,15 @@ impl DbConnection for RedisDb {
     }
 
     async fn shutdown_cleanup(&self) -> DbResult<()> {
-        // Note that this holds the lock across the redis I/O calls.
+        // Note that this holds the lock across the redis I/O calls. Best
+        // effort: every lock is tried, and the last error is returned.
+        let mut released = Ok(());
         for ldesc in self.locks.lock().await.drain() {
-            // Best effort... this call produce an error.
-            let _ = self.release_lock_in_redis(&ldesc).await;
+            if let Err(e) = self.release_lock_in_redis(&ldesc).await {
+                released = Err(e);
+            }
         }
-        Ok(())
+        released
     }
 
     async fn acquire_or_renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {

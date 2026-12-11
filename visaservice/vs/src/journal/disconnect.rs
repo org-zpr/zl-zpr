@@ -158,19 +158,39 @@ impl Plan {
 /// ones they need kept apart from a disconnect, in their order -- the topology
 /// operation lock, then the node commit lock -- and then holds the actor and
 /// visa stores' writes, across the plan, the commit and the apply.
-pub(super) async fn run(asm: &Arc<Assembly>, op: &Operation, request: &Disconnect) -> Committed {
+///
+/// ## Errors
+/// A store error the commit cannot wait out ([super::Journal::commit]).
+pub(super) async fn run(
+    asm: &Arc<Assembly>,
+    op: &Operation,
+    request: &Disconnect,
+) -> Result<Committed, StoreError> {
     let topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let docked = docked_adapters(asm, &request.addr).await;
     // The mark goes up before the plan reads the visa set, for every actor the
     // disconnect can remove (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths
     // consistent").
-    let scope = std::iter::once(request.addr).chain(docked.iter().copied());
-    let _in_progress = asm.journal.mark.begin(Scope::Actors(scope.collect()));
+    let scope = std::iter::once(request.addr).chain(docked.iter().flatten().flatten().copied());
+    let in_progress = asm.journal.mark.begin(Scope::Actors(scope.collect()));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
-    let mut plan = plan(asm, &topo, request, &docked, &actor_writes, &visa_writes);
+    let mut plan = match &docked {
+        Ok(docked) => plan(
+            asm,
+            &topo,
+            request,
+            docked.as_deref(),
+            &actor_writes,
+            &visa_writes,
+        ),
+        Err(e) => Plan::none(Outcome::Rejected(format!(
+            "cannot read the adapters docked at {}: {e}",
+            request.addr
+        ))),
+    };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &request.addr,
@@ -180,10 +200,21 @@ pub(super) async fn run(asm: &Arc<Assembly>, op: &Operation, request: &Disconnec
 
     let about = about(request, &plan);
     let ops = std::mem::take(&mut plan.ops);
-    let committed = asm
+    let committed = match asm
         .journal
         .commit(op, plan.outcome.clone(), about, ops)
-        .await;
+        .await
+    {
+        Ok(committed) => committed,
+        Err(e) => {
+            // The store may hold part of the commit, and memory does not
+            // follow it. The mark stays up for these actors until the visa
+            // service restarts, so no visa is issued for them from memory the
+            // store may no longer match.
+            std::mem::forget(in_progress);
+            return Err(e);
+        }
+    };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &request.addr,
@@ -205,44 +236,47 @@ pub(super) async fn run(asm: &Arc<Assembly>, op: &Operation, request: &Disconnec
         crate::visareq_worker::race_gate::Point::AfterApply,
     )
     .await;
-    committed
+    Ok(committed)
 }
 
-/// The adapters docked at `addr` (none unless it is a node): those memory
-/// records, and those the store records. A docking write whose caller went
-/// away before memory followed is in the store only (`add_adapter_via_node`),
-/// and the node's removal must take that adapter too. Waits, as the commit
-/// does, while the store cannot be read.
-async fn docked_adapters(asm: &Assembly, addr: &IpAddr) -> Vec<IpAddr> {
-    let mut docked = asm.actor_mgr.adapters_docked_at(addr);
-    let mut pause = std::time::Duration::from_millis(50);
-    loop {
-        match asm.actor_mgr.get_adapters_connected_to_node(addr).await {
-            Ok(stored) => {
-                docked.extend(stored);
-                break;
-            }
-            Err(e) => {
-                warn!(target: JOURNAL, "cannot read the adapters docked at {addr}: {e}; waiting for the store");
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(super::STORE_RETRY_MAX);
-            }
-        }
+/// The adapters docked at `addr` if memory holds a node there, `None` if it
+/// holds anything else: those memory records, and those the store records. A
+/// docking write whose caller went away before memory followed is in the
+/// store only (`add_adapter_via_node`), and the node's removal must take that
+/// adapter too. Waits, as the commit does, while the store cannot be read.
+///
+/// ## Errors
+/// A store error waiting cannot clear, such as a docking record that does not
+/// decode ([super::recoverable]).
+async fn docked_adapters(asm: &Assembly, addr: &IpAddr) -> Result<Option<Vec<IpAddr>>, StoreError> {
+    let is_node = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .is_ok_and(|actor| actor.is_node());
+    if !is_node {
+        return Ok(None);
     }
+    let mut docked = asm.actor_mgr.adapters_docked_at(addr);
+    let stored = super::until_answered(&format!("the adapters docked at {addr}"), || {
+        asm.actor_mgr.get_adapters_connected_to_node(addr)
+    })
+    .await?;
+    docked.extend(stored);
     docked.sort_unstable();
     docked.dedup();
-    docked
+    Ok(Some(docked))
 }
 
 /// Decide the disconnect from memory, with no I/O: whether it still applies
 /// and, if so, every store key it changes. `docked` are the adapters docked
-/// at the actor ([docked_adapters]). The caller holds the locks and the held
-/// writes [run] takes.
+/// at the actor if it was a node when [run] looked ([docked_adapters]). The
+/// caller holds the locks and the held writes [run] takes.
 fn plan(
     asm: &Assembly,
     topo: &TopoOps<'_>,
     request: &Disconnect,
-    docked: &[IpAddr],
+    docked: Option<&[IpAddr]>,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
@@ -279,10 +313,17 @@ fn plan(
     }
 
     let is_node = actor.is_node();
+    if is_node != docked.is_some() {
+        // Not expected under the locks [run] holds; refused rather than
+        // planned without the node's docked adapters, or the mark over them.
+        return Plan::none(Outcome::Rejected(
+            "the actor at the address changed while the disconnect was planned".into(),
+        ));
+    }
     let vs_addr = asm.config.get_vs_addr();
     let mut removed = vec![addr];
     let mut ops = Vec::new();
-    let dock = if is_node {
+    let dock = if let Some(docked) = docked {
         // The visa service keeps running across its docking node's departure
         // (zipline#167), so its own adapter is spared.
         removed.extend(docked.iter().filter(|adapter| **adapter != vs_addr));

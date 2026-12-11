@@ -16,7 +16,9 @@
 //!    one MULTI/EXEC ([Journal::commit]). A commit that fails or whose reply
 //!    is lost is resolved by reading the outcome record back: present means it
 //!    landed, absent means it is committed again. While the store does not
-//!    answer, the applier waits.
+//!    answer, the applier waits. A store that answers with an error the
+//!    applier cannot wait out (a command failing inside the transaction, which
+//!    may leave the rest of it applied) stops the applier ([recoverable]).
 //! 3. **Apply.** Only once the commit has landed, memory is updated,
 //!    synchronously.
 //!
@@ -35,13 +37,13 @@
 //!
 //! Every operation carries an identity ([OpId]). A caller that retries with
 //! the same identity gets the first attempt's outcome: [Journal::submit] finds
-//! its outcome record in the store, or the applier finds it among the
-//! operations it applied recently, and nothing is applied twice.
+//! its outcome record in the store, or the applier does when it takes the
+//! retry from the queue, and nothing is applied twice.
 
 pub(crate) mod disconnect;
 pub mod mark;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,11 +65,6 @@ pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_sessio
 /// waits to enqueue. At the applier's measured rate this is about a second of
 /// work.
 pub const QUEUE_BOUND: usize = 1024;
-
-/// How many applied identities the applier remembers, so that a retry queued
-/// while its first attempt was still waiting is recognised without a store
-/// read. It covers a full queue twice over.
-const RECENT_KEPT: usize = 2 * QUEUE_BOUND;
 
 /// The default `limit` of [Journal::page].
 pub const PAGE_DEFAULT: usize = 50;
@@ -175,9 +172,6 @@ pub(crate) struct About {
 struct Queued {
     op: Operation,
     reply: oneshot::Sender<Committed>,
-    /// Whether [Journal::submit] could not look for an earlier outcome: the
-    /// applier then looks before it plans.
-    unchecked: bool,
 }
 
 /// What readers see of the journal: the last committed position and the kept
@@ -253,29 +247,26 @@ impl Journal {
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
-        let unchecked = match self.repo.outcome(&op.id).await {
+        // The applier looks for an earlier outcome again when it takes the
+        // operation from the queue, so this read only saves a retry of an
+        // applied operation its wait in the queue.
+        match self.repo.outcome(&op.id).await {
             // Applied already: answer from the record. One that has committed
             // but is not yet applied is queued behind itself, and the applier
-            // answers it once memory has followed ([Recent]).
+            // answers it once memory has followed.
             Ok(Some(committed)) if committed.position <= self.applied() => return Ok(committed),
-            Ok(_) => false,
+            Ok(_) => {}
             // The store is down: queue it anyway, so it waits with the applier
-            // rather than fails. The applier looks for the outcome before it
-            // plans the operation, waiting for the store.
+            // rather than fails.
             Err(e) => {
                 warn!(target: JOURNAL, "cannot read the outcome record of operation {}: {e}; queueing it", op.id);
-                true
             }
-        };
+        }
         self.start(asm);
         let (reply, outcome) = oneshot::channel();
         let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
         self.tx
-            .send(Queued {
-                op,
-                reply,
-                unchecked,
-            })
+            .send(Queued { op, reply })
             .await
             .map_err(|_| stopped())?;
         outcome.await.map_err(|_| stopped())
@@ -285,9 +276,13 @@ impl Journal {
     /// [Self::submit] starts it, so every assembly gets one as soon as it has
     /// work. The task holds the assembly only weakly, and ends when the
     /// assembly, and with it the queue's sending end, is dropped.
+    ///
+    /// The queue's lock is held until the task's handle is stored, so a
+    /// [Self::stop] that runs meanwhile waits for the handle and stops the
+    /// task rather than miss it.
     fn start(&self, asm: &Arc<Assembly>) {
-        let taken = self.rx.lock().expect("journal queue lock poisoned").take();
-        if let Some(rx) = taken {
+        let mut rx = self.rx.lock().expect("journal queue lock poisoned");
+        if let Some(rx) = rx.take() {
             let task = tokio::spawn(run_applier(Arc::downgrade(asm), rx));
             *self.applier.lock().expect("journal applier lock poisoned") = Some(task);
         }
@@ -356,13 +351,19 @@ impl Journal {
     /// (memory has not changed, as nothing else applies meanwhile). While the
     /// store does not answer it keeps trying, with a growing pause, and every
     /// operation behind it waits.
+    ///
+    /// ## Errors
+    /// A store error that waiting cannot clear ([recoverable]), from the
+    /// commit or the read back. The commit may then have landed in part (a
+    /// command failing inside MULTI/EXEC does not undo the others), so the
+    /// caller must not apply it, and the applier stops.
     pub(crate) async fn commit(
         &self,
         op: &Operation,
         outcome: Outcome,
         about: About,
         mut ops: Vec<DbOp>,
-    ) -> Committed {
+    ) -> Result<Committed, StoreError> {
         let committed = Committed {
             position: self.position() + 1,
             outcome,
@@ -375,41 +376,35 @@ impl Journal {
         );
         let mut pause = Duration::from_millis(50);
         loop {
-            match self.db.atomic_pipeline(&ops).await {
+            match self
+                .db
+                .atomic_pipeline(&ops)
+                .await
+                .map_err(StoreError::from)
+            {
                 Ok(()) => break,
-                Err(e) => {
+                Err(e) if recoverable(&e) => {
                     warn!(target: JOURNAL, "commit of operation {} at position {} failed or its reply was lost: {e}; reading its outcome record", op.id, committed.position);
                 }
+                Err(e) => return Err(e),
             }
-            if self.landed(op, &committed, &mut pause).await {
+            if self.read_outcome(&op.id).await?.as_ref() == Some(&committed) {
                 break;
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(STORE_RETRY_MAX);
         }
         self.publish(summary);
-        committed
+        Ok(committed)
     }
 
-    /// Whether the commit of `op` as `committed` landed, read from its outcome
-    /// record. Waits, with a growing `pause`, until the store answers.
-    async fn landed(&self, op: &Operation, committed: &Committed, pause: &mut Duration) -> bool {
-        self.read_outcome(&op.id, pause).await.as_ref() == Some(committed)
-    }
-
-    /// The outcome record of operation `id`, if any. Waits, with a growing
-    /// `pause`, until the store answers.
-    async fn read_outcome(&self, id: &OpId, pause: &mut Duration) -> Option<Committed> {
-        loop {
-            match self.repo.outcome(id).await {
-                Ok(found) => return found,
-                Err(e) => {
-                    error!(target: JOURNAL, "cannot read the outcome record of operation {id}: {e}; waiting for the store");
-                    tokio::time::sleep(*pause).await;
-                    *pause = (*pause * 2).min(STORE_RETRY_MAX);
-                }
-            }
-        }
+    /// The outcome record of operation `id`, if any. Waits while the store
+    /// does not answer ([until_answered]).
+    async fn read_outcome(&self, id: &OpId) -> Result<Option<Committed>, StoreError> {
+        until_answered(&format!("the outcome record of operation {id}"), || {
+            self.repo.outcome(id)
+        })
+        .await
     }
 
     /// Make a committed operation's summary visible: move the position on
@@ -454,69 +449,81 @@ fn summary_of(op: &Operation, committed: &Committed, about: About) -> JournalEnt
     }
 }
 
-/// The identities the applier applied recently, with their outcomes.
-#[derive(Default)]
-struct Recent {
-    by_id: HashMap<OpId, Committed>,
-    order: VecDeque<OpId>,
+/// Whether store error `e` may clear by itself, so the applier waits it out:
+/// the store cannot be reached, the connection dropped, or the store asked to
+/// be retried later (it is loading, say). Any other error -- a command the
+/// store refused, a record that does not decode -- answers the same way
+/// every time. This is the applier's one place that tells the two apart.
+fn recoverable(e: &StoreError) -> bool {
+    use redis::RetryMethod;
+    matches!(e, StoreError::Redis(e) if matches!(
+        e.retry_method(),
+        RetryMethod::Reconnect | RetryMethod::RetryImmediately | RetryMethod::WaitAndRetry
+    ))
 }
 
-impl Recent {
-    /// Remember that `id` committed as `committed`, forgetting the oldest
-    /// beyond [RECENT_KEPT].
-    fn remember(&mut self, id: OpId, committed: Committed) {
-        self.by_id.insert(id, committed);
-        self.order.push_back(id);
-        if self.order.len() > RECENT_KEPT
-            && let Some(old) = self.order.pop_front()
-        {
-            self.by_id.remove(&old);
+/// Run the store read `read` until the store answers: while it fails with a
+/// [recoverable] error, log it and try again after a pause that grows to
+/// [STORE_RETRY_MAX]. `what` names what is read, for the log.
+///
+/// ## Errors
+/// The first error that is not recoverable.
+pub(super) async fn until_answered<T, F, R>(what: &str, mut read: R) -> Result<T, StoreError>
+where
+    R: FnMut() -> F,
+    F: Future<Output = Result<T, StoreError>>,
+{
+    let mut pause = Duration::from_millis(50);
+    loop {
+        match read().await {
+            Err(e) if recoverable(&e) => {
+                error!(target: JOURNAL, "cannot read {what}: {e}; waiting for the store");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(STORE_RETRY_MAX);
+            }
+            answered => return answered,
         }
     }
 }
 
 /// The applier: take each queued operation in order, carry it out, and send
-/// its outcome to whoever still waits. An operation whose identity it applied
-/// recently, or whose outcome record the store holds when [Journal::submit]
-/// could not look, is answered with that outcome instead. Ends when the assembly is
-/// dropped.
+/// its outcome to whoever still waits. An operation whose outcome record the
+/// store already holds (a retry of one that committed, however long it
+/// waited) is answered with that outcome instead. Ends when the assembly is
+/// dropped, or stops on a store error it cannot wait out (see
+/// [Journal::commit]); every caller then gets an error.
 async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
-    let mut recent = Recent::default();
-    while let Some(Queued {
-        op,
-        reply,
-        unchecked,
-    }) = rx.recv().await
-    {
+    while let Some(Queued { op, reply }) = rx.recv().await {
         let Some(asm) = asm.upgrade() else {
             return;
         };
-        let earlier = match recent.by_id.get(&op.id) {
-            Some(committed) => Some(committed.clone()),
-            None if unchecked => {
-                let mut pause = Duration::from_millis(50);
-                asm.journal.read_outcome(&op.id, &mut pause).await
-            }
-            None => None,
-        };
-        let committed = match earlier {
-            Some(committed) => committed,
-            None => {
-                let committed = apply(&asm, &op).await;
+        let carried_out = match asm.journal.read_outcome(&op.id).await {
+            Ok(Some(earlier)) => Ok(earlier),
+            Ok(None) => apply(&asm, &op).await.inspect(|committed| {
                 asm.journal
                     .applied
                     .store(committed.position, std::sync::atomic::Ordering::SeqCst);
-                recent.remember(op.id, committed.clone());
-                committed
-            }
+            }),
+            Err(e) => Err(e),
         };
-        // A caller that went away no longer listens; the operation stands.
-        let _ = reply.send(committed);
+        match carried_out {
+            // A caller that went away no longer listens; the operation stands.
+            Ok(committed) => {
+                let _ = reply.send(committed);
+            }
+            Err(e) => {
+                error!(target: JOURNAL, "the journal's applier has stopped: operation {} met a store error it cannot wait out, and the store may hold part of its commit: {e}; restart the visa service", op.id);
+                return;
+            }
+        }
     }
 }
 
 /// Plan, commit and apply `op` with the module of its kind.
-async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Committed {
+///
+/// ## Errors
+/// A store error the commit cannot wait out ([Journal::commit]).
+async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreError> {
     match &op.kind {
         OpKind::Disconnect(request) => disconnect::run(asm, op, request).await,
     }
@@ -902,6 +909,161 @@ mod tests {
         );
         drop(asm);
         assert_eq!(held_after_restart(db, node, id).await, BEFORE);
+    }
+
+    /// The store key of `node`'s docking set, as the fixture wrote it.
+    fn docking_key(db: &FakeDb) -> String {
+        db.dump(&["node:"])
+            .into_keys()
+            .find(|key| key.ends_with(":connections"))
+            .expect("the fixture docked an adapter")
+    }
+
+    /// Dock a fresh adapter at `node`.
+    async fn dock_adapter(asm: &Assembly, node: IpAddr, adapter: &str) {
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &crate::test_helpers::make_adapter_actor_defexp(adapter, "adapter-docked"),
+                &node,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Shutting the assembly down stops the applier before the instance lock
+    /// is released: every shutdown path goes through `Assembly::shutdown`
+    /// (PR review: SIGTERM and SIGINT released the lock with the applier
+    /// still running).
+    #[tokio::test]
+    async fn test_shutdown_stops_the_applier() {
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::356e").await;
+        asm.shutdown().await;
+        assert!(
+            spawn_disconnect(&asm, node).await.unwrap().is_err(),
+            "a shut-down service takes no operation"
+        );
+        drop(asm);
+        assert_eq!(held_after_restart(db, node, id).await, BEFORE);
+    }
+
+    /// A docking set the store cannot decode is not waited on: the node's
+    /// disconnect is committed as rejected and the applier goes on (PR review).
+    #[tokio::test]
+    async fn test_an_undecodable_docking_set_rejects_the_disconnect() {
+        use crate::db::DbConnection;
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::356f").await;
+        dock_adapter(&asm, node, "fd5a:5052::3570").await;
+        db.sadd(&docking_key(&db), "not-an-address").await.unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            disconnect(
+                &asm,
+                node,
+                DisconnectReason::Admin,
+                Requester::Service("test"),
+            ),
+        )
+        .await
+        .expect("a bad record is not waited on")
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}");
+        assert_eq!(
+            held(&asm, node, id).await,
+            Held {
+                position: 1,
+                ..BEFORE
+            }
+        );
+    }
+
+    /// A command that fails inside the transaction (a key of the wrong type)
+    /// may leave the rest of it applied: the commit is not taken as landed,
+    /// memory is not changed, and the applier stops rather than go on from a
+    /// store it cannot vouch for (PR review).
+    #[tokio::test]
+    async fn test_a_command_failing_inside_the_commit_stops_the_applier() {
+        use crate::db::DbConnection;
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3571").await;
+        let adapter: IpAddr = "fd5a:5052::3572".parse().unwrap();
+        dock_adapter(&asm, node, "fd5a:5052::3572").await;
+        let key = docking_key(&db);
+        db.del(&key).await.unwrap();
+        db.set(&key, "a string, not a set").await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            disconnect(
+                &asm,
+                adapter,
+                DisconnectReason::Admin,
+                Requester::Service("test"),
+            ),
+        )
+        .await
+        .expect("the applier does not retry a failed command");
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_some(),
+            "memory is not changed"
+        );
+        assert!(
+            spawn_disconnect(&asm, node).await.unwrap().is_err(),
+            "the applier has stopped"
+        );
+    }
+
+    /// A duplicate that looked for its outcome before the first attempt
+    /// committed, and then waited behind more operations than the applier
+    /// remembers, still gets the first outcome: nothing is planned twice (PR
+    /// review).
+    #[tokio::test]
+    async fn test_a_long_delayed_duplicate_gets_the_first_outcome() {
+        const FILLERS: u32 = 2100;
+        let (asm, _db, node, _id) = node_with_visa("fd5a:5052::3573").await;
+        let op = Operation::new(
+            OpKind::Disconnect(Disconnect::of(node, None, DisconnectReason::Admin)),
+            Requester::Service("test"),
+        );
+        let submit = |op: Operation| {
+            let asm = asm.clone();
+            tokio::spawn(async move { asm.journal.submit(&asm, op).await })
+        };
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
+        let first = submit(op.clone());
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the first attempt must reach its plan");
+        race_gate::disarm(&node);
+
+        let fillers: Vec<_> = (0..FILLERS)
+            .map(|i| {
+                let addr: IpAddr = format!("fd5a:5052:9:{i:x}::1").parse().unwrap();
+                let filler = Operation::new(
+                    OpKind::Disconnect(Disconnect::of(addr, None, DisconnectReason::Admin)),
+                    Requester::Service("test"),
+                );
+                submit(filler)
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while asm.journal.page(1, None).queued < QUEUE_BOUND as u64 {
+            assert!(std::time::Instant::now() < deadline, "the queue fills");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let duplicate = submit(op);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        resume.notify_one();
+
+        let first = first.await.unwrap().unwrap();
+        for filler in fillers {
+            filler.await.unwrap().unwrap();
+        }
+        assert_eq!(duplicate.await.unwrap().unwrap(), first);
+        assert_eq!(asm.journal.position(), 1 + u64::from(FILLERS));
     }
 
     /// A ValKey server on a free local port, for the throughput measurement,
