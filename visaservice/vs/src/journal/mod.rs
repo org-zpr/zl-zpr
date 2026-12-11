@@ -209,6 +209,10 @@ pub struct Journal {
     /// most once, however long it waits; the outcome record only has to
     /// answer retries that come after the reply.
     pending: Mutex<HashMap<OpId, Waiting>>,
+    /// Set when the applier stops on a store error it cannot wait out: the
+    /// store may hold part of a commit, and an outcome record it holds may
+    /// be one memory never followed, so no submission is answered.
+    halted: std::sync::atomic::AtomicBool,
 }
 
 impl Journal {
@@ -234,6 +238,7 @@ impl Journal {
             applier: Mutex::new(None),
             stopping: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
+            halted: false.into(),
             view: RwLock::new(View {
                 position,
                 summaries: summaries.into(),
@@ -257,13 +262,16 @@ impl Journal {
     ///
     /// ## Errors
     /// An internal error if the applier has stopped (the visa service is
-    /// shutting down).
+    /// shutting down, or a commit stopped it).
     pub async fn submit(
         &self,
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
         let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
+        if self.halted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(stopped());
+        }
         let joined = self.join_or_begin(op.id);
         let (reply, waiting) = match joined {
             Err(waiting) => return waiting.await.map_err(|_| stopped()),
@@ -591,6 +599,13 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
             return;
         };
         let carried_out = apply(&asm, &op).await;
+        // Latched before the pending entry ends, so a retry never reads the
+        // outcome record of an operation that was not applied.
+        if carried_out.is_err() {
+            asm.journal
+                .halted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // Applied, or abandoned with the applier: either way no longer pending.
         asm.journal
             .pending
@@ -1110,6 +1125,24 @@ mod tests {
             spawn_disconnect(&asm, node).await.unwrap().is_err(),
             "the applier has stopped"
         );
+    }
+
+    /// A retry of the operation whose commit stopped the applier is refused,
+    /// though its outcome record landed with the part of the commit that ran:
+    /// the operation was never applied (local Codex review).
+    #[tokio::test]
+    async fn test_a_retry_of_the_operation_that_stopped_the_applier_is_refused() {
+        use crate::db::DbConnection;
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3585").await;
+        db.del("nodes").await.unwrap();
+        db.set("nodes", "a string, not a set").await.unwrap();
+        let op = Operation::new(
+            OpKind::Disconnect(Disconnect::of(node, None, DisconnectReason::Admin)),
+            Requester::Service("test"),
+        );
+        assert!(asm.journal.submit(&asm, op.clone()).await.is_err());
+        let retry = asm.journal.submit(&asm, op).await;
+        assert!(retry.is_err(), "{retry:?}");
     }
 
     /// The visas a disconnect that stopped the applier would have revoked are
