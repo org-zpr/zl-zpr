@@ -263,10 +263,14 @@ pub(super) async fn run(
             &actor_writes,
             &visa_writes,
         ),
-        Err(e) => Plan::none(Outcome::Rejected(format!(
-            "cannot read the adapters docked at {}: {e}",
-            request.addr
-        ))),
+        // The reason is published (`GET /admin/journal`): the store's error,
+        // which can quote what the store holds, goes to the log only.
+        Err(e) => {
+            warn!(target: JOURNAL, "cannot read the adapters docked at {}: {e}", request.addr);
+            Plan::none(Outcome::Rejected(
+                "the adapters docked at the node cannot be read".into(),
+            ))
+        }
     };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(

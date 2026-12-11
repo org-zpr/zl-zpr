@@ -1007,6 +1007,11 @@ mod tests {
         .expect("a bad record is not waited on")
         .unwrap();
         assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}");
+        let published = asm.journal.page(1, None).operations[0].reason.clone();
+        assert!(
+            !published.unwrap_or_default().contains("not-an-address"),
+            "store contents stay out of the published reason"
+        );
         assert_eq!(
             held(&asm, node, id).await,
             Held {

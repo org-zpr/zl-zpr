@@ -135,10 +135,14 @@ impl InvalidationMark {
         let state = self.lock();
         state.forgotten > start
             || state.active.values().any(|scope| scope.covers(visa_addrs))
+            // Newest first, stopping at the first that ended before `start`:
+            // the ones older than it did too.
             || state
                 .ended
                 .iter()
-                .any(|(end, scope)| *end > start && scope.covers(visa_addrs))
+                .rev()
+                .take_while(|(end, _)| *end > start)
+                .any(|(_, scope)| scope.covers(visa_addrs))
     }
 }
 
