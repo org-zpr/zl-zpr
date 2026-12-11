@@ -561,6 +561,15 @@ impl TopologyMgr {
             .mark_departure(*node, session)
     }
 
+    /// Whether `token` is still `node`'s pending departure check, without taking it
+    /// (`LinkStateTable::departure_pending`).
+    pub fn departure_pending(&self, _ops: &TopoOps<'_>, node: &IpAddr, token: u64) -> bool {
+        self.link_state
+            .lock()
+            .unwrap()
+            .departure_pending(*node, token)
+    }
+
     /// Take `node`'s pending departure check if `token` is still the pending one
     /// ([Self::mark_departure]). Returns false if a link of the node came up meanwhile,
     /// or a newer session's check replaced it.

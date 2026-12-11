@@ -196,6 +196,10 @@ pub struct Journal {
     /// The queue's receiving end, until the applier takes it ([Self::start]).
     rx: Mutex<Option<mpsc::Receiver<Queued>>>,
     view: RwLock<View>,
+    /// The position of the last operation the applier has applied to memory:
+    /// a commit lands before its apply, so this trails [Self::position] while
+    /// an operation is between the two.
+    applied: std::sync::atomic::AtomicU64,
 }
 
 impl Journal {
@@ -218,6 +222,7 @@ impl Journal {
             repo,
             tx,
             rx: Mutex::new(Some(rx)),
+            applied: position.into(),
             view: RwLock::new(View {
                 position,
                 summaries: summaries.into(),
@@ -243,8 +248,11 @@ impl Journal {
         op: Operation,
     ) -> Result<Committed, ServiceError> {
         match self.repo.outcome(&op.id).await {
-            Ok(Some(committed)) => return Ok(committed),
-            Ok(None) => {}
+            // Applied already: answer from the record. One that has committed
+            // but is not yet applied is queued behind itself, and the applier
+            // answers it once memory has followed ([Recent]).
+            Ok(Some(committed)) if committed.position <= self.applied() => return Ok(committed),
+            Ok(_) => {}
             // The store is down: queue it anyway, so it waits with the applier
             // rather than fails. A retry the applier applied recently is still
             // recognised ([Recent]); an older one names a session that has
@@ -272,6 +280,11 @@ impl Journal {
         if let Some(rx) = taken {
             tokio::spawn(run_applier(Arc::downgrade(asm), rx));
         }
+    }
+
+    /// The position of the last operation applied to memory.
+    fn applied(&self) -> u64 {
+        self.applied.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The last committed log position.
@@ -439,6 +452,9 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
             Some(committed) => committed.clone(),
             None => {
                 let committed = apply(&asm, &op).await;
+                asm.journal
+                    .applied
+                    .store(committed.position, std::sync::atomic::Ordering::SeqCst);
                 recent.remember(op.id, committed.clone());
                 committed
             }
@@ -639,12 +655,7 @@ mod tests {
     async fn test_a_retry_with_the_same_identity_gets_the_first_outcome() {
         let (asm, _db, node, id) = node_with_visa("fd5a:5052::3566").await;
         let op = Operation::new(
-            OpKind::Disconnect(Disconnect {
-                addr: node,
-                session: None,
-                reason: DisconnectReason::Admin,
-                unless_link_up: false,
-            }),
+            OpKind::Disconnect(Disconnect::of(node, None, DisconnectReason::Admin)),
             Requester::Service("test"),
         );
         let submit = |op: Operation| {
@@ -680,12 +691,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_disconnect_of_an_ended_session_is_superseded() {
         let (asm, _db, node, id) = node_with_visa("fd5a:5052::3567").await;
-        let request = Disconnect {
-            addr: node,
-            session: Some("1-ended".into()),
-            reason: DisconnectReason::Admin,
-            unless_link_up: false,
-        };
+        let request = Disconnect::of(node, Some("1-ended".into()), DisconnectReason::Admin);
         let outcome = disconnect_session(&asm, request, Requester::Service("test"))
             .await
             .unwrap();
@@ -702,6 +708,125 @@ mod tests {
         assert_eq!(
             page.operations[0].reason.as_deref(),
             Some("its session has ended")
+        );
+    }
+
+    /// A disconnect a policy pass decided under one policy is superseded once
+    /// another is installed: the node may be valid under it (local Codex
+    /// review, P1).
+    #[tokio::test]
+    async fn test_a_policy_disconnect_from_an_older_policy_is_superseded() {
+        use crate::assembly::tests::make_policy;
+        let (asm, _db, node, id) = node_with_visa("fd5a:5052::3568").await;
+        let judged_under = asm.policy_mgr.get_current_snapshot().vinst();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(make_policy(
+                "2024-01-02T00:00:00Z",
+                2,
+                Some("meta"),
+            ))
+            .await
+            .unwrap();
+        let request = Disconnect {
+            policy: Some(judged_under),
+            ..Disconnect::of(node, None, DisconnectReason::Admin)
+        };
+        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert!(held(&asm, node, id).await.actor, "the node is kept");
+    }
+
+    /// A departure check's disconnect applies only while its check is pending:
+    /// once a link came up and dropped it, a later outage's check, with a
+    /// grace of its own, is the one that removes the node (local Codex review).
+    #[tokio::test]
+    async fn test_a_departure_disconnect_needs_its_check_pending() {
+        let (asm, _db, node, id) = node_with_visa("fd5a:5052::3569").await;
+        let (first, second) = {
+            let ops = asm.topo_mgr.ops().await;
+            let first = asm.topo_mgr.mark_departure(&ops, &node, None).unwrap();
+            // A link comes up: the pending check is dropped. Then it goes down.
+            assert!(asm.topo_mgr.take_departure(&ops, &node, first));
+            let second = asm.topo_mgr.mark_departure(&ops, &node, None).unwrap();
+            (first, second)
+        };
+        let departure = |token| Disconnect {
+            departure: Some(token),
+            ..Disconnect::of(node, None, DisconnectReason::Timeout)
+        };
+        let outcome = disconnect_session(&asm, departure(first), Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert!(held(&asm, node, id).await.actor, "the first outage ended");
+        let outcome = disconnect_session(&asm, departure(second), Requester::Service("test"))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert!(!held(&asm, node, id).await.actor);
+    }
+
+    /// An address with no actor (an AAA actor a node registered) still has its
+    /// visas revoked, as before the journal (local Codex review).
+    #[tokio::test]
+    async fn test_a_disconnect_of_an_address_with_no_actor_revokes_its_visas() {
+        let (asm, _db, node, id) = node_with_visa("fd5a:5052::356a").await;
+        // The fixture's visa runs from an address no actor holds.
+        let source: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
+        let outcome = disconnect(
+            &asm,
+            source,
+            DisconnectReason::Admin,
+            Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert!(
+            asm.visa_mgr
+                .get_pending_revoke_visa_ids_for_node(&node)
+                .await
+                .unwrap()
+                .contains(&id),
+            "its visa is revoked from the node holding it"
+        );
+        assert!(held(&asm, node, id).await.actor, "the node stays");
+    }
+
+    /// A node's disconnect removes an adapter docked at it that only the store
+    /// records: its docking write landed but its caller went away before memory
+    /// followed (local Codex review).
+    #[tokio::test]
+    async fn test_a_node_disconnect_removes_an_adapter_docked_in_the_store_only() {
+        let (asm, _db, node, _id) = node_with_visa("fd5a:5052::356b").await;
+        let adapter: IpAddr = "fd5a:5052::356c".parse().unwrap();
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &crate::test_helpers::make_adapter_actor_defexp("fd5a:5052::356c", "adapter-356"),
+                &node,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        asm.actor_mgr.forget_docking(&adapter); // memory never followed
+        let outcome = disconnect(
+            &asm,
+            node,
+            DisconnectReason::Admin,
+            Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_none(),
+            "the adapter goes with its node"
         );
     }
 
@@ -862,7 +987,8 @@ mod tests {
                         // The fixtures carry no session; one in ten names one.
                         session: (i % 10 == 9).then(|| "1-ended".to_string()),
                         reason: DisconnectReason::Admin,
-                        unless_link_up: false,
+                        departure: None,
+                        policy: None,
                     };
                     disconnect_session(&asm, request, Requester::Service("measurement")).await
                 })

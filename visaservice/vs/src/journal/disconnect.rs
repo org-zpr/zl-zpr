@@ -42,9 +42,29 @@ pub struct Disconnect {
     pub session: Option<String>,
     /// Why it is disconnected.
     pub reason: vsapi::DisconnectReason,
-    /// Keep the node if one of its router links is up by the time the
-    /// disconnect is applied: the Zode departure check (zl-zipline#284).
-    pub unless_link_up: bool,
+    /// The Zode departure check this carries out (zl-zipline#284), by its
+    /// token: the disconnect is superseded unless that check is still pending
+    /// (no link of the node came up since it was scheduled) and no router link
+    /// of the node is up.
+    pub departure: Option<u64>,
+    /// The policy instance (vinst) the actor was judged invalid under, for a
+    /// policy pass: the disconnect is superseded if another is current, as the
+    /// actor may be valid under it.
+    pub policy: Option<u64>,
+}
+
+impl Disconnect {
+    /// A disconnect of `addr` ending `session` for `reason`, with no departure
+    /// check and no policy to compare.
+    pub fn of(addr: IpAddr, session: Option<String>, reason: vsapi::DisconnectReason) -> Self {
+        Disconnect {
+            addr,
+            session,
+            reason,
+            departure: None,
+            policy: None,
+        }
+    }
 }
 
 /// Disconnect the actor at `addr`, ending the session it holds now, and wait
@@ -59,12 +79,7 @@ pub async fn disconnect(
         Ok(actor) => actor_session(&actor).map(str::to_string),
         Err(_) => None,
     };
-    let request = Disconnect {
-        addr,
-        session,
-        reason,
-        unless_link_up: false,
-    };
+    let request = Disconnect::of(addr, session, reason);
     disconnect_session(asm, request, by).await
 }
 
@@ -80,12 +95,7 @@ pub async fn disconnect_actor(
     let Some(addr) = actor.get_zpr_addr() else {
         return Ok(Outcome::Superseded("the actor has no address".into()));
     };
-    let request = Disconnect {
-        addr: *addr,
-        session: actor_session(actor).map(str::to_string),
-        reason,
-        unless_link_up: false,
-    };
+    let request = Disconnect::of(*addr, actor_session(actor).map(str::to_string), reason);
     disconnect_session(asm, request, by).await
 }
 
@@ -111,6 +121,9 @@ struct Plan {
     /// The actors it removes: the actor, and for a node the adapters docked at
     /// it (never the visa service's own). Empty unless applied.
     removed: Vec<IpAddr>,
+    /// The actors whose visas it revokes: those it removes, or the address
+    /// alone when there is no actor there.
+    revoked_for: Vec<IpAddr>,
     /// Whether the actor is a node.
     is_node: bool,
     /// The node the actor is docked at, for an adapter.
@@ -127,6 +140,7 @@ impl Plan {
         Plan {
             outcome,
             removed: Vec::new(),
+            revoked_for: Vec::new(),
             is_node: false,
             dock: None,
             actors: None,
@@ -147,13 +161,16 @@ impl Plan {
 pub(super) async fn run(asm: &Arc<Assembly>, op: &Operation, request: &Disconnect) -> Committed {
     let topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    // The mark goes up before the plan reads the visa set
-    // (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths consistent").
-    let _in_progress = asm.journal.mark.begin(Scope::Actors([request.addr].into()));
+    let docked = docked_adapters(asm, &request.addr).await;
+    // The mark goes up before the plan reads the visa set, for every actor the
+    // disconnect can remove (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths
+    // consistent").
+    let scope = std::iter::once(request.addr).chain(docked.iter().copied());
+    let _in_progress = asm.journal.mark.begin(Scope::Actors(scope.collect()));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
-    let mut plan = plan(asm, &topo, request, &actor_writes, &visa_writes);
+    let mut plan = plan(asm, &topo, request, &docked, &actor_writes, &visa_writes);
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &request.addr,
@@ -189,19 +206,44 @@ pub(super) async fn run(asm: &Arc<Assembly>, op: &Operation, request: &Disconnec
     committed
 }
 
+/// The adapters docked at `addr` (none unless it is a node): those memory
+/// records, and those the store records. A docking write whose caller went
+/// away before memory followed is in the store only (`add_adapter_via_node`),
+/// and the node's removal must take that adapter too. If the store cannot be
+/// read, memory's alone.
+async fn docked_adapters(asm: &Assembly, addr: &IpAddr) -> Vec<IpAddr> {
+    let mut docked = asm.actor_mgr.adapters_docked_at(addr);
+    match asm.actor_mgr.get_adapters_connected_to_node(addr).await {
+        Ok(stored) => docked.extend(stored),
+        Err(e) => {
+            warn!(target: JOURNAL, "cannot read the adapters docked at {addr}: {e}; using memory's");
+        }
+    }
+    docked.sort_unstable();
+    docked.dedup();
+    docked
+}
+
 /// Decide the disconnect from memory, with no I/O: whether it still applies
-/// and, if so, every store key it changes. The caller holds the locks and the
-/// held writes [run] takes.
+/// and, if so, every store key it changes. `docked` are the adapters docked
+/// at the actor ([docked_adapters]). The caller holds the locks and the held
+/// writes [run] takes.
 fn plan(
     asm: &Assembly,
     topo: &TopoOps<'_>,
     request: &Disconnect,
+    docked: &[IpAddr],
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
     let addr = request.addr;
     let actor = match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) {
         Ok(actor) => actor,
+        // A stored actor is gone, or the address never had one (an AAA actor a
+        // node registered): only visas can be left at the address.
+        Err(StoreError::NotFound(_)) if request.session.is_none() => {
+            return plan_visas_only(request, visa_writes);
+        }
         Err(StoreError::NotFound(_)) => {
             return Plan::none(Outcome::Superseded("the actor is gone".into()));
         }
@@ -210,8 +252,20 @@ fn plan(
     if actor_session(&actor) != request.session.as_deref() {
         return Plan::none(Outcome::Superseded("its session has ended".into()));
     }
-    if request.unless_link_up && asm.topo_mgr.has_a_link_up(&addr) {
-        return Plan::none(Outcome::Superseded("a link of the node is up".into()));
+    if let Some(token) = request.departure
+        && (!asm.topo_mgr.departure_pending(topo, &addr, token)
+            || asm.topo_mgr.has_a_link_up(&addr))
+    {
+        return Plan::none(Outcome::Superseded(
+            "a link of the node came up since its departure check".into(),
+        ));
+    }
+    if let Some(vinst) = request.policy
+        && asm.policy_mgr.get_current_snapshot().vinst() != vinst
+    {
+        return Plan::none(Outcome::Superseded(
+            "a newer policy is installed than the one it was judged under".into(),
+        ));
     }
 
     let is_node = actor.is_node();
@@ -221,12 +275,7 @@ fn plan(
     let dock = if is_node {
         // The visa service keeps running across its docking node's departure
         // (zipline#167), so its own adapter is spared.
-        removed.extend(
-            asm.actor_mgr
-                .adapters_docked_at(&addr)
-                .into_iter()
-                .filter(|adapter| *adapter != vs_addr),
-        );
+        removed.extend(docked.iter().filter(|adapter| **adapter != vs_addr));
         ops.extend(NodeRepo::removal_ops(&addr));
         ops.extend(asm.topo_mgr.node_removal_ops(topo, &addr));
         None
@@ -248,12 +297,37 @@ fn plan(
     ops.extend(visa_writes.ops(&visas));
     Plan {
         outcome: Outcome::Applied,
+        revoked_for: removed.clone(),
         removed,
         is_node,
         dock,
         actors: Some(actors),
         visas: Some(visas),
         ops,
+    }
+}
+
+/// The plan for an address with no actor: revoke the visas it is the source
+/// or destination of, and change nothing else -- in particular, release no
+/// address, which may be one handed to a node that is joining. Superseded if
+/// there are none.
+fn plan_visas_only(request: &Disconnect, visa_writes: &HeldVisaWrites<'_>) -> Plan {
+    let visas = match visa_writes.plan_revocation(&[request.addr], None) {
+        Ok(visas) => visas,
+        Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
+    };
+    if visas.count() == 0 {
+        return Plan::none(Outcome::Superseded("the actor is gone".into()));
+    }
+    Plan {
+        outcome: Outcome::Applied,
+        removed: Vec::new(),
+        revoked_for: vec![request.addr],
+        is_node: false,
+        dock: None,
+        actors: None,
+        ops: visa_writes.ops(&visas),
+        visas: Some(visas),
     }
 }
 
@@ -270,7 +344,7 @@ fn about(request: &Disconnect, plan: &Plan) -> About {
         invalidated: plan
             .visas
             .as_ref()
-            .map(|visas| (plan.removed.clone(), visas.count())),
+            .map(|visas| (plan.revoked_for.clone(), visas.count())),
     }
 }
 
@@ -304,6 +378,9 @@ fn apply(
     // The node is gone; its next join through the relay records a new
     // observation (zl-zipline#264). Its LAN candidate and pair keys go too
     // (ZBOLT v1.1).
+    if let Some(token) = request.departure {
+        asm.topo_mgr.take_departure(topo, &addr, token);
+    }
     asm.observed_substrate.remove(&addr);
     crate::vsapi_worker::session_end_pair_change(asm, topo, &addr);
     if plan.is_node {

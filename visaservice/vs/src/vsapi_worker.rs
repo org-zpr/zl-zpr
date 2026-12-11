@@ -891,11 +891,10 @@ async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: 
 /// is up again: a link is up only while both ends report it up, and a departed Zode's
 /// surviving peer reports it `down`.
 ///
-/// The token check runs under the topology guard. The session and link checks are the
-/// disconnect's own: it names the session and asks to keep a node with a link up, and the
-/// applier judges both under the same locks as the removal, so they are atomic against a
-/// rejoin, `notify_disconnect` and a policy pass. The guard is released before the
-/// disconnect is queued: the applier takes it itself.
+/// All three checks are the disconnect's own: it names the session and the check's token,
+/// and the applier judges them under the topology guard it holds for the removal, so they
+/// are atomic against a rejoin, a link coming up, `notify_disconnect` and a policy pass.
+/// The applier takes the check when it removes the node.
 async fn remove_if_departed(
     asm: Arc<Assembly>,
     node: IpAddr,
@@ -904,17 +903,9 @@ async fn remove_if_departed(
     grace: Duration,
 ) {
     tokio::time::sleep(grace).await;
-    let ops = asm.topo_mgr.ops().await;
-    if !asm.topo_mgr.take_departure(&ops, &node, token) {
-        debug!(target: API, "Zode {node}: a link came up meanwhile, or a newer check is pending");
-        return;
-    }
-    drop(ops);
     let request = crate::journal::Disconnect {
-        addr: node,
-        session,
-        reason: vsapi::DisconnectReason::Timeout,
-        unless_link_up: true,
+        departure: Some(token),
+        ..crate::journal::Disconnect::of(node, session, vsapi::DisconnectReason::Timeout)
     };
     match crate::journal::disconnect_session(
         &asm,
@@ -2389,12 +2380,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             .ok()
             .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
         drop(ops);
-        let request = crate::journal::Disconnect {
-            addr: zpr_addr,
-            session,
-            reason,
-            unless_link_up: false,
-        };
+        let request = crate::journal::Disconnect::of(zpr_addr, session, reason);
         let by = crate::journal::Requester::Node(caller_addr.copied().unwrap_or(zpr_addr));
         let result = crate::journal::disconnect_session(&self.asm, request, by)
             .await

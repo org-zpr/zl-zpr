@@ -582,17 +582,25 @@ async fn policy_pass_guarded(
         for request in disconnects {
             let naddr = request.addr;
             info!(target: EVENT, "connected node {naddr} is no longer approved by policy, disconnecting");
-            if let Err(e) = crate::journal::disconnect_session(
+            let outcome = crate::journal::disconnect_session(
                 asm,
                 request,
                 crate::journal::Requester::Service("policy pass"),
             )
             .await
-            {
+            .inspect_err(|e| {
                 // The store is unreachable only while the applier waits, so this
                 // is the applier gone: the visa service is shutting down.
                 error!(target: EVENT, "error processing disconnect of {naddr}: {e}");
-                return Err(e);
+            })?;
+            // A superseded disconnect found the node gone or in a new session; the
+            // next round judges what is there now. A rejected one would be judged
+            // invalid and rejected again, so the pass fails and is retried later.
+            if let crate::journal::Outcome::Rejected(why) = outcome {
+                error!(target: EVENT, "disconnect of {naddr} rejected: {why}");
+                return Err(ServiceError::Internal(format!(
+                    "disconnect of {naddr} rejected: {why}"
+                )));
             }
         }
     }
@@ -660,18 +668,19 @@ async fn policy_pass_locked(
     if !invalid_node_addrs.is_empty() {
         let disconnects = invalid_node_addrs
             .into_iter()
-            .map(|naddr| crate::journal::Disconnect {
-                addr: naddr,
-                session: asm
+            .map(|naddr| {
+                let session = asm
                     .actor_mgr
                     .actor_reader()
                     .get_actor_by_zpr_addr(&naddr)
                     .ok()
                     .and_then(|actor| {
                         crate::connection_control::actor_session(&actor).map(str::to_string)
-                    }),
-                reason: DisconnectReason::Admin,
-                unless_link_up: false,
+                    });
+                crate::journal::Disconnect {
+                    policy: Some(vinst),
+                    ..crate::journal::Disconnect::of(naddr, session, DisconnectReason::Admin)
+                }
             })
             .collect();
         return Ok(LockedPass::Invalid(disconnects));
