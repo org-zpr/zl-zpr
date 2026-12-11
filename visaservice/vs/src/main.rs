@@ -62,6 +62,10 @@ mod vss_mgr;
 mod vss_worker;
 
 #[cfg(test)]
+mod decision_tests;
+#[cfg(test)]
+mod test_harness;
+#[cfg(test)]
 mod test_helpers;
 
 use crate::actor_mgr::ActorMgr;

@@ -22,6 +22,12 @@ pub struct VssMgr {
 
     // Only used to spin up VSS handlers.
     jobs_tx: mpsc::Sender<Job>,
+
+    /// Stub VSS servers by the address a node registered its VSS at: a worker for
+    /// such an address talks to the stub instead of dialing (decision-test harness,
+    /// `test_harness`).
+    #[cfg(test)]
+    stubs: DashMap<SocketAddr, crate::test_harness::StubVss>,
 }
 
 #[derive(Clone)]
@@ -61,7 +67,21 @@ impl VssMgr {
         VssMgr {
             workers: DashMap::new(),
             jobs_tx,
+            #[cfg(test)]
+            stubs: DashMap::new(),
         }
+    }
+
+    /// Answer VSS connections to `vss_addr` with `stub` instead of dialing it.
+    #[cfg(test)]
+    pub fn register_stub_vss(&self, vss_addr: SocketAddr, stub: crate::test_harness::StubVss) {
+        self.stubs.insert(vss_addr, stub);
+    }
+
+    /// The stub registered for `vss_addr` by [VssMgr::register_stub_vss], if any.
+    #[cfg(test)]
+    pub fn stub_vss(&self, vss_addr: &SocketAddr) -> Option<crate::test_harness::StubVss> {
+        self.stubs.get(vss_addr).map(|stub| stub.clone())
     }
 
     /// Start a task to manage the VSS connection to a node.  Waits for `delay` before starting.

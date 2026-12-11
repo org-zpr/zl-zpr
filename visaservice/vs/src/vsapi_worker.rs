@@ -188,7 +188,17 @@ async fn serve_vsapi_connection(
         return;
     };
     info!(target: API, "TLS connection from {addr}");
-    let (reader, writer) = tokio::io::split(tls);
+    serve_vsapi_rpc(asm, tls, addr).await;
+}
+
+/// Serve the capnp VS-API over `stream`, an established connection from the node
+/// at `addr`, until the peer goes away. Production passes the TLS stream; the
+/// decision-test harness passes an in-memory pipe (`test_harness`).
+pub(crate) async fn serve_vsapi_rpc<S>(asm: Arc<Assembly>, stream: S, addr: SocketAddr)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + 'static,
+{
+    let (reader, writer) = tokio::io::split(stream);
 
     let network = capnp_rpc::twoparty::VatNetwork::new(
         tokio::io::BufReader::new(reader).compat(),

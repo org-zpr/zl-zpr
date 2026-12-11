@@ -155,7 +155,9 @@ pub mod tests {
         vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
     ) -> (Assembly, mpsc::Receiver<VsEvent>, Arc<FakeDb>) {
         let db = Arc::new(FakeDb::new());
-        let (asm, event_rx) = new_assembly_on(db.clone(), vreq_tx_chan, false).await;
+        let policy = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
+        let (asm, event_rx) =
+            new_assembly_on(db.clone(), vreq_tx_chan, Some(policy), PathBuf::from(".")).await;
         (asm, event_rx, db)
     }
 
@@ -164,16 +166,30 @@ pub mod tests {
     /// service started without a policy file, it loads the stored policy
     /// (`PolicyMgr::new_from_state`).
     pub async fn new_assembly_on_db(db: Arc<FakeDb>) -> (Assembly, mpsc::Receiver<VsEvent>) {
-        new_assembly_on(db, None, true).await
+        new_assembly_on(db, None, None, PathBuf::from(".")).await
+    }
+
+    /// A new assembly over `db` that starts with `policy` (container bytes) installed,
+    /// as a visa service started with a policy file, and reads its trusted services'
+    /// attribute files and bearer tokens from `ts_dir`. Visa requests go to `vreq_tx`.
+    /// The decision-test harness (`test_harness`) runs its workers.
+    pub async fn new_assembly_with_policy(
+        db: Arc<FakeDb>,
+        vreq_tx: mpsc::Sender<VisaRequestJob>,
+        policy: Vec<u8>,
+        ts_dir: &std::path::Path,
+    ) -> (Assembly, mpsc::Receiver<VsEvent>) {
+        new_assembly_on(db, Some(vreq_tx), Some(policy), ts_dir.to_path_buf()).await
     }
 
     /// The body of the helpers above: an assembly over `db_handle`. Its policy
-    /// manager loads the stored policy if `from_state`, or else installs the
-    /// default test policy.
+    /// manager installs `initial_policy` (container bytes), or loads the stored
+    /// policy if that is `None`. Trusted services read their files from `ts_dir`.
     async fn new_assembly_on(
         db_handle: Arc<FakeDb>,
         vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
-        from_state: bool,
+        initial_policy: Option<Vec<u8>>,
+        ts_dir: PathBuf,
     ) -> (Assembly, mpsc::Receiver<VsEvent>) {
         let vreq_tx = if let Some(tx) = vreq_tx_chan {
             tx
@@ -184,7 +200,6 @@ pub mod tests {
         let db_handle_for_tests = db_handle.clone();
 
         let policy_repo = PolicyRepo::new(db_handle.clone());
-        let policy_container_bytes = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
 
         let actor_repo = ActorRepo::new(db_handle.clone()).await.unwrap();
         let node_repo = NodeRepo::new(db_handle.clone());
@@ -202,31 +217,34 @@ pub mod tests {
         let policy_actor_reader = actor_repo.reader();
         let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
-        let policy_mgr = if from_state {
-            PolicyMgr::new_from_state(
-                policy_repo,
-                resolver,
-                ts_mgr.clone(),
-                PathBuf::from("."),
-                PathBuf::from("."),
-                policy_actor_reader,
-                None,
-                vs_addr,
-            )
-            .await
-        } else {
-            PolicyMgr::new_with_initial_policy(
-                policy_container_bytes,
-                policy_repo,
-                resolver,
-                ts_mgr.clone(),
-                PathBuf::from("."),
-                PathBuf::from("."),
-                policy_actor_reader,
-                None,
-                vs_addr,
-            )
-            .await
+        let policy_mgr = match initial_policy {
+            None => {
+                PolicyMgr::new_from_state(
+                    policy_repo,
+                    resolver,
+                    ts_mgr.clone(),
+                    ts_dir.clone(),
+                    ts_dir,
+                    policy_actor_reader,
+                    None,
+                    vs_addr,
+                )
+                .await
+            }
+            Some(policy_container_bytes) => {
+                PolicyMgr::new_with_initial_policy(
+                    policy_container_bytes,
+                    policy_repo,
+                    resolver,
+                    ts_mgr.clone(),
+                    ts_dir.clone(),
+                    ts_dir,
+                    policy_actor_reader,
+                    None,
+                    vs_addr,
+                )
+                .await
+            }
         }
         .expect("failed to initialize PolicyMgr");
 

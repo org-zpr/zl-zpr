@@ -140,7 +140,7 @@ pub async fn vss_worker_loop(
     // Open connect to VSS.
     info!(target: VSS, "connecting to VSS at {}", node_addr);
 
-    let vss_handle = match vss_connect(asm.config.get_vs_addr(), node_addr).await {
+    let vss_handle = match open_vss(&asm, node_addr).await {
         Ok(h) => h,
         Err(e) => {
             error!(target: VSS, "failed to connect to VSS at {}: {}", node_addr, e);
@@ -288,6 +288,21 @@ async fn connect_from(local: IpAddr, remote: SocketAddr) -> std::io::Result<toki
     sock.connect(remote).await
 }
 
+/// Open the VSS connection to the node whose VSS listens on `node_addr`: a
+/// ready-to-use VSS handle client ([vss_connect]). In a test, a stub VSS that the
+/// decision-test harness registered for `node_addr` answers instead
+/// ([crate::vss_mgr::VssMgr::stub_vss]); the `connect` RPC still runs.
+async fn open_vss(
+    asm: &Assembly,
+    node_addr: SocketAddr,
+) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
+    #[cfg(test)]
+    if let Some(stub) = asm.vss_mgr.stub_vss(&node_addr) {
+        return vss_open_handle(stub.serve()).await;
+    }
+    vss_connect(asm.config.get_vs_addr(), node_addr).await
+}
+
 /// Perform TCP connect (from `local`, see [connect_from]), TLS handshake,
 /// Cap'n Proto RPC bootstrap, and the initial connect RPC, returning a
 /// ready-to-use VSS handle client.
@@ -316,6 +331,14 @@ async fn vss_connect(
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
     tokio::task::spawn_local(rpc_system);
 
+    vss_open_handle(vss_service).await
+}
+
+/// The initial `connect` RPC on a node's `VisaSupportService`, returning its VSS
+/// handle client.
+async fn vss_open_handle(
+    vss_service: v1::visa_support_service::Client,
+) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
     let req = vss_service.connect_request();
     let handle_result_rdr =
         rpc_with_timeout("connect", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
