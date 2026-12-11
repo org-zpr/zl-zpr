@@ -15,7 +15,6 @@ colored = { workspace = true }
 hex = { workspace = true }
 nix = { workspace = true, features = ["hostname"] }
 openssl = { workspace = true }
-prost = "0.13.4"
 ring = "0.17.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
