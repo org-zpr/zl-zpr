@@ -14,8 +14,8 @@ use zpr::vsapi_types::{DisconnectReason, ErrorCode, LinkState};
 use super::{three_nodes, two_nodes};
 use crate::config;
 use crate::test_harness::{
-    Harness, NodeConn, NodeMsg, Reply, StubVss, TestNode, local, oidc_claims, oidc_login_blob,
-    unix_now,
+    Harness, NodeConn, NodeMsg, Reply, StubVss, TestNode, eventually, local, oidc_claims,
+    oidc_login_blob, unix_now,
 };
 
 /// The expiry, in Unix seconds, of attribute `key` on an actor as the admin API
@@ -66,12 +66,12 @@ fn services_pushes(msgs: &[NodeMsg]) -> usize {
 /// Entry 1: a `file` store keyed on the OIDC identity attribute `user.sub` answers
 /// for a user logged in on a Zode (attribute chaining), and the store, though it
 /// vends a `user.*` attribute, does not displace the OIDC provider as
-/// `user.zpr.authority`, before or after a visa request refreshes the actor.
+/// `user.zpr.authority`, at login or when a refresh re-queries the store.
 #[tokio::test]
 async fn e01_overlay_chains_on_identity_and_keeps_the_authority() {
     local(async {
         let net = two_nodes()
-            .node("srv", "fd5a:5052:3000::5")
+            .node("srv", "fd5a:5052:d0::5")
             .link("relay", "srv")
             .service("srv", "web", 80)
             .allow("web", 80)
@@ -96,11 +96,20 @@ async fn e01_overlay_chains_on_identity_and_keeps_the_authority() {
         assert_eq!(h.attr(zode.addr, "user.dept").await, ["eng"]);
         assert_eq!(h.attr(zode.addr, key::USER_AUTHORITY).await, ["google"]);
 
-        // After a visa request (today it refreshes the requester's attributes),
-        // the overlay's attribute and the authority are unchanged.
-        zode.visa(net.n("srv").addr, 80).await;
-        assert_eq!(h.attr(zode.addr, "user.dept").await, ["eng"]);
+        // The overlay changes and is flushed: once the refresh has re-queried it
+        // (today a visa request refreshes the requester; the rewrite's
+        // housekeeper does it on its own), the new value is on the actor and
+        // the authority is still the provider's.
+        h.write_ts_file("hr", r#"{"user.sub": {"alice": {"dept": ["ops"]}}}"#);
+        let (status, _) = h.admin("DELETE", "/admin/services/hr/cache", None).await;
+        assert!(status.is_success(), "{status}");
+        eventually("the overlay's new value", || async {
+            zode.visa_request(net.n("srv").addr, 80).await;
+            (h.attr(zode.addr, "user.dept").await == ["ops"]).then_some(())
+        })
+        .await;
         assert_eq!(h.attr(zode.addr, key::USER_AUTHORITY).await, ["google"]);
+        assert_eq!(h.attr(zode.addr, "user.sub").await, ["alice"]);
     })
     .await;
 }
@@ -121,7 +130,7 @@ async fn e02_a_requested_address_is_checked_not_granted() {
         let relay_addr = net.n("relay").addr;
 
         let mut unpinned: TestNode = net.n("zode").clone();
-        unpinned.addr = "fd5a:5052:3000::99".parse().unwrap();
+        unpinned.addr = "fd5a:5052:d0::99".parse().unwrap();
         assert!(h.authenticate(&unpinned, false).await.is_err());
         assert!(h.actor(unpinned.addr).await.is_none());
 
@@ -349,8 +358,9 @@ async fn e07_the_first_node_is_the_relay() {
 // ---------------------------------------------------------------------------
 
 /// Entry 8: a node whose VSS never answers delays only its own pushes. With `a`
-/// hung, two installs in a row, each adding a peering of `b` to a node that never
-/// joins, each reach `b` with its own topology well inside the VSS RPC timeout.
+/// hung (the first install's push to it is never answered), two installs in a
+/// row, each adding a peering of `b` to a node that never joins, each reach `b`
+/// with its own topology well inside the VSS RPC timeout.
 #[tokio::test]
 async fn e08_a_hung_node_delays_only_its_own_pushes() {
     local(async {
@@ -361,16 +371,25 @@ async fn e08_a_hung_node_delays_only_its_own_pushes() {
         wait_configured(&a.vss).await;
         wait_configured(&b.vss).await;
         a.vss.set_reply(Reply::Hang);
+        let a_baseline = topologies(&a.vss.received());
 
         let mut next = net.clone();
         for round in 1..=2 {
             let peer = format!("c{round}");
             next = next
-                .node(&peer, &format!("fd5a:5052:3000::c{round}"))
+                .node(&peer, &format!("fd5a:5052:d0::c{round}"))
                 .link("b", &peer);
             let link_id = format!("b-{peer}");
             let start = Instant::now();
             assert!(h.install(&next).await.is_success());
+            if round == 1 {
+                // The install's push reached `a`, which never answers it.
+                a.vss
+                    .wait_for("an install's topology push to a", |msgs| {
+                        (topologies(msgs) > a_baseline).then_some(())
+                    })
+                    .await;
+            }
             b.vss
                 .wait_for(&format!("b's topology with {link_id}"), |msgs| {
                     msgs.iter()

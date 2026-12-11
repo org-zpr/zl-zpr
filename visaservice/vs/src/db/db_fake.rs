@@ -123,6 +123,36 @@ impl FakeDb {
         };
     }
 
+    /// Every key starting with one of `prefixes`, with its value rendered as text
+    /// (hash fields and set members sorted), so a test can compare what is
+    /// persisted before and after a step.
+    #[allow(dead_code)]
+    pub fn dump(&self, prefixes: &[&str]) -> std::collections::BTreeMap<String, String> {
+        self.store
+            .iter()
+            .filter(|e| prefixes.iter().any(|p| e.key().starts_with(p)))
+            .map(|e| {
+                let value = match &e.value().value {
+                    FakeDbValue::Str(v) => v.clone(),
+                    FakeDbValue::Bin(v) => format!("{v:?}"),
+                    FakeDbValue::Hash(h) => {
+                        let fields: std::collections::BTreeMap<_, _> = h
+                            .iter()
+                            .map(|f| (f.key().clone(), f.value().clone()))
+                            .collect();
+                        format!("{fields:?}")
+                    }
+                    FakeDbValue::Set(set) => {
+                        let members: std::collections::BTreeSet<_> =
+                            set.iter().map(|m| m.clone()).collect();
+                        format!("{members:?}")
+                    }
+                };
+                (e.key().clone(), value)
+            })
+            .collect()
+    }
+
     /// The fault injected on `key` by [FakeDb::set_key_fault], if any.
     fn key_fault_for(&self, key: &str) -> FaultMode {
         match &*self.key_fault.lock().unwrap() {

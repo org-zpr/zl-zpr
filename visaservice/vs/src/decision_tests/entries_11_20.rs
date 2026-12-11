@@ -25,7 +25,7 @@ const SRV: &str = "srv";
 /// a client whose `key` is `value`.
 fn web_net(key: &str, value: &str) -> Net {
     two_nodes()
-        .node(SRV, "fd5a:5052:3000::5")
+        .node(SRV, "fd5a:5052:d0::5")
         .link("relay", SRV)
         .service(SRV, "web", 80)
         .allow_if("web", 80, key, value)
@@ -55,13 +55,14 @@ async fn web_visa(zode: &NodeConn, srv: &NodeConn) -> u64 {
     id
 }
 
-/// How many times `srv` has been sent the revocation of visa `id`.
-fn revokes_of(srv: &NodeConn, id: u64) -> usize {
+/// When `srv` received each revocation of visa `id`, in order.
+fn revokes_of(srv: &NodeConn, id: u64) -> Vec<tokio::time::Instant> {
     srv.vss
-        .received()
-        .iter()
-        .filter(|m| matches!(m, NodeMsg::Revoke(r) if *r == id))
-        .count()
+        .received_at()
+        .into_iter()
+        .filter(|(_, m)| matches!(m, NodeMsg::Revoke(r) if *r == id))
+        .map(|(at, _)| at)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -289,19 +290,27 @@ async fn e15_a_revoke_inside_the_horizon_is_resent_after_it() {
 
         zode.logout(net.n("zode")).await.expect("logout");
         srv.vss.wait_revoked(id).await;
-        assert!(requested.elapsed() < config::GRANT_HORIZON);
         assert!(srv.visas_by_id(&[id]).await.unwrap().is_empty());
 
-        eventually_within(
+        let revokes = eventually_within(
             "the revoke resent after the grant horizon",
             config::GRANT_HORIZON + Duration::from_secs(15),
-            || async { (revokes_of(srv, id) >= 2).then_some(()) },
+            || async {
+                let at = revokes_of(srv, id);
+                (at.len() >= 2).then_some(at)
+            },
         )
         .await;
+        // Timed at receipt by the stub. The copy was built after `requested`, so
+        // its horizon ends no earlier than `requested + GRANT_HORIZON`.
+        let (first, second) = (revokes[0] - requested, revokes[1] - requested);
         assert!(
-            requested.elapsed() >= config::GRANT_HORIZON,
-            "resent after {:?}, inside the horizon",
-            requested.elapsed()
+            first < config::GRANT_HORIZON,
+            "first revoke after {first:?}"
+        );
+        assert!(
+            second >= config::GRANT_HORIZON,
+            "resent after {second:?}, inside the horizon"
         );
     })
     .await;
@@ -459,8 +468,8 @@ async fn e18_a_targeted_change_notice_on_oidc_is_refused() {
 // 20. Actor writes are one transaction (#327)
 // ---------------------------------------------------------------------------
 
-/// Entry 20: a login whose actor write the store refuses changes nothing, and a
-/// retry succeeds.
+/// Entry 20: a login whose actor write the store refuses changes nothing, in the
+/// admin view or in the store, and a retry succeeds.
 #[tokio::test]
 async fn e20_a_refused_actor_write_changes_nothing() {
     local(async {
@@ -468,6 +477,12 @@ async fn e20_a_refused_actor_write_changes_nothing() {
         let h = Harness::start(&net).await;
         let nodes = join_three(&h, &net).await;
         let zode = &nodes[1];
+
+        // The Zode's actor records and the owner indexes, as persisted.
+        let zode_key = format!("actor:{}", zode.addr.to_string().replace(':', "-"));
+        let persisted = || h.db.dump(&[&zode_key, "service:", "host:"]);
+        let before = persisted();
+        assert!(!before.is_empty(), "no persisted records under {zode_key}");
 
         h.db.set_key_fault("actor:", FaultMode::Reject);
         assert!(
@@ -477,6 +492,7 @@ async fn e20_a_refused_actor_write_changes_nothing() {
         );
         h.db.set_key_fault("actor:", FaultMode::None);
         assert!(h.attr(zode.addr, "user.sub").await.is_empty());
+        assert_eq!(persisted(), before, "the refused login changed the store");
 
         zode.login(net.n("zode"), oidc_claims("alice"))
             .await

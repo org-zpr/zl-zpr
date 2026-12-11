@@ -919,11 +919,12 @@ pub(crate) struct NodeConn {
 }
 
 impl Drop for NodeConn {
-    /// Close the connection.
+    /// Close the connection, and the service's connections to this node's VSS.
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
         }
+        self.vss.close();
     }
 }
 
@@ -1193,7 +1194,10 @@ pub(crate) enum Reply {
 /// What a [StubVss] shares between the test and the service's VSS worker thread.
 #[derive(Default)]
 struct StubState {
-    received: Mutex<Vec<NodeMsg>>,
+    /// Each call, with when it arrived.
+    received: Mutex<Vec<(tokio::time::Instant, NodeMsg)>>,
+    /// The RPC tasks of every connection [StubVss::serve] opened.
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     reply: Mutex<Reply>,
 }
 
@@ -1213,7 +1217,20 @@ impl StubVss {
 
     /// Every call received so far, in order.
     pub(crate) fn received(&self) -> Vec<NodeMsg> {
+        self.received_at().into_iter().map(|(_, msg)| msg).collect()
+    }
+
+    /// Every call received so far, in order, with when it arrived.
+    pub(crate) fn received_at(&self) -> Vec<(tokio::time::Instant, NodeMsg)> {
         self.state.received.lock().unwrap().clone()
+    }
+
+    /// Close every connection [StubVss::serve] opened: abort their RPC tasks,
+    /// including a call left hanging by [Reply::Hang].
+    fn close(&self) {
+        for task in self.state.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
     }
 
     /// Wait until the calls received satisfy `check`, and return what it found.
@@ -1264,10 +1281,16 @@ impl StubVss {
             state: self.state.clone(),
         });
         let server = capnp_rpc::RpcSystem::new(Box::new(network), Some(service.client));
-        tokio::task::spawn_local(async move {
+        let server = tokio::task::spawn_local(async move {
             let _ = server.await;
         });
-        rpc_client(client_side).0
+        let (client, client_task) = rpc_client(client_side);
+        self.state
+            .tasks
+            .lock()
+            .unwrap()
+            .extend([server.abort_handle(), client_task.abort_handle()]);
+        client
     }
 }
 
@@ -1300,7 +1323,12 @@ impl StubVssHandle {
     /// Record `msgs`, then wait forever if the stub hangs. Returns whether to
     /// acknowledge (`false`: refuse).
     async fn receive(&self, msgs: Vec<NodeMsg>) -> bool {
-        self.state.received.lock().unwrap().extend(msgs);
+        let now = tokio::time::Instant::now();
+        self.state
+            .received
+            .lock()
+            .unwrap()
+            .extend(msgs.into_iter().map(|msg| (now, msg)));
         let reply = *self.state.reply.lock().unwrap();
         match reply {
             Reply::Ack => true,
