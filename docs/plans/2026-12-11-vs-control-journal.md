@@ -78,16 +78,41 @@ promise holds after the rewrite and the test runs unchanged on `main` and on
 the branch. **Changed** means the spec deliberately changes the promise; the
 test of the new rule is written in the step named.
 
+The tests are in `visaservice/vs/src/decision_tests/`, one file per ten
+entries (`entries_01_10.rs`, `entries_11_20.rs`), named `eNN_...` after the
+entry. They drive the service only through `vs/src/test_harness.rs`: the VS-API
+over in-process Cap'n Proto, stub VSS nodes that record what they are sent, the
+admin router, and the store. A test that fails because of a bug in today's code
+is kept `#[ignore = "known bug, fixed by journal rewrite: ..."]`, with the step
+that must make it pass in its row; J0 found none.
+
 | Entry | Kept / changed | Tests | Notes |
 |---|---|---|---|
-| (J0) | | | |
+| 1. Trusted-service interplay | Kept; change notices changed (J5) | `e01_overlay_chains_on_identity_and_keeps_the_authority` | Chaining on `user.sub` and the authority rule are kept. The compiler's retention rules are the compiler's, tested there. J5 writes the change-notice test. |
+| 2. Static addresses are granted, never asserted | Kept | `e02_a_requested_address_is_checked_not_granted` | Through the VS-API only nodes connect (no adapter docks on a Zode since zl-zipline#234), so the adapter grant and the scrub to a pool address keep their `connection_control` unit tests. |
+| 3. Authored `zpr.addr` pins retired | Kept | `e03_a_node_gets_its_pinned_address` | The compile error is the compiler's, tested there. |
+| 4. Policy-install re-authentication | Kept | `e04_bootstrap_authentication_does_not_expire`, `e04_install_asks_every_node_and_enforces_the_deadline`, `e04_login_nonce_is_single_use` | |
+| 5. Outbound VSS connections bind `vs_addr` | Kept | none | A socket bind, below the interfaces the harness drives; `vss_worker` test `vss_connect_originates_from_vs_addr` covers it. |
+| 6. Bootstrap visas, on demand | Kept | `e06_only_the_relay_gets_bootstrap_visas`, `e06_a_rejoin_ends_the_previous_session` | |
+| 7. The relay hosts the visa service | Kept | `e07_the_first_node_is_the_relay` | |
+| 8. A policy pass never waits on a node's VSS | Kept | `e08_a_hung_node_delays_only_its_own_pushes`, `e08_no_push_to_a_node_the_pass_cut_off` | J4's deliverer takes the pushes over; the promise stays. |
+| 9. A by-ID fetch returns the node's pending copy | Kept | `e09_a_by_id_fetch_returns_the_pending_copy` | |
+| 10. A departed Zode is removed after a grace (#284) | Kept | `e10_a_departed_zode_is_removed_after_the_grace`, `e10_a_link_back_up_within_the_grace_keeps_the_zode`, `e10_a_graceful_stop_deregisters_at_once` | |
+| 11. A lost attribute re-checks the live visas (#265) | Kept; change notices changed (J5) | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | |
+| 12. A policy install recalculates a node's services (#273) | Kept | `e12_an_install_recalculates_a_nodes_services` | |
+| 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. |
+| 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. |
+| 15. A grant is atomic against revocation (#248) | Kept; J4 to confirm the resend | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4's deliverer orders installs and revocations on one task; if that makes the resend unnecessary, J4 changes this row and the test. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
+| 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. The refresh moves off the visa path to the housekeeper; J5 writes its test. |
+| 17. Admin listener deadlines and connection cap (#267) | Kept | none | The listener's TLS and HTTP deadlines and its cap are below the admin router the harness drives; tests in `listeners.rs` and `admin_service.rs` cover them. The journal does not touch the listener. |
+| 18. OIDC claims live on the actor (#322) | Kept | `e18_claims_live_on_the_actor`, `e18_a_renewal_needs_a_newer_token`, `e18_a_provider_flush_strips_the_claims`, `e18_a_targeted_change_notice_on_oidc_is_refused` | That a restart strips claims needs a restart; `actor_attributes` test `test_claims_stamp_from_another_seed_is_stale` covers it. |
+| 19. Actor state is write-through (#347) | Kept | none | Loading the image from a seeded store needs a restart over that store; the `db/actor.rs` tests cover the load and malformed records. |
+| 20. Actor writes are one transaction (#327) | Kept | `e20_a_refused_actor_write_changes_nothing`, `e20_a_renewal_with_a_lost_reply_can_be_retried` | `settle` and the post-commit step go (J1, J2); the promises the tests check stay. |
 
-Entries known to be changed: "Attributes are refreshed ahead of expiry
-(#275)" (J5), "Revocation obligations are durable (#289)" and "A disconnect's
-revocation is durable (#290)" (J1 to J3: the revocation moves into the
-operation's commit), and the change-notice handling touched by "A lost
-attribute re-checks the live visas (#265)" and "Trusted-service interplay"
-(J5). J0 confirms the list.
+The changed entries are the ones listed before J0: #275 (J5), #289 and #290
+(J1 to J3: the revocation moves into the operation's commit), and the
+change-notice handling of #265 and the trusted-service interplay (J5). J0 adds
+one to watch: the resend after the grant horizon of #248 (J4).
 
 ## Measurements
 
