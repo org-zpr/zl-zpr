@@ -804,6 +804,11 @@ impl VisaRevocation {
     pub fn count(&self) -> u64 {
         self.rewrites.len() as u64
     }
+
+    /// The visas it rewrites.
+    pub fn visa_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.rewrites.iter().map(|(id, _)| *id)
+    }
 }
 
 impl HeldVisaWrites<'_> {

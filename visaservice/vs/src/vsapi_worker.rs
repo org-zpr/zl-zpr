@@ -2345,9 +2345,8 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             return Ok(());
         }
         // A caller with no ZPR address cannot own anything; refuse.
-        let Some((caller, authority)) = self.node.get_zpr_addr().and_then(|caller| {
-            crate::journal::disconnect::authority_over(&self.asm, *caller, zpr_addr)
-                .map(|authority| (*caller, authority))
+        let Some(asked_by) = self.node.get_zpr_addr().and_then(|caller| {
+            crate::journal::disconnect::AskedBy::now(&self.asm, *caller, zpr_addr)
         }) else {
             warn!(
                 target: API,
@@ -2384,11 +2383,11 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             .ok()
             .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
         drop(ops);
+        let by = crate::journal::Requester::Node(asked_by.node);
         let request = crate::journal::Disconnect {
-            asked_by: Some((caller, authority)),
+            asked_by: Some(asked_by),
             ..crate::journal::Disconnect::of(zpr_addr, session, reason)
         };
-        let by = crate::journal::Requester::Node(caller);
         let result = crate::journal::disconnect_session(&self.asm, request, by)
             .await
             .map_err(|e| e.to_string());

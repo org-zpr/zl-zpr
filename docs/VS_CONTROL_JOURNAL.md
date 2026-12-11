@@ -669,8 +669,9 @@ to the control path keeps them passing:
   transaction (a key of the wrong type) leaves the others applied, so the
   commit can land in part. The applier cannot tell what landed, so it does
   not apply the operation, keeps the in-progress mark up over its actors (no
-  visa is issued for them from memory the store may no longer match), logs
-  an error and stops; every later submission fails until the visa service
+  visa is issued for them from memory the store may no longer match),
+  withholds from delivery the visas it would have revoked, logs an error
+  and stops; every later submission fails until the visa service
   restarts and reloads from the store. Why that is a broken store and not a
   case to carry on through is the next entry.
 - **A commit lands whole or the applier stops (J1, PR review).** A commit
@@ -706,10 +707,10 @@ to the control path keeps them passing:
   calling node owns the target, released the topology guard, then queued.
   An adapter carries no session stamp, so one that left and docked again in
   that window, at another node or the same one, had its new docking torn
-  down. The request now carries the authority the handler found (the node
-  itself, an adapter's docking by an incarnation unique to that docking, or
-  an AAA registration), and the applier recomputes it before planning; a
-  mismatch is superseded. A policy pass's disconnect is likewise judged
+  down. The request now carries the calling node's session and the
+  authority the handler found (the node itself, an adapter's docking by an
+  incarnation unique to that docking, or an AAA registration), and the
+  applier recomputes both before planning; a mismatch is superseded. A policy pass's disconnect is likewise judged
   again under the policy it names, and superseded if the node is approved
   as it is now. The departure check's conditions (its token, the session,
   no link up) were already rechecked by the applier.

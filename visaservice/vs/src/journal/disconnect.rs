@@ -53,14 +53,55 @@ pub struct Disconnect {
     /// under that policy, and the disconnect is superseded if the policy
     /// approves it now (its attributes were refreshed meanwhile).
     pub policy: Option<u64>,
-    /// The node that asked (`notifyDisconnect`), and the authority it had
-    /// over the actor when its handler decided, under the topology guard
-    /// ([authority_over]). The applier checks that the node has the same
-    /// authority under its own guard before it plans, and the disconnect is
-    /// superseded if not: an adapter that docked again in between, at
-    /// another node or the same one, is a new docking the request has no
-    /// authority over. `None` for the visa service's own disconnects.
-    pub asked_by: Option<(IpAddr, Authority)>,
+    /// The node that asked (`notifyDisconnect`), as its handler found it
+    /// under the topology guard. The applier checks that it still holds under
+    /// its own guard before it plans ([AskedBy::still_holds]), and the
+    /// disconnect is superseded if not. `None` for the visa service's own
+    /// disconnects.
+    pub asked_by: Option<AskedBy>,
+}
+
+/// A node that asks for a disconnect: its address and session, and its
+/// authority over the actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedBy {
+    /// The node's ZPR address.
+    pub node: IpAddr,
+    /// The node's session (its `zpr.session`) when it asked: a session of
+    /// the node that started since did not ask.
+    pub session: Option<String>,
+    /// Its authority over the actor ([authority_over]): an adapter that
+    /// docked again since, at another node or the same one, is a new
+    /// docking the request has no authority over.
+    pub authority: Authority,
+}
+
+impl AskedBy {
+    /// The node at `node` asking now to disconnect the actor at `target`, or
+    /// `None` if it has no authority over it. The caller holds the topology
+    /// guard.
+    pub(crate) fn now(asm: &Assembly, node: IpAddr, target: IpAddr) -> Option<AskedBy> {
+        Some(AskedBy {
+            node,
+            session: session_of(asm, &node),
+            authority: authority_over(asm, node, target)?,
+        })
+    }
+
+    /// Whether the node asking still could, in the same session, for the
+    /// actor at `target`. The caller holds the topology guard.
+    fn still_holds(&self, asm: &Assembly, target: IpAddr) -> bool {
+        AskedBy::now(asm, self.node, target).as_ref() == Some(self)
+    }
+}
+
+/// The session of the actor at `addr` (its `zpr.session`), if it has one.
+fn session_of(asm: &Assembly, addr: &IpAddr) -> Option<String> {
+    asm.actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .ok()
+        .and_then(|actor| actor_session(&actor).map(str::to_string))
 }
 
 /// What lets a node disconnect an actor (zipline#182): only itself, an
@@ -80,7 +121,7 @@ pub enum Authority {
 /// any. The caller holds the topology guard, so the answer stands while it
 /// holds it; a request that carries it past the guard is checked again by the
 /// applier ([Disconnect::asked_by]).
-pub(crate) fn authority_over(asm: &Assembly, caller: IpAddr, target: IpAddr) -> Option<Authority> {
+fn authority_over(asm: &Assembly, caller: IpAddr, target: IpAddr) -> Option<Authority> {
     if target == caller {
         return Some(Authority::Itself);
     }
@@ -115,11 +156,7 @@ pub async fn disconnect(
     reason: vsapi::DisconnectReason,
     by: Requester,
 ) -> Result<Outcome, ServiceError> {
-    let session = match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) {
-        Ok(actor) => actor_session(&actor).map(str::to_string),
-        Err(_) => None,
-    };
-    let request = Disconnect::of(addr, session, reason);
+    let request = Disconnect::of(addr, session_of(asm, &addr), reason);
     disconnect_session(asm, request, by).await
 }
 
@@ -248,10 +285,14 @@ pub(super) async fn run(
         Ok(committed) => committed,
         Err(e) => {
             // The store may hold part of the commit, and memory does not
-            // follow it. The mark stays up for these actors until the visa
-            // service restarts, so no visa is issued for them from memory the
-            // store may no longer match.
+            // follow it. Until the visa service restarts, the mark stays up
+            // for these actors, so no visa is issued for them from memory the
+            // store may no longer match, and the visas it revokes are
+            // withheld, so none is delivered from that memory either.
             std::mem::forget(in_progress);
+            for visa_id in plan.visas.iter().flat_map(|visas| visas.visa_ids()) {
+                asm.visa_mgr.quarantine(visa_id);
+            }
             return Err(e);
         }
     };
@@ -321,11 +362,12 @@ fn plan(
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
     let addr = request.addr;
-    if let Some((caller, authority)) = request.asked_by
-        && authority_over(asm, caller, addr) != Some(authority)
+    if let Some(asked_by) = &request.asked_by
+        && !asked_by.still_holds(asm, addr)
     {
         return Plan::none(Outcome::Superseded(format!(
-            "node {caller} no longer has the authority over the actor it asked under"
+            "node {} is no longer in the session, or has no longer the authority over the actor, it asked under",
+            asked_by.node
         )));
     }
     let actor = match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) {

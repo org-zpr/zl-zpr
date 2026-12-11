@@ -1055,6 +1055,25 @@ mod tests {
         );
     }
 
+    /// The visas a disconnect that stopped the applier would have revoked are
+    /// withheld from delivery until the visa service restarts: memory still
+    /// holds them as live, and the store may already hold them revoked (local
+    /// Codex review).
+    #[tokio::test]
+    async fn test_a_halted_disconnect_withholds_its_visas() {
+        use crate::db::DbConnection;
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::357e").await;
+        // The node index is a set; as a string, the node's removal fails in
+        // the commit.
+        db.del("nodes").await.unwrap();
+        db.set("nodes", "a string, not a set").await.unwrap();
+        assert!(!asm.visa_mgr.is_withheld(id));
+
+        assert!(spawn_disconnect(&asm, node).await.unwrap().is_err());
+        assert!(held(&asm, node, id).await.visa, "memory is not changed");
+        assert!(asm.visa_mgr.is_withheld(id), "but the visa is withheld");
+    }
+
     /// The lost-reply twin of the test above: the commit runs in part (the
     /// wrong-typed key's command fails, the rest, the outcome record among
     /// them, lands) and its reply is lost. The outcome record alone would pass
@@ -1175,9 +1194,8 @@ mod tests {
     /// what `notifyDisconnect` decides under the topology guard before it
     /// lets the guard go.
     fn node_asks_to_disconnect(asm: &Assembly, caller: IpAddr, adapter: IpAddr) -> Disconnect {
-        let grant = disconnect::authority_over(asm, caller, adapter).expect("in scope");
         Disconnect {
-            asked_by: Some((caller, grant)),
+            asked_by: Some(disconnect::AskedBy::now(asm, caller, adapter).expect("in scope")),
             ..Disconnect::of(adapter, None, DisconnectReason::Admin)
         }
     }
@@ -1220,6 +1238,27 @@ mod tests {
         dock_adapter(&asm, node, "fd5a:5052::3578").await;
         let request = node_asks_to_disconnect(&asm, node, adapter);
         redock(&asm, node, "fd5a:5052::3578").await;
+
+        let outcome = submit_as(&asm, node, request).await;
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert_eq!(
+            asm.actor_mgr.get_docking_node_for_adapter(&adapter),
+            Some(node)
+        );
+    }
+
+    /// A node's disconnect asked in a session of the node that has since
+    /// ended is superseded: the node's new session did not ask for it (local
+    /// Codex review).
+    #[tokio::test]
+    async fn test_a_disconnect_asked_in_an_ended_session_of_the_node_is_superseded() {
+        let (asm, _db, node, _id) = node_with_visa("fd5a:5052::357f").await;
+        let adapter: IpAddr = "fd5a:5052::3580".parse().unwrap();
+        dock_adapter(&asm, node, "fd5a:5052::3580").await;
+        let mut request = node_asks_to_disconnect(&asm, node, adapter);
+        if let Some(asked_by) = request.asked_by.as_mut() {
+            asked_by.session = Some("1-ended".into());
+        }
 
         let outcome = submit_as(&asm, node, request).await;
         assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");

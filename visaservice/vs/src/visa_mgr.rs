@@ -931,7 +931,7 @@ impl VisaMgr {
     /// quarantined ([VisaMgr::quarantine]). The commit state is read first: a visa
     /// refused at commit is quarantined while it stays uncommitted, so reading in this
     /// order can never miss both.
-    fn is_withheld(&self, visa_id: u64) -> bool {
+    pub(crate) fn is_withheld(&self, visa_id: u64) -> bool {
         self.repo.is_uncommitted(visa_id) || self.quarantine.lock().unwrap().contains(&visa_id)
     }
 
