@@ -43,6 +43,8 @@ pub struct FakeDb {
     scan_fault: std::sync::Mutex<FaultMode>,
     /// Sticky fault on keys starting with a prefix ([FakeDb::set_key_fault]).
     key_fault: std::sync::Mutex<Option<(String, FaultMode)>>,
+    /// See [FakeDb::once_fault_hit].
+    once_fault_hit: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
 }
 
 #[allow(dead_code)]
@@ -71,6 +73,7 @@ impl FakeDb {
             exists_fault: std::sync::Mutex::new(FaultMode::None),
             scan_fault: std::sync::Mutex::new(FaultMode::None),
             key_fault: std::sync::Mutex::new(None),
+            once_fault_hit: std::sync::Mutex::new(None),
         }
     }
 
@@ -121,6 +124,44 @@ impl FakeDb {
             FaultMode::None => None,
             mode => Some((prefix.to_string(), mode)),
         };
+    }
+
+    /// Every key starting with one of `prefixes`, with its value rendered as text
+    /// (hash fields and set members sorted), so a test can compare what is
+    /// persisted before and after a step.
+    #[allow(dead_code)]
+    pub fn dump(&self, prefixes: &[&str]) -> std::collections::BTreeMap<String, String> {
+        self.store
+            .iter()
+            .filter(|e| prefixes.iter().any(|p| e.key().starts_with(p)))
+            .map(|e| {
+                let value = match &e.value().value {
+                    FakeDbValue::Str(v) => v.clone(),
+                    FakeDbValue::Bin(v) => format!("{v:?}"),
+                    FakeDbValue::Hash(h) => {
+                        let fields: std::collections::BTreeMap<_, _> = h
+                            .iter()
+                            .map(|f| (f.key().clone(), f.value().clone()))
+                            .collect();
+                        format!("{fields:?}")
+                    }
+                    FakeDbValue::Set(set) => {
+                        let members: std::collections::BTreeSet<_> =
+                            set.iter().map(|m| m.clone()).collect();
+                        format!("{members:?}")
+                    }
+                };
+                (e.key().clone(), value)
+            })
+            .collect()
+    }
+
+    /// What the store held under the prefix of an
+    /// [FaultMode::ApplyThenErrorOnce] key fault right after the write that hit it
+    /// was applied, before its error was returned; `None` if no write hit one.
+    #[allow(dead_code)]
+    pub fn once_fault_hit(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        self.once_fault_hit.lock().unwrap().clone()
     }
 
     /// The fault injected on `key` by [FakeDb::set_key_fault], if any.
@@ -656,7 +697,10 @@ impl DbConnection for FakeDb {
         match keyed {
             FaultMode::ApplyThenError => Err(injected_fault_err()),
             FaultMode::ApplyThenErrorOnce => {
-                *self.key_fault.lock().unwrap() = None;
+                let prefix = self.key_fault.lock().unwrap().take().map(|(p, _)| p);
+                if let Some(prefix) = prefix {
+                    *self.once_fault_hit.lock().unwrap() = Some(self.dump(&[&prefix]));
+                }
                 Err(injected_fault_err())
             }
             _ => Ok(()),

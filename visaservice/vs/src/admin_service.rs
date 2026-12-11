@@ -190,6 +190,7 @@ async fn require_api_key(
     Ok(next.run(req).await)
 }
 
+/// The admin API's router: every route, behind the API-key check, over `state`.
 fn admin_app(state: SharedState) -> Router {
     Router::new()
         .route("/admin/policies", get(get_policies))
@@ -228,6 +229,13 @@ fn admin_app(state: SharedState) -> Router {
             require_api_key,
         ))
         .with_state(state.clone())
+}
+
+/// The admin router over `asm`, for tests that drive the admin API in process
+/// (the decision-test harness, `test_harness`).
+#[cfg(test)]
+pub(crate) fn router_for_tests(asm: Arc<Assembly>) -> Router {
+    admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(asm))))
 }
 
 /// How long the admin server waits for a request's headers: the first
@@ -1722,7 +1730,7 @@ fn to_api_keyformat(kf: &KeyFormat) -> ApiKeyFormat {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     use super::*;
 
@@ -1767,7 +1775,10 @@ mod tests {
 
     /// Insert a test key with the given permission into the assembly's key store
     /// and return the key string to use in the X-API-Key header.
-    fn setup_test_api_key_with_perm(asm: &Arc<Assembly>, permission: Permission) -> String {
+    pub(crate) fn setup_test_api_key_with_perm(
+        asm: &Arc<Assembly>,
+        permission: Permission,
+    ) -> String {
         setup_test_api_key_full(asm, permission, None, 0xaabbccdd)
     }
 
