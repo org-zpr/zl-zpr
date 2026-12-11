@@ -236,6 +236,33 @@ impl FakeDb {
         Ok(self.store.contains_key(key))
     }
 
+    /// Apply one pipeline `op`, as the command it stands for, under the
+    /// caller's write lock.
+    async fn apply_with_lock(&self, op: &DbOp) -> DbResult<()> {
+        match op {
+            DbOp::Del(key) => self.del_with_lock(key).await,
+            DbOp::SetBin { key, value } => self.set_bin_with_lock(key, value).await,
+            DbOp::SRem { set_key, member } => self.srem_with_lock(set_key, member).await,
+            DbOp::SAdd { set_key, member } => self.sadd_with_lock(set_key, member),
+            DbOp::HSetNx {
+                hash_key,
+                field,
+                value,
+            } => self.hset_nx_with_lock(hash_key, field, value).map(|_| ()),
+            DbOp::HSet {
+                hash_key,
+                field,
+                value,
+            } => self.hset_with_lock(hash_key, field, value).await,
+            DbOp::HSetMultiple {
+                hash_key,
+                field_values,
+            } => self.hset_multiple_with_lock(hash_key, field_values).await,
+            DbOp::Expire { key, seconds } => self.expire_with_lock(key, *seconds).await,
+            DbOp::HDel { hash_key, field } => self.hdel_with_lock(hash_key, field),
+        }
+    }
+
     async fn del_with_lock(&self, key: &str) -> DbResult<()> {
         self.store.remove(key);
         Ok(())
@@ -665,46 +692,13 @@ impl DbConnection for FakeDb {
             return Err(injected_fault_err());
         }
         let _wlock = self.lock.write().await;
+        // EXEC runs every queued command even when one fails (a key of the
+        // wrong type), and reports the failure after: so does this.
+        let mut failed = Ok(());
         for op in ops {
-            match op {
-                DbOp::Del(key) => {
-                    self.del_with_lock(key).await?;
-                }
-                DbOp::SetBin { key, value } => {
-                    self.set_bin_with_lock(key, value).await?;
-                }
-                DbOp::SRem { set_key, member } => {
-                    self.srem_with_lock(set_key, member).await?;
-                }
-                DbOp::SAdd { set_key, member } => {
-                    self.sadd_with_lock(set_key, member)?;
-                }
-                DbOp::HSetNx {
-                    hash_key,
-                    field,
-                    value,
-                } => {
-                    self.hset_nx_with_lock(hash_key, field, value)?;
-                }
-                DbOp::HSet {
-                    hash_key,
-                    field,
-                    value,
-                } => {
-                    self.hset_with_lock(hash_key, field, value).await?;
-                }
-                DbOp::HSetMultiple {
-                    hash_key,
-                    field_values,
-                } => {
-                    self.hset_multiple_with_lock(hash_key, field_values).await?;
-                }
-                DbOp::Expire { key, seconds } => {
-                    self.expire_with_lock(key, *seconds).await?;
-                }
-                DbOp::HDel { hash_key, field } => {
-                    self.hdel_with_lock(hash_key, field)?;
-                }
+            let applied = self.apply_with_lock(op).await;
+            if failed.is_ok() {
+                failed = applied;
             }
         }
         match keyed {
@@ -716,8 +710,27 @@ impl DbConnection for FakeDb {
                 }
                 Err(injected_fault_err())
             }
-            _ => Ok(()),
+            _ => failed,
         }
+    }
+
+    /// The kind of value at each of `keys`, as TYPE names it: "string",
+    /// "hash", "set", or "none" for a key that does not exist.
+    async fn key_types(&self, keys: &[String]) -> DbResult<Vec<String>> {
+        let _rlock = self.lock.read().await;
+        let mut types = Vec::with_capacity(keys.len());
+        for key in keys {
+            let kind = match self.store.get(key) {
+                Some(entry) if Instant::now() <= entry.exp => match entry.value {
+                    FakeDbValue::Str(_) | FakeDbValue::Bin(_) => "string",
+                    FakeDbValue::Hash(_) => "hash",
+                    FakeDbValue::Set(_) => "set",
+                },
+                _ => "none",
+            };
+            types.push(kind.to_string());
+        }
+        Ok(types)
     }
 
     /// Return the set of keys that match the pattern.

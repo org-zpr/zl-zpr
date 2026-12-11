@@ -173,6 +173,15 @@ impl DbConnection for RedisDb {
         Ok(())
     }
 
+    async fn key_types(&self, keys: &[String]) -> DbResult<Vec<String>> {
+        let mut pipe = redis::pipe();
+        for key in keys {
+            pipe.cmd("TYPE").arg(key);
+        }
+        let mut conn = self.mgr.clone();
+        pipe.query_async(&mut conn).await
+    }
+
     async fn scan_match_all(&self, pattern: String) -> DbResult<Vec<String>> {
         let mut conn = self.mgr.clone();
         let mut results = Vec::new();

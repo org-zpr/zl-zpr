@@ -394,6 +394,9 @@ impl Journal {
                 Err(e) => return Err(e),
             }
             if self.read_outcome(&op.id).await?.as_ref() == Some(&committed) {
+                // The outcome record landed, but the reply that would have
+                // reported a command failing beside it is lost.
+                self.check_key_types(&ops).await?;
                 break;
             }
             tokio::time::sleep(pause).await;
@@ -401,6 +404,37 @@ impl Journal {
         }
         self.publish(summary);
         Ok(committed)
+    }
+
+    /// Check, after a commit of `ops` whose reply was lost, that none of its
+    /// commands can have failed: every key a command fails on if it holds the
+    /// wrong kind of value ([DbOp::type_sensitive_key]) holds the right kind,
+    /// or nothing. On a sound store that is so, and the outcome record's
+    /// presence means the whole commit landed (docs/VS_CONTROL_JOURNAL.md,
+    /// "A commit lands whole or the applier stops"). Waits while the store
+    /// does not answer.
+    ///
+    /// ## Errors
+    /// [StoreError::InvalidData] naming a key of the wrong kind: the commit
+    /// may have landed in part.
+    async fn check_key_types(&self, ops: &[DbOp]) -> Result<(), StoreError> {
+        let (keys, expected): (Vec<String>, Vec<&str>) = ops
+            .iter()
+            .filter_map(DbOp::type_sensitive_key)
+            .map(|(key, kind)| (key.to_string(), kind))
+            .unzip();
+        let found = until_answered("the kinds of the commit's keys", || async {
+            Ok(self.db.key_types(&keys).await?)
+        })
+        .await?;
+        for ((key, expected), found) in keys.iter().zip(expected).zip(found) {
+            if found != expected && found != "none" {
+                return Err(StoreError::InvalidData(format!(
+                    "{key} holds a {found}, not a {expected}: the commit may have landed in part"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The outcome record of operation `id`, if any. Waits while the store
@@ -1021,6 +1055,47 @@ mod tests {
         );
     }
 
+    /// The lost-reply twin of the test above: the commit runs in part (the
+    /// wrong-typed key's command fails, the rest, the outcome record among
+    /// them, lands) and its reply is lost. The outcome record alone would pass
+    /// it as landed; the key-type check finds the broken key, and the applier
+    /// stops without applying it.
+    #[tokio::test]
+    async fn test_a_partial_commit_whose_reply_is_lost_stops_the_applier() {
+        use crate::db::DbConnection;
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::357c").await;
+        let adapter: IpAddr = "fd5a:5052::357d".parse().unwrap();
+        dock_adapter(&asm, node, "fd5a:5052::357d").await;
+        let key = docking_key(&db);
+        db.del(&key).await.unwrap();
+        db.set(&key, "a string, not a set").await.unwrap();
+        db.set_key_fault("journal:", FaultMode::ApplyThenErrorOnce);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            disconnect(
+                &asm,
+                adapter,
+                DisconnectReason::Admin,
+                Requester::Service("test"),
+            ),
+        )
+        .await
+        .expect("the applier does not wait on a broken store");
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_some(),
+            "memory is not changed"
+        );
+        assert!(
+            spawn_disconnect(&asm, node).await.unwrap().is_err(),
+            "the applier has stopped"
+        );
+    }
+
     /// A duplicate that looked for its outcome before the first attempt
     /// committed, and then waited behind more operations than the applier
     /// remembers, still gets the first outcome: nothing is planned twice (PR
@@ -1247,6 +1322,84 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         valkey
+    }
+
+    /// What "A commit lands whole or the applier stops"
+    /// (docs/VS_CONTROL_JOURNAL.md) relies on, checked against a real ValKey:
+    /// (a) a commit with a command on a key of the wrong kind comes back as an
+    /// error the applier does not wait out; (b) a commit the server refuses
+    /// for want of memory is refused whole, with none of its keys changed.
+    ///
+    /// Run with `cargo test -p vs --bin vs -- --ignored
+    /// journal::tests::valkey_commit_errors --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs valkey-server"]
+    async fn valkey_commit_errors() {
+        use redis::AsyncCommands;
+        let valkey = start_valkey();
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
+        let mut conn = redis::aio::ConnectionManager::new(client).await.unwrap();
+        let db = crate::db::RedisDb::new(conn.clone());
+        let sadd = |key: &str| DbOp::SAdd {
+            set_key: key.to_string(),
+            member: "m".to_string(),
+        };
+        let hset = |key: &str| DbOp::HSet {
+            hash_key: key.to_string(),
+            field: "f".to_string(),
+            value: "v".to_string(),
+        };
+
+        // (a) A key of the wrong kind.
+        let _: () = conn.set("wrong", "a string").await.unwrap();
+        let err = db
+            .atomic_pipeline(&[sadd("before"), sadd("wrong"), hset("after")])
+            .await
+            .expect_err("a command on a key of the wrong kind fails the commit");
+        println!("(a) error: {err:?}");
+        assert!(!recoverable(&StoreError::from(err)), "not waited out");
+        let types = db
+            .key_types(&["before".into(), "wrong".into(), "after".into()])
+            .await
+            .unwrap();
+        println!("(a) key kinds after: {types:?} (EXEC does not roll back)");
+
+        // (b) No memory to write in.
+        let _: () = redis::cmd("CONFIG")
+            .arg("SET")
+            .arg("maxmemory-policy")
+            .arg("noeviction")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let _: () = redis::cmd("CONFIG")
+            .arg("SET")
+            .arg("maxmemory")
+            .arg("1")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let err = db
+            .atomic_pipeline(&[
+                sadd("oom-set"),
+                hset("oom-hash"),
+                DbOp::SetBin {
+                    key: "oom-bin".to_string(),
+                    value: b"v".to_vec(),
+                },
+            ])
+            .await
+            .expect_err("a commit with no memory to write in fails");
+        println!(
+            "(b) error: {err:?}; recoverable: {}",
+            recoverable(&StoreError::from(err.clone()))
+        );
+        let types = db
+            .key_types(&["oom-set".into(), "oom-hash".into(), "oom-bin".into()])
+            .await
+            .unwrap();
+        println!("(b) key kinds after: {types:?}");
+        assert_eq!(types, ["none", "none", "none"], "refused whole");
     }
 
     /// The applier's throughput against a real ValKey (zl-zipline#356, plan

@@ -122,8 +122,11 @@ durable state lives in one store, and the parts that live only in memory
 (the router, the address pool, the in-memory actor image) are derived from
 it.
 
-So the store is never half applied, and an operation needs no undo: it either
-landed whole or did not land.
+So, on a sound store, the store is never half applied, and an operation needs
+no undo: it either landed whole or did not land. MULTI/EXEC does not roll
+back a command that fails inside it; why none can fail on a sound store, and
+what happens on one that is not, is under "A commit lands whole or the
+applier stops" in Design decisions.
 
 **An unsure commit is resolved by reading, not guessing.** If the commit
 fails or its reply is lost, the applier reads the operation's outcome record.
@@ -668,10 +671,48 @@ to the control path keeps them passing:
   not apply the operation, keeps the in-progress mark up over its actors (no
   visa is issued for them from memory the store may no longer match), logs
   an error and stops; every later submission fails until the visa service
-  restarts and reloads from the store. Making a partial commit impossible
-  would mean checking key types inside the transaction (a script); a plan
-  only writes keys of the types it reads, so this is a broken store, not a
-  case to carry on through.
+  restarts and reloads from the store. Why that is a broken store and not a
+  case to carry on through is the next entry.
+- **A commit lands whole or the applier stops (J1, PR review).** A commit
+  uses only DEL, SET, EXPIRE, SADD, SREM, HSET, HSETNX and HDEL (HSET with
+  several fields included). On a sound store the only error any of them can
+  raise inside EXEC is WRONGTYPE: a set or hash command on a key holding
+  another kind of value; DEL, SET and EXPIRE take a key of any kind. Arity
+  and syntax errors are caught as the commands are queued, and a store out
+  of memory, unable to persist or read-only refuses the whole EXEC before
+  running any of it; in both cases nothing applies. Every key family holds
+  one kind of value, fixed by its key function, and no two families' keys
+  can be equal: each variable part is a parsed IP address, a number, a UUID
+  or a cleaned name, under a prefix of the family's own. **A new key family
+  must keep both rules.** So on a sound store an outcome record that is
+  present means the whole commit ran. A store that holds a key of the wrong
+  kind (a hand edit, data from an older layout, a bug) is not sound. A
+  received reply reports the failing command (previous entry). After a lost
+  reply the outcome record cannot tell, so when it is found the applier
+  reads the kind of every key a set or hash command of the commit touched,
+  in one pipeline of TYPE, and treats any kind other than the expected one
+  or none as a failed command: it stops. Reading the values back was
+  rejected: other writers share some of these keys (the paths not yet on
+  the applier, and the visa path for good), so a write landing in between
+  would pass a whole commit for a partial one, and an expected value is not
+  defined for every command (HSETNX, an EXPIRE, a key deleted again).
+  Halting on every lost reply was rejected because a network blip would
+  stop the control path. Scripts are not used (operator decision).
+  `journal::tests::valkey_commit_errors` checks against a real ValKey that
+  a wrong-kind command fails the commit with an error the applier does not
+  wait out, and that a store out of memory refuses the commit whole.
+- **What a handler decided under a guard it let go, the applier decides
+  again under its own (J1, PR review).** `notifyDisconnect` checked that the
+  calling node owns the target, released the topology guard, then queued.
+  An adapter carries no session stamp, so one that left and docked again in
+  that window, at another node or the same one, had its new docking torn
+  down. The request now carries the authority the handler found (the node
+  itself, an adapter's docking by an incarnation unique to that docking, or
+  an AAA registration), and the applier recomputes it before planning; a
+  mismatch is superseded. A policy pass's disconnect is likewise judged
+  again under the policy it names, and superseded if the node is approved
+  as it is now. The departure check's conditions (its token, the session,
+  no link up) were already rechecked by the applier.
 - **Every exit stops the applier before it releases the instance lock (J1,
   PR review).** `Assembly::shutdown` is the one exit path once the assembly
   exists (signals, a listener that ended, a startup error): it stops the
@@ -719,4 +760,7 @@ On the branch, after J1 (org-zpr/zl-zipline#356):
   while it holds one of them: the policy pass disconnects the nodes it finds
   invalid between two guards and judges the nodes again, and the departure
   check and `notifyDisconnect` release the topology guard before they queue.
+- A commit isn't yet fenced against losing `lock:vsinstance`: a commit in
+  flight when another instance takes the lock can still land. It needs WATCH
+  on the applier's own connection (no scripts). Planned for J2.
 - Everything else in this document is still to come.

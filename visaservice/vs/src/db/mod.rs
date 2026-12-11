@@ -84,6 +84,11 @@ pub trait DbConnection: Send + Sync {
 
     async fn atomic_pipeline(&self, ops: &[DbOp]) -> DbResult<()>;
 
+    /// The kind of value at each of `keys`, as TYPE names it ("string",
+    /// "hash", "set", ..., or "none" for a key that does not exist), read in
+    /// one pipeline.
+    async fn key_types(&self, keys: &[String]) -> DbResult<Vec<String>>;
+
     async fn scan_match_all(&self, pattern: String) -> DbResult<Vec<String>>;
 
     /// Remove all data from the database.
@@ -181,6 +186,23 @@ pub enum DbOp {
         hash_key: String,
         field: String,
     },
+}
+
+impl DbOp {
+    /// The key this op's command fails on if it holds the wrong kind of value
+    /// (WRONGTYPE), with the kind it must hold, as TYPE names it; "none" (no
+    /// key) is always fine. `None` for an op whose command cannot fail so:
+    /// DEL, SET and EXPIRE take a key of any kind.
+    pub fn type_sensitive_key(&self) -> Option<(&str, &'static str)> {
+        match self {
+            DbOp::Del(_) | DbOp::SetBin { .. } | DbOp::Expire { .. } => None,
+            DbOp::SAdd { set_key, .. } | DbOp::SRem { set_key, .. } => Some((set_key, "set")),
+            DbOp::HSet { hash_key, .. }
+            | DbOp::HSetNx { hash_key, .. }
+            | DbOp::HSetMultiple { hash_key, .. }
+            | DbOp::HDel { hash_key, .. } => Some((hash_key, "hash")),
+        }
+    }
 }
 
 /// In the redis, we sometimes need to use a ZPR address as part of a key.
