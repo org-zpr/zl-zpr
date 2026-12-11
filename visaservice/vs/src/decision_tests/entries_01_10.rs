@@ -191,12 +191,17 @@ async fn e04_bootstrap_authentication_does_not_expire() {
 async fn e04_install_asks_every_node_and_enforces_the_deadline() {
     local(async {
         let net = three_nodes();
-        let h = Harness::start_with_reauth_deadline(&net, 2).await;
+        let deadline = Duration::from_secs(5);
+        // The deadline is stored in whole Unix seconds, so it can fall up to a
+        // second before `install + deadline`.
+        let earliest = deadline - Duration::from_secs(1);
+        let h = Harness::start_with_reauth_deadline(&net, deadline.as_secs()).await;
         let nodes = h.join_all(&net, &["relay", "a", "b"]).await;
         for conn in &nodes {
             wait_configured(&conn.vss).await;
         }
 
+        let installed = Instant::now();
         assert!(h.install(&net).await.is_success());
         for conn in &nodes {
             let addr = conn.addr;
@@ -215,7 +220,20 @@ async fn e04_install_asks_every_node_and_enforces_the_deadline() {
                 .unwrap_or_else(|e| panic!("{cn} re-authenticates: {e}"));
         }
 
+        // Before the deadline, the node that has not re-authenticated is kept.
+        assert!(h.actor(net.n("b").addr).await.is_some());
+        assert!(
+            installed.elapsed() < earliest,
+            "too slow to observe b before its deadline: {:?}",
+            installed.elapsed()
+        );
+        // After it, it is removed.
         h.wait_actor_gone(net.n("b").addr).await;
+        assert!(
+            installed.elapsed() >= earliest,
+            "b removed {:?} after the install, before its deadline",
+            installed.elapsed()
+        );
         // Well past the deadline, the nodes that re-authenticated are still there.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(h.actor(net.n("relay").addr).await.is_some());
@@ -390,20 +408,22 @@ async fn e08_a_hung_node_delays_only_its_own_pushes() {
                     })
                     .await;
             }
-            b.vss
-                .wait_for(&format!("b's topology with {link_id}"), |msgs| {
-                    msgs.iter()
-                        .any(|m| {
-                            matches!(m, NodeMsg::Topology(links)
-                                if links.iter().any(|l| l.link_id == link_id))
-                        })
-                        .then_some(())
+            let reached_b = b
+                .vss
+                .wait_for(&format!("b's topology with {link_id}"), |_| {
+                    b.vss.received_at().into_iter().find_map(|(at, m)| match m {
+                        NodeMsg::Topology(links) if links.iter().any(|l| l.link_id == link_id) => {
+                            Some(at)
+                        }
+                        _ => None,
+                    })
                 })
                 .await;
+            // Timed at b's receipt, so waiting for a's push above does not count.
+            let took = reached_b - start;
             assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "install {round} reached b only after {:?}",
-                start.elapsed()
+                took < Duration::from_secs(5),
+                "install {round} reached b only after {took:?}"
             );
         }
     })

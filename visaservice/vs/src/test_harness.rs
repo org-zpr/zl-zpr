@@ -1187,18 +1187,39 @@ pub(crate) enum Reply {
     Ack,
     /// Answer with an error.
     Refuse,
-    /// Never answer.
+    /// Hold every call, answering none until the reply is changed: then each
+    /// held call is answered as the new reply says.
     Hang,
 }
 
 /// What a [StubVss] shares between the test and the service's VSS worker thread.
-#[derive(Default)]
 struct StubState {
     /// Each call, with when it arrived.
     received: Mutex<Vec<(tokio::time::Instant, NodeMsg)>>,
-    /// The RPC tasks of every connection [StubVss::serve] opened.
-    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
-    reply: Mutex<Reply>,
+    /// The connections [StubVss::serve] opened.
+    conns: Mutex<StubConns>,
+    /// How to answer; a held call waits on it (see [Reply::Hang]).
+    reply: tokio::sync::watch::Sender<Reply>,
+}
+
+impl Default for StubState {
+    /// Nothing received, no connection, acknowledging everything.
+    fn default() -> Self {
+        StubState {
+            received: Mutex::default(),
+            conns: Mutex::default(),
+            reply: tokio::sync::watch::Sender::new(Reply::Ack),
+        }
+    }
+}
+
+/// The RPC tasks of a stub's connections, and whether the stub was closed: a
+/// connection opened after [StubVss::close] is aborted at once. One lock covers
+/// both, so a connection is either registered before the close or refused.
+#[derive(Default)]
+struct StubConns {
+    closed: bool,
+    tasks: Vec<tokio::task::AbortHandle>,
 }
 
 /// A node's VSS as the service sees it: it records every call ([StubVss::received])
@@ -1212,7 +1233,7 @@ pub(crate) struct StubVss {
 impl StubVss {
     /// Answer every later call (but `ping`) as `reply` says.
     pub(crate) fn set_reply(&self, reply: Reply) {
-        *self.state.reply.lock().unwrap() = reply;
+        self.state.reply.send_replace(reply);
     }
 
     /// Every call received so far, in order.
@@ -1228,7 +1249,9 @@ impl StubVss {
     /// Close every connection [StubVss::serve] opened: abort their RPC tasks,
     /// including a call left hanging by [Reply::Hang].
     fn close(&self) {
-        for task in self.state.tasks.lock().unwrap().drain(..) {
+        let mut conns = self.state.conns.lock().unwrap();
+        conns.closed = true;
+        for task in conns.tasks.drain(..) {
             task.abort();
         }
     }
@@ -1285,11 +1308,14 @@ impl StubVss {
             let _ = server.await;
         });
         let (client, client_task) = rpc_client(client_side);
-        self.state
-            .tasks
-            .lock()
-            .unwrap()
-            .extend([server.abort_handle(), client_task.abort_handle()]);
+        let tasks = [server.abort_handle(), client_task.abort_handle()];
+        let mut conns = self.state.conns.lock().unwrap();
+        if conns.closed {
+            // The node's session is gone: the worker finds this connection dead.
+            tasks.iter().for_each(|task| task.abort());
+        } else {
+            conns.tasks.extend(tasks);
+        }
         client
     }
 }
@@ -1320,8 +1346,8 @@ struct StubVssHandle {
 }
 
 impl StubVssHandle {
-    /// Record `msgs`, then wait forever if the stub hangs. Returns whether to
-    /// acknowledge (`false`: refuse).
+    /// Record `msgs`, then, while the stub hangs, wait for its reply to change.
+    /// Returns whether to acknowledge (`false`: refuse).
     async fn receive(&self, msgs: Vec<NodeMsg>) -> bool {
         let now = tokio::time::Instant::now();
         self.state
@@ -1329,12 +1355,13 @@ impl StubVssHandle {
             .lock()
             .unwrap()
             .extend(msgs.into_iter().map(|msg| (now, msg)));
-        let reply = *self.state.reply.lock().unwrap();
-        match reply {
-            Reply::Ack => true,
-            Reply::Refuse => false,
-            Reply::Hang => std::future::pending().await,
-        }
+        let mut reply = self.state.reply.subscribe();
+        let answer = match reply.wait_for(|r| *r != Reply::Hang).await {
+            Ok(answer) => *answer,
+            // The stub is gone: never answer.
+            Err(_) => std::future::pending().await,
+        };
+        answer == Reply::Ack
     }
 
     /// Fill an `Ack` for `count` items: all processed, or an error.

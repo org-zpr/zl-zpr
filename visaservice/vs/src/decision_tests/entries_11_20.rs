@@ -15,7 +15,7 @@ use crate::db::FaultMode;
 use libeval::attribute::key;
 
 use crate::test_harness::{
-    Harness, Net, NodeConn, NodeMsg, eventually, eventually_within, local, oidc_claims,
+    Harness, Net, NodeConn, NodeMsg, Reply, eventually, eventually_within, local, oidc_claims,
 };
 
 /// The node that provides `web` (TCP 80) in these tests.
@@ -167,7 +167,9 @@ async fn e12_an_install_recalculates_a_nodes_services() {
 // ---------------------------------------------------------------------------
 
 /// Entry 13: a logout returns at once, and the visa that needed the user's
-/// attribute is revoked after it.
+/// attribute is revoked after it. `srv` holds its acknowledgements while the
+/// logout runs, so the logout cannot be waiting for the revocation's delivery;
+/// once they are released, the revocation completes.
 #[tokio::test]
 async fn e13_a_logout_revokes_after_it_returns() {
     local(async {
@@ -180,9 +182,26 @@ async fn e13_a_logout_revokes_after_it_returns() {
             .expect("login");
         let id = web_visa(zode, srv).await;
 
-        zode.logout(net.n("zode")).await.expect("logout");
+        srv.vss.set_reply(Reply::Hang);
+        tokio::time::timeout(Duration::from_secs(5), zode.logout(net.n("zode")))
+            .await
+            .expect("logout returns while the revocation is unacknowledged")
+            .expect("logout");
         assert!(h.attr(zode.addr, "user.domain").await.is_empty());
+
+        srv.vss.set_reply(Reply::Ack);
         srv.vss.wait_revoked(id).await;
+        // Completed: nothing is left pending revocation on srv (an acknowledgement
+        // inside the grant horizon is held until the revoke is resent after it).
+        eventually_within(
+            "the revocation completes on srv",
+            config::GRANT_HORIZON + Duration::from_secs(15),
+            || async {
+                let actor = h.actor(srv.addr).await?;
+                (actor["node_details"]["pending_revocation"] == 0).then_some(())
+            },
+        )
+        .await;
     })
     .await;
 }
@@ -523,8 +542,19 @@ async fn e20_a_renewal_with_a_lost_reply_can_be_retried() {
         let mut renewed = claims.clone();
         renewed["iat"] = json!(claims["iat"].as_u64().unwrap() + 1);
         renewed["hd"] = json!("example.org");
-        h.db.set_key_fault("actor:", FaultMode::ApplyThenErrorOnce);
-        if zode.login(net.n("zode"), renewed.clone()).await.is_err() {
+        // The fault hits this actor's transaction only.
+        let zode_key = format!("actor:{}", zode.addr.to_string().replace(':', "-"));
+        h.db.set_key_fault(&zode_key, FaultMode::ApplyThenErrorOnce);
+        let first = zode.login(net.n("zode"), renewed.clone()).await;
+        // The renewal's own transaction hit the fault, and its commit applied.
+        let applied =
+            h.db.once_fault_hit()
+                .expect("the renewal never hit the fault");
+        assert!(
+            applied.values().any(|v| v.contains("example.org")),
+            "the faulted write was not the renewal's: {applied:?}"
+        );
+        if first.is_err() {
             zode.login(net.n("zode"), renewed)
                 .await
                 .expect("the same renewal, retried");

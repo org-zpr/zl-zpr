@@ -43,6 +43,8 @@ pub struct FakeDb {
     scan_fault: std::sync::Mutex<FaultMode>,
     /// Sticky fault on keys starting with a prefix ([FakeDb::set_key_fault]).
     key_fault: std::sync::Mutex<Option<(String, FaultMode)>>,
+    /// See [FakeDb::once_fault_hit].
+    once_fault_hit: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
 }
 
 #[allow(dead_code)]
@@ -71,6 +73,7 @@ impl FakeDb {
             exists_fault: std::sync::Mutex::new(FaultMode::None),
             scan_fault: std::sync::Mutex::new(FaultMode::None),
             key_fault: std::sync::Mutex::new(None),
+            once_fault_hit: std::sync::Mutex::new(None),
         }
     }
 
@@ -151,6 +154,14 @@ impl FakeDb {
                 (e.key().clone(), value)
             })
             .collect()
+    }
+
+    /// What the store held under the prefix of an
+    /// [FaultMode::ApplyThenErrorOnce] key fault right after the write that hit it
+    /// was applied, before its error was returned; `None` if no write hit one.
+    #[allow(dead_code)]
+    pub fn once_fault_hit(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        self.once_fault_hit.lock().unwrap().clone()
     }
 
     /// The fault injected on `key` by [FakeDb::set_key_fault], if any.
@@ -686,7 +697,10 @@ impl DbConnection for FakeDb {
         match keyed {
             FaultMode::ApplyThenError => Err(injected_fault_err()),
             FaultMode::ApplyThenErrorOnce => {
-                *self.key_fault.lock().unwrap() = None;
+                let prefix = self.key_fault.lock().unwrap().take().map(|(p, _)| p);
+                if let Some(prefix) = prefix {
+                    *self.once_fault_hit.lock().unwrap() = Some(self.dump(&[&prefix]));
+                }
                 Err(injected_fault_err())
             }
             _ => Ok(()),
