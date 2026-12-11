@@ -1,26 +1,26 @@
 [package]
 name = "zpr"
 version = "0.32.0"
-edition = "2024"
-rust-version = "1.98.1"
-license = "Apache-2.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-base64 = { version = "0.22.1", optional = true }
-bytes = { version = "1.10.1", optional = true }
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
 capnp = { workspace = true, optional = true }
-colored = { version = "3.0.0", optional = true}
-flate2 = { version = "1.0.34", optional = true}
-open-enum = { version = "0.5" }
-serde = { version = "1.0.228", features = ["derive"], optional = true }
-zerocopy = { version = "0.8", features = ["derive"] }
-thiserror = "1.0.65"
-url = "2.5.4"
+colored = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+open-enum = { workspace = true }
+serde = { workspace = true, optional = true }
+zerocopy = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+url = { workspace = true }
 range-set-blaze = { version = "0.5.0" }
 ip_network_table-deps-treebitmap = { version = "0.5.0" }
 rcu = { workspace = true, optional = true }
-rand = "0.10.1"
-x25519-dalek = { version = "3.0.0", optional = true }
+rand = { workspace = true }
+x25519-dalek = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = "0.8.2"

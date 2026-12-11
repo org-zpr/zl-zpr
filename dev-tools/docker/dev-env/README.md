@@ -1,7 +1,10 @@
 # devenv/Dockerfile
 
-This is the dockerfile used in our github workflows. It includes the Cap'n Proto
-compiler (`capnproto`), a Rust toolchain and Valkey (redis).
+A Debian build environment for this repository: the Cap'n Proto compiler
+(`capnproto`), the Rust toolchain named in the root `rust-toolchain.toml`, and
+Valkey (redis). CI does not use it: the workflows run on GitHub's own runners.
+It is for building locally in a container (`docs/BUILD.md`, "Building in the
+container").
 
 This is container id `dev-env`
 
@@ -41,32 +44,4 @@ docker tag <THE_IMAGE_ID> ghcr.io/org-zpr/dev-env
 
 ```bash
 docker image push ghcr.io/org-zpr/dev-env
-```
-
-## Odditites
-
-For some reason the two rust builds that are using this have issues when running
-cargo.  It complains like this:
-
-```
-cargo build
-error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.
-help: run 'rustup default stable' to download the latest stable release of Rust and set it as your default toolchain.
-```
-
-To "fix" this, add a `rustup default` for the pinned toolchain version (see
-`RUST_VERSION` in the Dockerfile) to the workflow, eg:
-
-```yaml
-jobs:
-  setup:
-    runs-on: ubuntu-latest
-    container:
-      image: docker://ghcr.io/org-zpr/dev-env:latest
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Prepare Rust
-      run: rustup default 1.98.1
-
 ```

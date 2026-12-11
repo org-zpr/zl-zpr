@@ -13,9 +13,9 @@ capnp.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 colored.workspace = true
-libeval = { path = "../libeval" }
+libeval = { workspace = true }
 rand.workspace = true
-rustyline = "17.0.2"
+rustyline = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

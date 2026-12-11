@@ -1,25 +1,25 @@
 [package]
 name = "zpr-ext"
 version = "0.6.1"
-edition = "2024"
-rust-version = "1.98.1"
-license = "Apache-2.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-bytes = { version = "1.11.1", optional = true }
-socket2 = { version = "0.5.7", optional = true }
-tokio = { version = "1.48.0", features = ["net"], optional = true }
-zerocopy = { version = "0.8.3", optional = true }
+bytes = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net"], optional = true }
+zerocopy = { workspace = true, optional = true }
 
 # libc and nix are only used from cfg(unix)/cfg(linux) code paths
 # (fd helpers, unix-domain ancillary I/O, SO_ATTACH_REUSEPORT_CBPF, IP_MTU),
 # so they are not needed when compiling for non-unix targets.
 [target.'cfg(unix)'.dependencies]
-libc = { version = "0.2.175" }
-nix = { version = "0.31", features = ["ioctl", "net", "socket"] }
+libc = { workspace = true }
+nix = { workspace = true, features = ["ioctl", "net", "socket"] }
 
 [dev-dependencies]
-tokio = { version = "1.48.0", features = ["macros", "time", "rt"] }
+tokio = { workspace = true, features = ["macros", "time", "rt"] }
 
 [features]
 # Each feature flag is the name of a library the user is already using

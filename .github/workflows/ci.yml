@@ -35,9 +35,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The toolchain every job builds with; the workspace's `rust-version`
-  # (Cargo.toml) and the dev-env image (dev-tools/docker/dev-env) match it.
-  RUST_VERSION: '1.98.1'
 
 jobs:
   linux:
@@ -58,10 +55,11 @@ jobs:
           exit 1
         fi
 
+    # rust-toolchain.toml names the version and components.
     - name: Install Rust
       run: |
-        rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
-        rustup default "$RUST_VERSION"
+        rustup set profile minimal
+        rustup toolchain install
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -117,10 +115,11 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    # rust-toolchain.toml names the version and components.
     - name: Install Rust
       run: |
-        rustup toolchain install "$RUST_VERSION" --profile minimal
-        rustup default "$RUST_VERSION"
+        rustup set profile minimal
+        rustup toolchain install
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -146,10 +145,11 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    # rust-toolchain.toml names the version and components.
     - name: Install Rust
       run: |
-        rustup toolchain install "$RUST_VERSION" --profile minimal
-        rustup default "$RUST_VERSION"
+        rustup set profile minimal
+        rustup toolchain install
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -282,10 +282,11 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    # rust-toolchain.toml names the version and components.
     - name: Install Rust
       run: |
-        rustup toolchain install "$RUST_VERSION" --profile minimal
-        rustup default "$RUST_VERSION"
+        rustup set profile minimal
+        rustup toolchain install
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -386,10 +387,11 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    # rust-toolchain.toml names the version and components.
     - name: Install Rust
       run: |
-        rustup toolchain install "$RUST_VERSION" --profile minimal
-        rustup default "$RUST_VERSION"
+        rustup set profile minimal
+        rustup toolchain install
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 

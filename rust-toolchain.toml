@@ -1,0 +1,10 @@
+# The Rust toolchain this repository builds with. rustup reads this file and
+# uses (installing it if needed) this exact version for every cargo or rustc
+# run in this tree, so local builds and CI use the same compiler.
+#
+# To change the version, see "Changing the Rust version" in README.md: the
+# workspace `rust-version` in the root Cargo.toml and two other files must
+# move with it.
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
