@@ -1617,7 +1617,7 @@ mod tests {
 
         /// `node`'s VS-API session ends without a rejoin: its VSS worker exits and its
         /// node actor is removed, as the disconnect teardown
-        /// (`ConnectionControl::disconnect_locked`) removes it.
+        /// (`crate::journal::disconnect`) removes it.
         pub(super) async fn end_session(asm: &Assembly, node: &str) {
             stop_vss_worker(asm, node);
             asm.actor_mgr

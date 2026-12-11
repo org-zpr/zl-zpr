@@ -45,6 +45,47 @@ applier. Before J2 starts:
 The pd plans for J2 to J5 are written from this plan after the checkpoint,
 so that they start from the revised design rather than this first draft.
 
+#### What J1 found (checkpoint note)
+
+- **Plan/commit/apply expresses disconnect cleanly.** One commit carries the
+  actor removals, the node record, the router edges and the visa
+  revocations; a crash after the plan leaves nothing, after the commit the
+  whole disconnect, and a lost reply is resolved by the outcome record. The
+  #350 regressions (a cancelled caller, a lost reply) failed before and pass.
+- **Throughput is far above the target** (Measurements, below): group
+  commit is not needed.
+- **The interim rule needs callers to let go before they wait.** The applier
+  takes the old locks itself, so a caller holding the topology operation
+  lock or the node commit lock must not wait for it. Three callers did: the
+  policy pass now judges nodes under one guard, disconnects the invalid ones
+  between guards and judges again; the departure check and
+  `notifyDisconnect` release the guard before queueing and let the applier
+  re-check what they checked under it. No deadlock was found.
+- **The commit check refuses rather than decides again.** The spec says an
+  overlapped visa request decides again; J1 keeps #248's refusal (the node
+  re-requests) and only scopes it. Deciding again in the service changes an
+  operator decision, so it needs a gate if J2 wants it.
+- **MULTI/EXEC can land in part.** A command that fails inside the
+  transaction does not undo the others. The applier treats a commit the
+  store answers with an error as unsure: it does not apply it, keeps the
+  mark up and stops until a restart (spec, Design decisions). The
+  applier's store errors are sorted once into those it waits out and those
+  it cannot (`journal::recoverable`).
+- **Every exit must stop the applier before the lock goes.** The signal
+  handlers released the instance lock with the applier running; all exits
+  now go through `Assembly::shutdown`.
+- **Sessions are not yet epochs.** A disconnect names the actor's
+  `zpr.session` stamp. Adapters carry none, so an adapter's disconnect cannot
+  tell its sessions apart. J2's log-position epochs fix both.
+- **The mark has two writers for now.** The revocation ledger's passes set it
+  for every visa until obligations go (J2, J3), so a login's revocation pass
+  still refuses every visa request it overlaps (a J0 weakness) until logins
+  move onto the applier.
+- **Out of J1's scope:** the re-authentication deadline stored in whole Unix
+  seconds (`db/reauth.rs`) is J3's or J5's; the re-authentication sweep's
+  re-check of a node's vinst races a re-auth within the same session, as it
+  did before, until re-authentication moves onto the applier.
+
 ### Interim rule while paths move
 
 Between J1 and J6, some control paths run on the applier and others still
@@ -100,8 +141,8 @@ that must make it pass in its row; J0 found none.
 | 10. A departed Zode is removed after a grace (#284) | Kept | `e10_a_departed_zode_is_removed_after_the_grace`, `e10_a_link_back_up_within_the_grace_keeps_the_zode`, `e10_a_graceful_stop_deregisters_at_once` | |
 | 11. A lost attribute re-checks the live visas (#265) | Kept; change notices changed (J5) | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | |
 | 12. A policy install recalculates a node's services (#273) | Kept | `e12_an_install_recalculates_a_nodes_services` | |
-| 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. |
-| 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. |
+| 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). |
+| 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas`; J1: `event_mgr` tests `test_disconnect_with_a_failing_store_waits_then_commits_whole`, `test_policy_pass_disconnect_revokes_in_its_commit` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. J1 puts the disconnect's revocation in its commit: no obligation is recorded, and a store failure makes the disconnect wait and then commit whole. |
 | 15. A grant is atomic against revocation (#248) | Kept; J4 to confirm the resend | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4's deliverer orders installs and revocations on one task; if that makes the resend unnecessary, J4 changes this row and the test. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
 | 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. The refresh moves off the visa path to the housekeeper; J5 writes its test. |
 | 17. Admin listener deadlines and connection cap (#267) | Kept | none | The listener's TLS and HTTP deadlines and its cap are below the admin router the harness drives; tests in `listeners.rs` and `admin_service.rs` cover them. The journal does not touch the listener. |
@@ -118,7 +159,7 @@ one to watch: the resend after the grant horizon of #248 (J4).
 
 | What | Target | Measured | Step |
 |---|---|---|---|
-| Applier throughput (operations per second) | at least connected actors / shortest attribute lifetime, with headroom, for the largest expected network | | J1 |
+| Applier throughput (operations per second) | at least connected actors / shortest attribute lifetime, with headroom, for the largest expected network: 850 for 10,000 actors (gate g385) | 14,700 to 15,200 disconnects per second, three runs: local ValKey 9.0.6 (append-only, fsync every second), 10,000 actors, 3,000 queued at once, release build (`journal::tests::measure_applier_throughput`). The applier makes one store round trip per operation (the commit); each submission also reads its outcome record. No group commit. | J1 |
 | Policy-install plan time on a large synthetic network | short enough that joins queued behind it are not refused by node timeouts | | J3 |
 
 ## Left to the builder
@@ -127,15 +168,19 @@ These the spec leaves open; the step named settles each and records the
 choice in the spec's `## Design decisions`:
 
 - Store layout: the key for the log position, the outcome records keyed by
-  operation identity, the summaries (J1).
+  operation identity, the summaries (J1). **Settled:** `journal:position`,
+  `journal:outcome:<id>`, hash `journal:summaries` (spec, Design decisions).
 - How long outcome records are kept: at least as long as a caller may retry
-  (J1).
+  (J1). **Settled:** 600 seconds.
 - How many operation summaries are kept (a capped list or stream, trimmed in
   the same commit that adds to it), and the default and maximum `limit` of
-  `GET /admin/journal` (J1).
+  `GET /admin/journal` (J1). **Settled:** 1000 kept in a hash trimmed in the
+  same commit; `limit` 50 by default, at most 1000.
 - The queue bound (J1). If one transaction per operation falls short of the
   throughput target, the applier may commit several queued operations in one
   transaction, each keeping its own log position and outcome record.
+  **Settled:** 1024; one transaction per operation meets the target, so no
+  group commit.
 - Whether administrative requests carry a caller-chosen identity, or the
   service mints one, in which case a retry is not recognised (J3).
 - The exact wire fields for epochs and identities (J4).

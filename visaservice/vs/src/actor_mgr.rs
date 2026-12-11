@@ -26,13 +26,28 @@ pub struct ActorMgr {
     actor_db: db::ActorRepo,
     node_db: db::NodeRepo,
     counters: Arc<Counters>,
-    connection_table: Arc<DashMap<IpAddr, IpAddr>>, // adapter_zpr_addr -> docking_node_zpr_addr
+    /// adapter_zpr_addr -> where the adapter is docked.
+    connection_table: Arc<DashMap<IpAddr, Docking>>,
+    /// The incarnation the next docking gets ([Docking::incarnation]).
+    next_docking: std::sync::atomic::AtomicU64,
 
     /// Maps AAA address → (docking_node, expiry). Registered on the request side when an
     /// unauthenticated adapter contacts an auth service. Looked up on the response side to
     /// find the correct docking node (which differs from job.requesting_node in multi-node
     /// setups). Evicted when the adapter authenticates or on lazy expiry at lookup time.
     aaa_table: DashMap<IpAddr, (IpAddr, SystemTime)>,
+}
+
+/// Where an adapter is docked, and which docking it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Docking {
+    /// The node the adapter is docked at.
+    pub node: IpAddr,
+    /// Unique to this docking within the process: an adapter that docks again
+    /// at the same address, at the same node or another, gets a new one. A
+    /// decision about one docking can so tell it from a later one, which
+    /// carries no session stamp of its own.
+    pub incarnation: u64,
 }
 
 pub struct ServiceDetail {
@@ -77,6 +92,7 @@ impl ActorMgr {
             node_db: node_repo,
             counters,
             connection_table: Arc::new(DashMap::new()),
+            next_docking: 0.into(),
             aaa_table: DashMap::new(),
         }
     }
@@ -137,7 +153,7 @@ impl ActorMgr {
             match self.node_db.get_connected_adapters(node_addr).await {
                 Ok(adapters) => {
                     for adapter_addr in adapters {
-                        self.connection_table.insert(adapter_addr, *node_addr);
+                        self.dock(adapter_addr, *node_addr);
                     }
                 }
                 Err(StoreError::NotFound(_)) => {
@@ -281,21 +297,60 @@ impl ActorMgr {
     /// Also updates our internal connection table.
     pub async fn remove_node(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
         self.node_db.remove_node(node_addr).await?;
-
-        // Remove any connections that point to this node.  Could be slow to iterate if
-        // this is large, so this is run in spawn_blocking to avoid blocking the async runtime.
-        tokio::task::spawn_blocking({
-            let connection_table_ptr = self.connection_table.clone();
-            let node_addr = *node_addr;
-            move || {
-                connection_table_ptr.retain(|_, v| v != &node_addr);
-            }
-        })
-        .await
-        .unwrap();
-
-        self.counters.remove_node_info(node_addr);
+        self.forget_node(node_addr);
         Ok(())
+    }
+
+    /// Forget the in-memory state of the node at `node_addr` once its node
+    /// record is gone: the connection table's entries of the adapters docked at
+    /// it, and its counters.
+    pub fn forget_node(&self, node_addr: &IpAddr) {
+        self.connection_table.retain(|_, v| v.node != *node_addr);
+        self.counters.remove_node_info(node_addr);
+    }
+
+    /// The adapters docked at the node at `node_addr`, from the connection
+    /// table (loaded from the nodes' connected-adapter sets at startup).
+    pub fn adapters_docked_at(&self, node_addr: &IpAddr) -> Vec<IpAddr> {
+        self.connection_table
+            .iter()
+            .filter(|entry| entry.value().node == *node_addr)
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
+    /// Record that the adapter at `adapter_addr` is docked at `node_addr`, as a
+    /// new docking ([Docking::incarnation]).
+    fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr) {
+        let incarnation = self
+            .next_docking
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.connection_table.insert(
+            adapter_addr,
+            Docking {
+                node: node_addr,
+                incarnation,
+            },
+        );
+    }
+
+    /// Where the adapter at `adapter_addr` is docked, and which docking it is.
+    pub fn docking_of(&self, adapter_addr: &IpAddr) -> Option<Docking> {
+        self.connection_table
+            .get(adapter_addr)
+            .map(|entry| *entry.value())
+    }
+
+    /// Forget that the adapter at `adapter_addr` is docked anywhere, once the
+    /// op from [db::NodeRepo::undock_op] has landed.
+    pub fn forget_docking(&self, adapter_addr: &IpAddr) {
+        self.connection_table.remove(adapter_addr);
+    }
+
+    /// Hold off every other actor write, for a transaction the caller commits
+    /// itself ([db::HeldActorWrites]): the journal's applier.
+    pub async fn hold_actor_writes(&self) -> db::HeldActorWrites {
+        self.actor_db.hold().await
     }
 
     /// Update the last-seen time for given node.
@@ -372,8 +427,7 @@ impl ActorMgr {
             .add_connected_adater(connected_to_node, adapter_addr)
             .await?;
 
-        self.connection_table
-            .insert(*adapter_addr, *connected_to_node);
+        self.dock(*adapter_addr, *connected_to_node);
 
         Ok(())
     }
@@ -418,7 +472,7 @@ impl ActorMgr {
             .add_connected_adater(node_zpr_addr, &vs_zpr_addr)
             .await?;
 
-        self.connection_table.insert(vs_zpr_addr, *node_zpr_addr);
+        self.dock(vs_zpr_addr, *node_zpr_addr);
         Ok(())
     }
 
@@ -480,7 +534,13 @@ impl ActorMgr {
         after: impl FnOnce(bool) + Send + 'static,
     ) -> Result<(), ServiceError> {
         self.actor_db.rm_actor_by_zpr_addr(zpra, after).await?;
-        if let Some((_, node_addr)) = self.connection_table.remove(zpra) {
+        if let Some((
+            _,
+            Docking {
+                node: node_addr, ..
+            },
+        )) = self.connection_table.remove(zpra)
+        {
             // The actor record is already gone, so report success either way; a
             // leftover entry is logged rather than failing the removal.
             if let Err(e) = self
@@ -498,13 +558,8 @@ impl ActorMgr {
     pub async fn get_adapters_connected_to_node(
         &self,
         node_addr: &IpAddr,
-    ) -> Result<Vec<IpAddr>, ServiceError> {
-        Ok(self
-            .node_db
-            .get_connected_adapters(node_addr)
-            .await?
-            .into_iter()
-            .collect())
+    ) -> Result<Vec<IpAddr>, StoreError> {
+        self.node_db.get_connected_adapters(node_addr).await
     }
 
     /// Get the node address that the actor is "docked" to.
@@ -527,9 +582,7 @@ impl ActorMgr {
     /// Docking node of an adapter identified by its ZPR address alone -- used where we
     /// have the address but no actor, e.g. the visa service's own adapter address.
     pub fn get_docking_node_for_adapter(&self, adapter_addr: &IpAddr) -> Option<IpAddr> {
-        self.connection_table
-            .get(adapter_addr)
-            .map(|entry| *entry.value())
+        self.docking_of(adapter_addr).map(|docking| docking.node)
     }
 
     /// Register the docking node for an AAA actor. Called on the request side when an

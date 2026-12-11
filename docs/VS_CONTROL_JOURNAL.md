@@ -122,8 +122,11 @@ durable state lives in one store, and the parts that live only in memory
 (the router, the address pool, the in-memory actor image) are derived from
 it.
 
-So the store is never half applied, and an operation needs no undo: it either
-landed whole or did not land.
+So, on a sound store, the store is never half applied, and an operation needs
+no undo: it either landed whole or did not land. MULTI/EXEC does not roll
+back a command that fails inside it; why none can fail on a sound store, and
+what happens on one that is not, is under "A commit lands whole or the
+applier stops" in Design decisions.
 
 **An unsure commit is resolved by reading, not guessing.** If the commit
 fails or its reply is lost, the applier reads the operation's outcome record.
@@ -631,12 +634,145 @@ to the control path keeps them passing:
   pushes visa installs and revocations both, and install acknowledgements
   stay on the visa path; visas a control operation must return are minted in
   its plan and committed with it.
+- **Store layout and limits (J1, builder's choices).** The log position is
+  the string `journal:position`. An outcome record is
+  `journal:outcome:<identity>`, JSON `{position, outcome}`, kept 600 seconds
+  (`EXPIRE`): longer than any caller waits to retry. Summaries are the hash
+  `journal:summaries`, field = position, value = the `GET /admin/journal`
+  entry; the last 1000 are kept, and the commit that adds one deletes the one
+  1000 positions back. The visa service mirrors them in memory, loaded at
+  startup. `GET /admin/journal` returns 50 by default and at most 1000. The
+  queue holds 1024 operations. Identities are UUIDs the visa service mints.
+- **One transaction per operation is fast enough (J1 measurement).** Against a
+  local ValKey (append-only, fsync every second) with 10,000 actors, the
+  applier ran 14,700 to 15,200 disconnects per second, against the target of
+  850 (`journal::tests::measure_applier_throughput`). The applier makes
+  one store round trip per operation (the commit), so the target holds
+  while that stays under about a millisecond; each submission also reads
+  its outcome record, outside the applier. The applier does not group commits.
+- **An identity is pending once (J1, PR review).** From its submission
+  until the applier has applied it, an operation is pending under its
+  identity, and a duplicate submitted meanwhile joins it and gets its
+  outcome; an identity is queued at most once, however long it waits. The
+  outcome record only answers retries that come after the reply, so its
+  retention does not depend on how long the queue waits. Two earlier rules
+  were tried and dropped, both of which re-planned a duplicate that waited
+  long: a bounded in-memory set of recent identities, and an outcome lookup
+  by the applier before each plan (a record expires). While the store does
+  not answer, a submission waits for its outcome lookup, as it would for
+  the applier. Every path that can submit an identity: the visa service's
+  own disconnects mint a new one each time, and so does `notifyDisconnect`
+  until nodes send one; a duplicate is so far possible only by
+  resubmitting an operation.
+- **The applier waits out only errors that can clear (J1, PR review).** One
+  classifier (`journal::recoverable`) says which store errors the applier
+  waits out: no connection, a dropped connection, a store asking to be
+  retried later. Anything else answers the same way every time. A read the
+  plan needs that fails so (a docking record that does not decode) rejects
+  the operation; it is committed as rejected rather than retried forever
+  under the interim locks.
+- **A commit the store answers with an error stops the applier (J1, PR
+  review).** MULTI/EXEC does not roll back: a command that fails inside the
+  transaction (a key of the wrong type) leaves the others applied, so the
+  commit can land in part. The applier cannot tell what landed, so it does
+  not apply the operation, keeps the in-progress mark up over its actors (no
+  visa is issued for them from memory the store may no longer match),
+  withholds from delivery the visas it would have revoked, logs an error
+  and stops; every later submission fails until the visa service
+  restarts and reloads from the store. Why that is a broken store and not a
+  case to carry on through is the next entry.
+- **A commit lands whole or the applier stops (J1, PR review).** A commit
+  uses only DEL, SET, EXPIRE, SADD, SREM, HSET, HSETNX and HDEL (HSET with
+  several fields included). On a sound store the only error any of them can
+  raise inside EXEC is WRONGTYPE: a set or hash command on a key holding
+  another kind of value; DEL, SET and EXPIRE take a key of any kind. Arity
+  and syntax errors are caught as the commands are queued, and a store out
+  of memory, unable to persist or read-only refuses the whole EXEC before
+  running any of it; in both cases nothing applies. Every key family holds
+  one kind of value, fixed by its key function, and no two families' keys
+  can be equal: each variable part is a parsed IP address, a number, a UUID
+  or a cleaned name, under a prefix of the family's own. **A new key family
+  must keep both rules.** So on a sound store an outcome record that is
+  present means the whole commit ran. A store that holds a key of the wrong
+  kind (a hand edit, data from an older layout, a bug) is not sound. A
+  received reply reports the failing command (previous entry). After a lost
+  reply the outcome record cannot tell, so when it is found the applier
+  reads the kind of every key a set or hash command of the commit touched,
+  in one pipeline of TYPE, and treats any kind other than the expected one
+  or none as a failed command: it stops. Reading the values back was
+  rejected: other writers share some of these keys (the paths not yet on
+  the applier, and the visa path for good), so a write landing in between
+  would pass a whole commit for a partial one, and an expected value is not
+  defined for every command (HSETNX, an EXPIRE, a key deleted again).
+  Halting on every lost reply was rejected because a network blip would
+  stop the control path. Scripts are not used (operator decision).
+  `journal::tests::valkey_commit_errors` checks against a real ValKey that
+  a wrong-kind command fails the commit with an error the applier does not
+  wait out, and that a store out of memory refuses the commit whole.
+- **What a handler decided under a guard it let go, the applier decides
+  again under its own (J1, PR review).** `notifyDisconnect` checked that the
+  calling node owns the target, released the topology guard, then queued.
+  An adapter carries no session stamp, so one that left and docked again in
+  that window, at another node or the same one, had its new docking torn
+  down. The request now carries the calling node's session and the
+  authority the handler found (the node itself, an adapter's docking by an
+  incarnation unique to that docking, or an AAA registration), and the
+  applier recomputes both before planning; a mismatch is superseded. A policy pass's disconnect is likewise judged
+  again under the policy it names, and superseded if the node is approved
+  as it is now. The departure check's conditions (its token, the session,
+  no link up) were already rechecked by the applier.
+- **Every exit stops the applier before it releases the instance lock (J1,
+  PR review).** `Assembly::shutdown` is the one exit path once the assembly
+  exists (signals, a listener that ended, a startup error): it stops the
+  applier, then releases the held locks within the release timeout. A
+  startup error before the assembly exists stops the lock renewal and
+  releases the locks the same way. A replacement instance that takes the
+  lock never races this one's applier.
+- **The commit check still refuses (J1).** "Keeping the two paths
+  consistent" says an overlapped visa request decides again. J1 keeps
+  today's rule instead: the visa is revoked and the request refused, and the
+  node re-requests, as the operator decided for #248. What J1 changes is the
+  scope: only an overlapping operation that covers one of the visa's actors
+  or path nodes refuses it. Deciding again inside the service is left to the
+  checkpoint.
 
 ## Implementation status
 
 Nothing in this document is implemented on `main` yet; the work is tracked in
-org-zpr/zl-zipline#354. Control operations run inside
-the requests that ask for them, coordinated by the locks listed in "What goes
-away"; attributes are refreshed during visa requests; revocations use their
-own durable ledger. `docs/VISA_SERVICE.md` describes the service as it runs
-today.
+org-zpr/zl-zipline#354 on the `feature/vs-control-journal` branch. On `main`,
+control operations run inside the requests that ask for them, coordinated by
+the locks listed in "What goes away"; attributes are refreshed during visa
+requests; revocations use their own durable ledger. `docs/VISA_SERVICE.md`
+describes the service as it runs there.
+
+On the branch, after J1 (org-zpr/zl-zipline#356):
+
+- The queue, the applier, plan/commit/apply, outcome records, summaries and
+  `GET /admin/journal` exist (`vs/src/journal/`, `vs/src/db/journal.rs`).
+  Disconnect is the only operation on the applier; every disconnect path
+  (the VS-API `notifyDisconnect`, the Zode departure check, the policy pass,
+  the denylist and re-authentication sweeps, the `reauthorize` undo and the
+  post-persist denylist check) queues one.
+- A disconnect names the session it ends by the actor's `zpr.session`
+  stamp, not yet a log position (J2 makes epochs log positions). Adapters
+  carry no stamp, so a disconnect of an adapter cannot tell its sessions
+  apart.
+- The in-progress mark replaces the revocation generation, scoped to actors
+  or to every visa; link scopes come with link-state reports (J2). Its
+  writers are the applier and, until obligations go, the revocation
+  ledger's passes, which set it for every visa. The commit check refuses
+  rather than decides again (Design decisions, above).
+- Interim rule: the applier takes the topology operation lock, the node
+  commit lock and the actor and visa stores' write locks around each
+  disconnect, in that order. A caller therefore never waits for the applier
+  while it holds one of them: the policy pass disconnects the nodes it finds
+  invalid between two guards and judges the nodes again, and the departure
+  check and `notifyDisconnect` release the topology guard before they queue.
+- A commit isn't yet fenced against losing `lock:vsinstance`: a commit in
+  flight when another instance takes the lock can still land. Nor against
+  itself: after a reconnect, the outcome lookup can miss an EXEC still in
+  flight on the old connection, and the commit sent again can land before
+  it, so the late one lands on newer state. Both need a commit made
+  conditional on the state it expects (WATCH on the applier's own
+  connection, no scripts). Planned for J2.
+- Everything else in this document is still to come.

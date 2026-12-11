@@ -33,6 +33,7 @@ mod deny_log;
 mod error;
 mod event_mgr;
 mod http_util;
+mod journal;
 mod lan_candidates;
 mod link_state;
 mod listeners;
@@ -297,8 +298,12 @@ async fn main() -> std::process::ExitCode {
     let actor_repo = match db::ActorRepo::new(db_handle.clone()).await {
         Ok(repo) => repo,
         Err(e) => {
-            error!(target: MAIN, "failed to instantiate actor database: {}", e);
-            return std::process::ExitCode::FAILURE;
+            return exit_after_startup_error(
+                &format!("failed to instantiate actor database: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
         }
     };
     let actor_mgr = ActorMgr::new(
@@ -369,8 +374,12 @@ async fn main() -> std::process::ExitCode {
         match policy_mgr_res {
             Ok(pm) => pm,
             Err(e) => {
-                error!(target: MAIN, "failed to instantiate policy manager: {}", e);
-                return std::process::ExitCode::FAILURE;
+                return exit_after_startup_error(
+                    &format!("failed to instantiate policy manager: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
             }
         }
     };
@@ -393,9 +402,13 @@ async fn main() -> std::process::ExitCode {
         match synchronize_state(&actor_mgr, &net_mgr, &policy_service_names).await {
             Ok(culled) => culled_nodes = culled,
             Err(e) => {
-                error!(target: MAIN, "error during state synchronization: {}", e);
                 // For now treat this as a fail.  Force user to reset state.
-                return std::process::ExitCode::FAILURE;
+                return exit_after_startup_error(
+                    &format!("error during state synchronization: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
             }
         }
     }
@@ -403,8 +416,12 @@ async fn main() -> std::process::ExitCode {
     let visa_repo = match db::VisaRepo::new(db_handle.clone(), config::INITIAL_VISA_ID).await {
         Ok(vr) => vr,
         Err(e) => {
-            error!(target: MAIN, "failed to instantiate visa repository: {}", e);
-            return std::process::ExitCode::FAILURE;
+            return exit_after_startup_error(
+                &format!("failed to instantiate visa repository: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
         }
     };
 
@@ -419,8 +436,12 @@ async fn main() -> std::process::ExitCode {
     ) {
         Ok(keys) => keys,
         Err(e) => {
-            error!(target: MAIN, "failed to load admin API keys: {e}");
-            return std::process::ExitCode::FAILURE;
+            return exit_after_startup_error(
+                &format!("failed to load admin API keys: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
         }
     };
     if admin_api_keys.is_empty() {
@@ -428,9 +449,24 @@ async fn main() -> std::process::ExitCode {
             admin_api_keys.get_path().display());
     }
 
+    // The in-progress mark, set by the journal's applier and by the revocation
+    // ledger's passes, and checked by the visa path.
+    let mark = Arc::new(journal::mark::InvalidationMark::default());
+    let journal = match journal::Journal::load(db_handle.clone(), mark.clone()).await {
+        Ok(journal) => journal,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to load the control journal: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
     let revocations = Arc::new(RevocationLedger::new(
         db_handle.clone(),
         actor_repo.reader(),
+        mark,
     ));
     let asm = Arc::new(Assembly {
         config: cfg.clone(),
@@ -452,6 +488,7 @@ async fn main() -> std::process::ExitCode {
         observed_substrate: Default::default(),
         lan_candidates: Default::default(),
         revocations,
+        journal,
     });
     // Policy installs commit under the topology operation lock (TopoOps invariant),
     // and record their revocation obligation first (zl-zipline#289).
@@ -472,13 +509,21 @@ async fn main() -> std::process::ExitCode {
     let node_addrs = match asm.actor_mgr.list_node_addrs().await {
         Ok(addrs) => addrs,
         Err(e) => {
-            error!(target: MAIN, "failed to list node addresses for topology restore: {}", e);
-            return std::process::ExitCode::FAILURE;
+            return exit_after_startup_error(
+                &format!("failed to list node addresses for topology restore: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || asm.shutdown(),
+            )
+            .await;
         }
     };
     if let Err(e) = restore_topology(&asm, &node_addrs).await {
-        error!(target: MAIN, "failed to restore topology state: {}", e);
-        return std::process::ExitCode::FAILURE;
+        return exit_after_startup_error(
+            &format!("failed to restore topology state: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
     }
 
     // Revoke every visa the previous run stored but never commit-checked: it crashed in
@@ -516,13 +561,12 @@ async fn main() -> std::process::ExitCode {
         Err(e) => {
             // Stop the lock renewal before the release, so it cannot take the
             // lock again. The LocalSet must run for its tasks to be stopped.
-            exit_after_startup_error(
+            return exit_after_startup_error(
                 &e,
                 || local_set.run_until(js.shutdown()),
-                || release_instance_lock(asm.state_db.as_ref(), &vslock_desc),
+                || asm.shutdown(),
             )
             .await;
-            return std::process::ExitCode::FAILURE;
         }
     };
     let vsapi_addr = listening.vsapi.local_addr();
@@ -582,7 +626,7 @@ async fn main() -> std::process::ExitCode {
     // and exit with a failure status.
     let listener_exit = local_set
         .run_until(listeners::supervise(listener_tasks, &mut js, || {
-            release_instance_lock(asm.state_db.as_ref(), &vslock_desc)
+            asm.shutdown()
         }))
         .await;
     if listener_exit.is_some() {
@@ -593,14 +637,16 @@ async fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-/// Release the visa service instance lock, best effort, before an error exit
-/// (zl-zipline#266). Without this the lock outlives the process until
-/// `VALKEY_LOCK_TIMEOUT`, and a supervisor's restart fails with "lock is
-/// currently held by another instance" until it expires. A failure, or no
-/// answer within [LOCK_RELEASE_TIMEOUT], is logged and otherwise ignored:
-/// the process exits either way.
-async fn release_instance_lock(db: &dyn DbConnection, desc: &LockDescriptor) {
-    release_lock_within(db.release_lock(desc), LOCK_RELEASE_TIMEOUT).await;
+/// Release the locks `db` holds -- the visa service instance lock -- best
+/// effort, before the process exits (zl-zipline#266). Without this the lock
+/// outlives the process until `VALKEY_LOCK_TIMEOUT`, and a supervisor's
+/// restart fails with "lock is currently held by another instance" until it
+/// expires. A failure, or no answer within [LOCK_RELEASE_TIMEOUT], is logged
+/// and otherwise ignored: the process exits either way. Once the [Assembly]
+/// exists, exits go through [Assembly::shutdown], which stops the control
+/// journal's applier before it calls this.
+pub(crate) async fn release_held_locks(db: &dyn DbConnection) {
+    release_lock_within(db.shutdown_cleanup(), LOCK_RELEASE_TIMEOUT).await;
 }
 
 /// How long an error exit waits for ValKey to answer the instance lock
@@ -627,13 +673,13 @@ enum LockRelease {
     TimedOut,
 }
 
-/// Wait for `release` (a `release_lock` call) for at most `deadline`, and
+/// Wait for `release` (a lock release) for at most `deadline`, and
 /// log the outcome: success at `info!`, an error or a timeout at `warn!` as
 /// a failed release. `deadline` is a parameter so that a test can pass any
 /// value; production passes [LOCK_RELEASE_TIMEOUT].
 async fn release_lock_within<F>(release: F, deadline: std::time::Duration) -> LockRelease
 where
-    F: std::future::Future<Output = db::DbResult<bool>>,
+    F: std::future::Future<Output = db::DbResult<()>>,
 {
     // On timeout the release future is dropped; the lock then expires on its
     // own after `VALKEY_LOCK_TIMEOUT`, as it did before zl-zipline#266.
@@ -799,15 +845,21 @@ where
     Ok(Listening { vsapi, admin })
 }
 
-/// The error exit of startup when the listeners cannot come up
-/// (zl-zipline#285): self-authorization failed or timed out, or a reserved
-/// socket could not listen. Log `err`, run `shutdown` (which stops every
-/// task in `main`'s join set, the lock renewal among them), and only then
-/// run `release` (which releases the ValKey instance lock). The order
-/// matters: a renewal after the release would take the lock again, and a
-/// lock that is not released blocks a supervisor's restart until it
-/// expires. The caller then exits with a failure status.
-async fn exit_after_startup_error<S, SF, R, RF>(err: &StartupError, shutdown: S, release: R)
+/// The error exit of startup once the instance lock is taken
+/// (zl-zipline#285): state could not be loaded, self-authorization failed or
+/// timed out, or a reserved socket could not listen. Log `err`, run
+/// `shutdown` (which stops every task in `main`'s join set, the lock renewal
+/// among them), and only then run `release` (which releases the ValKey
+/// instance lock: [release_held_locks], or [Assembly::shutdown] once the
+/// assembly exists). The order matters: a renewal after the release would
+/// take the lock again, and a lock that is not released blocks a
+/// supervisor's restart until it expires. Returns the failure status the
+/// caller exits with.
+async fn exit_after_startup_error<S, SF, R, RF>(
+    err: &dyn std::fmt::Display,
+    shutdown: S,
+    release: R,
+) -> std::process::ExitCode
 where
     S: FnOnce() -> SF,
     SF: std::future::Future<Output = ()>,
@@ -817,6 +869,7 @@ where
     error!(target: MAIN, "{err}; the visa service stops");
     shutdown().await;
     release().await;
+    std::process::ExitCode::FAILURE
 }
 
 /// Load configuration from an explicit path, the default path, or fall back to defaults.
@@ -1355,7 +1408,7 @@ mod lock_release_tests {
     /// ends at the deadline as `TimedOut`, so `vs` goes on to exit.
     #[tokio::test]
     async fn release_that_never_answers_ends_at_the_deadline() {
-        let silent = std::future::pending::<db::DbResult<bool>>();
+        let silent = std::future::pending::<db::DbResult<()>>();
         let outcome = tokio::time::timeout(
             Duration::from_secs(3),
             release_lock_within(silent, Duration::from_millis(100)),
@@ -1369,7 +1422,7 @@ mod lock_release_tests {
     /// answer as a failed release; neither waits for the deadline.
     #[tokio::test]
     async fn answered_release_reports_its_outcome() {
-        let ok = release_lock_within(async { Ok(true) }, Duration::from_secs(60)).await;
+        let ok = release_lock_within(async { Ok(()) }, Duration::from_secs(60)).await;
         assert_eq!(ok, LockRelease::Released);
         let err = release_lock_within(
             async { Err(redis::RedisError::from((redis::ErrorKind::Io, "gone"))) },
@@ -1704,12 +1757,13 @@ mod startup_exit_tests {
     async fn exit_steps(err: StartupError) -> Vec<&'static str> {
         let steps = Arc::new(Mutex::new(Vec::new()));
         let (s1, s2) = (steps.clone(), steps.clone());
-        exit_after_startup_error(
+        let status = exit_after_startup_error(
             &err,
             || async move { s1.lock().unwrap().push("shutdown") },
             || async move { s2.lock().unwrap().push("release") },
         )
         .await;
+        assert_eq!(status, std::process::ExitCode::FAILURE);
         let recorded = steps.lock().unwrap().clone();
         recorded
     }

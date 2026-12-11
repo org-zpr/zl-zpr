@@ -4,6 +4,7 @@ mod actor;
 mod db_fake;
 mod db_redis;
 mod denylist;
+mod journal;
 mod link;
 mod node;
 mod policy;
@@ -11,16 +12,21 @@ mod reauth;
 mod revocation;
 mod visa;
 
-pub use actor::{ActorReader, ActorRepo, Role, ServiceEntry};
+pub use actor::{ActorChange, ActorReader, ActorRepo, HeldActorWrites, Role, ServiceEntry};
 pub use db_redis::RedisDb;
 pub use denylist::BootstrapDenylist;
+pub use journal::{
+    JournalRepo, SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT, commit_ops as journal_commit_ops,
+};
 pub use link::LinkRepo;
 pub use node::{Node, NodeRepo};
 pub use policy::PolicyRepo;
 pub use reauth::{ReauthObligation, ReauthRepo};
 pub use revocation::{Obligation, ObligationKind, RevocationRepo};
 pub(crate) use visa::PURGE_MIN_INTERVAL;
-pub use visa::{CommitState, NodeVisaState, VisaMetadata, VisaRepo};
+pub use visa::{
+    CommitState, HeldVisaWrites, NodeVisaState, VisaMetadata, VisaRepo, VisaRevocation,
+};
 
 #[cfg(test)]
 pub use db_fake::{FakeDb, FaultMode};
@@ -77,6 +83,11 @@ pub trait DbConnection: Send + Sync {
     async fn expire(&self, key: &str, seconds: i64) -> DbResult<()>;
 
     async fn atomic_pipeline(&self, ops: &[DbOp]) -> DbResult<()>;
+
+    /// The kind of value at each of `keys`, as TYPE names it ("string",
+    /// "hash", "set", ..., or "none" for a key that does not exist), read in
+    /// one pipeline.
+    async fn key_types(&self, keys: &[String]) -> DbResult<Vec<String>>;
 
     async fn scan_match_all(&self, pattern: String) -> DbResult<Vec<String>>;
 
@@ -170,6 +181,28 @@ pub enum DbOp {
         key: String,
         seconds: i64,
     },
+    /// Remove `field` from the hash at `key` (HDEL).
+    HDel {
+        hash_key: String,
+        field: String,
+    },
+}
+
+impl DbOp {
+    /// The key this op's command fails on if it holds the wrong kind of value
+    /// (WRONGTYPE), with the kind it must hold, as TYPE names it; "none" (no
+    /// key) is always fine. `None` for an op whose command cannot fail so:
+    /// DEL, SET and EXPIRE take a key of any kind.
+    pub fn type_sensitive_key(&self) -> Option<(&str, &'static str)> {
+        match self {
+            DbOp::Del(_) | DbOp::SetBin { .. } | DbOp::Expire { .. } => None,
+            DbOp::SAdd { set_key, .. } | DbOp::SRem { set_key, .. } => Some((set_key, "set")),
+            DbOp::HSet { hash_key, .. }
+            | DbOp::HSetNx { hash_key, .. }
+            | DbOp::HSetMultiple { hash_key, .. }
+            | DbOp::HDel { hash_key, .. } => Some((hash_key, "hash")),
+        }
+    }
 }
 
 /// In the redis, we sometimes need to use a ZPR address as part of a key.

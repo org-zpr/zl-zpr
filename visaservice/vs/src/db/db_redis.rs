@@ -173,6 +173,15 @@ impl DbConnection for RedisDb {
         Ok(())
     }
 
+    async fn key_types(&self, keys: &[String]) -> DbResult<Vec<String>> {
+        let mut pipe = redis::pipe();
+        for key in keys {
+            pipe.cmd("TYPE").arg(key);
+        }
+        let mut conn = self.mgr.clone();
+        pipe.query_async(&mut conn).await
+    }
+
     async fn scan_match_all(&self, pattern: String) -> DbResult<Vec<String>> {
         let mut conn = self.mgr.clone();
         let mut results = Vec::new();
@@ -198,12 +207,15 @@ impl DbConnection for RedisDb {
     }
 
     async fn shutdown_cleanup(&self) -> DbResult<()> {
-        // Note that this holds the lock across the redis I/O calls.
+        // Note that this holds the lock across the redis I/O calls. Best
+        // effort: every lock is tried, and the last error is returned.
+        let mut released = Ok(());
         for ldesc in self.locks.lock().await.drain() {
-            // Best effort... this call produce an error.
-            let _ = self.release_lock_in_redis(&ldesc).await;
+            if let Err(e) = self.release_lock_in_redis(&ldesc).await {
+                released = Err(e);
+            }
         }
-        Ok(())
+        released
     }
 
     async fn acquire_or_renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
@@ -300,6 +312,9 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
             }
             DbOp::Expire { key, seconds } => {
                 piper.expire(key, *seconds);
+            }
+            DbOp::HDel { hash_key, field } => {
+                piper.hdel(hash_key, field);
             }
         }
     }

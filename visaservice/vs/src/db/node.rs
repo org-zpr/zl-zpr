@@ -162,12 +162,33 @@ impl NodeRepo {
         node_addr: &IpAddr,
         adapter_addr: &IpAddr,
     ) -> Result<(), StoreError> {
-        let ops = vec![DbOp::SRem {
-            set_key: connections_key_for_node(node_addr),
-            member: adapter_addr.to_string(),
-        }];
+        let ops = [Self::undock_op(node_addr, adapter_addr)];
         self.db.atomic_pipeline(&ops).await?;
         Ok(())
+    }
+
+    /// The op that removes `adapter_addr` from `node_addr`'s connected
+    /// adapters, for a caller that commits it in its own transaction.
+    pub fn undock_op(node_addr: &IpAddr, adapter_addr: &IpAddr) -> DbOp {
+        DbOp::SRem {
+            set_key: connections_key_for_node(node_addr),
+            member: adapter_addr.to_string(),
+        }
+    }
+
+    /// The ops that delete every key of the node at `node_addr`, for a caller
+    /// that commits them in its own transaction ([Self::remove_node] commits
+    /// them alone).
+    pub fn removal_ops(node_addr: &IpAddr) -> Vec<DbOp> {
+        vec![
+            DbOp::Del(connections_key_for_node(node_addr)),
+            DbOp::Del(todo_vinstall_key_for_node(node_addr)),
+            DbOp::Del(todo_vrevoke_key_for_node(node_addr)),
+            DbOp::Del(todo_crevoke_key_for_node(node_addr)),
+            DbOp::Del(node_key_for_node(node_addr)),
+            DbOp::Del(vss_key_for_node(node_addr)),
+            DbOp::Del(lastseen_key_for_node(node_addr)),
+        ]
     }
 
     /// Get the list of adapter addresses connected to the given node.
@@ -197,16 +218,9 @@ impl NodeRepo {
 
     /// Removes all the ancillary node tables.
     pub async fn remove_node(&self, node_addr: &IpAddr) -> Result<(), StoreError> {
-        let ops = vec![
-            DbOp::Del(connections_key_for_node(node_addr)),
-            DbOp::Del(todo_vinstall_key_for_node(node_addr)),
-            DbOp::Del(todo_vrevoke_key_for_node(node_addr)),
-            DbOp::Del(todo_crevoke_key_for_node(node_addr)),
-            DbOp::Del(node_key_for_node(node_addr)),
-            DbOp::Del(vss_key_for_node(node_addr)),
-            DbOp::Del(lastseen_key_for_node(node_addr)),
-        ];
-        self.db.atomic_pipeline(&ops).await?;
+        self.db
+            .atomic_pipeline(&Self::removal_ops(node_addr))
+            .await?;
         debug!(target: DB, "removed node state for node at addr {}", node_addr);
         Ok(())
     }

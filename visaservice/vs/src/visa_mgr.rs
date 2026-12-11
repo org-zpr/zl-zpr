@@ -426,9 +426,9 @@ impl VisaMgr {
     /// A path is created from the route using the direction inforation in the hit.
     ///
     /// Once stored, the visa passes two commit checks before it is returned: the route
-    /// check ([VisaMgr::revoke_if_route_down]) and, given the revocation generation the
+    /// check ([VisaMgr::revoke_if_route_down]) and, given the in-progress mark the
     /// request read before it read its actors and policy (`commit_generation`), the check
-    /// against concurrent revocation ([VisaMgr::check_commit_generation]). The visa is
+    /// against concurrent revocation ([VisaMgr::check_commit_overlap]). The visa is
     /// stored [db::CommitState::Pending], and so withheld from delivery, until both have
     /// passed, when it is marked committed; one refused is revoked, left pending, and an
     /// error returned. The mark is persisted: a visa the visa service crashed before
@@ -492,7 +492,7 @@ impl VisaMgr {
             .await;
         if checked.is_ok() {
             checked = self
-                .check_commit_generation(asm, vwmd.visa.issuer_id, commit_generation)
+                .check_commit_overlap(asm, &vwmd, commit_generation)
                 .await;
         }
         if checked.is_ok() {
@@ -578,30 +578,42 @@ impl VisaMgr {
             .await)
     }
 
-    /// Commit check against concurrent revocation (zl-zipline#248), for visa `visa_id`
-    /// that [VisaMgr::create_visa] just stored from a request that read the revocation
-    /// generation `generation` ([crate::revocation::RevocationLedger::generation]) before
-    /// it read its actors and policy.
+    /// Commit check against concurrent revocation (zl-zipline#248), for the visa `vwmd`
+    /// that [VisaMgr::create_visa] just stored from a request that read the in-progress
+    /// mark ([crate::journal::mark::InvalidationMark::read]) as `start` before it read
+    /// its actors and policy.
     ///
-    /// If no reconciler pass overlapped the request
-    /// ([crate::revocation::RevocationLedger::no_pass_overlapped]), every pass for a write
-    /// the request did not see lists the visas after this one was stored, and revokes it
-    /// if it must. Otherwise a pass may have read the state or listed the visas before
-    /// this one was stored: the visa is revoked and the request refused, whatever the
-    /// state now says -- the state the visa service holds may not show the change yet
-    /// (a trusted service's new attributes are refreshed only for actors behind live
-    /// visas). The node re-requests.
-    async fn check_commit_generation(
+    /// If no operation that can invalidate this visa overlapped the request
+    /// ([crate::journal::mark::InvalidationMark::overlapped]), every such operation the
+    /// request did not see reads the visa set after this one was stored, and revokes it
+    /// if it must. Otherwise one may have read the state or the visa set before this
+    /// visa was stored: the visa is revoked and the request refused, whatever the state
+    /// now says -- the state the visa service holds may not show the change yet (a
+    /// trusted service's new attributes are refreshed only for actors behind live
+    /// visas). The node re-requests. An operation that cannot touch this visa (a
+    /// disconnect of an actor that is not one of its endpoints, its requester or on its
+    /// path) does not refuse it.
+    async fn check_commit_overlap(
         &self,
         asm: &Assembly,
-        visa_id: u64,
-        generation: u64,
+        vwmd: &VisaWithMetadata,
+        start: u64,
     ) -> Result<(), ServiceError> {
-        if asm.revocations.no_pass_overlapped(generation) {
+        let metadata = &vwmd.metadata;
+        let mut visa_addrs = vec![
+            metadata.five_tuple.source_addr,
+            metadata.five_tuple.dest_addr,
+            metadata.requesting_node,
+        ];
+        visa_addrs.extend(metadata.path.iter().flatten());
+        if !asm.journal.mark.overlapped(start, &visa_addrs) {
             return Ok(());
         }
         Err(self
-            .refuse_at_commit(visa_id, "a revocation pass ran while it was issued")
+            .refuse_at_commit(
+                vwmd.visa.issuer_id,
+                "an operation that can revoke it ran while it was issued",
+            )
             .await)
     }
 
@@ -919,7 +931,7 @@ impl VisaMgr {
     /// quarantined ([VisaMgr::quarantine]). The commit state is read first: a visa
     /// refused at commit is quarantined while it stays uncommitted, so reading in this
     /// order can never miss both.
-    fn is_withheld(&self, visa_id: u64) -> bool {
+    pub(crate) fn is_withheld(&self, visa_id: u64) -> bool {
         self.repo.is_uncommitted(visa_id) || self.quarantine.lock().unwrap().contains(&visa_id)
     }
 
@@ -1224,52 +1236,16 @@ impl VisaMgr {
         }
     }
 
+    /// Hold off every other visa write, for a transaction the caller commits
+    /// itself ([db::HeldVisaWrites]): the journal's applier.
+    pub async fn hold_visa_writes(&self) -> db::HeldVisaWrites<'_> {
+        self.repo.hold().await
+    }
+
     /// Designed to be used to setup database in clean state as we prepare for a
     /// fresh node joining.
     pub async fn clear_node_state(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
         self.repo.clear_node_state(node_addr).await?;
-        Ok(())
-    }
-
-    /// Remove all visas tied to the given node -- assumes that `node_addr` has departed.
-    ///
-    /// The node is gone, so for every visa it participates in we mark all as
-    /// `PendingRevoke` (VSS housekeeping revokes the visa from the OTHER, live
-    /// nodes -- including where the departed node was only a multihop
-    /// intermediary), then force-drop the departed node's own refs (it can never
-    /// ack a revoke), then remove any visa left with no node refs.
-    ///
-    /// TODO: This probably needs a lock on the node address -- we do not want the
-    /// same node reconnecting while this clean-up runs.
-    ///
-    /// TODO (reconnect-with-state): this wipes the node's visa state outright. We
-    /// have NOT yet worked out how that interacts with a node reconnecting and
-    /// expecting us to re-push its previously-installed visas rather than making
-    /// it re-request everything. When that story is settled this teardown likely
-    /// needs to preserve or snapshot state instead of dropping it. TBD.
-    pub async fn remove_visas_for_node(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
-        // Capture the referencing visas before clear_node_state unindexes the node.
-        let ids = self.repo.get_all_visa_ids_for_node(node_addr)?;
-
-        // 1. Revoke each from the other nodes still holding it. Log-and-continue
-        //    so one failure can't strand the rest.
-        for &id in &ids {
-            if let Err(e) = self.repo.mark_visa_revoked(id).await {
-                warn!(target: VISA, "failed to mark visa {id} revoked for departed node {node_addr}: {e}");
-            }
-        }
-
-        // 2. Force-drop the departed node's own refs in one atomic pass (no RPC).
-        self.repo.clear_node_state(node_addr).await?;
-
-        // 3. Remove any visa now orphaned (no node refs) rather than wait for TTL.
-        for id in ids {
-            if !self.visa_has_node_refs(id).await {
-                if let Err(e) = self.remove_visa(id).await {
-                    warn!(target: VISA, "failed to remove orphaned visa {id}: {e}");
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1278,13 +1254,13 @@ impl VisaMgr {
     /// For each visa with a departed endpoint we mark every node `PendingRevoke`
     /// so VSS housekeeping revokes it from the nodes still holding it, then
     /// removes the visa on ack. A visa left with no node refs (its only node was
-    /// already cleared by `remove_visas_for_node`) is dropped here instead of
+    /// already dropped by a node disconnect) is dropped here instead of
     /// waiting for TTL.
     ///
     /// Returns the number of visas whose revocation could not be persisted (quarantined
     /// in memory only, see [VisaMgr::revoke_visa_ids]). A caller that must know the
-    /// revocation is durable records an obligation instead, or as well (a disconnect,
-    /// zl-zipline#290): the reconciler keeps it until this returns 0.
+    /// revocation is durable records an obligation instead, or as well: the reconciler
+    /// keeps it until this returns 0.
     pub async fn remove_visas_for_actors(
         &self,
         actor_addrs: &[IpAddr],
@@ -1512,8 +1488,26 @@ mod tests {
     use std::time::Duration;
 
     async fn make_mgr() -> VisaMgr {
+        make_mgr_with_db().await.0
+    }
+
+    /// A [VisaMgr] on a fresh [FakeDb], and the store.
+    async fn make_mgr_with_db() -> (VisaMgr, Arc<FakeDb>) {
         let db = Arc::new(FakeDb::new());
-        VisaMgr::new(VisaRepo::new(db, 1).await.unwrap())
+        (
+            VisaMgr::new(VisaRepo::new(db.clone(), 1).await.unwrap()),
+            db,
+        )
+    }
+
+    /// Revoke the visas of `node` as a node disconnect does (`journal::disconnect`):
+    /// plan under held writes, commit the ops in one transaction, apply.
+    async fn revoke_departed_node(mgr: &VisaMgr, db: &FakeDb, node: IpAddr) {
+        use crate::db::DbConnection;
+        let held = mgr.hold_visa_writes().await;
+        let revocation = held.plan_revocation(&[node], Some(node)).unwrap();
+        db.atomic_pipeline(&held.ops(&revocation)).await.unwrap();
+        held.apply(revocation);
     }
 
     // The default visa from make_visa has source fd5a:5052::10, dest fd5a:5052::20,
@@ -1944,7 +1938,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -1982,7 +1976,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2033,7 +2027,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2083,7 +2077,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2169,7 +2163,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2208,7 +2202,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2624,7 +2618,7 @@ mod tests {
         let node: IpAddr = NODE_ADDR.parse().unwrap();
         let src: IpAddr = SRC_ADDR.parse().unwrap();
         store_node_visa(&mgr, 910, node, db::NodeVisaState::Installed).await;
-        // Simulate remove_visas_for_node having cleared the node's only ref.
+        // Simulate a node disconnect having dropped the node's only ref.
         mgr.clear_node_state(&node).await.unwrap();
         assert!(!mgr.visa_has_node_refs(910).await);
 
@@ -2856,14 +2850,14 @@ mod tests {
     /// PendingRevoke, B is no longer referenced, and the visa survives (awaiting
     /// the revoke acks from A and C).
     #[tokio::test]
-    async fn test_remove_visas_for_node_multihop_revokes_others() {
-        let mgr = make_mgr().await;
+    async fn test_departed_node_multihop_revokes_others() {
+        let (mgr, db) = make_mgr_with_db().await;
         let a: IpAddr = "fd5a:5052::a".parse().unwrap();
         let b: IpAddr = "fd5a:5052::b".parse().unwrap();
         let c: IpAddr = "fd5a:5052::c".parse().unwrap();
         store_multihop_visa(&mgr, 1000, a, b, c).await;
 
-        mgr.remove_visas_for_node(&b).await.unwrap();
+        revoke_departed_node(&mgr, &db, b).await;
 
         // B no longer referenced.
         assert!(mgr.repo.get_all_visa_ids_for_node(&b).unwrap().is_empty());
@@ -2883,12 +2877,12 @@ mod tests {
     /// A visa referencing only the departed node is captured (snapshot before
     /// clear) and removed outright once its sole ref is dropped.
     #[tokio::test]
-    async fn test_remove_visas_for_node_drops_sole_ref_orphan() {
-        let mgr = make_mgr().await;
+    async fn test_departed_node_drops_sole_ref_orphan() {
+        let (mgr, db) = make_mgr_with_db().await;
         let node: IpAddr = NODE_ADDR.parse().unwrap();
         store_node_visa(&mgr, 1010, node, db::NodeVisaState::Installed).await;
 
-        mgr.remove_visas_for_node(&node).await.unwrap();
+        revoke_departed_node(&mgr, &db, node).await;
 
         assert!(
             mgr.repo
@@ -2897,6 +2891,10 @@ mod tests {
                 .is_empty()
         );
         assert!(mgr.repo.get_visa_by_id(1010).is_err());
+        assert!(
+            !db.dump(&["visa:"]).contains_key("visa:1010"),
+            "the delete was committed"
+        );
     }
 
     /// A node with no visas is a no-op.
@@ -2935,10 +2933,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remove_visas_for_node_noop() {
-        let mgr = make_mgr().await;
+    async fn test_departed_node_noop() {
+        let (mgr, db) = make_mgr_with_db().await;
         let node: IpAddr = "fd5a:5052::beef".parse().unwrap();
-        mgr.remove_visas_for_node(&node).await.unwrap();
+        revoke_departed_node(&mgr, &db, node).await;
     }
 
     /// One VSS heartbeat's revoke round for `node`, as `vss_worker::send_pending_revokes`

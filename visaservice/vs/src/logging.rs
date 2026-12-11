@@ -17,6 +17,7 @@ pub mod targets {
     pub const VREQ: &str = "vreq";
     pub const TOPO: &str = "topo";
     pub const TS: &str = "ts";
+    pub const JOURNAL: &str = "journal";
 }
 
 pub enum Verbosity {

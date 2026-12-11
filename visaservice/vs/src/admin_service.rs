@@ -78,6 +78,14 @@ struct DenyFilter {
     limit: Option<usize>,
 }
 
+/// Query args for `GET /admin/journal`: at most `limit` operations, before
+/// log position `before`.
+#[derive(Deserialize, Debug)]
+struct JournalQuery {
+    limit: Option<usize>,
+    before: Option<u64>,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 enum ActorRole {
@@ -224,6 +232,7 @@ fn admin_app(state: SharedState) -> Router {
         .route("/admin/authrevoke/{capture}", delete(remove_revoke))
         .route("/admin/network", get(get_network))
         .route("/admin/stats", get(get_stats))
+        .route("/admin/journal", get(get_journal))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
@@ -1707,6 +1716,24 @@ async fn get_stats(
     Ok(Json(Stats { stats: stat_map }))
 }
 
+/// Returns the control journal's kept operation summaries, newest first: up
+/// to `limit` ([crate::journal::PAGE_DEFAULT] if absent, at most
+/// [crate::journal::PAGE_MAX]) before log position `before`, with the current
+/// position and the queue depth (`docs/VS_CONTROL_JOURNAL.md`).
+async fn get_journal(
+    Extension(perm): Extension<Permission>,
+    State(state): State<SharedState>,
+    Query(q): Query<JournalQuery>,
+) -> Result<Json<admin_api_types::JournalPage>, StatusCode> {
+    if !perm.can_read() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    debug!(target: ADMIN, "GET /admin/journal limit={:?} before={:?}", q.limit, q.before);
+    let rstate = state.read().await;
+    let limit = q.limit.unwrap_or(crate::journal::PAGE_DEFAULT);
+    Ok(Json(rstate.asm.journal.page(limit, q.before)))
+}
+
 fn to_api_attribute(attr: &Attribute) -> ApiAttribute {
     ApiAttribute {
         key: attr.get_key().to_string(),
@@ -2091,7 +2118,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2167,6 +2194,152 @@ pub(crate) mod tests {
             Vec::new()
         };
         (status, records)
+    }
+
+    /// Drives `GET /admin/journal` with the given query string and returns the
+    /// status plus the raw JSON body (`Null` for a non-OK response).
+    async fn fetch_journal(
+        asm: &Arc<Assembly>,
+        api_key: &str,
+        query: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router_for_tests(asm.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/admin/journal{query}"))
+                    .header("X-API-Key", api_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json = if status == StatusCode::OK {
+            serde_json::from_slice(&body).unwrap()
+        } else {
+            serde_json::Value::Null
+        };
+        (status, json)
+    }
+
+    /// Commit `n` operations on `asm`'s journal: disconnects of addresses with
+    /// no actor, each superseded.
+    async fn commit_superseded_disconnects(asm: &Arc<Assembly>, n: u16) {
+        for i in 0..n {
+            let addr: IpAddr = format!("fd5a:5052::9{i:03x}").parse().unwrap();
+            crate::journal::disconnect(
+                asm,
+                addr,
+                zpr::vsapi::v1::DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// `GET /admin/journal` needs the read permission.
+    #[tokio::test]
+    async fn test_journal_needs_read_permission() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let read = setup_test_api_r_key(&asm);
+        assert_eq!(fetch_journal(&asm, &read, "").await.0, StatusCode::OK);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let resolve = setup_test_api_resolve_key(&asm);
+        assert_eq!(
+            fetch_journal(&asm, &resolve, "").await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Paging back with `before` set to each page's last position returns every
+    /// operation once, newest first, and the response gives the position.
+    #[tokio::test]
+    async fn test_journal_paging_loses_and_repeats_nothing() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let key = setup_test_api_r_key(&asm);
+        commit_superseded_disconnects(&asm, 7).await;
+
+        let mut seen = Vec::new();
+        let mut query = "?limit=3".to_string();
+        loop {
+            let (status, page) = fetch_journal(&asm, &key, &query).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["position"], 7);
+            assert_eq!(page["queued"], 0);
+            let positions: Vec<u64> = page["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["position"].as_u64().unwrap())
+                .collect();
+            let Some(last) = positions.last().copied() else {
+                break;
+            };
+            seen.extend(positions);
+            query = format!("?limit=3&before={last}");
+        }
+        assert_eq!(seen, vec![7, 6, 5, 4, 3, 2, 1]);
+    }
+
+    /// A summary is the fixed list of fields, whatever the operation carries:
+    /// a disconnect's entry names the actor, its session's generation and the
+    /// reason, and holds no attribute value of the actor.
+    #[tokio::test]
+    async fn test_journal_summary_is_the_fixed_fields() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let key = setup_test_api_r_key(&asm);
+        let node =
+            make_node_actor_defexp("fd5a:5052::356", "node-secret-cn", "[fd5a:5052::1356]:1234");
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+        let addr: IpAddr = "fd5a:5052::356".parse().unwrap();
+        crate::journal::disconnect(
+            &asm,
+            addr,
+            zpr::vsapi::v1::DisconnectReason::Admin,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+
+        let (_, page) = fetch_journal(&asm, &key, "").await;
+        let entry = &page["operations"][0];
+        let mut fields: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            vec![
+                "actors",
+                "cause",
+                "epoch",
+                "id",
+                "invalidated",
+                "kind",
+                "outcome",
+                "position",
+                "reason",
+                "requested_by",
+                "time"
+            ]
+        );
+        assert_eq!(entry["kind"], "disconnect");
+        assert_eq!(entry["actors"], serde_json::json!(["fd5a:5052::356"]));
+        assert_eq!(entry["outcome"], "applied");
+        assert_eq!(entry["requested_by"], "service test");
+        assert!(
+            !page.to_string().contains("node-secret-cn"),
+            "no attribute value of the actor"
+        );
     }
 
     /// Records three denies at known times so the ordering and query-filter
@@ -2326,7 +2499,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2342,7 +2515,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2358,7 +2531,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2685,7 +2858,7 @@ pub(crate) mod tests {
                 policy_version,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2742,7 +2915,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();
@@ -2797,7 +2970,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap();

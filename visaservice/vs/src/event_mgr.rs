@@ -23,6 +23,7 @@ use crate::logging::targets::EVENT;
 use crate::policy_mgr::PolicySnapshot;
 use crate::topology_mgr::TopoOps;
 use crate::visa_reconciler::revalidate_visas;
+use libeval::actor::Actor;
 
 #[derive(Debug)]
 pub enum VsEvent {
@@ -475,22 +476,20 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
 
     // Topology operation (TopoOps invariant): one guard spans every read that
     // decides this pass's topology writes -- the policy generation, the live-node set
-    // and node validity -- through the disconnects, the link reconciliation and the
-    // revocations it calls for. A node that disconnects or connects meanwhile is
-    // either fully before or fully after it.
-    let ops = asm.topo_mgr.ops().await;
-    let locked = policy_pass_locked(asm, &ops, snapshot_vinst, &unrefreshed).await;
-    drop(ops);
+    // and node validity -- through the link reconciliation and the revocations it
+    // calls for. A node that disconnects or connects meanwhile is either fully before
+    // or fully after it. Invalid nodes are disconnected between guards
+    // ([policy_pass_guarded]).
     let LockedPass::Applied {
         psnap,
         valid_node_addrs,
         stopped_workers,
         reconciled,
-    } = locked?
+    } = policy_pass_guarded(asm, snapshot_vinst, &unrefreshed).await?
     else {
         return Ok(false);
     };
-    // The VSS workers of the nodes disconnected, or cut off, under the guard are
+    // The VSS workers of the nodes cut off under the guard are
     // stopped now that it is released, before any reconciliation error is returned:
     // those nodes are gone either way. The stop does not wait on the worker (g101).
     for (vss, naddr) in stopped_workers {
@@ -543,26 +542,78 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
 enum LockedPass {
     /// A newer policy was installed during the attribute refresh; nothing applied.
     Deferred,
+    /// Connected nodes the policy no longer approves, each as the disconnect of the
+    /// session it was judged in. Nothing else applied: the caller releases the guard,
+    /// disconnects them, and runs the guarded part again ([policy_pass_guarded]).
+    Invalid(Vec<crate::journal::Disconnect>),
     /// Applied under the current policy `psnap`.
     Applied {
         psnap: PolicySnapshot,
         /// Connected nodes still valid under `psnap` and still reachable by the visa
         /// service: the nodes the caller pushes the new policy to.
         valid_node_addrs: Vec<IpAddr>,
-        /// VSS workers of the nodes disconnected or cut off under the guard, for the
-        /// caller to stop once it has released it.
+        /// VSS workers of the nodes cut off under the guard, for the caller to stop
+        /// once it has released it.
         stopped_workers: Vec<(Option<crate::vss_mgr::VssHandle>, IpAddr)>,
         /// Link reconciliation result, returned after the workers are stopped.
         reconciled: Result<(), ServiceError>,
     },
 }
 
+/// The guarded part of a policy pass: run [policy_pass_locked] under a [TopoOps]
+/// guard until it finds no node to disconnect. The nodes it finds are disconnected
+/// with the guard released -- the control journal's applier takes it itself
+/// (`docs/VS_CONTROL_JOURNAL.md`) -- and the nodes are judged again under a new
+/// guard, so the links are reconciled on a node set the policy wholly approves.
+/// Each round removes nodes, and a node the policy no longer approves cannot
+/// rejoin under it, so the loop ends.
+async fn policy_pass_guarded(
+    asm: &Arc<Assembly>,
+    refreshed_vinst: u64,
+    unrefreshed: &HashSet<IpAddr>,
+) -> Result<LockedPass, ServiceError> {
+    loop {
+        let ops = asm.topo_mgr.ops().await;
+        let locked = policy_pass_locked(asm, &ops, refreshed_vinst, unrefreshed).await;
+        drop(ops);
+        let disconnects = match locked? {
+            LockedPass::Invalid(disconnects) => disconnects,
+            done => return Ok(done),
+        };
+        for request in disconnects {
+            let naddr = request.addr;
+            info!(target: EVENT, "connected node {naddr} is no longer approved by policy, disconnecting");
+            let outcome = crate::journal::disconnect_session(
+                asm,
+                request,
+                crate::journal::Requester::Service("policy pass"),
+            )
+            .await
+            .inspect_err(|e| {
+                // The store is unreachable only while the applier waits, so this
+                // is the applier gone: the visa service is shutting down.
+                error!(target: EVENT, "error processing disconnect of {naddr}: {e}");
+            })?;
+            // A superseded disconnect found the node gone or in a new session; the
+            // next round judges what is there now. A rejected one would be judged
+            // invalid and rejected again, so the pass fails and is retried later.
+            if let crate::journal::Outcome::Rejected(why) = outcome {
+                error!(target: EVENT, "disconnect of {naddr} rejected: {why}");
+                return Err(ServiceError::Internal(format!(
+                    "disconnect of {naddr} rejected: {why}"
+                )));
+            }
+        }
+    }
+}
+
 /// The topology part of a policy pass, under the caller's [TopoOps]: re-read the
 /// policy (installs commit under the same lock, so it stays current until the guard
 /// is dropped), read the live-node set, recalculate each node's services under the
-/// policy ([restamp_node_services]), judge each node on it, disconnect the
-/// invalid ones, reconcile links, revoke visas over links taken down and set apart
-/// the nodes those links cut off from the visa service ([nodes_cut_off]).
+/// policy ([restamp_node_services]) and judge each node on it. If any is invalid,
+/// return them ([LockedPass::Invalid]) for the caller to disconnect with the guard
+/// released. Otherwise reconcile links, revoke visas over links taken down and set
+/// apart the nodes those links cut off from the visa service ([nodes_cut_off]).
 ///
 /// `unrefreshed` are the actors whose attribute refresh failed: their claims are
 /// indeterminate, so their services are not recalculated (a policy condition a
@@ -612,23 +663,30 @@ async fn policy_pass_locked(
     let (mut valid_node_addrs, invalid_node_addrs) =
         revalidate_nodes(asm, &psnap, connected_node_addrs).await;
 
-    // Disconnect the nodes that are no longer approved by the new policy, under the
-    // guard. Their VSS workers are stopped by the caller after it is released.
-    let mut stopped_workers = Vec::new();
-    for naddr in &invalid_node_addrs {
-        info!(target: EVENT, "connected node {naddr} is no longer approved by policy, disconnecting");
-        let (vss, result) = asm
-            .cc
-            .disconnect_locked(ops, asm, *naddr, DisconnectReason::Admin)
-            .await;
-        stopped_workers.push((vss, *naddr));
-        if let Err(e) = result {
-            error!(target: EVENT, "error processing disconnect of {naddr}: {e}");
-            // In this case we do not send an actor-leaves event.
-            // What is the state of our topology manager now?
-            // Visa service is porbably hosed.
-        }
+    // Nodes the new policy no longer approves are disconnected by the caller, with
+    // the guard released; each disconnect names the session judged here, so a node
+    // that rejoins meanwhile (judged under this policy when it authenticates) is kept.
+    if !invalid_node_addrs.is_empty() {
+        let disconnects = invalid_node_addrs
+            .into_iter()
+            .map(|naddr| {
+                let session = asm
+                    .actor_mgr
+                    .actor_reader()
+                    .get_actor_by_zpr_addr(&naddr)
+                    .ok()
+                    .and_then(|actor| {
+                        crate::connection_control::actor_session(&actor).map(str::to_string)
+                    });
+                crate::journal::Disconnect {
+                    policy: Some(vinst),
+                    ..crate::journal::Disconnect::of(naddr, session, DisconnectReason::Admin)
+                }
+            })
+            .collect();
+        return Ok(LockedPass::Invalid(disconnects));
     }
+    let mut stopped_workers = Vec::new();
 
     // Only reconcile links if there are connected nodes. If there are none at the
     // moment, then topology should have been (or will soon be) updated via other
@@ -828,21 +886,35 @@ async fn revalidate_nodes(
 /// optimistically keep the node), and `false` only if policy affirmatively rejects it.
 async fn node_still_valid(asm: &Arc<Assembly>, ectx: &EvalContext, naddr: &IpAddr) -> bool {
     match asm.actor_mgr.get_actor_by_zpr_addr(naddr).await {
-        Ok(Some(node_actor)) => match ectx.approve_connected(&node_actor) {
-            Ok(approved) => approved,
-            Err(e) => {
-                warn!(target: EVENT, "failed to evaluate connected node {naddr} against policy: {e}");
-                true
-            }
-        },
+        Ok(Some(node_actor)) => !rejected_by(ectx, &node_actor),
         // No actor came back for this address, or the query failed. Optimistically keep it.
         Ok(None) => true,
         Err(_) => true,
     }
 }
 
+/// Whether the policy in `ectx` affirmatively rejects the connected `actor`;
+/// an evaluation error is logged and counts as approval, as for
+/// [node_still_valid].
+fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
+    match ectx.approve_connected(actor) {
+        Ok(approved) => !approved,
+        Err(e) => {
+            warn!(target: EVENT, "failed to evaluate connected actor {:?} against policy: {e}", actor.get_zpr_addr());
+            false
+        }
+    }
+}
+
+/// Whether the policy of `psnap` rejects the connected `actor` (see
+/// [rejected_by]): the journal's applier judges a policy pass's disconnect
+/// again with it, under its own guard.
+pub(crate) fn policy_rejects(psnap: &PolicySnapshot, actor: &Actor) -> bool {
+    rejected_by(&EvalContext::new(psnap.policy_arc()), actor)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use crate::assembly::tests::new_assembly_for_tests;
@@ -1130,7 +1202,8 @@ mod tests {
         );
     }
 
-    // ---- zl-zipline#290: durable disconnect revocation, policy catch-up ----
+    // ---- zl-zipline#290: durable disconnect revocation (changed by the control
+    // journal, zl-zipline#356), policy catch-up ----
 
     /// The Zode fixture logged in, holding a visa to `files`, with every setup
     /// obligation settled. Returns the assembly, the Zode's address, the visa and
@@ -1159,39 +1232,71 @@ mod tests {
             .contains(&id)
     }
 
-    /// Test 1 (zl-zipline#290): a disconnect whose visa revoke cannot be written
-    /// leaves the revoke only in the in-memory quarantine, and the visa service
-    /// then restarts. The disconnect recorded an obligation naming the departed
-    /// node, so the restarted visa service revokes the visa.
+    /// zl-zipline#290, changed by the control journal (zl-zipline#356): a disconnect
+    /// whose store write fails changes nothing and waits; once the store recovers it
+    /// commits whole -- the actor's removal and its visas' revocation in one
+    /// transaction -- and records no obligation. A restart then finds both.
     #[tokio::test]
-    async fn test_disconnect_with_a_failed_revoke_survives_a_restart() {
+    async fn test_disconnect_with_a_failing_store_waits_then_commits_whole() {
         let (asm, addr, id, db) = zode_with_visa("zode-290a.zpr").await;
 
-        db.set_key_fault("visa:", crate::db::FaultMode::Reject); // visa writes only
-        asm.cc
-            .disconnect(asm.clone(), addr, DisconnectReason::Admin)
-            .await
-            .unwrap();
-        db.set_key_fault("visa:", crate::db::FaultMode::None);
+        db.set_key_fault("visa:", crate::db::FaultMode::Reject); // fails the commit
+        let disconnect = tokio::spawn({
+            let asm = asm.clone();
+            async move {
+                crate::journal::disconnect(
+                    &asm,
+                    addr,
+                    DisconnectReason::Admin,
+                    crate::journal::Requester::Service("test"),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !disconnect.is_finished(),
+            "the disconnect waits for the store"
+        );
         assert!(
             asm.actor_mgr
                 .get_actor_by_zpr_addr(&addr)
                 .await
                 .unwrap()
-                .is_none(),
-            "the actor is gone"
+                .is_some(),
+            "nothing is applied before the commit"
         );
-        assert!(!revoke_pending(&asm, &addr, id).await, "the revoke failed");
-        drop(asm); // the "crash": the quarantine is lost
+        assert!(!revoke_pending(&asm, &addr, id).await);
+
+        db.set_key_fault("visa:", crate::db::FaultMode::None);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), disconnect)
+            .await
+            .expect("the disconnect commits once the store recovers")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, crate::journal::Outcome::Applied);
+        assert!(pending(&asm).await.is_empty(), "no obligation is recorded");
+        drop(asm);
 
         let (restarted, _event_rx) = crate::assembly::tests::new_assembly_on_db(db).await;
-        let restarted = Arc::new(restarted);
-        reconcile_obligations(&restarted).await;
         assert!(
-            revoke_pending(&restarted, &addr, id).await,
-            "the restarted visa service must revoke the departed node's visa"
+            restarted
+                .actor_mgr
+                .get_actor_by_zpr_addr(&addr)
+                .await
+                .unwrap()
+                .is_none(),
+            "the actor's removal was committed"
         );
-        assert!(pending(&restarted).await.is_empty());
+        assert!(
+            restarted
+                .visa_mgr
+                .get_visa_by_id(id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the visa's revocation was committed with it"
+        );
     }
 
     /// zl-zipline#248 (codex pass 3, P1, operator decision "persist the hold"): a request
@@ -1214,11 +1319,15 @@ mod tests {
         reconcile_obligations(&asm).await;
 
         // The request has read its state; the disconnect and its pass run.
-        let generation = asm.revocations.generation();
-        asm.cc
-            .disconnect(asm.clone(), addr, DisconnectReason::Admin)
-            .await
-            .unwrap();
+        let generation = asm.journal.mark.read();
+        crate::journal::disconnect(
+            &asm,
+            addr,
+            DisconnectReason::Admin,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .unwrap();
         reconcile_obligations(&asm).await;
         assert!(
             pending(&asm).await.is_empty(),
@@ -1257,12 +1366,12 @@ mod tests {
         );
     }
 
-    /// Test 2 (zl-zipline#290, VS#79 Copilot): the policy pass disconnects a node
-    /// the new policy rejects, and the node's visa revoke cannot be written. The
-    /// policy obligation completes, but the disconnect's own obligation stays
-    /// pending, and once the store recovers the next pass revokes the visa.
+    /// zl-zipline#290, changed by the control journal (zl-zipline#356): the policy pass
+    /// disconnects a node the new policy rejects, and the node's visas are revoked in
+    /// the disconnect's own commit: no obligation is left for a later pass. A store
+    /// failure meanwhile only delays the pass.
     #[tokio::test]
-    async fn test_policy_pass_disconnect_with_a_failed_revoke_stays_pending() {
+    async fn test_policy_pass_disconnect_revokes_in_its_commit() {
         use crate::test_helpers::policy_with_peerings_and_node_cns;
         let (asm, addr, id, db) = zode_with_visa("zode-290b.zpr").await;
         // The only join policy admits another node.
@@ -1276,8 +1385,20 @@ mod tests {
             .unwrap();
 
         db.set_key_fault("visa:", crate::db::FaultMode::Reject);
-        reconcile_obligations(&asm).await;
-        db.set_key_fault("visa:", crate::db::FaultMode::None);
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pass = tokio::task::spawn_local({
+                    let asm = asm.clone();
+                    async move { reconcile_obligations(&asm).await }
+                });
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                db.set_key_fault("visa:", crate::db::FaultMode::None);
+                tokio::time::timeout(Duration::from_secs(10), pass)
+                    .await
+                    .expect("the pass finishes once the store recovers")
+                    .unwrap();
+            })
+            .await;
         assert!(
             asm.actor_mgr
                 .get_actor_by_zpr_addr(&addr)
@@ -1286,26 +1407,28 @@ mod tests {
                 .is_none(),
             "the policy pass disconnected the node"
         );
+        assert!(
+            asm.visa_mgr.get_visa_by_id(id).await.unwrap().is_none(),
+            "the node's visa is revoked"
+        );
         let left = pending(&asm).await;
         assert!(
-            left.iter().any(|ob| ob.actors.contains(&addr)),
-            "the disconnect's obligation naming the node stays pending: {left:?}"
+            left.iter().all(|ob| !ob.actors.contains(&addr)),
+            "no disconnect obligation is recorded: {left:?}"
         );
-
-        reconcile_obligations(&asm).await;
-        assert!(revoke_pending(&asm, &addr, id).await);
-        assert!(pending(&asm).await.is_empty());
     }
 
-    /// Test 3 (zl-zipline#290): the disconnect records its obligation before it
-    /// removes the actor and holds the guard across the removal, so a pass that
-    /// lists the obligation never finds the actor still there (it would sweep,
-    /// skip nothing and complete before the removal lands).
+    /// zl-zipline#290, changed by the control journal (zl-zipline#356): a disconnect
+    /// records no obligation, a reconciler pass judges the state either before or after
+    /// it, and its mark covers the visa reads its plan makes. A visa request that read its state
+    /// before the disconnect's mark went up, for an actor the disconnect removes, is
+    /// refused at commit (zl-zipline#248).
     #[tokio::test]
-    async fn test_disconnect_holds_its_guard_across_the_actor_removal() {
+    async fn test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor() {
         use crate::visareq_worker::race_gate;
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = "fd5a:5052::290".parse().unwrap();
+        let other: IpAddr = "fd5a:5052::291".parse().unwrap();
         asm.actor_mgr
             .add_node(
                 &make_node_actor_defexp("fd5a:5052::290", "node-290", "[fd5a:5052::1290]:1234"),
@@ -1314,30 +1437,35 @@ mod tests {
             )
             .await
             .unwrap();
-        let setup: Vec<u64> = asm
-            .revocations
-            .start_pass()
-            .await
-            .unwrap()
-            .iter()
-            .map(|(seq, _)| *seq)
-            .collect();
-        asm.revocations.complete(&setup).await.unwrap();
+        let start = asm.journal.mark.read();
 
-        let (parked, resume) = race_gate::arm(node, race_gate::Point::BeforeActorRemoval);
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let disconnect = tokio::spawn({
             let asm = asm.clone();
             async move {
-                asm.cc
-                    .disconnect(asm.clone(), node, DisconnectReason::Admin)
-                    .await
+                crate::journal::disconnect(
+                    &asm,
+                    node,
+                    DisconnectReason::Admin,
+                    crate::journal::Requester::Service("test"),
+                )
+                .await
             }
         });
-        // Recorded, not yet removed.
         tokio::time::timeout(Duration::from_secs(5), parked.notified())
             .await
-            .expect("the disconnect must reach the actor removal");
+            .expect("the disconnect must reach its plan");
         race_gate::disarm(&node);
+        assert!(
+            asm.journal.mark.overlapped(start, &[node]),
+            "a visa of the removed node overlaps"
+        );
+        assert!(
+            !asm.journal.mark.overlapped(start, &[other]),
+            "a visa of another actor does not"
+        );
+        // A pass settles the actor store, whose writes the disconnect holds until
+        // it has applied: it judges the state after the disconnect, never between.
         let pass = tokio::spawn({
             let asm = asm.clone();
             async move { asm.revocations.start_pass().await.unwrap().to_vec() }
@@ -1345,24 +1473,30 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             !pass.is_finished(),
-            "a pass must wait for the disconnect's guard"
+            "a pass waits for the disconnect's apply"
         );
 
         resume.notify_one();
-        let listed = pass.await.unwrap();
+        assert_eq!(
+            disconnect.await.unwrap().unwrap(),
+            crate::journal::Outcome::Applied
+        );
+        let listed = tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass runs once the disconnect has applied")
+            .unwrap();
         assert!(
-            listed.iter().any(|(_, ob)| ob.actors.contains(&node)),
-            "the pass lists the disconnect's obligation"
+            listed.iter().all(|(_, ob)| !ob.actors.contains(&node)),
+            "the disconnect recorded no obligation"
         );
         assert!(
             asm.actor_mgr
                 .get_actor_by_zpr_addr(&node)
                 .await
                 .unwrap()
-                .is_none(),
-            "by then the actor record is gone"
+                .is_none()
         );
-        disconnect.await.unwrap().unwrap();
+        assert!(pending(&asm).await.is_empty(), "no obligation is recorded");
     }
 
     /// zl-zipline#290 (local codex P1): a departed node can rejoin before the pass for
@@ -1403,30 +1537,6 @@ mod tests {
                 && !revoke_pending(&asm, &addr, bootstrap).await,
             "the joiner's bootstrap visa must stay"
         );
-    }
-
-    /// Test 4 (zl-zipline#290, gate q4): a disconnect whose obligation cannot be
-    /// recorded still tears the actor down (logged): it fails closed on the node,
-    /// and its visas wait for their expiry.
-    #[tokio::test]
-    async fn test_disconnect_tears_down_when_its_obligation_cannot_be_recorded() {
-        let (asm, addr, _id, db) = zode_with_visa("zode-290c.zpr").await;
-
-        db.set_key_fault("revoke:", crate::db::FaultMode::Reject);
-        asm.cc
-            .disconnect(asm.clone(), addr, DisconnectReason::Admin)
-            .await
-            .unwrap();
-        db.set_key_fault("revoke:", crate::db::FaultMode::None);
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&addr)
-                .await
-                .unwrap()
-                .is_none(),
-            "the actor is torn down anyway"
-        );
-        assert!(pending(&asm).await.is_empty(), "no obligation was recorded");
     }
 
     /// The sweep assembly under a node join policy (vinst 2) that keeps both nodes,
@@ -1603,13 +1713,16 @@ mod tests {
     /// nodes. `provides` is the set of services a node must offer to stay valid
     /// (`None` = no service requirement). Conditions are empty, so the policy
     /// matches any actor's claims.
-    fn make_node_join_policy(provides: Option<Vec<Service>>) -> Vec<u8> {
+    pub(crate) fn make_node_join_policy(provides: Option<Vec<Service>>) -> Vec<u8> {
         make_node_join_policy_version(provides, 1)
     }
 
     /// As [make_node_join_policy], at policy `version`: a different container
     /// with the same rules.
-    fn make_node_join_policy_version(provides: Option<Vec<Service>>, version: u64) -> Vec<u8> {
+    pub(crate) fn make_node_join_policy_version(
+        provides: Option<Vec<Service>>,
+        version: u64,
+    ) -> Vec<u8> {
         let mut msg = capnp::message::Builder::new_default();
         {
             let mut policy_bldr = msg.init_root::<capnp_policy::policy::Builder>();
@@ -1974,8 +2087,8 @@ mod tests {
                     async move { policy_pass(&asm).await }
                 });
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                // A disconnects while the pass waits: the same steps as
-                // ConnectionControl::disconnect, under the lock this test holds.
+                // A disconnects while the pass waits: the node steps of a
+                // disconnect, under the lock this test holds.
                 asm.actor_mgr.remove_actor_by_zpr_addr(&a).await.unwrap();
                 asm.actor_mgr.remove_node(&a).await.unwrap();
                 asm.topo_mgr.remove_node(&held, &a).await;
@@ -2027,15 +2140,14 @@ mod tests {
     /// the nodes it judged valid. Panics if the pass deferred.
     async fn run_locked_pass(asm: &Arc<Assembly>) -> Vec<IpAddr> {
         let vinst = asm.policy_mgr.get_current_snapshot().vinst();
-        let ops = asm.topo_mgr.ops().await;
-        match policy_pass_locked(asm, &ops, vinst, &HashSet::new())
+        match policy_pass_guarded(asm, vinst, &HashSet::new())
             .await
             .unwrap()
         {
             LockedPass::Applied {
                 valid_node_addrs, ..
             } => valid_node_addrs,
-            LockedPass::Deferred => panic!("the pass must apply under the current policy"),
+            _ => panic!("the pass must apply under the current policy"),
         }
     }
 
@@ -2208,7 +2320,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + Duration::from_secs(3600),
-                asm.revocations.generation(),
+                asm.journal.mark.read(),
             )
             .await
             .unwrap()
