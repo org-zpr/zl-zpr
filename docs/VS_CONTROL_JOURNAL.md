@@ -631,12 +631,66 @@ to the control path keeps them passing:
   pushes visa installs and revocations both, and install acknowledgements
   stay on the visa path; visas a control operation must return are minted in
   its plan and committed with it.
+- **Store layout and limits (J1, builder's choices).** The log position is
+  the string `journal:position`. An outcome record is
+  `journal:outcome:<identity>`, JSON `{position, outcome}`, kept 600 seconds
+  (`EXPIRE`): longer than any caller waits to retry. Summaries are the hash
+  `journal:summaries`, field = position, value = the `GET /admin/journal`
+  entry; the last 1000 are kept, and the commit that adds one deletes the one
+  1000 positions back. The visa service mirrors them in memory, loaded at
+  startup. `GET /admin/journal` returns 50 by default and at most 1000. The
+  queue holds 1024 operations; the applier also remembers the last 2048
+  identities it applied, so a retry queued behind its first attempt is
+  answered without a store read. Identities are UUIDs the visa service mints.
+- **One transaction per operation is fast enough (J1 measurement).** Against a
+  local ValKey (append-only, fsync every second) with 10,000 actors, the
+  applier ran 15,100 to 19,500 disconnects per second, against the target of
+  850 (`journal::tests::measure_applier_throughput`). Each operation costs
+  about one store round trip, so the target holds while that stays under
+  about a millisecond. The applier does not group commits.
+- **A request whose outcome lookup fails is queued anyway (J1).** The lookup
+  of an earlier outcome for a retry is skipped while the store is down, so a
+  caller waits with the applier instead of failing. A retry the applier
+  applied recently is still recognised; an older disconnect retry names a
+  session that has ended and is superseded.
+- **The commit check still refuses (J1).** "Keeping the two paths
+  consistent" says an overlapped visa request decides again. J1 keeps
+  today's rule instead: the visa is revoked and the request refused, and the
+  node re-requests, as the operator decided for #248. What J1 changes is the
+  scope: only an overlapping operation that covers one of the visa's actors
+  or path nodes refuses it. Deciding again inside the service is left to the
+  checkpoint.
 
 ## Implementation status
 
 Nothing in this document is implemented on `main` yet; the work is tracked in
-org-zpr/zl-zipline#354. Control operations run inside
-the requests that ask for them, coordinated by the locks listed in "What goes
-away"; attributes are refreshed during visa requests; revocations use their
-own durable ledger. `docs/VISA_SERVICE.md` describes the service as it runs
-today.
+org-zpr/zl-zipline#354 on the `feature/vs-control-journal` branch. On `main`,
+control operations run inside the requests that ask for them, coordinated by
+the locks listed in "What goes away"; attributes are refreshed during visa
+requests; revocations use their own durable ledger. `docs/VISA_SERVICE.md`
+describes the service as it runs there.
+
+On the branch, after J1 (org-zpr/zl-zipline#356):
+
+- The queue, the applier, plan/commit/apply, outcome records, summaries and
+  `GET /admin/journal` exist (`vs/src/journal/`, `vs/src/db/journal.rs`).
+  Disconnect is the only operation on the applier; every disconnect path
+  (the VS-API `notifyDisconnect`, the Zode departure check, the policy pass,
+  the denylist and re-authentication sweeps, the `reauthorize` undo and the
+  post-persist denylist check) queues one.
+- A disconnect names the session it ends by the actor's `zpr.session`
+  stamp, not yet a log position (J2 makes epochs log positions). Adapters
+  carry no stamp, so a disconnect of an adapter cannot tell its sessions
+  apart.
+- The in-progress mark replaces the revocation generation, scoped to actors
+  or to every visa; link scopes come with link-state reports (J2). Its
+  writers are the applier and, until obligations go, the revocation
+  ledger's passes, which set it for every visa. The commit check refuses
+  rather than decides again (Design decisions, above).
+- Interim rule: the applier takes the topology operation lock, the node
+  commit lock and the actor and visa stores' write locks around each
+  disconnect, in that order. A caller therefore never waits for the applier
+  while it holds one of them: the policy pass disconnects the nodes it finds
+  invalid between two guards and judges the nodes again, and the departure
+  check and `notifyDisconnect` release the topology guard before they queue.
+- Everything else in this document is still to come.

@@ -2178,11 +2178,13 @@ The check records the actor's `zpr.session` and a token
    last report is stale, but a link is up only while both ends report it so
    (rule 14), and the live end reports `down`.
 
-It then logs `Zode <addr>: every link down for 10s; removing it`, and runs
-`ConnectionControl::disconnect_locked` with `DisconnectReason::Timeout` under
-the same guard. This is the teardown `notify_disconnect` runs, so no removal
-code is new. The VSS worker is stopped after the guard is dropped, as
-`disconnect` does.
+It then releases the guard and queues a disconnect on the control journal
+(`journal::disconnect_session`, `DisconnectReason::Timeout`) that names the
+session the check was scheduled for and asks to keep the node if a link is
+up. The applier judges checks 2 and 3 again under its own locks, so they
+stay atomic with the removal, and logs `Zode <addr>: every link down for
+10s; removed it` once it is applied. This is the teardown `notify_disconnect`
+queues, so no removal code is new.
 
 Three behaviours came out of the review of visaservice#72:
 

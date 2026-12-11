@@ -81,7 +81,8 @@ background work.
 | `lan_candidates` | Each Zode's LAN candidate for its current VS-API session, and the change history that limits it (ZBOLT v1.1, see "LAN candidates and pair keys" below). In memory; not a claim. |
 | `login_nonce` | Visa-service-minted OIDC login nonces for a Zode's own login (`getLoginNonce`): bound to actor and VS-API session, single-use, short-lived. In memory. |
 | `event_mgr` | High-level events with system-wide consequences, such as actor joins and leaves. Fire-and-forget: it cannot report success back to a caller. Runs the revocation reconciler (`reconcile_obligations`) on its worker. |
-| `revocation` | Durable revocation obligations (`RevocationLedger`, store in `db/revocation.rs`), the barrier that orders their writers against the reconciler, and the revocation generation (zl-zipline#289), which a visa request's commit check reads (zl-zipline#248); a disconnect records one, and a policy obligation names its vinst (zl-zipline#290). |
+| `revocation` | Durable revocation obligations (`RevocationLedger`, store in `db/revocation.rs`) and the barrier that orders their writers against the reconciler (zl-zipline#289); a pass sets the journal's in-progress mark, which a visa request's commit check reads (zl-zipline#248); a policy obligation names its vinst (zl-zipline#290). |
+| `journal` | The control journal (`docs/VS_CONTROL_JOURNAL.md`): one queue and one applier for control operations, each planned, committed in one transaction with its outcome record and summary, then applied; the in-progress mark (`journal/mark.rs`); the disconnect operation (`journal/disconnect.rs`). Store in `db/journal.rs`. |
 | `visa_reconciler` | Re-evaluates live visas against a policy snapshot and queues revocations for those that no longer hold. |
 | `visareq_worker` | "The beating heart" — one worker per visa request. |
 | `vsapi_worker` / `vss_worker` | The node-facing APIs; one VSS worker per node. |
@@ -1477,12 +1478,13 @@ The decisions (gates g191, g193, g195):
   A link coming up (a report, an install or a policy pass) cancels the
   pending check. Checks are coalesced per session, and a further loss does
   not extend the grace.
-- **The removal is the ordinary disconnect teardown**, `disconnect_locked`
-  with `DisconnectReason::Timeout`. It removes the actor record (and so its
-  services), trusted-service revisions, the router node, the VSS worker, the
-  visas of the node and its actor, and the managed address. No removal code
-  is new, and like any disconnect it takes the node commit lock and records
-  a revocation obligation for the node (#290).
+- **The removal is the ordinary disconnect**, queued on the control journal
+  with `DisconnectReason::Timeout`, naming the session and asking to keep the
+  node if a link is up. It removes the actor record (and so its services),
+  trusted-service revisions, the router node, the VSS worker, the visas of
+  the node and its actor, and the managed address. No removal code is new.
+  The check releases its guard before it queues the disconnect; the applier
+  re-checks the session and the links under its own locks.
 - **A graceful stop deregisters at once.** ph sends `notify_disconnect` with
   reason `NodeShutdown` before it tears its links down. It waits at most 2 s,
   and failure is ignored. There is one deregistration path.
@@ -1680,6 +1682,13 @@ decisions (gate g234):
   commit check of
   [zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248) reads it
   (below).
+- **Changed by the control journal** (zl-zipline#356, on the
+  `feature/vs-control-journal` branch). The generation is now the journal's
+  in-progress mark (`journal::mark::InvalidationMark`), a sequence lock with
+  a scope: a pass that lists an obligation sets it for every visa, and a
+  journal operation for the actors it can invalidate. A disconnect is no
+  longer a writer: it runs on the journal's applier and writes its
+  revocations in its own commit (#290, below).
 - **Not done.** The sweep is still a full sweep of every live visa per pass
   (a `ponytail:` note marks it). The link-down quarantine stays in memory; a
   restart re-derives link state.
@@ -1698,6 +1707,18 @@ published the policy, so the next pass ran the policy step under the old one
 and deleted the obligation; a restart then loaded the new policy with
 nothing left to run its pass. The decisions (gate g240, all defaults):
 
+- **Changed by the control journal** (zl-zipline#356, on the
+  `feature/vs-control-journal` branch): the first bullet and the last are
+  replaced. A disconnect runs on the journal's applier
+  (`journal/disconnect.rs`): one transaction removes the actor, the adapters
+  docked at a node, the node record and its router edges, and writes the
+  revocation of every visa of the removed actors (the departed node's own
+  copies are dropped, a visa left with no copy is deleted). Memory follows
+  only once that commit has landed, and a store failure makes the applier
+  wait rather than tear down part of it. No obligation is recorded and no
+  inline revoke can be lost. A disconnect names the session it ends, so it
+  cannot remove a later session at a recycled address. The text below
+  describes the code before it.
 - **Every disconnect records an obligation.** `teardown_actor`, which every
   disconnect path goes through (the admin endpoint, the denylist and
   re-authentication sweeps, the `reauthorize` undo, the policy pass, the
@@ -1789,7 +1810,10 @@ core change. The decisions (gate g235, all defaults):
 - **The commit check.** A request reads the revocation generation (#289,
   above) before it reads its actors, and once its visa is stored and the
   route check passed, `create_visa` compares it
-  (`VisaMgr::check_commit_generation`). If a pass overlapped the request (the
+  (`VisaMgr::check_commit_generation`; on the control journal branch,
+  zl-zipline#356, `check_commit_overlap` against the in-progress mark, which
+  refuses only if an overlapping operation covers one of the visa's actors or
+  path nodes). If a pass overlapped the request (the
   generation was odd when it was read, or has moved since), the pass may have
   read the state or listed the visas before this one was stored, so the visa
   is revoked and the request refused, through the same revoke-or-quarantine
@@ -2294,7 +2318,7 @@ no adapter docks on a Zode.
 | Which links a node is offered (`proposed_links`, `known_substrate_addr`) | `vs/src/vss_worker.rs` |
 | Bootstrap visas (`requestBootstrapVisas`, the rejoin teardown, the sweep recheck) | `vs/src/visa_bootstrap.rs`, `vsapi_worker.rs`, `visa_mgr.rs` (`mint_bootstrap_visa`) |
 | A node's core visas (J5a, J5b, J9), none for the relay (`visa_bootstrap::is_relay`), ingress-last delivery, the by-ID fetch | `vs/src/core_visas.rs`, `visa_mgr.rs` (`deliverable_visas_for_node`, `visas_for_node_by_ids`) |
-| The atomic grant, the commit check and the grant horizon (zl-zipline#248) | `vs/src/visa_mgr.rs` (`grant_copy`, `create_visa`, `check_commit_generation`, `revoke_uncommitted_visas`, `GrantHorizons`, `revoke_acked`), `revocation.rs` (`Pass`, `no_pass_overlapped`), `db/visa.rs` (`CommitState`), `main.rs` (`revoke_uncommitted_visas` at startup), `vsapi_worker.rs` (`visa_request`, `register_vss`), `vss_worker.rs` (`push_queued_visas`, `send_pending_revokes`), `config.rs` (`GRANT_HORIZON`) |
+| The atomic grant, the commit check and the grant horizon (zl-zipline#248) | `vs/src/visa_mgr.rs` (`grant_copy`, `create_visa`, `check_commit_overlap`, `revoke_uncommitted_visas`, `GrantHorizons`, `revoke_acked`), `revocation.rs` (`Pass`), `journal/mark.rs` (`InvalidationMark`), `db/visa.rs` (`CommitState`), `main.rs` (`revoke_uncommitted_visas` at startup), `vsapi_worker.rs` (`visa_request`, `register_vss`), `vss_worker.rs` (`push_queued_visas`, `send_pending_revokes`), `config.rs` (`GRANT_HORIZON`) |
 | Removing a departed Zode (`schedule_departure_check`, `remove_if_departed`; the pending checks in `LinkStateTable`) | `vs/src/vsapi_worker.rs`, `link_state.rs`, `topology_mgr.rs` |
 | Policy-pass pushes to nodes | `vs/src/event_mgr.rs` (`push_policy_to_nodes`, `nodes_cut_off`) |
 | Attribute sources | `vs/src/trusted_services/` |

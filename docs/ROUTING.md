@@ -932,7 +932,9 @@ reports and policy installs.
 Rules that come with it:
 - Read policy, actor and session state only after taking the lock.
 - The lock is not re-entrant: a caller that holds it passes the guard down
-  (`disconnect_locked`, the authentication undo).
+  (the authentication undo). A disconnect runs on the control journal's
+  applier, which takes the lock itself, so a caller releases it before it
+  queues one (`docs/VS_CONTROL_JOURNAL.md`).
 - An operation holding it waits only on local state writes. It never waits on
   the visa request queue, a trusted service, an event-queue send or a node RPC:
   those can be slow, and can wait on another operation that wants the lock.
