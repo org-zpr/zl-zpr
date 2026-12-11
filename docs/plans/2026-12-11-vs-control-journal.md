@@ -65,6 +65,15 @@ so that they start from the revised design rather than this first draft.
   overlapped visa request decides again; J1 keeps #248's refusal (the node
   re-requests) and only scopes it. Deciding again in the service changes an
   operator decision, so it needs a gate if J2 wants it.
+- **MULTI/EXEC can land in part.** A command that fails inside the
+  transaction does not undo the others. The applier treats a commit the
+  store answers with an error as unsure: it does not apply it, keeps the
+  mark up and stops until a restart (spec, Design decisions). The
+  applier's store errors are sorted once into those it waits out and those
+  it cannot (`journal::recoverable`).
+- **Every exit must stop the applier before the lock goes.** The signal
+  handlers released the instance lock with the applier running; all exits
+  now go through `Assembly::shutdown`.
 - **Sessions are not yet epochs.** A disconnect names the actor's
   `zpr.session` stamp. Adapters carry none, so an adapter's disconnect cannot
   tell its sessions apart. J2's log-position epochs fix both.
@@ -150,7 +159,7 @@ one to watch: the resend after the grant horizon of #248 (J4).
 
 | What | Target | Measured | Step |
 |---|---|---|---|
-| Applier throughput (operations per second) | at least connected actors / shortest attribute lifetime, with headroom, for the largest expected network: 850 for 10,000 actors (gate g385) | 15,100 to 19,500 disconnects per second, three runs: local ValKey 9.0.6 (append-only, fsync every second), 10,000 actors, 3,000 queued at once, release build (`journal::tests::measure_applier_throughput`). About one store round trip per operation; no group commit. | J1 |
+| Applier throughput (operations per second) | at least connected actors / shortest attribute lifetime, with headroom, for the largest expected network: 850 for 10,000 actors (gate g385) | 16,400 to 17,100 disconnects per second, three runs: local ValKey 9.0.6 (append-only, fsync every second), 10,000 actors, 3,000 queued at once, release build (`journal::tests::measure_applier_throughput`). About two store round trips per operation (the outcome lookup and the commit); no group commit. | J1 |
 | Policy-install plan time on a large synthetic network | short enough that joins queued behind it are not refused by node timeouts | | J3 |
 
 ## Left to the builder

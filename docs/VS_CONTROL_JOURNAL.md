@@ -639,20 +639,46 @@ to the control path keeps them passing:
   entry; the last 1000 are kept, and the commit that adds one deletes the one
   1000 positions back. The visa service mirrors them in memory, loaded at
   startup. `GET /admin/journal` returns 50 by default and at most 1000. The
-  queue holds 1024 operations; the applier also remembers the last 2048
-  identities it applied, so a retry queued behind its first attempt is
-  answered without a store read. Identities are UUIDs the visa service mints.
+  queue holds 1024 operations. Identities are UUIDs the visa service mints.
 - **One transaction per operation is fast enough (J1 measurement).** Against a
   local ValKey (append-only, fsync every second) with 10,000 actors, the
-  applier ran 15,100 to 19,500 disconnects per second, against the target of
+  applier ran 16,400 to 17,100 disconnects per second, against the target of
   850 (`journal::tests::measure_applier_throughput`). Each operation costs
-  about one store round trip, so the target holds while that stays under
-  about a millisecond. The applier does not group commits.
-- **A request whose outcome lookup fails is queued anyway (J1).** The lookup
-  of an earlier outcome for a retry is skipped while the store is down, so a
-  caller waits with the applier instead of failing. A retry the applier
-  applied recently is still recognised; an older disconnect retry names a
-  session that has ended and is superseded.
+  two store round trips (the outcome lookup and the commit), so the target
+  holds while each stays under about half a millisecond. The applier does not group commits.
+- **The applier looks up every operation's outcome record before it plans
+  it (J1, PR review).** The handler's lookup answers a retry of an applied
+  operation without queueing it; the applier's catches a retry queued while
+  its first attempt was still waiting, however many operations it waited
+  behind. A bounded in-memory set of recent identities was tried first and
+  dropped: a retry that waited behind more operations than it held was
+  planned again. A request whose handler lookup fails (the store is down) is
+  queued anyway, so its caller waits with the applier instead of failing.
+- **The applier waits out only errors that can clear (J1, PR review).** One
+  classifier (`journal::recoverable`) says which store errors the applier
+  waits out: no connection, a dropped connection, a store asking to be
+  retried later. Anything else answers the same way every time. A read the
+  plan needs that fails so (a docking record that does not decode) rejects
+  the operation; it is committed as rejected rather than retried forever
+  under the interim locks.
+- **A commit the store answers with an error stops the applier (J1, PR
+  review).** MULTI/EXEC does not roll back: a command that fails inside the
+  transaction (a key of the wrong type) leaves the others applied, so the
+  commit can land in part. The applier cannot tell what landed, so it does
+  not apply the operation, keeps the in-progress mark up over its actors (no
+  visa is issued for them from memory the store may no longer match), logs
+  an error and stops; every later submission fails until the visa service
+  restarts and reloads from the store. Making a partial commit impossible
+  would mean checking key types inside the transaction (a script); a plan
+  only writes keys of the types it reads, so this is a broken store, not a
+  case to carry on through.
+- **Every exit stops the applier before it releases the instance lock (J1,
+  PR review).** `Assembly::shutdown` is the one exit path once the assembly
+  exists (signals, a listener that ended, a startup error): it stops the
+  applier, then releases the held locks within the release timeout. A
+  startup error before the assembly exists stops the lock renewal and
+  releases the locks the same way. A replacement instance that takes the
+  lock never races this one's applier.
 - **The commit check still refuses (J1).** "Keeping the two paths
   consistent" says an overlapped visa request decides again. J1 keeps
   today's rule instead: the visa is revoked and the request refused, and the
