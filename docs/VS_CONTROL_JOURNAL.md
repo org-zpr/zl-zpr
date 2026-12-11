@@ -1,0 +1,642 @@
+# A journal for the visa service's control path
+
+**Status:** architecture direction, adopted 2026-12-11. Being built as one
+change on the integration branch `feature/vs-control-journal`
+(org-zpr/zl-zipline#354); the order of work and the merge gates are in
+`docs/plans/2026-12-11-vs-control-journal.md` while it is in flight. This
+document records intent, not what runs today; see "Implementation status" at
+the end. `docs/VISA_SERVICE.md` describes the service as it runs now.
+
+## Why
+
+The visa service changes its state in response to requests: a node joins, an
+actor connects or disconnects, a node reports a link down, a policy is
+installed, an actor's attributes change. Most of these changes touch several
+parts of the service at once: the durable store, the in-memory view of
+actors, the topology and router, the address pool, the visas already issued,
+and what each node has been told.
+
+Today such a change runs inside the request that asked for it, as a sequence
+of steps. If that sequence is interrupted part way, the parts disagree. An
+interruption is more common than it looks:
+
+- **A dropped request.** Both of the service's request frameworks (Cap'n Proto
+  RPC and HTTP) stop the work of a request when the caller goes away: the
+  caller cancels, times out, or its connection drops. The service does not
+  choose this and cannot opt out. A node whose link fails in the middle of a
+  join produces the same effect as an explicit cancel.
+- **An unsure write.** A write to the store can fail, or its reply can be
+  lost so the service cannot tell whether it landed.
+- **A crash or restart.**
+- **Messages that cross.** A node's report can arrive after the state it
+  describes has moved on: a `failed` from a dial made before a later
+  proposal, an acknowledgement for a topology that has since been replaced, a
+  report from a worker or session that has been superseded. Nothing in the
+  message says which state it answers, so the service acts on it anyway.
+
+The service has answered these case by case: detached writes, undo records,
+post-commit hooks, a recheck before each commit, ordering locks between
+paths, a renewal marker, worker generations, and a durable ledger for visa
+revocations. Each answer is local, each brings its own rules, and the locks
+come with a lock order that every path must respect. Issues
+org-zpr/zl-zipline#350 and org-zpr/zl-zipline#323 list places still open.
+This document replaces the case-by-case approach with one model.
+
+## The principle
+
+**A request to the visa service is a declaration of desired state, not a
+procedure that the caller drives.** Once the service has accepted a request,
+it is responsible for bringing its state to match. A caller that goes away
+does not withdraw the request. Cancelling a request is not a signal to abort
+it.
+
+The only reasons a request does not take effect are that the service rejected
+it (bad input, failed authentication, a policy refusal, a stale epoch) or
+that it was superseded by a later request.
+
+## Two paths
+
+The service has two kinds of work with very different needs, and they get
+separate paths.
+
+**The control path** carries everything that changes what the service
+believes: node joins and departures, actor connects and disconnects, logins,
+renewals and logouts, link-state reports and topology acknowledgements,
+policy installs, attribute changes, visa and actor revocations, and
+administrative operations. They are few compared with visa requests. The
+most frequent kind is the housekeeper's attribute refresh results, about one
+per actor per attribute lifetime (a minute or more). They need to be correct,
+durable and ordered; they need to be fast enough for that rate, not fast.
+
+**The visa path** carries visa requests and grants. This is the service's
+load and it must have high throughput. It reads the state the control path
+maintains and decides. It writes visa records (including what each node has
+acknowledged installing) and nothing else.
+
+Keeping them apart lets each be simple: the control path is strictly serial,
+and the visa path is fully parallel.
+
+## The control path
+
+### The queue, the applier and the journal
+
+Every control operation goes through one in-memory **queue** to one
+**applier**, a single task that applies operations one at a time in queue
+order. The applier does not belong to any request: a caller that goes away
+after its operation is queued does not stop it.
+
+Each applied operation gets the next number in one sequence, the **log
+position**. The **journal** is that sequence of committed operations, each
+with its position and its outcome. The order of application is the order of
+effect; there is no other ordering to reason about.
+
+No two control operations ever interleave, so the locks that today keep
+concurrent control paths apart, and the rules about the order in which to
+take them, go away. At the rate control operations arrive, running them
+serially costs nothing that matters.
+
+The queue is bounded. When it is full, a caller waits to enqueue; a caller
+that gives up before its operation is queued has not had it accepted.
+
+### One operation, one transaction
+
+The applier carries out each operation in three steps:
+
+1. **Plan.** A pure function of the operation and the in-memory state decides
+   the whole effect: which keys change, what memory becomes, what each
+   affected node should now have. It performs no I/O and awaits nothing. If
+   it decides to reject, the operation completes as rejected with no effect
+   on state.
+2. **Commit.** Every store key the plan changes, the new log position, and
+   the operation's **outcome record** are written in **one store
+   transaction** (one MULTI/EXEC).
+3. **Apply.** Only once the commit is known to have landed, the plan's change
+   is applied to memory and to the per-node desired state (see "Messages to
+   nodes"). This step is synchronous: nothing can interrupt it between the
+   store and memory.
+
+This is the pattern the actor store already uses for one actor (see "Actor
+writes are one transaction (#327)" in `docs/VISA_SERVICE.md`), extended from
+one actor to one operation. It is possible because all of the service's
+durable state lives in one store, and the parts that live only in memory
+(the router, the address pool, the in-memory actor image) are derived from
+it.
+
+So the store is never half applied, and an operation needs no undo: it either
+landed whole or did not land.
+
+**An unsure commit is resolved by reading, not guessing.** If the commit
+fails or its reply is lost, the applier reads the operation's outcome record.
+If it is there, the commit landed and the applier applies it. If it is not,
+the commit did not land and the applier commits the same plan again; memory
+has not changed meanwhile, because nothing else applies. While the store is
+unreachable the applier waits, and so does every control operation behind
+it, as every control operation waits for the store today.
+
+### Before the queue: authentication and outside work
+
+The applier never waits on the outside world: one slow step would hold up
+every operation behind it. So anything that needs an external party, or is
+expensive and independent of state, happens before the operation is queued:
+
+- checking signatures, challenge responses and tokens, including fetching an
+  identity provider's keys;
+- querying an attribute service;
+- compiling and validating a policy.
+
+An operation carries the results of that work, not the instruction to do it,
+and it names the epoch of the state it was prepared against (see "Epochs").
+For example, an attribute refresh queries the attribute service first and
+then queues "apply these attributes to this actor, as fetched at this time,
+for session epoch e". The applier checks that the result is still relevant
+and applies it, or completes it as superseded.
+
+**Only authenticated, validated requests reach the queue.** A request that
+fails authentication or validation is refused by its handler and never
+queued, so an unauthenticated caller cannot fill the queue or the journal.
+
+### Rejections that depend on state are decided in order
+
+A check that depends on the service's state (is this address free, is this
+session current, does this policy allow this node) is made by the applier,
+in log order, against the state at that point in the sequence. Checking in
+the handler would let two requests race against the same state.
+
+### Operation identities and replies
+
+Every operation carries an **identity**. Its outcome record, written in its
+own commit, is keyed by that identity. A caller that retries with the same
+identity (after a timeout, a lost reply, or a reconnect) is recognised: the
+handler finds the outcome record and returns the same outcome without
+queueing the operation again.
+
+The reply to a control request reports the operation's outcome, once it is
+committed and applied. The caller may wait for it, but the operation does not
+depend on the caller waiting. A join, for example, must reply with the
+address the applier assigned, so it cannot reply earlier.
+
+Identities come from the caller where the caller can retry (a node's request,
+an administrative request), and are minted by the service for its own
+operations (the housekeeper's).
+
+### Work that continues after an operation is state
+
+An operation may leave work to be done later: a visa revocation to deliver to
+a node, a refresh deadline after an attribute change notice, a topology a
+node has not yet acknowledged. That work is recorded **as state, in the same
+commit**, never as a pending step to resume. A revocation is a revoke record;
+a deadline is a stored deadline; a topology to deliver is the node's desired
+topology version.
+
+Whatever acts on that state later (the deliverer, the housekeeper) reads it
+and queues new operations; it does not continue the old one.
+
+### Operations that hand back visas
+
+Some control operations must return visas in their reply: a node's
+authentication returns its VS-API visas, a VSS registration returns the VSS
+visa, and a bootstrap request returns bootstrap visas. These visas are not
+decided by policy; they follow from control state (the node's session, the
+relay's peering).
+
+They are minted in the operation's plan and their visa records are written in
+its commit, so they are exactly as consistent with control state as the rest
+of the operation. In particular, a bootstrap visa can no longer be minted
+from a peering that a concurrent policy install is replacing: today the
+topology operation lock prevents that, and with one applier there is no
+concurrent install. The outcome record names the visas by ID, so a retry with
+the same identity returns the same visas.
+
+### Restart
+
+On restart the service loads its state from the store and rebuilds memory,
+as it does today. There is nothing half run to resume: every operation either
+committed whole or did not happen. An operation queued but not committed when
+the service stopped is lost; its caller never got a reply and retries with
+the same identity. Nodes resend until they get an acknowledgement (see
+"Messages from nodes"), and the housekeeper rediscovers its work from state.
+
+### What the journal holds and what it does not
+
+The journal holds the log position and the outcome record of each committed
+operation, so that retries are recognised, and a **summary of each recent
+operation** by position, so that operators can see what the control path has
+done (see "Observing the journal"). It is not the state itself, and it is not
+the history the state is derived from: the store remains the record of what
+is true. Outcome records are kept only as long as a caller might retry, and
+summaries only up to a fixed count.
+
+### Observing the journal
+
+The admin API lists the most recent committed operations:
+
+```
+GET /admin/journal?limit=N[&before=P]
+X-API-Key: <key with read permission>
+```
+
+It returns up to `N` operations, newest first, ending before position `P` if
+given, so an operator can page back through what is kept. `N` has a default
+and a maximum. Each entry is the operation's summary, written in its own
+commit:
+
+- its log position and commit time;
+- its kind (a join, a link-state report, a policy install, a refresh result,
+  ...) and its identity;
+- who asked for it: the node, the administrative key's owner, or the
+  housekeeper;
+- what it is about: the actors, nodes and links it names, and the epoch it
+  answered;
+- its outcome: applied, rejected (with the reason) or superseded;
+- what it invalidated: the scope of the visas it revoked, and how many.
+
+The response also gives the current log position and the number of
+operations waiting in the queue, so an applier that is held up (for example
+by an unreachable store) shows as a queue that grows while the position
+stays put.
+
+**A summary never holds secrets or attribute values.** No tokens, keys, visa
+key material, challenge responses or attribute values: an attribute change
+is summarised by the attribute keys and source, not what they hold. The
+summary is built from a fixed list of fields per kind, never by serialising
+the operation, so a field added to an operation later does not leak into the
+journal by default.
+
+## Epochs are log positions
+
+Every epoch the service hands out is the log position of the operation that
+established it:
+
+- a node's or actor's **session epoch** is the position of the operation that
+  started its session (its join or login);
+- a node's **topology version** is the position of the operation that last
+  changed what that node should hold;
+- a **link attempt** is identified by the topology version that proposed it.
+
+One counter covers all of them. A message or a prepared operation that names
+an epoch can be checked against the current one with a comparison, and a
+mismatch means superseded. This is also the counter the visa path checks
+before it commits (see "Keeping the two paths consistent").
+
+## Messages from nodes
+
+Every message from a node that can change control state is a control
+operation: a join, a login, a renewal, a logout, a disconnect notice, a
+link-state report (including a dial's `failed`), and an acknowledgement of a
+topology or of a revocation. It goes through the queue and the applier like
+any other operation.
+
+Each one names the epoch it answers: the session it belongs to, the topology
+version it acknowledges, the link attempt it reports on. The applier compares
+that epoch with the current one. If the message is stale, the operation
+completes as **superseded** and changes nothing. That is the whole rule for
+the cases in the "Why" section: a late `failed` from an earlier dial, a lost
+acknowledgement that would otherwise grant a second retry, a report from a
+replaced worker or an old session.
+
+Where the service can infer the epoch, it does: a message arriving on a
+connection carries that connection's session epoch. What the service cannot
+infer (which topology version a report or an acknowledgement answers) is
+carried on the wire (see "Protocol change").
+
+**Nodes resend until acknowledged.** A Zode keeps sending a link-state report
+until the service acknowledges it, and an acknowledgement means the report's
+operation has committed. A report is never sent once and forgotten. This is a
+change on the node side (`core/`), not only in the visa service.
+
+Liveness timestamps (a node's last-seen time, updated on many requests) are
+observations, not control state: each is a single key, latest wins, and no
+invariant spans it and another part. They are written outside the journal.
+Decisions taken from them (culling a node that has not been seen, a
+departure after its grace) are control operations.
+
+## Messages to nodes: desired state and delivery
+
+An operation never sends anything to a node itself. Its plan records, for
+each affected node, what that node should now hold: its topology version and
+links, its services, its configuration, the visa revocations and
+authentication revocations it has not yet acknowledged, the
+re-authentications it has been asked for.
+
+A **deliverer** per node (today's VSS worker) compares what the node should
+hold with what it has acknowledged, and pushes the difference until the node
+acknowledges it. An acknowledgement of control state comes back as a control
+operation, which records what the node now holds.
+
+**The deliverer also pushes visa installs**, which the visa path hands it,
+in the order and with the hop gating it uses today (the other hops first,
+the ingress last). So one task per node pushes both installs and
+revocations, and a revocation can never overtake the install it revokes; a
+revocation of a visa whose install has not been pushed yet cancels the
+install. Install acknowledgements are visa state: the deliverer records them
+on the visa path, not through the journal, so visa traffic never loads the
+applier.
+
+- **Only the latest state counts.** A burst of changes to one node becomes
+  one push of its latest desired state. A repeated push is harmless, because
+  it carries a version the node can compare.
+- **Ordering between nodes is a condition on delivery.** A link is proposed
+  to a peer only once the node at the other end has acknowledged a topology
+  that contains it. The deliverer waits for that acknowledgement rather than
+  racing it.
+- **The deliverer owns no state.** It reads desired and acknowledged state
+  and pushes. A deliverer replaced by a new one cannot undo the new one's
+  work, so worker generations are not needed.
+- **Desired state that cannot be derived is stored; the rest is rebuilt.**
+  Revoke records are stored, as they are today. A node's desired topology,
+  services and configuration are rebuilt from state at startup, and nodes
+  re-sync after a restart anyway.
+
+## The visa path: decide on what is held
+
+A visa request is decided from the state the service already holds, and the
+answer is yes or no. The visa path never stops to consult an outside service
+before it decides, and never changes control state.
+
+In particular, **the visa path does not refresh attributes.** Attributes that
+are fresh count. Attributes that have expired, or whose source has reported a
+change since they were fetched, count as unknown, and unknown means no. An
+unknown attribute is never treated as an absent one: some policy conditions
+are satisfied by a missing attribute, so treating stale as missing could grant
+what policy would refuse.
+
+When the visa path sees stale attributes it nudges the housekeeper ("look at
+this actor now") and answers immediately.
+
+The cost of a no is small. A node does not remember a denial: the next packet
+on the flow sends a new request, at the pace of the application's own
+retries. A no caused by stale attributes delays a flow by about one retry, and
+the housekeeper makes it rare.
+
+### Keeping the two paths consistent
+
+A visa decided while a control operation is changing the state underneath it
+must not outlive the change. The rule:
+
+- An operation that can make existing visas unacceptable (an actor removed,
+  attributes lost or made unknown, a link down, a new policy) writes the
+  revoke records for those visas in its own commit, so the revocation is as
+  durable as the operation.
+- The applier marks such an operation **in progress** before its plan reads
+  the visa set, and clears the mark once the operation is applied. This is
+  today's revocation generation (odd while a pass runs), kept as a sequence
+  lock with one writer, the applier. Without it, a visa stored after the plan
+  read the visa set but before the commit would escape the revoke list and
+  pass a check of the log position alone.
+- A visa request reads the mark before it reads any state, and after it
+  stores its visa checks that no invalidating operation was in progress or
+  applied in the meantime. Otherwise it decides again. The argument that a
+  visa is either seen by the plan or sees the mark is the one #248 already
+  relies on (see "A grant is atomic against revocation (#248)" in
+  `docs/VISA_SERVICE.md`).
+- **The check is scoped.** An operation declares what it can invalidate: the
+  visas of named actors (a refresh result, a removal, a change-notice
+  deadline), the visas over named links (a link down), or every visa (a
+  policy install). A visa request decides again only if an operation that
+  overlapped it covers the visa's actors or route. Refresh results are the
+  most frequent control operation, so a global check would make each one
+  send every visa request in flight back to decide again.
+
+Today's revocation ledger, its obligations and its reconciler exist to
+connect a state write to its later revocation sweep. With the revocation in
+the same commit as its cause, that connection is the commit itself. Only the
+generation survives, as the applier's in-progress mark.
+
+## The housekeeper
+
+The housekeeper is the control path's background worker. It reads state and
+queues operations; it never writes state itself. It extends today's
+authentication-expiry sweeper (`auth_sweep.rs`), which already visits every
+connected actor every 30 seconds, and takes over its sweeps and the
+reconciler's timer:
+
+- **Expired authentication**: queue "remove actor X, session epoch e".
+- **Re-authentication deadlines** after a policy install: queue the request
+  or, past the deadline, the removal.
+- **The bootstrap denylist**: queue the removal of a denylisted actor.
+- **Attribute-change deadlines** (see "Attribute change notices").
+- **Attribute refresh**, below.
+
+### Attribute refresh
+
+The housekeeper is the only source of attribute refreshes. It refreshes ahead
+of expiry, so traffic does not normally meet stale attributes, and a no for
+that reason is a fallback: an attribute service that is unreachable, a
+refresh that failed, or a change notice that has just arrived.
+
+It refreshes in priority order:
+
+1. actors the visa path has nudged;
+2. actors with a live visa;
+3. idle actors, with whatever capacity is left.
+
+**Each attribute service has a cap** on refreshes in flight. The cost of a
+refresh falls on the attribute service, not on the visa service, so "not
+busy" is measured against that cap. This answers the objection that led the
+visa service to reject a background refresher before ("Attributes are
+refreshed ahead of expiry (#275)" in `docs/VISA_SERVICE.md`): its cost grew
+with the number of actors. Here the cost is bounded by the cap, and idle
+actors only use what active ones leave.
+
+Collapsing repeated requests is simple, because every request for a refresh
+goes to one place. Nodes retry visa requests at the pace of their
+applications, and every new flow makes its own, so the same actor can be
+nudged many times a second. The housekeeper starts a refresh only if none is
+already under way for that actor, and the applier applies a refresh result
+only if it is newer than what the service holds. A duplicate that slips
+through does nothing.
+
+A refresh that fails leaves the actor's attributes unknown, and so its visa
+requests are refused, until a later refresh succeeds. The housekeeper retries
+with backoff.
+
+OIDC claims are not refreshed by the housekeeper: the visa service cannot
+query them, and the client renews them through a renewal, which is a control
+operation.
+
+## Attribute change notices
+
+`POST /admin/services/{id}/changed` (see "Change notification" in
+`docs/ATTRIBUTE_SERVICE.md`) tells the visa service that some actors'
+attributes from one attribute service have changed, or that everything has.
+It carries identities, never values. That stays: a `notify` key can read and
+change nothing, and if the notice carried values it would become a way to
+write attributes. The visa service trusts only attributes it fetched itself.
+
+Until it has re-fetched, the service does not know whether the visas issued
+on the old values still hold. The rule is **refresh first, with a deadline**:
+
+1. The notice is a control operation. It marks the named actors' attributes
+   from that service as changed, so new visa requests treat them as unknown,
+   and it stores a **deadline**, 10 seconds out.
+2. The housekeeper refreshes those actors at top priority.
+3. A refresh result is an operation that applies the new attributes and
+   revokes only the visas the change actually invalidates. Flows the change
+   did not affect keep running.
+4. If an actor's refresh has not landed by the deadline, the housekeeper
+   queues "attributes unknown for actor X", which revokes every visa that
+   relied on that service's attributes for X. The actor's traffic resumes on
+   its next request once a refresh lands.
+
+So the window in which a visa may outlive a change is bounded by the
+deadline, where today it is unbounded while the attribute service is
+unreachable. For an "everything changed" notice against a large store, the
+per-service cap may not reach every actor within the deadline, and the ones
+it misses lose those visas until their refresh lands. That fails closed, by
+design.
+
+An administrator's cache flush is the same operation as an "everything
+changed" notice.
+
+## Protocol change
+
+The VS-API between nodes and the visa service changes, and the visa service
+and the nodes are upgraded together. There is no compatibility with nodes
+built before the change.
+
+What the wire must carry is what the service cannot infer:
+
+- `setTopology` carries the topology version, and its acknowledgement echoes
+  it.
+- A link-state report, including a dial's `failed`, names the link attempt
+  (the topology version that proposed the link) it reports on.
+- A link-state report's acknowledgement means the report has committed; the
+  Zode resends until it gets one.
+- Requests a caller can retry carry an operation identity.
+
+The session epoch is inferred from the connection and need not be on the
+wire. The exact fields are left to the builder.
+
+## What goes away
+
+These mechanisms exist to coordinate concurrent control paths or to repair
+interrupted ones. The journal makes each unnecessary, and none survives the
+change:
+
+- the policy install lock (`PolicyMgr::update_lock`), the topology operation
+  lock (`TopoOps`), the node commit lock with `recheck_before_commit`, and the
+  lock order among them;
+- the actor store's `backing` lock as a coordination point, `settle`, and the
+  post-commit step;
+- the renewal marker (`SelfRenewals`);
+- undo records (`AuthenticateUndo`) and best-effort cleanups;
+- the revocation ledger, its obligations, its read/write barrier and its
+  reconciler (`VsEvent::Reconcile`). Its generation counter stays, as the
+  applier's in-progress mark (see "Keeping the two paths consistent");
+- worker generations for VSS workers;
+- attribute refresh during a visa request (`refresh_expired_attributes` on
+  the request path). This reverses the current design: a visa request that
+  today would wait for a refresh and then answer yes will instead answer no
+  and nudge the housekeeper.
+
+## Testing
+
+Every kind of control operation is tested for these, and every later change
+to the control path keeps them passing:
+
+- **a crash at every step.** Stop the applier after the plan, after the
+  commit, after the memory apply, and during delivery; restart; check that
+  the store, memory and every node's acknowledged state agree. The
+  `race_gate` seams provide the failpoints;
+- **lost replies and cancelled callers.** Drop the commit reply and check the
+  outcome-record read-back. Cancel the caller at every await and check that
+  the operation completes exactly once. Retry with the same identity and
+  check that the outcome is the same;
+- **a visa between plan and commit.** Store a visa after an invalidating
+  operation's plan and before its commit, for each scope (actor, link,
+  every visa), and check that the visa request decides again or the visa is
+  revoked; and that a non-overlapping operation sends no request back;
+- **stale messages.** Each message from a node that names an old epoch
+  completes as superseded and changes nothing;
+- **change notices.** A refresh that lands before the deadline revokes only
+  affected visas; one that does not revokes at the deadline;
+- **the journal endpoint.** Every kind of operation appears with its
+  outcome, in log order; paging with `before` loses and repeats nothing; and
+  no summary of any kind contains a token, key, challenge response or
+  attribute value.
+
+## Non-goals
+
+- **Not event sourcing.** The journal records committed operations and their
+  outcomes for retries; the state is not derived from it.
+- **Not replication.** The journal orders one visa service's operations. One
+  instance is active at a time (`lock:vsinstance`), and running several
+  against one store is a separate question.
+- **Not the visa path.** Visa issuance stays parallel and does not go through
+  the queue.
+- **Not compatible with older nodes.** See "Protocol change".
+
+## Design decisions
+
+- **One ordered journal with a single applier for every control operation**,
+  chosen over running control operations as detached tasks under the existing
+  locks. Control operations are few, so serial application costs nothing,
+  and it replaces lock-ordering rules with a sequence. A drop guard that
+  undoes an interrupted operation was rejected: it treats a dropped request
+  as an abort, the opposite of the principle above. (Operator decision,
+  2026-12-11, from org-zpr/zl-zipline#350.)
+- **Messages to and from nodes are in scope.** Messages from nodes are
+  control operations that name the epoch they answer; messages to nodes are
+  desired state, pushed until acknowledged. Chosen over limiting the journal
+  to the service's own multi-step changes, which would have left
+  org-zpr/zl-zipline#323's crossing-message cases to separate fixes. A
+  unified model keeps the service's core security function easier to reason
+  about. (Operator decision, 2026-12-11.)
+- **The VS-API changes, and nodes and the visa service upgrade together**,
+  with no compatibility for older nodes. Chosen over keeping old nodes
+  working with server-side stamping only, which would have left the races
+  inside a session open for them. (Operator decision, 2026-12-11.)
+- **A journal of committed operations behind an in-memory queue**, with each
+  operation planned purely and committed as one transaction with its outcome
+  record. Chosen over a durable log of pending operations, which would need
+  resuming on restart, step-by-step idempotence, and handling for an entry
+  that never completes. Work left after an operation is state in the same
+  commit. (Operator decision, 2026-12-11.)
+- **One change on a long-lived branch**, merged only after the merge gates
+  in the plan pass. Chosen over moving control paths one at a time, which would
+  have needed the applier to take the old locks during a mixed period.
+  (Operator decision, 2026-12-11.) To reduce the risk of a rewrite, every
+  existing design decision in `docs/VISA_SERVICE.md` gets an interface-level
+  test that passes on `main` before the rewrite starts, and the branch moves
+  disconnect first and measures the applier before moving anything else.
+  (Operator decision, 2026-12-11.)
+- **Attribute refresh moves out of the visa path** into the housekeeper. The
+  visa path decides on what it holds, and stale attributes count as unknown.
+  (Operator decision, 2026-12-11.)
+- **The housekeeper refreshes idle actors too, within a cap per attribute
+  service**, after nudged actors and actors with live visas. This reverses
+  #275's rejection of a background refresher, whose objection was cost that
+  grows with the actor count; the cap bounds it. (Operator decision,
+  2026-12-11.)
+- **A change notice is answered by refreshing first, with a deadline**: only
+  visas the change invalidates are revoked, and every visa that relied on the
+  changed attributes is revoked if no refresh lands within 10 seconds. Chosen
+  over revoking at once (drops unaffected flows) and refreshing with no bound
+  (an unbounded window). Notices keep carrying identities, not values.
+  (Operator decision, 2026-12-11.)
+- **The admin API lists recent committed operations**
+  (`GET /admin/journal`), so operators can observe the control path. Each
+  operation's summary is written in its own commit. (Operator decision,
+  2026-12-11.) The fields, the `read` permission, the queue depth in the
+  response and the rule that summaries hold no secrets or attribute values
+  are calls made in writing it up.
+- **Calls made in writing this up**, open to review: every epoch is a log
+  position; a node's desired topology, services and configuration are kept in
+  memory and rebuilt at startup; control requests reply on completion;
+  authentication and other outside work happen before the queue; liveness
+  timestamps are written outside the journal; the change-notice deadline is
+  10 seconds; the revocation generation survives as the applier's
+  in-progress mark, and the visa path's check against it is scoped to the
+  actors and links an operation can invalidate; one deliverer per node
+  pushes visa installs and revocations both, and install acknowledgements
+  stay on the visa path; visas a control operation must return are minted in
+  its plan and committed with it.
+
+## Implementation status
+
+Nothing in this document is implemented on `main` yet; the work is tracked in
+org-zpr/zl-zipline#354. Control operations run inside
+the requests that ask for them, coordinated by the locks listed in "What goes
+away"; attributes are refreshed during visa requests; revocations use their
+own durable ledger. `docs/VISA_SERVICE.md` describes the service as it runs
+today.
