@@ -79,12 +79,21 @@ pub(crate) async fn local<F: Future>(fut: F) -> F::Output {
 
 /// Wait until `check` returns `Some`, and return its value. Fails the test with
 /// `what` if that does not happen within [WAIT].
-pub(crate) async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
+pub(crate) async fn eventually<T, F, Fut>(what: &str, check: F) -> T
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
 {
-    let deadline = tokio::time::Instant::now() + WAIT;
+    eventually_within(what, WAIT, check).await
+}
+
+/// As [eventually], waiting up to `wait` rather than [WAIT].
+pub(crate) async fn eventually_within<T, F, Fut>(what: &str, wait: Duration, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Some(found) = check().await {
             return found;

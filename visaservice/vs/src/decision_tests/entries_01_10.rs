@@ -85,7 +85,8 @@ async fn e01_overlay_chains_on_identity_and_keeps_the_authority() {
         assert_eq!(h.attr(zode.addr, "user.dept").await, ["eng"]);
         assert_eq!(h.attr(zode.addr, key::USER_AUTHORITY).await, ["google"]);
 
-        // A visa request refreshes the requester's attributes; the authority stays.
+        // After a visa request (today it refreshes the requester's attributes),
+        // the overlay's attribute and the authority are unchanged.
         zode.visa(net.n("srv").addr, 80).await;
         assert_eq!(h.attr(zode.addr, "user.dept").await, ["eng"]);
         assert_eq!(h.attr(zode.addr, key::USER_AUTHORITY).await, ["google"]);

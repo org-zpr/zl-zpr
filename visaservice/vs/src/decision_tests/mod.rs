@@ -10,6 +10,7 @@
 //! the "Decision-test inventory" of `docs/plans/2026-12-11-vs-control-journal.md`.
 
 mod entries_01_10;
+mod entries_11_20;
 mod smoke;
 
 use crate::test_harness::Net;
