@@ -704,4 +704,186 @@ mod tests {
             Some("its session has ended")
         );
     }
+
+    /// A ValKey server on a free local port, for the throughput measurement,
+    /// stopped when dropped.
+    struct ValKey {
+        child: std::process::Child,
+        port: u16,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for ValKey {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Start `valkey-server` with an append-only file synced every second (the
+    /// durability the visa service is deployed with), and wait up to five
+    /// seconds for it to accept connections.
+    fn start_valkey() -> ValKey {
+        let dir = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = std::process::Command::new("valkey-server")
+            .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
+            .args([
+                "--appendonly",
+                "yes",
+                "--appendfsync",
+                "everysec",
+                "--save",
+                "",
+            ])
+            .arg("--dir")
+            .arg(dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("valkey-server must be on the PATH");
+        let valkey = ValKey {
+            child,
+            port,
+            _dir: dir,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "valkey-server did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        valkey
+    }
+
+    /// The applier's throughput against a real ValKey (zl-zipline#356, plan
+    /// "Measurements"). 10,000 actors -- 100 nodes with 99 adapters each, one
+    /// visa per adapter -- and 3,000 disconnects queued at once: nine in ten
+    /// end an adapter's session (one actor and one visa revoked), one in ten
+    /// names an ended session and is superseded. The target is 850 operations
+    /// per second for 10,000 actors.
+    ///
+    /// Run with `cargo test --release -p vs --bin vs -- --ignored
+    /// journal::tests::measure_applier_throughput --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: needs valkey-server, run in release"]
+    async fn measure_applier_throughput() {
+        use crate::assembly::tests::{make_policy, new_assembly_on};
+        use crate::test_helpers::make_adapter_actor_defexp;
+        use libeval::eval_result::{Direction, Hit};
+        use libeval::route::Route;
+        use std::time::{Instant, SystemTime};
+        use zpr::vsapi_types::PacketDesc;
+        const NODES: u16 = 100;
+        const ADAPTERS: u16 = 99;
+        const OPS: usize = 3_000;
+        const TARGET: f64 = 850.0;
+
+        let valkey = start_valkey();
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
+        let conn = redis::aio::ConnectionManager::new(client).await.unwrap();
+        let db: Arc<dyn DbConnection> = Arc::new(crate::db::RedisDb::new(conn));
+        let policy = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
+        let (asm, event_rx) =
+            new_assembly_on(db, None, Some(policy), std::path::PathBuf::from(".")).await;
+        std::mem::forget(event_rx);
+        let asm = Arc::new(asm);
+
+        let mut adapters = Vec::new();
+        for n in 0..NODES {
+            let node = format!("fd5a:5052:{:x}::1", 0x7000 + n);
+            let node_addr: IpAddr = node.parse().unwrap();
+            let substrate = format!("[fd5a:5052:{:x}::2]:1234", 0x8000 + n);
+            asm.actor_mgr
+                .add_node(
+                    &make_node_actor_defexp(&node, &format!("node-{n}"), &substrate),
+                    false,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            asm.topo_mgr.add_node(node_addr).unwrap();
+            for a in 0..ADAPTERS {
+                let adapter = format!("fd5a:5052:{:x}::{:x}", 0x7000 + n, 0x100 + a);
+                let cn = format!("adapter-{n}-{a}");
+                asm.actor_mgr
+                    .add_adapter_via_node(
+                        &make_adapter_actor_defexp(&adapter, &cn),
+                        &node_addr,
+                        &Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                let peer = format!(
+                    "fd5a:5052:{:x}::{:x}",
+                    0x7000 + n,
+                    0x100 + (a + 1) % ADAPTERS
+                );
+                let pdesc = PacketDesc::new_tcp(&adapter, &peer, 1234, 80).unwrap();
+                asm.visa_mgr
+                    .create_visa(
+                        &asm,
+                        &node_addr,
+                        &pdesc,
+                        &Hit::new_no_signal(0, Direction::Forward),
+                        &Route::new_direct(node_addr.into()),
+                        "",
+                        0,
+                        0,
+                        SystemTime::now() + Duration::from_secs(3600),
+                        asm.journal.mark.read(),
+                    )
+                    .await
+                    .unwrap();
+                adapters.push(adapter.parse::<IpAddr>().unwrap());
+            }
+        }
+
+        // Spread the disconnects over every node.
+        adapters.sort_by_key(|addr| match addr {
+            IpAddr::V6(v6) => (v6.segments()[7], v6.segments()[2]),
+            IpAddr::V4(_) => unreachable!(),
+        });
+        let started = Instant::now();
+        let tasks: Vec<_> = adapters
+            .into_iter()
+            .take(OPS)
+            .enumerate()
+            .map(|(i, addr)| {
+                let asm = asm.clone();
+                tokio::spawn(async move {
+                    let request = Disconnect {
+                        addr,
+                        // The fixtures carry no session; one in ten names one.
+                        session: (i % 10 == 9).then(|| "1-ended".to_string()),
+                        reason: DisconnectReason::Admin,
+                        unless_link_up: false,
+                    };
+                    disconnect_session(&asm, request, Requester::Service("measurement")).await
+                })
+            })
+            .collect();
+        let mut applied = 0;
+        for task in tasks {
+            if task.await.unwrap().unwrap() == Outcome::Applied {
+                applied += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        let rate = OPS as f64 / elapsed.as_secs_f64();
+        println!(
+            "applier throughput: {OPS} operations ({applied} applied) in {elapsed:?}: {rate:.0} ops/s (target {TARGET})"
+        );
+        assert_eq!(applied, OPS - OPS / 10);
+        assert_eq!(asm.journal.position(), OPS as u64);
+        assert!(
+            rate >= TARGET,
+            "{rate:.0} ops/s is below the target {TARGET}"
+        );
+    }
 }

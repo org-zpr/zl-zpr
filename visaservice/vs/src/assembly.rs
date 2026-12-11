@@ -186,11 +186,13 @@ pub mod tests {
         new_assembly_on(db, Some(vreq_tx), Some(policy), ts_dir.to_path_buf()).await
     }
 
-    /// The body of the helpers above: an assembly over `db_handle`. Its policy
-    /// manager installs `initial_policy` (container bytes), or loads the stored
-    /// policy if that is `None`. Trusted services read their files from `ts_dir`.
-    async fn new_assembly_on(
-        db_handle: Arc<FakeDb>,
+    /// The body of the helpers above: an assembly over `db_handle`, any store
+    /// (the journal's throughput measurement runs it over a real ValKey). Its
+    /// policy manager installs `initial_policy` (container bytes), or loads the
+    /// stored policy if that is `None`. Trusted services read their files from
+    /// `ts_dir`.
+    pub(crate) async fn new_assembly_on(
+        db_handle: Arc<dyn crate::db::DbConnection>,
         vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
         initial_policy: Option<Vec<u8>>,
         ts_dir: PathBuf,
