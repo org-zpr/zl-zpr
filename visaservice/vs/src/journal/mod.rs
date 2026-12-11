@@ -1,0 +1,707 @@
+//! The control journal: one queue and one applier for the visa service's
+//! control operations (`docs/VS_CONTROL_JOURNAL.md`).
+//!
+//! A control operation ([Operation]) is queued by [Journal::submit] and
+//! applied by the applier, a single task that the [Assembly] owns, one
+//! operation at a time in queue order. A caller that goes away after its
+//! operation is queued does not stop it. The applier carries out each
+//! operation in three steps:
+//!
+//! 1. **Plan.** A function of the operation and the in-memory state, with no
+//!    I/O and no await, decides the whole effect: the store keys that change
+//!    and what memory becomes. A plan can reject the operation, or find it
+//!    superseded (it names a session that has ended); then it has no effect.
+//! 2. **Commit.** The plan's keys, the new log position, the operation's
+//!    outcome record (keyed by its identity) and its summary are written in
+//!    one MULTI/EXEC ([Journal::commit]). A commit that fails or whose reply
+//!    is lost is resolved by reading the outcome record back: present means it
+//!    landed, absent means it is committed again. While the store does not
+//!    answer, the applier waits.
+//! 3. **Apply.** Only once the commit has landed, memory is updated,
+//!    synchronously.
+//!
+//! Each kind of operation has its own module that plans, commits and applies
+//! it ([disconnect]).
+//!
+//! # The interim rule
+//!
+//! Until every control path runs on the applier, the paths that do not yet
+//! keep their locks, and the applier takes the old locks they still need
+//! around an operation's plan, commit and apply, in the existing order. A
+//! caller must therefore never wait for the applier while it holds one of
+//! them: the applier may be waiting for that lock on an earlier operation.
+//!
+//! # Identities
+//!
+//! Every operation carries an identity ([OpId]). A caller that retries with
+//! the same identity gets the first attempt's outcome: [Journal::submit] finds
+//! its outcome record in the store, or the applier finds it among the
+//! operations it applied recently, and nothing is applied twice.
+
+pub(crate) mod disconnect;
+pub mod mark;
+
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use admin_api_types::{JournalEntry, JournalInvalidated, JournalPage};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{error, warn};
+
+use crate::assembly::Assembly;
+use crate::db::{DbConnection, DbOp, JournalRepo};
+use crate::error::{ServiceError, StoreError};
+use crate::logging::targets::JOURNAL;
+use mark::InvalidationMark;
+
+pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
+
+/// How many operations may wait in the queue. A caller that finds it full
+/// waits to enqueue. At the applier's measured rate this is about a second of
+/// work.
+pub const QUEUE_BOUND: usize = 1024;
+
+/// How many applied identities the applier remembers, so that a retry queued
+/// while its first attempt was still waiting is recognised without a store
+/// read. It covers a full queue twice over.
+const RECENT_KEPT: usize = 2 * QUEUE_BOUND;
+
+/// The default `limit` of [Journal::page].
+pub const PAGE_DEFAULT: usize = 50;
+
+/// The largest `limit` of [Journal::page]: every kept summary.
+pub const PAGE_MAX: usize = crate::db::JOURNAL_SUMMARIES_KEPT as usize;
+
+/// The longest the applier waits between two attempts to reach the store.
+const STORE_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// The identity of an operation: its outcome record's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OpId(uuid::Uuid);
+
+impl OpId {
+    /// A new identity, for an operation the visa service asks for itself.
+    pub fn mint() -> Self {
+        OpId(uuid::Uuid::new_v4())
+    }
+}
+
+impl std::fmt::Display for OpId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Who asked for an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requester {
+    /// A node, over the VS-API.
+    Node(IpAddr),
+    /// The visa service's own work, named by what asked (a sweep, a check).
+    Service(&'static str),
+}
+
+impl std::fmt::Display for Requester {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Requester::Node(addr) => write!(f, "node {addr}"),
+            Requester::Service(name) => write!(f, "service {name}"),
+        }
+    }
+}
+
+/// What an operation asks for.
+#[derive(Debug, Clone)]
+pub enum OpKind {
+    /// End an actor's session and remove it ([disconnect]).
+    Disconnect(Disconnect),
+}
+
+/// A control operation: what it asks for, who asked, and its identity.
+#[derive(Debug, Clone)]
+pub struct Operation {
+    pub id: OpId,
+    pub by: Requester,
+    pub kind: OpKind,
+}
+
+impl Operation {
+    /// A new operation of `kind` asked for by `by`, with a new identity.
+    pub fn new(kind: OpKind, by: Requester) -> Self {
+        Operation {
+            id: OpId::mint(),
+            by,
+            kind,
+        }
+    }
+}
+
+/// How an operation ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Its effect is committed and applied.
+    Applied,
+    /// The state refused it, for the reason given. It had no effect.
+    Rejected(String),
+    /// It answered state that has since moved on, for the reason given. It
+    /// had no effect.
+    Superseded(String),
+}
+
+/// An operation's outcome record: its log position and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Committed {
+    pub position: u64,
+    pub outcome: Outcome,
+}
+
+/// The fields of an operation's summary that its kind decides
+/// ([JournalEntry]); [Journal::commit] adds the rest.
+pub(crate) struct About {
+    pub kind: &'static str,
+    pub actors: Vec<IpAddr>,
+    pub epoch: Option<u64>,
+    pub cause: Option<String>,
+    /// The actors whose visas it revoked, and how many it revoked.
+    pub invalidated: Option<(Vec<IpAddr>, u64)>,
+}
+
+/// An operation waiting in the queue, with where its caller waits for the
+/// outcome.
+struct Queued {
+    op: Operation,
+    reply: oneshot::Sender<Committed>,
+}
+
+/// What readers see of the journal: the last committed position and the kept
+/// summaries, oldest first.
+struct View {
+    position: u64,
+    summaries: VecDeque<JournalEntry>,
+}
+
+/// The queue, the applier's handle on the store and what it has committed.
+/// One per visa service, in the [Assembly] as `journal`.
+pub struct Journal {
+    /// The in-progress mark the applier sets for operations that can
+    /// invalidate visas, and the visa path checks ([mark]).
+    pub mark: Arc<InvalidationMark>,
+    db: Arc<dyn DbConnection>,
+    repo: JournalRepo,
+    tx: mpsc::Sender<Queued>,
+    /// The queue's receiving end, until the applier takes it ([Self::start]).
+    rx: Mutex<Option<mpsc::Receiver<Queued>>>,
+    view: RwLock<View>,
+}
+
+impl Journal {
+    /// The journal over `db`, starting from what the store holds: the last
+    /// position and the kept summaries. `mark` is the in-progress mark, which
+    /// the revocation ledger's passes set too.
+    ///
+    /// ## Errors
+    /// A store error, or a journal key that does not decode.
+    pub async fn load(
+        db: Arc<dyn DbConnection>,
+        mark: Arc<InvalidationMark>,
+    ) -> Result<Self, StoreError> {
+        let repo = JournalRepo::new(db.clone());
+        let (position, summaries) = repo.load().await?;
+        let (tx, rx) = mpsc::channel(QUEUE_BOUND);
+        Ok(Journal {
+            mark,
+            db,
+            repo,
+            tx,
+            rx: Mutex::new(Some(rx)),
+            view: RwLock::new(View {
+                position,
+                summaries: summaries.into(),
+            }),
+        })
+    }
+
+    /// Queue `op` and wait for its outcome. If an operation with the same
+    /// identity already committed, its outcome is returned and `op` is not
+    /// queued.
+    ///
+    /// Once `op` is queued, the applier carries it out whether or not the
+    /// caller is still waiting. A caller cancelled before that has not had it
+    /// accepted. The caller must hold none of the locks the applier takes (see
+    /// "The interim rule" above).
+    ///
+    /// ## Errors
+    /// An internal error if the applier has stopped (the visa service is
+    /// shutting down).
+    pub async fn submit(
+        &self,
+        asm: &Arc<Assembly>,
+        op: Operation,
+    ) -> Result<Committed, ServiceError> {
+        match self.repo.outcome(&op.id).await {
+            Ok(Some(committed)) => return Ok(committed),
+            Ok(None) => {}
+            // The store is down: queue it anyway, so it waits with the applier
+            // rather than fails. A retry the applier applied recently is still
+            // recognised ([Recent]); an older one names a session that has
+            // ended, so it is superseded.
+            Err(e) => {
+                warn!(target: JOURNAL, "cannot read the outcome record of operation {}: {e}; queueing it", op.id);
+            }
+        }
+        self.start(asm);
+        let (reply, outcome) = oneshot::channel();
+        let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
+        self.tx
+            .send(Queued { op, reply })
+            .await
+            .map_err(|_| stopped())?;
+        outcome.await.map_err(|_| stopped())
+    }
+
+    /// Start the applier for `asm`, unless it is running. The first
+    /// [Self::submit] starts it, so every assembly gets one as soon as it has
+    /// work. The task holds the assembly only weakly, and ends when the
+    /// assembly, and with it the queue's sending end, is dropped.
+    fn start(&self, asm: &Arc<Assembly>) {
+        let taken = self.rx.lock().expect("journal queue lock poisoned").take();
+        if let Some(rx) = taken {
+            tokio::spawn(run_applier(Arc::downgrade(asm), rx));
+        }
+    }
+
+    /// The last committed log position.
+    pub fn position(&self) -> u64 {
+        self.view
+            .read()
+            .expect("journal view lock poisoned")
+            .position
+    }
+
+    /// Up to `limit` summaries (at most [PAGE_MAX]), newest first, of the
+    /// operations before position `before` (all kept ones if `None`), with the
+    /// current position and the number of operations queued.
+    pub fn page(&self, limit: usize, before: Option<u64>) -> JournalPage {
+        let view = self.view.read().expect("journal view lock poisoned");
+        let operations = view
+            .summaries
+            .iter()
+            .rev()
+            .filter(|entry| before.is_none_or(|before| entry.position < before))
+            .take(limit.min(PAGE_MAX))
+            .cloned()
+            .collect();
+        JournalPage {
+            position: view.position,
+            queued: (self.tx.max_capacity() - self.tx.capacity()) as u64,
+            operations,
+        }
+    }
+
+    /// Commit operation `op` at the next log position: its plan's `ops`, the
+    /// position, its outcome record and its summary, in one transaction. Only
+    /// the applier calls this, between an operation's plan and its apply.
+    ///
+    /// It returns only once the commit has landed. A commit that fails, or
+    /// whose reply is lost, is resolved by reading the outcome record back:
+    /// present means it landed, absent means the same ops are committed again
+    /// (memory has not changed, as nothing else applies meanwhile). While the
+    /// store does not answer it keeps trying, with a growing pause, and every
+    /// operation behind it waits.
+    pub(crate) async fn commit(
+        &self,
+        op: &Operation,
+        outcome: Outcome,
+        about: About,
+        mut ops: Vec<DbOp>,
+    ) -> Committed {
+        let committed = Committed {
+            position: self.position() + 1,
+            outcome,
+        };
+        let summary = summary_of(op, &committed, about);
+        // Our own types always serialize.
+        ops.extend(
+            crate::db::journal_commit_ops(&op.id, &committed, &summary)
+                .expect("journal records serialize"),
+        );
+        let mut pause = Duration::from_millis(50);
+        loop {
+            match self.db.atomic_pipeline(&ops).await {
+                Ok(()) => break,
+                Err(e) => {
+                    warn!(target: JOURNAL, "commit of operation {} at position {} failed or its reply was lost: {e}; reading its outcome record", op.id, committed.position);
+                }
+            }
+            if self.landed(op, &committed, &mut pause).await {
+                break;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(STORE_RETRY_MAX);
+        }
+        self.publish(summary);
+        committed
+    }
+
+    /// Whether the commit of `op` as `committed` landed, read from its outcome
+    /// record. Waits, with a growing `pause`, until the store answers.
+    async fn landed(&self, op: &Operation, committed: &Committed, pause: &mut Duration) -> bool {
+        loop {
+            match self.repo.outcome(&op.id).await {
+                Ok(found) => return found.as_ref() == Some(committed),
+                Err(e) => {
+                    error!(target: JOURNAL, "cannot read the outcome record of operation {}: {e}; waiting for the store", op.id);
+                    tokio::time::sleep(*pause).await;
+                    *pause = (*pause * 2).min(STORE_RETRY_MAX);
+                }
+            }
+        }
+    }
+
+    /// Make a committed operation's summary visible: move the position on
+    /// and keep the summary, dropping the oldest beyond what the store keeps.
+    fn publish(&self, summary: JournalEntry) {
+        let mut view = self.view.write().expect("journal view lock poisoned");
+        view.position = summary.position;
+        view.summaries.push_back(summary);
+        while view.summaries.len() > PAGE_MAX {
+            view.summaries.pop_front();
+        }
+    }
+}
+
+/// The summary of `op`, committed as `committed`: the fields `about` gives
+/// for its kind, plus its position, time, identity, requester and outcome.
+fn summary_of(op: &Operation, committed: &Committed, about: About) -> JournalEntry {
+    let addrs = |addrs: Vec<IpAddr>| addrs.iter().map(IpAddr::to_string).collect();
+    let (outcome, reason) = match &committed.outcome {
+        Outcome::Applied => ("applied", None),
+        Outcome::Rejected(why) => ("rejected", Some(why.clone())),
+        Outcome::Superseded(why) => ("superseded", Some(why.clone())),
+    };
+    JournalEntry {
+        position: committed.position,
+        time: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        kind: about.kind.to_string(),
+        id: op.id.to_string(),
+        requested_by: op.by.to_string(),
+        actors: addrs(about.actors),
+        epoch: about.epoch,
+        cause: about.cause,
+        outcome: outcome.to_string(),
+        reason,
+        invalidated: about.invalidated.map(|(actors, visas)| JournalInvalidated {
+            scope: "actors".to_string(),
+            actors: addrs(actors),
+            visas,
+        }),
+    }
+}
+
+/// The identities the applier applied recently, with their outcomes.
+#[derive(Default)]
+struct Recent {
+    by_id: HashMap<OpId, Committed>,
+    order: VecDeque<OpId>,
+}
+
+impl Recent {
+    /// Remember that `id` committed as `committed`, forgetting the oldest
+    /// beyond [RECENT_KEPT].
+    fn remember(&mut self, id: OpId, committed: Committed) {
+        self.by_id.insert(id, committed);
+        self.order.push_back(id);
+        if self.order.len() > RECENT_KEPT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.by_id.remove(&old);
+        }
+    }
+}
+
+/// The applier: take each queued operation in order, carry it out, and send
+/// its outcome to whoever still waits. An operation whose identity it applied
+/// recently is answered with that outcome instead. Ends when the assembly is
+/// dropped.
+async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
+    let mut recent = Recent::default();
+    while let Some(Queued { op, reply }) = rx.recv().await {
+        let Some(asm) = asm.upgrade() else {
+            return;
+        };
+        let committed = match recent.by_id.get(&op.id) {
+            Some(committed) => committed.clone(),
+            None => {
+                let committed = apply(&asm, &op).await;
+                recent.remember(op.id, committed.clone());
+                committed
+            }
+        };
+        // A caller that went away no longer listens; the operation stands.
+        let _ = reply.send(committed);
+    }
+}
+
+/// Plan, commit and apply `op` with the module of its kind.
+async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Committed {
+    match &op.kind {
+        OpKind::Disconnect(request) => disconnect::run(asm, op, request).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The applier's harness (zl-zipline#356): an operation is whole or absent
+    //! across a crash at each step, a lost commit reply, an unreachable store,
+    //! a retry and a stale session.
+    use super::*;
+    use crate::assembly::tests::{new_assembly_on_db, new_assembly_with_event_rx_and_db};
+    use crate::db::{FakeDb, FaultMode};
+    use crate::test_helpers::{create_sweep_visa, make_node_actor_defexp};
+    use crate::visareq_worker::race_gate;
+    use zpr::vsapi::v1::DisconnectReason;
+
+    /// What a visa service holds of a fixture node: whether its actor, its node
+    /// record and its visa exist, and the journal's position.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Held {
+        actor: bool,
+        node: bool,
+        visa: bool,
+        position: u64,
+    }
+
+    /// The state before the disconnect of [node_with_visa]'s node.
+    const BEFORE: Held = Held {
+        actor: true,
+        node: true,
+        visa: true,
+        position: 0,
+    };
+
+    /// The state after it: everything gone, at position 1.
+    const AFTER: Held = Held {
+        actor: false,
+        node: false,
+        visa: false,
+        position: 1,
+    };
+
+    /// A node at `addr` (unique per test: race gates are keyed by address),
+    /// holding the only copy of a visa. Returns the assembly, its store, the
+    /// node's address and the visa.
+    async fn node_with_visa(addr: &str) -> (Arc<Assembly>, Arc<FakeDb>, IpAddr, u64) {
+        let (asm, event_rx, db) = new_assembly_with_event_rx_and_db(None).await;
+        std::mem::forget(event_rx);
+        let asm = Arc::new(asm);
+        let node: IpAddr = addr.parse().unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp(addr, "node-356", "[fd5a:5052::1356]:1234"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        asm.topo_mgr.add_node(node).unwrap();
+        let id = create_sweep_visa(&asm, &node, 0).await;
+        (asm, db, node, id)
+    }
+
+    /// What `asm` holds of `node` and visa `id`.
+    async fn held(asm: &Assembly, node: IpAddr, id: u64) -> Held {
+        Held {
+            actor: asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .is_some(),
+            node: asm
+                .actor_mgr
+                .list_node_addrs()
+                .await
+                .unwrap()
+                .contains(&node),
+            visa: asm.visa_mgr.get_visa_by_id(id).await.unwrap().is_some(),
+            position: asm.journal.position(),
+        }
+    }
+
+    /// What a visa service restarted on `db` holds of `node` and visa `id`.
+    async fn held_after_restart(db: Arc<FakeDb>, node: IpAddr, id: u64) -> Held {
+        let (restarted, _event_rx) = new_assembly_on_db(db).await;
+        held(&restarted, node, id).await
+    }
+
+    /// Queue the disconnect of `node` on a task of its own.
+    fn spawn_disconnect(
+        asm: &Arc<Assembly>,
+        node: IpAddr,
+    ) -> tokio::task::JoinHandle<Result<Outcome, ServiceError>> {
+        let asm = asm.clone();
+        tokio::spawn(async move {
+            disconnect(
+                &asm,
+                node,
+                DisconnectReason::Admin,
+                Requester::Service("test"),
+            )
+            .await
+        })
+    }
+
+    /// Park the disconnect of the fixture node at `point` and "crash" there:
+    /// restart on the same store. Returns what the restarted service holds.
+    async fn crash_at(addr: &str, point: race_gate::Point) -> Held {
+        let (asm, db, node, id) = node_with_visa(addr).await;
+        let (parked, _resume) = race_gate::arm(node, point);
+        let _parked_disconnect = spawn_disconnect(&asm, node);
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the disconnect must reach the gate");
+        race_gate::disarm(&node);
+        held_after_restart(db, node, id).await
+    }
+
+    /// A crash after the plan leaves nothing of the disconnect.
+    #[tokio::test]
+    async fn test_a_crash_after_the_plan_leaves_nothing() {
+        assert_eq!(
+            crash_at("fd5a:5052::3561", race_gate::Point::AfterPlan).await,
+            BEFORE
+        );
+    }
+
+    /// A crash after the commit, before memory is updated, leaves the whole
+    /// disconnect: the restart loads it from the store.
+    #[tokio::test]
+    async fn test_a_crash_after_the_commit_leaves_the_whole_disconnect() {
+        assert_eq!(
+            crash_at("fd5a:5052::3562", race_gate::Point::AfterCommit).await,
+            AFTER
+        );
+    }
+
+    /// A crash after the apply leaves the whole disconnect.
+    #[tokio::test]
+    async fn test_a_crash_after_the_apply_leaves_the_whole_disconnect() {
+        assert_eq!(
+            crash_at("fd5a:5052::3563", race_gate::Point::AfterApply).await,
+            AFTER
+        );
+    }
+
+    /// A commit whose reply is lost is found landed by its outcome record: it
+    /// is applied once, at one position, and memory matches the store.
+    #[tokio::test]
+    async fn test_a_lost_commit_reply_is_applied_once() {
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::3564").await;
+        db.set_key_fault("journal:", FaultMode::ApplyThenErrorOnce);
+        let outcome = spawn_disconnect(&asm, node).await.unwrap().unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert_eq!(held(&asm, node, id).await, AFTER);
+        drop(asm);
+        assert_eq!(held_after_restart(db, node, id).await, AFTER);
+    }
+
+    /// While the store refuses the commit the applier waits, changing nothing,
+    /// and commits once the store is back.
+    #[tokio::test]
+    async fn test_an_unreachable_store_holds_the_disconnect_until_it_is_back() {
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::3565").await;
+        db.set_key_fault("journal:", FaultMode::Reject);
+        let disconnect = spawn_disconnect(&asm, node);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!disconnect.is_finished(), "the applier waits for the store");
+        assert_eq!(held(&asm, node, id).await, BEFORE);
+
+        db.set_key_fault("journal:", FaultMode::None);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), disconnect)
+            .await
+            .expect("the disconnect commits once the store is back")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert_eq!(held(&asm, node, id).await, AFTER);
+    }
+
+    /// A retry with the same identity gets the first attempt's outcome, both
+    /// while the first is still queued (the applier remembers it) and after it
+    /// committed (its outcome record), and nothing is applied twice.
+    #[tokio::test]
+    async fn test_a_retry_with_the_same_identity_gets_the_first_outcome() {
+        let (asm, _db, node, id) = node_with_visa("fd5a:5052::3566").await;
+        let op = Operation::new(
+            OpKind::Disconnect(Disconnect {
+                addr: node,
+                session: None,
+                reason: DisconnectReason::Admin,
+                unless_link_up: false,
+            }),
+            Requester::Service("test"),
+        );
+        let submit = |op: Operation| {
+            let asm = asm.clone();
+            tokio::spawn(async move { asm.journal.submit(&asm, op).await })
+        };
+
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
+        let first = submit(op.clone());
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the first attempt must reach its plan");
+        race_gate::disarm(&node);
+        let queued_retry = submit(op.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        resume.notify_one();
+
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(
+            first,
+            Committed {
+                position: 1,
+                outcome: Outcome::Applied
+            }
+        );
+        assert_eq!(queued_retry.await.unwrap().unwrap(), first);
+        assert_eq!(submit(op).await.unwrap().unwrap(), first);
+        assert_eq!(held(&asm, node, id).await, AFTER);
+    }
+
+    /// A disconnect naming a session that has ended is superseded: it changes
+    /// nothing but its own record, and its summary says why.
+    #[tokio::test]
+    async fn test_a_disconnect_of_an_ended_session_is_superseded() {
+        let (asm, _db, node, id) = node_with_visa("fd5a:5052::3567").await;
+        let request = Disconnect {
+            addr: node,
+            session: Some("1-ended".into()),
+            reason: DisconnectReason::Admin,
+            unless_link_up: false,
+        };
+        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert_eq!(
+            held(&asm, node, id).await,
+            Held {
+                position: 1,
+                ..BEFORE
+            }
+        );
+        let page = asm.journal.page(PAGE_DEFAULT, None);
+        assert_eq!(page.operations[0].outcome, "superseded");
+        assert_eq!(
+            page.operations[0].reason.as_deref(),
+            Some("its session has ended")
+        );
+    }
+}

@@ -4,6 +4,7 @@ mod actor;
 mod db_fake;
 mod db_redis;
 mod denylist;
+mod journal;
 mod link;
 mod node;
 mod policy;
@@ -11,16 +12,21 @@ mod reauth;
 mod revocation;
 mod visa;
 
-pub use actor::{ActorReader, ActorRepo, Role, ServiceEntry};
+pub use actor::{ActorChange, ActorReader, ActorRepo, HeldActorWrites, Role, ServiceEntry};
 pub use db_redis::RedisDb;
 pub use denylist::BootstrapDenylist;
+pub use journal::{
+    JournalRepo, SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT, commit_ops as journal_commit_ops,
+};
 pub use link::LinkRepo;
 pub use node::{Node, NodeRepo};
 pub use policy::PolicyRepo;
 pub use reauth::{ReauthObligation, ReauthRepo};
 pub use revocation::{Obligation, ObligationKind, RevocationRepo};
 pub(crate) use visa::PURGE_MIN_INTERVAL;
-pub use visa::{CommitState, NodeVisaState, VisaMetadata, VisaRepo};
+pub use visa::{
+    CommitState, HeldVisaWrites, NodeVisaState, VisaMetadata, VisaRepo, VisaRevocation,
+};
 
 #[cfg(test)]
 pub use db_fake::{FakeDb, FaultMode};
@@ -169,6 +175,11 @@ pub enum DbOp {
     Expire {
         key: String,
         seconds: i64,
+    },
+    /// Remove `field` from the hash at `key` (HDEL).
+    HDel {
+        hash_key: String,
+        field: String,
     },
 }
 

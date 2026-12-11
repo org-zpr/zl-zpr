@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
 
 use crate::actor_mgr::ActorMgr;
-use crate::db::LinkRepo;
+use crate::db::{DbOp, LinkRepo};
 use crate::error::{ServiceError, TopologyError};
 use crate::link_state::{LinkStateTable, pair_key};
 use crate::logging::targets::TOPO;
@@ -50,13 +50,13 @@ use zpr::vsapi_types::{LinkState, LinkStateReport, ZBOLT_KEY_LEN, ZboltKey};
 /// session's state.
 ///
 /// Rules: never take a second guard while holding one: the lock is not re-entrant
-/// (pass the guard down instead, as `disconnect_locked` and `AuthenticateUndo::undo`
-/// take it). Under the guard await only local work (state store writes, actor
-/// updates): never the visa request queue, a trusted service, an event-queue send or
-/// a node RPC. Those can be slow, and can wait on a task that wants the guard (a visa
+/// (pass the guard down instead, as `AuthenticateUndo::undo` takes it). Under the
+/// guard await only local work (state store writes, actor updates): never the visa
+/// request queue, the control journal's applier (it takes the guard itself), a
+/// trusted service, an event-queue send or a node RPC. Those can be slow, and can wait on a task that wants the guard (a visa
 /// request refreshes actor attributes, whose commit takes it). So `authenticate` drops
-/// it before recording `ActorJoins`, `disconnect` before stopping the node's VSS
-/// worker, `register_vss` prepares its visas before taking it, and the policy pass
+/// it before recording `ActorJoins`, the departure check and `notify_disconnect`
+/// before queueing a disconnect, `register_vss` prepares its visas before taking it, and the policy pass
 /// drops it before sending `setTopology` (as does a re-proposal after a `down`
 /// report, `vsapi_worker::repropose_link_after_down`).
 ///
@@ -1234,18 +1234,42 @@ impl TopologyMgr {
     /// persisted edge may survive a DB failure, but `restore_from_state` validates
     /// every persisted edge against the surviving node set and current policy before
     /// recreating anything, so stale edges never resurrect a real link.
-    pub async fn remove_node(&self, _ops: &TopoOps<'_>, addr: &IpAddr) {
+    pub async fn remove_node(&self, ops: &TopoOps<'_>, addr: &IpAddr) {
         let peers = self.router.get_peers(addr);
         for peer in &peers {
             if let Err(e) = self.link_repo.remove_edge(addr, peer).await {
                 warn!(target: TOPO, "failed to remove persisted edge {} <-> {} on node removal: {}", addr, peer, e);
             }
         }
+        self.forget_node(ops, addr);
+    }
+
+    /// The store ops that remove the persisted edges of `addr`'s router links,
+    /// for a caller that removes the node in its own transaction and then
+    /// calls [Self::forget_node].
+    pub fn node_removal_ops(&self, _ops: &TopoOps<'_>, addr: &IpAddr) -> Vec<DbOp> {
+        self.router
+            .get_peers(addr)
+            .iter()
+            .map(|peer| LinkRepo::edge_removal_op(addr, peer))
+            .collect()
+    }
+
+    /// Take `addr` out of the router and the link-state table, once its
+    /// persisted edges are gone. Memory only.
+    pub fn forget_node(&self, _ops: &TopoOps<'_>, addr: &IpAddr) {
         // Under the table lock, so a concurrent report either lands before (and is
         // cleared here) or after (and finds the node gone; see record_link_states).
         let mut table = self.link_state.lock().unwrap();
         table.remove_node(addr);
         self.router.remove_node(addr)
+    }
+
+    /// Whether any router link of `node` is up (both ends report it up).
+    pub fn has_a_link_up(&self, node: &IpAddr) -> bool {
+        self.get_peers(node)
+            .iter()
+            .any(|peer| self.link_up(node, peer))
     }
 
     /// Find optimal route between the nodes.

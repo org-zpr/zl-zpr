@@ -46,12 +46,19 @@ impl LinkRepo {
         // TODO: replace with a dedicated `DbConnection::srem` helper when that API
         // is added, instead of going through `atomic_pipeline` for a single removal.
         self.db
-            .atomic_pipeline(&[DbOp::SRem {
-                set_key: KEY_TOPOLOGY_EDGES.to_string(),
-                member: Self::canonical(a, b),
-            }])
+            .atomic_pipeline(&[Self::edge_removal_op(a, b)])
             .await?;
         Ok(())
+    }
+
+    /// The op that removes the edge between `a` and `b`, for a caller that
+    /// commits it in its own transaction ([Self::remove_edge] commits it
+    /// alone).
+    pub fn edge_removal_op(a: &IpAddr, b: &IpAddr) -> DbOp {
+        DbOp::SRem {
+            set_key: KEY_TOPOLOGY_EDGES.to_string(),
+            member: Self::canonical(a, b),
+        }
     }
 
     /// List all persisted edges as endpoint pairs. Returns an error if any stored

@@ -24,6 +24,7 @@ use zpr::vsapi::v1::DisconnectReason;
 use crate::assembly::Assembly;
 use crate::config;
 use crate::db;
+use crate::journal::{self, Outcome, Requester};
 use crate::logging::targets::ACTOR;
 
 /// What one sweep pass did, for logging and tests.
@@ -74,7 +75,7 @@ pub(crate) struct DenylistSweepStats {
 /// whose `device.zpr.authority` is `zpr-bootstrap` and whose authenticated CN
 /// is denylisted is revoked immediately — no policy install, no
 /// `reauth_deadline` wait — through the zipline#123 revoke machinery. Nodes
-/// admitted under a denylisted CN are disconnected (`cc.disconnect(.., Admin)`),
+/// admitted under a denylisted CN are disconnected (`journal::disconnect(.., Admin)`),
 /// which also drops their docked adapters (operator answer Q2 on zipline#136);
 /// adapters go through the batched per-node `revokeAuthentication` and are
 /// removed only on a positive ack, so a VSS outage defers the removal to the
@@ -156,7 +157,7 @@ pub(crate) async fn sweep_denylisted_actors(asm: &Arc<Assembly>) -> DenylistSwee
         return stats;
     }
 
-    // Nodes first — `cc.disconnect` also drops their docked adapters
+    // Nodes first — a disconnect also drops their docked adapters
     // (operator answer Q2 on zipline#136), so those adapters never need
     // their own revoke.
     let mut disconnected_nodes: Vec<IpAddr> = Vec::new();
@@ -166,14 +167,23 @@ pub(crate) async fn sweep_denylisted_actors(asm: &Arc<Assembly>) -> DenylistSwee
             "denylist sweep: node {} was admitted under revoked bootstrap CN {}; disconnecting it (and its adapters)",
             entry.addr, entry.cn
         );
-        match asm
-            .cc
-            .disconnect(asm.clone(), entry.addr, DisconnectReason::Admin)
-            .await
+        match journal::disconnect(
+            &asm,
+            entry.addr,
+            DisconnectReason::Admin,
+            Requester::Service("denylist sweep"),
+        )
+        .await
         {
-            Ok(()) => {
+            Ok(Outcome::Applied) => {
                 disconnected_nodes.push(entry.addr);
                 stats.revoked.push((entry.addr, entry.cn.clone()));
+            }
+            // Gone since the snapshot: nothing left to revoke.
+            Ok(Outcome::Superseded(_)) => {}
+            Ok(Outcome::Rejected(e)) => {
+                warn!(target: ACTOR, "denylist sweep: failed to disconnect node {}: {e}; deferring", entry.addr);
+                stats.deferred += 1;
             }
             Err(e) => {
                 warn!(target: ACTOR, "denylist sweep: failed to disconnect node {}: {e}; deferring", entry.addr);
@@ -264,7 +274,7 @@ pub(crate) async fn sweep_denylisted_actors(asm: &Arc<Assembly>) -> DenylistSwee
 /// for every recorded `(V, T)`, an actor whose `zpr.vinst` is below `V` is
 /// re-asked to authenticate while `now <= T` and revoked once `now > T` —
 /// adapters through the batched per-node `revokeAuthentication` (removed only
-/// on a positive ack), nodes through `cc.disconnect(.., Admin)`, which also
+/// on a positive ack), nodes through `journal::disconnect_actor(.., Admin)`, which also
 /// drops their docked adapters. With several obligations the earliest unmet
 /// deadline applies (an actor is revoked as soon as ANY obligation it has not
 /// met is overdue), authenticating under the newest generation satisfies all
@@ -363,7 +373,7 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
     let pending_v = unmet.iter().map(|ob| ob.vinst).max();
 
     // Phase 1: revoke actors that missed an overdue deadline. Nodes first —
-    // `cc.disconnect` also drops their docked adapters, so those adapters
+    // a disconnect also drops their docked adapters, so those adapters
     // never need their own revoke.
     let mut disconnected_nodes: Vec<IpAddr> = Vec::new();
     if let Some(required_v) = overdue_v {
@@ -371,32 +381,47 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
             // Serialize against a concurrent re-auth: re-load and re-check the
             // stored vinst right before disconnecting, so a node that made the
             // deadline while this pass ran is kept.
-            match asm.actor_mgr.get_actor_by_zpr_addr(&entry.addr).await {
+            let actor = match asm.actor_mgr.get_actor_by_zpr_addr(&entry.addr).await {
                 Ok(Some(actor)) if actor_vinst(&actor) >= required_v => {
                     info!(target: ACTOR, "reauth sweep: node {} re-authenticated while the sweep ran; keeping it", entry.addr);
                     continue;
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(actor)) => actor,
                 Ok(None) => continue, // Already gone.
                 Err(e) => {
                     warn!(target: ACTOR, "reauth sweep: failed to re-load node {}: {e}; deferring", entry.addr);
                     stats.deferred += 1;
                     continue;
                 }
-            }
+            };
             info!(
                 target: ACTOR,
                 "reauth sweep: node {} did not re-authenticate under vinst {} by the deadline; disconnecting it (and its adapters)",
                 entry.addr, required_v
             );
-            match asm
-                .cc
-                .disconnect(asm.clone(), entry.addr, DisconnectReason::Admin)
-                .await
+            // The disconnect ends the session just re-checked: if the node
+            // rejoins into a new session before the applier reaches it, the
+            // disconnect is superseded and the new session kept. A re-auth
+            // within the same session in that window is not seen; the vinst
+            // check moves into the plan when re-auth moves onto the journal.
+            match journal::disconnect_actor(
+                &asm,
+                &actor,
+                DisconnectReason::Admin,
+                Requester::Service("reauth sweep"),
+            )
+            .await
             {
-                Ok(()) => {
+                Ok(Outcome::Applied) => {
                     disconnected_nodes.push(entry.addr);
                     stats.revoked += 1;
+                }
+                Ok(Outcome::Superseded(why)) => {
+                    info!(target: ACTOR, "reauth sweep: node {} kept: {why}", entry.addr);
+                }
+                Ok(Outcome::Rejected(e)) => {
+                    warn!(target: ACTOR, "reauth sweep: failed to disconnect node {}: {e}; deferring", entry.addr);
+                    stats.deferred += 1;
                 }
                 Err(e) => {
                     warn!(target: ACTOR, "reauth sweep: failed to disconnect node {}: {e}; deferring", entry.addr);
@@ -1274,7 +1299,7 @@ mod tests {
 
     /// A node that re-authenticated is kept; a node that did not is
     /// disconnected past the deadline — and its docked adapters go with it
-    /// (cc.disconnect cascade), with no separate adapter revoke needed.
+    /// (the disconnect cascade), with no separate adapter revoke needed.
     #[tokio::test]
     async fn test_reauth_stale_node_disconnected_with_its_adapters() {
         let asm = Arc::new(new_assembly_for_tests(None).await);

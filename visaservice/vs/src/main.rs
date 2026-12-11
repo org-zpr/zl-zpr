@@ -33,6 +33,7 @@ mod deny_log;
 mod error;
 mod event_mgr;
 mod http_util;
+mod journal;
 mod lan_candidates;
 mod link_state;
 mod listeners;
@@ -428,9 +429,20 @@ async fn main() -> std::process::ExitCode {
             admin_api_keys.get_path().display());
     }
 
+    // The in-progress mark, set by the journal's applier and by the revocation
+    // ledger's passes, and checked by the visa path.
+    let mark = Arc::new(journal::mark::InvalidationMark::default());
+    let journal = match journal::Journal::load(db_handle.clone(), mark.clone()).await {
+        Ok(journal) => journal,
+        Err(e) => {
+            error!(target: MAIN, "failed to load the control journal: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let revocations = Arc::new(RevocationLedger::new(
         db_handle.clone(),
         actor_repo.reader(),
+        mark,
     ));
     let asm = Arc::new(Assembly {
         config: cfg.clone(),
@@ -452,6 +464,7 @@ async fn main() -> std::process::ExitCode {
         observed_substrate: Default::default(),
         lan_candidates: Default::default(),
         revocations,
+        journal,
     });
     // Policy installs commit under the topology operation lock (TopoOps invariant),
     // and record their revocation obligation first (zl-zipline#289).

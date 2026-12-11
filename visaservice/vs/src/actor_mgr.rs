@@ -281,21 +281,38 @@ impl ActorMgr {
     /// Also updates our internal connection table.
     pub async fn remove_node(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
         self.node_db.remove_node(node_addr).await?;
-
-        // Remove any connections that point to this node.  Could be slow to iterate if
-        // this is large, so this is run in spawn_blocking to avoid blocking the async runtime.
-        tokio::task::spawn_blocking({
-            let connection_table_ptr = self.connection_table.clone();
-            let node_addr = *node_addr;
-            move || {
-                connection_table_ptr.retain(|_, v| v != &node_addr);
-            }
-        })
-        .await
-        .unwrap();
-
-        self.counters.remove_node_info(node_addr);
+        self.forget_node(node_addr);
         Ok(())
+    }
+
+    /// Forget the in-memory state of the node at `node_addr` once its node
+    /// record is gone: the connection table's entries of the adapters docked at
+    /// it, and its counters.
+    pub fn forget_node(&self, node_addr: &IpAddr) {
+        self.connection_table.retain(|_, v| v != node_addr);
+        self.counters.remove_node_info(node_addr);
+    }
+
+    /// The adapters docked at the node at `node_addr`, from the connection
+    /// table (loaded from the nodes' connected-adapter sets at startup).
+    pub fn adapters_docked_at(&self, node_addr: &IpAddr) -> Vec<IpAddr> {
+        self.connection_table
+            .iter()
+            .filter(|entry| entry.value() == node_addr)
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
+    /// Forget that the adapter at `adapter_addr` is docked anywhere, once the
+    /// op from [db::NodeRepo::undock_op] has landed.
+    pub fn forget_docking(&self, adapter_addr: &IpAddr) {
+        self.connection_table.remove(adapter_addr);
+    }
+
+    /// Hold off every other actor write, for a transaction the caller commits
+    /// itself ([db::HeldActorWrites]): the journal's applier.
+    pub async fn hold_actor_writes(&self) -> db::HeldActorWrites {
+        self.actor_db.hold().await
     }
 
     /// Update the last-seen time for given node.

@@ -162,11 +162,37 @@ Common Types
 |                 |   MILLISECONDS. deny_code is one of NoReason, NoMatch,   |
 |                 |   Denied, SourceNotFound, DestNotFound, SourceAuthError, |
 |                 |   DestAuthError, QuotaExceeded, NoRoute.                 |
+|                 |                                                          |
+| JournalPage     | { "position": number, "queued": number,                  |
+|                 |   "operations": JournalEntry[] }                         |
+|                 |   position is the log position of the last committed     |
+|                 |   operation; queued is how many operations wait in the   |
+|                 |   queue; operations are newest first.                    |
+|                 |                                                          |
+| JournalEntry    | { "position": number, "time": number, "kind": string,    |
+|                 |   "id": string, "requested_by": string,                  |
+|                 |   "actors": string[], "epoch": number | null,            |
+|                 |   "cause": string | null, "outcome": string,             |
+|                 |   "reason": string | null,                               |
+|                 |   "invalidated": JournalInvalid | null }                 |
+|                 |   time is Unix seconds. kind is the operation kind, for  |
+|                 |   example "disconnect". requested_by is "node <addr>"    |
+|                 |   or "service <name>". actors are ZPR addresses. For a   |
+|                 |   disconnect, epoch is the generation of the session it  |
+|                 |   ends and cause its disconnect reason. outcome is one   |
+|                 |   of applied, rejected, superseded; reason says why for  |
+|                 |   the last two.                                          |
+|                 |                                                          |
+| JournalInvalid  | { "scope": string, "actors": string[],                   |
+|                 |   "visas": number }                                      |
+|                 |   scope is "actors" (the visas of the listed actors) or  |
+|                 |   "all"; visas is how many it revoked.                   |
 +-----------------+----------------------------------------------------------+
 
   Type name notes:
     - ServiceDesc corresponds to ServiceDescriptor.
     - AuthRevokeDesc corresponds to AuthRevokeDescriptor.
+    - JournalInvalid corresponds to JournalInvalidated.
 
 
 Endpoints
@@ -480,6 +506,29 @@ GET /admin/stats
     Always includes "uptime" (seconds since service start). Remaining
     entries are the service counters, keyed by counter name. All values
     are stringified.
+
+GET /admin/journal
+------------------
+  Summary
+    Returns the control journal's operations, newest first: what the visa
+    service's applier committed, with who asked, the outcome and the visas
+    each revoked.
+  Query
+    limit: number (optional; default 50, at most 1000)
+    before: number (optional; only operations at a log position below it)
+  Request
+    (none)
+  Response
+    200: JournalPage
+    400: malformed query value (non-numeric or negative limit/before)
+    403: permission denied (read permission required)
+  Notes
+    The last 1000 operations are kept. To page back, pass the position of
+    the last entry of a page as the next page's before.
+    A summary holds a fixed list of fields per operation kind, never a
+    token, key, challenge response or attribute value.
+    A queue that grows while position stays put is an applier held up, for
+    example by an unreachable store.
 
 GET /admin/policies
 -------------------

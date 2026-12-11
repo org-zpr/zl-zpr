@@ -56,6 +56,10 @@ pub struct Assembly {
     /// Durable visa-revocation obligations and the barrier that orders their writers
     /// against the reconciler (zl-zipline#289). See [crate::revocation].
     pub revocations: Arc<RevocationLedger>,
+    /// The control journal: the queue and the applier that carry out control
+    /// operations, and the in-progress mark the visa path checks. See
+    /// [crate::journal].
+    pub journal: crate::journal::Journal,
 }
 
 impl Assembly {
@@ -214,6 +218,10 @@ pub mod tests {
         let ts_mgr = Arc::new(TrustedServicesMgr::new());
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
+        let mark = Arc::new(crate::journal::mark::InvalidationMark::default());
+        let journal = crate::journal::Journal::load(db_handle.clone(), mark.clone())
+            .await
+            .expect("the journal loads");
         let policy_actor_reader = actor_repo.reader();
         let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
@@ -270,7 +278,9 @@ pub mod tests {
             revocations: Arc::new(RevocationLedger::new(
                 db_handle_for_tests.clone(),
                 ledger_actor_reader,
+                mark,
             )),
+            journal,
         };
         asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
         asm.policy_mgr.bind_revocations(asm.revocations.clone());

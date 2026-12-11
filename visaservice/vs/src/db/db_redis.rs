@@ -301,6 +301,9 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
             DbOp::Expire { key, seconds } => {
                 piper.expire(key, *seconds);
             }
+            DbOp::HDel { hash_key, field } => {
+                piper.hdel(hash_key, field);
+            }
         }
     }
     piper

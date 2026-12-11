@@ -331,6 +331,15 @@ impl VisaRepo {
         Ok(())
     }
 
+    /// Hold off every other visa write, for a transaction the caller commits
+    /// itself ([HeldVisaWrites]). Waits for a write in flight to finish.
+    pub async fn hold(&self) -> HeldVisaWrites<'_> {
+        HeldVisaWrites {
+            inner: &self.inner,
+            _backing: self.inner.backing.lock().await,
+        }
+    }
+
     /// Store a new visa, setting its state w.r.t. the requesting node to `nstate`,
     /// any other path nodes to `PendingInstall`, and its commit state to `commit`.
     ///
@@ -667,6 +676,7 @@ impl VisaRepo {
 
     /// All live visa IDs referencing this node, in any per-node state.
     /// O(matched visas), not O(all visas).
+    #[cfg(test)]
     pub fn get_all_visa_ids_for_node(&self, node_addr: &IpAddr) -> Result<Vec<u64>, StoreError> {
         let store = self.inner.store.read().unwrap();
         let ids = store
@@ -762,6 +772,130 @@ impl VisaRepo {
             remove_entry(&mut store, id);
         }
         Ok(())
+    }
+}
+
+/// Every visa write held off while another component commits a visa change
+/// in its own transaction: the journal's applier, whose operations revoke
+/// visas together with other state (`docs/VS_CONTROL_JOURNAL.md`). It holds
+/// `backing` from the plan ([Self::plan_revocation]) through the apply
+/// ([Self::apply]), as every visa write does (INVARIANT A).
+pub struct HeldVisaWrites<'repo> {
+    inner: &'repo VisaRepoInner,
+    _backing: tokio::sync::MutexGuard<'repo, ()>,
+}
+
+/// What a revocation makes of one visa: its new per-node states, its record
+/// as JSON and its TTL in seconds, or `None` to delete it.
+type VisaRewrite = Option<(HashMap<IpAddr, NodeState>, String, u64)>;
+
+/// A revocation planned under [HeldVisaWrites]: each visa it rewrites, with
+/// its new per-node states (`None` deletes the visa), for its holder to commit
+/// and then apply.
+pub struct VisaRevocation {
+    /// Each visa it changes, with what it becomes.
+    rewrites: Vec<(u64, VisaRewrite)>,
+    /// The node whose copies are dropped, if any.
+    departed: Option<IpAddr>,
+}
+
+impl VisaRevocation {
+    /// How many visas it revokes.
+    pub fn count(&self) -> u64 {
+        self.rewrites.len() as u64
+    }
+}
+
+impl HeldVisaWrites<'_> {
+    /// Plan the revocation of every live visa whose source or destination is
+    /// one of `actors`, and of every live visa the node `departed` holds a copy
+    /// of. Every copy of such a visa goes `PendingRevoke`, so VSS housekeeping
+    /// revokes it from the nodes still holding it, except `departed`'s own
+    /// copy, which is dropped: that node is gone and can never acknowledge a
+    /// revoke. A visa left with no copy is deleted. Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn plan_revocation(
+        &self,
+        actors: &[IpAddr],
+        departed: Option<IpAddr>,
+    ) -> Result<VisaRevocation, StoreError> {
+        let store = self.inner.store.read().unwrap();
+        let mut ids: Vec<u64> = actors
+            .iter()
+            .chain(departed.iter())
+            .flat_map(|addr| {
+                let by_actor = store.by_actor.get(addr).into_iter().flatten();
+                let by_node = store.by_node.get(addr).into_iter().flatten();
+                by_actor.chain(by_node.filter(|_| Some(*addr) == departed))
+            })
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rewrites = Vec::new();
+        for id in ids {
+            let Some(entry) = live_entry(&store, id) else {
+                continue;
+            };
+            let mut states = entry.node_states.clone();
+            if let Some(node) = departed {
+                states.remove(&node);
+            }
+            if states.is_empty() {
+                rewrites.push((id, None));
+                continue;
+            }
+            for state in states.values_mut() {
+                state.state = NodeVisaState::PendingRevoke;
+            }
+            let record = build_record(&entry.visa, &entry.metadata, &states, entry.commit)?;
+            let json = serde_json::to_string(&record)?;
+            rewrites.push((id, Some((states, json, remaining_secs(entry.deadline)))));
+        }
+        Ok(VisaRevocation { rewrites, departed })
+    }
+
+    /// The store ops that commit `revocation`.
+    pub fn ops(&self, revocation: &VisaRevocation) -> Vec<DbOp> {
+        let mut ops = Vec::new();
+        for (id, rewrite) in &revocation.rewrites {
+            let key = visa_key_for_visa(*id);
+            match rewrite {
+                None => ops.push(DbOp::Del(key)),
+                Some((_, json, ttl)) => {
+                    ops.push(DbOp::SetBin {
+                        key: key.clone(),
+                        value: json.clone().into_bytes(),
+                    });
+                    ops.push(DbOp::Expire {
+                        key,
+                        seconds: *ttl as i64,
+                    });
+                }
+            }
+        }
+        ops
+    }
+
+    /// Apply `revocation` to the image, once the transaction holding its ops
+    /// has landed. A visa a concurrent purge dropped meanwhile is skipped.
+    pub fn apply(&self, revocation: VisaRevocation) {
+        let mut store = self.inner.store.write().unwrap();
+        for (id, rewrite) in revocation.rewrites {
+            match rewrite {
+                None => remove_entry(&mut store, id),
+                Some((states, _, _)) => {
+                    if let Some(entry) = store.visas.get_mut(&id) {
+                        entry.node_states = states;
+                    }
+                    if let Some(node) = revocation.departed {
+                        unindex_node(&mut store, &node, id);
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -23,8 +23,8 @@ use zpr::write_to::WriteTo;
 use crate::assembly::Assembly;
 use crate::config;
 use crate::connection_control::{
-    CommitRecheck, ConnectionControl, Expect, actor_prepared_vinst, attributes_dropped,
-    policy_moved_error, recheck_before_commit,
+    CommitRecheck, Expect, actor_prepared_vinst, attributes_dropped, policy_moved_error,
+    recheck_before_commit,
 };
 use crate::counters::CounterType;
 use crate::db::Obligation;
@@ -377,7 +377,7 @@ impl VSHandleImpl {
 
     /// Capability-liveness gate (zipline#123, K2): a `VSHandleImpl` holds a
     /// snapshot of the node actor, and capnp keeps the capability alive for as
-    /// long as the client holds it — so a node dropped by `cc.disconnect`
+    /// long as the client holds it — so a node dropped by a disconnect
     /// could keep using its old handle indefinitely. Every handler consults
     /// this first: the stored actor must still exist at the handle's address,
     /// still be a node, and — because an address can be reused or reconnected
@@ -853,7 +853,7 @@ async fn repropose_link_after_down(asm: Arc<Assembly>, a: IpAddr, b: IpAddr, del
 /// while the visa service is down is restored at startup and stays. Add a startup sweep
 /// if that ever matters.
 async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: IpAddr) {
-    if crate::visa_bootstrap::is_relay(asm, &node) || has_a_link_up(asm, &node) {
+    if crate::visa_bootstrap::is_relay(asm, &node) || asm.topo_mgr.has_a_link_up(&node) {
         return;
     }
     let actor = match asm.actor_mgr.get_actor_by_zpr_addr(&node).await {
@@ -880,14 +880,6 @@ async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: 
     ));
 }
 
-/// Whether any router link of `node` is up (both ends report it up).
-fn has_a_link_up(asm: &Assembly, node: &IpAddr) -> bool {
-    asm.topo_mgr
-        .get_peers(node)
-        .iter()
-        .any(|peer| asm.topo_mgr.link_up(node, peer))
-}
-
 /// The delayed half of [schedule_departure_check]: after `grace`, remove `node` if its
 /// check (`token`) is still pending, it is still the same VS-API session (`session`),
 /// and none of its router links is up.
@@ -899,10 +891,11 @@ fn has_a_link_up(asm: &Assembly, node: &IpAddr) -> bool {
 /// is up again: a link is up only while both ends report it up, and a departed Zode's
 /// surviving peer reports it `down`.
 ///
-/// Both checks and the removal run under one topology guard, so they are atomic against a
-/// rejoin, `notify_disconnect` and a policy pass. The removal is the disconnect teardown
-/// (actor, services, router node, visas, managed address); the node's VSS worker is
-/// stopped after the guard is released, as [ConnectionControl::disconnect] does.
+/// The token check runs under the topology guard. The session and link checks are the
+/// disconnect's own: it names the session and asks to keep a node with a link up, and the
+/// applier judges both under the same locks as the removal, so they are atomic against a
+/// rejoin, `notify_disconnect` and a policy pass. The guard is released before the
+/// disconnect is queued: the applier takes it itself.
 async fn remove_if_departed(
     asm: Arc<Assembly>,
     node: IpAddr,
@@ -916,26 +909,25 @@ async fn remove_if_departed(
         debug!(target: API, "Zode {node}: a link came up meanwhile, or a newer check is pending");
         return;
     }
-    if crate::core_visas::require_current_session(&asm, &node, session.as_deref())
-        .await
-        .is_err()
-    {
-        debug!(target: API, "Zode {node}: rejoined or disconnected within the grace: kept");
-        return;
-    }
-    if has_a_link_up(&asm, &node) {
-        debug!(target: API, "Zode {node}: a link is up again: kept");
-        return;
-    }
-    info!(target: API, "Zode {node}: every link down for {grace:?}; removing it (zl-zipline#284)");
-    let (vss, result) = asm
-        .cc
-        .disconnect_locked(&ops, &asm, node, vsapi::DisconnectReason::Timeout)
-        .await;
     drop(ops);
-    ConnectionControl::stop_vss_worker(vss, &node);
-    if let Err(e) = result {
-        warn!(target: API, "Zode {node}: removal after its departure failed: {e}");
+    let request = crate::journal::Disconnect {
+        addr: node,
+        session,
+        reason: vsapi::DisconnectReason::Timeout,
+        unless_link_up: true,
+    };
+    match crate::journal::disconnect_session(
+        &asm,
+        request,
+        crate::journal::Requester::Service("departure check"),
+    )
+    .await
+    {
+        Ok(crate::journal::Outcome::Applied) => {
+            info!(target: API, "Zode {node}: every link down for {grace:?}; removed it (zl-zipline#284)");
+        }
+        Ok(outcome) => debug!(target: API, "Zode {node}: kept: {outcome:?}"),
+        Err(e) => warn!(target: API, "Zode {node}: removal after its departure failed: {e}"),
     }
 }
 
@@ -2288,9 +2280,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "notify_disconnect from {:?}", self.node.get_cn());
         // Liveness gate BEFORE parsing or acting on the notice (PR #41 review,
-        // Codex P1): a node dropped by `cc.disconnect` retains its capnp
+        // Codex P1): a node dropped by a disconnect retains its capnp
         // capability, and without this gate that dead handle could still
-        // drive `cc.disconnect` for any address and remove live actor state.
+        // drive a disconnect for any address and remove live actor state.
         if !self.node_is_live().await {
             warn!(target: API, "notify_disconnect from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = resp.get().init_res();
@@ -2330,15 +2322,16 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // Scope the disconnect to the calling node (zipline#182): a live node
         // may disconnect only itself, an adapter docked to it, or an AAA actor
         // whose registered docking node is the caller. Without this check any
-        // live node could name any actor or node and `cc.disconnect` would
+        // live node could name any actor or node and a disconnect would
         // tear it down — one subverted node could deny the whole ZPRnet,
         // breaking the SECURITY_MODEL.md Case 2 containment. An unknown target
         // has no docking entry and so falls out here as a refusal, which is
         // the safe default. Mirrors the session bindings `reauthorize` has.
         //
         // Topology operation lock (see TopoOps): the caller's liveness is rechecked
-        // and the scope decided under it, and the teardown runs under it, so a handle
-        // whose node reconnected meanwhile cannot tear down the new session's state.
+        // and the scope decided under it, and the target's session read under it. The
+        // disconnect names that session, so a handle whose node reconnected meanwhile
+        // cannot tear down the new session's state.
         let ops = self.asm.topo_mgr.ops().await;
         if !self.node_is_live().await {
             warn!(target: API, "notify_disconnect from superseded handle {:?}: refused", self.node.get_cn());
@@ -2384,18 +2377,35 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             self.node.get_cn(), zpr_addr, reason
         );
 
-        // The disconnect call updates our state database. The VSS worker of a
-        // disconnected node is stopped after the guard is released.
-        let (vss, result) = self
+        // The disconnect ends the target's session as it is now, decided in scope under
+        // the guard. The guard is released before the disconnect is queued: the applier
+        // takes it itself. A target that rejoins meanwhile is in a new session, which
+        // the disconnect leaves alone.
+        let session = self
             .asm
-            .cc
-            .disconnect_locked(&ops, &self.asm, zpr_addr, reason)
-            .await;
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&zpr_addr)
+            .ok()
+            .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
         drop(ops);
-        crate::connection_control::ConnectionControl::stop_vss_worker(vss, &zpr_addr);
-        match result {
-            Ok(()) => (),
-            Err(e) => {
+        let request = crate::journal::Disconnect {
+            addr: zpr_addr,
+            session,
+            reason,
+            unless_link_up: false,
+        };
+        let by = crate::journal::Requester::Node(caller_addr.copied().unwrap_or(zpr_addr));
+        let result = crate::journal::disconnect_session(&self.asm, request, by)
+            .await
+            .map_err(|e| e.to_string());
+        let applied = match result {
+            Ok(crate::journal::Outcome::Applied) => true,
+            Ok(crate::journal::Outcome::Superseded(why)) => {
+                debug!(target: API, "disconnect of {zpr_addr}: nothing to do: {why}");
+                false
+            }
+            Ok(crate::journal::Outcome::Rejected(e)) | Err(e) => {
                 warn!(target: API, "error processing disconnect of {}: {}", zpr_addr, e);
                 let res_builder = resp.get().init_res();
                 let mut err_builder = res_builder.init_error();
@@ -2406,10 +2416,12 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 );
                 return Ok(());
             }
-        }
-        let evt = VsEvent::ActorLeaves(zpr_addr, reason);
-        if let Err(e) = self.asm.event_mgr.record_event(evt).await {
-            warn!(target: API, "failed to record actor leaves event for {}: {}", zpr_addr, e);
+        };
+        if applied {
+            let evt = VsEvent::ActorLeaves(zpr_addr, reason);
+            if let Err(e) = self.asm.event_mgr.record_event(evt).await {
+                warn!(target: API, "failed to record actor leaves event for {}: {}", zpr_addr, e);
+            }
         }
         let mut res_builder = resp.get().init_res();
         res_builder.set_ok(());
@@ -3937,10 +3949,14 @@ mod tests {
             let src: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
 
             // The adapter leaves node A alone, then docks at node B.
-            asm.cc
-                .disconnect(asm.clone(), src, DisconnectReason::Admin)
-                .await
-                .unwrap();
+            crate::journal::disconnect(
+                &asm,
+                src,
+                DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
             asm.actor_mgr
                 .add_adapter_via_node(
                     &make_adapter_actor_defexp("fd5a:5052:4000::a", "src"),
@@ -4082,7 +4098,7 @@ mod tests {
             );
         }
 
-        /// A node dropped by `cc.disconnect` is refused on its next VS-API
+        /// A node dropped by a disconnect is refused on its next VS-API
         /// call (K2): the handle's liveness gate goes false, so every
         /// `VSHandleImpl` method answers `authRequired` instead of serving
         /// the stale capability.
@@ -4104,10 +4120,14 @@ mod tests {
                 "a connected node's handle must be live"
             );
 
-            asm.cc
-                .disconnect(asm.clone(), node_addr, DisconnectReason::Admin)
-                .await
-                .unwrap();
+            crate::journal::disconnect(
+                &asm,
+                node_addr,
+                DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
 
             assert!(
                 !handle.node_is_live().await,
@@ -4117,7 +4137,7 @@ mod tests {
 
         /// PR #41 review (Codex P1, zipline#123): `notify_disconnect` must apply
         /// the same liveness gate as every other `VSHandleImpl` handler. A node
-        /// dropped by `cc.disconnect` retains its capnp capability; without the
+        /// dropped by a disconnect retains its capnp capability; without the
         /// gate that dead handle can still submit a disconnect notice for any
         /// address and remove live actor state.
         #[tokio::test]
@@ -4156,10 +4176,14 @@ mod tests {
                         capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node));
 
                     // Drop the first node; its retained capability must go dead.
-                    asm.cc
-                        .disconnect(asm.clone(), node_addr, DisconnectReason::Admin)
-                        .await
-                        .unwrap();
+                    crate::journal::disconnect(
+                        &asm,
+                        node_addr,
+                        DisconnectReason::Admin,
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
 
                     let mut req = handle.notify_disconnect_request();
                     {
@@ -4213,10 +4237,14 @@ mod tests {
             assert!(handle_a.node_is_live().await, "precondition: A is live");
 
             // A is revoked; its address goes back to the pool.
-            asm.cc
-                .disconnect(asm.clone(), node_addr, DisconnectReason::Admin)
-                .await
-                .unwrap();
+            crate::journal::disconnect(
+                &asm,
+                node_addr,
+                DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
             assert!(!handle_a.node_is_live().await);
 
             // A different node authenticates at the reused address (fresh
@@ -5071,14 +5099,14 @@ mod tests {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, handle) = build().await;
-                    asm.cc
-                        .disconnect(
-                            asm.clone(),
-                            NODE_A.parse().unwrap(),
-                            DisconnectReason::Admin,
-                        )
-                        .await
-                        .unwrap();
+                    crate::journal::disconnect(
+                        &asm,
+                        NODE_A.parse().unwrap(),
+                        DisconnectReason::Admin,
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         send_report(&handle, &[]).await,
                         Err(vsapi::ErrorCode::AuthRequired)
@@ -6222,7 +6250,7 @@ mod tests {
         /// back.
         async fn reauthenticate_zode(
             asm: &Arc<Assembly>,
-            cc: &ConnectionControl,
+            cc: &crate::connection_control::ConnectionControl,
             privkey: &openssl::pkey::PKey<openssl::pkey::Private>,
             cn: &str,
             addr: IpAddr,
@@ -7024,10 +7052,14 @@ mod tests {
                 .run_until(async {
                     let asm = Arc::new(new_assembly_for_tests(None).await);
                     let handle = live_node(&asm).await;
-                    asm.cc
-                        .disconnect(asm.clone(), NODE.parse().unwrap(), DisconnectReason::Admin)
-                        .await
-                        .unwrap();
+                    crate::journal::disconnect(
+                        &asm,
+                        NODE.parse().unwrap(),
+                        DisconnectReason::Admin,
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         get_nonce(&handle).await,
                         Err(vsapi::ErrorCode::AuthRequired)
