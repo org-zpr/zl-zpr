@@ -173,7 +173,8 @@ struct Allow {
 /// - each node has a bootstrap key, and a node join policy that pins its CN and
 ///   address and gives it its VSS service plus its own services; the visa service
 ///   may reach every node's VSS;
-/// - the peerings between nodes, each end dialable at its own address;
+/// - the peerings between nodes, each end dialable at its own address, and the
+///   nodes that may carry traffic between others;
 /// - ALLOW policies for the nodes' services, and the declared trusted services.
 ///
 /// A test edits a clone and installs it ([Harness::install]) to change policy.
@@ -181,6 +182,7 @@ struct Allow {
 pub(crate) struct Net {
     nodes: Vec<TestNode>,
     links: Vec<(IpAddr, IpAddr, String)>,
+    transit: Vec<IpAddr>,
     allows: Vec<Allow>,
     trusted: Vec<(String, String, TrustedService)>,
 }
@@ -236,6 +238,12 @@ impl Net {
         let (a, b) = (self.n(a).addr, self.n(b).addr);
         self.links
             .retain(|(x, y, _)| !((*x == a && *y == b) || (*x == b && *y == a)));
+        self
+    }
+
+    /// Let node `cn` carry traffic between other nodes (`Policy.transitNodes`).
+    pub(crate) fn transit(mut self, cn: &str) -> Self {
+        self.transit.push(self.n(cn).addr);
         self
     }
 
@@ -340,6 +348,15 @@ impl Net {
                 let mut topo = policy.reborrow().init_topology(self.links.len() as u32);
                 for (i, (a, b, id)) in self.links.iter().enumerate() {
                     peering(*a, *b, id).write_to(&mut topo.reborrow().get(i as u32));
+                }
+            }
+
+            if !self.transit.is_empty() {
+                let mut transit = policy
+                    .reborrow()
+                    .init_transit_nodes(self.transit.len() as u32);
+                for (i, addr) in self.transit.iter().enumerate() {
+                    transit.set(i as u32, addr.to_string());
                 }
             }
 
@@ -534,22 +551,41 @@ impl Harness {
     /// Start a visa service for `net`, with each `(id, json)` of `files` written as
     /// the attribute file of `file` trusted service `id` first.
     pub(crate) async fn start_with_files(net: &Net, files: &[(&str, &str)]) -> Self {
+        Self::launch(net, files, None).await
+    }
+
+    /// Start a visa service for `net` whose `reauth_deadline` (how long an actor has
+    /// to re-authenticate after a policy install) is `secs`.
+    pub(crate) async fn start_with_reauth_deadline(net: &Net, secs: u64) -> Self {
+        Self::launch(net, &[], Some(secs)).await
+    }
+
+    /// Start a visa service for `net`: write `files` as in [Harness::start_with_files],
+    /// and set `reauth_deadline` if given (else the configured default).
+    async fn launch(net: &Net, files: &[(&str, &str)], reauth_deadline: Option<u64>) -> Self {
         let ts_dir = tempfile::tempdir().expect("temp dir");
         for (id, json) in files {
             std::fs::write(ts_dir.path().join(format!("{id}.json")), json).unwrap();
         }
         let db = Arc::new(FakeDb::new());
         let (vreq_tx, vreq_rx) = mpsc::channel(config::VISA_REQUEST_QUEUE_DEPTH);
-        let (asm, event_rx) = crate::assembly::tests::new_assembly_with_policy(
+        let (mut asm, event_rx) = crate::assembly::tests::new_assembly_with_policy(
             db.clone(),
             vreq_tx,
             net.policy(),
             ts_dir.path(),
         )
         .await;
+        if reauth_deadline.is_some() {
+            asm.config.core.reauth_deadline = reauth_deadline;
+        }
         let asm = Arc::new(asm);
 
-        // The order `main` starts them in.
+        // The order `main` starts them in. The store is empty, so of the startup
+        // state restore only the router's is left: it takes the policy's transit set.
+        crate::restore_topology(&asm, &[])
+            .await
+            .expect("the router starts from the policy");
         let mut tasks = vec![tokio::task::spawn_local(crate::event_mgr::launch(
             asm.clone(),
             event_rx,

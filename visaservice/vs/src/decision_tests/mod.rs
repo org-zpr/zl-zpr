@@ -9,4 +9,29 @@
 //! test covers which entry, and the entries the rewrite changes on purpose, are in
 //! the "Decision-test inventory" of `docs/plans/2026-12-11-vs-control-journal.md`.
 
+mod entries_01_10;
 mod smoke;
+
+use crate::test_harness::Net;
+
+/// A relay and a Zode linked to it. The relay carries traffic between Zodes a
+/// test adds.
+fn two_nodes() -> Net {
+    Net::new()
+        .node("relay", "fd5a:5052:3000::1")
+        .node("zode", "fd5a:5052:3000::7")
+        .link("relay", "zode")
+        .transit("relay")
+}
+
+/// A relay and two Zodes, `a` and `b`, each linked to the relay only; traffic
+/// between them crosses the relay.
+fn three_nodes() -> Net {
+    Net::new()
+        .node("relay", "fd5a:5052:3000::1")
+        .node("a", "fd5a:5052:3000::a")
+        .node("b", "fd5a:5052:3000::b")
+        .link("relay", "a")
+        .link("relay", "b")
+        .transit("relay")
+}

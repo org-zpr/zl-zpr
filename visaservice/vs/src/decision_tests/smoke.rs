@@ -5,16 +5,9 @@ use std::net::IpAddr;
 
 use zpr::vsapi_types::{LinkState, VisaOp};
 
+use super::two_nodes;
 use crate::db::DbConnection;
-use crate::test_harness::{Harness, Net, NodeMsg, local};
-
-/// A relay and a Zode linked to it.
-fn two_nodes() -> Net {
-    Net::new()
-        .node("relay", "fd5a:5052:3000::1")
-        .node("zode", "fd5a:5052:3000::7")
-        .link("relay", "zode")
-}
+use crate::test_harness::{Harness, NodeMsg, local};
 
 /// VS-API: a node authenticates with its bootstrap key, reports its links and
 /// registers its VSS, and its session answers `ping`. The first node is the relay,
