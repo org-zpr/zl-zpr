@@ -215,6 +215,16 @@ impl VssMgr {
         self.workers.insert(node_addr, VssHandle { cmd_tx });
     }
 
+    /// Ask every VSS worker to stop, without waiting. A worker holds the
+    /// [Assembly], so the decision-test harness stops them when it is dropped;
+    /// once they exit, the assembly and with it this manager's runtime thread go.
+    #[cfg(test)]
+    pub fn stop_all_for_test(&self) {
+        for handle in self.workers.iter() {
+            let _ = handle.cmd_tx.try_send(VssCmd::Stop());
+        }
+    }
+
     /// Run the worker-exit housekeeping ([VssMgr::clear_handle]) without a real
     /// worker, so tests can model a VSS worker that has exited.
     #[cfg(test)]

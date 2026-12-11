@@ -204,8 +204,9 @@ async fn e04_install_asks_every_node_and_enforces_the_deadline() {
     .await;
 }
 
-/// Entry 4: the login nonce is minted by the visa service and single-use. A login
-/// spends it, and a second login with the same nonce is refused.
+/// Entry 4: the login nonce is minted by the visa service and single-use, spent
+/// before the token is checked. A login refused for its token has spent its nonce:
+/// a valid token on the same nonce is refused too, and a fresh nonce works.
 #[tokio::test]
 async fn e04_login_nonce_is_single_use() {
     local(async {
@@ -214,11 +215,27 @@ async fn e04_login_nonce_is_single_use() {
         let nodes = h.join_all(&net, &["relay", "zode"]).await;
         let zode = &nodes[1];
         let node = net.n("zode");
+        let login = |claims: serde_json::Value, nonce: &str| {
+            vec![node.ss_blob(), oidc_login_blob(claims, nonce)]
+        };
+        let mut wrong_audience = oidc_claims("alice");
+        wrong_audience["aud"] = serde_json::json!("someone-else");
+
         let nonce = zode.login_nonce().await.unwrap().nonce;
-        let login =
-            |nonce: &str| vec![node.ss_blob(), oidc_login_blob(oidc_claims("alice"), nonce)];
-        zode.reauthorize(login(&nonce)).await.expect("first login");
-        assert!(zode.reauthorize(login(&nonce)).await.is_err());
+        assert!(
+            zode.reauthorize(login(wrong_audience, &nonce))
+                .await
+                .is_err()
+        );
+        assert!(
+            zode.reauthorize(login(oidc_claims("alice"), &nonce))
+                .await
+                .is_err()
+        );
+        let fresh = zode.login_nonce().await.unwrap().nonce;
+        zode.reauthorize(login(oidc_claims("alice"), &fresh))
+            .await
+            .expect("login on a fresh nonce");
     })
     .await;
 }
@@ -321,7 +338,8 @@ async fn e07_the_first_node_is_the_relay() {
 // ---------------------------------------------------------------------------
 
 /// Entry 8: a node whose VSS never answers delays only its own pushes. With `a`
-/// hung, two installs in a row each reach `b` well inside the VSS RPC timeout.
+/// hung, two installs in a row, each adding a peering of `b` to a node that never
+/// joins, each reach `b` with its own topology well inside the VSS RPC timeout.
 #[tokio::test]
 async fn e08_a_hung_node_delays_only_its_own_pushes() {
     local(async {
@@ -333,13 +351,23 @@ async fn e08_a_hung_node_delays_only_its_own_pushes() {
         wait_configured(&b.vss).await;
         a.vss.set_reply(Reply::Hang);
 
+        let mut next = net.clone();
         for round in 1..=2 {
-            let before = topologies(&b.vss.received());
+            let peer = format!("c{round}");
+            next = next
+                .node(&peer, &format!("fd5a:5052:3000::c{round}"))
+                .link("b", &peer);
+            let link_id = format!("b-{peer}");
             let start = Instant::now();
-            assert!(h.install(&net).await.is_success());
+            assert!(h.install(&next).await.is_success());
             b.vss
-                .wait_for("b's topology from the install", |msgs| {
-                    (topologies(msgs) > before).then_some(())
+                .wait_for(&format!("b's topology with {link_id}"), |msgs| {
+                    msgs.iter()
+                        .any(|m| {
+                            matches!(m, NodeMsg::Topology(links)
+                                if links.iter().any(|l| l.link_id == link_id))
+                        })
+                        .then_some(())
                 })
                 .await;
             assert!(
@@ -396,9 +424,10 @@ async fn e08_no_push_to_a_node_the_pass_cut_off() {
 // 9. A by-ID fetch returns the node's pending copy
 // ---------------------------------------------------------------------------
 
-/// Entry 9: a hop whose copy of a visa has not been delivered yet (its VSS does
-/// not answer) gets that copy from `visaRequestById`, and the fetch is read-only:
-/// the push is still made.
+/// Entry 9: a hop whose copy of a visa has not been delivered yet (its VSS
+/// worker has not started: it starts [config::VSS_START_DELAY] after
+/// registration) gets that copy from `visaRequestById`, and the fetch is
+/// read-only: the push is still made afterwards.
 #[tokio::test]
 async fn e09_a_by_id_fetch_returns_the_pending_copy() {
     local(async {
@@ -406,11 +435,13 @@ async fn e09_a_by_id_fetch_returns_the_pending_copy() {
         let h = Harness::start(&net).await;
         let nodes = h.join_all(&net, &["relay", "a", "b"]).await;
         let (a, b) = (&nodes[1], &nodes[2]);
-        wait_configured(&b.vss).await;
-        b.vss.set_reply(Reply::Hang);
 
         let id = a.visa(b.addr, 80).await.issuer_id;
         let fetched = b.visas_by_id(&[id]).await.expect("fetch by id");
+        assert!(
+            b.vss.received().is_empty(),
+            "b's VSS was reached before the fetch; the test needs it not to be"
+        );
         assert_eq!(
             fetched.iter().map(|v| v.issuer_id).collect::<Vec<_>>(),
             [id]

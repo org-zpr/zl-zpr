@@ -283,12 +283,13 @@ async fn e15_a_revoke_inside_the_horizon_is_resent_after_it() {
         zode.login(net.n("zode"), oidc_claims("alice"))
             .await
             .expect("login");
+        // No copy is built before the request, so its horizon ends after this.
+        let requested = tokio::time::Instant::now();
         let id = web_visa(zode, srv).await;
-        let granted = tokio::time::Instant::now();
 
         zode.logout(net.n("zode")).await.expect("logout");
         srv.vss.wait_revoked(id).await;
-        assert!(granted.elapsed() < config::GRANT_HORIZON);
+        assert!(requested.elapsed() < config::GRANT_HORIZON);
         assert!(srv.visas_by_id(&[id]).await.unwrap().is_empty());
 
         eventually_within(
@@ -298,9 +299,9 @@ async fn e15_a_revoke_inside_the_horizon_is_resent_after_it() {
         )
         .await;
         assert!(
-            granted.elapsed() >= config::GRANT_HORIZON,
+            requested.elapsed() >= config::GRANT_HORIZON,
             "resent after {:?}, inside the horizon",
-            granted.elapsed()
+            requested.elapsed()
         );
     })
     .await;
@@ -485,9 +486,12 @@ async fn e20_a_refused_actor_write_changes_nothing() {
     .await;
 }
 
-/// Entry 20: a renewal whose commit lands in the store but whose reply is lost is
-/// refused, and the service does not take it as done: the same renewal, retried,
-/// is not a replay.
+/// Entry 20: a renewal whose commit lands in the store but whose reply is lost
+/// does not leave the session stuck. Today the caller gets an error and the
+/// service does not take the renewal as done, so the same renewal again (a fresh
+/// nonce, the same token claims) is not a replay; a journal that answers with the
+/// committed outcome instead returns success the first time. Either way the user
+/// ends up renewed.
 #[tokio::test]
 async fn e20_a_renewal_with_a_lost_reply_can_be_retried() {
     local(async {
@@ -503,10 +507,12 @@ async fn e20_a_renewal_with_a_lost_reply_can_be_retried() {
         let mut renewed = claims.clone();
         renewed["iat"] = json!(claims["iat"].as_u64().unwrap() + 1);
         h.db.set_key_fault("actor:", FaultMode::ApplyThenErrorOnce);
-        assert!(zode.login(net.n("zode"), renewed.clone()).await.is_err());
-        zode.login(net.n("zode"), renewed)
-            .await
-            .expect("the same renewal, retried");
+        if zode.login(net.n("zode"), renewed.clone()).await.is_err() {
+            zode.login(net.n("zode"), renewed)
+                .await
+                .expect("the same renewal, retried");
+        }
+        assert_eq!(h.attr(zode.addr, "user.sub").await, ["alice"]);
     })
     .await;
 }

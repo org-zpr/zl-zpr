@@ -543,11 +543,12 @@ pub(crate) struct Harness {
 }
 
 impl Drop for Harness {
-    /// Stop the workers this harness started.
+    /// Stop the workers this harness started, and the VSS workers.
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
         }
+        self.asm.vss_mgr.stop_all_for_test();
     }
 }
 

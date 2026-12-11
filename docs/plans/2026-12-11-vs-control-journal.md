@@ -107,7 +107,7 @@ that must make it pass in its row; J0 found none.
 | 17. Admin listener deadlines and connection cap (#267) | Kept | none | The listener's TLS and HTTP deadlines and its cap are below the admin router the harness drives; tests in `listeners.rs` and `admin_service.rs` cover them. The journal does not touch the listener. |
 | 18. OIDC claims live on the actor (#322) | Kept | `e18_claims_live_on_the_actor`, `e18_a_renewal_needs_a_newer_token`, `e18_a_provider_flush_strips_the_claims`, `e18_a_targeted_change_notice_on_oidc_is_refused` | That a restart strips claims needs a restart; `actor_attributes` test `test_claims_stamp_from_another_seed_is_stale` covers it. |
 | 19. Actor state is write-through (#347) | Kept | none | Loading the image from a seeded store needs a restart over that store; the `db/actor.rs` tests cover the load and malformed records. |
-| 20. Actor writes are one transaction (#327) | Kept | `e20_a_refused_actor_write_changes_nothing`, `e20_a_renewal_with_a_lost_reply_can_be_retried` | `settle` and the post-commit step go (J1, J2); the promises the tests check stay. |
+| 20. Actor writes are one transaction (#327) | Kept | `e20_a_refused_actor_write_changes_nothing`, `e20_a_renewal_with_a_lost_reply_can_be_retried` | `settle` and the post-commit step go (J1, J2); the promises the tests check stay. After a lost reply the renewal test accepts either today's error-then-retry or the journal's committed outcome on the first try. |
 
 The changed entries are the ones listed before J0: #275 (J5), #289 and #290
 (J1 to J3: the revocation moves into the operation's commit), and the
