@@ -532,7 +532,7 @@ async fn main() -> std::process::ExitCode {
             exit_after_startup_error(
                 &e,
                 || local_set.run_until(js.shutdown()),
-                || release_instance_lock(asm.state_db.as_ref(), &vslock_desc),
+                || stop_and_release(&asm, &vslock_desc),
             )
             .await;
             return std::process::ExitCode::FAILURE;
@@ -595,7 +595,7 @@ async fn main() -> std::process::ExitCode {
     // and exit with a failure status.
     let listener_exit = local_set
         .run_until(listeners::supervise(listener_tasks, &mut js, || {
-            release_instance_lock(asm.state_db.as_ref(), &vslock_desc)
+            stop_and_release(&asm, &vslock_desc)
         }))
         .await;
     if listener_exit.is_some() {
@@ -612,6 +612,14 @@ async fn main() -> std::process::ExitCode {
 /// currently held by another instance" until it expires. A failure, or no
 /// answer within [LOCK_RELEASE_TIMEOUT], is logged and otherwise ignored:
 /// the process exits either way.
+/// Stop the control journal's applier, so it can no longer write, and then
+/// release the instance lock: a replacement instance that takes the lock
+/// never races this one's applier.
+async fn stop_and_release(asm: &Assembly, desc: &LockDescriptor) {
+    asm.journal.stop().await;
+    release_instance_lock(asm.state_db.as_ref(), desc).await;
+}
+
 async fn release_instance_lock(db: &dyn DbConnection, desc: &LockDescriptor) {
     release_lock_within(db.release_lock(desc), LOCK_RELEASE_TIMEOUT).await;
 }

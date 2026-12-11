@@ -193,7 +193,9 @@ pub(super) async fn run(asm: &Arc<Assembly>, op: &Operation, request: &Disconnec
 
     if plan.outcome == Outcome::Applied {
         apply(asm, &topo, request, plan, &actor_writes, &visa_writes);
-        info!(target: JOURNAL, "disconnected {} for {:?} at position {}", request.addr, request.reason, committed.position);
+        // The integration tests wait for this line (`disconnected` in
+        // core/integration-test/lib/zode_funcs.sh): keep its wording.
+        info!(target: JOURNAL, "disconnect actor at {} for reason {:?} (journal position {})", request.addr, request.reason, committed.position);
     } else {
         debug!(target: JOURNAL, "disconnect of {} at position {}: {:?}", request.addr, committed.position, committed.outcome);
     }
@@ -209,14 +211,22 @@ pub(super) async fn run(asm: &Arc<Assembly>, op: &Operation, request: &Disconnec
 /// The adapters docked at `addr` (none unless it is a node): those memory
 /// records, and those the store records. A docking write whose caller went
 /// away before memory followed is in the store only (`add_adapter_via_node`),
-/// and the node's removal must take that adapter too. If the store cannot be
-/// read, memory's alone.
+/// and the node's removal must take that adapter too. Waits, as the commit
+/// does, while the store cannot be read.
 async fn docked_adapters(asm: &Assembly, addr: &IpAddr) -> Vec<IpAddr> {
     let mut docked = asm.actor_mgr.adapters_docked_at(addr);
-    match asm.actor_mgr.get_adapters_connected_to_node(addr).await {
-        Ok(stored) => docked.extend(stored),
-        Err(e) => {
-            warn!(target: JOURNAL, "cannot read the adapters docked at {addr}: {e}; using memory's");
+    let mut pause = std::time::Duration::from_millis(50);
+    loop {
+        match asm.actor_mgr.get_adapters_connected_to_node(addr).await {
+            Ok(stored) => {
+                docked.extend(stored);
+                break;
+            }
+            Err(e) => {
+                warn!(target: JOURNAL, "cannot read the adapters docked at {addr}: {e}; waiting for the store");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(super::STORE_RETRY_MAX);
+            }
         }
     }
     docked.sort_unstable();

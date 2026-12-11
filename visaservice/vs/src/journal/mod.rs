@@ -175,6 +175,9 @@ pub(crate) struct About {
 struct Queued {
     op: Operation,
     reply: oneshot::Sender<Committed>,
+    /// Whether [Journal::submit] could not look for an earlier outcome: the
+    /// applier then looks before it plans.
+    unchecked: bool,
 }
 
 /// What readers see of the journal: the last committed position and the kept
@@ -195,6 +198,8 @@ pub struct Journal {
     tx: mpsc::Sender<Queued>,
     /// The queue's receiving end, until the applier takes it ([Self::start]).
     rx: Mutex<Option<mpsc::Receiver<Queued>>>,
+    /// The applier's task, once started, until [Self::stop].
+    applier: Mutex<Option<tokio::task::JoinHandle<()>>>,
     view: RwLock<View>,
     /// The position of the last operation the applier has applied to memory:
     /// a commit lands before its apply, so this trails [Self::position] while
@@ -222,6 +227,7 @@ impl Journal {
             repo,
             tx,
             rx: Mutex::new(Some(rx)),
+            applier: Mutex::new(None),
             applied: position.into(),
             view: RwLock::new(View {
                 position,
@@ -247,25 +253,29 @@ impl Journal {
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
-        match self.repo.outcome(&op.id).await {
+        let unchecked = match self.repo.outcome(&op.id).await {
             // Applied already: answer from the record. One that has committed
             // but is not yet applied is queued behind itself, and the applier
             // answers it once memory has followed ([Recent]).
             Ok(Some(committed)) if committed.position <= self.applied() => return Ok(committed),
-            Ok(_) => {}
+            Ok(_) => false,
             // The store is down: queue it anyway, so it waits with the applier
-            // rather than fails. A retry the applier applied recently is still
-            // recognised ([Recent]); an older one names a session that has
-            // ended, so it is superseded.
+            // rather than fails. The applier looks for the outcome before it
+            // plans the operation, waiting for the store.
             Err(e) => {
                 warn!(target: JOURNAL, "cannot read the outcome record of operation {}: {e}; queueing it", op.id);
+                true
             }
-        }
+        };
         self.start(asm);
         let (reply, outcome) = oneshot::channel();
         let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
         self.tx
-            .send(Queued { op, reply })
+            .send(Queued {
+                op,
+                reply,
+                unchecked,
+            })
             .await
             .map_err(|_| stopped())?;
         outcome.await.map_err(|_| stopped())
@@ -278,7 +288,28 @@ impl Journal {
     fn start(&self, asm: &Arc<Assembly>) {
         let taken = self.rx.lock().expect("journal queue lock poisoned").take();
         if let Some(rx) = taken {
-            tokio::spawn(run_applier(Arc::downgrade(asm), rx));
+            let task = tokio::spawn(run_applier(Arc::downgrade(asm), rx));
+            *self.applier.lock().expect("journal applier lock poisoned") = Some(task);
+        }
+    }
+
+    /// Stop the applier for good, and return once it can no longer write: the
+    /// visa service calls this before it releases its instance lock, so a
+    /// replacement instance never races it. An operation the applier was
+    /// carrying out is abandoned where it stood (a commit already sent lands
+    /// before anything the service sends after it), and later submissions
+    /// fail.
+    pub async fn stop(&self) {
+        // Taking the receiver too means a later submit cannot start another.
+        self.rx.lock().expect("journal queue lock poisoned").take();
+        let task = self
+            .applier
+            .lock()
+            .expect("journal applier lock poisoned")
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
         }
     }
 
@@ -363,11 +394,17 @@ impl Journal {
     /// Whether the commit of `op` as `committed` landed, read from its outcome
     /// record. Waits, with a growing `pause`, until the store answers.
     async fn landed(&self, op: &Operation, committed: &Committed, pause: &mut Duration) -> bool {
+        self.read_outcome(&op.id, pause).await.as_ref() == Some(committed)
+    }
+
+    /// The outcome record of operation `id`, if any. Waits, with a growing
+    /// `pause`, until the store answers.
+    async fn read_outcome(&self, id: &OpId, pause: &mut Duration) -> Option<Committed> {
         loop {
-            match self.repo.outcome(&op.id).await {
-                Ok(found) => return found.as_ref() == Some(committed),
+            match self.repo.outcome(id).await {
+                Ok(found) => return found,
                 Err(e) => {
-                    error!(target: JOURNAL, "cannot read the outcome record of operation {}: {e}; waiting for the store", op.id);
+                    error!(target: JOURNAL, "cannot read the outcome record of operation {id}: {e}; waiting for the store");
                     tokio::time::sleep(*pause).await;
                     *pause = (*pause * 2).min(STORE_RETRY_MAX);
                 }
@@ -440,16 +477,30 @@ impl Recent {
 
 /// The applier: take each queued operation in order, carry it out, and send
 /// its outcome to whoever still waits. An operation whose identity it applied
-/// recently is answered with that outcome instead. Ends when the assembly is
+/// recently, or whose outcome record the store holds when [Journal::submit]
+/// could not look, is answered with that outcome instead. Ends when the assembly is
 /// dropped.
 async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
     let mut recent = Recent::default();
-    while let Some(Queued { op, reply }) = rx.recv().await {
+    while let Some(Queued {
+        op,
+        reply,
+        unchecked,
+    }) = rx.recv().await
+    {
         let Some(asm) = asm.upgrade() else {
             return;
         };
-        let committed = match recent.by_id.get(&op.id) {
-            Some(committed) => committed.clone(),
+        let earlier = match recent.by_id.get(&op.id) {
+            Some(committed) => Some(committed.clone()),
+            None if unchecked => {
+                let mut pause = Duration::from_millis(50);
+                asm.journal.read_outcome(&op.id, &mut pause).await
+            }
+            None => None,
+        };
+        let committed = match earlier {
+            Some(committed) => committed,
             None => {
                 let committed = apply(&asm, &op).await;
                 asm.journal
@@ -828,6 +879,29 @@ mod tests {
                 .is_none(),
             "the adapter goes with its node"
         );
+    }
+
+    /// A stopped applier commits nothing more, even an operation it had
+    /// planned, and refuses new ones (local Codex review, P1: the instance lock
+    /// is released after it).
+    #[tokio::test]
+    async fn test_a_stopped_applier_commits_nothing_more() {
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::356d").await;
+        let (parked, _resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
+        let _planned = spawn_disconnect(&asm, node);
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the disconnect must reach its plan");
+        race_gate::disarm(&node);
+        tokio::time::timeout(Duration::from_secs(5), asm.journal.stop())
+            .await
+            .expect("the applier stops");
+        assert!(
+            spawn_disconnect(&asm, node).await.unwrap().is_err(),
+            "a stopped journal takes nothing more"
+        );
+        drop(asm);
+        assert_eq!(held_after_restart(db, node, id).await, BEFORE);
     }
 
     /// A ValKey server on a free local port, for the throughput measurement,
