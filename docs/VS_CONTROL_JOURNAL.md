@@ -769,6 +769,10 @@ On the branch, after J1 (org-zpr/zl-zipline#356):
   invalid between two guards and judges the nodes again, and the departure
   check and `notifyDisconnect` release the topology guard before they queue.
 - A commit isn't yet fenced against losing `lock:vsinstance`: a commit in
-  flight when another instance takes the lock can still land. It needs WATCH
-  on the applier's own connection (no scripts). Planned for J2.
+  flight when another instance takes the lock can still land. Nor against
+  itself: after a reconnect, the outcome lookup can miss an EXEC still in
+  flight on the old connection, and the commit sent again can land before
+  it, so the late one lands on newer state. Both need a commit made
+  conditional on the state it expects (WATCH on the applier's own
+  connection, no scripts). Planned for J2.
 - Everything else in this document is still to come.

@@ -209,9 +209,10 @@ pub struct Journal {
     /// most once, however long it waits; the outcome record only has to
     /// answer retries that come after the reply.
     pending: Mutex<HashMap<OpId, Waiting>>,
-    /// Set when the applier stops on a store error it cannot wait out: the
-    /// store may hold part of a commit, and an outcome record it holds may
-    /// be one memory never followed, so no submission is answered.
+    /// Set when the applier stops for good: on a store error it cannot wait
+    /// out (the store may hold part of a commit, and an outcome record it
+    /// holds may be one memory never followed), or by [Journal::stop]. No
+    /// submission is answered after.
     halted: std::sync::atomic::AtomicBool,
 }
 
@@ -269,7 +270,7 @@ impl Journal {
         op: Operation,
     ) -> Result<Committed, ServiceError> {
         let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
-        if self.halted.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.halted() {
             return Err(stopped());
         }
         let joined = self.join_or_begin(op.id);
@@ -286,6 +287,9 @@ impl Journal {
         // Applied already, after a reply: answer from the record. While the
         // store does not answer, the caller waits, as it would for the applier.
         match self.read_outcome(&op.id).await? {
+            // Checked again: the record may be that of a commit which stopped
+            // the applier while this read waited.
+            Some(_) if self.halted() => return Err(stopped()),
             Some(committed) => {
                 let _ = reply.send(committed);
             }
@@ -301,6 +305,12 @@ impl Journal {
         }
         drop(unqueued);
         waiting.await.map_err(|_| stopped())
+    }
+
+    /// Whether the applier has stopped for good: a commit stopped it, or
+    /// [Self::stop] did.
+    fn halted(&self) -> bool {
+        self.halted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Join the pending operation of identity `id` (`Err`, where its callers
@@ -341,6 +351,7 @@ impl Journal {
     /// fail. Concurrent calls all return only once the applier has ended.
     pub async fn stop(&self) {
         let _stopping = self.stopping.lock().await;
+        self.halted.store(true, std::sync::atomic::Ordering::SeqCst);
         // Taking the receiver too means a later submit cannot start another.
         self.rx.lock().expect("journal queue lock poisoned").take();
         let task = self
