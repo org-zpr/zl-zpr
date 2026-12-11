@@ -24,7 +24,6 @@ dependencies = [
  "capnp",
  "capnpc",
  "nix 0.31.3",
- "strum",
  "windows-sys 0.61.2",
 ]
 
@@ -3413,7 +3412,6 @@ dependencies = [
  "dashmap",
  "ed25519-dalek 3.0.0",
  "enum-map",
- "enumset",
  "futures",
  "hdrhistogram",
  "io-uring",
@@ -3428,7 +3426,6 @@ dependencies = [
  "rcgen",
  "rcu",
  "replace_with",
- "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -3482,7 +3479,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
- "zpr-ext",
 ]
 
 [[package]]
@@ -3694,29 +3690,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "prost"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
-dependencies = [
- "bytes",
- "prost-derive",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
-dependencies = [
- "anyhow",
- "itertools 0.14.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -5611,7 +5584,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "socket2 0.5.10",
- "strum",
  "strum_macros",
  "tempfile",
  "thiserror 2.0.21",
@@ -6399,7 +6371,6 @@ dependencies = [
  "hex",
  "nix 0.31.3",
  "openssl",
- "prost",
  "ring",
  "serde",
  "serde_json",

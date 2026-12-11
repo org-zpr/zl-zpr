@@ -19,7 +19,7 @@ RUN apt-get install -y capnproto \
 # rust
 # Keep this in sync with `channel` in the root rust-toolchain.toml (see
 # "Changing the Rust version" in the root README.md).
-ARG RUST_VERSION=1.98.1
+ARG RUST_VERSION=1.100.1
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs >rustup.sh \
 && /bin/sh ./rustup.sh --default-toolchain "${RUST_VERSION}" -y
 

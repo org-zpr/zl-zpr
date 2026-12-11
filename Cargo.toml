@@ -34,7 +34,7 @@ exclude = ["utils/cbpf-rs/fuzz"]
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 # Every dependency that more than one member uses is declared here, once, and
