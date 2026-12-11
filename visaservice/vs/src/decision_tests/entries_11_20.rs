@@ -506,13 +506,14 @@ async fn e20_a_renewal_with_a_lost_reply_can_be_retried() {
 
         let mut renewed = claims.clone();
         renewed["iat"] = json!(claims["iat"].as_u64().unwrap() + 1);
+        renewed["hd"] = json!("example.org");
         h.db.set_key_fault("actor:", FaultMode::ApplyThenErrorOnce);
         if zode.login(net.n("zode"), renewed.clone()).await.is_err() {
             zode.login(net.n("zode"), renewed)
                 .await
                 .expect("the same renewal, retried");
         }
-        assert_eq!(h.attr(zode.addr, "user.sub").await, ["alice"]);
+        assert_eq!(h.attr(zode.addr, "user.domain").await, ["example.org"]);
     })
     .await;
 }

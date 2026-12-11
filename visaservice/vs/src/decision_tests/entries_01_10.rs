@@ -39,13 +39,24 @@ fn topologies(msgs: &[NodeMsg]) -> usize {
         .count()
 }
 
-/// Wait until the node's VSS has had its first configuration and topology, so a
-/// test can tell later pushes from the ones every join brings.
+/// Wait until the node's VSS has had its first configuration, services and
+/// topology, so a test can tell later pushes from the ones every join brings.
 async fn wait_configured(vss: &StubVss) {
-    vss.wait_for("first configure and topology", |msgs| {
-        (msgs.iter().any(|m| matches!(m, NodeMsg::Configure)) && topologies(msgs) > 0).then_some(())
+    vss.wait_for("first configure, services and topology", |msgs| {
+        let has = |f: fn(&NodeMsg) -> bool| msgs.iter().any(f);
+        (has(|m| matches!(m, NodeMsg::Configure))
+            && has(|m| matches!(m, NodeMsg::Services(_)))
+            && topologies(msgs) > 0)
+            .then_some(())
     })
     .await;
+}
+
+/// How many `setServices` calls `msgs` holds.
+fn services_pushes(msgs: &[NodeMsg]) -> usize {
+    msgs.iter()
+        .filter(|m| matches!(m, NodeMsg::Services(_)))
+        .count()
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +403,7 @@ async fn e08_no_push_to_a_node_the_pass_cut_off() {
         let (a, b) = (&nodes[1], &nodes[2]);
         wait_configured(&a.vss).await;
         wait_configured(&b.vss).await;
+        let a_services = services_pushes(&a.vss.received());
 
         assert!(
             h.install(&net.clone().without_link("relay", "a"))
@@ -405,8 +417,16 @@ async fn e08_no_push_to_a_node_the_pass_cut_off() {
                     .then_some(())
             })
             .await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        for msg in a.vss.received() {
+        // Long enough for a push queued behind b's to arrive, and for a's
+        // stopped VSS worker to have gone.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let a_msgs = a.vss.received();
+        assert_eq!(
+            services_pushes(&a_msgs),
+            a_services,
+            "cut-off a was sent a services list"
+        );
+        for msg in a_msgs {
             match msg {
                 NodeMsg::RequestAuth(_) => panic!("cut-off a was asked to re-authenticate"),
                 NodeMsg::Topology(links) => assert!(
@@ -424,28 +444,40 @@ async fn e08_no_push_to_a_node_the_pass_cut_off() {
 // 9. A by-ID fetch returns the node's pending copy
 // ---------------------------------------------------------------------------
 
-/// Entry 9: a hop whose copy of a visa has not been delivered yet (its VSS
-/// worker has not started: it starts [config::VSS_START_DELAY] after
-/// registration) gets that copy from `visaRequestById`, and the fetch is
-/// read-only: the push is still made afterwards.
+/// Entry 9: a hop whose copy of a visa has not been delivered yet (its VSS is
+/// not registered yet, as for a Zode that has just joined) gets that copy from
+/// `visaRequestById`, and the fetch is read-only: once the VSS is registered,
+/// the push is still made. The copy is `b`'s own: it
+/// arrives from the relay and goes no further.
 #[tokio::test]
 async fn e09_a_by_id_fetch_returns_the_pending_copy() {
     local(async {
         let net = three_nodes().service("b", "web", 80).allow("web", 80);
         let h = Harness::start(&net).await;
-        let nodes = h.join_all(&net, &["relay", "a", "b"]).await;
-        let (a, b) = (&nodes[1], &nodes[2]);
+        // As `join_all`, but `b` registers its VSS only after the fetch, so the
+        // push cannot have reached it before.
+        let relay = h.authenticate(net.n("relay"), false).await.unwrap();
+        let a = h.authenticate(net.n("a"), false).await.unwrap();
+        let b = h.authenticate(net.n("b"), false).await.unwrap();
+        relay
+            .report_links(&[("a", LinkState::Up), ("b", LinkState::Up)])
+            .await
+            .unwrap();
+        a.report_links(&[("relay", LinkState::Up)]).await.unwrap();
+        b.report_links(&[("relay", LinkState::Up)]).await.unwrap();
+        relay.register_vss().await.unwrap();
+        a.register_vss().await.unwrap();
 
         let id = a.visa(b.addr, 80).await.issuer_id;
         let fetched = b.visas_by_id(&[id]).await.expect("fetch by id");
-        assert!(
-            b.vss.received().is_empty(),
-            "b's VSS was reached before the fetch; the test needs it not to be"
-        );
-        assert_eq!(
-            fetched.iter().map(|v| v.issuer_id).collect::<Vec<_>>(),
-            [id]
-        );
+        let [copy] = fetched.as_slice() else {
+            panic!("expected b's one copy, got {fetched:?}");
+        };
+        assert_eq!(copy.issuer_id, id);
+        assert_eq!(copy.prev_hop, Some(relay.addr), "{copy:?}");
+        assert!(copy.fwd_pep.is_none(), "{copy:?}");
+
+        b.register_vss().await.unwrap();
         b.vss.wait_granted(id).await;
     })
     .await;

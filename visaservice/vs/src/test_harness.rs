@@ -93,17 +93,19 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
 {
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        if let Some(found) = check().await {
-            return found;
+    // The deadline bounds a check still in flight, too: a call that never
+    // answers fails the test rather than hanging it.
+    let poll = async {
+        loop {
+            if let Some(found) = check().await {
+                return found;
+            }
+            tokio::time::sleep(POLL).await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for: {what}"
-        );
-        tokio::time::sleep(POLL).await;
-    }
+    };
+    tokio::time::timeout(wait, poll)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"))
 }
 
 /// The current Unix time in seconds.
