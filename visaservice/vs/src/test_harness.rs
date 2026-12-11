@@ -71,10 +71,16 @@ const POLL: Duration = Duration::from_millis(25);
 /// [config::MIN_VISA_LIFETIME], sped up so that deadline tests finish quickly.
 const SWEEP_PERIOD: Duration = Duration::from_millis(250);
 
+/// The longest any harness test may run: a call that never answers fails the
+/// test rather than stalling the suite.
+const TEST_DEADLINE: Duration = Duration::from_secs(180);
+
 /// Run `fut` on a [tokio::task::LocalSet]. Cap'n Proto RPC is `!Send`, so every
-/// harness test runs inside one.
+/// harness test runs inside one. Fails the test after [TEST_DEADLINE].
 pub(crate) async fn local<F: Future>(fut: F) -> F::Output {
-    tokio::task::LocalSet::new().run_until(fut).await
+    tokio::time::timeout(TEST_DEADLINE, tokio::task::LocalSet::new().run_until(fut))
+        .await
+        .expect("the test finished within its deadline")
 }
 
 /// Wait until `check` returns `Some`, and return its value. Fails the test with
@@ -963,15 +969,21 @@ impl NodeConn {
         VisaResponse::try_from(reply.get().unwrap().get_resp().unwrap()).expect("visa response")
     }
 
-    /// The visa of a `visaRequest` that must be allowed.
+    /// The visa of a `visaRequest` that must be allowed. A request refused with
+    /// an error (not a denial) is asked again, as a node does: one that overlaps a
+    /// revocation pass, such as the one a login starts, is refused at commit.
     pub(crate) async fn visa(&self, dst: IpAddr, port: u16) -> Visa {
-        match self.visa_request(dst, port).await {
-            VisaResponse::Allowed(visa) => visa,
-            other => panic!(
-                "visa request {} -> {dst}:{port} not allowed: {other:?}",
-                self.addr
-            ),
-        }
+        eventually(&format!("a visa {} -> {dst}:{port}", self.addr), || async {
+            match self.visa_request(dst, port).await {
+                VisaResponse::Allowed(visa) => Some(visa),
+                VisaResponse::VsapiTypeError(_) => None,
+                denied => panic!(
+                    "visa request {} -> {dst}:{port} not allowed: {denied:?}",
+                    self.addr
+                ),
+            }
+        })
+        .await
     }
 
     /// `visaRequestById`.
