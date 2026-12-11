@@ -917,8 +917,17 @@ async fn remove_if_departed(
         Ok(crate::journal::Outcome::Applied) => {
             info!(target: API, "Zode {node}: every link down for {grace:?}; removed it (zl-zipline#284)");
         }
-        Ok(outcome) => debug!(target: API, "Zode {node}: kept: {outcome:?}"),
-        Err(e) => warn!(target: API, "Zode {node}: removal after its departure failed: {e}"),
+        Ok(crate::journal::Outcome::Superseded(why)) => {
+            debug!(target: API, "Zode {node}: kept: {why}");
+        }
+        // The check is over without a removal: drop its token, so the next link
+        // report that finds every link down schedules a new one (PR review: a
+        // token left pending kept every later check of the session off).
+        failed => {
+            warn!(target: API, "Zode {node}: removal after its departure failed: {failed:?}");
+            asm.topo_mgr
+                .take_departure(&asm.topo_mgr.ops().await, &node, token);
+        }
     }
 }
 
@@ -2335,17 +2344,11 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             );
             return Ok(());
         }
-        let caller_addr = self.node.get_zpr_addr();
-        let in_scope = match caller_addr {
-            Some(caller) => {
-                zpr_addr == *caller
-                    || self.asm.actor_mgr.get_docking_node_for_adapter(&zpr_addr) == Some(*caller)
-                    || self.asm.actor_mgr.get_docking_node_for_aaa(&zpr_addr) == Some(*caller)
-            }
-            // A caller with no ZPR address cannot own anything; refuse.
-            None => false,
-        };
-        if !in_scope {
+        // A caller with no ZPR address cannot own anything; refuse.
+        let Some((caller, authority)) = self.node.get_zpr_addr().and_then(|caller| {
+            crate::journal::disconnect::authority_over(&self.asm, *caller, zpr_addr)
+                .map(|authority| (*caller, authority))
+        }) else {
             warn!(
                 target: API,
                 "notify_disconnect from node {:?} for out-of-scope target {}: refused",
@@ -2359,7 +2362,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 "disconnect target is not the calling node or docked to it",
             );
             return Ok(());
-        }
+        };
 
         let reason = dnotice.get_reason_code()?;
         debug!(
@@ -2370,8 +2373,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
         // The disconnect ends the target's session as it is now, decided in scope under
         // the guard. The guard is released before the disconnect is queued: the applier
-        // takes it itself. A target that rejoins meanwhile is in a new session, which
-        // the disconnect leaves alone.
+        // takes it itself, and checks the caller's authority and the session again
+        // under it. A target that rejoins or re-docks meanwhile is a new session or
+        // docking, which the disconnect leaves alone.
         let session = self
             .asm
             .actor_mgr
@@ -2380,8 +2384,11 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             .ok()
             .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
         drop(ops);
-        let request = crate::journal::Disconnect::of(zpr_addr, session, reason);
-        let by = crate::journal::Requester::Node(caller_addr.copied().unwrap_or(zpr_addr));
+        let request = crate::journal::Disconnect {
+            asked_by: Some((caller, authority)),
+            ..crate::journal::Disconnect::of(zpr_addr, session, reason)
+        };
+        let by = crate::journal::Requester::Node(caller);
         let result = crate::journal::disconnect_session(&self.asm, request, by)
             .await
             .map_err(|e| e.to_string());
@@ -4779,6 +4786,63 @@ mod tests {
 
     /// zl-zipline#224: `reportLinkStates` validates the snapshot, refuses a dead
     /// handle, and drives the router's link flag.
+    /// The delayed half of the departure check ([remove_if_departed]).
+    mod departure_removal {
+        use super::*;
+        use crate::assembly::tests::new_assembly_with_event_rx_and_db;
+        use crate::db::DbConnection;
+        use crate::test_helpers::{make_adapter_actor_defexp, make_node_actor_defexp};
+
+        /// A departure removal the applier rejects (here: the node's docking set
+        /// does not decode) drops its check, so a later outage can schedule
+        /// another; a token left pending kept every later check of the session
+        /// off (PR review).
+        #[tokio::test]
+        async fn a_rejected_removal_drops_its_check() {
+            let (asm, event_rx, db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let asm = Arc::new(asm);
+            let node: IpAddr = "fd5a:5052:3561::1".parse().unwrap();
+            asm.actor_mgr
+                .add_node(
+                    &make_node_actor_defexp(
+                        "fd5a:5052:3561::1",
+                        "node-d",
+                        "[fd5a:5052::3611]:1234",
+                    ),
+                    false,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            asm.topo_mgr.add_node(node).unwrap();
+            asm.actor_mgr
+                .add_adapter_via_node(
+                    &make_adapter_actor_defexp("fd5a:5052:3561::2", "adapter-d"),
+                    &node,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            let docking_key = db
+                .dump(&["node:"])
+                .into_keys()
+                .find(|key| key.ends_with(":connections"))
+                .unwrap();
+            db.sadd(&docking_key, "not-an-address").await.unwrap();
+            let token = {
+                let ops = asm.topo_mgr.ops().await;
+                asm.topo_mgr.mark_departure(&ops, &node, None).unwrap()
+            };
+
+            remove_if_departed(asm.clone(), node, None, token, Duration::ZERO).await;
+
+            let ops = asm.topo_mgr.ops().await;
+            assert!(!asm.topo_mgr.departure_pending(&ops, &node, token));
+            assert!(asm.topo_mgr.mark_departure(&ops, &node, None).is_some());
+        }
+    }
+
     mod link_state_reports {
         use super::*;
         use crate::assembly::tests::new_assembly_for_tests;

@@ -23,6 +23,7 @@ use crate::logging::targets::EVENT;
 use crate::policy_mgr::PolicySnapshot;
 use crate::topology_mgr::TopoOps;
 use crate::visa_reconciler::revalidate_visas;
+use libeval::actor::Actor;
 
 #[derive(Debug)]
 pub enum VsEvent {
@@ -885,21 +886,35 @@ async fn revalidate_nodes(
 /// optimistically keep the node), and `false` only if policy affirmatively rejects it.
 async fn node_still_valid(asm: &Arc<Assembly>, ectx: &EvalContext, naddr: &IpAddr) -> bool {
     match asm.actor_mgr.get_actor_by_zpr_addr(naddr).await {
-        Ok(Some(node_actor)) => match ectx.approve_connected(&node_actor) {
-            Ok(approved) => approved,
-            Err(e) => {
-                warn!(target: EVENT, "failed to evaluate connected node {naddr} against policy: {e}");
-                true
-            }
-        },
+        Ok(Some(node_actor)) => !rejected_by(ectx, &node_actor),
         // No actor came back for this address, or the query failed. Optimistically keep it.
         Ok(None) => true,
         Err(_) => true,
     }
 }
 
+/// Whether the policy in `ectx` affirmatively rejects the connected `actor`;
+/// an evaluation error is logged and counts as approval, as for
+/// [node_still_valid].
+fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
+    match ectx.approve_connected(actor) {
+        Ok(approved) => !approved,
+        Err(e) => {
+            warn!(target: EVENT, "failed to evaluate connected actor {:?} against policy: {e}", actor.get_zpr_addr());
+            false
+        }
+    }
+}
+
+/// Whether the policy of `psnap` rejects the connected `actor` (see
+/// [rejected_by]): the journal's applier judges a policy pass's disconnect
+/// again with it, under its own guard.
+pub(crate) fn policy_rejects(psnap: &PolicySnapshot, actor: &Actor) -> bool {
+    rejected_by(&EvalContext::new(psnap.policy_arc()), actor)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use crate::assembly::tests::new_assembly_for_tests;
@@ -1698,13 +1713,16 @@ mod tests {
     /// nodes. `provides` is the set of services a node must offer to stay valid
     /// (`None` = no service requirement). Conditions are empty, so the policy
     /// matches any actor's claims.
-    fn make_node_join_policy(provides: Option<Vec<Service>>) -> Vec<u8> {
+    pub(crate) fn make_node_join_policy(provides: Option<Vec<Service>>) -> Vec<u8> {
         make_node_join_policy_version(provides, 1)
     }
 
     /// As [make_node_join_policy], at policy `version`: a different container
     /// with the same rules.
-    fn make_node_join_policy_version(provides: Option<Vec<Service>>, version: u64) -> Vec<u8> {
+    pub(crate) fn make_node_join_policy_version(
+        provides: Option<Vec<Service>>,
+        version: u64,
+    ) -> Vec<u8> {
         let mut msg = capnp::message::Builder::new_default();
         {
             let mut policy_bldr = msg.init_root::<capnp_policy::policy::Builder>();

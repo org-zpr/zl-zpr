@@ -49,8 +49,47 @@ pub struct Disconnect {
     pub departure: Option<u64>,
     /// The policy instance (vinst) the actor was judged invalid under, for a
     /// policy pass: the disconnect is superseded if another is current, as the
-    /// actor may be valid under it.
+    /// actor may be valid under it. The applier also judges the actor again
+    /// under that policy, and the disconnect is superseded if the policy
+    /// approves it now (its attributes were refreshed meanwhile).
     pub policy: Option<u64>,
+    /// The node that asked (`notifyDisconnect`), and the authority it had
+    /// over the actor when its handler decided, under the topology guard
+    /// ([authority_over]). The applier checks that the node has the same
+    /// authority under its own guard before it plans, and the disconnect is
+    /// superseded if not: an adapter that docked again in between, at
+    /// another node or the same one, is a new docking the request has no
+    /// authority over. `None` for the visa service's own disconnects.
+    pub asked_by: Option<(IpAddr, Authority)>,
+}
+
+/// What lets a node disconnect an actor (zipline#182): only itself, an
+/// adapter docked at it, or an AAA actor registered to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    /// The actor is the node itself.
+    Itself,
+    /// The actor is an adapter docked at the node, in the docking with this
+    /// incarnation ([crate::actor_mgr::Docking::incarnation]).
+    Docked(u64),
+    /// The actor is an AAA actor registered to the node.
+    Aaa,
+}
+
+/// The authority the node at `caller` has over the actor at `target` now, if
+/// any. The caller holds the topology guard, so the answer stands while it
+/// holds it; a request that carries it past the guard is checked again by the
+/// applier ([Disconnect::asked_by]).
+pub(crate) fn authority_over(asm: &Assembly, caller: IpAddr, target: IpAddr) -> Option<Authority> {
+    if target == caller {
+        return Some(Authority::Itself);
+    }
+    if let Some(docking) = asm.actor_mgr.docking_of(&target)
+        && docking.node == caller
+    {
+        return Some(Authority::Docked(docking.incarnation));
+    }
+    (asm.actor_mgr.get_docking_node_for_aaa(&target) == Some(caller)).then_some(Authority::Aaa)
 }
 
 impl Disconnect {
@@ -63,6 +102,7 @@ impl Disconnect {
             reason,
             departure: None,
             policy: None,
+            asked_by: None,
         }
     }
 }
@@ -281,6 +321,13 @@ fn plan(
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
     let addr = request.addr;
+    if let Some((caller, authority)) = request.asked_by
+        && authority_over(asm, caller, addr) != Some(authority)
+    {
+        return Plan::none(Outcome::Superseded(format!(
+            "node {caller} no longer has the authority over the actor it asked under"
+        )));
+    }
     let actor = match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) {
         Ok(actor) => actor,
         // A stored actor is gone, or the address never had one (an AAA actor a
@@ -304,12 +351,18 @@ fn plan(
             "a link of the node came up since its departure check".into(),
         ));
     }
-    if let Some(vinst) = request.policy
-        && asm.policy_mgr.get_current_snapshot().vinst() != vinst
-    {
-        return Plan::none(Outcome::Superseded(
-            "a newer policy is installed than the one it was judged under".into(),
-        ));
+    if let Some(vinst) = request.policy {
+        let policy = asm.policy_mgr.get_current_snapshot();
+        if policy.vinst() != vinst {
+            return Plan::none(Outcome::Superseded(
+                "a newer policy is installed than the one it was judged under".into(),
+            ));
+        }
+        if !crate::event_mgr::policy_rejects(&policy, &actor) {
+            return Plan::none(Outcome::Superseded(
+                "the policy approves the actor as it is now".into(),
+            ));
+        }
     }
 
     let is_node = actor.is_node();

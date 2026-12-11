@@ -194,6 +194,9 @@ pub struct Journal {
     rx: Mutex<Option<mpsc::Receiver<Queued>>>,
     /// The applier's task, once started, until [Self::stop].
     applier: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Held by [Self::stop] until the applier has ended, so a second stop
+    /// (a second signal) returns only once the first has seen it end.
+    stopping: tokio::sync::Mutex<()>,
     view: RwLock<View>,
     /// The position of the last operation the applier has applied to memory:
     /// a commit lands before its apply, so this trails [Self::position] while
@@ -222,6 +225,7 @@ impl Journal {
             tx,
             rx: Mutex::new(Some(rx)),
             applier: Mutex::new(None),
+            stopping: tokio::sync::Mutex::new(()),
             applied: position.into(),
             view: RwLock::new(View {
                 position,
@@ -293,8 +297,9 @@ impl Journal {
     /// replacement instance never races it. An operation the applier was
     /// carrying out is abandoned where it stood (a commit already sent lands
     /// before anything the service sends after it), and later submissions
-    /// fail.
+    /// fail. Concurrent calls all return only once the applier has ended.
     pub async fn stop(&self) {
+        let _stopping = self.stopping.lock().await;
         // Taking the receiver too means a later submit cannot start another.
         self.rx.lock().expect("journal queue lock poisoned").take();
         let task = self
@@ -1066,6 +1071,128 @@ mod tests {
         assert_eq!(asm.journal.position(), 1 + u64::from(FILLERS));
     }
 
+    /// A second node at `addr`, beside the fixture's.
+    async fn add_second_node(asm: &Assembly, addr: &str) -> IpAddr {
+        let node: IpAddr = addr.parse().unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp(addr, "node-356-b", "[fd5a:5052::2356]:1234"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        asm.topo_mgr.add_node(node).unwrap();
+        node
+    }
+
+    /// The adapter at `adapter` leaves and docks again at `node`: a new
+    /// docking at the same address.
+    async fn redock(asm: &Assembly, node: IpAddr, adapter: &str) {
+        asm.actor_mgr
+            .remove_actor_by_zpr_addr(&adapter.parse().unwrap())
+            .await
+            .unwrap();
+        dock_adapter(asm, node, adapter).await;
+    }
+
+    /// `caller`'s disconnect of `adapter`, under the authority it has now:
+    /// what `notifyDisconnect` decides under the topology guard before it
+    /// lets the guard go.
+    fn node_asks_to_disconnect(asm: &Assembly, caller: IpAddr, adapter: IpAddr) -> Disconnect {
+        let grant = disconnect::authority_over(asm, caller, adapter).expect("in scope");
+        Disconnect {
+            asked_by: Some((caller, grant)),
+            ..Disconnect::of(adapter, None, DisconnectReason::Admin)
+        }
+    }
+
+    /// Queue `request` as `caller` and wait for its outcome.
+    async fn submit_as(asm: &Arc<Assembly>, caller: IpAddr, request: Disconnect) -> Outcome {
+        disconnect_session(asm, request, Requester::Node(caller))
+            .await
+            .unwrap()
+    }
+
+    /// A node's disconnect of an adapter docked at it, decided before the
+    /// adapter re-docked at another node, leaves the new docking alone: the
+    /// applier checks the caller's authority again under its own guard (PR
+    /// review: `notifyDisconnect` checked it, let the guard go, and queued).
+    #[tokio::test]
+    async fn test_a_disconnect_decided_before_a_redock_elsewhere_is_superseded() {
+        let (asm, _db, node_a, _id) = node_with_visa("fd5a:5052::3574").await;
+        let node_b = add_second_node(&asm, "fd5a:5052::3575").await;
+        let adapter: IpAddr = "fd5a:5052::3576".parse().unwrap();
+        dock_adapter(&asm, node_a, "fd5a:5052::3576").await;
+        let request = node_asks_to_disconnect(&asm, node_a, adapter);
+        redock(&asm, node_b, "fd5a:5052::3576").await;
+
+        let outcome = submit_as(&asm, node_a, request).await;
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert_eq!(
+            asm.actor_mgr.get_docking_node_for_adapter(&adapter),
+            Some(node_b)
+        );
+    }
+
+    /// The same, for an adapter that re-docked at the same node: the new
+    /// docking is a different one, though it has the same node and no session
+    /// stamp to tell it apart.
+    #[tokio::test]
+    async fn test_a_disconnect_decided_before_a_redock_at_the_same_node_is_superseded() {
+        let (asm, _db, node, _id) = node_with_visa("fd5a:5052::3577").await;
+        let adapter: IpAddr = "fd5a:5052::3578".parse().unwrap();
+        dock_adapter(&asm, node, "fd5a:5052::3578").await;
+        let request = node_asks_to_disconnect(&asm, node, adapter);
+        redock(&asm, node, "fd5a:5052::3578").await;
+
+        let outcome = submit_as(&asm, node, request).await;
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert_eq!(
+            asm.actor_mgr.get_docking_node_for_adapter(&adapter),
+            Some(node)
+        );
+    }
+
+    /// A node's disconnect of an adapter that is still docked at it as it was
+    /// is carried out.
+    #[tokio::test]
+    async fn test_a_node_disconnects_the_adapter_docked_at_it() {
+        let (asm, _db, node, _id) = node_with_visa("fd5a:5052::3579").await;
+        let adapter: IpAddr = "fd5a:5052::357a".parse().unwrap();
+        dock_adapter(&asm, node, "fd5a:5052::357a").await;
+        let request = node_asks_to_disconnect(&asm, node, adapter);
+
+        assert_eq!(submit_as(&asm, node, request).await, Outcome::Applied);
+        assert_eq!(asm.actor_mgr.get_docking_node_for_adapter(&adapter), None);
+    }
+
+    /// A policy pass's disconnect of a node the policy approves again by the
+    /// time the applier reaches it (an attribute refresh between the pass's
+    /// guard and the applier's) is superseded (PR review).
+    #[tokio::test]
+    async fn test_a_policy_disconnect_of_a_node_approved_again_is_superseded() {
+        let (asm, _db, node, id) = node_with_visa("fd5a:5052::357b").await;
+        // The pass judged the node invalid under this policy; it admits any
+        // node, as the node's refreshed attributes would.
+        asm.policy_mgr
+            .update_policy_from_container_bytes(crate::event_mgr::tests::make_node_join_policy(
+                None,
+            ))
+            .await
+            .unwrap();
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        let request = Disconnect {
+            policy: Some(vinst),
+            ..Disconnect::of(node, None, DisconnectReason::Admin)
+        };
+        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert!(held(&asm, node, id).await.actor, "the node is kept");
+    }
+
     /// A ValKey server on a free local port, for the throughput measurement,
     /// stopped when dropped.
     struct ValKey {
@@ -1225,6 +1352,7 @@ mod tests {
                         reason: DisconnectReason::Admin,
                         departure: None,
                         policy: None,
+                        asked_by: None,
                     };
                     disconnect_session(&asm, request, Requester::Service("measurement")).await
                 })
