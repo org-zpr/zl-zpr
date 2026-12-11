@@ -645,18 +645,25 @@ to the control path keeps them passing:
   queue holds 1024 operations. Identities are UUIDs the visa service mints.
 - **One transaction per operation is fast enough (J1 measurement).** Against a
   local ValKey (append-only, fsync every second) with 10,000 actors, the
-  applier ran 16,400 to 17,100 disconnects per second, against the target of
-  850 (`journal::tests::measure_applier_throughput`). Each operation costs
-  two store round trips (the outcome lookup and the commit), so the target
-  holds while each stays under about half a millisecond. The applier does not group commits.
-- **The applier looks up every operation's outcome record before it plans
-  it (J1, PR review).** The handler's lookup answers a retry of an applied
-  operation without queueing it; the applier's catches a retry queued while
-  its first attempt was still waiting, however many operations it waited
-  behind. A bounded in-memory set of recent identities was tried first and
-  dropped: a retry that waited behind more operations than it held was
-  planned again. A request whose handler lookup fails (the store is down) is
-  queued anyway, so its caller waits with the applier instead of failing.
+  applier ran 14,700 to 15,200 disconnects per second, against the target of
+  850 (`journal::tests::measure_applier_throughput`). The applier makes
+  one store round trip per operation (the commit), so the target holds
+  while that stays under about a millisecond; each submission also reads
+  its outcome record, outside the applier. The applier does not group commits.
+- **An identity is pending once (J1, PR review).** From its submission
+  until the applier has applied it, an operation is pending under its
+  identity, and a duplicate submitted meanwhile joins it and gets its
+  outcome; an identity is queued at most once, however long it waits. The
+  outcome record only answers retries that come after the reply, so its
+  retention does not depend on how long the queue waits. Two earlier rules
+  were tried and dropped, both of which re-planned a duplicate that waited
+  long: a bounded in-memory set of recent identities, and an outcome lookup
+  by the applier before each plan (a record expires). While the store does
+  not answer, a submission waits for its outcome lookup, as it would for
+  the applier. Every path that can submit an identity: the visa service's
+  own disconnects mint a new one each time, and so does `notifyDisconnect`
+  until nodes send one; a duplicate is so far possible only by
+  resubmitting an operation.
 - **The applier waits out only errors that can clear (J1, PR review).** One
   classifier (`journal::recoverable`) says which store errors the applier
   waits out: no connection, a dropped connection, a store asking to be

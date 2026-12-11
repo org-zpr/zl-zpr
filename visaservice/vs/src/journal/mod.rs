@@ -43,12 +43,13 @@
 pub(crate) mod disconnect;
 pub mod mark;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use admin_api_types::{JournalEntry, JournalInvalidated, JournalPage};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
@@ -167,7 +168,11 @@ pub(crate) struct About {
     pub invalidated: Option<(Vec<IpAddr>, u64)>,
 }
 
-/// An operation waiting in the queue, with where its caller waits for the
+/// Where the callers of a pending operation wait for its outcome: shared, so
+/// that a duplicate submitted meanwhile joins it ([Journal::submit]).
+type Waiting = futures::future::Shared<oneshot::Receiver<Committed>>;
+
+/// An operation waiting in the queue, with where its callers wait for the
 /// outcome.
 struct Queued {
     op: Operation,
@@ -198,10 +203,12 @@ pub struct Journal {
     /// (a second signal) returns only once the first has seen it end.
     stopping: tokio::sync::Mutex<()>,
     view: RwLock<View>,
-    /// The position of the last operation the applier has applied to memory:
-    /// a commit lands before its apply, so this trails [Self::position] while
-    /// an operation is between the two.
-    applied: std::sync::atomic::AtomicU64,
+    /// The operations submitted and not yet answered, by identity: one is
+    /// pending from its submission until the applier has applied it. A
+    /// duplicate of a pending operation joins it, so an identity is queued at
+    /// most once, however long it waits; the outcome record only has to
+    /// answer retries that come after the reply.
+    pending: Mutex<HashMap<OpId, Waiting>>,
 }
 
 impl Journal {
@@ -226,7 +233,7 @@ impl Journal {
             rx: Mutex::new(Some(rx)),
             applier: Mutex::new(None),
             stopping: tokio::sync::Mutex::new(()),
-            applied: position.into(),
+            pending: Mutex::new(HashMap::new()),
             view: RwLock::new(View {
                 position,
                 summaries: summaries.into(),
@@ -235,8 +242,13 @@ impl Journal {
     }
 
     /// Queue `op` and wait for its outcome. If an operation with the same
-    /// identity already committed, its outcome is returned and `op` is not
-    /// queued.
+    /// identity is pending, `op` joins it and gets its outcome; if one already
+    /// committed, its outcome is returned. Either way `op` is not queued.
+    ///
+    /// The submissions of one identity: a node's retried request (none on
+    /// the branch yet; identities are minted per request), and the visa
+    /// service's own operations, which mint a new identity each time. A
+    /// duplicate is so far possible only by resubmitting an [Operation].
     ///
     /// Once `op` is queued, the applier carries it out whether or not the
     /// caller is still waiting. A caller cancelled before that has not had it
@@ -251,29 +263,50 @@ impl Journal {
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
-        // The applier looks for an earlier outcome again when it takes the
-        // operation from the queue, so this read only saves a retry of an
-        // applied operation its wait in the queue.
-        match self.repo.outcome(&op.id).await {
-            // Applied already: answer from the record. One that has committed
-            // but is not yet applied is queued behind itself, and the applier
-            // answers it once memory has followed.
-            Ok(Some(committed)) if committed.position <= self.applied() => return Ok(committed),
-            Ok(_) => {}
-            // The store is down: queue it anyway, so it waits with the applier
-            // rather than fails.
-            Err(e) => {
-                warn!(target: JOURNAL, "cannot read the outcome record of operation {}: {e}; queueing it", op.id);
+        let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
+        let joined = self.join_or_begin(op.id);
+        let (reply, waiting) = match joined {
+            Err(waiting) => return waiting.await.map_err(|_| stopped()),
+            Ok(begun) => begun,
+        };
+        // Until it is queued, the operation is this call's: cancelled or
+        // failed before that, it is no longer pending.
+        let mut unqueued = Unqueued {
+            pending: Some(&self.pending),
+            id: op.id,
+        };
+        // Applied already, after a reply: answer from the record. While the
+        // store does not answer, the caller waits, as it would for the applier.
+        match self.read_outcome(&op.id).await? {
+            Some(committed) => {
+                let _ = reply.send(committed);
+            }
+            None => {
+                self.start(asm);
+                self.tx
+                    .send(Queued { op, reply })
+                    .await
+                    .map_err(|_| stopped())?;
+                // The applier answers it and ends its pending entry.
+                unqueued.disarm();
             }
         }
-        self.start(asm);
+        drop(unqueued);
+        waiting.await.map_err(|_| stopped())
+    }
+
+    /// Join the pending operation of identity `id` (`Err`, where its callers
+    /// wait), or, if there is none, make it pending (`Ok`, with the reply the
+    /// applier will send and where the callers wait for it).
+    fn join_or_begin(&self, id: OpId) -> Result<(oneshot::Sender<Committed>, Waiting), Waiting> {
+        let mut pending = self.pending.lock().expect("journal pending lock poisoned");
+        if let Some(waiting) = pending.get(&id) {
+            return Err(waiting.clone());
+        }
         let (reply, outcome) = oneshot::channel();
-        let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
-        self.tx
-            .send(Queued { op, reply })
-            .await
-            .map_err(|_| stopped())?;
-        outcome.await.map_err(|_| stopped())
+        let waiting = outcome.shared();
+        pending.insert(id, waiting.clone());
+        Ok((reply, waiting))
     }
 
     /// Start the applier for `asm`, unless it is running. The first
@@ -311,11 +344,6 @@ impl Journal {
             task.abort();
             let _ = task.await;
         }
-    }
-
-    /// The position of the last operation applied to memory.
-    fn applied(&self) -> u64 {
-        self.applied.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The last committed log position.
@@ -525,26 +553,50 @@ where
     }
 }
 
+/// Ends the pending entry of an operation [Journal::submit] has not queued,
+/// when dropped: its callers, the duplicates that joined it among them, get
+/// an error (its reply is dropped too).
+struct Unqueued<'a> {
+    /// The journal's pending operations; `None` once the operation is queued.
+    pending: Option<&'a Mutex<HashMap<OpId, Waiting>>>,
+    id: OpId,
+}
+
+impl Unqueued<'_> {
+    /// The operation is queued: the applier ends its pending entry.
+    fn disarm(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Drop for Unqueued<'_> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending {
+            pending
+                .lock()
+                .expect("journal pending lock poisoned")
+                .remove(&self.id);
+        }
+    }
+}
+
 /// The applier: take each queued operation in order, carry it out, and send
-/// its outcome to whoever still waits. An operation whose outcome record the
-/// store already holds (a retry of one that committed, however long it
-/// waited) is answered with that outcome instead. Ends when the assembly is
-/// dropped, or stops on a store error it cannot wait out (see
-/// [Journal::commit]); every caller then gets an error.
+/// its outcome to its callers. Each identity is queued at most once
+/// ([Journal::submit]). Ends when the assembly is dropped, or stops on a
+/// store error it cannot wait out (see [Journal::commit]); every caller then
+/// gets an error.
 async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
     while let Some(Queued { op, reply }) = rx.recv().await {
         let Some(asm) = asm.upgrade() else {
             return;
         };
-        let carried_out = match asm.journal.read_outcome(&op.id).await {
-            Ok(Some(earlier)) => Ok(earlier),
-            Ok(None) => apply(&asm, &op).await.inspect(|committed| {
-                asm.journal
-                    .applied
-                    .store(committed.position, std::sync::atomic::Ordering::SeqCst);
-            }),
-            Err(e) => Err(e),
-        };
+        let carried_out = apply(&asm, &op).await;
+        // Applied, or abandoned with the applier: either way no longer pending.
+        asm.journal
+            .pending
+            .lock()
+            .expect("journal pending lock poisoned")
+            .remove(&op.id);
         match carried_out {
             // A caller that went away no longer listens; the operation stands.
             Ok(committed) => {
@@ -1120,6 +1172,55 @@ mod tests {
         );
     }
 
+    /// A duplicate submitted while its first attempt is still pending gets
+    /// the first attempt's outcome however long it waits, even once the
+    /// outcome record has expired: it joins the pending attempt instead of
+    /// being queued itself (PR review: one queued past the record's retention
+    /// was planned again).
+    #[tokio::test]
+    async fn test_a_duplicate_of_a_pending_operation_outlives_the_outcome_record() {
+        use crate::db::DbConnection;
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3583").await;
+        let blocker = add_second_node(&asm, "fd5a:5052::3584").await;
+        let op = Operation::new(
+            OpKind::Disconnect(Disconnect::of(node, None, DisconnectReason::Admin)),
+            Requester::Service("test"),
+        );
+        let submit = |op: Operation| {
+            let asm = asm.clone();
+            tokio::spawn(async move { asm.journal.submit(&asm, op).await })
+        };
+        let wait = |notify: Arc<tokio::sync::Notify>| async move {
+            tokio::time::timeout(Duration::from_secs(5), notify.notified())
+                .await
+                .expect("the operation must reach its gate")
+        };
+
+        // The first attempt parks; an operation queues behind it, then the
+        // duplicate behind that.
+        let (first_parked, first_resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
+        let first = submit(op.clone());
+        wait(first_parked).await;
+        race_gate::disarm(&node);
+        let (blocker_parked, blocker_resume) = race_gate::arm(blocker, race_gate::Point::AfterPlan);
+        let blocking = spawn_disconnect(&asm, blocker);
+        let duplicate = submit(op.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // The first attempt commits; the applier parks on the next operation
+        // while the outcome record expires.
+        first_resume.notify_one();
+        let first = first.await.unwrap().unwrap();
+        wait(blocker_parked).await;
+        race_gate::disarm(&blocker);
+        db.del(&format!("journal:outcome:{}", op.id)).await.unwrap();
+        blocker_resume.notify_one();
+
+        blocking.await.unwrap().unwrap();
+        assert_eq!(duplicate.await.unwrap().unwrap(), first);
+        assert_eq!(asm.journal.position(), 2, "planned once");
+    }
+
     /// A duplicate that looked for its outcome before the first attempt
     /// committed, and then waited behind more operations than the applier
     /// remembers, still gets the first outcome: nothing is planned twice (PR
@@ -1249,6 +1350,56 @@ mod tests {
         assert_eq!(
             asm.actor_mgr.get_docking_node_for_adapter(&adapter),
             Some(node)
+        );
+    }
+
+    /// An adapter whose removal was cancelled once its detached actor write
+    /// had been sent is gone from the store and memory, but still docked
+    /// (`ActorMgr::remove_actor_by_zpr_addr_then` undocks after the write).
+    /// Its disconnect clears that docking, in the store and in memory (PR
+    /// review: the absent-actor plan left both behind).
+    #[tokio::test]
+    async fn test_a_disconnect_of_an_absent_docked_adapter_clears_its_docking() {
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3581").await;
+        let adapter: IpAddr = "fd5a:5052::3582".parse().unwrap();
+        dock_adapter(&asm, node, "fd5a:5052::3582").await;
+        // What a removal cancelled after its detached actor write leaves:
+        // the actor record gone, its docking not.
+        {
+            let actor_writes = asm.actor_mgr.hold_actor_writes().await;
+            let removal = actor_writes.plan_removal(&[adapter]);
+            db.atomic_pipeline(&actor_writes.ops(&removal).unwrap())
+                .await
+                .unwrap();
+            actor_writes.apply(removal);
+        }
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            asm.actor_mgr.get_docking_node_for_adapter(&adapter),
+            Some(node)
+        );
+
+        let outcome = disconnect(
+            &asm,
+            adapter,
+            DisconnectReason::Admin,
+            Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert_eq!(asm.actor_mgr.get_docking_node_for_adapter(&adapter), None);
+        assert!(
+            !db.dump(&["node:"])
+                .into_iter()
+                .any(|(key, members)| key.ends_with(":connections") && members.contains("3582")),
+            "the store's docking member is gone too"
         );
     }
 

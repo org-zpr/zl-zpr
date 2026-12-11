@@ -159,7 +159,7 @@ one to watch: the resend after the grant horizon of #248 (J4).
 
 | What | Target | Measured | Step |
 |---|---|---|---|
-| Applier throughput (operations per second) | at least connected actors / shortest attribute lifetime, with headroom, for the largest expected network: 850 for 10,000 actors (gate g385) | 16,400 to 17,100 disconnects per second, three runs: local ValKey 9.0.6 (append-only, fsync every second), 10,000 actors, 3,000 queued at once, release build (`journal::tests::measure_applier_throughput`). About two store round trips per operation (the outcome lookup and the commit); no group commit. | J1 |
+| Applier throughput (operations per second) | at least connected actors / shortest attribute lifetime, with headroom, for the largest expected network: 850 for 10,000 actors (gate g385) | 14,700 to 15,200 disconnects per second, three runs: local ValKey 9.0.6 (append-only, fsync every second), 10,000 actors, 3,000 queued at once, release build (`journal::tests::measure_applier_throughput`). The applier makes one store round trip per operation (the commit); each submission also reads its outcome record. No group commit. | J1 |
 | Policy-install plan time on a large synthetic network | short enough that joins queued behind it are not refused by node timeouts | | J3 |
 
 ## Left to the builder

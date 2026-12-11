@@ -379,7 +379,7 @@ fn plan(
         // A stored actor is gone, or the address never had one (an AAA actor a
         // node registered): only visas can be left at the address.
         Err(StoreError::NotFound(_)) if request.session.is_none() => {
-            return plan_visas_only(request, visa_writes);
+            return plan_visas_only(asm, request, visa_writes);
         }
         Err(StoreError::NotFound(_)) => {
             return Plan::none(Outcome::Superseded("the actor is gone".into()));
@@ -458,25 +458,29 @@ fn plan(
 }
 
 /// The plan for an address with no actor: revoke the visas it is the source
-/// or destination of, and change nothing else -- in particular, release no
-/// address, which may be one handed to a node that is joining. Superseded if
-/// there are none.
-fn plan_visas_only(request: &Disconnect, visa_writes: &HeldVisaWrites<'_>) -> Plan {
+/// or destination of, undock it if it is still docked (a removal cancelled
+/// after its actor write leaves the docking behind), and change nothing else
+/// -- in particular, release no address, which may be one handed to a node
+/// that is joining. Superseded if there is nothing to do.
+fn plan_visas_only(asm: &Assembly, request: &Disconnect, visa_writes: &HeldVisaWrites<'_>) -> Plan {
     let visas = match visa_writes.plan_revocation(&[request.addr], None) {
         Ok(visas) => visas,
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
-    if visas.count() == 0 {
+    let dock = asm.actor_mgr.get_docking_node_for_adapter(&request.addr);
+    if visas.count() == 0 && dock.is_none() {
         return Plan::none(Outcome::Superseded("the actor is gone".into()));
     }
+    let mut ops = visa_writes.ops(&visas);
+    ops.extend(dock.map(|node| NodeRepo::undock_op(&node, &request.addr)));
     Plan {
         outcome: Outcome::Applied,
         removed: Vec::new(),
         revoked_for: vec![request.addr],
         is_node: false,
-        dock: None,
+        dock,
         actors: None,
-        ops: visa_writes.ops(&visas),
+        ops,
         visas: Some(visas),
     }
 }
