@@ -78,6 +78,23 @@ fn vss_five_tuple(
     make_fivetuple_tcp(asm.config.get_vs_addr(), *node, 0, vss_port)
 }
 
+/// Whether `ft`, the five-tuple of a visa of `node`, is that of one of the node's core
+/// visas: its VSAPI pair ([vsapi_five_tuples]), or the visa service's VSS connection to it
+/// (`vs:0 -> node:port`, [vss_five_tuple], for whichever port the node registered: only its
+/// VSS worker holds it). Core visas follow the node's join and are revoked only when the
+/// join is over.
+pub(crate) fn is_core_flow(asm: &Assembly, node: &IpAddr, ft: &VsapiFiveTuple) -> bool {
+    // Equal as flows: both addresses, the protocol and both ports.
+    let same = |core: &VsapiFiveTuple| {
+        (core.source_addr, core.dest_addr, core.l4_protocol)
+            == (ft.source_addr, ft.dest_addr, ft.l4_protocol)
+            && (core.source_port, core.dest_port) == (ft.source_port, ft.dest_port)
+    };
+    let vsapi = vsapi_five_tuples(asm, node).ok();
+    let vss = vss_five_tuple(asm, node, ft.dest_port).ok();
+    vsapi.iter().flatten().chain(vss.iter()).any(same)
+}
+
 /// Serializes core-visa issuance, so the session check and the mint run as one step: a call
 /// for a session that has been replaced in the meantime fails its session check and mints
 /// nothing. The rejoin teardown takes it too ([lock_issuance]), so it never interleaves with

@@ -27,8 +27,9 @@ use crate::connection_control::{
     ConnectionControl, IdentIssuer, actor_session, attributes_dropped,
     logout_without_reauthorization,
 };
+use crate::core_visas::is_core_flow;
 use crate::counters::CounterType;
-use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaMetadata, VisaRevocation};
+use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
@@ -325,9 +326,8 @@ fn plan(
     // re-enrichment dropped the actor's trusted-service attributes, so what
     // they are now is unknown, and a deny rule on one cannot be judged: it
     // revokes every live visa of the actor instead (unknown means no), and
-    // the node asks again. Its visas to and from the visa service are judged
-    // as before: they follow the node's join, not its attributes
-    // ([follows_the_join]).
+    // the node asks again. Its core visas and bootstrap visas follow its
+    // join, not its attributes ([no_longer_allowed]).
     let visas = if may_revoke {
         let revoked = no_longer_allowed(asm, visa_writes, &actor, !without_enrichment);
         match visa_writes.plan_revocation_of(&revoked) {
@@ -352,10 +352,12 @@ fn plan(
 /// policy no longer allows with `actor` as it is about to be written, and
 /// every other actor as memory holds it. A visa that cannot be judged is
 /// revoked: unknown means no. A visa whose other actor is not stored (an
-/// anonymous AAA actor) is kept, as the sweep keeps it. When `actor` was not
-/// re-enriched (`enriched` false), its trusted-service attributes are
-/// unknown, so every visa is revoked unjudged except those that follow the
-/// node's join ([follows_the_join]).
+/// anonymous AAA actor) is kept, as the sweep keeps it. The node's core
+/// visas (`core_visas::is_core_flow`) are never revoked here: they follow its
+/// join, not its attributes, are revoked only when the join is over, and
+/// nothing renews one revoked. When `actor` was not re-enriched (`enriched`
+/// false), its trusted-service attributes are unknown, so every other visa
+/// is revoked unjudged, except a bootstrap visa, which its peering decides.
 fn no_longer_allowed(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
@@ -381,8 +383,11 @@ fn no_longer_allowed(
         .live_visas_of(&addr)
         .into_iter()
         .filter(|(id, metadata)| {
-            if !enriched && !follows_the_join(asm, metadata) {
-                return true;
+            if is_core_flow(asm, &addr, &metadata.five_tuple) {
+                return false; // it follows the join, not the actor's attributes
+            }
+            if !enriched && metadata.zpl != BOOTSTRAP_VISA_ZPL {
+                return true; // unknown means no
             }
             match visa_verdict(asm, metadata, &policy, actor_at) {
                 Ok(VisaRecheck::AllowSameRoute | VisaRecheck::SkipUnresolvedActor) => false,
@@ -395,18 +400,6 @@ fn no_longer_allowed(
         })
         .map(|(id, _)| id)
         .collect()
-}
-
-/// Whether a visa follows its node's join rather than the node's attributes:
-/// a bootstrap visa, or a core visa (the VS-API pair, the VSS visa), which
-/// has the visa service at one end. Revoking one ends the node's control
-/// channel, and core visas are revoked only when the join they belong to is
-/// over (`core_visas`).
-fn follows_the_join(asm: &Assembly, metadata: &VisaMetadata) -> bool {
-    let vs_addr = asm.config.get_vs_addr();
-    metadata.zpl == BOOTSTRAP_VISA_ZPL
-        || metadata.five_tuple.source_addr == vs_addr
-        || metadata.five_tuple.dest_addr == vs_addr
 }
 
 /// Bring memory in line with a reauthorize whose commit has landed, and
@@ -728,9 +721,10 @@ mod tests {
     /// visa of the actor rather than judging them on the attributes left:
     /// unknown means no. Here the `files` visa is allowed only while the
     /// trusted-service attribute `device.quarantined` is not `true`; judged
-    /// without that attribute it would be kept. The Zode's visa to the visa
-    /// service follows its join, not its attributes: it is judged as before,
-    /// and kept, so the Zode keeps its control channel.
+    /// without that attribute it would be kept. The Zode's core visa follows
+    /// its join, not its attributes, and is kept, so the Zode keeps its
+    /// control channel; another visa to the visa service's address is not a
+    /// core visa, and is revoked.
     #[tokio::test]
     async fn test_a_logout_without_re_enrichment_revokes_every_visa_of_the_actor() {
         for (cn, moved) in [("zode-357r11.zpr", true), ("zode-357r12.zpr", false)] {
@@ -766,13 +760,26 @@ mod tests {
                 .await
                 .unwrap();
             let visa = create_zode_files_visa(&asm, addr).await;
+            // The Zode's VS-API request flow (a core visa), and another flow
+            // to the visa service's address, which is not one.
             let vs_addr = asm.config.get_vs_addr();
+            let vsapi_port = asm
+                .config
+                .core
+                .vsapi_port
+                .unwrap_or(crate::config::VSAPI_PORT);
             let generation = asm.journal.mark.read().start();
-            let core = create_zode_visa_read_at(&asm, addr, vs_addr, 5002, generation)
-                .await
-                .expect("the visa to the visa service is stored")
-                .visa
-                .issuer_id;
+            let mut to_vs = Vec::new();
+            for (src_port, port) in [(0, vsapi_port), (40000, 5002)] {
+                let stored =
+                    create_zode_visa_read_at(&asm, addr, src_port, vs_addr, port, generation)
+                        .await
+                        .expect("the visa to the visa service is stored");
+                to_vs.push(stored.visa.issuer_id);
+            }
+            let [core, other] = to_vs[..] else {
+                unreachable!()
+            };
 
             let mut request = renewal_of(&asm, addr);
             request.logout = true;
@@ -804,6 +811,10 @@ mod tests {
             assert!(
                 !revoked.contains(&core),
                 "moved: {moved}: core visa revoked"
+            );
+            assert!(
+                revoked.contains(&other),
+                "moved: {moved}: visa to the VS kept"
             );
         }
     }
