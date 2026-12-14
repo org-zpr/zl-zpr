@@ -176,7 +176,12 @@ pub(super) async fn run(
     let about = About {
         kind: "connect",
         actors: addr.into_iter().collect(),
-        epoch: Some(position),
+        // Only an adapter that docks starts a session: its epoch.
+        epoch: plan
+            .actor
+            .as_ref()
+            .is_some_and(|actor| !actor.is_node())
+            .then_some(position),
         cause: None,
         invalidated: None,
     };
@@ -318,6 +323,11 @@ fn plan_node(
     actor_writes: &HeldActorWrites,
 ) -> Result<Plan, String> {
     let addr = *actor.get_zpr_addr().expect("the plan gave it an address");
+    // The router refuses a link from a node to itself, so the plan does too:
+    // a commit memory cannot follow must never land.
+    if addr == via {
+        return Err("a node cannot connect through itself".into());
+    }
     let link = asm
         .policy_mgr
         .get_current_snapshot()
