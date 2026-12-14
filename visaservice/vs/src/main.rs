@@ -649,6 +649,13 @@ pub(crate) async fn release_held_locks(db: &dyn DbConnection) {
 /// process, if it still runs, loses the lock at its next renewal and its
 /// journal commits stop at once (the takeover fires their WATCH).
 ///
+/// A takeover does not wait for a confirmed handoff, by design
+/// (docs/VS_CONTROL_JOURNAL.md, Design decisions): waiting for the old lock to
+/// expire would add up to `VALKEY_LOCK_TIMEOUT` to every crash restart. Two
+/// live processes of one identity are an operator error; until this change
+/// both kept the lock for as long as they ran, while now the earlier one
+/// stops within one renewal period (`VALKEY_LOCK_REFRESH_SECS`).
+///
 /// ## Errors
 /// A message to exit with: another identity holds the lock, or the store
 /// failed.
