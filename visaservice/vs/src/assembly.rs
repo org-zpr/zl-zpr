@@ -212,20 +212,18 @@ pub mod tests {
 
         // Every assembly holds the instance lock, as the visa service does: a
         // journal commit is fenced on it. One identity for every test assembly,
-        // so one restarted on the same store takes it over.
+        // so one restarted on the same store takes it over, as a restarted
+        // process does.
         let instance = crate::db::LockDescriptor::new(
             crate::db::LockType::VsInstance,
             TEST_INSTANCE.to_string(),
             std::time::Duration::from_secs(86400),
         );
-        assert!(
-            db_handle.acquire_or_renew_lock(&instance).await.unwrap(),
+        assert_ne!(
+            db_handle.acquire_lock(&instance).await.unwrap(),
+            crate::db::LockAcquired::Refused,
             "the test assembly takes the instance lock"
         );
-        // And claims the applier before it loads anything, as `main` does.
-        let claim = crate::journal::Journal::claim(db_handle.clone())
-            .await
-            .unwrap();
 
         let policy_repo = PolicyRepo::new(db_handle.clone());
 
@@ -243,10 +241,9 @@ pub mod tests {
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
         let mark = Arc::new(crate::journal::mark::InvalidationMark::default());
-        let journal =
-            crate::journal::Journal::load(db_handle.clone(), mark.clone(), instance, claim)
-                .await
-                .expect("the journal loads");
+        let journal = crate::journal::Journal::load(db_handle.clone(), mark.clone(), instance)
+            .await
+            .expect("the journal loads");
         let policy_actor_reader = actor_repo.reader();
         let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());

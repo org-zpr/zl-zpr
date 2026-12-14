@@ -18,8 +18,8 @@ pub use db_redis::RedisDb;
 pub(crate) use db_redis::{exec_fenced, watch_fence};
 pub use denylist::BootstrapDenylist;
 pub use journal::{
-    JournalRepo, KEY_APPLIER as JOURNAL_APPLIER_KEY, KEY_POSITION as JOURNAL_POSITION_KEY,
-    SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT, commit_ops as journal_commit_ops,
+    JournalRepo, KEY_POSITION as JOURNAL_POSITION_KEY, SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT,
+    commit_ops as journal_commit_ops,
 };
 pub use link::LinkRepo;
 pub use node::{Node, NodeRepo};
@@ -118,12 +118,22 @@ pub trait DbConnection: Send + Sync {
     /// Remove all data from the database.
     async fn clear_state(&self) -> DbResult<()>;
 
-    /// Returns TRUE if we were able to acquire or re-acquire a lock specified by the descriptor.
-    /// Whent the lock is acquired or renewed the TTL will be extended by the timeout specified in the descriptor.
-    async fn acquire_or_renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool>;
+    /// Take the lock `desc` names, once, at startup: an absent (or expired)
+    /// lock is taken; a lock whose value names `desc`'s identity, with any
+    /// token, is taken over (an earlier process of this identity left it, or
+    /// still runs and loses it); a lock of another identity is refused. A
+    /// lock taken is set to `desc`'s value, expiring after its timeout.
+    async fn acquire_lock(&self, desc: &LockDescriptor) -> DbResult<LockAcquired>;
 
-    /// Returns TRUE if we were able to release a lock specified by the descriptor, or if no lock exists.
-    /// Returns FALSE only if the lock exists but is not "ours".
+    /// Renew the lock `desc` names: true, and its expiry pushed out by the
+    /// timeout, if it holds `desc`'s full value; false otherwise. A renewal
+    /// never takes a lock, not even one of the same identity: two live
+    /// processes would trade it back and forth.
+    async fn renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool>;
+
+    /// Release the lock `desc` names if it holds `desc`'s full value. True if
+    /// it was released or absent, false if it holds another value, which is
+    /// left alone.
     #[allow(dead_code)]
     async fn release_lock(&self, desc: &LockDescriptor) -> DbResult<bool>;
 }
@@ -141,55 +151,82 @@ pub enum Fenced {
     Aborted,
 }
 
+/// How a startup acquire of a lock ended ([DbConnection::acquire_lock]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockAcquired {
+    /// The lock was absent or expired, and is ours.
+    Taken,
+    /// The lock held this identity under another process's token, and is
+    /// ours now.
+    TakenOver,
+    /// Another identity holds the lock.
+    Refused,
+}
+
+/// A lock in the store, as one process holds it. Its value is
+/// `<token>:<identity>`: the token is a UUID new to this process, fixed
+/// length and first, so the identity part reads back unambiguously whatever
+/// characters an identity holds. Renewal, release and the journal's commit
+/// fence compare the full value, so a process acts on the lock only while it
+/// is this process's; a startup acquire compares the identity part, so a
+/// restart takes over the lock its crashed predecessor left behind.
 #[derive(Clone)]
 pub struct LockDescriptor {
     key: String,
     ident: String,
+    value: String,
     timeout: Duration,
 }
 
 impl LockDescriptor {
-    /// Create LockDescriptor.
-    ///
-    /// The `ident` is a string that identifies the owner of the lock.  It can be any string,
-    /// but should be unique to the owner (e.g. a UUID or hostname).
-    ///
-    /// The `timeout` is how long the lock should be held before it expires and can be acquired
-    /// by someone else.
+    /// The length of the token that starts a lock value: a hyphenated UUID.
+    pub const TOKEN_LEN: usize = 36;
+
+    /// A lock of type `ltype` held by this process under identity `ident`,
+    /// with a new token. `timeout` is how long the lock lasts unrenewed.
     pub fn new(ltype: LockType, ident: String, timeout: Duration) -> Self {
         let key = match ltype {
-            LockType::VsInstance => format!("lock:vsinstance"),
+            LockType::VsInstance => "lock:vsinstance".to_string(),
         };
+        let token = uuid::Uuid::new_v4().hyphenated().to_string();
+        debug_assert_eq!(token.len(), Self::TOKEN_LEN);
         LockDescriptor {
             key,
+            value: format!("{token}:{ident}"),
             ident,
             timeout,
         }
     }
-}
 
-impl LockDescriptor {
     /// The lock's store key.
     pub fn key(&self) -> &str {
         &self.key
     }
 
-    /// Who holds the lock when it is ours: this instance's identity.
-    pub fn ident(&self) -> &str {
-        &self.ident
+    /// The value the lock holds while it is this process's.
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// Whether a lock value `held` names this lock's identity, under any
+    /// token.
+    pub fn same_identity(&self, held: &str) -> bool {
+        held.len() > Self::TOKEN_LEN
+            && held.as_bytes()[Self::TOKEN_LEN] == b':'
+            && held.get(Self::TOKEN_LEN + 1..) == Some(self.ident.as_str())
     }
 }
 
 impl Hash for LockDescriptor {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.key.hash(state);
-        self.ident.hash(state);
+        self.value.hash(state);
     }
 }
 
 impl PartialEq for LockDescriptor {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.ident == other.ident
+        self.key == other.key && self.value == other.value
     }
 }
 

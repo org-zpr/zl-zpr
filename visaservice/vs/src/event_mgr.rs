@@ -44,11 +44,35 @@ pub enum VsEvent {
 #[derive(Clone)]
 pub struct EventMgr {
     event_queue: mpsc::Sender<VsEvent>,
+    /// The policy generation whose re-authentication the policy passes have
+    /// asked for, and the nodes asked so far ([EventMgr::first_reauth_asks]).
+    /// Memory only: after a restart every node is asked again, as before.
+    /// Shared by the clones of this manager.
+    reauth_asked: Arc<std::sync::Mutex<(u64, HashSet<IpAddr>)>>,
 }
 
 impl EventMgr {
     pub fn new(event_queue: mpsc::Sender<VsEvent>) -> Self {
-        EventMgr { event_queue }
+        EventMgr {
+            event_queue,
+            reauth_asked: Default::default(),
+        }
+    }
+
+    /// Of `nodes`, those not yet asked to re-authenticate under policy
+    /// generation `vinst`, which are now taken as asked. A policy pass that
+    /// leaves nodes it could not disconnect is retried, and the retry asks only
+    /// nodes no earlier pass of that generation asked: a node needs asking once.
+    fn first_reauth_asks(&self, vinst: u64, nodes: &[IpAddr]) -> Vec<IpAddr> {
+        let mut asked = self.reauth_asked.lock().expect("reauth_asked poisoned");
+        if asked.0 != vinst {
+            *asked = (vinst, HashSet::new());
+        }
+        nodes
+            .iter()
+            .copied()
+            .filter(|naddr| asked.1.insert(*naddr))
+            .collect()
     }
 
     /// Non-blocking enqueue; false when the queue is full. Test-only: lets a
@@ -335,7 +359,8 @@ pub(crate) async fn send_topology_to(asm: &Assembly, psnap: &PolicySnapshot, nod
 
 /// Push a policy pass's results to each of `node_addrs` over its VSS: the node's
 /// topology under `psnap`, then the current auth-services list (OIDC providers are
-/// declared in policy, so it can change with it), then -- if `request_reauth` -- the
+/// declared in policy, so it can change with it), then -- if `request_reauth`, and no
+/// earlier pass under this policy asked the node ([EventMgr::first_reauth_asks]) -- the
 /// request to re-authenticate the node and its docked adapters (zipline#123).
 ///
 /// One detached task per node (g101): a node whose VSS is slow or unreachable, where
@@ -357,6 +382,14 @@ async fn push_policy_to_nodes(
     if node_addrs.is_empty() {
         return;
     }
+    let reauth_asks: HashSet<IpAddr> = if request_reauth {
+        asm.event_mgr
+            .first_reauth_asks(psnap.vinst(), node_addrs)
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
         Ok(services) => Some(services),
         Err(e) => {
@@ -372,6 +405,7 @@ async fn push_policy_to_nodes(
         let psnap = psnap.clone();
         let services = services.clone();
         let asm = asm.clone();
+        let request_reauth = reauth_asks.contains(&naddr);
         tokio::spawn(async move {
             if let Err(e) = vss.set_topology(psnap).await {
                 error!(target: EVENT, "failed to set topology for node {naddr}: {e}");
@@ -1530,6 +1564,90 @@ pub(crate) mod tests {
         let live = asm.actor_mgr.list_node_addrs().await.unwrap();
         assert!(live.contains(&nodes[0]), "the rejected node stays");
         assert!(!live.contains(&nodes[1]), "the other node is disconnected");
+    }
+
+    /// A policy pass retried because a node was set apart asks the nodes it
+    /// already asked to re-authenticate for that policy no more: once per
+    /// node and policy (local Codex review, P2).
+    #[tokio::test]
+    async fn test_a_retried_policy_pass_asks_each_node_to_reauthenticate_once() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{make_adapter_actor_defexp, policy_with_peerings_and_node_cns};
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let kept: IpAddr = "fd5a:5052::3c1".parse().unwrap();
+        let rejected: IpAddr = "fd5a:5052::3c2".parse().unwrap();
+        for (addr, cn, substrate) in [
+            ("fd5a:5052::3c1", "node-3c1", "[fd5a:5052::13c1]:1234"),
+            ("fd5a:5052::3c2", "node-3c2", "[fd5a:5052::13c2]:1234"),
+        ] {
+            asm.actor_mgr
+                .add_node(
+                    &make_node_actor_defexp(addr, cn, substrate),
+                    false,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            asm.topo_mgr.add_node(addr.parse().unwrap()).unwrap();
+        }
+        // The disconnect of the node the policy drops is rejected: its docking
+        // set does not decode.
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &make_adapter_actor_defexp("fd5a:5052::3c3", "adapter-3c3"),
+                &rejected,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let docking = db
+            .dump(&["node:"])
+            .into_keys()
+            .find(|key| key.ends_with(":connections"))
+            .unwrap();
+        db.sadd(&docking, "not-an-address").await.unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
+        asm.vss_mgr.insert_test_handle(kept, cmd_tx);
+        let asked = Arc::new(std::sync::Mutex::new(0));
+        tokio::spawn({
+            let asked = asked.clone();
+            async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        crate::vss::VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
+                            *asked.lock().unwrap() += 1;
+                            let _ = resp_tx.send(Ok(addrs.len()));
+                        }
+                        crate::vss::VssCmd::SetTopology(_, resp_tx) => {
+                            let _ = resp_tx.send(Ok(()));
+                        }
+                        crate::vss::VssCmd::SetServices(_, resp_tx) => {
+                            let _ = resp_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        asm.policy_mgr
+            .update_policy_from_container_bytes(policy_with_peerings_and_node_cns(
+                &[],
+                &[(kept, "node-3c1")],
+            ))
+            .await
+            .unwrap();
+
+        for _ in 0..3 {
+            assert_eq!(policy_pass(&asm).await.unwrap(), PolicyPass::NodesLeft);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while *asked.lock().unwrap() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*asked.lock().unwrap(), 1, "asked once for this policy");
     }
 
     /// zl-zipline#290, changed by the control journal (zl-zipline#356): a disconnect
@@ -2778,6 +2896,68 @@ pub(crate) mod tests {
             .unwrap();
         policy_pass(&asm).await.unwrap();
         assert!(asm.topo_mgr.get_best_route(&a, &b).is_some());
+    }
+
+    /// A pass whose only connected node is set apart (its disconnect was
+    /// rejected) reconciles no link, so it withholds the transit grant: the
+    /// node's links stay as they were, unjudged by this policy (local Codex
+    /// review, P1).
+    #[tokio::test]
+    async fn test_a_pass_with_only_set_apart_nodes_withholds_the_transit_grant() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{TRANSIT_NODE_C, make_adapter_actor_defexp, transit_policy};
+        use libeval::route::LinkId;
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let a: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
+        let b: IpAddr = "fd5a:5052:3000::2".parse().unwrap();
+        let c: IpAddr = TRANSIT_NODE_C.parse().unwrap();
+        for n in [a, b, c] {
+            asm.topo_mgr.add_node(n).unwrap();
+        }
+        asm.topo_mgr
+            .add_link(a, c, LinkId("ac".into()), vec![], 1)
+            .unwrap();
+        asm.topo_mgr
+            .add_link(c, b, LinkId("cb".into()), vec![], 1)
+            .unwrap();
+        // The one connected node: the policy does not approve it, and its
+        // disconnect is rejected (its docking set does not decode).
+        let x: IpAddr = "fd5a:5052::3b1".parse().unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp("fd5a:5052::3b1", "node-3b1", "[fd5a:5052::13b1]:1234"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        asm.topo_mgr.add_node(x).unwrap();
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &make_adapter_actor_defexp("fd5a:5052::3b2", "adapter-3b2"),
+                &x,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let docking = db
+            .dump(&["node:"])
+            .into_keys()
+            .find(|key| key.ends_with(":connections"))
+            .unwrap();
+        db.sadd(&docking, "not-an-address").await.unwrap();
+
+        asm.policy_mgr
+            .update_policy_from_container_bytes(transit_policy(&[c]))
+            .await
+            .unwrap();
+        assert_eq!(policy_pass(&asm).await.unwrap(), PolicyPass::NodesLeft);
+        assert!(
+            asm.topo_mgr.get_best_route(&a, &b).is_none(),
+            "no transit is granted while the set-apart node's links are unjudged"
+        );
     }
 
     /// A policy update reconciles the actors behind live visas before it sweeps them.

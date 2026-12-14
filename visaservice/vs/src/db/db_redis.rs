@@ -3,7 +3,7 @@ use redis::Script;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::Mutex;
 
-use crate::db::{DbConnection, DbOp, DbResult, Fenced, LockDescriptor};
+use crate::db::{DbConnection, DbOp, DbResult, Fenced, LockAcquired, LockDescriptor};
 
 /// The connection the journal's applier commits on
 /// ([DbConnection::fenced_commit]). Not a `ConnectionManager`: that one
@@ -73,7 +73,7 @@ impl RedisDb {
 
         let res: i64 = script
             .key(&desc.key)
-            .arg(&desc.ident)
+            .arg(&desc.value)
             .invoke_async(&mut conn)
             .await?;
         Ok(res >= 1)
@@ -266,42 +266,64 @@ impl DbConnection for RedisDb {
         released
     }
 
-    async fn acquire_or_renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
+    async fn acquire_lock(&self, desc: &LockDescriptor) -> DbResult<LockAcquired> {
         // Note that this holds the lock across the redis I/O call.
         let mut locks_guard = self.locks.lock().await;
         let mut conn = self.mgr.clone();
+        // ARGV: our value, the timeout in ms, the length of the token that
+        // starts every value, and our identity.
         let script = Script::new(
             r"
                 local current = redis.call('GET', KEYS[1])
+                local token_len = tonumber(ARGV[3])
                 if current == false then
-                    -- Key doesn't exist, acquire it
                     redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
                     return 1
-                elseif current == ARGV[1] then
-                    -- We hold the lock, reset the TTL
-                    redis.call('PEXPIRE', KEYS[1], ARGV[2])
-                    return 1
+                elseif string.sub(current, token_len + 1, token_len + 1) == ':'
+                    and string.sub(current, token_len + 2) == ARGV[4] then
+                    -- An earlier process of this identity: take it over.
+                    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+                    return 2
                 else
-                    -- Someone else holds it
+                    -- Another identity holds it.
                     return 0
                 end
             ",
         );
-
         let res: i64 = script
             .key(&desc.key)
+            .arg(&desc.value)
+            .arg(desc.timeout.as_millis() as u64)
+            .arg(LockDescriptor::TOKEN_LEN)
             .arg(&desc.ident)
+            .invoke_async(&mut conn)
+            .await?;
+        let taken = match res {
+            1 => LockAcquired::Taken,
+            2 => LockAcquired::TakenOver,
+            _ => return Ok(LockAcquired::Refused),
+        };
+        locks_guard.insert(desc.clone());
+        Ok(taken)
+    }
+
+    async fn renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
+        let mut conn = self.mgr.clone();
+        let script = Script::new(
+            r"
+                if redis.call('GET', KEYS[1]) == ARGV[1] then
+                    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+                    return 1
+                end
+                return 0
+            ",
+        );
+        let res: i64 = script
+            .key(&desc.key)
+            .arg(&desc.value)
             .arg(desc.timeout.as_millis() as u64)
             .invoke_async(&mut conn)
             .await?;
-
-        // Note: it is possible for the LUA to run, but to then lose the return message from redis.
-        // Since we are running REDIS on localhost this is unlikely. If that were to happen we would
-        // end up with the lock in redis but not in our local set.
-
-        if res == 1 {
-            locks_guard.insert(desc.clone());
-        }
         Ok(res == 1)
     }
 

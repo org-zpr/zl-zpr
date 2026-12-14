@@ -1,13 +1,12 @@
 //! Fake database backend for testing.
 
-use dashmap::mapref::entry::Entry as DashEntry;
 use dashmap::{DashMap, DashSet};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
-use crate::db::{DbConnection, DbOp, DbResult, Fenced, LockDescriptor};
+use crate::db::{DbConnection, DbOp, DbResult, Fenced, LockAcquired, LockDescriptor};
 
 /// Fault-injection mode for a specific write op, used by write-through tests.
 #[allow(dead_code)]
@@ -830,66 +829,61 @@ impl DbConnection for FakeDb {
         Ok(())
     }
 
-    async fn acquire_or_renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
+    async fn acquire_lock(&self, desc: &LockDescriptor) -> DbResult<LockAcquired> {
         let _rlock = self.lock.read().await;
-        match self.store.entry(desc.key.clone()) {
-            DashEntry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
-                if entry.exp < Instant::now() {
-                    // Lock expired, so we can take it.
-                    entry.exp = Instant::now() + desc.timeout;
-                    entry.value = FakeDbValue::Str(desc.ident.clone());
-                    Ok(true)
-                } else {
-                    // Not expired. Is it ours?
-                    match &entry.value {
-                        FakeDbValue::Str(s) => {
-                            if s == &desc.ident {
-                                // It's our lock, we can renew it.
-                                entry.exp = Instant::now() + desc.timeout;
-                                Ok(true)
-                            } else {
-                                // Not our lock and not expired, can't take it.
-                                Ok(false)
-                            }
-                        }
-                        _ => panic!("found a lock value that is not a string"),
-                    }
-                }
-            }
-            DashEntry::Vacant(vac) => {
-                // Key absent: insert atomically under the shard lock.
-                vac.insert(Entry::new_ex(
-                    FakeDbValue::Str(desc.ident.clone()),
-                    desc.timeout.as_secs(),
-                ));
-                Ok(true)
-            }
+        let taken = match self.live_lock_value(desc) {
+            None => LockAcquired::Taken,
+            Some(held) if desc.same_identity(&held) => LockAcquired::TakenOver,
+            Some(_) => return Ok(LockAcquired::Refused),
+        };
+        self.store.insert(
+            desc.key().to_string(),
+            Entry {
+                value: FakeDbValue::Str(desc.value().to_string()),
+                exp: Instant::now() + desc.timeout,
+            },
+        );
+        Ok(taken)
+    }
+
+    async fn renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
+        let _rlock = self.lock.read().await;
+        if self.live_lock_value(desc).as_deref() != Some(desc.value()) {
+            return Ok(false);
         }
+        if let Some(mut entry) = self.store.get_mut(desc.key()) {
+            entry.exp = Instant::now() + desc.timeout;
+        }
+        Ok(true)
     }
 
     async fn release_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
         let _rlock = self.lock.read().await;
-        if let Some(entry) = self.store.get(&desc.key) {
-            if entry.exp >= Instant::now() {
-                // Not expired. Is it ours?
-                match &entry.value {
-                    FakeDbValue::Str(s) => {
-                        if s != &desc.ident {
-                            // Not our lock.
-                            return Ok(false);
-                        }
-                    }
-                    _ => panic!("found a lock value that is not a string"),
-                }
+        match self.live_lock_value(desc) {
+            None => Ok(true),
+            Some(held) if held == desc.value() => {
+                self.store.remove(desc.key());
+                Ok(true)
             }
-        } else {
-            // not there
-            return Ok(true);
+            Some(_) => Ok(false),
         }
-        // Either expired or ours, we can delete it.
-        self.store.remove(&desc.key);
-        Ok(true)
+    }
+}
+
+impl FakeDb {
+    /// The value the lock `desc` names holds, unless it is absent or expired.
+    ///
+    /// ## Panics
+    /// If the lock key holds something other than a string.
+    fn live_lock_value(&self, desc: &LockDescriptor) -> Option<String> {
+        let entry = self.store.get(desc.key())?;
+        if entry.exp < Instant::now() {
+            return None;
+        }
+        match &entry.value {
+            FakeDbValue::Str(held) => Some(held.clone()),
+            _ => panic!("found a lock value that is not a string"),
+        }
     }
 }
 
@@ -1073,82 +1067,130 @@ mod test {
         )
     }
 
-    // --- acquire_or_renew_lock ---
+    // --- acquire_lock, renew_lock, release_lock (lock value per process) ---
 
+    /// An absent lock is taken.
     #[tokio::test]
     async fn test_lock_acquire_fresh() {
         let db = FakeDb::new();
         let lock = make_lock("owner-a");
-        let acquired = db.acquire_or_renew_lock(&lock).await.unwrap();
-        assert!(acquired);
+        assert_eq!(db.acquire_lock(&lock).await.unwrap(), LockAcquired::Taken);
+        assert_eq!(
+            db.get(lock.key()).await.unwrap().as_deref(),
+            Some(lock.value())
+        );
     }
 
+    /// The process holding the lock renews it.
     #[tokio::test]
     async fn test_lock_renew_own_lock() {
         let db = FakeDb::new();
         let lock = make_lock("owner-a");
-        db.acquire_or_renew_lock(&lock).await.unwrap();
-        // Second call by the same owner should succeed (renew).
-        let renewed = db.acquire_or_renew_lock(&lock).await.unwrap();
-        assert!(renewed);
+        db.acquire_lock(&lock).await.unwrap();
+        assert!(db.renew_lock(&lock).await.unwrap());
     }
 
+    /// A lock held by another identity is refused.
     #[tokio::test]
     async fn test_lock_blocked_by_other_owner() {
         let db = FakeDb::new();
         let lock_a = make_lock("owner-a");
         let lock_b = make_lock("owner-b");
-        db.acquire_or_renew_lock(&lock_a).await.unwrap();
-        let acquired = db.acquire_or_renew_lock(&lock_b).await.unwrap();
-        assert!(!acquired);
+        db.acquire_lock(&lock_a).await.unwrap();
+        assert_eq!(
+            db.acquire_lock(&lock_b).await.unwrap(),
+            LockAcquired::Refused
+        );
+        assert!(!db.renew_lock(&lock_b).await.unwrap());
     }
 
+    /// A startup acquire takes over a lock an earlier process of the same
+    /// identity left behind, at once; the earlier process's renewal then
+    /// finds the lock lost, and its release leaves the new lock alone.
+    #[tokio::test]
+    async fn test_lock_same_identity_start_takes_over() {
+        let db = FakeDb::new();
+        let earlier = make_lock("owner-a");
+        let later = make_lock("owner-a");
+        assert_ne!(earlier.value(), later.value(), "one value per process");
+        db.acquire_lock(&earlier).await.unwrap();
+        assert_eq!(
+            db.acquire_lock(&later).await.unwrap(),
+            LockAcquired::TakenOver
+        );
+        assert!(
+            !db.renew_lock(&earlier).await.unwrap(),
+            "the earlier process lost it"
+        );
+        assert!(!db.release_lock(&earlier).await.unwrap());
+        assert_eq!(
+            db.get(later.key()).await.unwrap().as_deref(),
+            Some(later.value())
+        );
+        assert!(db.renew_lock(&later).await.unwrap());
+    }
+
+    /// A renewal never takes over, not even a lock of the same identity:
+    /// two live processes would trade it back and forth.
+    #[tokio::test]
+    async fn test_lock_renew_never_takes_over() {
+        let db = FakeDb::new();
+        let earlier = make_lock("owner-a");
+        let later = make_lock("owner-a");
+        db.acquire_lock(&later).await.unwrap();
+        assert!(!db.renew_lock(&earlier).await.unwrap());
+        assert_eq!(
+            db.get(later.key()).await.unwrap().as_deref(),
+            Some(later.value())
+        );
+        // Nor does it take an absent lock.
+        db.release_lock(&later).await.unwrap();
+        assert!(!db.renew_lock(&earlier).await.unwrap());
+        assert_eq!(db.get(earlier.key()).await.unwrap(), None);
+    }
+
+    /// An expired lock of another identity is taken.
     #[tokio::test(start_paused = true)]
     async fn test_lock_takeover_after_expiry() {
         let db = FakeDb::new();
         let lock_a = make_lock("owner-a");
         let lock_b = make_lock("owner-b");
-        db.acquire_or_renew_lock(&lock_a).await.unwrap();
+        db.acquire_lock(&lock_a).await.unwrap();
         // Advance past the 60-second TTL.
         tokio::time::advance(Duration::from_secs(61)).await;
-        let acquired = db.acquire_or_renew_lock(&lock_b).await.unwrap();
-        assert!(acquired);
+        assert_eq!(db.acquire_lock(&lock_b).await.unwrap(), LockAcquired::Taken);
     }
 
-    // --- release_lock ---
-
+    /// A released lock can be taken by another identity.
     #[tokio::test]
     async fn test_lock_release_own_lock() {
         let db = FakeDb::new();
         let lock = make_lock("owner-a");
-        db.acquire_or_renew_lock(&lock).await.unwrap();
-        let released = db.release_lock(&lock).await.unwrap();
-        assert!(released);
-        // After release, another owner should be able to acquire.
+        db.acquire_lock(&lock).await.unwrap();
+        assert!(db.release_lock(&lock).await.unwrap());
         let lock_b = make_lock("owner-b");
-        let acquired = db.acquire_or_renew_lock(&lock_b).await.unwrap();
-        assert!(acquired);
+        assert_eq!(db.acquire_lock(&lock_b).await.unwrap(), LockAcquired::Taken);
     }
 
+    /// A release by another identity leaves the lock held.
     #[tokio::test]
     async fn test_lock_release_not_owner() {
         let db = FakeDb::new();
         let lock_a = make_lock("owner-a");
         let lock_b = make_lock("owner-b");
-        db.acquire_or_renew_lock(&lock_a).await.unwrap();
-        let released = db.release_lock(&lock_b).await.unwrap();
-        assert!(!released);
-        // Lock should still be held by owner-a.
-        let still_blocked = db.acquire_or_renew_lock(&lock_b).await.unwrap();
-        assert!(!still_blocked);
+        db.acquire_lock(&lock_a).await.unwrap();
+        assert!(!db.release_lock(&lock_b).await.unwrap());
+        assert_eq!(
+            db.acquire_lock(&lock_b).await.unwrap(),
+            LockAcquired::Refused
+        );
     }
 
+    /// Releasing a lock that was never taken succeeds (idempotent).
     #[tokio::test]
     async fn test_lock_release_nonexistent() {
         let db = FakeDb::new();
         let lock = make_lock("owner-a");
-        // Releasing a lock that was never acquired should succeed (idempotent).
-        let released = db.release_lock(&lock).await.unwrap();
-        assert!(released);
+        assert!(db.release_lock(&lock).await.unwrap());
     }
 }

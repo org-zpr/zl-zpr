@@ -80,9 +80,6 @@ pub const PAGE_MAX: usize = crate::db::JOURNAL_SUMMARIES_KEPT as usize;
 /// The longest the applier waits between two attempts to reach the store.
 const STORE_RETRY_MAX: Duration = Duration::from_secs(2);
 
-/// This process's claim on the journal's applier ([Journal::claim]).
-pub struct ApplierClaim(String);
-
 /// The identity of an operation: its outcome record's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpId(uuid::Uuid);
@@ -201,15 +198,11 @@ pub struct Journal {
     pub mark: Arc<InvalidationMark>,
     db: Arc<dyn DbConnection>,
     repo: JournalRepo,
-    /// The instance lock this visa service holds: every commit is fenced on
-    /// it ([Journal::commit]).
+    /// The instance lock this process holds: every commit is fenced on its
+    /// value, which is this process's alone ([LockDescriptor]), so a later
+    /// process that takes the lock over stops this one's commits
+    /// ([Journal::commit]).
     instance: LockDescriptor,
-    /// This process's applier token, claimed at load: every commit is fenced
-    /// on it too. The instance lock names the service's identity, which a
-    /// second process launched with the same identity shares; the token is
-    /// this process's alone, so the last one loaded is the only one that
-    /// commits.
-    applier_token: String,
     tx: mpsc::Sender<Queued>,
     /// The queue's receiving end, until the applier takes it ([Self::start]).
     rx: Mutex<Option<mpsc::Receiver<Queued>>>,
@@ -236,8 +229,9 @@ impl Journal {
     /// The journal over `db`, starting from what the store holds: the last
     /// position and the kept summaries. `mark` is the in-progress mark, which
     /// the revocation ledger's passes set too. `instance` is the instance lock
-    /// the visa service holds: a commit lands only while it does. `claim` is
-    /// this process's claim on the applier ([Journal::claim]).
+    /// this process holds: a commit lands only while it does. Load after the
+    /// lock is taken, so what is loaded follows every earlier process's last
+    /// commit.
     ///
     /// ## Errors
     /// A store error, or a journal key that does not decode.
@@ -245,18 +239,15 @@ impl Journal {
         db: Arc<dyn DbConnection>,
         mark: Arc<InvalidationMark>,
         instance: LockDescriptor,
-        claim: ApplierClaim,
     ) -> Result<Self, StoreError> {
         let repo = JournalRepo::new(db.clone());
         let (position, summaries) = repo.load().await?;
-        let applier_token = claim.0;
         let (tx, rx) = mpsc::channel(QUEUE_BOUND);
         Ok(Journal {
             mark,
             db,
             repo,
             instance,
-            applier_token,
             tx,
             rx: Mutex::new(Some(rx)),
             applier: Mutex::new(None),
@@ -268,21 +259,6 @@ impl Journal {
                 summaries: summaries.into(),
             }),
         })
-    }
-
-    /// Claim the applier for this process, with a token of its own: from now
-    /// on only this process's commits pass the fence ([Journal::commit]), so
-    /// an applier of an earlier process sharing the instance lock's identity
-    /// commits nothing more. Call it right after taking the instance lock,
-    /// before loading any state the applier's commits rest on, so that state
-    /// is read after every earlier applier's last commit.
-    ///
-    /// ## Errors
-    /// A store error.
-    pub async fn claim(db: Arc<dyn DbConnection>) -> Result<ApplierClaim, StoreError> {
-        let token = uuid::Uuid::new_v4().to_string();
-        JournalRepo::new(db).claim_applier(&token).await?;
-        Ok(ApplierClaim(token))
     }
 
     /// Queue `op` and wait for its outcome. If an operation with the same
@@ -437,9 +413,9 @@ impl Journal {
     ///
     /// The commit is conditional on the state the applier expects
     /// ([Self::fence]): the log position it last committed, the instance lock
-    /// held by this visa service, and this process's applier token. So an attempt still in flight on a
+    /// holding this process's value. So an attempt still in flight on a
     /// connection the applier gave up on can never land once a later one has,
-    /// nor any attempt once another instance holds the lock.
+    /// nor any attempt once another process holds the lock.
     ///
     /// It returns only once the commit has landed. An attempt that fails, is
     /// aborted, or whose reply is lost is resolved by reading the store back
@@ -512,8 +488,8 @@ impl Journal {
     }
 
     /// What a commit is conditional on: the log position the applier last
-    /// committed (no key before the first commit), the instance lock holding
-    /// this visa service's identity, and the applier token of this process.
+    /// committed (no key before the first commit), and the instance lock
+    /// holding this process's value.
     fn fence(&self) -> Vec<(String, Option<String>)> {
         let position = self.position();
         vec![
@@ -523,11 +499,7 @@ impl Journal {
             ),
             (
                 self.instance.key().to_string(),
-                Some(self.instance.ident().to_string()),
-            ),
-            (
-                crate::db::JOURNAL_APPLIER_KEY.to_string(),
-                Some(self.applier_token.clone()),
+                Some(self.instance.value().to_string()),
             ),
         ]
     }
@@ -558,14 +530,14 @@ impl Journal {
         for (key, _) in fence {
             held.push(until_answered(key, || async { Ok(self.db.get(key).await?) }).await?);
         }
-        let [(_, position), (_, lock), (_, applier)] = fence else {
-            unreachable!("a fence is the position, the lock and the applier")
+        let [(_, position), (_, lock)] = fence else {
+            unreachable!("a fence is the position and the lock")
         };
         // Checked before the outcome record: an applier that is no longer the
         // instance's applies nothing, even a commit of its own that landed.
-        if held[1] != *lock || held[2] != *applier {
+        if held[1] != *lock {
             return Err(StoreError::Fenced(format!(
-                "the instance lock is no longer held by this visa service's applier (operation {}, position {})",
+                "the instance lock is no longer held by this process (operation {}, position {})",
                 op.id, committed.position
             )));
         }
@@ -1011,14 +983,16 @@ mod tests {
         );
     }
 
-    /// A second process launched with the same identity takes the applier
-    /// over: the first one's commits no longer pass the fence, and it stops
-    /// without applying (local Codex review, P1: the instance lock names the
-    /// identity, which both share).
+    /// A second process launched with the same identity takes the instance
+    /// lock over at startup: the first one's commits no longer pass the
+    /// fence, and it stops without applying. The takeover's write fires the
+    /// first one's WATCH, so its EXEC answers nil and goes to resolve, which
+    /// finds the lock is not its own (the lock value is per process).
     #[tokio::test]
     async fn test_a_second_process_with_the_same_identity_fences_the_first() {
         let (asm, db, node, id) = node_with_visa("fd5a:5052::358a").await;
         let (_second, _event_rx) = new_assembly_on_db(db.clone()).await;
+        db.fire_watch(1);
         let result = spawn_disconnect(&asm, node).await.unwrap();
         assert!(result.is_err(), "{result:?}");
         assert_eq!(held(&asm, node, id).await, BEFORE);
@@ -1999,6 +1973,100 @@ mod tests {
         println!("(e) a hash at the position key: {wrong:?}");
         assert!(wrong.is_err(), "a wrong-kind fence key fails the commit");
         assert!(!exists("wrong").await);
+    }
+
+    /// The instance lock's scripts against a real ValKey: the value is per
+    /// process; a startup acquire takes over a lock of the same identity and
+    /// refuses another identity's; renewal and release act only on the full
+    /// value, and renewal never takes a lock over; and a takeover between a
+    /// commit's read and its EXEC aborts the EXEC.
+    ///
+    /// Run with `cargo test -p vs --bin vs -- --ignored
+    /// journal::tests::valkey_instance_lock --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs valkey-server"]
+    async fn valkey_instance_lock() {
+        use crate::db::{Fenced, LockAcquired, LockType, exec_fenced, watch_fence};
+        use redis::AsyncCommands;
+        let valkey = start_valkey();
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
+        let mut conn = redis::aio::ConnectionManager::new(client.clone())
+            .await
+            .unwrap();
+        let db = crate::db::RedisDb::new(client, conn.clone());
+        let lock = |ident: &str| {
+            LockDescriptor::new(
+                LockType::VsInstance,
+                ident.to_string(),
+                Duration::from_secs(60),
+            )
+        };
+        let held = |conn: &mut redis::aio::ConnectionManager| {
+            let mut conn = conn.clone();
+            async move {
+                conn.get::<_, Option<String>>("lock:vsinstance")
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // An absent lock is taken, with this process's value.
+        let earlier = lock("vs-a");
+        assert_eq!(
+            db.acquire_lock(&earlier).await.unwrap(),
+            LockAcquired::Taken
+        );
+        assert_eq!(held(&mut conn).await.as_deref(), Some(earlier.value()));
+        assert!(db.renew_lock(&earlier).await.unwrap());
+
+        // Another identity is refused.
+        assert_eq!(
+            db.acquire_lock(&lock("vs-b")).await.unwrap(),
+            LockAcquired::Refused
+        );
+
+        // A same-identity start takes over, and fires a commit's WATCH.
+        let fence = |lock: &LockDescriptor| {
+            vec![
+                ("journal:position".to_string(), None),
+                (
+                    "lock:vsinstance".to_string(),
+                    Some(lock.value().to_string()),
+                ),
+            ]
+        };
+        let write = vec![DbOp::SetBin {
+            key: "taken-over".to_string(),
+            value: b"v".to_vec(),
+        }];
+        let mut old = db.open_applier_conn().await.unwrap();
+        assert!(watch_fence(&mut old, &fence(&earlier)).await.unwrap());
+        let later = lock("vs-a");
+        assert_eq!(
+            db.acquire_lock(&later).await.unwrap(),
+            LockAcquired::TakenOver
+        );
+        assert_eq!(
+            exec_fenced(&mut old, &write).await.unwrap(),
+            Fenced::Aborted,
+            "the takeover aborts the earlier process's EXEC"
+        );
+        assert!(!conn.exists::<_, bool>("taken-over").await.unwrap());
+        assert_eq!(
+            db.fenced_commit(&fence(&earlier), &write).await.unwrap(),
+            Fenced::Moved,
+            "and its next commit is not sent"
+        );
+
+        // The earlier process can neither renew nor release the new lock.
+        assert!(!db.renew_lock(&earlier).await.unwrap());
+        assert!(!db.release_lock(&earlier).await.unwrap());
+        assert_eq!(held(&mut conn).await.as_deref(), Some(later.value()));
+
+        // A renewal never takes a lock: not an absent one either.
+        assert!(db.release_lock(&later).await.unwrap());
+        assert!(!db.renew_lock(&earlier).await.unwrap());
+        assert_eq!(held(&mut conn).await, None);
     }
 
     /// The applier's throughput against a real ValKey (zl-zipline#356, plan

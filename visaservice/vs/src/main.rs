@@ -76,7 +76,7 @@ use crate::assembly::Assembly;
 use crate::config::VSConfig;
 use crate::connection_control::ConnectionControl;
 use crate::counters::Counters;
-use crate::db::{DbConnection, LockDescriptor, LockType};
+use crate::db::{DbConnection, LockAcquired, LockDescriptor, LockType};
 use crate::error::ServiceError;
 use crate::event_mgr::EventMgr;
 use crate::event_mgr::VsEvent;
@@ -261,20 +261,13 @@ async fn main() -> std::process::ExitCode {
         info!(target: MAIN, "database state cleared successfully");
     }
 
-    match db_handle.acquire_or_renew_lock(&vslock_desc).await {
-        Ok(acquired) => {
-            if acquired {
-                info!(target: MAIN, "acquired visa service lock in the database, starting up");
-            } else {
-                error!(target: MAIN, "visa service lock is currently held by another instance, exiting");
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-        Err(e) => {
-            error!(target: MAIN, "failed to acquire visa service lock on the database: {}", e);
-            return std::process::ExitCode::FAILURE;
-        }
-    };
+    // Taken before any state is loaded, so what is loaded follows the last
+    // commit of any earlier process of this identity: a takeover stops its
+    // commits (docs/VS_CONTROL_JOURNAL.md).
+    if let Err(e) = take_instance_lock(db_handle.as_ref(), &vslock_desc).await {
+        error!(target: MAIN, "{e}, exiting");
+        return std::process::ExitCode::FAILURE;
+    }
 
     let mut js = JoinSet::new();
 
@@ -286,21 +279,6 @@ async fn main() -> std::process::ExitCode {
     // The descriptor is kept so `main` can release the lock when it exits on a
     // listener failure (zl-zipline#266).
     js.spawn(db_worker::launch(db_handle.clone(), vslock_desc.clone()));
-
-    // This process's claim on the journal's applier, taken before any state
-    // is loaded: an earlier process of the same identity commits nothing more,
-    // so what is loaded below is what this applier's first commit is fenced on.
-    let applier_claim = match journal::Journal::claim(db_handle.clone()).await {
-        Ok(claim) => claim,
-        Err(e) => {
-            return exit_after_startup_error(
-                &format!("failed to claim the control journal's applier: {e}"),
-                || local_set.run_until(js.shutdown()),
-                || release_held_locks(db_handle.as_ref()),
-            )
-            .await;
-        }
-    };
 
     let counters = Arc::new(Counters::default());
 
@@ -467,24 +445,18 @@ async fn main() -> std::process::ExitCode {
     // The in-progress mark, set by the journal's applier and by the revocation
     // ledger's passes, and checked by the visa path.
     let mark = Arc::new(journal::mark::InvalidationMark::default());
-    let journal = match journal::Journal::load(
-        db_handle.clone(),
-        mark.clone(),
-        vslock_desc.clone(),
-        applier_claim,
-    )
-    .await
-    {
-        Ok(journal) => journal,
-        Err(e) => {
-            return exit_after_startup_error(
-                &format!("failed to load the control journal: {e}"),
-                || local_set.run_until(js.shutdown()),
-                || release_held_locks(db_handle.as_ref()),
-            )
-            .await;
-        }
-    };
+    let journal =
+        match journal::Journal::load(db_handle.clone(), mark.clone(), vslock_desc.clone()).await {
+            Ok(journal) => journal,
+            Err(e) => {
+                return exit_after_startup_error(
+                    &format!("failed to load the control journal: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
+            }
+        };
     let revocations = Arc::new(RevocationLedger::new(
         db_handle.clone(),
         actor_repo.reader(),
@@ -669,6 +641,34 @@ async fn main() -> std::process::ExitCode {
 /// journal's applier before it calls this.
 pub(crate) async fn release_held_locks(db: &dyn DbConnection) {
     release_lock_within(db.shutdown_cleanup(), LOCK_RELEASE_TIMEOUT).await;
+}
+
+/// Take the instance lock at startup ([DbConnection::acquire_lock]). A lock
+/// an earlier process of this identity holds is taken over at once, so a
+/// restart after a crash does not wait for it to expire; the earlier
+/// process, if it still runs, loses the lock at its next renewal and its
+/// journal commits stop at once (the takeover fires their WATCH).
+///
+/// ## Errors
+/// A message to exit with: another identity holds the lock, or the store
+/// failed.
+async fn take_instance_lock(db: &dyn DbConnection, lock: &LockDescriptor) -> Result<(), String> {
+    match db.acquire_lock(lock).await {
+        Ok(LockAcquired::Taken) => {
+            info!(target: MAIN, "acquired visa service lock in the database, starting up");
+            Ok(())
+        }
+        Ok(LockAcquired::TakenOver) => {
+            warn!(target: MAIN, "took over the instance lock from an earlier process of this identity, starting up");
+            Ok(())
+        }
+        Ok(LockAcquired::Refused) => {
+            Err("visa service lock is currently held by another instance".to_string())
+        }
+        Err(e) => Err(format!(
+            "failed to acquire visa service lock on the database: {e}"
+        )),
+    }
 }
 
 /// How long an error exit waits for ValKey to answer the instance lock
@@ -1452,6 +1452,33 @@ mod lock_release_tests {
         )
         .await;
         assert_eq!(err, LockRelease::Failed);
+    }
+
+    /// A restart after a crash, which left the lock of the same identity
+    /// behind, takes the lock at once (no wait for it to expire); a lock of
+    /// another identity is refused.
+    #[tokio::test]
+    async fn a_restart_after_a_crash_takes_the_lock_at_once() {
+        let db = db::FakeDb::new();
+        let lock = |ident: &str| {
+            LockDescriptor::new(
+                LockType::VsInstance,
+                ident.to_string(),
+                config::VALKEY_LOCK_TIMEOUT,
+            )
+        };
+        take_instance_lock(&db, &lock("vs-1")).await.unwrap();
+        // The process crashes: its lock stays. A restart of the same identity:
+        let restarted = lock("vs-1");
+        tokio::time::timeout(Duration::from_secs(1), take_instance_lock(&db, &restarted))
+            .await
+            .expect("no wait for the old lock to expire")
+            .unwrap();
+        assert_eq!(
+            db.get(restarted.key()).await.unwrap().as_deref(),
+            Some(restarted.value())
+        );
+        assert!(take_instance_lock(&db, &lock("vs-2")).await.is_err());
     }
 
     /// The production deadline stays well under the lock timeout, so a
