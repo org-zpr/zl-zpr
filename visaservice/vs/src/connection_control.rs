@@ -9388,11 +9388,11 @@ pub(crate) mod tests {
         generation: u64,
     ) -> Result<crate::visa_mgr::VisaWithMetadata, ServiceError> {
         let files = FILES_ADDR.parse().unwrap();
-        create_zode_visa_read_at(asm, addr, 40000, files, FILES_PORT, generation).await
+        create_zode_visa_read_at(asm, addr, 40000, files, FILES_PORT, "", generation).await
     }
 
     /// Store a visa held by the Zode at `addr` for the flow from it (port
-    /// `src_port`) to `dst`:`port`, decided by a request that read the in-progress mark at
+    /// `src_port`) to `dst`:`port`, from the policy source `zpl`, decided by a request that read the in-progress mark at
     /// `generation`; returns the outcome of `create_visa`. No policy is
     /// evaluated: the visa is stored as if the request had been allowed.
     pub(crate) async fn create_zode_visa_read_at(
@@ -9401,6 +9401,7 @@ pub(crate) mod tests {
         src_port: u16,
         dst: IpAddr,
         port: u16,
+        zpl: &str,
         generation: u64,
     ) -> Result<crate::visa_mgr::VisaWithMetadata, ServiceError> {
         use libeval::eval_result::{Direction, Hit};
@@ -9419,7 +9420,7 @@ pub(crate) mod tests {
                 &pdesc,
                 &Hit::new_no_signal(0, Direction::Forward),
                 &Route::new_direct(addr.into()),
-                "",
+                zpl,
                 0,
                 0,
                 SystemTime::now() + Duration::from_secs(3600),

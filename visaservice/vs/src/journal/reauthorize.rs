@@ -383,25 +383,45 @@ fn no_longer_allowed(
         .live_visas_of(&addr)
         .into_iter()
         .filter(|(id, metadata)| {
-            // A bootstrap visa has a VS-API flow too: its peering decides it.
             let bootstrap = metadata.zpl == BOOTSTRAP_VISA_ZPL;
-            if !bootstrap && is_core_flow(asm, &addr, &metadata.five_tuple) {
-                return false; // it follows the join, not the actor's attributes
-            }
-            if !enriched && !bootstrap {
-                return true; // unknown means no
-            }
-            match visa_verdict(asm, metadata, &policy, actor_at) {
-                Ok(VisaRecheck::AllowSameRoute | VisaRecheck::SkipUnresolvedActor) => false,
-                Ok(VisaRecheck::Revoke) => true,
-                Err(e) => {
-                    warn!(target: JOURNAL, "visa {id} of {addr} cannot be judged ({e}); revoking it");
-                    true
+            let core = is_core_flow(asm, &addr, &metadata.five_tuple);
+            revokes(bootstrap, core, enriched, || {
+                match visa_verdict(asm, metadata, &policy, actor_at) {
+                    Ok(verdict) => Some(verdict),
+                    Err(e) => {
+                        warn!(target: JOURNAL, "visa {id} of {addr} cannot be judged ({e}); revoking it");
+                        None
+                    }
                 }
-            }
+            })
         })
         .map(|(id, _)| id)
         .collect()
+}
+
+/// Whether a reauthorize revokes one of its actor's live visas. A core visa
+/// (`core`: on a VS-API or VSS flow) is kept, since it follows the join,
+/// unless it is a bootstrap visa (`bootstrap`), which shares the VS-API flow
+/// and is decided by its verdict (its peering). Any other visa of an actor
+/// written without re-enrichment (`enriched` false) is revoked unjudged:
+/// unknown means no. The rest are decided by `verdict`, called only then;
+/// `None` (it cannot be judged) revokes.
+fn revokes(
+    bootstrap: bool,
+    core: bool,
+    enriched: bool,
+    verdict: impl FnOnce() -> Option<VisaRecheck>,
+) -> bool {
+    if core && !bootstrap {
+        return false; // it follows the join, not the actor's attributes
+    }
+    if !enriched && !bootstrap {
+        return true; // unknown means no
+    }
+    !matches!(
+        verdict(),
+        Some(VisaRecheck::AllowSameRoute | VisaRecheck::SkipUnresolvedActor)
+    )
 }
 
 /// Bring memory in line with a reauthorize whose commit has landed, and
@@ -774,7 +794,7 @@ mod tests {
             let mut to_vs = Vec::new();
             for (src_port, port) in [(0, vsapi_port), (40000, 5002)] {
                 let stored =
-                    create_zode_visa_read_at(&asm, addr, src_port, vs_addr, port, generation)
+                    create_zode_visa_read_at(&asm, addr, src_port, vs_addr, port, "", generation)
                         .await
                         .expect("the visa to the visa service is stored");
                 to_vs.push(stored.visa.issuer_id);
@@ -838,5 +858,69 @@ mod tests {
             "the renewal refused an overlapping visa request"
         );
         drop(reading);
+    }
+
+    /// A bootstrap visa has the same flow as the VS-API pair. It is not kept
+    /// as a core visa: a reauthorize that judges the actor's visas judges it
+    /// by its peering, and revokes it when no peering authorizes it (this
+    /// Zode's policy declares none).
+    #[tokio::test]
+    async fn test_a_bootstrap_visa_on_a_vsapi_flow_is_judged_by_its_peering() {
+        let z = LoggedIn::new("zode-357r14.zpr").await;
+        let vs_addr = z.asm.config.get_vs_addr();
+        let vsapi_port = z
+            .asm
+            .config
+            .core
+            .vsapi_port
+            .unwrap_or(crate::config::VSAPI_PORT);
+        let generation = z.asm.journal.mark.read().start();
+        let bootstrap = create_zode_visa_read_at(
+            &z.asm,
+            z.addr,
+            0,
+            vs_addr,
+            vsapi_port,
+            BOOTSTRAP_VISA_ZPL,
+            generation,
+        )
+        .await
+        .expect("the bootstrap visa is stored")
+        .visa
+        .issuer_id;
+        z.spawn_logout().await.unwrap();
+        let revoked = z
+            .asm
+            .visa_mgr
+            .get_pending_revoke_visa_ids_for_node(&z.addr)
+            .await
+            .unwrap();
+        assert!(revoked.contains(&bootstrap), "kept as a core visa");
+    }
+
+    /// The decision per visa: a core visa is kept whatever its verdict, even
+    /// one that would revoke it, and with or without re-enrichment, and its
+    /// verdict is not asked for; a bootstrap visa on a core flow follows its
+    /// verdict; without re-enrichment any other visa is revoked unjudged; a
+    /// visa that cannot be judged is revoked.
+    #[test]
+    fn test_the_revoke_decision_keeps_core_visas_whatever_their_verdict() {
+        use VisaRecheck::{AllowSameRoute, Revoke};
+        let unasked = || -> Option<VisaRecheck> { panic!("the verdict was asked for") };
+        for enriched in [true, false] {
+            assert!(!revokes(false, true, enriched, unasked), "core kept");
+            assert!(
+                revokes(true, true, enriched, || Some(Revoke)),
+                "bootstrap revoked"
+            );
+            assert!(
+                !revokes(true, true, enriched, || Some(AllowSameRoute)),
+                "bootstrap kept"
+            );
+        }
+        assert!(revokes(false, false, false, unasked), "unknown means no");
+        assert!(revokes(false, false, true, || Some(Revoke)));
+        assert!(!revokes(false, false, true, || Some(AllowSameRoute)));
+        assert!(revokes(false, false, true, || None), "cannot be judged");
     }
 }
