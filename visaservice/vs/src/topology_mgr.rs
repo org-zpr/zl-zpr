@@ -732,7 +732,8 @@ impl TopologyMgr {
     }
 
     /// The policy links a node joining at `node` gets: one to each node in
-    /// `connected` (the nodes with a node record) that policy peers it with,
+    /// `connected` (the nodes with a node record) and in the router that
+    /// policy peers it with,
     /// with the link's description, and how many links policy declares but
     /// cannot describe. Pure. Such a link is logged and left out; the node has
     /// no route over it until an end of it joins again.
@@ -756,7 +757,9 @@ impl TopologyMgr {
         let (mut links, mut undescribed) = (Vec::new(), 0);
         for peer in peers {
             let peer = peer.remote_zpr_addr;
-            if peer == *node || !connected.contains(&peer) {
+            // A peer needs its node record and its router vertex: an edge to a
+            // peer the router lacks could be committed but not installed.
+            if peer == *node || !connected.contains(&peer) || !self.router.has_node(&peer) {
                 debug!(target: TOPO, "peer {peer} of node {node} is not connected: its link is deferred");
                 continue;
             }
