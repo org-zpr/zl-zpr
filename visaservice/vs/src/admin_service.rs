@@ -42,6 +42,7 @@ use crate::assembly::Assembly;
 use crate::counters::CounterType;
 use crate::db::{Obligation, Role};
 use crate::error::ServiceError;
+use crate::journal::OpId;
 use crate::listeners::{
     ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
 };
@@ -147,12 +148,12 @@ fn rustls_tls_acceptor(key_file: &Path, cert_file: &Path) -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(cfg))
 }
 
-/// Check the passed API key. Returns the key's permission level and, for
-/// notify keys (zipline#79), its bound trusted-service id.
+/// Check the passed API key. Returns the key's permission level, for notify
+/// keys (zipline#79) its bound trusted-service id, and its owner.
 async fn validate_api_key(
     state: &SharedState,
     api_key: &str,
-) -> Result<(Permission, Option<String>), StatusCode> {
+) -> Result<(Permission, Option<String>, String), StatusCode> {
     let rstate = state.read().await;
 
     let apikey = ApiKey::parse(api_key).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -162,7 +163,7 @@ async fn validate_api_key(
         .admin_api_keys
         .lookup_permission_and_service(&apikey)
     {
-        Ok(Some((perm, service))) => Ok((perm, service)),
+        Ok(Some(granted)) => Ok(granted),
         Ok(None) => Err(StatusCode::UNAUTHORIZED),
         Err(e) => {
             error!(target: ADMIN, "error validating API key {}: {}", apikey.key_id_hex(), e);
@@ -176,6 +177,54 @@ async fn validate_api_key(
 /// [Permission] extension; only the notification endpoint reads it.
 #[derive(Clone)]
 struct ApiKeyServiceBinding(Option<String>);
+
+/// The owner of the presented API key, from its record. Inserted by
+/// [require_api_key]; the operations an admin request queues are asked for
+/// by it ([Requester::Admin]), and their identities are scoped to it
+/// ([operation_id]).
+#[derive(Clone)]
+struct ApiKeyOwner(String);
+
+/// The header in which an admin request that changes state may name its
+/// operation, so that a retry of it is recognised: the caller sends the same
+/// value again and gets the first attempt's outcome, whether or not that one
+/// landed before the reply was lost (`docs/VS_CONTROL_JOURNAL.md`, "Operation
+/// identities and replies"). The name is the one the IETF draft for
+/// idempotent HTTP requests uses.
+pub const OPERATION_ID_HEADER: &str = "Idempotency-Key";
+
+/// The longest name [OPERATION_ID_HEADER] may carry: room for a UUID and
+/// then some.
+pub const OPERATION_ID_MAX_LEN: usize = 64;
+
+/// The identity of the operation an admin request asks for, by the key of
+/// `owner`: the name in [OPERATION_ID_HEADER], scoped to `owner`
+/// ([OpId::of_admin]), or, with no such header, a new one, so a retry is not
+/// recognised. Checked before anything is queued.
+///
+/// ## Errors
+/// `400 Bad Request` for a name that is empty, longer than
+/// [OPERATION_ID_MAX_LEN], or has a character other than an ASCII letter or
+/// digit, `-`, `_` or `.`; or for the header given twice.
+fn operation_id(headers: &axum::http::HeaderMap, owner: &str) -> Result<OpId, StatusCode> {
+    let mut values = headers.get_all(OPERATION_ID_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(OpId::mint());
+    };
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let name = value.as_bytes();
+    let allowed = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.');
+    if name.is_empty() || name.len() > OPERATION_ID_MAX_LEN || !name.iter().all(allowed) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Every byte is ASCII, checked above.
+    Ok(OpId::of_admin(
+        owner,
+        std::str::from_utf8(name).expect("ASCII"),
+    ))
+}
 
 // Check the API key and if all good inserts a Permission (and the key's
 // service binding) as request extensions.
@@ -192,9 +241,10 @@ async fn require_api_key(
 
     // TODO: Add exponential backoff on unauthorizied requests.
 
-    let (perm, service) = validate_api_key(&state, api_key).await?;
+    let (perm, service, owner) = validate_api_key(&state, api_key).await?;
     req.extensions_mut().insert(perm);
     req.extensions_mut().insert(ApiKeyServiceBinding(service));
+    req.extensions_mut().insert(ApiKeyOwner(owner));
     Ok(next.run(req).await)
 }
 
@@ -4891,6 +4941,48 @@ pub(crate) mod tests {
             let response = admin_request(&app, method, path, &api_key, None).await;
             assert_eq!(response.status(), expected, "for {method} {path}");
         }
+    }
+
+    /// An administrative operation's identity: with the identity header, the
+    /// caller's name under its key's owner; without it, a new one each time,
+    /// so a retry is not recognised. A name that is empty, too long or has a
+    /// character outside the allowed set is refused before anything is
+    /// queued.
+    #[test]
+    fn test_an_admin_operation_identity_comes_from_its_header() {
+        let named = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(OPERATION_ID_HEADER, value.parse().unwrap());
+            headers
+        };
+        assert_eq!(
+            operation_id(&named("retry-1"), "alice"),
+            Ok(OpId::of_admin("alice", "retry-1"))
+        );
+        assert_eq!(
+            operation_id(&named("3f2a.b_C-9"), "alice"),
+            Ok(OpId::of_admin("alice", "3f2a.b_C-9"))
+        );
+        let none = axum::http::HeaderMap::new();
+        assert_ne!(
+            operation_id(&none, "alice").unwrap(),
+            operation_id(&none, "alice").unwrap(),
+            "without the header each request is a new operation"
+        );
+        let too_long = "a".repeat(OPERATION_ID_MAX_LEN + 1);
+        for bad in ["", "two words", "slash/y", "é", too_long.as_str()] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                OPERATION_ID_HEADER,
+                axum::http::HeaderValue::from_bytes(bad.as_bytes()).unwrap(),
+            );
+            assert_eq!(
+                operation_id(&headers, "alice"),
+                Err(StatusCode::BAD_REQUEST),
+                "{bad:?}"
+            );
+        }
+        assert!(operation_id(&named(&"a".repeat(OPERATION_ID_MAX_LEN)), "alice").is_ok());
     }
 
     /// zl-zipline#267: the admin listener's deadlines and connection cap,

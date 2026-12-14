@@ -97,9 +97,34 @@ const STORE_RETRY_MAX: Duration = Duration::from_secs(2);
 pub struct OpId(uuid::Uuid);
 
 impl OpId {
-    /// A new identity, for an operation the visa service asks for itself.
+    /// A new identity, for an operation the visa service asks for itself, or
+    /// for a request whose caller named none: a random (version 4) UUID.
     pub fn mint() -> Self {
         OpId(uuid::Uuid::new_v4())
+    }
+
+    /// The identity of an administrative request whose caller named it
+    /// `name`, asked with an API key of `owner`: so the same caller's retry is
+    /// recognised, and another owner using the same name is another
+    /// operation, which can neither read nor replay this one's outcome
+    /// (`docs/VS_CONTROL_JOURNAL.md`, "Operation identities and replies").
+    ///
+    /// It is a version 8 UUID made of the first 16 bytes of a SHA-256 over a
+    /// fixed label, then the owner and the name, each preceded by its length,
+    /// so the two never run together. An outcome record stays keyed by a UUID
+    /// (`journal:outcome:<identity>`), and no admin identity is a minted one
+    /// (their versions differ). The caller's name never reaches the store.
+    pub fn of_admin(owner: &str, name: &str) -> Self {
+        let mut digest = openssl::sha::Sha256::new();
+        digest.update(b"zpr visa service admin operation\0");
+        for part in [owner, name] {
+            digest.update(&(part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        let digest = digest.finish();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        OpId(uuid::Uuid::new_v8(bytes))
     }
 }
 
@@ -110,12 +135,14 @@ impl std::fmt::Display for OpId {
 }
 
 /// Who asked for an operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Requester {
     /// A node, over the VS-API.
     Node(IpAddr),
     /// The visa service's own work, named by what asked (a sweep, a check).
     Service(&'static str),
+    /// An administrator, over the admin API: the owner of the API key used.
+    Admin(String),
 }
 
 impl std::fmt::Display for Requester {
@@ -123,6 +150,7 @@ impl std::fmt::Display for Requester {
         match self {
             Requester::Node(addr) => write!(f, "node {addr}"),
             Requester::Service(name) => write!(f, "service {name}"),
+            Requester::Admin(owner) => write!(f, "admin {owner}"),
         }
     }
 }
@@ -2341,6 +2369,48 @@ mod tests {
                 .iter()
                 .all(|node| asm.actor_mgr.adapters_docked_at(node).is_empty()),
             "every rejoin tore its adapters down"
+        );
+    }
+
+    /// An administrative request's identity is the caller's, scoped to its
+    /// API key's owner: the same owner and name are the same operation, and
+    /// another owner with the same name is another one, so no caller can
+    /// read or replay another's outcome. The owner and the name are kept
+    /// apart, so moving characters from one to the other names another
+    /// operation, and no admin identity is a minted one.
+    #[test]
+    fn test_an_admin_identity_is_scoped_to_its_owner() {
+        let ours = OpId::of_admin("alice", "retry-1");
+        assert_eq!(ours, OpId::of_admin("alice", "retry-1"));
+        assert_ne!(ours, OpId::of_admin("bob", "retry-1"));
+        assert_ne!(
+            OpId::of_admin("ab", "c"),
+            OpId::of_admin("a", "bc"),
+            "the owner and the name do not run together"
+        );
+        assert_ne!(ours.0.get_version_num(), OpId::mint().0.get_version_num());
+    }
+
+    /// An administrative request retried with the same identity gets the
+    /// recorded outcome and is not applied again; the same identity under
+    /// another owner is another operation.
+    #[tokio::test]
+    async fn test_an_admin_retry_gets_the_recorded_outcome() {
+        let (asm, _db, node, _visa) = node_with_visa("fd5a:5052::3591").await;
+        let op = |owner: &str| Operation {
+            id: OpId::of_admin(owner, "retry-1"),
+            by: Requester::Admin(owner.to_string()),
+            kind: OpKind::Disconnect(Disconnect::of(node, None, DisconnectReason::Admin)),
+        };
+        let first = asm.journal.submit(&asm, op("alice")).await.unwrap();
+        let again = asm.journal.submit(&asm, op("alice")).await.unwrap();
+        assert_eq!(again, first, "the retry gets the recorded outcome");
+        assert_eq!(asm.journal.position(), 1, "and is not applied again");
+        let other = asm.journal.submit(&asm, op("bob")).await.unwrap();
+        assert_eq!(other.position, 2, "another owner's is another operation");
+        assert_eq!(
+            asm.journal.page(1, None).operations[0].requested_by,
+            "admin bob"
         );
     }
 }

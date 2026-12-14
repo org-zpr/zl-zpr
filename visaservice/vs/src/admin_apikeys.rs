@@ -155,21 +155,26 @@ impl ReloadableApiKeys {
 
     /// Check the key given by ID is present and active, and then confirm that
     /// the passed secret matches the stored hash. If all that is good, return
-    /// the permission associated with the key and its service binding
+    /// the permission associated with the key, its service binding
     /// (zipline#79: `Some(id)` for a notify key, `None` otherwise) so the
     /// notification endpoint can enforce that a notify key only names its
-    /// bound service. If not, return None (ie, no permission).
+    /// bound service, and its owner, which scopes the identities of the
+    /// operations the key asks for. If not, return None (ie, no permission).
     pub fn lookup_permission_and_service(
         &self,
         apikey: &ApiKey,
-    ) -> Result<Option<(Permission, Option<String>)>, ServiceError> {
+    ) -> Result<Option<(Permission, Option<String>, String)>, ServiceError> {
         let keys_file = self.keys_file.read().unwrap();
         if let Some(record) = keys_file.keys.get(&apikey.key_id_hex()) {
             if record.status == KeyStatus::Active {
                 let secret_hash = sha256_hex(apikey.secret_bytes())
                     .map_err(|e| ServiceError::AdminKey(format!("failed to hash key: {e}")))?;
                 if secret_hash == record.secret_hash {
-                    Ok(Some((record.permission.clone(), record.service.clone())))
+                    Ok(Some((
+                        record.permission.clone(),
+                        record.service.clone(),
+                        record.owner.clone(),
+                    )))
                 } else {
                     Ok(None)
                 }
