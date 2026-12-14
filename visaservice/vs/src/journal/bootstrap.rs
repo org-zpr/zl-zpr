@@ -306,12 +306,13 @@ fn plan(
     // its substrate claim is brought up to date, so the new join's address is
     // known before its next `connect` or `open` (zl-zipline#264). The actor
     // and its adapters stay, so it can still `reconnect` (R16).
-    let stored = asm
-        .actor_mgr
-        .actor_reader()
-        .get_actor_by_zpr_addr(&peer)
-        .ok()
-        .filter(|actor| actor.is_node());
+    // A record that does not decode is not an absent one: the rejoin could
+    // not end its session, so it is refused.
+    let stored = match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&peer) {
+        Ok(actor) => Some(actor).filter(|actor| actor.is_node()),
+        Err(StoreError::NotFound(_)) => None,
+        Err(e) => return failed(e),
+    };
     let session = match stored {
         Some(mut actor) => {
             actor

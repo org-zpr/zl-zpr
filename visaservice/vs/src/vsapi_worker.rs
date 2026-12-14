@@ -1382,10 +1382,37 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         )
         .await;
 
+        // A visa that cannot be issued leaves the registration as it is. A superseded
+        // handle is told to re-authenticate rather than hear about the failure.
+        let initial_visas = match prepared {
+            Ok(visas) => visas,
+            Err(e) if self.node_is_live().await => {
+                error!(target: API, "failed to initialize node VSS for {:?}: {}", self.node.get_cn(), e);
+                let res_builder = res.get().init_res();
+                let mut err_builder = res_builder.init_error();
+                write_error(
+                    &mut err_builder,
+                    vsapi::ErrorCode::Internal,
+                    "failed to initialize node VSS",
+                );
+                return Ok(());
+            }
+            Err(_) => {
+                warn!(target: API, "register_vss from superseded handle {:?}: refused", self.node.get_cn());
+                let res_builder = res.get().init_res();
+                let mut err_builder = res_builder.init_error();
+                write_error(
+                    &mut err_builder,
+                    vsapi::ErrorCode::AuthRequired,
+                    "node is no longer connected; re-authenticate",
+                );
+                return Ok(());
+            }
+        };
+
         // The registration itself is a control operation on the journal's applier: it
         // records the VSS address and starts the node's VSS worker, if the node is still
-        // in this handle's session. A superseded handle is told to re-authenticate
-        // before it hears about a preparation failure.
+        // in this handle's session.
         let request = crate::journal::RegisterVss {
             addr: *node_zpr_addr,
             session: self.session.clone(),
@@ -1416,21 +1443,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 return Ok(());
             }
         }
-
-        let initial_visas = match prepared {
-            Ok(visas) => visas,
-            Err(e) => {
-                error!(target: API, "failed to initialize node VSS for {:?}: {}", self.node.get_cn(), e);
-                let res_builder = res.get().init_res();
-                let mut err_builder = res_builder.init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::Internal,
-                    "failed to initialize node VSS",
-                );
-                return Ok(());
-            }
-        };
 
         // The atomic grant (zl-zipline#248): the visas were prepared before the
         // registration applied, and one may have been revoked, acknowledged or quarantined meanwhile (a
@@ -3747,11 +3759,62 @@ mod tests {
             }
         }
 
-        /// Round 14: `registerVss` rechecks the caller's session under the topology
-        /// lock: a handle whose node reconnected while the call waited is refused
-        /// with `authRequired`.
+        /// Round 14: `registerVss` rechecks the caller's session when its operation
+        /// is planned: a handle whose node reconnected after its VSS visa was
+        /// prepared is refused with `authRequired`.
         #[tokio::test]
         async fn register_vss_from_a_superseded_handle_is_refused() {
+            use crate::visareq_worker::race_gate;
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, _relay, zode) = crate::core_visas::tests::build_net().await;
+                    let actor = asm
+                        .actor_mgr
+                        .get_actor_by_zpr_addr(&zode)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let handle: vsapi::v_s_handle::Client =
+                        capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), actor.clone()));
+                    let mut req = handle.register_vss_request();
+                    {
+                        let mut sa = req.get().init_addr();
+                        zode.write_to(&mut sa.reborrow().init_addr());
+                        sa.set_port(crate::core_visas::tests::VSS_PORT);
+                    }
+
+                    let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeGrant);
+                    let call = tokio::task::spawn_local(async move {
+                        let resp = req.send().promise.await.unwrap();
+                        let res = resp.get().unwrap().get_res().unwrap();
+                        match res.which().unwrap() {
+                            vsapi::result::Which::Ok(_) => Ok(()),
+                            vsapi::result::Which::Error(err) => {
+                                Err(err.unwrap().get_code().unwrap())
+                            }
+                        }
+                    });
+                    tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                        .await
+                        .expect("the call must reach the grant");
+                    race_gate::disarm(&zode);
+                    let mut renewed = actor;
+                    crate::test_helpers::stamp_test_session(&mut renewed);
+                    asm.actor_mgr
+                        .add_node(&renewed, true, &Default::default())
+                        .await
+                        .unwrap();
+                    resume.notify_one();
+
+                    assert_eq!(call.await.unwrap(), Err(vsapi::ErrorCode::AuthRequired));
+                })
+                .await;
+        }
+
+        /// A VSS visa that cannot be issued (here: the node is docked nowhere) fails a
+        /// live handle's `registerVss` with `internal` and records no registration.
+        #[tokio::test]
+        async fn register_vss_whose_visa_cannot_be_issued_registers_nothing() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, _rx) = new_assembly_with_event_rx(None).await;
@@ -3773,28 +3836,14 @@ mod tests {
                         sa.set_port(8183);
                     }
 
-                    let held = asm.topo_mgr.ops().await;
-                    let call = tokio::task::spawn_local(async move {
-                        let resp = req.send().promise.await.unwrap();
-                        let res = resp.get().unwrap().get_res().unwrap();
-                        match res.which().unwrap() {
-                            vsapi::result::Which::Ok(_) => Ok(()),
-                            vsapi::result::Which::Error(err) => {
-                                Err(err.unwrap().get_code().unwrap())
-                            }
-                        }
-                    });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    let mut renewed =
-                        make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    crate::test_helpers::stamp_test_session(&mut renewed);
-                    asm.actor_mgr
-                        .add_node(&renewed, true, &Default::default())
-                        .await
-                        .unwrap();
-                    drop(held);
-
-                    assert_eq!(call.await.unwrap(), Err(vsapi::ErrorCode::AuthRequired));
+                    let resp = req.send().promise.await.unwrap();
+                    let res = resp.get().unwrap().get_res().unwrap();
+                    let code = match res.which().unwrap() {
+                        vsapi::result::Which::Ok(_) => None,
+                        vsapi::result::Which::Error(err) => Some(err.unwrap().get_code().unwrap()),
+                    };
+                    assert_eq!(code, Some(vsapi::ErrorCode::Internal));
+                    assert_eq!(asm.actor_mgr.get_node_vss(&node_addr).await.unwrap(), None);
                 })
                 .await;
         }
