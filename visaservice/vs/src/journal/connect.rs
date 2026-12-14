@@ -25,7 +25,7 @@ use super::join::{Placed, place, release_drawn};
 use super::mark::Scope;
 use super::{About, Committed, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
-use crate::connection_control::{Approved, actor_session};
+use crate::connection_control::{Approved, ConnectionControl, actor_session};
 use crate::counters::CounterType;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, LinkRepo, Node, NodeRepo};
 use crate::error::{ServiceError, StoreError};
@@ -132,7 +132,9 @@ impl Plan {
 /// commit, apply, under the interim locks `authorizeConnect` took and in the
 /// order the disconnect takes them (`journal::disconnect::run`): the
 /// topology operation lock, the node commit lock, then the actor store's
-/// writes. A connect revokes nothing, but its mark covers the address the
+/// writes. An actor whose bootstrap credential is on the denylist is
+/// refused, read under those locks before the plan. A connect revokes
+/// nothing, but its mark covers the address the
 /// actor carries, whose holder's record it can replace (the visa service's
 /// own adapter).
 ///
@@ -145,6 +147,8 @@ pub(super) async fn run(
 ) -> Result<Committed, StoreError> {
     let topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
+    // Read under the applier's locks, before the plan, as a join reads it.
+    let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.approved.actor).await;
     let preset = request.approved.actor.get_zpr_addr().copied();
     let in_progress = asm
         .journal
@@ -153,7 +157,11 @@ pub(super) async fn run(
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
 
     let position = asm.journal.position() + 1;
-    let mut plan = plan(asm, request, position, &actor_writes);
+    let mut plan = if denylisted {
+        Plan::none(Outcome::Rejected("not authorized".into()), None)
+    } else {
+        plan(asm, request, position, &actor_writes)
+    };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &request.via,
@@ -458,7 +466,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_crash_after_the_connect_plan_leaves_nothing() {
         let held = crash_connect_at(
-            "fd5a:5052::3581",
+            "fd5a:5052:c0::21",
             "fd5a:5052:90de::3581",
             race_gate::Point::AfterPlan,
         )
@@ -469,7 +477,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_crash_after_the_connect_commit_leaves_the_whole_connect() {
         let held = crash_connect_at(
-            "fd5a:5052::3582",
+            "fd5a:5052:c0::22",
             "fd5a:5052:90de::3582",
             race_gate::Point::AfterCommit,
         )
@@ -480,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_crash_after_the_connect_apply_leaves_the_whole_connect() {
         let held = crash_connect_at(
-            "fd5a:5052::3583",
+            "fd5a:5052:c0::23",
             "fd5a:5052:90de::3583",
             race_gate::Point::AfterApply,
         )
@@ -492,10 +500,10 @@ mod tests {
     /// nothing more.
     #[tokio::test]
     async fn test_a_connect_retried_with_the_same_identity_connects_once() {
-        let (asm, _db, request) = fixture("fd5a:5052::3584", "fd5a:5052:90de::3584").await;
+        let (asm, _db, request) = fixture("fd5a:5052:c0::24", "fd5a:5052:90de::3584").await;
         let op = Operation::new(
             OpKind::Connect(request),
-            Requester::Node("fd5a:5052::3584".parse().unwrap()),
+            Requester::Node("fd5a:5052:c0::24".parse().unwrap()),
         );
         let first = asm.journal.submit(&asm, op.clone()).await.unwrap();
         let again = asm.journal.submit(&asm, op).await.unwrap();
@@ -509,8 +517,8 @@ mod tests {
     /// of another actor is not refused for it.
     #[tokio::test]
     async fn test_a_connect_parked_after_its_plan_sets_the_mark_for_its_address() {
-        let (asm, _db, request) = fixture("fd5a:5052::3585", "fd5a:5052:90de::3585").await;
-        let via: IpAddr = "fd5a:5052::3585".parse().unwrap();
+        let (asm, _db, request) = fixture("fd5a:5052:c0::25", "fd5a:5052:90de::3585").await;
+        let via: IpAddr = "fd5a:5052:c0::25".parse().unwrap();
         let adapter: IpAddr = "fd5a:5052:90de::3585".parse().unwrap();
         let start = asm.journal.mark.read().start();
         let (parked, resume) = race_gate::arm(via, race_gate::Point::AfterPlan);
@@ -528,11 +536,35 @@ mod tests {
         assert!(connecting.await.unwrap().unwrap().is_ok());
     }
 
+    /// An adapter whose bootstrap credential is revoked after its approval,
+    /// before its connect is planned, is refused in the plan and leaves
+    /// nothing behind: the applier reads the denylist under its locks, as a
+    /// join does.
+    #[tokio::test]
+    async fn test_a_connect_revoked_before_its_plan_is_refused() {
+        let (asm, db, mut request) = fixture("fd5a:5052:c0::27", "fd5a:5052:90de::27").await;
+        request
+            .approved
+            .actor
+            .add_attribute(
+                Attribute::builder(key::DEVICE_AUTHORITY).value(key::AUTHORITY_METHOD_BOOTSTRAP),
+            )
+            .unwrap();
+        crate::db::BootstrapDenylist::new(asm.state_db.clone())
+            .add("adapter-357c")
+            .await
+            .unwrap();
+        let before = db.dump(&["actor:", "node:"]);
+        let outcome = connect(&asm, request).await.unwrap().unwrap_err();
+        assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}");
+        assert_eq!(db.dump(&["actor:", "node:"]), before);
+    }
+
     /// A connect through a node whose session has ended since it asked is
     /// superseded and changes nothing.
     #[tokio::test]
     async fn test_a_superseded_connect_changes_nothing() {
-        let (asm, db, mut request) = fixture("fd5a:5052::3586", "fd5a:5052:90de::3586").await;
+        let (asm, db, mut request) = fixture("fd5a:5052:c0::26", "fd5a:5052:90de::3586").await;
         request.via_session = Some("an ended session".into());
         let before = db.dump(&["actor:", "node:"]);
         let outcome = connect(&asm, request).await.unwrap().unwrap_err();

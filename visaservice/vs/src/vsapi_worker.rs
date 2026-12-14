@@ -3418,7 +3418,7 @@ mod tests {
         async fn test_a_cancelled_adapter_connect_never_leaves_a_partial_adapter() {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let via = "fd5a:5052::3571";
+                    let via = "fd5a:5052:c0::11";
                     let (mut partial, mut connected) = (Vec::new(), 0);
                     for polls in 1..80 {
                         let (asm, db, handle, request) = adapter_fixture(via).await;
@@ -3452,7 +3452,7 @@ mod tests {
         async fn test_an_adapter_connect_with_a_lost_reply_connects_once() {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let via: IpAddr = "fd5a:5052::3572".parse().unwrap();
+                    let via: IpAddr = "fd5a:5052:c0::12".parse().unwrap();
                     let (asm, db, handle, request) = adapter_fixture(&via.to_string()).await;
                     let before = adapter_counts(&asm, &db);
                     db.set_key_fault("journal:", crate::db::FaultMode::ApplyThenErrorOnce);
@@ -3483,7 +3483,7 @@ mod tests {
         async fn test_an_adapters_session_and_docking_are_its_connects_position() {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let via: IpAddr = "fd5a:5052::3573".parse().unwrap();
+                    let via: IpAddr = "fd5a:5052:c0::13".parse().unwrap();
                     let (asm, db, handle, request) = adapter_fixture(&via.to_string()).await;
                     let addr = connect(&handle, &request)
                         .await
@@ -3564,7 +3564,7 @@ mod tests {
         async fn test_a_node_not_joined_connecting_over_a_link_leaves_nothing() {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let via: IpAddr = "fd5a:5052::3576".parse().unwrap();
+                    let via: IpAddr = "fd5a:5052:c0::16".parse().unwrap();
                     let pinned = "fd5a:5052:90de::3576";
                     let addr: IpAddr = pinned.parse().unwrap();
                     let (asm, db, handle, request) =
@@ -3590,7 +3590,7 @@ mod tests {
         async fn test_a_linked_node_connects_with_its_link() {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let via: IpAddr = "fd5a:5052::3575".parse().unwrap();
+                    let via: IpAddr = "fd5a:5052:c0::15".parse().unwrap();
                     let pinned = "fd5a:5052:90de::3575";
                     let (asm, db, handle, request) =
                         linked_node_fixture(via, "zode-357m.zpr", pinned, true).await;
@@ -3609,7 +3609,7 @@ mod tests {
         async fn test_a_cancelled_linked_node_connect_never_leaves_a_partial_link() {
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let via: IpAddr = "fd5a:5052::3574".parse().unwrap();
+                    let via: IpAddr = "fd5a:5052:c0::14".parse().unwrap();
                     let pinned = "fd5a:5052:90de::3574";
                     let addr: IpAddr = pinned.parse().unwrap();
                     let (mut partial, mut connected) = (Vec::new(), 0);
