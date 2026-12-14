@@ -2144,30 +2144,22 @@ mod tests {
         assert_eq!(held(&mut conn).await, None);
     }
 
-    /// The applier's throughput against a real ValKey (zl-zipline#356, plan
-    /// "Measurements"). 10,000 actors -- 100 nodes with 99 adapters each, one
-    /// visa per adapter -- and 3,000 disconnects queued at once: nine in ten
-    /// end an adapter's session (one actor and one visa revoked), one in ten
-    /// names an ended session and is superseded. The target is 850 operations
-    /// per second for 10,000 actors.
-    ///
-    /// Run with `cargo test --release -p vs --bin vs -- --ignored
-    /// journal::tests::measure_applier_throughput --nocapture`.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "measurement: needs valkey-server, run in release"]
-    async fn measure_applier_throughput() {
+    /// The network the measurements run on, against a real ValKey (`valkey`):
+    /// 10,000 actors -- 100 nodes with 99 adapters each, one visa per adapter
+    /// -- stored the way the old paths store them. Returns the assembly, the
+    /// nodes and the adapters.
+    async fn measurement_network(
+        valkey: &ValKey,
+    ) -> (Arc<Assembly>, Vec<libeval::actor::Actor>, Vec<IpAddr>) {
         use crate::assembly::tests::{make_policy, new_assembly_on};
         use crate::test_helpers::make_adapter_actor_defexp;
         use libeval::eval_result::{Direction, Hit};
         use libeval::route::Route;
-        use std::time::{Instant, SystemTime};
+        use std::time::SystemTime;
         use zpr::vsapi_types::PacketDesc;
         const NODES: u16 = 100;
         const ADAPTERS: u16 = 99;
-        const OPS: usize = 3_000;
-        const TARGET: f64 = 850.0;
 
-        let valkey = start_valkey();
         let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
         let conn = redis::aio::ConnectionManager::new(client.clone())
             .await
@@ -2179,19 +2171,18 @@ mod tests {
         std::mem::forget(event_rx);
         let asm = Arc::new(asm);
 
+        let mut nodes = Vec::new();
         let mut adapters = Vec::new();
         for n in 0..NODES {
             let node = format!("fd5a:5052:{:x}::1", 0x7000 + n);
             let node_addr: IpAddr = node.parse().unwrap();
             let substrate = format!("[fd5a:5052:{:x}::2]:1234", 0x8000 + n);
+            let node_actor = make_node_actor_defexp(&node, &format!("node-{n}"), &substrate);
             asm.actor_mgr
-                .add_node(
-                    &make_node_actor_defexp(&node, &format!("node-{n}"), &substrate),
-                    false,
-                    &Default::default(),
-                )
+                .add_node(&node_actor, false, &Default::default())
                 .await
                 .unwrap();
+            nodes.push(node_actor);
             asm.topo_mgr.add_node(node_addr).unwrap();
             for a in 0..ADAPTERS {
                 let adapter = format!("fd5a:5052:{:x}::{:x}", 0x7000 + n, 0x100 + a);
@@ -2228,6 +2219,27 @@ mod tests {
                 adapters.push(adapter.parse::<IpAddr>().unwrap());
             }
         }
+        (asm, nodes, adapters)
+    }
+
+    /// The applier's throughput against a real ValKey (zl-zipline#356, plan
+    /// "Measurements"). 10,000 actors -- 100 nodes with 99 adapters each, one
+    /// visa per adapter -- and 3,000 disconnects queued at once: nine in ten
+    /// end an adapter's session (one actor and one visa revoked), one in ten
+    /// names an ended session and is superseded. The target is 850 operations
+    /// per second for 10,000 actors.
+    ///
+    /// Run with `cargo test --release -p vs --bin vs -- --ignored
+    /// journal::tests::measure_applier_throughput --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: needs valkey-server, run in release"]
+    async fn measure_applier_throughput() {
+        use std::time::Instant;
+        const OPS: usize = 3_000;
+        const TARGET: f64 = 850.0;
+
+        let valkey = start_valkey();
+        let (asm, _nodes, mut adapters) = measurement_network(&valkey).await;
 
         // Spread the disconnects over every node.
         adapters.sort_by_key(|addr| match addr {
@@ -2271,6 +2283,52 @@ mod tests {
         assert!(
             rate >= TARGET,
             "{rate:.0} ops/s is below the target {TARGET}"
+        );
+    }
+
+    /// A rejoin storm against a real ValKey (zl-zipline#357, plan
+    /// "Measurements"): every node of the 10,000-actor network
+    /// ([measurement_network]) joins again at once, queued together. Each
+    /// node rejoins with a fresh connect (`ctype=Reset`), the costliest kind:
+    /// its plan tears down its 99 docked adapters and their visas, and its
+    /// commit writes all of it. The applier runs one join at a time, so the
+    /// mean is each join's plan, commit and apply.
+    ///
+    /// Run with `cargo test --release -p vs --bin vs -- --ignored
+    /// journal::tests::measure_rejoin_storm --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: needs valkey-server, run in release"]
+    async fn measure_rejoin_storm() {
+        use std::time::Instant;
+        let valkey = start_valkey();
+        let (asm, nodes, _adapters) = measurement_network(&valkey).await;
+        let joins = nodes.len();
+        let addrs: Vec<IpAddr> = nodes
+            .iter()
+            .map(|node| *node.get_zpr_addr().unwrap())
+            .collect();
+        let started = Instant::now();
+        let tasks: Vec<_> = nodes
+            .into_iter()
+            .map(|node| {
+                let asm = asm.clone();
+                tokio::spawn(async move { join::tests::join_actor(&asm, &node, false).await })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap().unwrap().expect("the rejoin applies");
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "rejoin storm: {joins} fresh joins of nodes with 99 adapters each in {elapsed:?}: {:?} per join",
+            elapsed / joins as u32
+        );
+        assert_eq!(asm.journal.position(), joins as u64);
+        assert!(
+            addrs
+                .iter()
+                .all(|node| asm.actor_mgr.adapters_docked_at(node).is_empty()),
+            "every rejoin tore its adapters down"
         );
     }
 }

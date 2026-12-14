@@ -153,7 +153,8 @@ pub(crate) fn bootstrap_visa_authorized(
 /// joiner's previous join and mints both directions of its VS-API flow, and one commit
 /// writes all of it, so a lost reply, a cancelled caller or a crash leaves the request
 /// whole or absent. The answer holds the joiner's copies (`peer`) and the relay's
-/// (`relay`), forward first.
+/// (`relay`), forward first; a pair withdrawn before it is handed over is refused
+/// ([Refusal::Failed]), and the relay asks again.
 pub(crate) async fn request_bootstrap_visas(
     asm: &Arc<Assembly>,
     relay: &IpAddr,
@@ -166,6 +167,14 @@ pub(crate) async fn request_bootstrap_visas(
         .await
         .map_err(Refusal::Failed)??;
     let peer = minted.peer;
+    // Test seam: an operation landing between this request's apply and its
+    // reply. Compiled out of release.
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &peer,
+        crate::visareq_worker::race_gate::Point::BeforeGrant,
+    )
+    .await;
     let mut peer_copies = Vec::with_capacity(BootstrapVisas::VISAS_PER_LIST);
     let mut relay_copies = Vec::with_capacity(BootstrapVisas::VISAS_PER_LIST);
     for visa in minted.visas {
@@ -183,6 +192,20 @@ pub(crate) async fn request_bootstrap_visas(
         let (peer_copy, relay_copy) = actualized.await.map_err(Refusal::Failed)?;
         peer_copies.push(peer_copy);
         relay_copies.push(relay_copy);
+    }
+    // The atomic grant (zl-zipline#248): a later operation -- a newer request for
+    // the joiner, its disconnect -- may have withdrawn the pair since it applied.
+    // Checked last, with nothing awaited between the check and the reply, and
+    // for every copy: the relay hands both over or none.
+    let withdrawn = peer_copies.iter().find(|visa| {
+        !asm.visa_mgr.still_grantable(visa.issuer_id, &peer)
+            || !asm.visa_mgr.still_grantable(visa.issuer_id, relay)
+    });
+    if let Some(visa) = withdrawn {
+        return Err(Refusal::Failed(ServiceError::Internal(format!(
+            "bootstrap visa {} for {peer} was withdrawn before it was handed over",
+            visa.issuer_id
+        ))));
     }
     info!(target: API, "relay {relay}: bootstrap visas {:?} for joiner at {peer}", peer_copies.iter().map(|v| v.issuer_id).collect::<Vec<_>>());
     Ok(BootstrapVisas {

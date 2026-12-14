@@ -675,6 +675,56 @@ mod tests {
         .await;
     }
 
+    /// Local review (Codex P1): a newer bootstrap that lands after this one
+    /// applied, but before its caller handed the pair over, withdraws the
+    /// pair; the older caller then hands nothing over and is refused.
+    #[tokio::test]
+    async fn test_a_pair_withdrawn_before_the_reply_is_not_handed_over() {
+        local(async {
+            let (h, nodes) = joined(11).await;
+            let (relay, zode) = (nodes[0].addr, nodes[1].addr);
+            let session = actor_session(
+                &h.asm
+                    .actor_mgr
+                    .actor_reader()
+                    .get_actor_by_zpr_addr(&relay)
+                    .unwrap(),
+            )
+            .map(str::to_string);
+            let observed = "192.0.2.7:5000".parse().unwrap();
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeGrant);
+            let older = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                let session = session.clone();
+                async move {
+                    crate::visa_bootstrap::request_bootstrap_visas(
+                        &asm,
+                        &relay,
+                        session.as_deref(),
+                        b"zode",
+                        Some(observed),
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the older request must reach its reply");
+            race_gate::disarm(&zode);
+            bootstrap(&h.asm, request(&h.asm, relay))
+                .await
+                .unwrap()
+                .unwrap();
+            resume.notify_one();
+            let older = older.await.unwrap();
+            assert!(
+                matches!(older, Err(Refusal::Failed(_))),
+                "the withdrawn pair is not handed over: {older:?}"
+            );
+        })
+        .await;
+    }
+
     /// A request the plan refuses changes nothing: no visa, no new session.
     #[tokio::test]
     async fn test_a_refused_bootstrap_changes_nothing() {

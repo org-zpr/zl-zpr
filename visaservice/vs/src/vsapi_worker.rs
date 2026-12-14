@@ -1359,9 +1359,33 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
         let saddr: SocketAddr = vss_sockaddr.into();
 
+        // The node's VSS visa, on the visa path, prepared first so a registration
+        // whose visa cannot be issued replaces nothing: issued only while this
+        // handle's session is still current.
+        let prepared = self
+            .asm
+            .visa_mgr
+            .post_register_vss_visas_for_node(
+                self.asm.clone(),
+                node_zpr_addr,
+                &saddr,
+                self.session.as_deref(),
+            )
+            .await;
+
+        // Test seam (zl-zipline#248): a revoke landing between the preparation and
+        // the grant. Compiled out of release.
+        #[cfg(test)]
+        crate::visareq_worker::race_gate::pause_if_gated(
+            node_zpr_addr,
+            crate::visareq_worker::race_gate::Point::BeforeGrant,
+        )
+        .await;
+
         // The registration itself is a control operation on the journal's applier: it
         // records the VSS address and starts the node's VSS worker, if the node is still
-        // in this handle's session.
+        // in this handle's session. A superseded handle is told to re-authenticate
+        // before it hears about a preparation failure.
         let request = crate::journal::RegisterVss {
             addr: *node_zpr_addr,
             session: self.session.clone(),
@@ -1393,28 +1417,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         }
 
-        // The node's VSS visa, on the visa path once the registration has applied:
-        // issued only while this handle's session is still current.
-        let prepared = self
-            .asm
-            .visa_mgr
-            .post_register_vss_visas_for_node(
-                self.asm.clone(),
-                node_zpr_addr,
-                &saddr,
-                self.session.as_deref(),
-            )
-            .await;
-
-        // Test seam (zl-zipline#248): a revoke landing between the preparation and
-        // the grant. Compiled out of release.
-        #[cfg(test)]
-        crate::visareq_worker::race_gate::pause_if_gated(
-            node_zpr_addr,
-            crate::visareq_worker::race_gate::Point::BeforeGrant,
-        )
-        .await;
-
         let initial_visas = match prepared {
             Ok(visas) => visas,
             Err(e) => {
@@ -1430,7 +1432,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         };
 
-        // The atomic grant (zl-zipline#248): the visas were prepared after the
+        // The atomic grant (zl-zipline#248): the visas were prepared before the
         // registration applied, and one may have been revoked, acknowledged or quarantined meanwhile (a
         // link-down report can revoke one while preparation waits). One store step per
         // visa decides whether it goes out, before the reply is built; it also releases
@@ -1467,6 +1469,20 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         }
 
+        // An `open` or a join may have replaced the session since the registration
+        // applied: the superseded handle is told to re-authenticate. Checked last,
+        // with nothing awaited between the check and the reply.
+        if !self.node_is_live().await {
+            warn!(target: API, "register_vss from superseded handle {:?}: refused at its grant", self.node.get_cn());
+            let res_builder = res.get().init_res();
+            let mut err_builder = res_builder.init_error();
+            write_error(
+                &mut err_builder,
+                vsapi::ErrorCode::AuthRequired,
+                "node is no longer connected; re-authenticate",
+            );
+            return Ok(());
+        }
         let res_builder = res.get().init_res();
         let mut ok_builder = res_builder.initn_ok(initial_visas.len() as u32);
 

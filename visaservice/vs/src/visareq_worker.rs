@@ -841,7 +841,9 @@ pub(crate) mod race_gate {
         /// `VisaMgr::create_visa`, right after the visa is stored.
         AfterStore,
         /// The `visaRequest` and `registerVss` handlers, after the visas are
-        /// prepared and before `VisaMgr::grant_copy` decides to hand them out.
+        /// prepared and before `VisaMgr::grant_copy` decides to hand them out;
+        /// `requestBootstrapVisas`, after its operation applied and before its
+        /// reply is built.
         BeforeGrant,
         /// `VisaMgr::grant_copy`, after its first withheld check and before the install
         /// CAS.
