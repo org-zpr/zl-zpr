@@ -1459,6 +1459,80 @@ mod test {
         assert_eq!(expiries, vec![expires]);
     }
 
+    /// A revocation with two departed nodes drops both nodes' copies and
+    /// index entries: a visa only the second departed node holds is deleted,
+    /// and a visa shared with a surviving node keeps only the survivor's
+    /// copy, pending revoke. The store holds the same after a reload.
+    #[tokio::test]
+    async fn test_a_revocation_drops_every_departed_nodes_copies() {
+        use crate::db::DbConnection;
+        let db = Arc::new(FakeDb::new());
+        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let first: IpAddr = "fd5a:5052::81".parse().unwrap();
+        let second: IpAddr = "fd5a:5052::82".parse().unwrap();
+        let survivor: IpAddr = "fd5a:5052::83".parse().unwrap();
+        let along = |requester: IpAddr, path: Vec<IpAddr>| {
+            VisaMetadata::new(
+                requester,
+                0,
+                0,
+                String::new(),
+                Direction::Forward,
+                Some(path),
+                &make_pdesc(),
+            )
+        };
+        for (id, metadata) in [
+            (301, along(second, vec![second])),
+            (302, along(first, vec![first, second, survivor])),
+        ] {
+            repo.store_visa(
+                &make_visa(id, Duration::from_secs(60)),
+                metadata,
+                NodeVisaState::Installed,
+                CommitState::Committed,
+            )
+            .await
+            .unwrap();
+        }
+
+        let held = repo.hold().await;
+        let revocation = held
+            .plan_revocation(&[first, second], &[first, second])
+            .unwrap();
+        db.atomic_pipeline(&held.ops(&revocation)).await.unwrap();
+        held.apply(revocation);
+        drop(held);
+
+        let check = |repo: &VisaRepo| {
+            let store = repo.inner.store.read().unwrap();
+            let indexed = |node: &IpAddr, id: u64| {
+                store.by_node.get(node).is_some_and(|ids| ids.contains(&id))
+            };
+            assert!(!store.visas.contains_key(&301), "no copy left: deleted");
+            let shared = store.visas.get(&302).expect("the survivor still holds it");
+            assert_eq!(
+                shared.node_states.keys().copied().collect::<Vec<_>>(),
+                vec![survivor]
+            );
+            assert_eq!(
+                shared.node_states[&survivor].state,
+                NodeVisaState::PendingRevoke
+            );
+            for node in [first, second] {
+                assert!(
+                    !indexed(&node, 301) && !indexed(&node, 302),
+                    "{node} unindexed"
+                );
+            }
+            assert!(indexed(&survivor, 302));
+        };
+        check(&repo);
+        assert!(db.get(&visa_key_for_visa(301)).await.unwrap().is_none());
+        assert_memory_matches_redis(&repo, &db, 302).await;
+        check(&VisaRepo::new(db.clone(), 1).await.unwrap());
+    }
+
     // --- retargeted behavioral tests ---
 
     #[tokio::test]
