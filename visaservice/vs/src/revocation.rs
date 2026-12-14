@@ -111,8 +111,7 @@ impl RevocationLedger {
     /// Record `obligation` and return the guard the caller holds across its state
     /// write. A failed record is returned as an error: the caller must then not
     /// write (fail closed), because nothing would revoke what the write
-    /// invalidates. The one exception is the `authenticate` undo, which removes
-    /// the half-authenticated node anyway (`AuthenticateUndo` in `vsapi_worker`).
+    /// invalidates.
     pub async fn begin(&self, obligation: Obligation) -> Result<ObligationGuard<'_>, StoreError> {
         let read = self.barrier.read().await;
         self.repo.add(&obligation).await?;

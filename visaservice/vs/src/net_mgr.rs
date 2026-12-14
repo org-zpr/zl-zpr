@@ -34,6 +34,10 @@ trait AddrAllocator {
     /// Explicitly take an address out of the pool, returning an error if it is already allocated or outside the pool.
     fn take(&mut self, addr: &IpAddr) -> Result<(), ServiceError>;
     fn contains(&self, addr: &IpAddr) -> bool;
+
+    /// How many addresses are allocated.
+    #[cfg(test)]
+    fn allocated(&self) -> usize;
 }
 
 struct Addr6Allocator {
@@ -115,6 +119,12 @@ impl NetMgr {
             node_addrs: Arc::new(Mutex::new(Addr4Allocator::new(node_net))),
             adapter_addrs: Arc::new(Mutex::new(Addr4Allocator::new(adapter_net))),
         })
+    }
+
+    /// How many node addresses are allocated.
+    #[cfg(test)]
+    pub fn node_addrs_allocated(&self) -> usize {
+        self.node_addrs.lock().unwrap().allocated()
     }
 
     /// Return an unused, random address in our network space.
@@ -227,6 +237,11 @@ impl Addr6Allocator {
 }
 
 impl AddrAllocator for Addr6Allocator {
+    #[cfg(test)]
+    fn allocated(&self) -> usize {
+        self.used.len()
+    }
+
     fn contains(&self, addr: &IpAddr) -> bool {
         if let IpAddr::V6(v6addr) = addr {
             self.net.contains(v6addr)
@@ -310,6 +325,11 @@ impl Addr4Allocator {
 }
 
 impl AddrAllocator for Addr4Allocator {
+    #[cfg(test)]
+    fn allocated(&self) -> usize {
+        self.used.len()
+    }
+
     fn contains(&self, addr: &IpAddr) -> bool {
         if let IpAddr::V4(v4addr) = addr {
             self.net.contains(v4addr)

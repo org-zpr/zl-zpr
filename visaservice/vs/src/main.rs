@@ -1342,8 +1342,8 @@ mod culled_node_teardown_tests {
         );
     }
 
-    /// The visa service's own adapter is spared, mirroring `reset_node_state`
-    /// (vsapi_worker.rs): the VS keeps running across a startup cull of its
+    /// The visa service's own adapter is spared, mirroring a node's fresh
+    /// join (`journal::join`): the VS keeps running across a startup cull of its
     /// docking node's stale record.
     #[tokio::test]
     async fn test_teardown_culled_nodes_spares_vs_own_adapter() {

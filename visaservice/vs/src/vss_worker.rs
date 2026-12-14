@@ -1138,7 +1138,7 @@ fn has_policy_addr(psnap: &PolicySnapshot, node: &IpAddr) -> bool {
 /// the core's `zode_links`): a peer is never linked to the wrong Zode. Upgrade path, if
 /// the window ever matters: gate on VS-API liveness instead (for example the node's
 /// last-seen time from its VS-API pings, every 5 s).
-async fn known_substrate_addr(
+pub(crate) async fn known_substrate_addr(
     asm: &Assembly,
     policy_addr: Option<SocketAddr>,
     node: &IpAddr,

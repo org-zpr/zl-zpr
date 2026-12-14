@@ -176,6 +176,33 @@ impl NodeRepo {
         }
     }
 
+    /// The ops that write `node`'s record and set its last-seen time to now,
+    /// for a caller that commits them in its own transaction (a join).
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn record_ops(node: &Node) -> Result<Vec<DbOp>, StoreError> {
+        Ok(vec![
+            DbOp::SetBin {
+                key: node_key_for_node(&node.zpr_addr),
+                value: serde_json::to_vec(node)?,
+            },
+            DbOp::SetBin {
+                key: lastseen_key_for_node(&node.zpr_addr),
+                value: Utc::now().to_rfc3339().into_bytes(),
+            },
+        ])
+    }
+
+    /// The op that records `adapter_addr` as docked at `node_addr`, for a
+    /// caller that commits it in its own transaction.
+    pub fn dock_op(node_addr: &IpAddr, adapter_addr: &IpAddr) -> DbOp {
+        DbOp::SAdd {
+            set_key: connections_key_for_node(node_addr),
+            member: adapter_addr.to_string(),
+        }
+    }
+
     /// The ops that delete every key of the node at `node_addr`, for a caller
     /// that commits them in its own transaction ([Self::remove_node] commits
     /// them alone).

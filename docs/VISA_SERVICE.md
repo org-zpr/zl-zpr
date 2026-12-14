@@ -1522,9 +1522,10 @@ valid until they expired. The decisions (gate g221, approach A):
   itself, and everything in `user.`, that is missing from the new actor or has
   a value the new one lacks. The VS-stamped `zpr.*` attributes are ignored,
   because `zpr.session` changes on every authentication; comparing them would
-  sweep on every reconnect. Gains are ignored. `add_node_serialized` reads the
-  stored actor under the node commit lock and, when the check is true,
-  records a revocation obligation naming the node before its write;
+  sweep on every reconnect. Gains are ignored. A node's join
+  (`journal::join`) reads the stored actor under the node commit lock and,
+  when the check is true, records a revocation obligation naming the node
+  before its commit;
   `reauthorize_actor` records one when the namespace changed or the check is
   true.
 - **It reuses the full visa sweep** of a reconciler pass rather than a
@@ -1619,17 +1620,16 @@ decisions (gate g234):
   waits for the sweep: the RPC returns, and revocation follows on the event
   worker.
 - **The writers.** A policy install (`PolicyMgr`, before its commit, under
-  the node commit lock), `add_node_serialized` when the new actor drops
+  the node commit lock), a node's join (`journal::join`) when the new actor drops
   attributes or a `Reset` replaces a stored actor (its replacing write deletes
   the stored actor first, so a failed one leaves the node's visas with no actor
   to judge them by; this costs a Reset of a known node one sweep),
   `reauthorize_actor` on a login, logout or lossy renewal, both
   trusted-service admin endpoints (the flush and the `changed` notify),
-  an `authenticate` undo that removes a node it had committed, and every
-  disconnect (#290, below). A failed record fails the write (fail closed):
-  nothing would revoke what it invalidates. The undo and the disconnect are
-  the exceptions: they log and remove the actor anyway, because keeping a
-  half-authenticated or rejected actor is worse.
+  and every disconnect (#290, below). A failed record fails the write (fail
+  closed): nothing would revoke what it invalidates; a join it fails is
+  refused. The disconnect is the exception: it logs and removes the actor
+  anyway, because keeping a rejected actor is worse.
 - **The store.** Valkey counter `revoke:seq` and hash `revoke:pending`
   (`vs/src/db/revocation.rs`), field = sequence number, value =
   `{kind: policy | attributes, actors: [...], vinst}`, where `vinst`, the

@@ -191,13 +191,14 @@ persisted by `ActorMgr`/`NodeRepo`; only edges are persisted here.
 
 A link becomes live when **both** of its endpoints are connected nodes:
 
-1. A node authenticates over VSAPI (`connect`/`open`) and is added to the graph
-   as a bare vertex (`add_node_if_not_exists`).
-2. `install_policy_links_for_node` walks the peerings policy declares for that
-   node and, for each peer already in the connected-node list, calls
-   `add_linked_node` — which installs the edge in the router from the policy's
-   `LinkDescription` and write-throughs the adjacency to state. Peers not yet
-   connected are logged and deferred until they connect and run the same code.
+1. A node authenticates over VSAPI (`connect`); its join (`journal::join`) adds
+   it to the graph as a vertex.
+2. The join's plan walks the peerings policy declares for that node
+   (`TopologyMgr::join_links`) and, for each peer already in the connected-node
+   list, commits the edge with the join; once committed, the edge is installed
+   in the router from the policy's `LinkDescription`
+   (`TopologyMgr::install_join_links`). Peers not yet connected are logged and
+   deferred until they connect and run the same code.
 3. On restart, `restore_from_state` rebuilds from persisted edges; on every
    policy install, `revalidate_against_policy` reconciles the union of persisted
    and live edges against the new policy — refreshing id/attrs/cost, garbage-

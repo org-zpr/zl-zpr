@@ -27,7 +27,7 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect]).
+//! it ([disconnect], [join]).
 //!
 //! # The interim rule
 //!
@@ -45,6 +45,7 @@
 //! retry from the queue, and nothing is applied twice.
 
 pub(crate) mod disconnect;
+pub(crate) mod join;
 pub mod mark;
 
 use std::collections::{HashMap, VecDeque};
@@ -65,6 +66,7 @@ use crate::logging::targets::JOURNAL;
 use mark::InvalidationMark;
 
 pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
+pub use join::{Join, join};
 
 /// How many operations may wait in the queue. A caller that finds it full
 /// waits to enqueue. At the applier's measured rate this is about a second of
@@ -120,6 +122,8 @@ impl std::fmt::Display for Requester {
 pub enum OpKind {
     /// End an actor's session and remove it ([disconnect]).
     Disconnect(Disconnect),
+    /// Start a node's session: its `authenticate` ([join]).
+    Join(Join),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -773,6 +777,7 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
 async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreError> {
     match &op.kind {
         OpKind::Disconnect(request) => disconnect::run(asm, op, request).await,
+        OpKind::Join(request) => join::run(asm, op, request).await,
     }
 }
 

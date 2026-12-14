@@ -131,9 +131,6 @@ pub(crate) enum CommitRecheck {
 /// What [recheck_before_commit] requires of the stored actor.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Expect<'a> {
-    /// Nothing: the write replaces whatever is stored (a node authenticate
-    /// persist writes a new session).
-    None,
     /// The stored actor exists and carries exactly this `zpr.session`.
     Session(&'a str),
     /// The stored actor exists, carries this loaded actor's `zpr.session` (or,
@@ -151,13 +148,13 @@ pub(crate) fn actor_session(actor: &Actor) -> Option<&str> {
 
 /// The one commit-time recheck for every write to a node's own actor that was
 /// prepared from an earlier read (#63 review audit): reauthorize (login,
-/// renewal, logout and its fallbacks), the node authenticate persist, the
+/// renewal, logout and its fallbacks), the
 /// login-nonce mint and the attribute-refresh write. A docked actor's
 /// reauthorize uses it too (zl-zipline#322). The caller holds
 /// [crate::policy_mgr::PolicyMgr::node_commit_lock] -- which every writer of a node's own
 /// actor takes -- and calls this right before it commits:
 ///
-/// - `expect`: with [Expect::Session] or [Expect::Unchanged], the stored actor
+/// - `expect`: the stored actor
 ///   must still exist and carry exactly the expected `zpr.session`; otherwise
 ///   the node re-authenticated (or was disconnected) since the write was
 ///   prepared, and committing would write an old session or a removed actor
@@ -179,27 +176,24 @@ pub(crate) async fn recheck_before_commit(
     expect: Expect<'_>,
     prepared_vinst: Option<u64>,
 ) -> Result<CommitRecheck, ServiceError> {
-    let expected_session = match expect {
-        Expect::None => None,
-        Expect::Session(session) => Some(Some(session)),
-        Expect::Unchanged(loaded) => Some(actor_session(loaded)),
+    let expected = match expect {
+        Expect::Session(session) => Some(session),
+        Expect::Unchanged(loaded) => actor_session(loaded),
     };
-    if let Some(expected) = expected_session {
-        let stored = asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await?;
-        if stored.is_none() || stored.as_ref().and_then(actor_session) != expected {
-            info!(target: CC, "write to {zpr_addr} refused: the node re-authenticated or left while it was prepared");
-            return Err(ApiResponseError::new_code_msg(
-                ErrorCode::AuthError,
-                "authentication rejected",
-            )
-            .into());
-        }
-        if let (Expect::Unchanged(loaded), Some(stored)) = (expect, stored)
-            && stored != *loaded
-        {
-            info!(target: CC, "write to {zpr_addr}: the actor changed while it was prepared");
-            return Ok(CommitRecheck::ActorChanged(stored));
-        }
+    let stored = asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await?;
+    if stored.is_none() || stored.as_ref().and_then(actor_session) != expected {
+        info!(target: CC, "write to {zpr_addr} refused: the node re-authenticated or left while it was prepared");
+        return Err(ApiResponseError::new_code_msg(
+            ErrorCode::AuthError,
+            "authentication rejected",
+        )
+        .into());
+    }
+    if let (Expect::Unchanged(loaded), Some(stored)) = (expect, stored)
+        && stored != *loaded
+    {
+        info!(target: CC, "write to {zpr_addr}: the actor changed while it was prepared");
+        return Ok(CommitRecheck::ActorChanged(stored));
     }
     if let Some(vinst) = prepared_vinst
         && asm.policy_mgr.get_current_snapshot().vinst() != vinst
@@ -235,7 +229,8 @@ fn policy_superseded(asm: &Assembly, psnap: &PolicySnapshot) -> bool {
 }
 
 /// The `zpr.vinst` an actor was last authorized under, if stamped.
-pub(crate) fn actor_prepared_vinst(actor: &Actor) -> Option<u64> {
+#[cfg(test)]
+fn actor_prepared_vinst(actor: &Actor) -> Option<u64> {
     actor
         .get_attribute(key::VINST)
         .and_then(|a| a.get_single_value().ok())
@@ -518,7 +513,8 @@ impl ConnectionControl {
     }
 
     /// Perform node specific authentication and run the connect request through policy.
-    /// If successful you get an authenticated Actor back. This does not update our
+    /// If successful you get the approved node back, before its address is assigned:
+    /// the join assigns it in its plan (`journal::join`). This does not update our
     /// actor database.
     ///
     /// Currently a node must pass a request address and it must match policy.
@@ -552,7 +548,7 @@ impl ConnectionControl {
         challenge_response: &[u8],
         node_req_addr: IpAddr,
         a2a_dh_pubkey: Option<&PublicKey>,
-    ) -> Result<Actor, ServiceError> {
+    ) -> Result<Approved, ServiceError> {
         // Massage this node authentication request into something that looks like a generic
         // adapter request.
 
@@ -588,17 +584,17 @@ impl ConnectionControl {
                 .value(key::AUTHORITY_METHOD_BOOTSTRAP),
         );
 
-        let node_actor = self
+        let approved = self
             .authenticate_zpr_entity_rsa(asm, &ss_blob, unauthd_claims, authd_claims, 0)
             .await?;
 
         // We only let nodes in here.
-        if !node_actor.is_node() {
+        if !approved.actor.is_node() {
             info!(target: CC, "connection not approved for cn {}: not a node", cn);
             return Err(ServiceError::AuthenticationFailed("not authorized".into()));
         }
 
-        Ok(node_actor)
+        Ok(approved)
     }
 
     /// Confirm adapter/node authentication and then get policy authorization, resulting in an Actor if
@@ -1856,7 +1852,7 @@ impl ConnectionControl {
         // update_actor could race the enforcement sweep's removal (the sweep
         // revokes the OLD record while this write re-persists the actor);
         // this closes that window. Same uniform rejection as the pre-check.
-        if Self::denylisted_after_persist(&asm, &renewed).await {
+        if Self::bootstrap_denylisted(&asm, &renewed).await {
             // Undo the renewal by disconnecting -- after releasing the node
             // commit lock, because a disconnect takes the topology lock (lock
             // order: topology lock, then node commit lock).
@@ -1982,7 +1978,7 @@ impl ConnectionControl {
         asm: &Arc<Assembly>,
         actor: &Actor,
     ) -> Result<(), ServiceError> {
-        if !Self::denylisted_after_persist(asm, actor).await {
+        if !Self::bootstrap_denylisted(asm, actor).await {
             return Ok(());
         }
         if let Err(e) = crate::journal::disconnect_actor(
@@ -2001,11 +1997,12 @@ impl ConnectionControl {
     }
 
     /// The check half of [Self::enforce_denylist_after_persist]: whether the
-    /// just-persisted actor's bootstrap CN has been denylisted (or the denylist is
-    /// unreadable -- fail closed). It disconnects nothing, so a caller holding the
-    /// node commit lock (`reauthorize`) can check under it and disconnect after
-    /// releasing it (lock order: topology lock, then node commit lock).
-    async fn denylisted_after_persist(asm: &Arc<Assembly>, actor: &Actor) -> bool {
+    /// actor's bootstrap CN has been denylisted (or the denylist is unreadable --
+    /// fail closed). It disconnects nothing, so a caller holding the node commit
+    /// lock (`reauthorize`) can check under it and disconnect after releasing it
+    /// (lock order: topology lock, then node commit lock). A join reads it before
+    /// its plan too, under the applier's locks (`journal::join`).
+    pub(crate) async fn bootstrap_denylisted(asm: &Arc<Assembly>, actor: &Actor) -> bool {
         // Same gating as sweep_denylisted_actors: only a bootstrap-admitted
         // device authority is subject to the bootstrap-key denylist, and the
         // VS's own actor is exempt.
@@ -2041,7 +2038,7 @@ impl ConnectionControl {
         unauthd_claims: Vec<Attribute>,
         authd_claims: Vec<Attribute>,
         dock_interface: u8,
-    ) -> Result<Actor, ServiceError> {
+    ) -> Result<Approved, ServiceError> {
         // a) is the auth correct (check policy for CN, check sig.)
         // b) is connection allowed by policy?
         //
@@ -2056,9 +2053,9 @@ impl ConnectionControl {
         authd_claims.extend(self.authenticate_ss_blob(psnap.policy(), ssb, &unauthd_claims)?);
 
         // Ok checks out -- now run through policy.
-        let mut actor = self
-            .authorize_connection(
-                asm,
+        let mut approved = self
+            .approve_endpoint(
+                &asm,
                 &psnap,
                 &ssb.cn,
                 unauthd_claims,
@@ -2066,12 +2063,13 @@ impl ConnectionControl {
                 dock_interface,
             )
             .await?;
+        let actor = &mut approved.actor;
 
         // The visa service's own token gets the VS expiration. A 4 hour token would expire its
         // own authentication and it would start denying its own visas.
         // The `zpr.vs.bootstrap.ident` token follows the actor's authority
         // expiries (zipline#119) — same minting rule as connect.
-        let ident_expires = vs_ident_expiration(&actor);
+        let ident_expires = vs_ident_expiration(actor);
         let jwt_lifetime = ident_expires
             .duration_since(SystemTime::now())
             .unwrap_or(config::DEFAULT_AUTH_EXPIRATION);
@@ -2087,7 +2085,7 @@ impl ConnectionControl {
         );
         let _ = actor.add_identity_key(0, ATTR_KEY_VS_IDENT);
 
-        Ok(actor)
+        Ok(approved)
     }
 
     /// Use policy to authorize the connection request. Works for adapters and nodes.
@@ -2146,10 +2144,38 @@ impl ConnectionControl {
         psnap: &PolicySnapshot,
         endpoint_cn: &str,
         unauthd_claims: Vec<Attribute>,
-        mut authd_claims: Vec<Attribute>,
-        _dock_interface: u8,
+        authd_claims: Vec<Attribute>,
+        dock_interface: u8,
         renewal_of: Option<IpAddr>,
     ) -> Result<Actor, ServiceError> {
+        let approved = self
+            .approve_endpoint(
+                &asm,
+                psnap,
+                endpoint_cn,
+                unauthd_claims,
+                authd_claims,
+                dock_interface,
+            )
+            .await?;
+        Self::assign(&asm, approved, endpoint_cn, renewal_of).await
+    }
+
+    /// The policy half of [Self::authorize_connection_impl]: query the trusted
+    /// services and approve the endpoint, deciding every attribute but a pool
+    /// address. The actor carries the address it was pinned, granted or
+    /// re-authorized at, if any; [assign_address] decides whether it may have it.
+    /// A node's join does that in its plan (`journal::join`); every other
+    /// caller does it at once ([Self::assign]).
+    async fn approve_endpoint(
+        &self,
+        asm: &Arc<Assembly>,
+        psnap: &PolicySnapshot,
+        endpoint_cn: &str,
+        unauthd_claims: Vec<Attribute>,
+        mut authd_claims: Vec<Attribute>,
+        _dock_interface: u8,
+    ) -> Result<Approved, ServiceError> {
         // TODO: Check with our revocation tables.
         info!(target: CC, "authorize_connection - TODO: check revocation table");
         // Actor may be denied by CN -- we can detect that before calling into policy.
@@ -2342,6 +2368,29 @@ impl ConnectionControl {
             }
         }
 
+        Ok(Approved {
+            actor: authd_actor,
+            addr_source,
+        })
+    }
+
+    /// Give an approved endpoint its address now ([assign_address]): the one it
+    /// carries if it may have it, else one from the pool for its role.
+    /// `renewal_of` is as for [Self::authorize_connection_impl].
+    ///
+    /// ## Errors
+    /// `AuthenticationFailed` for an address it may not have, or an internal
+    /// error if the pool has none left.
+    pub(crate) async fn assign(
+        asm: &Assembly,
+        approved: Approved,
+        endpoint_cn: &str,
+        renewal_of: Option<IpAddr>,
+    ) -> Result<Actor, ServiceError> {
+        let Approved {
+            actor: mut authd_actor,
+            addr_source,
+        } = approved;
         // The holder of a pre-set address, read here so that the decision below
         // is pure. A proven renewal does not read the holder again: the caller
         // loaded it under the node commit lock, and its commit-time recheck
@@ -2447,6 +2496,18 @@ impl ConnectionControl {
             }
         });
     }
+}
+
+/// An endpoint that authentication and policy approved, before its address
+/// is assigned ([ConnectionControl::assign], or a join's plan).
+#[derive(Debug, Clone)]
+pub(crate) struct Approved {
+    /// The approved actor. It carries the address it was pinned, granted or
+    /// re-authorized at, if any, and no other.
+    pub actor: Actor,
+    /// Where that address came from, for the log and errors: "static" (a
+    /// policy pin) or "granted" (a trusted-service grant).
+    pub addr_source: &'static str,
 }
 
 /// Where an authorized actor's ZPR address comes from ([assign_address]).
@@ -2632,6 +2693,17 @@ pub async fn substrate_addr_for(
     asm: &Assembly,
     node_addr: &IpAddr,
 ) -> Result<Option<SocketAddr>, ServiceError> {
+    let stored = asm.actor_mgr.get_actor_by_zpr_addr(node_addr).await?;
+    Ok(substrate_addr_given(asm, node_addr, stored.as_ref()))
+}
+
+/// [substrate_addr_for], with the actor stored at `node_addr` (if any) read
+/// by the caller: for a join's plan, which reads memory only.
+pub(crate) fn substrate_addr_given(
+    asm: &Assembly,
+    node_addr: &IpAddr,
+    stored: Option<&Actor>,
+) -> Option<SocketAddr> {
     let observed = asm.observed_substrate.get(node_addr).map(|entry| *entry);
     if let Some(declared) =
         substrate_addr_from_topology(&asm.policy_mgr.get_current_snapshot(), node_addr)
@@ -2639,17 +2711,15 @@ pub async fn substrate_addr_for(
         if let Some(observed) = observed.filter(|observed| *observed != declared) {
             info!(target: CC, "node {node_addr}: policy declares substrate address {declared}; the relay observed {observed}");
         }
-        return Ok(Some(declared));
+        return Some(declared);
     }
     if observed.is_some() {
-        return Ok(observed);
+        return observed;
     }
-    Ok(
-        match asm.actor_mgr.get_actor_by_zpr_addr(node_addr).await? {
-            Some(actor) if actor.is_node() => substrate_claim(&actor),
-            _ => None,
-        },
-    )
+    match stored {
+        Some(actor) if actor.is_node() => substrate_claim(actor),
+        _ => None,
+    }
 }
 
 /// The dialable substrate address in `actor`'s `key::SUBSTRATE_ADDR` claim, or `None`.
@@ -2770,6 +2840,35 @@ fn a2a_dh_pubkey_claim(key: &PublicKey) -> Option<Attribute> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    impl ConnectionControl {
+        /// [Self::authenticate_node], then the node's address assigned at once
+        /// ([Self::assign]), as a join's plan assigns it.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn authenticate_node_assigned(
+            &self,
+            asm: Arc<Assembly>,
+            challenge_presented: &[u8],
+            timestamp: u64,
+            cn: &str,
+            challenge_response: &[u8],
+            node_req_addr: IpAddr,
+            a2a_dh_pubkey: Option<&PublicKey>,
+        ) -> Result<Actor, ServiceError> {
+            let approved = self
+                .authenticate_node(
+                    asm.clone(),
+                    challenge_presented,
+                    timestamp,
+                    cn,
+                    challenge_response,
+                    node_req_addr,
+                    a2a_dh_pubkey,
+                )
+                .await?;
+            Self::assign(&asm, approved, cn, None).await
+        }
+    }
+
     use super::*;
 
     /// [assign_address]'s decisions, without a visa service around it.
@@ -3189,7 +3288,7 @@ pub(crate) mod tests {
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
         let cc = make_cc("test-vs");
         let result = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 b"challenge",
                 unix_now(),
@@ -3218,7 +3317,7 @@ pub(crate) mod tests {
 
         let cc = make_cc("test-vs");
         let result = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 b"challenge",
                 unix_now(),
@@ -3245,7 +3344,7 @@ pub(crate) mod tests {
         let timestamp = unix_now();
         let bad_sig = sign_node_challenge(&privkey, timestamp + 1, cn, challenge);
         let result = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 challenge,
                 timestamp,
@@ -3362,7 +3461,7 @@ pub(crate) mod tests {
         let timestamp = unix_now();
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
         let result = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 challenge,
                 timestamp,
@@ -3446,7 +3545,7 @@ pub(crate) mod tests {
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
 
         let actor = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 challenge,
                 timestamp,
@@ -3495,7 +3594,7 @@ pub(crate) mod tests {
         let timestamp = unix_now();
         let sig = sign_node_challenge(privkey, timestamp, cn, challenge);
         let actor = make_cc("test-vs")
-            .authenticate_node(asm, challenge, timestamp, cn, &sig, node, None)
+            .authenticate_node_assigned(asm, challenge, timestamp, cn, &sig, node, None)
             .await
             .expect("authentication should succeed");
         actor
@@ -3539,7 +3638,7 @@ pub(crate) mod tests {
         let timestamp = unix_now();
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
         let actor = make_cc("test-vs")
-            .authenticate_node(asm, challenge, timestamp, cn, &sig, node, None)
+            .authenticate_node_assigned(asm, challenge, timestamp, cn, &sig, node, None)
             .await
             .expect("a node with no known address authenticates");
         assert!(actor.get_attribute(key::SUBSTRATE_ADDR).is_none());
@@ -3665,7 +3764,7 @@ pub(crate) mod tests {
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
 
         let actor = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 challenge,
                 timestamp,
@@ -6419,7 +6518,7 @@ pub(crate) mod tests {
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
 
         let actor = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 challenge,
                 timestamp,
@@ -7469,7 +7568,7 @@ pub(crate) mod tests {
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
 
         let actor = cc
-            .authenticate_node(asm, challenge, timestamp, cn, &sig, addr, None)
+            .authenticate_node_assigned(asm, challenge, timestamp, cn, &sig, addr, None)
             .await
             .expect("a node reconnect to its own live pinned address must authenticate");
 
@@ -8004,9 +8103,7 @@ pub(crate) mod tests {
 
     /// The node path end to end: a join policy pinning an IN-POOL node address
     /// (the compiler would emit this for an in-pool `zpr_address` in the .zplc)
-    /// is a join-time error, and the pool is untouched. The static path never
-    /// reaches the node-path in-pool reservation (`undo.took_zpr_addr`), which
-    /// stays for pool-ALLOCATED addresses (see vsapi_worker.rs).
+    /// is a join-time error, and the pool is untouched.
     #[tokio::test]
     async fn authenticate_node_with_in_pool_pinned_address_rejected() {
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
@@ -8028,7 +8125,7 @@ pub(crate) mod tests {
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
 
         let result = cc
-            .authenticate_node(asm.clone(), challenge, timestamp, cn, &sig, addr, None)
+            .authenticate_node_assigned(asm.clone(), challenge, timestamp, cn, &sig, addr, None)
             .await;
 
         assert!(
@@ -8065,7 +8162,7 @@ pub(crate) mod tests {
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
 
         let actor = cc
-            .authenticate_node(asm, challenge, timestamp, cn, &sig, addr, None)
+            .authenticate_node_assigned(asm, challenge, timestamp, cn, &sig, addr, None)
             .await
             .expect("an out-of-pool pinned node address must authenticate");
 
@@ -8155,7 +8252,7 @@ pub(crate) mod tests {
         let sig = sign_node_challenge(&privkey, timestamp, cn, challenge);
 
         let result = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm,
                 challenge,
                 timestamp,
@@ -8318,8 +8415,8 @@ pub(crate) mod tests {
     }
 
     /// zipline#167: the node-disconnect teardown must spare the visa service's
-    /// own adapter, exactly as the other two teardown paths (`reset_node_state`
-    /// in vsapi_worker.rs, `teardown_culled_nodes` in main.rs) already do. The
+    /// own adapter, exactly as the other two teardown paths (a node's fresh
+    /// join in `journal::join`, `teardown_culled_nodes` in main.rs) already do. The
     /// VS keeps running across its docking node's disconnect; its actor record
     /// is re-created only at VS startup or when its adapter re-docks, so
     /// removing it here opens the re-register race: a restarted node that
@@ -8705,7 +8802,7 @@ pub(crate) mod tests {
         let timestamp = unix_now();
         let sig = sign_node_challenge(privkey, timestamp, cn, challenge);
         let mut actor = cc
-            .authenticate_node(
+            .authenticate_node_assigned(
                 asm.clone(),
                 challenge,
                 timestamp,

@@ -809,12 +809,14 @@ pub struct VisaRevocation {
     rewrites: Vec<(u64, VisaRewrite)>,
     /// The node whose copies are dropped, if any.
     departed: Option<IpAddr>,
+    /// How many of the visas it rewrites it revokes.
+    revoked: u64,
 }
 
 impl VisaRevocation {
     /// How many visas it revokes.
     pub fn count(&self) -> u64 {
-        self.rewrites.len() as u64
+        self.revoked
     }
 
     /// The visas it rewrites.
@@ -838,20 +840,50 @@ impl HeldVisaWrites<'_> {
         actors: &[IpAddr],
         departed: Option<IpAddr>,
     ) -> Result<VisaRevocation, StoreError> {
+        self.plan(actors, departed, true)
+    }
+
+    /// Plan what a node's fresh (`ctype=Reset`) connect does to the visas: the
+    /// revocation of every live visa of `actors` (the adapters it tears down),
+    /// as [Self::plan_revocation] does, and `node`'s copy dropped from every
+    /// other live visa it holds one of, which stays live for its other nodes:
+    /// the node has discarded its copies, and holds none of them any more.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn plan_reset(
+        &self,
+        actors: &[IpAddr],
+        node: IpAddr,
+    ) -> Result<VisaRevocation, StoreError> {
+        self.plan(actors, Some(node), false)
+    }
+
+    /// [Self::plan_revocation] and [Self::plan_reset]: with
+    /// `revoke_departed_copies`, a visa `departed` holds a copy of is revoked
+    /// like those of `actors`; without, only `departed`'s copy is dropped.
+    fn plan(
+        &self,
+        actors: &[IpAddr],
+        departed: Option<IpAddr>,
+        revoke_departed_copies: bool,
+    ) -> Result<VisaRevocation, StoreError> {
         let store = self.inner.store.read().unwrap();
-        let mut ids: Vec<u64> = actors
+        let of_actors: HashSet<u64> = actors
             .iter()
-            .chain(departed.iter())
-            .flat_map(|addr| {
-                let by_actor = store.by_actor.get(addr).into_iter().flatten();
-                let by_node = store.by_node.get(addr).into_iter().flatten();
-                by_actor.chain(by_node.filter(|_| Some(*addr) == departed))
-            })
+            .flat_map(|addr| store.by_actor.get(addr).into_iter().flatten())
+            .copied()
+            .collect();
+        let mut ids: Vec<u64> = departed
+            .iter()
+            .flat_map(|node| store.by_node.get(node).into_iter().flatten())
+            .chain(of_actors.iter())
             .copied()
             .collect();
         ids.sort_unstable();
         ids.dedup();
         let mut rewrites = Vec::new();
+        let mut revoked = 0;
         for id in ids {
             let Some(entry) = live_entry(&store, id) else {
                 continue;
@@ -860,18 +892,26 @@ impl HeldVisaWrites<'_> {
             if let Some(node) = departed {
                 states.remove(&node);
             }
-            if states.is_empty() {
-                rewrites.push((id, None));
-                continue;
-            }
-            for state in states.values_mut() {
-                state.state = NodeVisaState::PendingRevoke;
+            let revoke = revoke_departed_copies || of_actors.contains(&id);
+            if revoke {
+                revoked += 1;
+                if states.is_empty() {
+                    rewrites.push((id, None));
+                    continue;
+                }
+                for state in states.values_mut() {
+                    state.state = NodeVisaState::PendingRevoke;
+                }
             }
             let record = build_record(&entry.visa, &entry.metadata, &states, entry.commit)?;
             let json = serde_json::to_string(&record)?;
             rewrites.push((id, Some((states, json, entry.visa.expires))));
         }
-        Ok(VisaRevocation { rewrites, departed })
+        Ok(VisaRevocation {
+            rewrites,
+            departed,
+            revoked,
+        })
     }
 
     /// The store ops that commit `revocation`.

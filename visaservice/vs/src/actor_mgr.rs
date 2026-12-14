@@ -319,9 +319,19 @@ impl ActorMgr {
             .collect()
     }
 
+    /// Forget what memory holds of a node's previous session once a fresh
+    /// (`ctype=Reset`) join of it has committed: the dockings of the adapters
+    /// the join tore down (`removed`), and the node's counters.
+    pub fn forget_reset_node(&self, node_addr: &IpAddr, removed: &[IpAddr]) {
+        for adapter in removed {
+            self.connection_table.remove(adapter);
+        }
+        self.counters.remove_node_info(node_addr);
+    }
+
     /// Record that the adapter at `adapter_addr` is docked at `node_addr`, as a
     /// new docking ([Docking::incarnation]).
-    fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr) {
+    pub(crate) fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr) {
         let incarnation = self
             .next_docking
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -458,11 +468,10 @@ impl ActorMgr {
         Ok(())
     }
 
-    /// Hack: this sets the docking node for the visa service adapter.
-    /// TODO: Need a better way to do this. Perhaps talking to the local adapter directly? Perhaps our docking
-    /// node can send a message over the vsapi (like a connection_request?).
-    ///
-    /// See https://github.com/org-zpr/zpr-visaservice/issues/195
+    /// Test fixture: record the visa service's adapter as docked at
+    /// `node_zpr_addr`, as a join of the first node does (the docking hack in
+    /// `journal::join`, zpr-visaservice#195).
+    #[cfg(test)]
     pub async fn hack_set_vs_docking_node(
         &self,
         node_zpr_addr: &IpAddr,
@@ -752,9 +761,9 @@ impl ActorMgr {
         }
     }
 
-    pub async fn list_node_addrs(&self) -> Result<Vec<IpAddr>, ServiceError> {
-        let addrs = self.node_db.list_node_addrs().await?;
-        Ok(addrs)
+    /// The addresses of the nodes with a node record.
+    pub async fn list_node_addrs(&self) -> Result<Vec<IpAddr>, StoreError> {
+        self.node_db.list_node_addrs().await
     }
 
     /// Return true if the actor exists and offers at least one on-net authentication

@@ -333,7 +333,10 @@ pub(super) async fn run(
 /// ## Errors
 /// A store error waiting cannot clear, such as a docking record that does not
 /// decode ([super::recoverable]).
-async fn docked_adapters(asm: &Assembly, addr: &IpAddr) -> Result<Option<Vec<IpAddr>>, StoreError> {
+pub(super) async fn docked_adapters(
+    asm: &Assembly,
+    addr: &IpAddr,
+) -> Result<Option<Vec<IpAddr>>, StoreError> {
     let is_node = asm
         .actor_mgr
         .actor_reader()
