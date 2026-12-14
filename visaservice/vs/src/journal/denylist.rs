@@ -36,7 +36,8 @@ use crate::logging::targets::JOURNAL;
 pub const NO_SUCH_ENTRY: &str = "no denylist entry has that id";
 
 /// A change to the bootstrap-key denylist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Denylist {
     /// Put `cn` on the list, and remove every actor it admitted. Adding a CN
     /// already on the list keeps its entry and id.
@@ -67,6 +68,22 @@ pub async fn change_denylist(
         kind: OpKind::Denylist(change),
     };
     asm.journal.submit(asm, op).await
+}
+
+impl Reply {
+    /// Whether this reply answers `change`: the request a retry repeats.
+    /// Every denylist outcome record carries a reply ([run]), so an
+    /// identity used again for another request is never mistaken for a
+    /// retry, whether the first request was applied or refused.
+    pub fn answers(&self, change: &Denylist) -> bool {
+        match (self, change) {
+            (Reply::DenylistAdded { cn, .. }, Denylist::Add { cn: asked }) => cn == asked,
+            (Reply::DenylistRemoved { id }, Denylist::Remove { id: asked }) => id == asked,
+            (Reply::DenylistCleared { .. }, Denylist::Clear) => true,
+            (Reply::DenylistRefused { change: refused }, asked) => refused == asked,
+            _ => false,
+        }
+    }
 }
 
 /// What a denylist operation's plan decided.
@@ -171,6 +188,11 @@ pub(super) async fn run(
         (Denylist::Clear, _) => plan_clear(asm),
         (Denylist::Add { .. }, None) => unreachable!("an add reads before its plan"),
     };
+    // A refusal records the request it refused, so a retry is told apart
+    // from another request under the same identity ([Reply::answers]).
+    plan.reply.get_or_insert_with(|| Reply::DenylistRefused {
+        change: change.clone(),
+    });
     #[cfg(test)]
     let gate = plan
         .teardown
@@ -283,7 +305,7 @@ fn plan_add(cn: &str, id: u64, listed: bool, teardown: Teardown) -> Plan {
         reply: Some(Reply::DenylistAdded {
             cn: cn.to_string(),
             id,
-            revoked: teardown.targets.clone(),
+            revoked: teardown.removed.clone(),
         }),
         entry: Some(id),
         teardown: Some(teardown),
@@ -614,6 +636,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.outcome, Outcome::Rejected(NO_SUCH_ENTRY.into()));
+        let refused = missing
+            .reply
+            .expect("a refusal records the request it answered");
+        assert!(refused.answers(&Denylist::Remove { id: id + 100 }));
+        assert!(!refused.answers(&Denylist::Remove { id }));
+        assert!(!refused.answers(&Denylist::Clear));
         change_denylist(&asm, add("b.zpr"), OpId::mint(), by())
             .await
             .unwrap();
@@ -624,5 +652,34 @@ mod tests {
             panic!("a clear replies with its ids");
         };
         assert_eq!(ids.len(), 2);
+    }
+
+    /// An add that removes a node removes the adapters docked at it too,
+    /// whatever CN admitted them, and its reply lists every actor it removed.
+    #[tokio::test]
+    async fn test_an_add_replies_with_every_actor_it_removed() {
+        let (asm, _db, node, _visa) = fixture("fd5a:5052:de::9", "cn-de-9").await;
+        let adapter: IpAddr = "fd5a:5052:de::a".parse().unwrap();
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &crate::test_helpers::make_adapter_actor_defexp("fd5a:5052:de::a", "other-cn"),
+                &node,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let added = crate::test_helpers::denylist(&asm, "cn-de-9").await;
+        let Some(Reply::DenylistAdded { mut revoked, .. }) = added.reply else {
+            panic!("an add replies with its entry");
+        };
+        revoked.sort_unstable();
+        assert_eq!(revoked, vec![node, adapter]);
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

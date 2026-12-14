@@ -233,8 +233,9 @@ pub struct Committed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
-    /// A denylist add: the CN it put on the list, its entry id, and the
-    /// actors the CN admitted, which it removed.
+    /// A denylist add: the CN it put on the list, its entry id, and every
+    /// actor it removed: those the CN admitted and the adapters docked at
+    /// a node among them.
     DenylistAdded {
         cn: String,
         id: u64,
@@ -244,6 +245,9 @@ pub enum Reply {
     DenylistRemoved { id: u64 },
     /// A denylist clear: the ids of the entries it removed.
     DenylistCleared { ids: Vec<u64> },
+    /// A denylist change that was refused: the change it asked for, so a
+    /// name reused for another request is told apart from a retry.
+    DenylistRefused { change: Denylist },
 }
 
 /// The fields of an operation's summary that its kind decides
