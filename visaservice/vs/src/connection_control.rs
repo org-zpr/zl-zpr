@@ -367,11 +367,9 @@ pub(crate) struct IdentIssuer {
 }
 
 impl std::fmt::Debug for IdentIssuer {
-    /// The authority only: the key is a secret.
+    /// No fields: Debug prints no key material.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IdentIssuer")
-            .field("authority", &self.authority)
-            .finish_non_exhaustive()
+        f.debug_struct("IdentIssuer").finish_non_exhaustive()
     }
 }
 
@@ -8708,6 +8706,16 @@ pub(crate) mod tests {
     ) -> (Arc<Assembly>, ConnectionControl, IpAddr, PKey<Private>) {
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
         zode_fixture_on(asm, cn).await
+    }
+
+    /// The identity-token issuer's Debug output prints none of its fields:
+    /// no key material reaches a log.
+    #[test]
+    fn test_ident_issuer_debug_prints_no_fields() {
+        assert_eq!(
+            format!("{:?}", make_cc("test-vs").ident),
+            "IdentIssuer { .. }"
+        );
     }
 
     /// zl-zipline#247 (PR review): every [zode_fixture] gets its own ZPR
