@@ -242,8 +242,7 @@ pub struct AuthRevokeDescriptor {
 
 /// Response to `POST /admin/authrevoke/{cn}` (zipline#136): the denylist
 /// entry id, the descriptor it recorded, and the ZPR addresses of the actors
-/// that were revoked immediately (admitted under the revoked CN and
-/// positively acked; deferred revocations complete on the sweep tick).
+/// admitted under the revoked CN that the add removed, with their visas.
 #[derive(Serialize, Deserialize)]
 pub struct AuthRevokeResult {
     pub id: u64,

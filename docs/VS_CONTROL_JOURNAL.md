@@ -190,6 +190,20 @@ Identities come from the caller where the caller can retry (a node's request,
 an administrative request), and are minted by the service for its own
 operations (the housekeeper's).
 
+An administrative request that changes state names its operation in the
+`Idempotency-Key` header: 1 to 64 characters, each an ASCII letter or digit,
+`-`, `_` or `.`. A header that breaks these limits, or is sent twice, is
+refused with `400` before anything is queued. The identity is scoped to the
+owner of the API key the request uses, so the same owner sending the same
+name again gets the first attempt's outcome, and another owner using the same
+name asks for another operation; neither can read or replay the other's
+outcome. A request without the header gets an identity the service mints,
+and a retry of it is not recognised. A name used again for a different
+request (another CN, another entry id, another endpoint) is refused with
+`422`. So that a retry gets the same response, an operation whose caller
+needs more than its outcome (a denylist add's entry id and the actors it
+removed) keeps that reply in its outcome record, never in its summary.
+
 ### Work that continues after an operation is state
 
 An operation may leave work to be done later: a visa revocation to deliver to
@@ -674,7 +688,8 @@ to the control path keeps them passing:
   entry; the last 1000 are kept, and the commit that adds one deletes the one
   1000 positions back. The visa service mirrors them in memory, loaded at
   startup. `GET /admin/journal` returns 50 by default and at most 1000. The
-  queue holds 1024 operations. Identities are UUIDs the visa service mints.
+  queue holds 1024 operations. Identities are UUIDs the visa service mints,
+  or derives from an admin request's `Idempotency-Key` (J3, below).
 - **One transaction per operation is fast enough (J1 measurement).** Against a
   local ValKey (append-only, fsync every second) with 10,000 actors, the
   applier ran 14,700 to 15,200 disconnects per second, against the target of
@@ -905,18 +920,60 @@ to the control path keeps them passing:
   has no VSS visa. Core visas are revoked only when the join is over, since
   nothing renews a revoked one. The obligation sweep this replaces had the
   same gap.
-- **Open: a denylist add that races a connect or a join (J2; J3 closes
-  it).** A join, a connect and a reauthorize read the bootstrap denylist
-  under the applier's locks, before their plan. An administrative denylist
-  add does not run on the applier yet, so one that lands after that read
-  leaves the revoked bootstrap actor admitted until the post-persist check
-  in the request handler removes it or, if the caller went away before that
-  check, until the next periodic denylist sweep (at most 30 seconds). On
-  `main` the same window exists and is wider: a cancelled
-  `authorizeConnect` RPC skips the post-persist check. J2 narrows it; J3
-  closes it by moving denylist adds onto the applier. A denylist read that
-  fails counts as a hit, so a store error refuses the operation; that goes
-  with it.
+- **Admin operation identities (J3, gate answer; builder's limits).** An
+  admin request names its operation in the `Idempotency-Key` header (the
+  name the IETF draft on idempotent HTTP requests uses), 1 to 64 of ASCII
+  letters, digits, `-`, `_` and `.`, checked before the queue. The identity
+  is a version 8 UUID made of the first 16 bytes of a SHA-256 over a fixed
+  label and then the API key's owner and the name, each preceded by its
+  length. So the outcome record stays `journal:outcome:<uuid>`, the
+  caller's name never reaches the store, no admin identity equals a minted
+  (version 4) one, and one owner cannot name another's operation. Without
+  the header the service mints one (operator answer: `header`). The reply a
+  caller needs beyond the outcome is kept in the outcome record (`reply`),
+  so a retry gets the same response; a name reused for another request is
+  `422`. Settles "Left to the builder" in the plan.
+- **A denylist add is ordered against every admission (J3, hardening;
+  closes J2's open entry).** Until J3, a join, a connect and a renewal read
+  the bootstrap denylist under the applier's locks before their plan, but
+  an administrative add did not run on the applier. An add that landed
+  after that read left the revoked bootstrap actor admitted until the
+  post-persist check in the request handler removed it or, if the caller
+  went away before that check, until the next periodic denylist sweep (at
+  most 30 seconds). On `main` the window is wider: a cancelled
+  `authorizeConnect` RPC skips the post-persist check. The fix: the
+  denylist is held in memory, loaded at startup and changed only at the
+  apply of three operations, `POST /admin/authrevoke/{cn}`,
+  `DELETE /admin/authrevoke/{id}` and `POST /admin/authrevoke/clear`
+  (`journal/denylist.rs`). Every admission plan (join, `authorizeConnect`,
+  `reauthorize`) checks it on the applier, so an add and an admission are
+  ordered whichever comes first: an earlier add refuses the admission in its
+  plan, and a later add removes every actor the CN admitted in its own
+  commit. The add composes the disconnect's teardown
+  (`disconnect::plan_teardown`, a node with its docked adapters, as a join
+  composes a Reset), revoking every visa of the removed actors, core visas
+  included (their join is over); its mark is `Actors` of what it removes,
+  and an add that removes nothing, a removal and a clear put up none. An
+  entry's id is reserved by INCR before the plan, outside the commit. Gone
+  with it: the handlers' post-persist checks, the denylist reads before the
+  plan, the failed store read that counted as a hit (a store error now
+  refuses no admission), and the periodic denylist sweep, which nothing
+  needs: no add defers anything. The handlers' early check, before the
+  signature work, reads memory and is not what decides. A removed
+  adapter's docking node is asked to drop its authentication on a task of
+  its own after apply; one that misses it keeps a session for an adapter
+  the visa service no longer knows, which gets no visa and no renewal
+  (J4's deliverer takes this over). Before, an adapter was removed only on
+  the node's acknowledgement; now the visa service removes it at once. A
+  store loaded from before this change could hold an actor its CN's entry
+  should have removed; its admissions are refused, and the next add of that
+  CN removes it. The operator ruled this hardening, described openly.
+- **A node connects through another node only once it has joined (J3).**
+  The connect plan's branch that wrote a node new to the router could not
+  be reached over the wire; it is now a refusal (`connect::NOT_JOINED`).
+- **No new key families (J3a).** The denylist operations write the
+  existing hash `authrevoke:bootstrap` (HSET, HDEL, DEL); the id counter
+  `authrevoke:bootstrap:next-id` moves outside the commit. No new `DbOp`.
 
 ## Implementation status
 
@@ -927,15 +984,16 @@ the locks listed in "What goes away"; attributes are refreshed during visa
 requests; revocations use their own durable ledger. `docs/VISA_SERVICE.md`
 describes the service as it runs there.
 
-On the branch, after J1 (org-zpr/zl-zipline#356) and J2
-(org-zpr/zl-zipline#357):
+On the branch, after J1 (org-zpr/zl-zipline#356), J2
+(org-zpr/zl-zipline#357) and the first part of J3 (org-zpr/zl-zipline#358):
 
 - The queue, the applier, plan/commit/apply, outcome records, summaries and
   `GET /admin/journal` exist (`vs/src/journal/`, `vs/src/db/journal.rs`).
   On the applier: disconnect (every disconnect path queues one), a node's
   join (`authenticate`; `AuthenticateUndo` is gone), `open`, `registerVss`
   and `requestBootstrapVisas`, an adapter's or a linked node's connect
-  (`authorizeConnect`), and a login, renewal or logout (`reauthorize`).
+  (`authorizeConnect`), a login, renewal or logout (`reauthorize`), and
+  the denylist's add, removal and clear.
 - Every commit is fenced (Design decisions, "A commit is conditional on the
   state it expects"), and the instance lock's value is per process.
 - A node's session epoch, and an adapter's, is a log position; an adapter's
@@ -966,10 +1024,12 @@ On the branch, after J1 (org-zpr/zl-zipline#356) and J2
   again; a join reads its peers' node records one round trip each; a join
   at a carried address reserves an obligation number even when it will not
   need one, so it is refused while that counter cannot be written.
-- A denylist add can race a connect or a join (Design decisions, "Open: a
-  denylist add that races a connect or a join"); J3 closes it. The
-  post-persist denylist check stays in the join and connect handlers until
-  then.
+- The denylist is on the applier (J3a, org-zpr/zl-zipline#358): held in
+  memory, changed by three admin operations, checked in every admission
+  plan; an add removes what its CN admitted in its own commit (Design
+  decisions, "A denylist add is ordered against every admission"). Admin
+  requests that change state may name their operation in
+  `Idempotency-Key`.
 - `SelfRenewals` stays until attribute refresh moves (J5).
 - Left to J3 to J5 (the plan's J2 checkpoint note): every operation that
   writes an actor with unknown trusted-service attributes revokes its visas

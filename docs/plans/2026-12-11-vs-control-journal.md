@@ -161,6 +161,21 @@ run in their request handlers under the old locks. Until a path moves, the
 applier takes whichever old locks that path still needs to keep the two
 apart, in the existing lock order. J6 deletes them. No step adds a new lock.
 
+What each step left, so far:
+
+- **Every operation on the applier** takes, in this order, the topology
+  operation lock, the node commit lock, then the actor and visa stores'
+  write locks (`backing`), across its plan, commit and apply; a bootstrap
+  request takes the core-visa issuance lock before them (J2). Callers
+  release every one of them before they queue.
+- **J3a:** the denylist's add, removal and clear take the same locks as the
+  disconnect, and no other. Nothing outside the applier reads or writes the
+  denylist any more, so no denylist lock is left. Still outside the
+  applier: policy installs and their reconciler pass (J3b), attribute
+  refresh and administrative trusted-service changes (J5), and the
+  expiry and re-authentication sweeps (`auth_sweep`, J5's housekeeper);
+  its denylist sweep is gone.
+
 ## Merge gates
 
 The final PR (J6) merges only when all of these hold at the integration
@@ -210,7 +225,7 @@ that must make it pass in its row; J0 found none.
 | 11. A lost attribute re-checks the live visas (#265) | Kept; change notices changed (J5) | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | |
 | 12. A policy install recalculates a node's services (#273) | Kept | `e12_an_install_recalculates_a_nodes_services` | |
 | 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). J2a: a join's obligation is written in the join's own commit, so it exists if and only if the join landed (`vsapi_worker` tests `test_a_join_its_plan_refuses_records_no_obligation`, `test_a_join_the_fence_stops_records_no_obligation`). J2b: a login, renewal or logout records no obligation and revokes in its own commit (`journal/reauthorize.rs` tests); `e13_a_logout_revokes_after_it_returns` runs unchanged. |
-| 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas`; J1: `event_mgr` tests `test_disconnect_with_a_failing_store_waits_then_commits_whole`, `test_policy_pass_disconnect_revokes_in_its_commit` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. J1 puts the disconnect's revocation in its commit: no obligation is recorded, and a store failure makes the disconnect wait and then commit whole. J2a: a fresh connect's teardown and a bootstrap's revoke in their own commits too. |
+| 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas`; J1: `event_mgr` tests `test_disconnect_with_a_failing_store_waits_then_commits_whole`, `test_policy_pass_disconnect_revokes_in_its_commit` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. J1 puts the disconnect's revocation in its commit: no obligation is recorded, and a store failure makes the disconnect wait and then commit whole. J2a: a fresh connect's teardown and a bootstrap's revoke in their own commits too. J3a: `/admin/authrevoke` is an operation; the add tears down every actor its CN admitted in its own commit, composed from the disconnect's teardown (`journal/denylist.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, one landing for a retried identity, the mark over what it removes; the race tests on the join, connect and renewal paths in `journal/join.rs`, `connect.rs`, `reauthorize.rs`). Both `e14` tests run unchanged. |
 | 15. A grant is atomic against revocation (#248) | Kept; J4 to confirm the resend | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4's deliverer orders installs and revocations on one task; if that makes the resend unnecessary, J4 changes this row and the test. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
 | 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. The refresh moves off the visa path to the housekeeper; J5 writes its test. |
 | 17. Admin listener deadlines and connection cap (#267) | Kept | none | The listener's TLS and HTTP deadlines and its cap are below the admin router the harness drives; tests in `listeners.rs` and `admin_service.rs` cover them. The journal does not touch the listener. |
@@ -252,6 +267,8 @@ choice in the spec's `## Design decisions`:
   group commit.
 - Whether administrative requests carry a caller-chosen identity, or the
   service mints one, in which case a retry is not recognised (J3).
+  **Settled:** an optional `Idempotency-Key` header, scoped to the API
+  key's owner; minted without it (spec, Design decisions).
 - The exact wire fields for epochs and identities (J4).
 - Whether a large policy install's pass must be split, without breaking "one
   operation, one transaction" (J3).

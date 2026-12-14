@@ -34,6 +34,17 @@ API KEY
   time (vsapikey create notify <owner> --service <id>). Read/write keys may
   also call that endpoint, for any id.
 
+Operation identity
+------------------
+  POST /admin/authrevoke/{cn}, DELETE /admin/authrevoke/{id} and
+  POST /admin/authrevoke/clear accept an optional `Idempotency-Key` header
+  naming the operation: 1 to 64 characters, each an ASCII letter or digit,
+  `-`, `_` or `.`. The name is scoped to the API key's owner. Sending the
+  same request again with the same name returns the first attempt's
+  response without running it again; the same name on a different request
+  gets 422. A malformed or repeated header gets 400. Without the header
+  each request is a new operation.
+
 Notes
 -----
   - DELETE /admin/visas and DELETE /admin/actors still return placeholder or
@@ -610,14 +621,13 @@ POST /admin/authrevoke/{cn}
   Summary
     Revokes a bootstrap authentication root (zipline#136): the CN named in
     the path. The CN is recorded on a persisted denylist and every connected
-    actor the key admitted is revoked immediately through the revoke
-    pipeline -- no policy install and no reauth_deadline wait. Nodes admitted
-    under the CN are disconnected together with their docked adapters;
-    adapters are revoked on their docking node and removed on the positive
-    ack. A revocation the node did not ack is retried by the periodic sweep;
-    the response lists only what was revoked now.
+    actor the key admitted is removed, with its visas, in the same commit --
+    no policy install and no reauth_deadline wait. Nodes admitted under the
+    CN are disconnected together with their docked adapters; a removed
+    adapter's docking node is told to drop its authentication afterwards.
+    The response lists every actor removed.
 
-    The denylist is consulted on the connect and SS-renewal paths, so a
+    The denylist is consulted on the join, connect and SS-renewal paths, so a
     re-connect presenting the revoked key is refused even while a stale
     policy still carries it. Unlike admin actor disconnects (which clear on
     the next policy install), denylist entries deliberately PERSIST across
@@ -631,11 +641,13 @@ POST /admin/authrevoke/{cn}
   Response
     200: AuthRevokeResult -- { "id": number, "ty": "bootstrap",
          "cn": string, "revoked": [zpr_addr, ...] }
-    400: malformed body, ty != "bootstrap", or body/path cn mismatch
+    400: malformed body, ty != "bootstrap", body/path cn mismatch, or a
+         bad Idempotency-Key
     403: permission denied (write permission required)
+    422: Idempotency-Key already used for a different request
   Notes
     Adding an already-denylisted CN is idempotent: the existing entry id is
-    returned and enforcement re-runs (which retries deferred revocations).
+    returned and any actor the CN still admits is removed.
 
 POST /admin/authrevoke/clear
 ----------------------------
@@ -646,7 +658,9 @@ POST /admin/authrevoke/clear
     (none)
   Response
     200: ListEntry[] (the removed entry ids)
+    400: bad Idempotency-Key
     403: permission denied (write permission required)
+    422: Idempotency-Key already used for a different request
 
 DELETE /admin/authrevoke/{id}
 -----------------------------
@@ -657,6 +671,7 @@ DELETE /admin/authrevoke/{id}
     (none)
   Response
     200: ListEntry (the removed id)
-    400: non-numeric id
+    400: non-numeric id or bad Idempotency-Key
     403: permission denied (write permission required)
     404: no such entry
+    422: Idempotency-Key already used for a different request
