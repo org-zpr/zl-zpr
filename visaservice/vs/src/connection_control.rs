@@ -8526,20 +8526,31 @@ pub(crate) mod tests {
         join_condition: Option<(&str, &str)>,
         oidc_lifetime_secs: u32,
     ) -> Vec<u8> {
-        make_zode_oidc_policy_full(cn, pubkey_der, join_condition, oidc_lifetime_secs, None)
+        make_zode_oidc_policy_full(
+            cn,
+            pubkey_der,
+            join_condition,
+            oidc_lifetime_secs,
+            None,
+            None,
+        )
     }
 
     /// As [make_zode_oidc_policy_with_join], and when `pinned` is given as
     /// `(address, peer)` the node join policy pins `zpr.addr` to the address,
     /// as the compiler does for a node's `zpr_address`, so the node connects
     /// (and reconnects) at it, and the topology declares a link between it
-    /// and the node `peer`.
+    /// and the node `peer`. `files` is allowed to a client whose `user.domain`
+    /// is `example.com`; when `files_unless` names an attribute key, it is
+    /// allowed to every client instead, and denied to one whose `files_unless`
+    /// attribute is `true`.
     pub(crate) fn make_zode_oidc_policy_full(
         cn: &str,
         pubkey_der: &[u8],
         join_condition: Option<(&str, &str)>,
         oidc_lifetime_secs: u32,
         pinned: Option<(&str, IpAddr)>,
+        files_unless: Option<&str>,
     ) -> Vec<u8> {
         use zpr::policy::v1 as capnp_policy;
         use zpr::policy_types::{JoinPolicy, PFlags, Scope, Service, ServiceType, TrustedService};
@@ -8624,19 +8635,28 @@ pub(crate) mod tests {
                 .write_to(&mut policy_bldr.reborrow().init_topology(1).get(0));
             }
             record.write_to(&mut policy_bldr.reborrow().init_trusted_services(1).get(0));
-            let mut coms = policy_bldr.reborrow().init_com_policies(1);
-            let mut com = coms.reborrow().get(0);
-            com.set_allow(true);
-            com.set_service_id("files");
-            {
-                let mut scope = com.reborrow().init_scope(1).get(0);
-                scope.set_protocol(6);
-                scope.init_port().set_port_num(FILES_PORT);
+            // The `files` rules: (allow, client condition).
+            let rules = match files_unless {
+                None => vec![(true, Some(("user.domain", "example.com")))],
+                Some(key) => vec![(true, None), (false, Some((key, "true")))],
+            };
+            let mut coms = policy_bldr.reborrow().init_com_policies(rules.len() as u32);
+            for (i, (allow, condition)) in rules.into_iter().enumerate() {
+                let mut com = coms.reborrow().get(i as u32);
+                com.set_allow(allow);
+                com.set_service_id("files");
+                {
+                    let mut scope = com.reborrow().init_scope(1).get(0);
+                    scope.set_protocol(6);
+                    scope.init_port().set_port_num(FILES_PORT);
+                }
+                if let Some((key, value)) = condition {
+                    let mut cond = com.reborrow().init_client_conds(1).get(0);
+                    cond.set_key(key);
+                    cond.set_op(capnp_policy::AttrOp::Eq);
+                    cond.init_value(1).set(0, value);
+                }
             }
-            let mut cond = com.reborrow().init_client_conds(1).get(0);
-            cond.set_key("user.domain");
-            cond.set_op(capnp_policy::AttrOp::Eq);
-            cond.init_value(1).set(0, "example.com");
         }
         let mut bytes = Vec::new();
         capnp::serialize::write_message(&mut bytes, &msg).unwrap();
@@ -11828,6 +11848,7 @@ pub(crate) mod tests {
                 None,
                 OIDC_LIFETIME_SECS,
                 Some((pinned, connect_via)),
+                None,
             ))
             .await
             .expect("the pinned zode policy installs");

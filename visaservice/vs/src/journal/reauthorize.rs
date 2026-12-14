@@ -58,8 +58,9 @@ pub struct Reauthorize {
     /// reduces the stored actor instead ([logout_without_reauthorization]).
     pub logout: bool,
     /// Whether `renewed` is a logout the caller reduced without re-enrichment
-    /// (its policy re-run failed): the actor's trusted-service revisions are
-    /// then invalidated, so the next refresh fetches every source again.
+    /// (its policy re-run failed): every live visa of the actor is then
+    /// revoked, and its trusted-service revisions are invalidated, so the
+    /// next refresh fetches every source again.
     pub without_enrichment: bool,
     /// Whether the actor's namespace set changes (a login or a logout): its
     /// live visas are judged again. A renewal that keeps it has them judged
@@ -300,15 +301,23 @@ fn plan(
     // Visas follow a namespace change (g27 q4): a logout revokes those that
     // needed user attributes, and a login can invalidate some through a
     // `never allow` on a user attribute. So does a renewal that lost an
-    // attribute value (zl-zipline#265).
-    let visas = if request.namespace_changed || attributes_dropped(&stored, &actor) {
-        let revoked = no_longer_allowed(asm, visa_writes, &actor);
-        match visa_writes.plan_revocation_of(&revoked) {
-            Ok(visas) => Some(visas),
-            Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
-        }
+    // attribute value (zl-zipline#265). A logout written without
+    // re-enrichment dropped the actor's trusted-service attributes, so what
+    // they are now is unknown, and a deny rule on one cannot be judged: it
+    // revokes every live visa of the actor instead (unknown means no), and
+    // the node asks again.
+    let revoked = if without_enrichment {
+        let all = visa_writes.live_visas_of(&addr).into_iter();
+        Some(all.map(|(id, _)| id).collect::<Vec<_>>())
+    } else if request.namespace_changed || attributes_dropped(&stored, &actor) {
+        Some(no_longer_allowed(asm, visa_writes, &actor))
     } else {
         None
+    };
+    let visas = match revoked.map(|ids| visa_writes.plan_revocation_of(&ids)) {
+        None => None,
+        Some(Ok(visas)) => Some(visas),
+        Some(Err(e)) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
     ops.extend(visas.iter().flat_map(|visas| visa_writes.ops(visas)));
     Plan {
@@ -380,9 +389,10 @@ fn apply(
     }
     // A logout written without re-enrichment dropped trusted-service
     // attributes it could not fetch again, possibly ones a deny rule depends
-    // on: the next refresh fetches every source, and while one is still down
-    // a visa request is indeterminate and denied, rather than going ahead as
-    // if the dropped attributes were known to be absent (#63 review).
+    // on. Its commit revoked every visa of the actor; the next refresh
+    // fetches every source, and while one is still down a visa request is
+    // indeterminate and denied, rather than going ahead as if the dropped
+    // attributes were known to be absent (#63 review).
     if plan.without_enrichment {
         asm.ts_mgr.invalidate_actor_revisions(&addr);
     }
@@ -399,8 +409,8 @@ mod tests {
     use super::*;
     use crate::assembly::tests::{new_assembly_on_db, new_assembly_with_event_rx_and_db};
     use crate::connection_control::tests::{
-        create_zode_files_visa, create_zode_files_visa_read_at, has_user_attrs, zode_fixture_on,
-        zode_login, zode_logout,
+        OIDC_LIFETIME_SECS, create_zode_files_visa, create_zode_files_visa_read_at, has_user_attrs,
+        make_zode_oidc_policy_full, zode_fixture_on, zode_login, zode_logout,
     };
     use crate::db::{FakeDb, FaultMode};
     use crate::visareq_worker::race_gate;
@@ -668,5 +678,78 @@ mod tests {
         request.namespace_changed = true;
         reauthorize(&z.asm, request, z.addr).await.unwrap().unwrap();
         assert_eq!(held(&z.asm, z.addr, z.visa).await, (false, true));
+    }
+
+    /// A logout written without re-enrichment (its policy re-run failed, or
+    /// the actor or the policy moved) dropped the actor's trusted-service
+    /// attributes, so what they are now is unknown. It revokes every live
+    /// visa of the actor rather than judging them on the attributes left:
+    /// unknown means no. Here the `files` visa is allowed only while the
+    /// trusted-service attribute `device.quarantined` is not `true`; judged
+    /// without that attribute it would be kept.
+    #[tokio::test]
+    async fn test_a_logout_without_re_enrichment_revokes_every_visa_of_the_actor() {
+        for (cn, moved) in [("zode-357r11.zpr", true), ("zode-357r12.zpr", false)] {
+            let (asm, event_rx, _db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let (asm, _cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+            asm.policy_mgr
+                .update_policy_from_container_bytes(make_zode_oidc_policy_full(
+                    cn,
+                    &privkey.public_key_to_der().unwrap(),
+                    None,
+                    OIDC_LIFETIME_SECS,
+                    None,
+                    Some("device.quarantined"),
+                ))
+                .await
+                .expect("the policy installs");
+            let mut stored = asm
+                .actor_mgr
+                .actor_reader()
+                .get_actor_by_zpr_addr(&addr)
+                .unwrap();
+            stored
+                .add_attribute(
+                    libeval::attribute::AttributeSource::new("hr")
+                        .builder("device.quarantined")
+                        .expires_in(Duration::from_secs(600))
+                        .value("false"),
+                )
+                .unwrap();
+            asm.actor_mgr
+                .update_actor(&stored, &Default::default())
+                .await
+                .unwrap();
+            let visa = create_zode_files_visa(&asm, addr).await;
+
+            let mut request = renewal_of(&asm, addr);
+            request.logout = true;
+            request.namespace_changed = true;
+            if moved {
+                // Prepared from an actor that changed since: the plan reduces
+                // the stored one.
+                request
+                    .loaded
+                    .add_attribute(
+                        libeval::attribute::Attribute::builder("device.clearance").value("secret"),
+                    )
+                    .unwrap();
+            } else {
+                // The caller's policy re-run failed: it reduced the actor.
+                request.renewed = logout_without_reauthorization(
+                    &request.loaded,
+                    asm.policy_mgr.get_current_snapshot().policy(),
+                );
+                request.without_enrichment = true;
+            }
+            reauthorize(&asm, request, addr).await.unwrap().unwrap();
+            let revoked = asm
+                .visa_mgr
+                .get_pending_revoke_visa_ids_for_node(&addr)
+                .await
+                .unwrap();
+            assert!(revoked.contains(&visa), "moved: {moved}: visa kept");
+        }
     }
 }

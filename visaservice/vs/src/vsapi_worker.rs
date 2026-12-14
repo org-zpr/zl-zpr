@@ -3532,6 +3532,7 @@ mod tests {
                     None,
                     OIDC_LIFETIME_SECS,
                     Some((pinned, via)),
+                    None,
                 ))
                 .await
                 .unwrap();
