@@ -1280,13 +1280,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// zl-zipline#289: obligations are durable. A logout that recorded its
+    /// zl-zipline#289: obligations are durable. A change that recorded its
     /// obligation and wrote, then the visa service stopped before any pass: a new
     /// assembly over the same state DB (a restart) reconciles it.
     #[tokio::test]
     async fn test_restart_reconciles_a_pending_obligation() {
         use crate::connection_control::tests::{
-            create_zode_files_visa, zode_fixture_on, zode_login, zode_logout,
+            create_zode_files_visa, zode_fixture_on, zode_login,
         };
         let (asm, _event_rx, db) =
             crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
@@ -1295,8 +1295,28 @@ pub(crate) mod tests {
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         let id = create_zode_files_visa(&asm, addr).await;
         reconcile_obligations(&asm).await;
-        zode_logout(&asm, &cc, addr, &privkey, cn).await;
-        drop(asm); // the "crash": no pass ran after the logout
+        // A change that drops the login's attributes under an obligation, as
+        // a trusted-service flush does (a logout revokes in its own commit).
+        let obligation = asm
+            .revocations
+            .begin(crate::db::Obligation::attributes(vec![addr]))
+            .await
+            .unwrap();
+        let stored = asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&addr)
+            .unwrap();
+        let reduced = crate::connection_control::logout_without_reauthorization(
+            &stored,
+            asm.policy_mgr.get_current_snapshot().policy(),
+        );
+        asm.actor_mgr
+            .update_actor(&reduced, &Default::default())
+            .await
+            .unwrap();
+        drop(obligation);
+        drop(asm); // the "crash": no pass ran after the change
 
         let (restarted, _event_rx) = crate::assembly::tests::new_assembly_on_db(db).await;
         let restarted = Arc::new(restarted);

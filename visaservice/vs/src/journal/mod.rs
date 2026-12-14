@@ -27,7 +27,7 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect], [join], [open]).
+//! it ([disconnect], [join], [open], [connect], [reauthorize]).
 //!
 //! # The interim rule
 //!
@@ -45,10 +45,12 @@
 //! retry from the queue, and nothing is applied twice.
 
 pub(crate) mod bootstrap;
+pub(crate) mod connect;
 pub(crate) mod disconnect;
 pub(crate) mod join;
 pub mod mark;
 pub(crate) mod open;
+pub(crate) mod reauthorize;
 pub(crate) mod register_vss;
 
 use std::collections::{HashMap, VecDeque};
@@ -69,9 +71,11 @@ use crate::logging::targets::JOURNAL;
 use mark::InvalidationMark;
 
 pub use bootstrap::{Bootstrap, bootstrap};
+pub use connect::{Connect, connect};
 pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
 pub use join::{Join, join};
 pub use open::{Open, open};
+pub use reauthorize::{Reauthorize, reauthorize};
 pub use register_vss::{RegisterVss, register_vss};
 
 /// How many operations may wait in the queue. A caller that finds it full
@@ -137,6 +141,12 @@ pub enum OpKind {
     Bootstrap(Bootstrap),
     /// A node registering its VSS: its `registerVss` ([register_vss]).
     RegisterVss(RegisterVss),
+    /// An actor connecting through a node: its `authorizeConnect`
+    /// ([connect]).
+    Connect(Connect),
+    /// A node's `reauthorize` of an actor: a login, a renewal or a logout
+    /// ([reauthorize]).
+    Reauthorize(Reauthorize),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -805,6 +815,8 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Open(request) => open::run(asm, op, request).await,
         OpKind::Bootstrap(request) => bootstrap::run(asm, op, request).await,
         OpKind::RegisterVss(request) => register_vss::run(asm, op, request).await,
+        OpKind::Connect(request) => connect::run(asm, op, request).await,
+        OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
     }
 }
 

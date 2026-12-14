@@ -316,8 +316,7 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
         &dest_zpr_addr,
         &job.packet_desc,
         &policy,
-    )
-    .await?;
+    )?;
 
     match outcome {
         PolicyOutcome::Allow {

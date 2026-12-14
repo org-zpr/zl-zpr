@@ -86,6 +86,74 @@ so that they start from the revised design rather than this first draft.
   re-check of a node's vinst races a re-auth within the same session, as it
   did before, until re-authentication moves onto the applier.
 
+#### What J2 found (checkpoint note for J3 to J5)
+
+For the J3 to J5 plans (p122 to p124) to take in before they start:
+
+- **J3 closes the denylist race.** A denylist add that lands after a join's
+  or a connect's denylist read leaves the revoked bootstrap actor admitted
+  until the handler's post-persist check, or the next sweep (30 seconds) if
+  the caller went away (spec, Design decisions, "Open: a denylist add that
+  races a connect or a join"). Moving denylist adds onto the applier (p122
+  scope 4) closes it; `enforce_denylist_after_persist` then goes, and so
+  does `bootstrap_denylisted` counting a failed store read as a hit, which
+  refuses an operation on a transient store error.
+- **J3 reuses the per-visa verdict.** `visa_mgr::visa_verdict` is pure and
+  synchronous; the caller supplies the actors to judge with (`actor_at`).
+  A policy install's plan can call it per visa. Bootstrap visas are judged
+  by their peering, as before.
+- **Unknown means no, except for visas that follow the join.** Any
+  operation that writes an actor whose trusted-service attributes are
+  unknown (J5's attribute refresh when a source is down, a trusted-service
+  flush, a store rebuild) must revoke the actor's visas unjudged, as the
+  fallback logout now does, and must keep its bootstrap and core visas:
+  nothing renews a revoked core visa (`core_visas::due_renewals` skips a
+  flow with none grantable), so revoking one cuts the node off until it
+  joins again.
+- **An operation that can revoke nothing puts up no mark.** A reauthorize
+  raises the mark only if it may revoke. J3's and J5's operations should
+  decide the same before the mark, or a routine refresh refuses the
+  actor's visa requests.
+- **`Scope::Actors` also matches path nodes.** A login on a transit Zode
+  refuses a visa request between two other actors routed through it,
+  though the login can revoke only visas the Zode is an end of. An
+  endpoint-only scope would narrow it; J4 brings link scopes and can
+  decide.
+- **A caller waits while the store refuses writes, and an abandoned
+  operation can still land** (spec, "Operation identities and replies").
+  J4 puts identities on the wire, so a node's retry after giving up is
+  recognised rather than queued again; until then a retried login is a
+  new operation.
+- **Obligations left after J2:** a join that drops attributes (in its own
+  commit), administrative trusted-service changes and the policy pass's
+  pending sweep. J3 and J5 move them; the revocation ledger goes when the
+  last one does.
+- **Deferred from J2a** (org-zpr/zl-zpr#56): post-commit session work
+  (repropose, the VS-API pair) runs in the RPC handler; a re-registration
+  can replace the VSS worker before its visa is granted; a rejected
+  disconnect in the policy pass drops the node's policy edges; a bootstrap
+  or join whose reservation fails is refused rather than waited out; the
+  bootstrap holds the core-visa issuance lock on the applier; a join at a
+  carried address always reserves an obligation number; a join reads its
+  peers' node records one round trip each; a visa-record rewrite derives
+  its expiry from the wall clock; a retried policy pass repeats its broad
+  work.
+- **Deferred from J2b:** a connect's handler can reply success for an
+  adapter that a fresh join of its node tore down between apply and reply
+  (the node gets the torn-down state anyway); the connect plan's branch for
+  a node actor not yet joined cannot be reached over the wire and should
+  become an explicit rejection; `SelfRenewals` stays until J5 moves
+  attribute refresh.
+- **The netns scripts match log lines.** `zode-login-test.sh` waited for
+  the revocation sweep's log line after a logout; J2 changed it to the
+  reauthorize's commit line. `attr-query-test.sh` and
+  `oidc-file-interplay-test.sh` still wait for the sweep (`VS_SWEEP`), so
+  the steps that move attribute changes and flushes onto the applier (J3,
+  J5) must change them too.
+- **For J6's docs pass:** `docs/VISA_SERVICE.md` (`recheck_before_commit`)
+  and `docs/ROUTING.md` (`add_linked_node`) describe `main`; both are gone
+  on the branch.
+
 ### Interim rule while paths move
 
 Between J1 and J6, some control paths run on the applier and others still
@@ -141,14 +209,14 @@ that must make it pass in its row; J0 found none.
 | 10. A departed Zode is removed after a grace (#284) | Kept | `e10_a_departed_zode_is_removed_after_the_grace`, `e10_a_link_back_up_within_the_grace_keeps_the_zode`, `e10_a_graceful_stop_deregisters_at_once` | |
 | 11. A lost attribute re-checks the live visas (#265) | Kept; change notices changed (J5) | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | |
 | 12. A policy install recalculates a node's services (#273) | Kept | `e12_an_install_recalculates_a_nodes_services` | |
-| 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). J2a: a join's obligation is written in the join's own commit, so it exists if and only if the join landed (`vsapi_worker` tests `test_a_join_its_plan_refuses_records_no_obligation`, `test_a_join_the_fence_stops_records_no_obligation`). |
+| 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). J2a: a join's obligation is written in the join's own commit, so it exists if and only if the join landed (`vsapi_worker` tests `test_a_join_its_plan_refuses_records_no_obligation`, `test_a_join_the_fence_stops_records_no_obligation`). J2b: a login, renewal or logout records no obligation and revokes in its own commit (`journal/reauthorize.rs` tests); `e13_a_logout_revokes_after_it_returns` runs unchanged. |
 | 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas`; J1: `event_mgr` tests `test_disconnect_with_a_failing_store_waits_then_commits_whole`, `test_policy_pass_disconnect_revokes_in_its_commit` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. J1 puts the disconnect's revocation in its commit: no obligation is recorded, and a store failure makes the disconnect wait and then commit whole. J2a: a fresh connect's teardown and a bootstrap's revoke in their own commits too. |
 | 15. A grant is atomic against revocation (#248) | Kept; J4 to confirm the resend | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4's deliverer orders installs and revocations on one task; if that makes the resend unnecessary, J4 changes this row and the test. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
 | 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. The refresh moves off the visa path to the housekeeper; J5 writes its test. |
 | 17. Admin listener deadlines and connection cap (#267) | Kept | none | The listener's TLS and HTTP deadlines and its cap are below the admin router the harness drives; tests in `listeners.rs` and `admin_service.rs` cover them. The journal does not touch the listener. |
 | 18. OIDC claims live on the actor (#322) | Kept | `e18_claims_live_on_the_actor`, `e18_a_renewal_needs_a_newer_token`, `e18_a_provider_flush_strips_the_claims`, `e18_a_targeted_change_notice_on_oidc_is_refused` | That a restart strips claims needs a restart; `actor_attributes` test `test_claims_stamp_from_another_seed_is_stale` covers it. |
 | 19. Actor state is write-through (#347) | Kept | none | Loading the image from a seeded store needs a restart over that store; the `db/actor.rs` tests cover the load and malformed records. |
-| 20. Actor writes are one transaction (#327) | Kept | `e20_a_refused_actor_write_changes_nothing`, `e20_a_renewal_with_a_lost_reply_can_be_retried` | `settle` and the post-commit step go (J1, J2); the promises the tests check stay. After a lost reply the renewal test accepts either today's error-then-retry or the journal's committed outcome on the first try. J2a: joins, `open` and bootstrap requests write actors on the applier; the bootstrap no longer settles the actor store first. |
+| 20. Actor writes are one transaction (#327) | Changed (J2): how a caller sees a refused write | `e20_a_refused_actor_write_changes_nothing`, `e20_a_renewal_with_a_lost_reply_can_be_retried` | `settle` and the post-commit step go (J1, J2); the promises the tests check stay. After a lost reply the renewal test accepts either today's error-then-retry or the journal's committed outcome on the first try. J2a: joins, `open` and bootstrap requests write actors on the applier; the bootstrap no longer settles the actor store first. J2b (planner gate g394): logins write on the applier, which waits out a store that refuses the commit, so `e20_a_refused_actor_write_changes_nothing` accepts either form: today's error, after which nothing changed and the retry lands; or the login waits while the store refuses, with nothing of it in the store or the admin view, and lands whole once the store accepts. The promise (a refused write changes nothing; the login still lands) is unchanged. |
 
 The changed entries are the ones listed before J0: #275 (J5), #289 and #290
 (J1 to J3: the revocation moves into the operation's commit), and the

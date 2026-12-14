@@ -374,9 +374,72 @@ fn joining_actor(approved: &Actor, addr: IpAddr, session: Option<u64>) -> Actor 
     actor
 }
 
-/// Return `drawn`, an address the plan drew from the pool for a join that
-/// was not applied.
-fn release_drawn(asm: &Assembly, drawn: Option<IpAddr>) {
+/// Where a plan places an approved actor ([place]).
+pub(super) struct Placed {
+    /// Its address.
+    pub addr: IpAddr,
+    /// The same address if the plan drew it from the pool: the operation
+    /// returns it if it is not applied ([release_drawn]).
+    pub drawn: Option<IpAddr>,
+    /// The actor memory holds at the address the approved actor carries, if
+    /// any.
+    pub holder: Option<Actor>,
+}
+
+/// Decide in a plan, from memory, the address of the actor `approved`: the
+/// one it carries, if it may have it ([assign_address], against the actor
+/// that holds it now), else one drawn from the pool for its role. Shared by
+/// every operation that admits an actor (a join, a connect).
+///
+/// ## Errors
+/// The outcome that refuses the operation: the address's holder cannot be
+/// read, the actor may not have the address, or the pool has none left.
+pub(super) fn place(asm: &Assembly, approved: &Approved) -> Result<Placed, Outcome> {
+    let actor = &approved.actor;
+    let cn = actor.get_cn().unwrap_or_default();
+    // A record that does not decode keeps its address reserved: only an
+    // absent one is no holder.
+    let holder = match actor
+        .get_zpr_addr()
+        .map(|addr| asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(addr))
+    {
+        None | Some(Err(StoreError::NotFound(_))) => None,
+        Some(Ok(holder)) => Some(holder),
+        Some(Err(e)) => {
+            warn!(target: JOURNAL, "the actor at the address {cn} carries cannot be read: {e}");
+            return Err(Outcome::Rejected(
+                "the address's current holder cannot be read".into(),
+            ));
+        }
+    };
+    let claim = AddrClaim {
+        endpoint_cn: cn,
+        source: approved.addr_source,
+        renewal_of: None,
+        holder: holder.as_ref(),
+    };
+    let (addr, drawn) = match assign_address(actor, &claim, asm.config.get_vs_addr(), &asm.net_mgr)
+    {
+        Ok(AddrAssignment::Carried(addr)) => (addr, None),
+        Ok(AddrAssignment::Pool(role)) => match asm.net_mgr.get_next_zpr_addr(&role) {
+            Ok(addr) => (addr, Some(addr)),
+            Err(e) => {
+                warn!(target: JOURNAL, "no ZPR address for {cn}: {e}");
+                return Err(Outcome::Rejected("no address is free".into()));
+            }
+        },
+        Err(e) => return Err(Outcome::Rejected(format!("{e}"))),
+    };
+    Ok(Placed {
+        addr,
+        drawn,
+        holder,
+    })
+}
+
+/// Return `drawn`, an address a plan drew from the pool for an operation
+/// that was not applied.
+pub(super) fn release_drawn(asm: &Assembly, drawn: Option<IpAddr>) {
     if let Some(addr) = drawn
         && let Err(e) = asm.net_mgr.release_assigned(addr)
     {
@@ -413,42 +476,14 @@ fn plan(
         ));
     }
 
-    // The address: the one it carries, if it may have it, else one from the
-    // pool.
-    let reader = asm.actor_mgr.actor_reader();
-    // A record that does not decode keeps its address reserved: only an
-    // absent one is no holder.
-    let holder = match request
-        .preset()
-        .map(|addr| reader.get_actor_by_zpr_addr(&addr))
-    {
-        None | Some(Err(StoreError::NotFound(_))) => None,
-        Some(Ok(holder)) => Some(holder),
-        Some(Err(e)) => {
-            warn!(target: JOURNAL, "the actor at the address node {cn} carries cannot be read: {e}");
-            return Plan::none(Outcome::Rejected(
-                "the address's current holder cannot be read".into(),
-            ));
-        }
+    let Placed {
+        addr,
+        drawn,
+        holder,
+    } = match place(asm, &request.approved) {
+        Ok(placed) => placed,
+        Err(outcome) => return Plan::none(outcome),
     };
-    let claim = AddrClaim {
-        endpoint_cn: cn,
-        source: request.approved.addr_source,
-        renewal_of: None,
-        holder: holder.as_ref(),
-    };
-    let (addr, drawn) =
-        match assign_address(approved, &claim, asm.config.get_vs_addr(), &asm.net_mgr) {
-            Ok(AddrAssignment::Carried(addr)) => (addr, None),
-            Ok(AddrAssignment::Pool(role)) => match asm.net_mgr.get_next_zpr_addr(&role) {
-                Ok(addr) => (addr, Some(addr)),
-                Err(e) => {
-                    warn!(target: JOURNAL, "no ZPR address for node {cn}: {e}");
-                    return Plan::none(Outcome::Rejected("no address is free".into()));
-                }
-            },
-            Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
-        };
     // Policy can hand back an address other than the one the node asked for.
     // A node that joined over a link is reachable only at the one it asked
     // for: its bootstrap visa and its peering are keyed to it.
@@ -537,7 +572,9 @@ fn plan(
     // TODO (hack, zpr-visaservice#195): the visa service's adapter needs to
     // know the node it is docked at. Until it is asked, the first node to join
     // is assumed to be its dock; a dock that connects afresh keeps it.
-    let vs_dock = reader
+    let vs_dock = asm
+        .actor_mgr
+        .actor_reader()
         .get_actor_by_zpr_addr(&vs_addr)
         .ok()
         .map(|vs| asm.actor_mgr.get_docking_node_for_actor(&vs));
@@ -625,7 +662,7 @@ fn apply(
             .get_docking_node_for_adapter(&asm.config.get_vs_addr())
             .is_none()
     {
-        asm.actor_mgr.dock(asm.config.get_vs_addr(), addr);
+        asm.actor_mgr.dock(asm.config.get_vs_addr(), addr, 0);
     }
     let snapshot = asm.policy_mgr.get_current_snapshot();
     asm.topo_mgr

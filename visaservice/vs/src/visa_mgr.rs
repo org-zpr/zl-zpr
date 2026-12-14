@@ -20,6 +20,7 @@ use crate::visa_policy::{
     PolicyOutcome, docking_node_for_addr, evaluate_against_policy, route_for_allow,
 };
 
+use libeval::actor::Actor;
 use libeval::eval_result::{Direction, Hit};
 use libeval::policy::Policy;
 use libeval::route::{LinkId, NodeId, Route};
@@ -264,8 +265,94 @@ async fn path_for_flow(
             "cannot orient visa path: source {source_addr} is not docked to any node"
         )));
     };
+    path_from_ingress(asm, ingress, route)
+}
+
+/// [path_for_flow] for a source whose docking node `ingress` the caller has
+/// resolved already. Reads memory only.
+fn path_from_ingress(
+    asm: &Assembly,
+    ingress: IpAddr,
+    route: &Route,
+) -> Result<Option<Vec<IpAddr>>, ServiceError> {
+    if !matches!(route.kind, libeval::route::RouteKind::Multihop) {
+        return Ok(None);
+    }
     let node_id_path = asm.topo_mgr.route_to_path(route, &NodeId(ingress))?;
     Ok(Some(node_id_path.into_iter().map(|id| id.into()).collect()))
+}
+
+/// Judge one live visa against `psnap` with the actors as held, and no I/O:
+/// the pure per-visa verdict of a sweep ([VisaMgr::recheck_visa_allowed]) and
+/// of a journal plan that revokes the visas its own change invalidates
+/// (`journal::reauthorize`). `actor_at` gives the actor at an address as the
+/// caller judges it, so a plan can put the actor it is about to write in
+/// place of the one memory holds; `None` is an address with no actor.
+///
+/// Attributes are never refreshed here. An expired one is indeterminate to
+/// the evaluator: it matches no allow, and fails a deny closed
+/// (`docs/VS_CONTROL_JOURNAL.md`, "The visa path: decide on what is held").
+///
+/// A bootstrap visa ([BOOTSTRAP_VISA_ZPL]) is judged against the relay's
+/// peering alone (`visa_bootstrap::bootstrap_visa_authorized`). Any other is
+/// revoked if policy denies it now, or allows it on a route other than its
+/// stored path.
+///
+/// ## Errors
+/// An evaluation error, or the error of `actor_at`.
+pub(crate) fn visa_verdict(
+    asm: &Assembly,
+    metadata: &VisaMetadata,
+    psnap: &PolicySnapshot,
+    actor_at: impl Fn(&IpAddr) -> Result<Option<Actor>, ServiceError>,
+) -> Result<VisaRecheck, ServiceError> {
+    if metadata.zpl == BOOTSTRAP_VISA_ZPL {
+        // Its path is stitched from the peering and never moves, so "same route" holds
+        // for as long as the peering does.
+        return Ok(
+            if crate::visa_bootstrap::bootstrap_visa_authorized(asm, psnap, metadata) {
+                VisaRecheck::AllowSameRoute
+            } else {
+                VisaRecheck::Revoke
+            },
+        );
+    }
+    // TODO: comm_flags is not persisted; for now default to BiDirectional.
+    let pkt = PacketDesc {
+        five_tuple: metadata.five_tuple.clone(),
+        comm_flags: CommFlag::BiDirectional,
+    };
+    let src_zpr = metadata.five_tuple.source_addr;
+    let dst_zpr = metadata.five_tuple.dest_addr;
+    let (Some(src), Some(dst)) = (actor_at(&src_zpr)?, actor_at(&dst_zpr)?) else {
+        return Ok(VisaRecheck::SkipUnresolvedActor);
+    };
+
+    let policy = psnap.policy_arc();
+    let (hits, default_route, src_dock) =
+        match evaluate_against_policy(asm, &src, &dst, &src_zpr, &dst_zpr, &pkt, &policy)? {
+            PolicyOutcome::Allow {
+                hits,
+                default_route,
+                src_dock,
+                // Requester binding was enforced when the visa was issued
+                // (zipline#183), so the destination's dock is not re-checked.
+                ..
+            } => (hits, default_route, src_dock),
+            PolicyOutcome::Deny(_) => return Ok(VisaRecheck::Revoke),
+        };
+
+    // Still allowed: revoke iff the newly-selected route differs from the
+    // stored path. Derive the new path exactly as create_visa did so the
+    // comparison is apples-to-apples.
+    let route = route_for_allow(&hits, default_route)?;
+    match path_from_ingress(asm, src_dock, &route) {
+        Ok(new_path) if new_path == metadata.path => Ok(VisaRecheck::AllowSameRoute),
+        Ok(_) => Ok(VisaRecheck::Revoke),
+        // The source's docking node is no longer on the new route (topology
+        // moved under us) -- the route definitely changed, so revoke.
+        Err(_) => Ok(VisaRecheck::Revoke),
+    }
 }
 
 /// True if the visa's dock PEP is for exactly this five-tuple: both addresses and both TCP
@@ -1133,62 +1220,17 @@ impl VisaMgr {
         metadata: &VisaMetadata,
         psnap: &PolicySnapshot,
     ) -> Result<VisaRecheck, ServiceError> {
-        if metadata.zpl == BOOTSTRAP_VISA_ZPL {
-            // Its path is stitched from the peering and never moves, so "same route" holds
-            // for as long as the peering does.
-            return Ok(
-                if crate::visa_bootstrap::bootstrap_visa_authorized(asm, psnap, metadata) {
-                    VisaRecheck::AllowSameRoute
-                } else {
-                    VisaRecheck::Revoke
-                },
-            );
-        }
-        // TODO: comm_flags is not persisted; for now default to BiDirectional.
-        let pkt = PacketDesc {
-            five_tuple: metadata.five_tuple.clone(),
-            comm_flags: CommFlag::BiDirectional,
-        };
-        let src_zpr = metadata.five_tuple.source_addr;
-        let dst_zpr = metadata.five_tuple.dest_addr;
-
         // A genuinely absent actor is unresolved (skipped); a store read error
         // is propagated, so a sweep counts it as a failure and keeps the work
         // for a retry instead of treating the visa as settled (#63 review).
-        let (Some(src), Some(dst)) = (
-            asm.actor_mgr.get_actor_by_zpr_addr(&src_zpr).await?,
-            asm.actor_mgr.get_actor_by_zpr_addr(&dst_zpr).await?,
-        ) else {
-            return Ok(VisaRecheck::SkipUnresolvedActor);
-        };
-
-        let policy = psnap.policy_arc();
-        let (hits, default_route) =
-            match evaluate_against_policy(asm, &src, &dst, &src_zpr, &dst_zpr, &pkt, &policy)
-                .await?
-            {
-                PolicyOutcome::Allow {
-                    hits,
-                    default_route,
-                    // The sweep rechecks an existing visa; requester binding was
-                    // enforced when it was issued (zipline#183), so the docking
-                    // nodes the eval resolved are not re-checked here.
-                    ..
-                } => (hits, default_route),
-                PolicyOutcome::Deny(_) => return Ok(VisaRecheck::Revoke),
-            };
-
-        // Still allowed: revoke iff the newly-selected route differs from the
-        // stored path. Derive the new path exactly as create_visa did so the
-        // comparison is apples-to-apples.
-        let route = route_for_allow(&hits, default_route)?;
-        match path_for_flow(asm, &src_zpr, &route).await {
-            Ok(new_path) if new_path == metadata.path => Ok(VisaRecheck::AllowSameRoute),
-            Ok(_) => Ok(VisaRecheck::Revoke),
-            // The source's docking node is no longer on the new route (topology
-            // moved under us) -- the route definitely changed, so revoke.
-            Err(_) => Ok(VisaRecheck::Revoke),
-        }
+        let reader = asm.actor_mgr.actor_reader();
+        visa_verdict(asm, metadata, psnap, |addr| {
+            match reader.get_actor_by_zpr_addr(addr) {
+                Ok(actor) => Ok(Some(actor)),
+                Err(StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
     }
 
     /// Reserve `count` visa ids for a control operation's plan to mint visas

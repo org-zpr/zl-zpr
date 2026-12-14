@@ -512,6 +512,10 @@ impl ActorRepo {
     /// live address (node re-authentication, the VS's startup self-authorize
     /// — both proven upstream by `authorize_connection`'s occupied-address
     /// carve-outs) uses [Self::add_actor_replacing].
+    ///
+    /// A test fixture: the journal's operations plan the same write
+    /// ([HeldActorWrites::plan_add]).
+    #[cfg(test)]
     pub async fn add_actor(
         &self,
         actor: &Actor,
@@ -561,6 +565,7 @@ impl ActorRepo {
     /// - `StoreError::InvalidData` if the stored record does not decode, or
     ///   the actor would change role.
     /// - A store error from the commit (see the module doc on a lost reply).
+    #[cfg(test)]
     pub async fn update_actor(
         &self,
         actor: &Actor,
@@ -775,6 +780,41 @@ impl HeldActorWrites {
             } else {
                 planner.update_actor(node, policy_service_names)
             }
+        })
+        .map(ActorChange)
+    }
+
+    /// Plan writing `actor` over the record stored at its address (a
+    /// `reauthorize`). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// The actor has no address, no actor is stored there, or it would change
+    /// role.
+    pub fn plan_update(
+        &self,
+        actor: &Actor,
+        policy_service_names: &HashSet<String>,
+    ) -> Result<ActorChange, StoreError> {
+        plan_change(&self.inner, |planner| {
+            planner.update_actor(actor, policy_service_names)
+        })
+        .map(ActorChange)
+    }
+
+    /// Plan adding `actor` (an adapter's connect): it takes its address only
+    /// if no other record holds it, or replaces the one there if `replace`
+    /// (the visa service's own adapter). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// The actor has no address, or another record holds it.
+    pub fn plan_add(
+        &self,
+        actor: &Actor,
+        policy_service_names: &HashSet<String>,
+        replace: bool,
+    ) -> Result<ActorChange, StoreError> {
+        plan_change(&self.inner, |planner| {
+            planner.add_actor(actor, policy_service_names, replace)
         })
         .map(ActorChange)
     }

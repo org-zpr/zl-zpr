@@ -11,7 +11,6 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
 
-use crate::actor_mgr::ActorMgr;
 use crate::db::{DbOp, LinkRepo};
 use crate::error::{ServiceError, TopologyError};
 use crate::link_state::{LinkStateTable, pair_key};
@@ -19,7 +18,6 @@ use crate::logging::targets::TOPO;
 use crate::policy_mgr::PolicySnapshot;
 use crate::router::{LinkSpec, Router};
 
-use libeval::actor::Actor;
 #[cfg(test)]
 use libeval::attribute::Attribute;
 use libeval::attribute::{AttrMatch, attributes_equivalent};
@@ -149,34 +147,6 @@ pub struct LinkStateChanges {
     /// (`LinkStateTable::newly_down`), so the caller can propose the link again
     /// (zl-zipline#268).
     pub newly_down: Vec<IpAddr>,
-}
-
-/// Special error returned by [TopologyMgr::add_linked_node] that records
-/// whether the failing call created the node. Callers (e.g.
-/// `authorize_connect`) use this to decide whether to release the actor's
-/// freshly allocated address: a pre-existing node's address is still live and
-/// must not be released.
-#[derive(Debug, thiserror::Error)]
-pub enum AddLinkedNodeError {
-    /// Failure while creating/persisting a brand-new node. The freshly allocated
-    /// address is owned by this attempt and the caller should release it.
-    #[error("new node failed: {0}")]
-    NewNodeFailed(ServiceError),
-    /// Failure while updating/repairing state for a node that already existed. The
-    /// node and its address remain live; the caller must NOT release the address.
-    #[error("existing node failed: {0}")]
-    ExistingNodeFailed(ServiceError),
-}
-
-impl AddLinkedNodeError {
-    /// Creates correct enum based on `preexisting` flag.
-    pub fn new(preexisting: bool, e: ServiceError) -> Self {
-        if preexisting {
-            AddLinkedNodeError::ExistingNodeFailed(e)
-        } else {
-            AddLinkedNodeError::NewNodeFailed(e)
-        }
-    }
 }
 
 /// Mint a new ZBOLT pair key: [ZBOLT_KEY_LEN] bytes from OpenSSL's CSPRNG (seeded from
@@ -678,8 +648,8 @@ impl TopologyMgr {
     }
 
     /// Install a link into the in-memory router from a [LinkDescription], without
-    /// persisting it. Used by both `add_linked_node` (which persists separately) and
-    /// `restore_from_state` (which must not re-persist). The router error is returned
+    /// persisting it. Used by both [Self::install_join_links] (whose caller commits the
+    /// edges) and `restore_from_state` (which must not re-persist). The router error is returned
     /// unchanged so callers can decide how to treat [TopologyError::LinkExists].
     ///
     /// The link is installed with the up/down flag its link-state reports call for,
@@ -715,20 +685,6 @@ impl TopologyMgr {
     async fn persist_edge(&self, a: &IpAddr, b: &IpAddr) -> Result<(), ServiceError> {
         self.link_repo.add_edge(a, b).await?;
         Ok(())
-    }
-
-    /// Roll back a node a call had just created. Used by the undo
-    /// paths. Failures are logged rather than propagated so they do not mask the original
-    /// error that triggered the rollback.
-    async fn rollback_created_node(&self, actor_mgr: &ActorMgr, addr: &IpAddr) {
-        // Removing the router node also drops its incident links.
-        self.router.remove_node(addr);
-        if let Err(re) = actor_mgr.remove_node(addr).await {
-            warn!(target: TOPO, "rollback: failed to remove node {} state from actor_mgr: {}", addr, re);
-        }
-        if let Err(re) = actor_mgr.remove_actor_by_zpr_addr(addr).await {
-            warn!(target: TOPO, "rollback: failed to remove actor record for {} from actor_mgr: {}", addr, re);
-        }
     }
 
     /// The policy links a node joining at `node` gets: one to each node in
@@ -774,9 +730,10 @@ impl TopologyMgr {
         (links, undescribed)
     }
 
-    /// Put a joined node and its policy links ([Self::join_links]) in the
-    /// router, once their edges are committed. Memory only. A link the router
-    /// already has is kept as it is.
+    /// Put a node and its links in the router once their edges are
+    /// committed: a joined node and its policy links ([Self::join_links]), or
+    /// a node that connected over a link (`journal::connect`). Memory only.
+    /// A node or link the router already has is kept as it is.
     pub fn install_join_links(
         &self,
         ops: &TopoOps<'_>,
@@ -785,7 +742,7 @@ impl TopologyMgr {
         links: Vec<(IpAddr, LinkDescription)>,
     ) {
         if !self.add_node_if_not_exists(ops, node) {
-            info!(target: TOPO, "node {node} already in the router on its join: keeping its node and links");
+            info!(target: TOPO, "node {node} already in the router: keeping its node and links");
         }
         let peers = self.router.get_peers(&node);
         for (peer, link) in links {
@@ -801,107 +758,6 @@ impl TopologyMgr {
                 }
             }
         }
-    }
-
-    /// Add a linked node to the graph.
-    /// Also adds the node via the actor_manager if it is not already in the graph.
-    ///
-    /// On success the node-link edge is persisted to state. If persistence fails the
-    /// partial in-memory/actor state created here is rolled back before returning the
-    /// error, so we never report failure while leaving a router edge behind.
-    pub async fn add_linked_node(
-        &self,
-        _ops: &TopoOps<'_>,
-        snapshot: &PolicySnapshot,
-        actor_mgr: &ActorMgr,
-        actor: &Actor,
-        connect_via: &IpAddr,
-        new_node_addr: &IpAddr,
-    ) -> Result<(), AddLinkedNodeError> {
-        let peer_node_addrs = self.router.get_peers(new_node_addr);
-        let preexisting_node = self.router.has_node(new_node_addr);
-
-        let link_desc = match snapshot.describe_link(connect_via, new_node_addr) {
-            Ok(d) => d,
-            Err(e) => return Err(AddLinkedNodeError::new(preexisting_node, e)),
-        };
-        // Kept for rollback: install_router_link consumes link_desc.
-        let link_id_for_rollback = link_desc.link_id.clone();
-
-        // If the new node has peers and one is the 'connect_via' .... uh, that's odd.  Error out?
-        // If the new node has peers and none are the 'connect_via', then we already know about
-        //    this node, but it is just forming a new link.
-        // If the new node has no peers then it is not yet in our system.
-
-        if !preexisting_node {
-            // Brand new node. Add to router, add to actor_mgr.
-            if let Err(e) = self.router.add_node(new_node_addr.clone()) {
-                return Err(AddLinkedNodeError::NewNodeFailed(e.into()));
-            }
-            let policy_service_names: std::collections::HashSet<String> = snapshot
-                .policy_arc()
-                .list_services()
-                .iter()
-                .map(|svc| svc.id.clone())
-                .collect();
-            if let Err(e) = actor_mgr
-                .add_node(actor, false, &policy_service_names)
-                .await
-            {
-                warn!(target: TOPO, "failed to add node to actor_mgr: {}", e);
-                self.router.remove_node(new_node_addr);
-                return Err(AddLinkedNodeError::NewNodeFailed(e.into()));
-            };
-        } else if peer_node_addrs.contains(connect_via) {
-            // Already connected over this same link (e.g. a reconnect or re-auth).
-            // Persist the edge before returning, to repair the case where the router
-            // has the edge but Redis missed it.
-            debug!(target: TOPO, "try_add_node but node at addr {} is already connected to us via {}: FINE!", new_node_addr, connect_via);
-            if let Err(e) = self.persist_edge(connect_via, new_node_addr).await {
-                warn!(target: TOPO, "failed to persist already-connected edge {} <-> {}: {}", connect_via, new_node_addr, e);
-                // Pre-existing node: its address is still live, so this is not a
-                // new-node failure.
-                return Err(AddLinkedNodeError::ExistingNodeFailed(e));
-            }
-            return Ok(()); // Assume everything is just fine!
-        }
-
-        // Add the link to the router. LinkExists is tolerated (repair / re-auth): in
-        // that case we did NOT add a link, so the rollback below must not remove it.
-        let mut added_new_link = false;
-        match self.install_router_link(
-            connect_via,
-            new_node_addr,
-            link_desc,
-            &Self::policy_cn_lookup(snapshot),
-        ) {
-            Ok(()) => added_new_link = true,
-            Err(TopologyError::LinkExists(_)) => {}
-            Err(e) => {
-                error!(target: TOPO, "failed to add link from {} to {}: {}", connect_via, new_node_addr, e);
-                if !preexisting_node {
-                    self.rollback_created_node(actor_mgr, new_node_addr).await;
-                }
-                return Err(AddLinkedNodeError::new(preexisting_node, e.into()));
-            }
-        }
-
-        // Write-through: persist the edge. On failure, clean up the partial state we
-        // created here, but return the ORIGINAL persistence error — the rollback calls
-        // log their own failures.
-        if let Err(e) = self.persist_edge(connect_via, new_node_addr).await {
-            error!(target: TOPO, "failed to persist edge {} <-> {}: {}", connect_via, new_node_addr, e);
-            if !preexisting_node {
-                // We created the node; rolling it back also drops the incident link.
-                self.rollback_created_node(actor_mgr, new_node_addr).await;
-            } else if added_new_link {
-                // Node pre-existed; remove only the link we just added.
-                self.router.remove_link(&link_id_for_rollback.into());
-            }
-            return Err(AddLinkedNodeError::new(preexisting_node, e));
-        }
-
-        Ok(())
     }
 
     /// Rebuild the router graph from persisted state. Nodes come from `node_addrs`
@@ -1412,10 +1268,9 @@ mod tests {
     use zpr::write_to::WriteTo;
 
     use crate::config;
-    use crate::counters::Counters;
-    use crate::db::{ActorRepo, DbConnection, FakeDb, LinkRepo, NodeRepo, PolicyRepo};
+    use crate::db::{FakeDb, LinkRepo, PolicyRepo};
     use crate::policy_mgr::PolicyMgr;
-    use crate::test_helpers::{FakeResolver, make_container_bytes, make_node_actor_defexp};
+    use crate::test_helpers::{FakeResolver, make_container_bytes};
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -1514,175 +1369,13 @@ mod tests {
         make_policy_mgr_from_bytes(db, policy_with_link(a, b, link_id)).await
     }
 
-    /// Build an ActorMgr over the given db.
-    async fn make_actor_mgr(db: Arc<FakeDb>) -> ActorMgr {
-        ActorMgr::new(
-            ActorRepo::new(db.clone()).await.unwrap(),
-            NodeRepo::new(db),
-            Arc::new(Counters::default()),
-        )
-    }
-
-    /// add_linked_node persists the node-link edge to state.
-    #[tokio::test]
-    async fn test_add_linked_node_persists_edge() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        // connect_via node `a` must already exist in the router.
-        topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
-
-        let edges = LinkRepo::new(db).list_edges().await.unwrap();
-        assert_eq!(edges.len(), 1);
-        let (ea, eb) = edges[0];
-        assert!((ea == a && eb == b) || (ea == b && eb == a));
-    }
-
-    /// The already-connected (existing router link) path repairs a missing persisted edge.
-    #[tokio::test]
-    async fn test_add_linked_node_repairs_missing_persisted_edge() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        // Pre-create both nodes and the router link directly, WITHOUT persisting an edge.
-        topo.add_node(a).unwrap();
-        topo.add_node(b).unwrap();
-        topo.add_link(a, b, LinkId("link-ab".into()), vec![], 1)
-            .unwrap();
-        assert!(
-            LinkRepo::new(db.clone())
-                .list_edges()
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        // Re-adding the same link hits the already-connected path and repairs Redis.
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
-
-        let edges = LinkRepo::new(db).list_edges().await.unwrap();
-        assert_eq!(edges.len(), 1);
-    }
-
-    /// A persistence failure compensates the partial router/actor state and returns Err.
-    #[tokio::test]
-    async fn test_add_linked_node_compensates_on_persist_failure() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-
-        // Poison the edges key so sadd (and thus add_edge) fails with a type error.
-        db.set("topology:edges", "junk").await.unwrap();
-
-        let result = topo
-            .add_linked_node(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &actor_mgr,
-                &actor_b,
-                &a,
-                &b,
-            )
-            .await;
-        // A brand-new node's failure must be reported as a new-node failure so the
-        // caller releases the freshly allocated address.
-        assert!(
-            matches!(result, Err(AddLinkedNodeError::NewNodeFailed(_))),
-            "new-node persist failure must be a NewNodeFailed error, got {:?}",
-            result
-        );
-
-        // Compensation removed node `b` from the router (it can be re-added cleanly)...
-        assert!(
-            topo.add_node(b).is_ok(),
-            "node b should have been removed from the router by compensation"
-        );
-        // ...and from the actor manager.
-        assert!(
-            actor_mgr.get_actor_by_zpr_addr(&b).await.unwrap().is_none(),
-            "node b should have been removed from the actor manager by compensation"
-        );
-    }
-
-    /// A persist failure while repairing a PRE-EXISTING node's edge is reported as an
-    /// existing-node failure and leaves the live node in place.
-    #[tokio::test]
-    async fn test_add_linked_node_preexisting_failure_is_existing_node_error() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        // Pre-create both nodes and the router link so `b` is already connected over `a`
-        // (the already-connected edge-repair path).
-        topo.add_node(a).unwrap();
-        topo.add_node(b).unwrap();
-        topo.add_link(a, b, LinkId("link-ab".into()), vec![], 1)
-            .unwrap();
-
-        // Poison the edges key so the repair persist fails.
-        db.set("topology:edges", "junk").await.unwrap();
-
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        let result = topo
-            .add_linked_node(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &actor_mgr,
-                &actor_b,
-                &a,
-                &b,
-            )
-            .await;
-
-        assert!(
-            matches!(result, Err(AddLinkedNodeError::ExistingNodeFailed(_))),
-            "pre-existing node persist failure must be an ExistingNodeFailed error, got {:?}",
-            result
-        );
-        // The live node must not have been removed by the failed call.
-        assert!(
-            topo.add_node(b).is_err(),
-            "pre-existing node b must remain in the router after an existing-node failure"
-        );
+    /// Bring the node `b` up over its policy link to the node `a`, in the
+    /// router and the store, as a connect over that link commits and
+    /// applies it (`journal::connect`).
+    async fn link_node(topo: &TopologyMgr, snapshot: &PolicySnapshot, a: IpAddr, b: IpAddr) {
+        let link = snapshot.describe_link(&a, &b).unwrap();
+        topo.install_join_links(&topo.ops_now(), snapshot, b, vec![(a, link)]);
+        topo.link_repo.add_edge(&a, &b).await.unwrap();
     }
 
     /// remove_node deletes the persisted incident edges.
@@ -1692,21 +1385,10 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
+        link_node(&topo, &policy_mgr.get_current_snapshot(), a, b).await;
         assert_eq!(
             LinkRepo::new(db.clone()).list_edges().await.unwrap().len(),
             1
@@ -2338,27 +2020,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_linked_node_installs_link_down_until_both_ends_report() {
+    async fn test_a_linked_node_installs_link_down_until_both_ends_report() {
         // R14 (ZODE_LINKS.md): a link with no report counts as down. A link installed
         // when a node joins starts down, and comes up only once both ends report it up.
         let db = Arc::new(FakeDb::new());
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr_with_cns(db.clone(), a, b).await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
+        link_node(&topo, &policy_mgr.get_current_snapshot(), a, b).await;
 
         let link = topo.router.link_between(&a, &b).expect("link installed");
         assert!(!link.up, "neither end has reported: the link is down");
@@ -2721,7 +2392,6 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr_with_cns(db.clone(), a, b).await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         topo.add_node(a).unwrap();
         // B is a router node already (it reported), but has no link yet.
@@ -2742,17 +2412,7 @@ mod tests {
             );
         }
 
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
+        link_node(&topo, &policy_mgr.get_current_snapshot(), a, b).await;
 
         let link = topo.router.link_between(&a, &b).expect("link installed");
         assert!(link.up, "both ends' earlier reports say the link is up");

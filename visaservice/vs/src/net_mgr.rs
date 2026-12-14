@@ -127,6 +127,12 @@ impl NetMgr {
         self.node_addrs.lock().unwrap().allocated()
     }
 
+    /// How many adapter addresses are allocated.
+    #[cfg(test)]
+    pub fn adapter_addrs_allocated(&self) -> usize {
+        self.adapter_addrs.lock().unwrap().allocated()
+    }
+
     /// Return an unused, random address in our network space.
     pub fn get_next_zpr_addr(&self, role: &Role) -> Result<IpAddr, ServiceError> {
         let addr = match role {

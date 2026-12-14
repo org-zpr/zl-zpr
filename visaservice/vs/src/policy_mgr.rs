@@ -226,8 +226,9 @@ pub struct PolicyMgr {
     /// node's own actor -- `reauthorize` of its own actor, the node
     /// `authenticate` persist, `open`, the login-nonce mint, a node's
     /// attribute-refresh write and a disconnect's actor removal -- holds it
-    /// through its write, and calls `connection_control::recheck_before_commit`
-    /// just before committing. So do the two writes of any actor computed from
+    /// through its write, and checks just before committing that the actor
+    /// it prepared from is still the one stored (for the operations on the
+    /// journal's applier, such as `reauthorize`, in the operation's plan). So do the two writes of any actor computed from
     /// an earlier read of it (zl-zipline#322): a docked actor's `reauthorize`
     /// and every attribute-refresh write, which commit only over the actor
     /// they read. `open`, the mint and a disconnect also hold it
