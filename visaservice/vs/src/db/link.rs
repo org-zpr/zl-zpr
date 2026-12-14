@@ -61,6 +61,15 @@ impl LinkRepo {
         }
     }
 
+    /// The op that persists the edge between `a` and `b`, for a caller that
+    /// commits it in its own transaction ([Self::add_edge] writes it alone).
+    pub fn edge_add_op(a: &IpAddr, b: &IpAddr) -> DbOp {
+        DbOp::SAdd {
+            set_key: KEY_TOPOLOGY_EDGES.to_string(),
+            member: Self::canonical(a, b),
+        }
+    }
+
     /// List all persisted edges as endpoint pairs. Returns an error if any stored
     /// member is malformed.
     pub async fn list_edges(&self) -> Result<Vec<(IpAddr, IpAddr)>, StoreError> {

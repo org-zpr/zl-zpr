@@ -188,6 +188,9 @@ pub mod tests {
         new_assembly_on(db, Some(vreq_tx), Some(policy), ts_dir.to_path_buf()).await
     }
 
+    /// The identity of every test assembly's instance lock.
+    pub(crate) const TEST_INSTANCE: &str = "test-instance";
+
     /// The body of the helpers above: an assembly over `db_handle`, any store
     /// (the journal's throughput measurement runs it over a real ValKey). Its
     /// policy manager installs `initial_policy` (container bytes), or loads the
@@ -207,6 +210,21 @@ pub mod tests {
         };
         let db_handle_for_tests = db_handle.clone();
 
+        // Every assembly holds the instance lock, as the visa service does: a
+        // journal commit is fenced on it. One identity for every test assembly,
+        // so one restarted on the same store takes it over, as a restarted
+        // process does.
+        let instance = crate::db::LockDescriptor::new(
+            crate::db::LockType::VsInstance,
+            TEST_INSTANCE.to_string(),
+            std::time::Duration::from_secs(86400),
+        );
+        assert_ne!(
+            db_handle.acquire_lock(&instance).await.unwrap(),
+            crate::db::LockAcquired::Refused,
+            "the test assembly takes the instance lock"
+        );
+
         let policy_repo = PolicyRepo::new(db_handle.clone());
 
         let actor_repo = ActorRepo::new(db_handle.clone()).await.unwrap();
@@ -223,7 +241,7 @@ pub mod tests {
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
         let mark = Arc::new(crate::journal::mark::InvalidationMark::default());
-        let journal = crate::journal::Journal::load(db_handle.clone(), mark.clone())
+        let journal = crate::journal::Journal::load(db_handle.clone(), mark.clone(), instance)
             .await
             .expect("the journal loads");
         let policy_actor_reader = actor_repo.reader();

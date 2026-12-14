@@ -22,7 +22,7 @@
 //!
 //! **Every request is a join** (J6). Each one mints new visas, and the relay's request is
 //! the proof that the joiner's previous link is gone (one link per peer, rule 5): whatever
-//! carried the previous join is torn down first ([end_previous_join]).
+//! carried the previous join is torn down first (`journal::bootstrap`).
 //!
 //! **Every request carries the joiner's substrate address** (zl-zipline#264): the source of
 //! its initial link as the relay's socket saw it. That link completed keying with the
@@ -31,26 +31,22 @@
 //! substrate address unless policy declares one
 //! ([crate::connection_control::substrate_addr_for]).
 //!
-//! The minting itself is `VisaMgr::mint_bootstrap_visa`, in [crate::visa_mgr] because it
-//! needs the visa store's internals.
+//! The request is a control operation on the journal's applier (`journal::bootstrap`);
+//! each visa is built by `VisaMgr::bootstrap_visa`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use libeval::eval_result::Direction;
-use libeval::policy::Policy;
 use tracing::{info, warn};
 use zpr::vsapi_types::BootstrapVisas;
 
 use crate::assembly::Assembly;
-use crate::connection_control::ConnectionControl;
-use crate::core_visas::{self, IssueGuard};
 use crate::db::VisaMetadata;
 use crate::error::ServiceError;
+use crate::journal::Bootstrap;
 use crate::logging::targets::API;
 use crate::policy_mgr::PolicySnapshot;
-use crate::topology_mgr::TopoOps;
-use crate::visa_reconciler::revoke_visas_over_link;
 
 /// Stands in for the ZPL source on a bootstrap visa, which has no matching com policy.
 /// The core-visa code reads it to tell a bootstrap visa from a core visa (J5c).
@@ -64,6 +60,7 @@ pub const BOOTSTRAP_VISA_LIFETIME: std::time::Duration = std::time::Duration::fr
 
 /// Why [request_bootstrap_visas] refused. The VS-API handler answers each with its vs.capnp
 /// error code.
+#[derive(Debug)]
 pub(crate) enum Refusal {
     /// The caller's VS-API session is no longer current (`authRequired`).
     StaleSession,
@@ -121,7 +118,7 @@ fn topology_peer_addr(
 /// as ordinary traffic (`VisaMgr::recheck_visa_allowed`): the visa was minted from the
 /// peering, not from policy evaluation, so the route and the joiner's link state play no
 /// part. They cannot: a live peer's rejoin forgets the joiner's link reports
-/// ([end_previous_join]), so the joiner has no route until it reports again, and a routed
+/// (`journal::bootstrap`), so the joiner has no route until it reports again, and a routed
 /// recheck would revoke the very pair that rejoin needs.
 ///
 /// ponytail: the visa does not record the CN it was minted for, so the joiner's CN is read
@@ -133,7 +130,7 @@ pub(crate) fn bootstrap_visa_authorized(
     psnap: &PolicySnapshot,
     metadata: &VisaMetadata,
 ) -> bool {
-    // A bootstrap visa is issued to the relay (`VisaMgr::mint_bootstrap_visa`).
+    // A bootstrap visa is issued to the relay (`VisaMgr::bootstrap_visa`).
     let relay = metadata.requesting_node;
     // The joiner is the client of its VS-API flow: the source of the forward visa and the
     // destination of the reverse one.
@@ -151,24 +148,13 @@ pub(crate) fn bootstrap_visa_authorized(
 /// asks for the bootstrap visas of the peer its topology names `peer_cn`, which it
 /// observed at substrate address `observed`.
 ///
-/// Refused unless the session is still current, the caller is the relay, `peer_cn` names
-/// a peer in its topology and `observed` is dialable, checked in that order (see
-/// [Refusal]). Otherwise the observation is recorded ([Assembly::observed_substrate], with
-/// an IPv4-mapped IPv6 address as plain IPv4: the relay's socket may be dual-stack, and an
-/// IPv4-only peer cannot dial the mapped form), the joiner's previous join is torn down
-/// ([end_previous_join]) and both directions of its VS-API flow are minted. The answer
-/// holds the joiner's copies (`peer`) and the relay's (`relay`), forward first.
-///
-/// `peer_cn` is the raw bytes off the wire, decoded only once the session and relay checks
-/// have passed (g94 q3): a caller that may not ask is refused the same way whatever it
-/// sent, and bytes that are not UTF-8 name no peer. Likewise `observed` is `None` when it
-/// did not parse, and is refused only after those checks.
-///
-/// The checks, the teardown and the mint run as one step under the issuance lock and the
-/// topology lock, so they are atomic against connect, disconnect, core-visa issuance and
-/// policy passes, and the visas record the policy generation the peering was read from.
-/// Stopping the old session's VSS worker waits on that worker, so it runs after both locks
-/// are released.
+/// The request is a control operation on the journal's applier
+/// ([crate::journal::bootstrap]): its plan checks the request ([admit]), ends the
+/// joiner's previous join and mints both directions of its VS-API flow, and one commit
+/// writes all of it, so a lost reply, a cancelled caller or a crash leaves the request
+/// whole or absent. The answer holds the joiner's copies (`peer`) and the relay's
+/// (`relay`), forward first; a pair withdrawn before it is handed over is refused
+/// ([Refusal::Failed]), and the relay asks again.
 pub(crate) async fn request_bootstrap_visas(
     asm: &Arc<Assembly>,
     relay: &IpAddr,
@@ -176,11 +162,89 @@ pub(crate) async fn request_bootstrap_visas(
     peer_cn: &[u8],
     observed: Option<SocketAddr>,
 ) -> Result<BootstrapVisas, Refusal> {
-    // Lock order: issuance lock, then topology lock (see core_visas::lock_issuance).
-    let issuing = core_visas::lock_issuance().await;
-    let ops = asm.topo_mgr.ops().await;
-    if let Err(e) = core_visas::require_current_session(asm, relay, relay_session).await {
-        warn!(target: API, "requestBootstrapVisas from {relay}: {e}");
+    let request = Bootstrap::new(*relay, relay_session, peer_cn, observed);
+    let minted = crate::journal::bootstrap(asm, request)
+        .await
+        .map_err(Refusal::Failed)??;
+    let peer = minted.peer;
+    // Test seam: an operation landing between this request's apply and its
+    // reply. Compiled out of release.
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &peer,
+        crate::visareq_worker::race_gate::Point::BeforeGrant,
+    )
+    .await;
+    let mut peer_copies = Vec::with_capacity(BootstrapVisas::VISAS_PER_LIST);
+    let mut relay_copies = Vec::with_capacity(BootstrapVisas::VISAS_PER_LIST);
+    for visa in minted.visas {
+        let actualized = async {
+            let peer_copy = asm
+                .visa_mgr
+                .actualize_visa_for_target_node(visa.clone(), &peer)
+                .await?;
+            let relay_copy = asm
+                .visa_mgr
+                .actualize_visa_for_target_node(visa, relay)
+                .await?;
+            Ok::<_, ServiceError>((peer_copy, relay_copy))
+        };
+        let (peer_copy, relay_copy) = actualized.await.map_err(Refusal::Failed)?;
+        peer_copies.push(peer_copy);
+        relay_copies.push(relay_copy);
+    }
+    // The atomic grant (zl-zipline#248): a later operation -- a newer request for
+    // the joiner, its disconnect -- may have withdrawn the pair since it applied.
+    // Checked last, with nothing awaited between the check and the reply, and
+    // for every copy: the relay hands both over or none.
+    let withdrawn = peer_copies.iter().find(|visa| {
+        !asm.visa_mgr.still_grantable(visa.issuer_id, &peer)
+            || !asm.visa_mgr.still_grantable(visa.issuer_id, relay)
+    });
+    if let Some(visa) = withdrawn {
+        return Err(Refusal::Failed(ServiceError::Internal(format!(
+            "bootstrap visa {} for {peer} was withdrawn before it was handed over",
+            visa.issuer_id
+        ))));
+    }
+    info!(target: API, "relay {relay}: bootstrap visas {:?} for joiner at {peer}", peer_copies.iter().map(|v| v.issuer_id).collect::<Vec<_>>());
+    Ok(BootstrapVisas {
+        peer: peer_copies,
+        relay: relay_copies,
+    })
+}
+
+/// Check a bootstrap request against the narrow rule (see the module rules), in this
+/// order: `relay`'s VS-API session `relay_session` is still current, `relay` is the relay,
+/// `peer_cn` names a peer in its topology under `psnap`, and `observed` is dialable. Returns
+/// the joiner's address and its observed substrate address, with an IPv4-mapped IPv6
+/// address as plain IPv4: the relay's socket may be dual-stack, and an IPv4-only peer
+/// cannot dial the mapped form. Reads memory only: the bootstrap operation's plan calls it
+/// ([crate::journal::bootstrap]).
+///
+/// `peer_cn` is the raw bytes off the wire, decoded only once the session and relay checks
+/// have passed (g94 q3): a caller that may not ask is refused the same way whatever it
+/// sent, and bytes that are not UTF-8 name no peer. Likewise `observed` is `None` when it
+/// did not parse, and is refused only after those checks.
+pub(crate) fn admit(
+    asm: &Assembly,
+    psnap: &PolicySnapshot,
+    relay: &IpAddr,
+    relay_session: Option<&str>,
+    peer_cn: &[u8],
+    observed: Option<SocketAddr>,
+) -> Result<(IpAddr, SocketAddr), Refusal> {
+    let current = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(relay)
+        .ok()
+        .filter(|actor| actor.is_node());
+    if current
+        .as_ref()
+        .is_none_or(|actor| crate::connection_control::actor_session(actor) != relay_session)
+    {
+        warn!(target: API, "requestBootstrapVisas from {relay}: its session is no longer current");
         return Err(Refusal::StaleSession);
     }
     if !is_relay(asm, relay) {
@@ -189,10 +253,7 @@ pub(crate) async fn request_bootstrap_visas(
     let Ok(peer_cn) = std::str::from_utf8(peer_cn) else {
         return Err(Refusal::UnknownPeer);
     };
-    // Policy installs commit under the topology lock, so this snapshot stays current until
-    // the guard is dropped.
-    let psnap = asm.policy_mgr.get_current_snapshot();
-    let Some(peer) = topology_peer_addr(asm, &psnap, relay, peer_cn) else {
+    let Some(peer) = topology_peer_addr(asm, psnap, relay, peer_cn) else {
         return Err(Refusal::UnknownPeer);
     };
     let Some(observed) = observed else {
@@ -203,144 +264,8 @@ pub(crate) async fn request_bootstrap_visas(
     let observed = SocketAddr::new(observed.ip().to_canonical(), observed.port());
     crate::connection_control::require_dialable_substrate(observed)
         .map_err(Refusal::UndialableAddr)?;
-    // A cancelled disconnect of the joiner may have left its actor removal in flight, and
-    // that removal drops the joiner's observation once it commits (zl-zipline#327). Wait for
-    // it first, so it cannot erase the observation recorded below. The topology guard keeps
-    // a new disconnect from starting meanwhile. A failed repair only means ValKey is still
-    // behind memory, which the next actor write repairs, so it does not refuse the join.
-    if let Err(e) = asm.actor_mgr.actor_reader().settle().await {
-        warn!(target: API, "relay {relay}: actor store repair failed before recording an observation: {e}");
-    }
-    // Granted: record the observation before the teardown, which rewrites the joiner's
-    // stored claim from it.
     info!(target: API, "relay {relay}: joiner {peer_cn} at {peer} observed at {observed}");
-    asm.observed_substrate.insert(peer, observed);
-    // Any VSS worker the joiner has belongs to its previous join, which this request proves
-    // is over. It is stopped whatever happens below, once both locks are released.
-    let old_vss = asm.vss_mgr.get_handle(&peer);
-    let minted = match end_previous_join(asm, &ops, &issuing, &peer).await {
-        Ok(()) => mint_pair(asm, psnap.policy(), &peer, relay).await,
-        Err(e) => Err(e),
-    };
-    drop(ops);
-    drop(issuing);
-    ConnectionControl::stop_vss_worker(old_vss, &peer);
-    match &minted {
-        Ok(bv) => {
-            info!(target: API, "relay {relay}: bootstrap visas {:?} for joiner {peer_cn} at {peer}", bv.peer.iter().map(|v| v.issuer_id).collect::<Vec<_>>());
-        }
-        Err(e) => {
-            warn!(target: API, "relay {relay}: minting bootstrap visas for {peer_cn} at {peer} failed: {e}")
-        }
-    }
-    minted.map_err(Refusal::Failed)
-}
-
-/// Tear down whatever carried `peer`'s previous join. The relay's new request is the proof
-/// that it is gone: a peer has one link at a time (rule 5), so the relay holds no other live
-/// link for it, and the peer's links were wiped (R9).
-///
-/// - Every visa of the previous join is revoked: every visa between the peer and the visa
-///   service ([core_visas::revoke_previous_join]).
-/// - If the peer still has a VS-API session (its node actor is stored), the session is
-///   ended: a new session id is stamped on the actor, so every handle of the old session
-///   fails its liveness check (the caller stops its VSS worker). In the same write its
-///   substrate address claim is brought up to date
-///   ([crate::connection_control::substrate_addr_for]), so the new join's address is
-///   known before its next `connect` or `open` (zl-zipline#264). Its link-state reports
-///   are forgotten, so its links are down until it reports again (R14), and the visas
-///   crossing a link that went down are revoked. Every other visa installed on the peer is
-///   marked pending install, so it
-///   is pushed again after a `reconnect` (`VisaMgr::forget_installs_on_node`). The
-///   session's LAN candidate and pair keys are dropped (ZBOLT v1.1,
-///   `vsapi_worker::session_end_pair_change`). The node
-///   actor and its adapters stay, so the visa service can still accept a `reconnect` (R16).
-///
-/// Only install state, link-state reports and revocation change here; no visa is edited.
-/// Runs under the caller's issuance lock and topology lock (`ops`); takes the node commit
-/// lock for the actor write, as every writer of a node's own actor does.
-async fn end_previous_join(
-    asm: &Arc<Assembly>,
-    ops: &TopoOps<'_>,
-    issuing: &IssueGuard,
-    peer: &IpAddr,
-) -> Result<(), ServiceError> {
-    let has_session = {
-        let _commit = asm.policy_mgr.lock_node_commit().await;
-        match asm.actor_mgr.get_actor_by_zpr_addr(peer).await? {
-            Some(mut actor) if actor.is_node() => {
-                // The old session's LAN candidate and pair keys go first, before the new
-                // observation is stored below: a topology built meanwhile (builds take no
-                // guard) must never pair the old site's candidate with the new address.
-                crate::vsapi_worker::session_end_pair_change(asm, ops, peer);
-                crate::vsapi_worker::stamp_new_session(&mut actor);
-                if let Some(addr) = crate::connection_control::substrate_addr_for(asm, peer).await?
-                {
-                    crate::vsapi_worker::set_substrate_claim(&mut actor, addr);
-                }
-                asm.actor_mgr
-                    .update_actor(&actor, &asm.policy_service_names())
-                    .await?;
-                true
-            }
-            _ => false,
-        }
-    };
-    core_visas::revoke_previous_join(asm, issuing, peer).await?;
-    if !has_session {
-        return Ok(());
-    }
-    // Its links are gone too (R9): forget its link reports, so they are down until it
-    // reports again (R14), and revoke the visas crossing any that just went down, as a
-    // link-down report would.
-    let went_down = asm
-        .topo_mgr
-        .forget_link_states(ops, peer, &|| asm.policy_mgr.get_current_snapshot());
-    for (a, b) in went_down {
-        let _ = revoke_visas_over_link(asm, &a, &b).await;
-    }
-    // ponytail: an install ack of the old session still in flight can land after this and
-    // mark one visa installed again although the node lost it. The node then re-requests
-    // that flow on its next packet (F6). Fence acks by session if that ever matters.
-    let repush = asm.visa_mgr.forget_installs_on_node(peer).await?;
-    info!(target: API, "joiner {peer} rejoins: its VS-API session is ended; visas {repush:?} will be pushed again");
-    Ok(())
-}
-
-/// Mint both directions of `peer`'s VS-API flow through `relay`, forward first, and return
-/// the peer's copies and the relay's. `policy` is the view the peering was read from.
-///
-/// If the reverse mint fails after the forward one succeeded, the forward visa is simply
-/// never handed out: it expires within [BOOTSTRAP_VISA_LIFETIME], and the relay's next
-/// request revokes it anyway (J6).
-async fn mint_pair(
-    asm: &Assembly,
-    policy: &Policy,
-    peer: &IpAddr,
-    relay: &IpAddr,
-) -> Result<BootstrapVisas, ServiceError> {
-    let mut peer_copies = Vec::with_capacity(BootstrapVisas::VISAS_PER_LIST);
-    let mut relay_copies = Vec::with_capacity(BootstrapVisas::VISAS_PER_LIST);
-    for direction in [Direction::Forward, Direction::Reverse] {
-        let visa = asm
-            .visa_mgr
-            .mint_bootstrap_visa(asm, policy, peer, relay, direction)
-            .await?;
-        peer_copies.push(
-            asm.visa_mgr
-                .actualize_visa_for_target_node(visa.clone(), peer)
-                .await?,
-        );
-        relay_copies.push(
-            asm.visa_mgr
-                .actualize_visa_for_target_node(visa, relay)
-                .await?,
-        );
-    }
-    Ok(BootstrapVisas {
-        peer: peer_copies,
-        relay: relay_copies,
-    })
+    Ok((peer, observed))
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ pub async fn launch(db: Arc<dyn DbConnection>, vslock: LockDescriptor) {
     let mut delay = config::VALKEY_LOCK_REFRESH_SECS;
     loop {
         tokio::time::sleep(delay).await;
-        match db.acquire_or_renew_lock(&vslock).await {
+        match db.renew_lock(&vslock).await {
             Ok(true) => {
                 last_renewed = Instant::now();
                 delay = config::VALKEY_LOCK_REFRESH_SECS;

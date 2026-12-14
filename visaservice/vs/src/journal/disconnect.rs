@@ -333,7 +333,10 @@ pub(super) async fn run(
 /// ## Errors
 /// A store error waiting cannot clear, such as a docking record that does not
 /// decode ([super::recoverable]).
-async fn docked_adapters(asm: &Assembly, addr: &IpAddr) -> Result<Option<Vec<IpAddr>>, StoreError> {
+pub(super) async fn docked_adapters(
+    asm: &Assembly,
+    addr: &IpAddr,
+) -> Result<Option<Vec<IpAddr>>, StoreError> {
     let is_node = asm
         .actor_mgr
         .actor_reader()
@@ -491,9 +494,7 @@ fn about(request: &Disconnect, plan: &Plan) -> About {
     About {
         kind: "disconnect",
         actors: vec![request.addr],
-        epoch: Some(crate::link_state::session_generation(
-            request.session.as_deref(),
-        )),
+        epoch: Some(crate::link_state::session_epoch(request.session.as_deref())),
         cause: Some(format!("{:?}", request.reason)),
         invalidated: plan
             .visas
@@ -522,10 +523,7 @@ fn apply(
     for removed in &plan.removed {
         // A later actor at a recycled address must not inherit these.
         asm.ts_mgr.forget_actor_revisions(removed);
-        if asm.net_mgr.is_managed_address(removed)
-            && let Err(e) = asm.net_mgr.release_zpr_addr(*removed)
-        {
-            // Only means the address is not from our pool.
+        if let Err(e) = asm.net_mgr.release_assigned(*removed) {
             warn!(target: JOURNAL, "failed to release ZPR address {removed}: {e}");
         }
     }

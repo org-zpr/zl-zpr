@@ -50,7 +50,7 @@ pub struct LinkStateTable {
     /// Reporting node's ZPR address -> (peer CN -> reported state).
     snapshots: HashMap<IpAddr, HashMap<String, LinkState>>,
     /// Node's ZPR address -> the highest VS-API session generation a report from it
-    /// has carried (see [session_generation]). A report from a lower generation is from
+    /// has carried (see [session_epoch]). A report from a lower generation is from
     /// a session the node has since replaced, and is dropped.
     latest_session: HashMap<IpAddr, u64>,
     /// Unordered node pairs whose link the owner reported `failed` (R13a), each stored
@@ -82,14 +82,12 @@ pub(crate) fn pair_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-/// The generation of a VS-API session id: the decimal number before the first `-`
-/// (`stamp_new_session` in vsapi_worker mints `"<generation>-<uuid>"` from a counter
-/// that only goes up). An id without one, or no session, counts as generation 0.
-pub fn session_generation(session: Option<&str>) -> u64 {
-    session
-        .and_then(|s| s.split_once('-'))
-        .and_then(|(generation, _)| generation.parse().ok())
-        .unwrap_or(0)
+/// The epoch of a VS-API session (`zpr.session`): the log position of the
+/// control operation that started it (docs/VS_CONTROL_JOURNAL.md, "Epochs are
+/// log positions"), so a later session has a larger epoch, across restarts too.
+/// Anything else, or no session, counts as 0.
+pub fn session_epoch(session: Option<&str>) -> u64 {
+    session.and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 impl LinkStateTable {
@@ -250,7 +248,7 @@ impl LinkStateTable {
     /// a session the node has replaced (lower generation) is refused, whichever handle
     /// happened to be minted last.
     pub fn accept_session(&mut self, node: IpAddr, session: Option<&str>) -> bool {
-        let generation = session_generation(session);
+        let generation = session_epoch(session);
         let latest = self.latest_session.entry(node).or_insert(0);
         if generation < *latest {
             return false;
@@ -591,11 +589,13 @@ mod tests {
     }
 
     #[test]
-    fn session_generation_parses_the_prefix() {
-        assert_eq!(session_generation(Some("42-6f1c")), 42);
-        assert_eq!(session_generation(Some("6f1c-no-number")), 0);
-        assert_eq!(session_generation(Some("plain")), 0);
-        assert_eq!(session_generation(None), 0);
+    fn session_epoch_is_the_position() {
+        assert_eq!(session_epoch(Some("57")), 57);
+        // Nothing stamps a session off the journal any more.
+        assert_eq!(session_epoch(Some("42-6f1c")), 0);
+        assert_eq!(session_epoch(Some("6f1c-no-number")), 0);
+        assert_eq!(session_epoch(Some("plain")), 0);
+        assert_eq!(session_epoch(None), 0);
     }
 
     #[test]

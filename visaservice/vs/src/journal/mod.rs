@@ -13,17 +13,21 @@
 //!    superseded (it names a session that has ended); then it has no effect.
 //! 2. **Commit.** The plan's keys, the new log position, the operation's
 //!    outcome record (keyed by its identity) and its summary are written in
-//!    one MULTI/EXEC ([Journal::commit]). A commit that fails or whose reply
-//!    is lost is resolved by reading the outcome record back: present means it
-//!    landed, absent means it is committed again. While the store does not
-//!    answer, the applier waits. A store that answers with an error the
-//!    applier cannot wait out (a command failing inside the transaction, which
-//!    may leave the rest of it applied) stops the applier ([recoverable]).
+//!    one MULTI/EXEC ([Journal::commit]), on the applier's own connection and
+//!    only if the log position and the instance lock still hold what the
+//!    applier expects (WATCH). A commit that fails, whose reply is lost or
+//!    that a watched key's change aborted is resolved by reading the outcome
+//!    record back: present means it landed, absent means it is committed
+//!    again, unless the lock is no longer ours or another writer moved the
+//!    position, which stops the applier. While the store does not answer, the
+//!    applier waits. A store that answers with an error the applier cannot
+//!    wait out (a command failing inside the transaction, which may leave the
+//!    rest of it applied) stops the applier ([recoverable]).
 //! 3. **Apply.** Only once the commit has landed, memory is updated,
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect]).
+//! it ([disconnect], [join], [open]).
 //!
 //! # The interim rule
 //!
@@ -40,8 +44,12 @@
 //! its outcome record in the store, or the applier does when it takes the
 //! retry from the queue, and nothing is applied twice.
 
+pub(crate) mod bootstrap;
 pub(crate) mod disconnect;
+pub(crate) mod join;
 pub mod mark;
+pub(crate) mod open;
+pub(crate) mod register_vss;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -55,12 +63,16 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
 use crate::assembly::Assembly;
-use crate::db::{DbConnection, DbOp, JournalRepo};
+use crate::db::{DbConnection, DbOp, Fenced, JournalRepo, LockDescriptor};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use mark::InvalidationMark;
 
+pub use bootstrap::{Bootstrap, bootstrap};
 pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
+pub use join::{Join, join};
+pub use open::{Open, open};
+pub use register_vss::{RegisterVss, register_vss};
 
 /// How many operations may wait in the queue. A caller that finds it full
 /// waits to enqueue. At the applier's measured rate this is about a second of
@@ -116,6 +128,15 @@ impl std::fmt::Display for Requester {
 pub enum OpKind {
     /// End an actor's session and remove it ([disconnect]).
     Disconnect(Disconnect),
+    /// Start a node's session: its `authenticate` ([join]).
+    Join(Join),
+    /// Resume a node's session with a new one: its `open` ([open]).
+    Open(Open),
+    /// A relay's request for a joining peer's bootstrap visas, which ends
+    /// the peer's previous join ([bootstrap]).
+    Bootstrap(Bootstrap),
+    /// A node registering its VSS: its `registerVss` ([register_vss]).
+    RegisterVss(RegisterVss),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -194,6 +215,11 @@ pub struct Journal {
     pub mark: Arc<InvalidationMark>,
     db: Arc<dyn DbConnection>,
     repo: JournalRepo,
+    /// The instance lock this process holds: every commit is fenced on its
+    /// value, which is this process's alone ([LockDescriptor]), so a later
+    /// process that takes the lock over stops this one's commits
+    /// ([Journal::commit]).
+    instance: LockDescriptor,
     tx: mpsc::Sender<Queued>,
     /// The queue's receiving end, until the applier takes it ([Self::start]).
     rx: Mutex<Option<mpsc::Receiver<Queued>>>,
@@ -219,13 +245,17 @@ pub struct Journal {
 impl Journal {
     /// The journal over `db`, starting from what the store holds: the last
     /// position and the kept summaries. `mark` is the in-progress mark, which
-    /// the revocation ledger's passes set too.
+    /// the revocation ledger's passes set too. `instance` is the instance lock
+    /// this process holds: a commit lands only while it does. Load after the
+    /// lock is taken, so what is loaded follows every earlier process's last
+    /// commit.
     ///
     /// ## Errors
     /// A store error, or a journal key that does not decode.
     pub async fn load(
         db: Arc<dyn DbConnection>,
         mark: Arc<InvalidationMark>,
+        instance: LockDescriptor,
     ) -> Result<Self, StoreError> {
         let repo = JournalRepo::new(db.clone());
         let (position, summaries) = repo.load().await?;
@@ -234,6 +264,7 @@ impl Journal {
             mark,
             db,
             repo,
+            instance,
             tx,
             rx: Mutex::new(Some(rx)),
             applier: Mutex::new(None),
@@ -397,18 +428,26 @@ impl Journal {
     /// position, its outcome record and its summary, in one transaction. Only
     /// the applier calls this, between an operation's plan and its apply.
     ///
-    /// It returns only once the commit has landed. A commit that fails, or
-    /// whose reply is lost, is resolved by reading the outcome record back:
-    /// present means it landed, absent means the same ops are committed again
-    /// (memory has not changed, as nothing else applies meanwhile). While the
-    /// store does not answer it keeps trying, with a growing pause, and every
-    /// operation behind it waits.
+    /// The commit is conditional on the state the applier expects
+    /// ([Self::fence]): the log position it last committed, the instance lock
+    /// holding this process's value. So an attempt still in flight on a
+    /// connection the applier gave up on can never land once a later one has,
+    /// nor any attempt once another process holds the lock.
+    ///
+    /// It returns only once the commit has landed. An attempt that fails, is
+    /// aborted, or whose reply is lost is resolved by reading the store back
+    /// ([Self::resolve]): landed, or committed again (memory has not changed,
+    /// as nothing else applies meanwhile). While the store does not answer it
+    /// keeps trying, with a growing pause, and every operation behind it
+    /// waits.
     ///
     /// ## Errors
     /// A store error that waiting cannot clear ([recoverable]), from the
     /// commit or the read back. The commit may then have landed in part (a
     /// command failing inside MULTI/EXEC does not undo the others), so the
-    /// caller must not apply it, and the applier stops.
+    /// caller must not apply it, and the applier stops. So does a fence that
+    /// no longer holds: the lock is not ours, or another writer moved the
+    /// position.
     pub(crate) async fn commit(
         &self,
         op: &Operation,
@@ -420,37 +459,118 @@ impl Journal {
             position: self.position() + 1,
             outcome,
         };
-        let summary = summary_of(op, &committed, about);
-        // Our own types always serialize.
-        ops.extend(
-            crate::db::journal_commit_ops(&op.id, &committed, &summary)
-                .expect("journal records serialize"),
-        );
+        let fence = self.fence();
+        let planned = ops.len();
         let mut pause = Duration::from_millis(50);
         loop {
+            // Built for each attempt: a summary's time is the time of the
+            // attempt that lands.
+            let summary = summary_of(op, &committed, &about);
+            ops.truncate(planned);
+            // Our own types always serialize.
+            ops.extend(
+                crate::db::journal_commit_ops(&op.id, &committed, &summary)
+                    .expect("journal records serialize"),
+            );
             match self
                 .db
-                .atomic_pipeline(&ops)
+                .fenced_commit(&fence, &ops)
                 .await
                 .map_err(StoreError::from)
             {
-                Ok(()) => break,
+                Ok(Fenced::Landed) => {
+                    self.publish(summary);
+                    return Ok(committed);
+                }
+                // A watched key changed: the lock's renewal does that.
+                Ok(Fenced::Moved | Fenced::Aborted) => {}
                 Err(e) if recoverable(&e) => {
-                    warn!(target: JOURNAL, "commit of operation {} at position {} failed or its reply was lost: {e}; reading its outcome record", op.id, committed.position);
+                    warn!(target: JOURNAL, "commit of operation {} at position {} failed or its reply was lost: {e}; reading the store back", op.id, committed.position);
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(STORE_RETRY_MAX);
                 }
                 Err(e) => return Err(e),
             }
-            if self.read_outcome(&op.id).await?.as_ref() == Some(&committed) {
-                // The outcome record landed, but the reply that would have
-                // reported a command failing beside it is lost.
-                self.check_key_types(&ops).await?;
-                break;
+            if self.resolve(op, &committed, &ops, &fence).await? {
+                // Landed earlier: publish the summary that landed with it.
+                let summary = until_answered("the committed summary", || {
+                    self.repo.summary(committed.position)
+                })
+                .await?
+                .unwrap_or(summary);
+                self.publish(summary);
+                return Ok(committed);
             }
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(STORE_RETRY_MAX);
         }
-        self.publish(summary);
-        Ok(committed)
+    }
+
+    /// What a commit is conditional on: the log position the applier last
+    /// committed (no key before the first commit), and the instance lock
+    /// holding this process's value.
+    fn fence(&self) -> Vec<(String, Option<String>)> {
+        let position = self.position();
+        vec![
+            (
+                crate::db::JOURNAL_POSITION_KEY.to_string(),
+                (position > 0).then(|| position.to_string()),
+            ),
+            (
+                self.instance.key().to_string(),
+                Some(self.instance.value().to_string()),
+            ),
+        ]
+    }
+
+    /// Resolve an attempt to commit `ops` (operation `op`, as `committed`)
+    /// that did not report landing: true if it landed after all, false if it
+    /// did not and may be sent again. Waits while the store does not answer.
+    ///
+    /// The fenced keys are read before the outcome record. An attempt still
+    /// in flight can land only while the position is the expected one; if it
+    /// lands after these reads, the next attempt finds the position moved and
+    /// comes back here, and the outcome record is found then.
+    ///
+    /// ## Errors
+    /// [StoreError::Fenced] if the instance lock is not ours (another instance
+    /// may be writing) or the position moved with no outcome record of ours
+    /// (another writer committed): the applier must stop. A key of the wrong
+    /// kind after a landed commit ([Self::check_key_types]). A store error
+    /// waiting cannot clear.
+    async fn resolve(
+        &self,
+        op: &Operation,
+        committed: &Committed,
+        ops: &[DbOp],
+        fence: &[(String, Option<String>)],
+    ) -> Result<bool, StoreError> {
+        let mut held = Vec::with_capacity(fence.len());
+        for (key, _) in fence {
+            held.push(until_answered(key, || async { Ok(self.db.get(key).await?) }).await?);
+        }
+        let [(_, position), (_, lock)] = fence else {
+            unreachable!("a fence is the position and the lock")
+        };
+        // Checked before the outcome record: an applier that is no longer the
+        // instance's applies nothing, even a commit of its own that landed.
+        if held[1] != *lock {
+            return Err(StoreError::Fenced(format!(
+                "the instance lock is no longer held by this process (operation {}, position {})",
+                op.id, committed.position
+            )));
+        }
+        if self.read_outcome(&op.id).await?.as_ref() == Some(committed) {
+            // The outcome record landed, but the reply that would have
+            // reported a command failing beside it is lost.
+            self.check_key_types(ops).await?;
+            return Ok(true);
+        }
+        if held[0] != *position {
+            return Err(StoreError::Fenced(format!(
+                "the log position moved to {:?} under operation {}, which did not commit it",
+                held[0], op.id
+            )));
+        }
+        Ok(false)
     }
 
     /// Check, after a commit of `ops` whose reply was lost, that none of its
@@ -507,8 +627,8 @@ impl Journal {
 
 /// The summary of `op`, committed as `committed`: the fields `about` gives
 /// for its kind, plus its position, time, identity, requester and outcome.
-fn summary_of(op: &Operation, committed: &Committed, about: About) -> JournalEntry {
-    let addrs = |addrs: Vec<IpAddr>| addrs.iter().map(IpAddr::to_string).collect();
+fn summary_of(op: &Operation, committed: &Committed, about: &About) -> JournalEntry {
+    let addrs = |addrs: &[IpAddr]| addrs.iter().map(IpAddr::to_string).collect();
     let (outcome, reason) = match &committed.outcome {
         Outcome::Applied => ("applied", None),
         Outcome::Rejected(why) => ("rejected", Some(why.clone())),
@@ -522,30 +642,68 @@ fn summary_of(op: &Operation, committed: &Committed, about: About) -> JournalEnt
         kind: about.kind.to_string(),
         id: op.id.to_string(),
         requested_by: op.by.to_string(),
-        actors: addrs(about.actors),
+        actors: addrs(&about.actors),
         epoch: about.epoch,
-        cause: about.cause,
+        cause: about.cause.clone(),
         outcome: outcome.to_string(),
         reason,
-        invalidated: about.invalidated.map(|(actors, visas)| JournalInvalidated {
-            scope: "actors".to_string(),
-            actors: addrs(actors),
-            visas,
-        }),
+        invalidated: about
+            .invalidated
+            .as_ref()
+            .map(|(actors, visas)| JournalInvalidated {
+                scope: "actors".to_string(),
+                actors: addrs(actors),
+                visas: *visas,
+            }),
     }
 }
 
 /// Whether store error `e` may clear by itself, so the applier waits it out:
-/// the store cannot be reached, the connection dropped, or the store asked to
-/// be retried later (it is loading, say). Any other error -- a command the
-/// store refused, a record that does not decode -- answers the same way
-/// every time. This is the applier's one place that tells the two apart.
+/// the store cannot be reached, the connection dropped, the store asked to
+/// be retried later (it is loading, say), or it refused a whole transaction
+/// for a state of its own that can pass ([refused_whole]). Any other error --
+/// a command the store refused, a record that does not decode -- answers the
+/// same way every time. This is the applier's one place that tells the two
+/// apart.
 fn recoverable(e: &StoreError) -> bool {
     use redis::RetryMethod;
-    matches!(e, StoreError::Redis(e) if matches!(
+    matches!(e, StoreError::Redis(e) if refused_whole(e) || matches!(
         e.retry_method(),
         RetryMethod::Reconnect | RetryMethod::RetryImmediately | RetryMethod::WaitAndRetry
     ))
+}
+
+/// The store states that make it refuse a write without running any of it:
+/// out of memory, unable to persist, read-only (a replica).
+const REFUSALS: [&str; 3] = ["OOM", "MISCONF", "READONLY"];
+
+/// Whether `e` is the store refusing a write, or a whole transaction, for one
+/// of the [REFUSALS]. The store checks them before it runs any command of an
+/// EXEC, so nothing of the transaction applied, and they pass once memory is
+/// freed, the disk recovers or a primary is back. The store checks them when
+/// a command is queued, and again at EXEC, which then answers EXECABORT
+/// naming the refusal ("Transaction discarded because of: OOM ...").
+fn refused_whole(e: &redis::RedisError) -> bool {
+    if let Some(code) = e.code() {
+        if REFUSALS.contains(&code) {
+            return true;
+        }
+        if code == "EXECABORT"
+            && let Some(reason) = e
+                .detail()
+                .and_then(|detail| detail.strip_prefix("Transaction discarded because of: "))
+        {
+            return REFUSALS
+                .iter()
+                .any(|refusal| reason.split_whitespace().next() == Some(refusal));
+        }
+    }
+    e.clone().into_server_errors().is_some_and(|errors| {
+        !errors.is_empty()
+            && errors
+                .iter()
+                .all(|(_, error)| REFUSALS.contains(&error.code()))
+    })
 }
 
 /// Run the store read `read` until the store answers: while it fails with a
@@ -643,6 +801,10 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
 async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreError> {
     match &op.kind {
         OpKind::Disconnect(request) => disconnect::run(asm, op, request).await,
+        OpKind::Join(request) => join::run(asm, op, request).await,
+        OpKind::Open(request) => open::run(asm, op, request).await,
+        OpKind::Bootstrap(request) => bootstrap::run(asm, op, request).await,
+        OpKind::RegisterVss(request) => register_vss::run(asm, op, request).await,
     }
 }
 
@@ -657,6 +819,30 @@ mod tests {
     use crate::test_helpers::{create_sweep_visa, make_node_actor_defexp};
     use crate::visareq_worker::race_gate;
     use zpr::vsapi::v1::DisconnectReason;
+
+    /// The error a store reply of `raw` (RESP) is, as the applier sees it.
+    fn reply_error(raw: &[u8]) -> StoreError {
+        let value = redis::parse_redis_value(raw).unwrap();
+        StoreError::from(value.extract_error().unwrap_err())
+    }
+
+    /// ValKey refuses a transaction at EXEC, not at queueing, when it ran
+    /// out of memory (or can no longer persist, or became a replica) after
+    /// the commands were queued: EXEC answers EXECABORT naming the refusal.
+    /// That is waited out like the refusal itself. An EXECABORT for a
+    /// command the store refused to queue is not.
+    #[test]
+    fn test_an_exec_refused_for_a_store_state_is_waited_out() {
+        for code in REFUSALS {
+            let raw = format!(
+                "-EXECABORT Transaction discarded because of: {code} the store refuses writes\r\n"
+            );
+            assert!(recoverable(&reply_error(raw.as_bytes())), "{code}");
+        }
+        assert!(!recoverable(&reply_error(
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        )));
+    }
 
     /// What a visa service holds of a fixture node: whether its actor, its node
     /// record and its visa exist, and the journal's position.
@@ -821,6 +1007,85 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, Outcome::Applied);
         assert_eq!(held(&asm, node, id).await, AFTER);
+    }
+
+    /// A commit whose EXEC a watched key's change aborted (the instance
+    /// lock's renewal does it every renewal) is sent again, and lands once
+    /// (g388 test b).
+    #[tokio::test]
+    async fn test_a_commit_aborted_by_the_lock_renewal_is_sent_again() {
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::3586").await;
+        db.fire_watch(2);
+        let outcome = spawn_disconnect(&asm, node).await.unwrap().unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert_eq!(held(&asm, node, id).await, AFTER);
+    }
+
+    /// Once another instance holds the instance lock, a commit does not land
+    /// and is not applied: the applier stops (g388 test c).
+    #[tokio::test]
+    async fn test_a_commit_under_another_instances_lock_stops_the_applier() {
+        use crate::db::DbConnection;
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::3587").await;
+        db.del("lock:vsinstance").await.unwrap();
+        db.set("lock:vsinstance", "another-instance").await.unwrap();
+        let result = spawn_disconnect(&asm, node).await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(held(&asm, node, id).await, BEFORE);
+        assert_eq!(db.get("journal:position").await.unwrap(), None);
+        assert!(
+            spawn_disconnect(&asm, node).await.unwrap().is_err(),
+            "the applier has stopped"
+        );
+    }
+
+    /// A second process launched with the same identity takes the instance
+    /// lock over at startup: the first one's commits no longer pass the
+    /// fence, and it stops without applying. The takeover's write fires the
+    /// first one's WATCH, so its EXEC answers nil and goes to resolve, which
+    /// finds the lock is not its own (the lock value is per process).
+    #[tokio::test]
+    async fn test_a_second_process_with_the_same_identity_fences_the_first() {
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::358a").await;
+        let (_second, _event_rx) = new_assembly_on_db(db.clone()).await;
+        db.fire_watch(1);
+        let result = spawn_disconnect(&asm, node).await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(held(&asm, node, id).await, BEFORE);
+    }
+
+    /// A log position some other writer moved stops the applier: its memory
+    /// no longer follows the store.
+    #[tokio::test]
+    async fn test_a_position_moved_by_another_writer_stops_the_applier() {
+        use crate::db::DbConnection;
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::3588").await;
+        db.set("journal:position", "7").await.unwrap();
+        let result = spawn_disconnect(&asm, node).await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(held(&asm, node, id).await, BEFORE);
+    }
+
+    /// A summary carries the time of the attempt that landed, not of the
+    /// first attempt (J1 review).
+    #[tokio::test]
+    async fn test_a_summary_has_the_time_of_the_attempt_that_landed() {
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3589").await;
+        db.set_key_fault("journal:summaries", FaultMode::Reject);
+        let disconnect = spawn_disconnect(&asm, node);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let back = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        db.set_key_fault("journal:summaries", FaultMode::None);
+        tokio::time::timeout(Duration::from_secs(10), disconnect)
+            .await
+            .expect("the disconnect commits once the store is back")
+            .unwrap()
+            .unwrap();
+        let time = asm.journal.page(1, None).operations[0].time;
+        assert!(time >= back, "summary time {time} is before {back}");
     }
 
     /// A retry with the same identity gets the first attempt's outcome, both
@@ -1577,8 +1842,10 @@ mod tests {
         use redis::AsyncCommands;
         let valkey = start_valkey();
         let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
-        let mut conn = redis::aio::ConnectionManager::new(client).await.unwrap();
-        let db = crate::db::RedisDb::new(conn.clone());
+        let mut conn = redis::aio::ConnectionManager::new(client.clone())
+            .await
+            .unwrap();
+        let db = crate::db::RedisDb::new(client, conn.clone());
         let sadd = |key: &str| DbOp::SAdd {
             set_key: key.to_string(),
             member: "m".to_string(),
@@ -1629,9 +1896,10 @@ mod tests {
             ])
             .await
             .expect_err("a commit with no memory to write in fails");
-        println!(
-            "(b) error: {err:?}; recoverable: {}",
-            recoverable(&StoreError::from(err.clone()))
+        println!("(b) error: {err:?}");
+        assert!(
+            recoverable(&StoreError::from(err)),
+            "a store out of memory is waited out"
         );
         let types = db
             .key_types(&["oom-set".into(), "oom-hash".into(), "oom-bin".into()])
@@ -1639,54 +1907,282 @@ mod tests {
             .unwrap();
         println!("(b) key kinds after: {types:?}");
         assert_eq!(types, ["none", "none", "none"], "refused whole");
+
+        // (c) The same refusal of the applier's own commit, which goes out
+        // under a watch and reads EXEC's answer itself (`exec_fenced`).
+        let err = db
+            .fenced_commit(
+                &[("journal:position".to_string(), None)],
+                &[sadd("oom-fenced")],
+            )
+            .await
+            .expect_err("a fenced commit with no memory to write in fails");
+        println!("(c) error: {err:?}");
+        assert!(
+            recoverable(&StoreError::from(err)),
+            "a fenced commit refused for want of memory is waited out"
+        );
+        assert_eq!(
+            db.key_types(&["oom-fenced".into()]).await.unwrap(),
+            ["none"]
+        );
     }
 
-    /// The applier's throughput against a real ValKey (zl-zipline#356, plan
-    /// "Measurements"). 10,000 actors -- 100 nodes with 99 adapters each, one
-    /// visa per adapter -- and 3,000 disconnects queued at once: nine in ten
-    /// end an adapter's session (one actor and one visa revoked), one in ten
-    /// names an ended session and is superseded. The target is 850 operations
-    /// per second for 10,000 actors.
+    /// The commit fence of docs/VS_CONTROL_JOURNAL.md ("A commit is
+    /// conditional on the state it expects"), against a real ValKey:
+    /// (a) an EXEC still in flight on a connection the applier gave up on is
+    /// aborted once a later attempt has landed; (b) a renewal of the instance
+    /// lock between the read and the EXEC aborts it, and nothing applies;
+    /// (c) a lock held by another instance stops the commit before anything is
+    /// sent; (d) a connection that drops between the WATCH and the EXEC is not
+    /// reconnected under the EXEC, which never runs unwatched.
     ///
-    /// Run with `cargo test --release -p vs --bin vs -- --ignored
-    /// journal::tests::measure_applier_throughput --nocapture`.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "measurement: needs valkey-server, run in release"]
-    async fn measure_applier_throughput() {
+    /// Run with `cargo test -p vs --bin vs -- --ignored
+    /// journal::tests::valkey_commit_fence --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs valkey-server"]
+    async fn valkey_commit_fence() {
+        use crate::db::{Fenced, exec_fenced, watch_fence};
+        use redis::AsyncCommands;
+        let valkey = start_valkey();
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
+        let mut conn = redis::aio::ConnectionManager::new(client.clone())
+            .await
+            .unwrap();
+        let db = crate::db::RedisDb::new(client, conn.clone());
+        let _: () = conn.set("lock:vsinstance", "me").await.unwrap();
+        let fence = |position: Option<&str>| {
+            vec![
+                ("journal:position".to_string(), position.map(str::to_string)),
+                ("lock:vsinstance".to_string(), Some("me".to_string())),
+            ]
+        };
+        let write = |key: &str, position: &str| {
+            vec![
+                DbOp::SetBin {
+                    key: key.to_string(),
+                    value: b"v".to_vec(),
+                },
+                DbOp::SetBin {
+                    key: "journal:position".to_string(),
+                    value: position.as_bytes().to_vec(),
+                },
+            ]
+        };
+        let reader = conn.clone();
+        let exists = |key: &'static str| {
+            let mut reader = reader.clone();
+            async move { reader.exists::<_, bool>(key).await.unwrap() }
+        };
+
+        // (a) The old attempt has its watch set; the resend lands first.
+        let mut old = db.open_applier_conn().await.unwrap();
+        assert!(watch_fence(&mut old, &fence(None)).await.unwrap());
+        assert_eq!(
+            db.fenced_commit(&fence(None), &write("resent", "1"))
+                .await
+                .unwrap(),
+            Fenced::Landed
+        );
+        assert_eq!(
+            exec_fenced(&mut old, &write("late", "1")).await.unwrap(),
+            Fenced::Aborted,
+            "the late EXEC is aborted"
+        );
+        assert!(exists("resent").await && !exists("late").await);
+
+        // (b) The lock is renewed between the read and the EXEC.
+        let mut renewed = db.open_applier_conn().await.unwrap();
+        assert!(watch_fence(&mut renewed, &fence(Some("1"))).await.unwrap());
+        let _: () = conn.pexpire("lock:vsinstance", 90_000).await.unwrap();
+        assert_eq!(
+            exec_fenced(&mut renewed, &write("renewed", "2"))
+                .await
+                .unwrap(),
+            Fenced::Aborted
+        );
+        assert!(!exists("renewed").await);
+
+        // (c) Another instance holds the lock.
+        let _: () = conn.set("lock:vsinstance", "another").await.unwrap();
+        assert_eq!(
+            db.fenced_commit(&fence(Some("1")), &write("foreign", "2"))
+                .await
+                .unwrap(),
+            Fenced::Moved
+        );
+        assert!(!exists("foreign").await);
+        let _: () = conn.set("lock:vsinstance", "me").await.unwrap();
+
+        // (d) The connection drops between the WATCH and the EXEC.
+        let mut dropped = db.open_applier_conn().await.unwrap();
+        let id: i64 = redis::cmd("CLIENT")
+            .arg("ID")
+            .query_async(&mut dropped)
+            .await
+            .unwrap();
+        assert!(watch_fence(&mut dropped, &fence(Some("1"))).await.unwrap());
+        let _: () = redis::cmd("CLIENT")
+            .arg("KILL")
+            .arg("ID")
+            .arg(id)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let sent = exec_fenced(&mut dropped, &write("unwatched", "2")).await;
+        println!("(d) EXEC on the dropped connection: {sent:?}");
+        assert!(sent.is_err(), "not reconnected under the EXEC");
+        assert!(!exists("unwatched").await);
+        // The next commit opens a connection of its own, and lands.
+        assert_eq!(
+            db.fenced_commit(&fence(Some("1")), &write("next", "2"))
+                .await
+                .unwrap(),
+            Fenced::Landed
+        );
+
+        // (e) A fenced key of the wrong kind is not taken for an absent one.
+        let _: () = conn.del("journal:position").await.unwrap();
+        let _: () = conn.hset("journal:position", "f", "v").await.unwrap();
+        let wrong = db.fenced_commit(&fence(None), &write("wrong", "3")).await;
+        println!("(e) a hash at the position key: {wrong:?}");
+        assert!(wrong.is_err(), "a wrong-kind fence key fails the commit");
+        assert!(!exists("wrong").await);
+    }
+
+    /// The instance lock's scripts against a real ValKey: the value is per
+    /// process; a startup acquire takes over a lock of the same identity and
+    /// refuses another identity's; renewal and release act only on the full
+    /// value, and renewal never takes a lock over; and a takeover between a
+    /// commit's read and its EXEC aborts the EXEC.
+    ///
+    /// Run with `cargo test -p vs --bin vs -- --ignored
+    /// journal::tests::valkey_instance_lock --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs valkey-server"]
+    async fn valkey_instance_lock() {
+        use crate::db::{Fenced, LockAcquired, LockType, exec_fenced, watch_fence};
+        use redis::AsyncCommands;
+        let valkey = start_valkey();
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
+        let mut conn = redis::aio::ConnectionManager::new(client.clone())
+            .await
+            .unwrap();
+        let db = crate::db::RedisDb::new(client, conn.clone());
+        let lock = |ident: &str| {
+            LockDescriptor::new(
+                LockType::VsInstance,
+                ident.to_string(),
+                Duration::from_secs(60),
+            )
+        };
+        let held = |conn: &mut redis::aio::ConnectionManager| {
+            let mut conn = conn.clone();
+            async move {
+                conn.get::<_, Option<String>>("lock:vsinstance")
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // An absent lock is taken, with this process's value.
+        let earlier = lock("vs-a");
+        assert_eq!(
+            db.acquire_lock(&earlier).await.unwrap(),
+            LockAcquired::Taken
+        );
+        assert_eq!(held(&mut conn).await.as_deref(), Some(earlier.value()));
+        assert!(db.renew_lock(&earlier).await.unwrap());
+
+        // Another identity is refused.
+        assert_eq!(
+            db.acquire_lock(&lock("vs-b")).await.unwrap(),
+            LockAcquired::Refused
+        );
+
+        // A same-identity start takes over, and fires a commit's WATCH.
+        let fence = |lock: &LockDescriptor| {
+            vec![
+                ("journal:position".to_string(), None),
+                (
+                    "lock:vsinstance".to_string(),
+                    Some(lock.value().to_string()),
+                ),
+            ]
+        };
+        let write = vec![DbOp::SetBin {
+            key: "taken-over".to_string(),
+            value: b"v".to_vec(),
+        }];
+        let mut old = db.open_applier_conn().await.unwrap();
+        assert!(watch_fence(&mut old, &fence(&earlier)).await.unwrap());
+        let later = lock("vs-a");
+        assert_eq!(
+            db.acquire_lock(&later).await.unwrap(),
+            LockAcquired::TakenOver
+        );
+        assert_eq!(
+            exec_fenced(&mut old, &write).await.unwrap(),
+            Fenced::Aborted,
+            "the takeover aborts the earlier process's EXEC"
+        );
+        assert!(!conn.exists::<_, bool>("taken-over").await.unwrap());
+        assert_eq!(
+            db.fenced_commit(&fence(&earlier), &write).await.unwrap(),
+            Fenced::Moved,
+            "and its next commit is not sent"
+        );
+
+        // The earlier process can neither renew nor release the new lock.
+        assert!(!db.renew_lock(&earlier).await.unwrap());
+        assert!(!db.release_lock(&earlier).await.unwrap());
+        assert_eq!(held(&mut conn).await.as_deref(), Some(later.value()));
+
+        // A renewal never takes a lock: not an absent one either.
+        assert!(db.release_lock(&later).await.unwrap());
+        assert!(!db.renew_lock(&earlier).await.unwrap());
+        assert_eq!(held(&mut conn).await, None);
+    }
+
+    /// The network the measurements run on, against a real ValKey (`valkey`):
+    /// 10,000 actors -- 100 nodes with 99 adapters each, one visa per adapter
+    /// -- stored the way the old paths store them. Returns the assembly, the
+    /// nodes and the adapters.
+    async fn measurement_network(
+        valkey: &ValKey,
+    ) -> (Arc<Assembly>, Vec<libeval::actor::Actor>, Vec<IpAddr>) {
         use crate::assembly::tests::{make_policy, new_assembly_on};
         use crate::test_helpers::make_adapter_actor_defexp;
         use libeval::eval_result::{Direction, Hit};
         use libeval::route::Route;
-        use std::time::{Instant, SystemTime};
+        use std::time::SystemTime;
         use zpr::vsapi_types::PacketDesc;
         const NODES: u16 = 100;
         const ADAPTERS: u16 = 99;
-        const OPS: usize = 3_000;
-        const TARGET: f64 = 850.0;
 
-        let valkey = start_valkey();
         let client = redis::Client::open(format!("redis://127.0.0.1:{}/", valkey.port)).unwrap();
-        let conn = redis::aio::ConnectionManager::new(client).await.unwrap();
-        let db: Arc<dyn DbConnection> = Arc::new(crate::db::RedisDb::new(conn));
+        let conn = redis::aio::ConnectionManager::new(client.clone())
+            .await
+            .unwrap();
+        let db: Arc<dyn DbConnection> = Arc::new(crate::db::RedisDb::new(client, conn));
         let policy = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
         let (asm, event_rx) =
             new_assembly_on(db, None, Some(policy), std::path::PathBuf::from(".")).await;
         std::mem::forget(event_rx);
         let asm = Arc::new(asm);
 
+        let mut nodes = Vec::new();
         let mut adapters = Vec::new();
         for n in 0..NODES {
             let node = format!("fd5a:5052:{:x}::1", 0x7000 + n);
             let node_addr: IpAddr = node.parse().unwrap();
             let substrate = format!("[fd5a:5052:{:x}::2]:1234", 0x8000 + n);
+            let node_actor = make_node_actor_defexp(&node, &format!("node-{n}"), &substrate);
             asm.actor_mgr
-                .add_node(
-                    &make_node_actor_defexp(&node, &format!("node-{n}"), &substrate),
-                    false,
-                    &Default::default(),
-                )
+                .add_node(&node_actor, false, &Default::default())
                 .await
                 .unwrap();
+            nodes.push(node_actor);
             asm.topo_mgr.add_node(node_addr).unwrap();
             for a in 0..ADAPTERS {
                 let adapter = format!("fd5a:5052:{:x}::{:x}", 0x7000 + n, 0x100 + a);
@@ -1716,13 +2212,34 @@ mod tests {
                         0,
                         0,
                         SystemTime::now() + Duration::from_secs(3600),
-                        asm.journal.mark.read(),
+                        asm.journal.mark.read().start(),
                     )
                     .await
                     .unwrap();
                 adapters.push(adapter.parse::<IpAddr>().unwrap());
             }
         }
+        (asm, nodes, adapters)
+    }
+
+    /// The applier's throughput against a real ValKey (zl-zipline#356, plan
+    /// "Measurements"). 10,000 actors -- 100 nodes with 99 adapters each, one
+    /// visa per adapter -- and 3,000 disconnects queued at once: nine in ten
+    /// end an adapter's session (one actor and one visa revoked), one in ten
+    /// names an ended session and is superseded. The target is 850 operations
+    /// per second for 10,000 actors.
+    ///
+    /// Run with `cargo test --release -p vs --bin vs -- --ignored
+    /// journal::tests::measure_applier_throughput --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: needs valkey-server, run in release"]
+    async fn measure_applier_throughput() {
+        use std::time::Instant;
+        const OPS: usize = 3_000;
+        const TARGET: f64 = 850.0;
+
+        let valkey = start_valkey();
+        let (asm, _nodes, mut adapters) = measurement_network(&valkey).await;
 
         // Spread the disconnects over every node.
         adapters.sort_by_key(|addr| match addr {
@@ -1766,6 +2283,52 @@ mod tests {
         assert!(
             rate >= TARGET,
             "{rate:.0} ops/s is below the target {TARGET}"
+        );
+    }
+
+    /// A rejoin storm against a real ValKey (zl-zipline#357, plan
+    /// "Measurements"): every node of the 10,000-actor network
+    /// ([measurement_network]) joins again at once, queued together. Each
+    /// node rejoins with a fresh connect (`ctype=Reset`), the costliest kind:
+    /// its plan tears down its 99 docked adapters and their visas, and its
+    /// commit writes all of it. The applier runs one join at a time, so the
+    /// mean is each join's plan, commit and apply.
+    ///
+    /// Run with `cargo test --release -p vs --bin vs -- --ignored
+    /// journal::tests::measure_rejoin_storm --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: needs valkey-server, run in release"]
+    async fn measure_rejoin_storm() {
+        use std::time::Instant;
+        let valkey = start_valkey();
+        let (asm, nodes, _adapters) = measurement_network(&valkey).await;
+        let joins = nodes.len();
+        let addrs: Vec<IpAddr> = nodes
+            .iter()
+            .map(|node| *node.get_zpr_addr().unwrap())
+            .collect();
+        let started = Instant::now();
+        let tasks: Vec<_> = nodes
+            .into_iter()
+            .map(|node| {
+                let asm = asm.clone();
+                tokio::spawn(async move { join::tests::join_actor(&asm, &node, false).await })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap().unwrap().expect("the rejoin applies");
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "rejoin storm: {joins} fresh joins of nodes with 99 adapters each in {elapsed:?}: {:?} per join",
+            elapsed / joins as u32
+        );
+        assert_eq!(asm.journal.position(), joins as u64);
+        assert!(
+            addrs
+                .iter()
+                .all(|node| asm.actor_mgr.adapters_docked_at(node).is_empty()),
+            "every rejoin tore its adapters down"
         );
     }
 }

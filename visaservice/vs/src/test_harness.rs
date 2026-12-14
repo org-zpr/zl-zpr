@@ -753,6 +753,65 @@ impl Harness {
         node: &TestNode,
         reconnect: bool,
     ) -> Result<NodeConn, ApiResponseError> {
+        let (vs, tasks, sent) = self.send_authenticate(node, reconnect).await?;
+        let reply = sent.promise.await.expect("authenticate RPC");
+        let handle = match reply.get().unwrap().get_res().unwrap().which().unwrap() {
+            vsapi::result::Which::Ok(handle) => handle.unwrap(),
+            vsapi::result::Which::Error(e) => return Err(api_error(e.unwrap())),
+        };
+        Ok(NodeConn {
+            addr: node.addr,
+            asm: self.asm.clone(),
+            vs,
+            handle,
+            vss: StubVss::default(),
+            tasks,
+        })
+    }
+
+    /// As [Harness::authenticate], but the node goes away -- its connection
+    /// drops, cancelling the call on the service's side -- after the service has
+    /// run `yields` turns of it. Returns once the service has had time to finish
+    /// whatever the dropped call left running.
+    pub(crate) async fn authenticate_then_drop(&self, node: &TestNode, yields: usize) {
+        let Ok((_vs, tasks, sent)) = self.send_authenticate(node, false).await else {
+            panic!("{} is refused before it authenticates", node.cn);
+        };
+        let mut reply = std::pin::pin!(sent.promise);
+        for _ in 0..yields {
+            let done = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(reply.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            if done {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        for task in tasks {
+            task.abort();
+        }
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// `connect`, `challenge` and the `authenticate` request of `node`, as in
+    /// [Harness::authenticate], with the authenticate request sent but its reply
+    /// not awaited. Returns the connection, its tasks and the request in flight,
+    /// or the error `connect` answered.
+    async fn send_authenticate(
+        &self,
+        node: &TestNode,
+        reconnect: bool,
+    ) -> Result<
+        (
+            vsapi::visa_service::Client,
+            Vec<JoinHandle<()>>,
+            capnp::capability::RemotePromise<vsapi::v_s_gate::authenticate_results::Owned>,
+        ),
+        ApiResponseError,
+    > {
         let (vs, tasks) = self.vsapi_connection(node.addr);
         let mut req = vs.connect_request();
         {
@@ -793,19 +852,7 @@ impl Harness {
             cresp.set_timestamp(timestamp);
             cresp.set_bytes(&node.sign(timestamp, &challenge));
         }
-        let reply = req.send().promise.await.expect("authenticate RPC");
-        let handle = match reply.get().unwrap().get_res().unwrap().which().unwrap() {
-            vsapi::result::Which::Ok(handle) => handle.unwrap(),
-            vsapi::result::Which::Error(e) => return Err(api_error(e.unwrap())),
-        };
-        Ok(NodeConn {
-            addr: node.addr,
-            asm: self.asm.clone(),
-            vs,
-            handle,
-            vss: StubVss::default(),
-            tasks,
-        })
+        Ok((vs, tasks, req.send()))
     }
 
     /// Resume `node`'s session with `open` (no authentication), as a Zode does

@@ -44,11 +44,51 @@ pub enum VsEvent {
 #[derive(Clone)]
 pub struct EventMgr {
     event_queue: mpsc::Sender<VsEvent>,
+    /// The policy generation whose re-authentication the policy passes have
+    /// asked for, and the nodes asked so far, in flight or accepted
+    /// ([EventMgr::reserve_reauth_asks]). Memory only: after a restart every
+    /// node is asked again, as before.
+    /// Shared by the clones of this manager.
+    reauth_asked: Arc<std::sync::Mutex<(u64, HashSet<IpAddr>)>>,
 }
 
 impl EventMgr {
     pub fn new(event_queue: mpsc::Sender<VsEvent>) -> Self {
-        EventMgr { event_queue }
+        EventMgr {
+            event_queue,
+            reauth_asked: Default::default(),
+        }
+    }
+
+    /// Of `nodes`, those no pass has asked to re-authenticate under policy
+    /// generation `vinst`, now reserved as asked. A policy pass that leaves
+    /// nodes it could not disconnect is retried, and the retry asks only
+    /// these: a node needs the ask once. An ask that fails is released
+    /// ([EventMgr::release_reauth_ask]), so a retry asks that node again. A
+    /// newer generation forgets the older one's asks.
+    fn reserve_reauth_asks(&self, vinst: u64, nodes: &[IpAddr]) -> HashSet<IpAddr> {
+        let mut asked = self.reauth_asked.lock().expect("reauth_asked poisoned");
+        if asked.0 < vinst {
+            *asked = (vinst, HashSet::new());
+        }
+        if asked.0 != vinst {
+            // An older generation's pass: its asks are moot.
+            return HashSet::new();
+        }
+        nodes
+            .iter()
+            .copied()
+            .filter(|naddr| asked.1.insert(*naddr))
+            .collect()
+    }
+
+    /// Release the reservation of node `naddr`'s ask under policy generation
+    /// `vinst`: the ask failed, and a retry of the pass asks again.
+    fn release_reauth_ask(&self, vinst: u64, naddr: &IpAddr) {
+        let mut asked = self.reauth_asked.lock().expect("reauth_asked poisoned");
+        if asked.0 == vinst {
+            asked.1.remove(naddr);
+        }
     }
 
     /// Non-blocking enqueue; false when the queue is full. Test-only: lets a
@@ -191,18 +231,21 @@ async fn satisfy_obligations(asm: &Arc<Assembly>, pending: &[(u64, Obligation)])
     let policy_step = pending
         .iter()
         .any(|(_, ob)| ob.kind == ObligationKind::Policy && landed(ob));
+    let mut nodes_left = false;
     if policy_step {
         match policy_pass(asm).await {
-            Ok(true) => {}
+            Ok(PolicyPass::Applied) => {}
+            // The visas are still swept, but the policy step runs again.
+            Ok(PolicyPass::NodesLeft) => nodes_left = true,
             // A newer install committed during the refresh; its pass applies.
-            Ok(false) => return PassOutcome::Pending,
+            Ok(PolicyPass::Deferred) => return PassOutcome::Pending,
             Err(e) => {
                 error!(target: EVENT, "policy pass failed: {e}");
                 return PassOutcome::Pending;
             }
         }
     }
-    let unfinished = if policy_step {
+    let unfinished = if policy_step && !nodes_left {
         PassOutcome::SweepPending
     } else {
         PassOutcome::Pending
@@ -231,7 +274,9 @@ async fn satisfy_obligations(asm: &Arc<Assembly>, pending: &[(u64, Obligation)])
         return unfinished;
     }
 
-    if revoke_visas_of_vanished_actors(asm, pending).await {
+    // Nodes left by the policy step do not hold up the cleanup; they keep the
+    // policy obligation pending.
+    if revoke_visas_of_vanished_actors(asm, pending).await && !nodes_left {
         PassOutcome::Satisfied
     } else {
         unfinished
@@ -330,7 +375,8 @@ pub(crate) async fn send_topology_to(asm: &Assembly, psnap: &PolicySnapshot, nod
 
 /// Push a policy pass's results to each of `node_addrs` over its VSS: the node's
 /// topology under `psnap`, then the current auth-services list (OIDC providers are
-/// declared in policy, so it can change with it), then -- if `request_reauth` -- the
+/// declared in policy, so it can change with it), then -- if `request_reauth`, and no
+/// earlier pass under this policy asked the node ([EventMgr::reserve_reauth_asks]) -- the
 /// request to re-authenticate the node and its docked adapters (zipline#123).
 ///
 /// One detached task per node (g101): a node whose VSS is slow or unreachable, where
@@ -352,6 +398,12 @@ async fn push_policy_to_nodes(
     if node_addrs.is_empty() {
         return;
     }
+    let vinst = psnap.vinst();
+    let reauth_asks = if request_reauth {
+        asm.event_mgr.reserve_reauth_asks(vinst, node_addrs)
+    } else {
+        HashSet::new()
+    };
     let services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
         Ok(services) => Some(services),
         Err(e) => {
@@ -361,7 +413,11 @@ async fn push_policy_to_nodes(
     };
     for &naddr in node_addrs {
         // A node without a worker gets all of this when its worker starts.
+        let request_reauth = reauth_asks.contains(&naddr);
         let Some(vss) = asm.vss_mgr.get_handle(&naddr) else {
+            if request_reauth {
+                asm.event_mgr.release_reauth_ask(vinst, &naddr);
+            }
             continue;
         };
         let psnap = psnap.clone();
@@ -377,16 +433,32 @@ async fn push_policy_to_nodes(
                 }
             }
             if request_reauth {
+                // The ask stays reserved only if it reached every actor of the
+                // node: one that missed any is asked again by a retried pass.
                 let mut addrs = vec![naddr];
+                let mut whole = true;
                 match asm.actor_mgr.get_adapters_connected_to_node(&naddr).await {
                     Ok(adapters) => addrs.extend(adapters),
                     Err(e) => {
                         error!(target: EVENT, "failed to list adapters of node {naddr}: {e}");
+                        whole = false;
                     }
                 }
-                debug!(target: EVENT, "requesting re-authentication of {} actor(s) via node {naddr}", addrs.len());
-                if let Err(e) = vss.request_auths(addrs).await {
-                    error!(target: EVENT, "failed to request_auths on node {naddr}: {e}");
+                let asked = addrs.len();
+                debug!(target: EVENT, "requesting re-authentication of {asked} actor(s) via node {naddr}");
+                match vss.request_auths(addrs).await {
+                    Ok(accepted) if accepted == asked => {}
+                    Ok(accepted) => {
+                        warn!(target: EVENT, "node {naddr} accepted re-authentication of {accepted} of {asked} actor(s)");
+                        whole = false;
+                    }
+                    Err(e) => {
+                        error!(target: EVENT, "failed to request_auths on node {naddr}: {e}");
+                        whole = false;
+                    }
+                }
+                if !whole {
+                    asm.event_mgr.release_reauth_ask(vinst, &naddr);
                 }
             }
         });
@@ -395,10 +467,8 @@ async fn push_policy_to_nodes(
 
 /// The policy step of a reconciler pass ([satisfy_obligations]): bring nodes,
 /// links, transit and the re-authentication obligation in line with the current
-/// policy. Returns `Ok(false)` when a newer policy was installed during the
-/// attribute refresh (nothing applied; that install's own obligation drives the
-/// next pass). The visa sweep is not part of it: the caller runs it next.
-async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
+/// policy. The visa sweep is not part of it: the caller runs it next.
+async fn policy_pass(asm: &Arc<Assembly>) -> Result<PolicyPass, ServiceError> {
     /*
     When we get here we have already updated policy.
 
@@ -485,9 +555,10 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
         valid_node_addrs,
         stopped_workers,
         reconciled,
+        set_apart,
     } = policy_pass_guarded(asm, snapshot_vinst, &unrefreshed).await?
     else {
-        return Ok(false);
+        return Ok(PolicyPass::Deferred);
     };
     // The VSS workers of the nodes cut off under the guard are
     // stopped now that it is released, before any reconciliation error is returned:
@@ -530,12 +601,31 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
     }
     push_policy_to_nodes(asm, &psnap, &valid_node_addrs, recorded.is_ok()).await;
     recorded?;
+    // The rest of the pass is done; the nodes whose disconnect was rejected
+    // are judged again by the next one.
+    if !set_apart.is_empty() {
+        error!(target: EVENT, "policy pass vinst={snapshot_vinst}: the disconnect of nodes {:?}, which the policy no longer approves, was rejected; a later pass judges them again", set_apart.iter().map(|(addr, _)| addr).collect::<Vec<_>>());
+        return Ok(PolicyPass::NodesLeft);
+    }
 
     // The visa sweep the caller runs next re-checks every live visa against this
     // policy, including one requested between the install and this pass: it was
     // judged on the services its endpoints stored under the previous policy, which
     // this pass may since have recalculated (zl-zipline#273).
-    Ok(true)
+    Ok(PolicyPass::Applied)
+}
+
+/// How a [policy_pass] ended, short of an error.
+#[derive(Debug, PartialEq, Eq)]
+enum PolicyPass {
+    /// A newer policy was installed during the attribute refresh: nothing
+    /// applied; that install's own obligation drives the next pass.
+    Deferred,
+    /// Applied in full.
+    Applied,
+    /// Applied, except to nodes the policy no longer approves whose
+    /// disconnect was rejected: the policy step must run again.
+    NodesLeft,
 }
 
 /// What the guarded part of a policy pass ([policy_pass_locked]) did.
@@ -557,6 +647,10 @@ enum LockedPass {
         stopped_workers: Vec<(Option<crate::vss_mgr::VssHandle>, IpAddr)>,
         /// Link reconciliation result, returned after the workers are stopped.
         reconciled: Result<(), ServiceError>,
+        /// Nodes the policy no longer approves whose disconnect the applier
+        /// rejected, with the session judged: neither judged valid nor
+        /// disconnected again by this pass. A later pass judges them again.
+        set_apart: Vec<(IpAddr, Option<String>)>,
     },
 }
 
@@ -565,16 +659,20 @@ enum LockedPass {
 /// with the guard released -- the control journal's applier takes it itself
 /// (`docs/VS_CONTROL_JOURNAL.md`) -- and the nodes are judged again under a new
 /// guard, so the links are reconciled on a node set the policy wholly approves.
-/// Each round removes nodes, and a node the policy no longer approves cannot
-/// rejoin under it, so the loop ends.
+/// Each round removes nodes or sets apart a node whose disconnect was
+/// rejected, and a node the policy no longer approves cannot rejoin under it,
+/// so the loop ends. A rejected disconnect does not stop the pass: the node is
+/// set apart ([LockedPass::Applied::set_apart]) and the rest of the pass goes
+/// on.
 async fn policy_pass_guarded(
     asm: &Arc<Assembly>,
     refreshed_vinst: u64,
     unrefreshed: &HashSet<IpAddr>,
 ) -> Result<LockedPass, ServiceError> {
+    let mut set_apart = HashSet::new();
     loop {
         let ops = asm.topo_mgr.ops().await;
-        let locked = policy_pass_locked(asm, &ops, refreshed_vinst, unrefreshed).await;
+        let locked = policy_pass_locked(asm, &ops, refreshed_vinst, unrefreshed, &set_apart).await;
         drop(ops);
         let disconnects = match locked? {
             LockedPass::Invalid(disconnects) => disconnects,
@@ -582,6 +680,7 @@ async fn policy_pass_guarded(
         };
         for request in disconnects {
             let naddr = request.addr;
+            let session = request.session.clone();
             info!(target: EVENT, "connected node {naddr} is no longer approved by policy, disconnecting");
             let outcome = crate::journal::disconnect_session(
                 asm,
@@ -596,12 +695,11 @@ async fn policy_pass_guarded(
             })?;
             // A superseded disconnect found the node gone or in a new session; the
             // next round judges what is there now. A rejected one would be judged
-            // invalid and rejected again, so the pass fails and is retried later.
+            // invalid and rejected again, so the node is set apart for the rest of
+            // the pass, which fails once done and is retried later.
             if let crate::journal::Outcome::Rejected(why) = outcome {
                 error!(target: EVENT, "disconnect of {naddr} rejected: {why}");
-                return Err(ServiceError::Internal(format!(
-                    "disconnect of {naddr} rejected: {why}"
-                )));
+                set_apart.insert((naddr, session));
             }
         }
     }
@@ -614,6 +712,10 @@ async fn policy_pass_guarded(
 /// return them ([LockedPass::Invalid]) for the caller to disconnect with the guard
 /// released. Otherwise reconcile links, revoke visas over links taken down and set
 /// apart the nodes those links cut off from the visa service ([nodes_cut_off]).
+///
+/// `set_apart` are nodes whose disconnect the applier rejected earlier in the
+/// pass, with the session judged: while in that session they are left out,
+/// neither judged valid nor returned again.
 ///
 /// `unrefreshed` are the actors whose attribute refresh failed: their claims are
 /// indeterminate, so their services are not recalculated (a policy condition a
@@ -631,6 +733,7 @@ async fn policy_pass_locked(
     ops: &TopoOps<'_>,
     refreshed_vinst: u64,
     unrefreshed: &HashSet<IpAddr>,
+    set_apart: &HashSet<(IpAddr, Option<String>)>,
 ) -> Result<LockedPass, ServiceError> {
     let psnap = asm.policy_mgr.get_current_snapshot();
     if psnap.vinst() != refreshed_vinst {
@@ -641,7 +744,11 @@ async fn policy_pass_locked(
 
     // The new policy may invalidate some existing nodes. Read the live-node set
     // under the guard, so the pass cannot re-add a node that has disconnected.
-    let connected_node_addrs = asm.actor_mgr.list_node_addrs().await?;
+    // A node set apart (its disconnect was rejected) is not judged again in
+    // the session it was judged in; a new session of it is.
+    let mut connected_node_addrs = asm.actor_mgr.list_node_addrs().await?;
+    connected_node_addrs
+        .retain(|naddr| !set_apart.contains(&(*naddr, session_of_node(asm, naddr))));
 
     // Recalculate each node's services under the new policy before judging it
     // (zl-zipline#273): a node still offering a service the policy deleted would
@@ -670,14 +777,7 @@ async fn policy_pass_locked(
         let disconnects = invalid_node_addrs
             .into_iter()
             .map(|naddr| {
-                let session = asm
-                    .actor_mgr
-                    .actor_reader()
-                    .get_actor_by_zpr_addr(&naddr)
-                    .ok()
-                    .and_then(|actor| {
-                        crate::connection_control::actor_session(&actor).map(str::to_string)
-                    });
+                let session = session_of_node(asm, &naddr);
                 crate::journal::Disconnect {
                     policy: Some(vinst),
                     ..crate::journal::Disconnect::of(naddr, session, DisconnectReason::Admin)
@@ -748,10 +848,15 @@ async fn policy_pass_locked(
                 reconciled = Err(e);
             }
         }
-    } else {
+    } else if set_apart.is_empty() {
         // No node is connected, so there are no links to reconcile: apply the policy's
         // full transit set for the nodes that connect later.
         apply_policy_transit(asm, ops, &psnap).await;
+    } else {
+        // Nodes set apart are still connected, with links this pass did not
+        // reconcile. Fail closed: the grant is withheld until a later pass
+        // reconciles them.
+        warn!(target: EVENT, "policy updated vinst={vinst}: nodes whose disconnect was rejected are still connected; transit the policy grants is not applied");
     }
 
     Ok(LockedPass::Applied {
@@ -759,7 +864,17 @@ async fn policy_pass_locked(
         valid_node_addrs,
         stopped_workers,
         reconciled,
+        set_apart: set_apart.iter().cloned().collect(),
     })
+}
+
+/// The session (`zpr.session`) of the actor at `addr` as memory holds it now.
+fn session_of_node(asm: &Assembly, addr: &IpAddr) -> Option<String> {
+    asm.actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .ok()
+        .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string))
 }
 
 /// The early transit step of a policy pass: take transit away from every node `psnap`'s
@@ -1319,7 +1434,7 @@ pub(crate) mod tests {
         reconcile_obligations(&asm).await;
 
         // The request has read its state; the disconnect and its pass run.
-        let generation = asm.journal.mark.read();
+        let generation = asm.journal.mark.read().start();
         crate::journal::disconnect(
             &asm,
             addr,
@@ -1418,6 +1533,183 @@ pub(crate) mod tests {
         );
     }
 
+    /// A policy pass carries on past a node whose disconnect is rejected: the
+    /// other node the policy no longer approves is still disconnected, and the
+    /// pass reaches its end with the rejected node set apart (J1 review, P2).
+    #[tokio::test]
+    async fn test_policy_pass_carries_on_past_a_rejected_disconnect() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{make_adapter_actor_defexp, policy_with_peerings_and_node_cns};
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let mut nodes = Vec::new();
+        for (addr, cn, substrate) in [
+            ("fd5a:5052::3a1", "node-3a1", "[fd5a:5052::13a1]:1234"),
+            ("fd5a:5052::3a2", "node-3a2", "[fd5a:5052::13a2]:1234"),
+        ] {
+            asm.actor_mgr
+                .add_node(
+                    &make_node_actor_defexp(addr, cn, substrate),
+                    false,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            let node: IpAddr = addr.parse().unwrap();
+            asm.topo_mgr.add_node(node).unwrap();
+            nodes.push(node);
+        }
+        // The first node's disconnect is rejected: its docking set does not decode.
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &make_adapter_actor_defexp("fd5a:5052::3a3", "adapter-3a3"),
+                &nodes[0],
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let docking = db
+            .dump(&["node:"])
+            .into_keys()
+            .find(|key| key.ends_with(":connections"))
+            .unwrap();
+        db.sadd(&docking, "not-an-address").await.unwrap();
+        // The policy admits neither node.
+        let other: IpAddr = "fd5a:5052::3a9".parse().unwrap();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(policy_with_peerings_and_node_cns(
+                &[],
+                &[(other, "node-other")],
+            ))
+            .await
+            .unwrap();
+
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        let pass = policy_pass_guarded(&asm, vinst, &HashSet::new()).await;
+        let Ok(LockedPass::Applied { set_apart, .. }) = pass else {
+            panic!("the pass must reach its end");
+        };
+        assert_eq!(set_apart, vec![(nodes[0], None)]);
+        // The whole pass says the policy step must run again, so its caller
+        // keeps the obligation pending but still sweeps the visas.
+        assert_eq!(policy_pass(&asm).await.unwrap(), PolicyPass::NodesLeft);
+        let live = asm.actor_mgr.list_node_addrs().await.unwrap();
+        assert!(live.contains(&nodes[0]), "the rejected node stays");
+        assert!(!live.contains(&nodes[1]), "the other node is disconnected");
+    }
+
+    /// A policy pass retried because a node was set apart asks no node again
+    /// to re-authenticate for that policy while an ask is in flight or once
+    /// one was accepted whole, and asks again a node whose ask failed or was
+    /// accepted in part (local Codex review, P2).
+    #[tokio::test]
+    async fn test_a_retried_policy_pass_asks_each_node_to_reauthenticate_once() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{make_adapter_actor_defexp, policy_with_peerings_and_node_cns};
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let kept: IpAddr = "fd5a:5052::3c1".parse().unwrap();
+        let rejected: IpAddr = "fd5a:5052::3c2".parse().unwrap();
+        for (addr, cn, substrate) in [
+            ("fd5a:5052::3c1", "node-3c1", "[fd5a:5052::13c1]:1234"),
+            ("fd5a:5052::3c2", "node-3c2", "[fd5a:5052::13c2]:1234"),
+        ] {
+            asm.actor_mgr
+                .add_node(
+                    &make_node_actor_defexp(addr, cn, substrate),
+                    false,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            asm.topo_mgr.add_node(addr.parse().unwrap()).unwrap();
+        }
+        // The disconnect of the node the policy drops is rejected: its docking
+        // set does not decode.
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &make_adapter_actor_defexp("fd5a:5052::3c3", "adapter-3c3"),
+                &rejected,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let docking = db
+            .dump(&["node:"])
+            .into_keys()
+            .find(|key| key.ends_with(":connections"))
+            .unwrap();
+        db.sadd(&docking, "not-an-address").await.unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
+        asm.vss_mgr.insert_test_handle(kept, cmd_tx);
+        let asked = Arc::new(std::sync::Mutex::new(0));
+        // The first ask is answered only when this is notified, and then fails.
+        let answer_first = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let asked = asked.clone();
+            let answer_first = answer_first.clone();
+            async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        crate::vss::VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
+                            // The first ask fails once notified, the second
+                            // is accepted for no actor, the rest in full.
+                            let nth = {
+                                let mut asked = asked.lock().unwrap();
+                                *asked += 1;
+                                *asked
+                            };
+                            let answer = match nth {
+                                1 => {
+                                    answer_first.notified().await;
+                                    Err(crate::error::VssSyncError::Timeout("test".to_string()))
+                                }
+                                2 => Ok(0),
+                                _ => Ok(addrs.len()),
+                            };
+                            let _ = resp_tx.send(answer);
+                        }
+                        crate::vss::VssCmd::SetTopology(_, resp_tx) => {
+                            let _ = resp_tx.send(Ok(()));
+                        }
+                        crate::vss::VssCmd::SetServices(_, resp_tx) => {
+                            let _ = resp_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        asm.policy_mgr
+            .update_policy_from_container_bytes(policy_with_peerings_and_node_cns(
+                &[],
+                &[(kept, "node-3c1")],
+            ))
+            .await
+            .unwrap();
+
+        // The pushes run on tasks of their own: each pass is given time to
+        // send its ask before the next.
+        let pass = || async {
+            assert_eq!(policy_pass(&asm).await.unwrap(), PolicyPass::NodesLeft);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            *asked.lock().unwrap()
+        };
+        assert_eq!(pass().await, 1, "the first pass asks");
+        assert_eq!(
+            pass().await,
+            1,
+            "not again while the first ask is in flight"
+        );
+        answer_first.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(pass().await, 2, "asked again after the first ask failed");
+        assert_eq!(pass().await, 3, "and again after an ask accepted in part");
+        assert_eq!(pass().await, 3, "and no more once it was accepted whole");
+    }
+
     /// zl-zipline#290, changed by the control journal (zl-zipline#356): a disconnect
     /// records no obligation, a reconciler pass judges the state either before or after
     /// it, and its mark covers the visa reads its plan makes. A visa request that read its state
@@ -1437,7 +1729,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let start = asm.journal.mark.read();
+        let start = asm.journal.mark.read().start();
 
         let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let disconnect = tokio::spawn({
@@ -1507,19 +1799,13 @@ pub(crate) mod tests {
     /// service it is authenticating with.
     #[tokio::test]
     async fn test_vanished_actor_step_spares_a_rejoining_nodes_bootstrap_visas() {
-        use libeval::eval_result::Direction;
         let (asm, addr, id, _db) = zode_with_visa("zode-290d.zpr").await;
         asm.actor_mgr.remove_actor_by_zpr_addr(&addr).await.unwrap();
 
         // The node rejoins through a relay: bootstrap visas, no actor yet.
         let relay: IpAddr = "fd5a:5052::1".parse().unwrap();
-        let policy = asm.policy_mgr.get_current();
-        let bootstrap = asm
-            .visa_mgr
-            .mint_bootstrap_visa(&asm, &policy, &addr, &relay, Direction::Forward)
-            .await
-            .unwrap()
-            .issuer_id;
+        let [forward, _] = crate::core_visas::tests::mint_bootstrap_pair(&asm, &relay, &addr).await;
+        let bootstrap = forward.issuer_id;
 
         assert_eq!(
             asm.visa_mgr
@@ -2049,9 +2335,15 @@ pub(crate) mod tests {
 
         let outcome = {
             let ops = asm.topo_mgr.ops().await;
-            policy_pass_locked(&asm, &ops, refreshed_vinst, &HashSet::new())
-                .await
-                .unwrap()
+            policy_pass_locked(
+                &asm,
+                &ops,
+                refreshed_vinst,
+                &HashSet::new(),
+                &HashSet::new(),
+            )
+            .await
+            .unwrap()
         };
         assert!(matches!(outcome, LockedPass::Deferred));
         assert_eq!(asm.actor_mgr.list_node_addrs().await.unwrap(), vec![a]);
@@ -2320,7 +2612,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + Duration::from_secs(3600),
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap()
@@ -2658,6 +2950,68 @@ pub(crate) mod tests {
             .unwrap();
         policy_pass(&asm).await.unwrap();
         assert!(asm.topo_mgr.get_best_route(&a, &b).is_some());
+    }
+
+    /// A pass whose only connected node is set apart (its disconnect was
+    /// rejected) reconciles no link, so it withholds the transit grant: the
+    /// node's links stay as they were, unjudged by this policy (local Codex
+    /// review, P1).
+    #[tokio::test]
+    async fn test_a_pass_with_only_set_apart_nodes_withholds_the_transit_grant() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{TRANSIT_NODE_C, make_adapter_actor_defexp, transit_policy};
+        use libeval::route::LinkId;
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let a: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
+        let b: IpAddr = "fd5a:5052:3000::2".parse().unwrap();
+        let c: IpAddr = TRANSIT_NODE_C.parse().unwrap();
+        for n in [a, b, c] {
+            asm.topo_mgr.add_node(n).unwrap();
+        }
+        asm.topo_mgr
+            .add_link(a, c, LinkId("ac".into()), vec![], 1)
+            .unwrap();
+        asm.topo_mgr
+            .add_link(c, b, LinkId("cb".into()), vec![], 1)
+            .unwrap();
+        // The one connected node: the policy does not approve it, and its
+        // disconnect is rejected (its docking set does not decode).
+        let x: IpAddr = "fd5a:5052::3b1".parse().unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp("fd5a:5052::3b1", "node-3b1", "[fd5a:5052::13b1]:1234"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        asm.topo_mgr.add_node(x).unwrap();
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &make_adapter_actor_defexp("fd5a:5052::3b2", "adapter-3b2"),
+                &x,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let docking = db
+            .dump(&["node:"])
+            .into_keys()
+            .find(|key| key.ends_with(":connections"))
+            .unwrap();
+        db.sadd(&docking, "not-an-address").await.unwrap();
+
+        asm.policy_mgr
+            .update_policy_from_container_bytes(transit_policy(&[c]))
+            .await
+            .unwrap();
+        assert_eq!(policy_pass(&asm).await.unwrap(), PolicyPass::NodesLeft);
+        assert!(
+            asm.topo_mgr.get_best_route(&a, &b).is_none(),
+            "no transit is granted while the set-apart node's links are unjudged"
+        );
     }
 
     /// A policy update reconciles the actors behind live visas before it sweeps them.

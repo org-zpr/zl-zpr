@@ -9,7 +9,8 @@
 //!
 //! A visa request reads the mark ([InvalidationMark::read]) before it reads
 //! any state, and once its visa is stored asks whether an operation covering
-//! the visa overlapped it ([InvalidationMark::overlapped]). If one did, the
+//! the visa overlapped it ([InvalidationMark::overlapped]). While it holds
+//! the [Reading], the operations that ended since it read are remembered. If one did, the
 //! operation may have read the visa set before the visa was stored, so the
 //! visa escaped its revocation, and the request must not hand it out. If
 //! none did, every covering operation either finished before the request
@@ -23,15 +24,17 @@
 //! std mutex orders them. Each critical section is a few map operations and
 //! never awaits.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Mutex;
 
-/// How many finished operations the mark remembers. A visa request that
-/// started before the oldest remembered one ended is treated as overlapped
-/// (fail closed: it decides again). At the applier's measured rate this is
-/// over a second of history, far longer than a visa request runs.
-const ENDED_KEPT: usize = 1024;
+/// The most finished operations the mark remembers, however old the oldest
+/// visa request still reading is. It keeps those that ended since that request
+/// read the mark, and forgets the rest; only a request that has run while this
+/// many operations ended (minutes at the applier's measured rate, so a request
+/// that hangs) can find its history gone. It then counts as overlapped (fail
+/// closed: it is refused, and the node asks again).
+const ENDED_KEPT: usize = 65_536;
 
 /// The visas an operation can invalidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +70,29 @@ struct MarkState {
     /// The most recently finished operations, oldest first, with the
     /// sequence value their end set.
     ended: VecDeque<(u64, Scope)>,
-    /// The end sequence of the newest operation dropped from `ended`, or 0.
+    /// The end sequence of the newest operation dropped from `ended` while a
+    /// request older than it was still reading, or 0.
     forgotten: u64,
+    /// The visa requests reading ([Reading]): how many read each value.
+    readers: BTreeMap<u64, usize>,
+}
+
+impl MarkState {
+    /// Forget the finished operations no reading request can need: those that
+    /// ended before the oldest reading request read the mark (every request
+    /// that reads later reads a later value). Beyond [ENDED_KEPT] the oldest
+    /// go anyway, and a request that read before them counts as overlapped.
+    fn forget_ended(&mut self) {
+        let oldest = self.readers.keys().next().copied().unwrap_or(self.seq);
+        while self.ended.front().is_some_and(|(end, _)| *end <= oldest) {
+            self.ended.pop_front();
+        }
+        while self.ended.len() > ENDED_KEPT {
+            if let Some((end, _)) = self.ended.pop_front() {
+                self.forgotten = end;
+            }
+        }
+    }
 }
 
 /// The in-progress mark. One per visa service, in the journal
@@ -95,11 +119,38 @@ impl Drop for InProgress<'_> {
         if let Some(scope) = state.active.remove(&self.token) {
             state.ended.push_back((seq, scope));
         }
-        if state.ended.len() > ENDED_KEPT
-            && let Some((end, _)) = state.ended.pop_front()
+        state.forget_ended();
+    }
+}
+
+/// A visa request's reading of the mark ([InvalidationMark::read]): the value
+/// it read, which it passes to [InvalidationMark::overlapped]. While it is
+/// held, the operations that end are remembered for it.
+pub struct Reading<'mark> {
+    mark: &'mark InvalidationMark,
+    start: u64,
+}
+
+impl Reading<'_> {
+    /// The value read.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+}
+
+impl Drop for Reading<'_> {
+    /// The request is done: forget what only it needed.
+    fn drop(&mut self) {
+        let mut state = self.mark.lock();
+        if let std::collections::btree_map::Entry::Occupied(mut readers) =
+            state.readers.entry(self.start)
         {
-            state.forgotten = end;
+            *readers.get_mut() -= 1;
+            if *readers.get() == 0 {
+                readers.remove();
+            }
         }
+        state.forget_ended();
     }
 }
 
@@ -120,10 +171,14 @@ impl InvalidationMark {
         InProgress { mark: self, token }
     }
 
-    /// The value a visa request reads before it reads anything its decision
-    /// rests on, and later passes to [Self::overlapped].
-    pub fn read(&self) -> u64 {
-        self.lock().seq
+    /// What a visa request reads before it reads anything its decision rests
+    /// on; it passes the value ([Reading::start]) to [Self::overlapped], and
+    /// holds the [Reading] until then.
+    pub fn read(&self) -> Reading<'_> {
+        let mut state = self.lock();
+        let start = state.seq;
+        *state.readers.entry(start).or_default() += 1;
+        Reading { mark: self, start }
     }
 
     /// Whether an operation covering a visa whose addresses are `visa_addrs`
@@ -168,19 +223,20 @@ mod tests {
 
         let finished = mark.begin(actors(&["fd5a::1"]));
         drop(finished);
-        let start = mark.read();
+        let reading = mark.read();
+        let start = reading.start();
         assert!(!mark.overlapped(start, &visa), "ended before the read");
 
         let during = mark.begin(actors(&["fd5a::2"]));
         assert!(mark.overlapped(start, &visa), "begun after the read");
-        let start_during = mark.read();
+        let start_during = mark.read().start();
         drop(during);
         assert!(
             mark.overlapped(start_during, &visa),
             "in progress at the read"
         );
         assert!(mark.overlapped(start, &visa), "spanned by the request");
-        assert!(!mark.overlapped(mark.read(), &visa));
+        assert!(!mark.overlapped(mark.read().start(), &visa));
     }
 
     /// The check is scoped: an operation whose scope does not cover the visa
@@ -189,7 +245,8 @@ mod tests {
     fn test_overlap_is_scoped() {
         let mark = InvalidationMark::default();
         let visa = [ip("fd5a::1"), ip("fd5a::2")];
-        let start = mark.read();
+        let reading = mark.read();
+        let start = reading.start();
         drop(mark.begin(actors(&["fd5a::9"])));
         let other = mark.begin(actors(&["fd5a::8"]));
         assert!(!mark.overlapped(start, &visa), "another actor's operations");
@@ -198,16 +255,52 @@ mod tests {
         assert!(mark.overlapped(start, &visa), "every visa");
     }
 
-    /// A request older than the remembered history fails closed.
+    /// A request still reading keeps the history it needs, however many
+    /// operations end meanwhile: one that ended after it read and covers its
+    /// visa still overlaps it (J1 review, P2: a count of 1024 refused an older
+    /// request with no real overlap, and forgot a real one).
+    #[test]
+    fn test_a_reading_request_keeps_its_history() {
+        let mark = InvalidationMark::default();
+        let visa = [ip("fd5a::1")];
+        let reading = mark.read();
+        drop(mark.begin(actors(&["fd5a::1"])));
+        for _ in 0..2048 {
+            drop(mark.begin(actors(&["fd5a::9"])));
+        }
+        assert!(mark.overlapped(reading.start(), &visa), "a real overlap");
+        let later = mark.read();
+        for _ in 0..2048 {
+            drop(mark.begin(actors(&["fd5a::9"])));
+        }
+        assert!(!mark.overlapped(later.start(), &visa), "none");
+    }
+
+    /// With no request reading, nothing is remembered; with one, only what
+    /// ended since it read.
+    #[test]
+    fn test_the_history_holds_only_what_a_reader_needs() {
+        let mark = InvalidationMark::default();
+        drop(mark.begin(actors(&["fd5a::9"])));
+        assert!(mark.lock().ended.is_empty());
+        let reading = mark.read();
+        drop(mark.begin(actors(&["fd5a::9"])));
+        assert_eq!(mark.lock().ended.len(), 1);
+        drop(reading);
+        assert!(mark.lock().ended.is_empty());
+    }
+
+    /// A request that has read for longer than the history holds fails
+    /// closed.
     #[test]
     fn test_a_request_older_than_the_history_counts_as_overlapped() {
         let mark = InvalidationMark::default();
         let visa = [ip("fd5a::1")];
-        let start = mark.read();
+        let reading = mark.read();
         for _ in 0..=ENDED_KEPT {
             drop(mark.begin(actors(&["fd5a::9"])));
         }
-        assert!(mark.overlapped(start, &visa));
-        assert!(!mark.overlapped(mark.read(), &visa));
+        assert!(mark.overlapped(reading.start(), &visa));
+        assert!(!mark.overlapped(mark.read().start(), &visa));
     }
 }

@@ -50,7 +50,7 @@ use zpr::vsapi_types::{LinkState, LinkStateReport, ZBOLT_KEY_LEN, ZboltKey};
 /// session's state.
 ///
 /// Rules: never take a second guard while holding one: the lock is not re-entrant
-/// (pass the guard down instead, as `AuthenticateUndo::undo` takes it). Under the
+/// (pass the guard down instead). Under the
 /// guard await only local work (state store writes, actor updates): never the visa
 /// request queue, the control journal's applier (it takes the guard itself), a
 /// trusted service, an event-queue send or a node RPC. Those can be slow, and can wait on a task that wants the guard (a visa
@@ -731,6 +731,78 @@ impl TopologyMgr {
         }
     }
 
+    /// The policy links a node joining at `node` gets: one to each node in
+    /// `connected` (the nodes with a node record) and in the router that
+    /// policy peers it with,
+    /// with the link's description, and how many links policy declares but
+    /// cannot describe. Pure. Such a link is logged and left out; the node has
+    /// no route over it until an end of it joins again.
+    ///
+    /// A joining node calls `connect` over a link and never passes through its
+    /// peer's `authorize_connect`, so nothing else installs its links: without
+    /// them it would be in the router with no edges, and every visa request
+    /// involving it would be denied `NoRoute`. A declared peering between two
+    /// connected nodes is taken as evidence that the link is up: the visa
+    /// service cannot see which peer forwarded the connection.
+    pub fn join_links(
+        &self,
+        _ops: &TopoOps<'_>,
+        snapshot: &PolicySnapshot,
+        node: &IpAddr,
+        connected: &[IpAddr],
+    ) -> (Vec<(IpAddr, LinkDescription)>, usize) {
+        let Some(peers) = snapshot.policy().get_peers_for_node(node) else {
+            return (Vec::new(), 0);
+        };
+        let (mut links, mut undescribed) = (Vec::new(), 0);
+        for peer in peers {
+            let peer = peer.remote_zpr_addr;
+            // A peer needs its node record and its router vertex: an edge to a
+            // peer the router lacks could be committed but not installed.
+            if peer == *node || !connected.contains(&peer) || !self.router.has_node(&peer) {
+                debug!(target: TOPO, "peer {peer} of node {node} is not connected: its link is deferred");
+                continue;
+            }
+            match snapshot.describe_link(&peer, node) {
+                Ok(link) => links.push((peer, link)),
+                Err(e) => {
+                    error!(target: TOPO, "cannot describe the link between node {node} and peer {peer}: {e}; no route over it until an end joins again");
+                    undescribed += 1;
+                }
+            }
+        }
+        (links, undescribed)
+    }
+
+    /// Put a joined node and its policy links ([Self::join_links]) in the
+    /// router, once their edges are committed. Memory only. A link the router
+    /// already has is kept as it is.
+    pub fn install_join_links(
+        &self,
+        ops: &TopoOps<'_>,
+        snapshot: &PolicySnapshot,
+        node: IpAddr,
+        links: Vec<(IpAddr, LinkDescription)>,
+    ) {
+        if !self.add_node_if_not_exists(ops, node) {
+            info!(target: TOPO, "node {node} already in the router on its join: keeping its node and links");
+        }
+        let peers = self.router.get_peers(&node);
+        for (peer, link) in links {
+            if peers.contains(&peer) {
+                continue;
+            }
+            match self.install_router_link(&peer, &node, link, &Self::policy_cn_lookup(snapshot)) {
+                Ok(()) | Err(TopologyError::LinkExists(_)) => {
+                    info!(target: TOPO, "installed the link between node {node} and peer {peer}");
+                }
+                Err(e) => {
+                    error!(target: TOPO, "failed to install the link between node {node} and peer {peer}: {e}");
+                }
+            }
+        }
+    }
+
     /// Add a linked node to the graph.
     /// Also adds the node via the actor_manager if it is not already in the graph.
     ///
@@ -1275,6 +1347,19 @@ impl TopologyMgr {
     }
 
     /// Whether any router link of `node` is up (both ends report it up).
+    /// The links of `node` that are up now, as `(node, peer)`: those that go down
+    /// once its link-state reports are forgotten ([Self::forget_link_states]), since a
+    /// link one end has not reported is never usable (R14). For a plan that revokes the
+    /// visas crossing them in its own commit; the caller holds [TopoOps], so no report
+    /// changes them before it applies.
+    pub fn links_up(&self, _ops: &TopoOps<'_>, node: &IpAddr) -> Vec<(IpAddr, IpAddr)> {
+        self.get_peers(node)
+            .into_iter()
+            .filter(|peer| self.link_up(node, peer))
+            .map(|peer| (*node, peer))
+            .collect()
+    }
+
     pub fn has_a_link_up(&self, node: &IpAddr) -> bool {
         self.get_peers(node)
             .iter()
@@ -2438,11 +2523,11 @@ mod tests {
     fn test_failed_report_from_a_superseded_session_marks_nothing() {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
-        topo.record_link_states_with_cns(&topo.ops_now(), &a, Some("7-new"), vec![], &cn_of);
+        topo.record_link_states_with_cns(&topo.ops_now(), &a, Some("7"), vec![], &cn_of);
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("6-old"),
+            Some("6"),
             vec![report("b.zpr", LinkState::Failed)],
             &cn_of,
         );
@@ -2945,7 +3030,7 @@ mod tests {
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &b,
-            Some("1-b"),
+            Some("1"),
             vec![report("a.zpr", LinkState::Up)],
             &cn_of,
         );
@@ -2955,7 +3040,7 @@ mod tests {
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("7-new"),
+            Some("7"),
             vec![report("b.zpr", LinkState::Down)],
             &cn_of,
         );
@@ -2965,7 +3050,7 @@ mod tests {
         let down = topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("6-old"),
+            Some("6"),
             vec![report("b.zpr", LinkState::Up)],
             &cn_of,
         );
@@ -2979,7 +3064,7 @@ mod tests {
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("7-new"),
+            Some("7"),
             vec![report("b.zpr", LinkState::Up)],
             &cn_of,
         );

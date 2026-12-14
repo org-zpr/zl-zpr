@@ -319,9 +319,19 @@ impl ActorMgr {
             .collect()
     }
 
+    /// Forget what memory holds of a node's previous session once a fresh
+    /// (`ctype=Reset`) join of it has committed: the dockings of the adapters
+    /// the join tore down (`removed`), and the node's counters.
+    pub fn forget_reset_node(&self, node_addr: &IpAddr, removed: &[IpAddr]) {
+        for adapter in removed {
+            self.connection_table.remove(adapter);
+        }
+        self.counters.remove_node_info(node_addr);
+    }
+
     /// Record that the adapter at `adapter_addr` is docked at `node_addr`, as a
     /// new docking ([Docking::incarnation]).
-    fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr) {
+    pub(crate) fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr) {
         let incarnation = self
             .next_docking
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -366,16 +376,7 @@ impl ActorMgr {
         Ok(self.node_db.get_last_seen_time(node_addr).await?)
     }
 
-    /// Update vss socket for given node in the DB.
-    pub async fn set_node_vss(
-        &self,
-        node_addr: &IpAddr,
-        vss: &SocketAddr,
-    ) -> Result<(), ServiceError> {
-        self.node_db.set_node_vss(node_addr, vss).await?;
-        Ok(())
-    }
-
+    /// The VSS socket the node at `node_addr` registered, if any.
     pub async fn get_node_vss(
         &self,
         node_addr: &IpAddr,
@@ -458,11 +459,10 @@ impl ActorMgr {
         Ok(())
     }
 
-    /// Hack: this sets the docking node for the visa service adapter.
-    /// TODO: Need a better way to do this. Perhaps talking to the local adapter directly? Perhaps our docking
-    /// node can send a message over the vsapi (like a connection_request?).
-    ///
-    /// See https://github.com/org-zpr/zpr-visaservice/issues/195
+    /// Test fixture: record the visa service's adapter as docked at
+    /// `node_zpr_addr`, as a join of the first node does (the docking hack in
+    /// `journal::join`, zpr-visaservice#195).
+    #[cfg(test)]
     pub async fn hack_set_vs_docking_node(
         &self,
         node_zpr_addr: &IpAddr,
@@ -752,9 +752,14 @@ impl ActorMgr {
         }
     }
 
-    pub async fn list_node_addrs(&self) -> Result<Vec<IpAddr>, ServiceError> {
-        let addrs = self.node_db.list_node_addrs().await?;
-        Ok(addrs)
+    /// Whether the node at `node_addr` has a node record.
+    pub async fn has_node_record(&self, node_addr: &IpAddr) -> Result<bool, StoreError> {
+        self.node_db.has_node(node_addr).await
+    }
+
+    /// The addresses of the nodes with a node record.
+    pub async fn list_node_addrs(&self) -> Result<Vec<IpAddr>, StoreError> {
+        self.node_db.list_node_addrs().await
     }
 
     /// Return true if the actor exists and offers at least one on-net authentication
@@ -806,7 +811,7 @@ mod test {
 
     use bytes::Bytes;
     use libeval::policy::Policy;
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::IpAddr;
     use std::sync::Arc;
     use std::time::Duration;
     use zpr::policy::v1 as capnp_policy;
@@ -865,9 +870,6 @@ mod test {
             .unwrap();
         let loaded = mgr.get_actor_by_zpr_addr(&node_addr).await.unwrap();
         assert!(matches!(loaded, Some(a) if a.is_node()));
-
-        let vss_addr: SocketAddr = "[fd5a:5052::200]:4000".parse().unwrap();
-        mgr.set_node_vss(&node_addr, &vss_addr).await.unwrap();
     }
 
     #[tokio::test]
@@ -981,19 +983,6 @@ mod test {
         mgr.remove_actor_by_zpr_addr(&adapter_addr).await.unwrap();
         let loaded = mgr.get_actor_by_zpr_addr(&adapter_addr).await.unwrap();
         assert!(loaded.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_set_node_vss_missing_node() {
-        let mgr = make_mgr().await;
-        let node_addr: IpAddr = "fd5a:5052::8".parse().unwrap();
-        let vss_addr: SocketAddr = "[fd5a:5052::201]:4000".parse().unwrap();
-
-        let err = mgr.set_node_vss(&node_addr, &vss_addr).await.unwrap_err();
-        match err {
-            ServiceError::Store(StoreError::NotFound(_)) => {}
-            other => panic!("unexpected error: {:?}", other),
-        }
     }
 
     /// A policy declaring an `api = "oidc"` trusted service yields an off-net IdP

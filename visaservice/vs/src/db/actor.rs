@@ -731,6 +731,14 @@ pub struct HeldActorWrites {
 /// commit and then apply.
 pub struct ActorChange(Change);
 
+impl ActorChange {
+    /// How many hostname claims the change refused, for
+    /// `CounterType::HostnameClaimRejected`.
+    pub fn rejected_claims(&self) -> usize {
+        self.0.rejected_claims
+    }
+}
+
 impl HeldActorWrites {
     /// Plan the removal of every actor in `addrs`, with the repair of the
     /// keys an earlier lost reply left unsure. Pure: reads the image only.
@@ -742,6 +750,33 @@ impl HeldActorWrites {
             Ok(())
         });
         ActorChange(planned.expect("a removal plan never fails"))
+    }
+
+    /// Plan a node's join: the removal of every actor in `removed` (the
+    /// adapters a fresh connect tears down), then `node` written, replacing
+    /// whatever record is at its address (`replace`, a fresh connect) or
+    /// updating the stored one (a reconnect). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// The node has no address, or, for an update, no actor is stored there.
+    pub fn plan_join(
+        &self,
+        removed: &[IpAddr],
+        node: &Actor,
+        policy_service_names: &HashSet<String>,
+        replace: bool,
+    ) -> Result<ActorChange, StoreError> {
+        plan_change(&self.inner, |planner| {
+            for addr in removed {
+                planner.remove_actor(addr);
+            }
+            if replace {
+                planner.add_actor(node, policy_service_names, true)
+            } else {
+                planner.update_actor(node, policy_service_names)
+            }
+        })
+        .map(ActorChange)
     }
 
     /// The store ops that commit `change`.

@@ -9,7 +9,8 @@
 //! token's nonce is one it issued:
 //!
 //! - **bound** to the calling node's actor address AND its VS-API session
-//!   generation (`zpr.session`), so it can never serve another actor, nor the
+//!   epoch (`zpr.session`, the log position of the operation that started the
+//!   session), so it can never serve another actor, nor the
 //!   same node after it re-authenticates;
 //! - **one-use**: [LoginNonceStore::consume] removes the entry before it checks
 //!   anything, so a nonce is spent even when the check or the later token
@@ -52,7 +53,7 @@ pub(crate) enum MintError {
 struct Entry {
     /// ZPR address of the node actor the nonce was issued to.
     actor: IpAddr,
-    /// VS-API session generation (`zpr.session`) of that actor at mint time.
+    /// VS-API session epoch (`zpr.session`) of that actor at mint time.
     session: String,
     /// Last instant at which the nonce is still usable (whole seconds).
     expires: SystemTime,

@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use tokio::sync::{RwLock, RwLockReadGuard};
 
-use crate::db::{ActorReader, DbConnection, Obligation, RevocationRepo};
+use crate::db::{ActorReader, DbConnection, DbOp, Obligation, RevocationRepo};
 use crate::error::StoreError;
 use crate::journal::mark::{InProgress, InvalidationMark, Scope};
 
@@ -85,6 +85,28 @@ impl std::ops::Deref for Pass<'_> {
     }
 }
 
+/// A sequence number reserved for an obligation that a control operation on
+/// the journal's applier writes in its own commit
+/// ([RevocationLedger::reserve]). Holds the barrier's read side as an
+/// [ObligationGuard] does, so a pass cannot list the obligations while that
+/// commit may still land. Drop it once the commit is done, whatever its
+/// outcome.
+pub struct Reservation<'ledger> {
+    seq: u64,
+    _read: RwLockReadGuard<'ledger, ()>,
+}
+
+impl Reservation<'_> {
+    /// The store op that records `obligation` under this reservation, for
+    /// the operation's commit.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn op(&self, obligation: &Obligation) -> Result<DbOp, StoreError> {
+        RevocationRepo::record_op(self.seq, obligation)
+    }
+}
+
 /// Held by a writer from the moment its obligation is recorded until its
 /// state write is done. Drop it right after the write, whatever the outcome
 /// (success, error or cancellation all drop it).
@@ -111,12 +133,24 @@ impl RevocationLedger {
     /// Record `obligation` and return the guard the caller holds across its state
     /// write. A failed record is returned as an error: the caller must then not
     /// write (fail closed), because nothing would revoke what the write
-    /// invalidates. The one exception is the `authenticate` undo, which removes
-    /// the half-authenticated node anyway (`AuthenticateUndo` in `vsapi_worker`).
+    /// invalidates.
     pub async fn begin(&self, obligation: Obligation) -> Result<ObligationGuard<'_>, StoreError> {
         let read = self.barrier.read().await;
         self.repo.add(&obligation).await?;
         Ok(ObligationGuard { _read: read })
+    }
+
+    /// Reserve a sequence number for an obligation that a control operation
+    /// writes in its own commit, if its plan decides it needs one: the
+    /// obligation then exists if and only if the operation landed. Taken
+    /// where [Self::begin] would be, under the same lock rule.
+    ///
+    /// ## Errors
+    /// A store error: the caller must then not write (fail closed).
+    pub async fn reserve(&self) -> Result<Reservation<'_>, StoreError> {
+        let read = self.barrier.read().await;
+        let seq = self.repo.reserve().await?;
+        Ok(Reservation { seq, _read: read })
     }
 
     /// Start a reconciler pass: wait until no writer holds a guard, list the
@@ -164,6 +198,30 @@ mod tests {
         RevocationLedger::new(Arc::new(FakeDb::new()), test_actors().await, mark)
     }
 
+    /// A reservation holds the barrier as a guard does: a pass waits until
+    /// the operation that reserved is done, and then lists what its commit
+    /// wrote.
+    #[tokio::test]
+    async fn test_a_pass_waits_for_a_reservation() {
+        let db = Arc::new(FakeDb::new());
+        let ledger = Arc::new(RevocationLedger::new(
+            db.clone(),
+            test_actors().await,
+            Arc::new(InvalidationMark::default()),
+        ));
+        let reservation = ledger.reserve().await.unwrap();
+        let pass = tokio::spawn({
+            let ledger = ledger.clone();
+            async move { ledger.start_pass().await.unwrap().to_vec() }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pass.is_finished(), "a pass must wait for the reservation");
+        let op = reservation.op(&Obligation::attributes(vec![])).unwrap();
+        db.atomic_pipeline(&[op]).await.unwrap();
+        drop(reservation);
+        assert_eq!(pass.await.unwrap().len(), 1);
+    }
+
     /// The barrier: while a writer holds its guard a pass cannot start; once
     /// the guard is dropped the pass lists the obligation, and the in-progress
     /// mark is set while the pass runs and cleared once it ended. A request
@@ -174,14 +232,15 @@ mod tests {
         let ledger = Arc::new(test_ledger(mark.clone()).await);
         let visa = ["fd5a:5052::1".parse().unwrap()];
         let guard = ledger.begin(Obligation::attributes(vec![])).await.unwrap();
-        let before = mark.read();
+        let reading = mark.read();
+        let before = reading.start();
         assert!(!mark.overlapped(before, &visa));
 
         let pass = tokio::spawn({
             let (ledger, mark) = (ledger.clone(), mark.clone());
             async move {
                 let pass = ledger.start_pass().await.unwrap();
-                let during = mark.read();
+                let during = mark.read().start();
                 (pass.to_vec(), during)
             }
         });
@@ -190,7 +249,7 @@ mod tests {
             !pass.is_finished(),
             "a pass must wait for the writer's guard"
         );
-        assert_eq!(mark.read(), before);
+        assert_eq!(mark.read().start(), before);
 
         drop(guard);
         let (listed, during) = pass.await.unwrap();
@@ -201,7 +260,7 @@ mod tests {
         );
         assert!(mark.overlapped(before, &visa), "a request spanning it");
         assert!(
-            !mark.overlapped(mark.read(), &visa),
+            !mark.overlapped(mark.read().start(), &visa),
             "cleared once it ended"
         );
 
@@ -299,6 +358,6 @@ mod tests {
         let mark = Arc::new(InvalidationMark::default());
         let ledger = test_ledger(mark.clone()).await;
         assert!(ledger.start_pass().await.unwrap().is_empty());
-        assert_eq!(mark.read(), 0);
+        assert_eq!(mark.read().start(), 0);
     }
 }

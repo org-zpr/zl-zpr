@@ -128,6 +128,11 @@ pub enum StoreError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// A journal commit's fence no longer holds: the instance lock is not
+    /// ours, or another writer moved the log position. The applier stops.
+    #[error("commit fenced off: {0}")]
+    Fenced(String),
+
     /// A failure inside the store itself, such as a write task that panicked.
     #[error("internal store error: {0}")]
     Internal(String),

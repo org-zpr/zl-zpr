@@ -17,7 +17,7 @@
 //! session's pair, a previous VSS visa, a renewed visa, the bootstrap pair -- are left to
 //! expire. Revoking them at issue time could pull a visa a node still uses before its
 //! replacement has reached every hop (ingress last, below). Core visas are revoked only when
-//! the join they belong to is over: by a rejoin ([revoke_previous_join]) or a disconnect.
+//! the join they belong to is over: by a rejoin (the bootstrap operation, `journal::bootstrap`) or a disconnect.
 //!
 //! **Minting.** Every core visa goes through the ordinary visa-request pipeline, so policy
 //! evaluates it (the compiler's built-in "allow node access to visa service" and "allow visa
@@ -92,7 +92,7 @@ static ISSUE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) type IssueGuard = tokio::sync::MutexGuard<'static, ()>;
 
 /// Take [ISSUE_LOCK] for a step outside this module that must not interleave with core-visa
-/// issuance: the rejoin teardown (`visa_bootstrap::request_bootstrap_visas`).
+/// issuance: the rejoin teardown (`journal::bootstrap`).
 ///
 /// Lock order: this lock first, then the topology lock, then the node commit lock. Issuance
 /// mints through the visa-request pipeline while holding it, and the pipeline can take the
@@ -336,42 +336,6 @@ async fn core_visas_for(
     .await
 }
 
-/// Rejoin (J6, ZODE_LINKS.md "Settled after the builder check"): revoke every visa that
-/// carried `node`'s previous join -- every visa between `node` and the visa service: its
-/// bootstrap pairs, its VSAPI pairs and its VSS visas, whatever VSS port each was issued
-/// for (issuance leaves superseded ones to expire, so there can be several). The new join
-/// starts from fresh bootstrap visas. The visas are revoked through the normal revoke path,
-/// never edited.
-///
-/// The caller holds the issuance lock (`_issuing`), so no issuance for the session being
-/// ended runs alongside this (see [ISSUE_LOCK]).
-///
-/// ponytail: a core-visa request that timed out is not cancelled by the pipeline, so it can
-/// still commit after this has run. That visa is policy-evaluated and covers only the
-/// node's own VS-API or VSS flow, so it grants nothing new; it expires on its own. Fence
-/// pipeline commits by session if that ever matters.
-pub(crate) async fn revoke_previous_join(
-    asm: &Assembly,
-    _issuing: &IssueGuard,
-    node: &IpAddr,
-) -> Result<(), ServiceError> {
-    let vs = asm.config.get_vs_addr();
-    let ids: Vec<u64> = node_visas_where(asm, node, |vwm| {
-        let ft = &vwm.metadata.five_tuple;
-        (ft.source_addr == *node && ft.dest_addr == vs)
-            || (ft.source_addr == vs && ft.dest_addr == *node)
-    })
-    .await?
-    .iter()
-    .map(|vwm| vwm.visa.issuer_id)
-    .collect();
-    if !ids.is_empty() {
-        info!(target: VISA, "node {node}: rejoin revokes the visas of its previous join {ids:?}");
-        asm.visa_mgr.revoke_visa_ids(&ids).await;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -473,18 +437,34 @@ pub(crate) mod tests {
         (asm, relay, zode)
     }
 
-    /// Mint the Zode's bootstrap pair the way the relay join does, forward first.
-    async fn mint_bootstrap_pair(asm: &Arc<Assembly>, relay: &IpAddr, zode: &IpAddr) -> [Visa; 2] {
+    /// Mint the Zode's bootstrap pair the way the relay's bootstrap operation's commit
+    /// does, forward first.
+    pub(crate) async fn mint_bootstrap_pair(
+        asm: &Arc<Assembly>,
+        relay: &IpAddr,
+        zode: &IpAddr,
+    ) -> [Visa; 2] {
         let policy = asm.policy_mgr.get_current();
-        let mut out = Vec::new();
-        for direction in [Direction::Forward, Direction::Reverse] {
-            out.push(
-                asm.visa_mgr
-                    .mint_bootstrap_visa(asm, &policy, zode, relay, direction)
-                    .await
-                    .unwrap(),
-            );
-        }
+        let ids = asm.visa_mgr.reserve_visa_ids(2).await.unwrap();
+        let pair = [Direction::Forward, Direction::Reverse]
+            .into_iter()
+            .zip(ids)
+            .map(|(direction, id)| {
+                let built = crate::visa_mgr::VisaMgr::bootstrap_visa(
+                    asm, &policy, zode, relay, direction, id,
+                )
+                .unwrap();
+                (built.visa, built.metadata)
+            })
+            .collect();
+        let writes = asm.visa_mgr.hold_visa_writes().await;
+        let mint = writes.plan_mint(pair).unwrap();
+        asm.state_db
+            .atomic_pipeline(&writes.mint_ops(&mint))
+            .await
+            .unwrap();
+        let out: Vec<Visa> = mint.visas().cloned().collect();
+        writes.apply_mint(mint);
         out.try_into().unwrap()
     }
 
@@ -660,7 +640,7 @@ pub(crate) mod tests {
     /// session's pair nor the bootstrap pair. Superseded core visas expire on their own, as
     /// renewed ones do (J9, J11): revoking them at issue could pull a pair a node still uses
     /// before its replacement has reached every hop. Only the end of a join revokes them
-    /// (`revoke_previous_join`).
+    /// (`journal::bootstrap`).
     #[tokio::test]
     async fn new_session_revokes_nothing() {
         let (asm, relay, zode) = build_net().await;
@@ -719,11 +699,12 @@ pub(crate) mod tests {
         assert!(not_revoked(&asm, second[0].issuer_id, &[relay, zode]).await);
     }
 
-    /// The end of a join revokes every VSS visa of that join, also one for a VSS port the
-    /// node registered earlier and then replaced: issuance leaves the older one to expire,
-    /// so the teardown cannot go by the latest registered port alone.
+    /// The end of a join (a relay's bootstrap request, `HeldVisaWrites::plan_rejoin`)
+    /// revokes every VSS visa of that join, also one for a VSS port the node registered
+    /// earlier and then replaced: issuance leaves the older one to expire, so the teardown
+    /// cannot go by the latest registered port alone.
     #[tokio::test]
-    async fn revoke_previous_join_takes_vss_visas_of_every_port() {
+    async fn a_rejoin_revokes_vss_visas_of_every_port() {
         let (asm, relay, zode) = build_net_with_policy(make_allow_policy_for_tcp_services(&[
             ("vsapi", config::VSAPI_PORT),
             ("vss", VSS_PORT),
@@ -736,9 +717,16 @@ pub(crate) mod tests {
             .unwrap();
         let [fwd, rev] = issue_vsapi_visas(&asm, &zode, None).await.unwrap();
 
-        revoke_previous_join(&asm, &lock_issuance().await, &zode)
+        let writes = asm.visa_mgr.hold_visa_writes().await;
+        let rejoin = writes
+            .plan_rejoin(zode, asm.config.get_vs_addr(), false, &[])
+            .unwrap();
+        asm.state_db
+            .atomic_pipeline(&writes.ops(&rejoin))
             .await
             .unwrap();
+        writes.apply(rejoin);
+        drop(writes);
 
         for id in [first, second, fwd, rev] {
             assert!(
