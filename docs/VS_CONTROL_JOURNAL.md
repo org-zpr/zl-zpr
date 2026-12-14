@@ -220,6 +220,72 @@ A caller hands a visa over only if it is still grantable when the reply is
 built: a later operation (a newer bootstrap request, a disconnect) may have
 withdrawn it after the operation applied.
 
+### Restart
+
+On restart the service loads its state from the store and rebuilds memory,
+as it does today. There is nothing half run to resume: every operation either
+committed whole or did not happen. An operation queued but not committed when
+the service stopped is lost; its caller never got a reply and retries with
+the same identity. Nodes resend until they get an acknowledgement (see
+"Messages from nodes"), and the housekeeper rediscovers its work from state.
+
+### What the journal holds and what it does not
+
+The journal holds the log position and the outcome record of each committed
+operation, so that retries are recognised, and a **summary of each recent
+operation** by position, so that operators can see what the control path has
+done (see "Observing the journal"). It is not the state itself, and it is not
+the history the state is derived from: the store remains the record of what
+is true. Outcome records are kept only as long as a caller might retry, and
+summaries only up to a fixed count.
+
+### Observing the journal
+
+The admin API lists the most recent committed operations:
+
+```
+GET /admin/journal?limit=N[&before=P]
+X-API-Key: <key with read permission>
+```
+
+It returns up to `N` operations, newest first, with positions below `P` if
+`before` is given, so an operator can page back through what is kept: the
+next page's `before` is the last position on this one. `N` defaults to 50 and
+is capped at 1000, the number of summaries kept. A key without read
+permission gets `403`.
+
+The response is a JSON object:
+
+- `position`: the current log position, that of the last committed
+  operation;
+- `queued`: the number of operations waiting in the queue, so an applier that
+  is held up (for example by an unreachable store) shows as a queue that
+  grows while the position stays put;
+- `operations`: the summaries, newest first.
+
+Each summary is written in its operation's own commit and has these fields:
+
+- `position` and `time` (Unix seconds): its log position and commit time;
+- `kind` (for example `disconnect`) and `id`, its identity;
+- `requested_by`: who asked for it, `node <address>` or `service <name>` for
+  the visa service's own work;
+- `actors`: the actors it names, by ZPR address;
+- `epoch`: the epoch it answered, if it named one (for a disconnect, the
+  session it ends);
+- `cause`: why it was asked for, if its kind carries one (for a disconnect,
+  the reason);
+- `outcome`: `applied`, `rejected` or `superseded`, with `reason` for the
+  last two;
+- `invalidated`: the visas it revoked, if it could invalidate any: `scope`
+  (`actors` or `all`), the `actors` covered and the number of `visas`.
+
+**A summary never holds secrets or attribute values.** No tokens, keys, visa
+key material, challenge responses or attribute values: an attribute change
+is summarised by the attribute keys and source, not what they hold. The
+summary is built from a fixed list of fields per kind, never by serialising
+the operation, so a field added to an operation later does not leak into the
+journal by default.
+
 ## Epochs are log positions
 
 Every epoch the service hands out is the log position of the operation that
