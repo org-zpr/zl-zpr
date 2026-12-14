@@ -42,7 +42,9 @@ Operation identity
   `-`, `_` or `.`. The name is scoped to the API key's owner. Sending the
   same request again with the same name returns the first attempt's
   response without running it again; the same name on a different request
-  gets 422. A malformed or repeated header gets 400. Without the header
+  gets 422. The first attempt's outcome is kept for 600 seconds after it
+  lands: a name used after that is a new operation, so a client must not
+  retry under the same name past that window and expect a replay. A malformed or repeated header gets 400. Without the header
   each request is a new operation.
 
 Notes

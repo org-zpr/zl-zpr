@@ -197,8 +197,9 @@ refused with `400` before anything is queued. The identity is scoped to the
 owner of the API key the request uses, so the same owner sending the same
 name again gets the first attempt's outcome, and another owner using the same
 name asks for another operation; neither can read or replay the other's
-outcome. A request without the header gets an identity the service mints,
-and a retry of it is not recognised. A name used again for a different
+outcome. The outcome record lives 600 seconds, so a name sent again after
+that is a new operation. A request without the header gets an identity the
+service mints, and a retry of it is not recognised. A name used again for a different
 request (another CN, another entry id, another endpoint) is refused with
 `422`. So that a retry gets the same response, an operation whose caller
 needs more than its outcome (a denylist add's entry id and the actors it

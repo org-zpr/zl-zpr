@@ -275,7 +275,12 @@ async fn read_add(asm: &Arc<Assembly>, cn: &str) -> Result<AddReads, StoreError>
     let vs_addr = asm.config.get_vs_addr();
     let reader = asm.actor_mgr.actor_reader();
     let mut targets = Vec::new();
-    for (addr, _) in reader.list_actors(None) {
+    // The listing's CN label comes from the same attribute as the actor's
+    // CN, so only actors listed under `cn` are loaded; `admitted_by` decides.
+    for (addr, listed_cn) in reader.list_actors(None) {
+        if listed_cn.as_deref() != Some(cn) {
+            continue;
+        }
         let Ok(actor) = reader.get_actor_by_zpr_addr(&addr) else {
             continue;
         };
