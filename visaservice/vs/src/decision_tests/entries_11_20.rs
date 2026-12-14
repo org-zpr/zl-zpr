@@ -488,7 +488,11 @@ async fn e18_a_targeted_change_notice_on_oidc_is_refused() {
 // ---------------------------------------------------------------------------
 
 /// Entry 20: a login whose actor write the store refuses changes nothing, in the
-/// admin view or in the store, and a retry succeeds.
+/// admin view or in the store, and the login still lands. Today the caller gets an
+/// error and a retry lands; on the journal's applier the login waits while the
+/// store refuses its commit (a refusal is waited out, like an unreachable store)
+/// and lands whole once the store accepts it. Either way nothing of the login is
+/// visible while the store refuses it.
 #[tokio::test]
 async fn e20_a_refused_actor_write_changes_nothing() {
     local(async {
@@ -504,18 +508,32 @@ async fn e20_a_refused_actor_write_changes_nothing() {
         assert!(!before.is_empty(), "no persisted records under {zode_key}");
 
         h.db.set_key_fault("actor:", FaultMode::Reject);
-        assert!(
-            zode.login(net.n("zode"), oidc_claims("alice"))
-                .await
-                .is_err()
-        );
-        h.db.set_key_fault("actor:", FaultMode::None);
-        assert!(h.attr(zode.addr, "user.sub").await.is_empty());
-        assert_eq!(persisted(), before, "the refused login changed the store");
-
-        zode.login(net.n("zode"), oidc_claims("alice"))
-            .await
-            .expect("login retried");
+        let mut login = Box::pin(zode.login(net.n("zode"), oidc_claims("alice")));
+        let bound = Duration::from_secs(5);
+        match tokio::time::timeout(Duration::from_millis(200), &mut login).await {
+            // Today: refused with an error; nothing changed, and a retry lands.
+            Ok(refused) => {
+                assert!(refused.is_err(), "a refused login must not succeed");
+                h.db.set_key_fault("actor:", FaultMode::None);
+                assert!(h.attr(zode.addr, "user.sub").await.is_empty());
+                assert_eq!(persisted(), before, "the refused login changed the store");
+                tokio::time::timeout(bound, zode.login(net.n("zode"), oidc_claims("alice")))
+                    .await
+                    .expect("the retry must not hang")
+                    .expect("login retried");
+            }
+            // The applier: still waiting. With the store still refusing, no part
+            // of the login is visible; once it accepts, the login lands whole.
+            Err(_) => {
+                assert!(h.attr(zode.addr, "user.sub").await.is_empty());
+                assert_eq!(persisted(), before, "the refused login changed the store");
+                h.db.set_key_fault("actor:", FaultMode::None);
+                tokio::time::timeout(bound, login)
+                    .await
+                    .expect("the login must land once the store accepts it")
+                    .expect("the login lands");
+            }
+        }
         assert_eq!(h.attr(zode.addr, "user.sub").await, ["alice"]);
     })
     .await;
