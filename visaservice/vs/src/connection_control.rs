@@ -9388,29 +9388,37 @@ pub(crate) mod tests {
         generation: u64,
     ) -> Result<crate::visa_mgr::VisaWithMetadata, ServiceError> {
         let files = FILES_ADDR.parse().unwrap();
-        create_zode_visa_read_at(asm, addr, 40000, files, FILES_PORT, "", generation).await
+        create_zode_visa_read_at(
+            asm,
+            addr,
+            (addr, 40000),
+            (files, FILES_PORT),
+            "",
+            generation,
+        )
+        .await
     }
 
-    /// Store a visa held by the Zode at `addr` for the flow from it (port
-    /// `src_port`) to `dst`:`port`, from the policy source `zpl`, decided by a request that read the in-progress mark at
-    /// `generation`; returns the outcome of `create_visa`. No policy is
-    /// evaluated: the visa is stored as if the request had been allowed.
+    /// Store a visa held by the Zode at `addr` for the TCP flow `from` ->
+    /// `to` (address, port), from the policy source `zpl`, decided by a
+    /// request that read the in-progress mark at `generation`; returns the
+    /// outcome of `create_visa`. No policy is evaluated: the visa is stored
+    /// as if the request had been allowed.
     pub(crate) async fn create_zode_visa_read_at(
         asm: &Arc<Assembly>,
         addr: IpAddr,
-        src_port: u16,
-        dst: IpAddr,
-        port: u16,
+        from: (IpAddr, u16),
+        to: (IpAddr, u16),
         zpl: &str,
         generation: u64,
     ) -> Result<crate::visa_mgr::VisaWithMetadata, ServiceError> {
         use libeval::eval_result::{Direction, Hit};
         use libeval::route::Route;
         let pdesc = zpr::vsapi_types::PacketDesc::new_tcp(
-            &addr.to_string(),
-            &dst.to_string(),
-            src_port,
-            port,
+            &from.0.to_string(),
+            &to.0.to_string(),
+            from.1,
+            to.1,
         )
         .unwrap();
         asm.visa_mgr

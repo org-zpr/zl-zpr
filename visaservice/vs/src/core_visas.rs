@@ -80,10 +80,16 @@ fn vss_five_tuple(
 
 /// Whether `ft`, the five-tuple of a visa of `node`, is that of one of the node's core
 /// visas: its VSAPI pair ([vsapi_five_tuples]), or the visa service's VSS connection to it
-/// (`vs:0 -> node:port`, [vss_five_tuple], for whichever port the node registered: only its
-/// VSS worker holds it). Core visas follow the node's join and are revoked only when the
-/// join is over.
-pub(crate) fn is_core_flow(asm: &Assembly, node: &IpAddr, ft: &VsapiFiveTuple) -> bool {
+/// ([vss_five_tuple]) at `vss_port`, the port the node registered its VSS at
+/// (`node:<z>:vss`). A node that registered none has no VSS visa, and a flow from the visa
+/// service to any other port of the node is not one. Core visas follow the node's join and
+/// are revoked only when the join is over.
+pub(crate) fn is_core_flow(
+    asm: &Assembly,
+    node: &IpAddr,
+    vss_port: Option<u16>,
+    ft: &VsapiFiveTuple,
+) -> bool {
     // Equal as flows: both addresses, the protocol and both ports.
     let same = |core: &VsapiFiveTuple| {
         (core.source_addr, core.dest_addr, core.l4_protocol)
@@ -91,7 +97,7 @@ pub(crate) fn is_core_flow(asm: &Assembly, node: &IpAddr, ft: &VsapiFiveTuple) -
             && (core.source_port, core.dest_port) == (ft.source_port, ft.dest_port)
     };
     let vsapi = vsapi_five_tuples(asm, node).ok();
-    let vss = vss_five_tuple(asm, node, ft.dest_port).ok();
+    let vss = vss_port.and_then(|port| vss_five_tuple(asm, node, port).ok());
     vsapi.iter().flatten().chain(vss.iter()).any(same)
 }
 

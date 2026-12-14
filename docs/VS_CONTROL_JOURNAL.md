@@ -897,11 +897,14 @@ to the control path keeps them passing:
   the plan revokes every live visa of the actor unjudged: unknown means no,
   and the node asks again. Visas that follow the node's join rather than
   its attributes are not: a bootstrap visa is judged by its peering, as
-  before, and a core visa (the VS-API pair and the VSS visa, matched by
-  their exact flows, `core_visas::is_core_flow`) is never revoked by a
-  reauthorize, fallback or not. Core visas are revoked only when the join
-  is over, since nothing renews a revoked one. The obligation sweep this
-  replaces had the same gap.
+  before, and a core visa is never revoked by a reauthorize, fallback or
+  not. Core visas are the VS-API pair and the VSS visa, matched by their
+  exact flows (`core_visas::is_core_flow`); the VSS visa only at the port
+  the node registered (`node:<z>:vss`, read on the applier before the plan,
+  so no `registerVss` lands in between), and a node that registered none
+  has no VSS visa. Core visas are revoked only when the join is over, since
+  nothing renews a revoked one. The obligation sweep this replaces had the
+  same gap.
 - **Open: a denylist add that races a connect or a join (J2; J3 closes
   it).** A join, a connect and a reauthorize read the bootstrap denylist
   under the applier's locks, before their plan. An administrative denylist

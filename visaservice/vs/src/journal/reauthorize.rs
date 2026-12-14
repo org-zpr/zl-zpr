@@ -29,7 +29,7 @@ use crate::connection_control::{
 };
 use crate::core_visas::is_core_flow;
 use crate::counters::CounterType;
-use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
+use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
@@ -195,14 +195,34 @@ pub(super) async fn run(
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.renewed).await;
     let may_revoke = request.may_revoke();
+    // The port the node registered its VSS at, which tells its VSS visa
+    // apart from any other flow from the visa service to it. Read here, on
+    // the applier: a `registerVss` is an applier operation too, so none can
+    // land between this read and the commit. Only a reauthorize that may
+    // revoke judges visas, so only it reads.
+    let vss_port = if may_revoke && !denylisted {
+        let nodes = NodeRepo::new(asm.state_db.clone());
+        super::until_answered("the node's registered VSS", || nodes.get_node_vss(&addr))
+            .await
+            .map(|vss| vss.map(|vss| vss.port()))
+    } else {
+        Ok(None)
+    };
     let in_progress = may_revoke.then(|| asm.journal.mark.begin(Scope::Actors([addr].into())));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
-    let mut plan = if denylisted {
-        Plan::none(Outcome::Rejected("not authorized".into()))
-    } else {
-        plan(asm, request, may_revoke, &actor_writes, &visa_writes)
+    let mut plan = match (denylisted, vss_port) {
+        (true, _) => Plan::none(Outcome::Rejected("not authorized".into())),
+        (false, Err(e)) => Plan::none(Outcome::Rejected(format!("{e}"))),
+        (false, Ok(vss_port)) => plan(
+            asm,
+            request,
+            may_revoke,
+            vss_port,
+            &actor_writes,
+            &visa_writes,
+        ),
     };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -264,11 +284,13 @@ pub(super) async fn run(
 /// and, if so, the actor it writes and every store key it changes. The caller
 /// holds the locks and the held writes [run] takes, and the mark over the
 /// actor if `may_revoke` ([Reauthorize::may_revoke]): only then are the
-/// actor's visas judged.
+/// actor's visas judged. `vss_port` is the port the node registered its VSS
+/// at, if any ([no_longer_allowed]).
 fn plan(
     asm: &Assembly,
     request: &Reauthorize,
     may_revoke: bool,
+    vss_port: Option<u16>,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
@@ -329,7 +351,7 @@ fn plan(
     // the node asks again. Its core visas and bootstrap visas follow its
     // join, not its attributes ([no_longer_allowed]).
     let visas = if may_revoke {
-        let revoked = no_longer_allowed(asm, visa_writes, &actor, !without_enrichment);
+        let revoked = no_longer_allowed(asm, visa_writes, &actor, vss_port, !without_enrichment);
         match visa_writes.plan_revocation_of(&revoked) {
             Ok(visas) => Some(visas),
             Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
@@ -353,15 +375,17 @@ fn plan(
 /// every other actor as memory holds it. A visa that cannot be judged is
 /// revoked: unknown means no. A visa whose other actor is not stored (an
 /// anonymous AAA actor) is kept, as the sweep keeps it. The node's core
-/// visas (`core_visas::is_core_flow`) are never revoked here: they follow its
-/// join, not its attributes, are revoked only when the join is over, and
-/// nothing renews one revoked. When `actor` was not re-enriched (`enriched`
+/// visas (`core_visas::is_core_flow`; its VSS visa only at `vss_port`, the
+/// port it registered, and none if it registered none) are never revoked
+/// here: they follow its join, not its attributes, are revoked only when the
+/// join is over, and nothing renews one revoked. When `actor` was not re-enriched (`enriched`
 /// false), its trusted-service attributes are unknown, so every other visa
 /// is revoked unjudged, except a bootstrap visa, which its peering decides.
 fn no_longer_allowed(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
     actor: &Actor,
+    vss_port: Option<u16>,
     enriched: bool,
 ) -> Vec<u64> {
     let addr = *actor
@@ -384,7 +408,7 @@ fn no_longer_allowed(
         .into_iter()
         .filter(|(id, metadata)| {
             let bootstrap = metadata.zpl == BOOTSTRAP_VISA_ZPL;
-            let core = is_core_flow(asm, &addr, &metadata.five_tuple);
+            let core = is_core_flow(asm, &addr, vss_port, &metadata.five_tuple);
             revokes(bootstrap, core, enriched, || {
                 match visa_verdict(asm, metadata, &policy, actor_at) {
                     Ok(verdict) => Some(verdict),
@@ -472,6 +496,7 @@ mod tests {
     use crate::db::{FakeDb, FaultMode};
     use crate::visareq_worker::race_gate;
     use openssl::pkey::{PKey, Private};
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     /// A Zode logged in on a fake store, with a visa to `files` that its login
@@ -743,10 +768,12 @@ mod tests {
     /// visa of the actor rather than judging them on the attributes left:
     /// unknown means no. Here the `files` visa is allowed only while the
     /// trusted-service attribute `device.quarantined` is not `true`; judged
-    /// without that attribute it would be kept. The Zode's core visa follows
-    /// its join, not its attributes, and is kept, so the Zode keeps its
-    /// control channel; another visa to the visa service's address is not a
-    /// core visa, and is revoked.
+    /// without that attribute it would be kept. The Zode's core visas (its
+    /// VS-API flow, and its VSS flow at the port it registered) follow its
+    /// join, not its attributes, and are kept, so the Zode keeps its control
+    /// channel. Other flows to or from the visa service's address are not
+    /// core visas, and are revoked: a VSS-shaped flow counts only at the
+    /// registered port.
     #[tokio::test]
     async fn test_a_logout_without_re_enrichment_revokes_every_visa_of_the_actor() {
         for (cn, moved) in [("zode-357r11.zpr", true), ("zode-357r12.zpr", false)] {
@@ -782,8 +809,15 @@ mod tests {
                 .await
                 .unwrap();
             let visa = create_zode_files_visa(&asm, addr).await;
-            // The Zode's VS-API request flow (a core visa), and another flow
-            // to the visa service's address, which is not one.
+            // The Zode's VS-API request flow and its VSS flow at the port it
+            // registered (core visas), and two flows that are not: one to the
+            // visa service's address, one from it to another port of the Zode.
+            let vss_port = 9877;
+            let registered = SocketAddr::new(addr, vss_port);
+            asm.state_db
+                .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&addr, &registered).unwrap()])
+                .await
+                .unwrap();
             let vs_addr = asm.config.get_vs_addr();
             let vsapi_port = asm
                 .config
@@ -792,14 +826,19 @@ mod tests {
                 .unwrap_or(crate::config::VSAPI_PORT);
             let generation = asm.journal.mark.read().start();
             let mut to_vs = Vec::new();
-            for (src_port, port) in [(0, vsapi_port), (40000, 5002)] {
-                let stored =
-                    create_zode_visa_read_at(&asm, addr, src_port, vs_addr, port, "", generation)
-                        .await
-                        .expect("the visa to the visa service is stored");
+            let flows = [
+                ((addr, 0), (vs_addr, vsapi_port)),
+                ((vs_addr, 0), (addr, vss_port)),
+                ((addr, 40000), (vs_addr, 5002)),
+                ((vs_addr, 0), (addr, vss_port + 1)),
+            ];
+            for (from, to) in flows {
+                let stored = create_zode_visa_read_at(&asm, addr, from, to, "", generation)
+                    .await
+                    .expect("the visa is stored");
                 to_vs.push(stored.visa.issuer_id);
             }
-            let [core, other] = to_vs[..] else {
+            let [vsapi, vss, other, not_vss] = to_vs[..] else {
                 unreachable!()
             };
 
@@ -831,8 +870,13 @@ mod tests {
                 .unwrap();
             assert!(revoked.contains(&visa), "moved: {moved}: visa kept");
             assert!(
-                !revoked.contains(&core),
-                "moved: {moved}: core visa revoked"
+                !revoked.contains(&vsapi),
+                "moved: {moved}: VS-API visa revoked"
+            );
+            assert!(!revoked.contains(&vss), "moved: {moved}: VSS visa revoked");
+            assert!(
+                revoked.contains(&not_vss),
+                "moved: {moved}: unregistered port kept"
             );
             assert!(
                 revoked.contains(&other),
@@ -878,9 +922,8 @@ mod tests {
         let bootstrap = create_zode_visa_read_at(
             &z.asm,
             z.addr,
-            0,
-            vs_addr,
-            vsapi_port,
+            (z.addr, 0),
+            (vs_addr, vsapi_port),
             BOOTSTRAP_VISA_ZPL,
             generation,
         )
