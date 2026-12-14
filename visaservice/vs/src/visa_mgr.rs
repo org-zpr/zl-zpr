@@ -1938,7 +1938,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -1976,7 +1976,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2027,7 +2027,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2077,7 +2077,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2163,7 +2163,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2202,7 +2202,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();

@@ -485,6 +485,7 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
         valid_node_addrs,
         stopped_workers,
         reconciled,
+        set_apart,
     } = policy_pass_guarded(asm, snapshot_vinst, &unrefreshed).await?
     else {
         return Ok(false);
@@ -530,6 +531,13 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
     }
     push_policy_to_nodes(asm, &psnap, &valid_node_addrs, recorded.is_ok()).await;
     recorded?;
+    // The rest of the pass is done; the nodes whose disconnect was rejected
+    // are judged again by the next one.
+    if !set_apart.is_empty() {
+        return Err(ServiceError::Internal(format!(
+            "the disconnect of nodes {set_apart:?}, which the policy no longer approves, was rejected"
+        )));
+    }
 
     // The visa sweep the caller runs next re-checks every live visa against this
     // policy, including one requested between the install and this pass: it was
@@ -557,6 +565,11 @@ enum LockedPass {
         stopped_workers: Vec<(Option<crate::vss_mgr::VssHandle>, IpAddr)>,
         /// Link reconciliation result, returned after the workers are stopped.
         reconciled: Result<(), ServiceError>,
+        /// Nodes the policy no longer approves whose disconnect the applier
+        /// rejected: neither judged valid nor disconnected again by this pass.
+        /// The caller fails the pass once the rest of it is done, so a later
+        /// pass judges them again.
+        set_apart: Vec<IpAddr>,
     },
 }
 
@@ -565,16 +578,20 @@ enum LockedPass {
 /// with the guard released -- the control journal's applier takes it itself
 /// (`docs/VS_CONTROL_JOURNAL.md`) -- and the nodes are judged again under a new
 /// guard, so the links are reconciled on a node set the policy wholly approves.
-/// Each round removes nodes, and a node the policy no longer approves cannot
-/// rejoin under it, so the loop ends.
+/// Each round removes nodes or sets apart a node whose disconnect was
+/// rejected, and a node the policy no longer approves cannot rejoin under it,
+/// so the loop ends. A rejected disconnect does not stop the pass: the node is
+/// set apart ([LockedPass::Applied::set_apart]) and the rest of the pass goes
+/// on.
 async fn policy_pass_guarded(
     asm: &Arc<Assembly>,
     refreshed_vinst: u64,
     unrefreshed: &HashSet<IpAddr>,
 ) -> Result<LockedPass, ServiceError> {
+    let mut set_apart = HashSet::new();
     loop {
         let ops = asm.topo_mgr.ops().await;
-        let locked = policy_pass_locked(asm, &ops, refreshed_vinst, unrefreshed).await;
+        let locked = policy_pass_locked(asm, &ops, refreshed_vinst, unrefreshed, &set_apart).await;
         drop(ops);
         let disconnects = match locked? {
             LockedPass::Invalid(disconnects) => disconnects,
@@ -596,12 +613,11 @@ async fn policy_pass_guarded(
             })?;
             // A superseded disconnect found the node gone or in a new session; the
             // next round judges what is there now. A rejected one would be judged
-            // invalid and rejected again, so the pass fails and is retried later.
+            // invalid and rejected again, so the node is set apart for the rest of
+            // the pass, which fails once done and is retried later.
             if let crate::journal::Outcome::Rejected(why) = outcome {
                 error!(target: EVENT, "disconnect of {naddr} rejected: {why}");
-                return Err(ServiceError::Internal(format!(
-                    "disconnect of {naddr} rejected: {why}"
-                )));
+                set_apart.insert(naddr);
             }
         }
     }
@@ -614,6 +630,9 @@ async fn policy_pass_guarded(
 /// return them ([LockedPass::Invalid]) for the caller to disconnect with the guard
 /// released. Otherwise reconcile links, revoke visas over links taken down and set
 /// apart the nodes those links cut off from the visa service ([nodes_cut_off]).
+///
+/// `set_apart` are nodes whose disconnect the applier rejected earlier in the
+/// pass: they are left out, neither judged valid nor returned again.
 ///
 /// `unrefreshed` are the actors whose attribute refresh failed: their claims are
 /// indeterminate, so their services are not recalculated (a policy condition a
@@ -631,6 +650,7 @@ async fn policy_pass_locked(
     ops: &TopoOps<'_>,
     refreshed_vinst: u64,
     unrefreshed: &HashSet<IpAddr>,
+    set_apart: &HashSet<IpAddr>,
 ) -> Result<LockedPass, ServiceError> {
     let psnap = asm.policy_mgr.get_current_snapshot();
     if psnap.vinst() != refreshed_vinst {
@@ -641,7 +661,9 @@ async fn policy_pass_locked(
 
     // The new policy may invalidate some existing nodes. Read the live-node set
     // under the guard, so the pass cannot re-add a node that has disconnected.
-    let connected_node_addrs = asm.actor_mgr.list_node_addrs().await?;
+    // A node set apart (its disconnect was rejected) is not judged again.
+    let mut connected_node_addrs = asm.actor_mgr.list_node_addrs().await?;
+    connected_node_addrs.retain(|naddr| !set_apart.contains(naddr));
 
     // Recalculate each node's services under the new policy before judging it
     // (zl-zipline#273): a node still offering a service the policy deleted would
@@ -759,6 +781,7 @@ async fn policy_pass_locked(
         valid_node_addrs,
         stopped_workers,
         reconciled,
+        set_apart: set_apart.iter().copied().collect(),
     })
 }
 
@@ -1319,7 +1342,7 @@ pub(crate) mod tests {
         reconcile_obligations(&asm).await;
 
         // The request has read its state; the disconnect and its pass run.
-        let generation = asm.journal.mark.read();
+        let generation = asm.journal.mark.read().start();
         crate::journal::disconnect(
             &asm,
             addr,
@@ -1418,6 +1441,69 @@ pub(crate) mod tests {
         );
     }
 
+    /// A policy pass carries on past a node whose disconnect is rejected: the
+    /// other node the policy no longer approves is still disconnected, and the
+    /// pass reaches its end with the rejected node set apart (J1 review, P2).
+    #[tokio::test]
+    async fn test_policy_pass_carries_on_past_a_rejected_disconnect() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{make_adapter_actor_defexp, policy_with_peerings_and_node_cns};
+        let (asm, _event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        let mut nodes = Vec::new();
+        for (addr, cn, substrate) in [
+            ("fd5a:5052::3a1", "node-3a1", "[fd5a:5052::13a1]:1234"),
+            ("fd5a:5052::3a2", "node-3a2", "[fd5a:5052::13a2]:1234"),
+        ] {
+            asm.actor_mgr
+                .add_node(
+                    &make_node_actor_defexp(addr, cn, substrate),
+                    false,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            let node: IpAddr = addr.parse().unwrap();
+            asm.topo_mgr.add_node(node).unwrap();
+            nodes.push(node);
+        }
+        // The first node's disconnect is rejected: its docking set does not decode.
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &make_adapter_actor_defexp("fd5a:5052::3a3", "adapter-3a3"),
+                &nodes[0],
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let docking = db
+            .dump(&["node:"])
+            .into_keys()
+            .find(|key| key.ends_with(":connections"))
+            .unwrap();
+        db.sadd(&docking, "not-an-address").await.unwrap();
+        // The policy admits neither node.
+        let other: IpAddr = "fd5a:5052::3a9".parse().unwrap();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(policy_with_peerings_and_node_cns(
+                &[],
+                &[(other, "node-other")],
+            ))
+            .await
+            .unwrap();
+
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        let pass = policy_pass_guarded(&asm, vinst, &HashSet::new()).await;
+        let Ok(LockedPass::Applied { set_apart, .. }) = pass else {
+            panic!("the pass must reach its end");
+        };
+        assert_eq!(set_apart, vec![nodes[0]]);
+        let live = asm.actor_mgr.list_node_addrs().await.unwrap();
+        assert!(live.contains(&nodes[0]), "the rejected node stays");
+        assert!(!live.contains(&nodes[1]), "the other node is disconnected");
+    }
+
     /// zl-zipline#290, changed by the control journal (zl-zipline#356): a disconnect
     /// records no obligation, a reconciler pass judges the state either before or after
     /// it, and its mark covers the visa reads its plan makes. A visa request that read its state
@@ -1437,7 +1523,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let start = asm.journal.mark.read();
+        let start = asm.journal.mark.read().start();
 
         let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let disconnect = tokio::spawn({
@@ -2049,9 +2135,15 @@ pub(crate) mod tests {
 
         let outcome = {
             let ops = asm.topo_mgr.ops().await;
-            policy_pass_locked(&asm, &ops, refreshed_vinst, &HashSet::new())
-                .await
-                .unwrap()
+            policy_pass_locked(
+                &asm,
+                &ops,
+                refreshed_vinst,
+                &HashSet::new(),
+                &HashSet::new(),
+            )
+            .await
+            .unwrap()
         };
         assert!(matches!(outcome, LockedPass::Deferred));
         assert_eq!(asm.actor_mgr.list_node_addrs().await.unwrap(), vec![a]);
@@ -2320,7 +2412,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + Duration::from_secs(3600),
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap()

@@ -9024,7 +9024,7 @@ pub(crate) mod tests {
 
         // A pass overlaps the request, so its commit check refuses the visa, and the
         // revoke write fails.
-        let generation = asm.journal.mark.read();
+        let generation = asm.journal.mark.read().start();
         record_attribute_obligation(&asm).await;
         let pass = asm.revocations.start_pass().await.unwrap();
         let (parked, resume) = race_gate::arm(addr, race_gate::Point::AfterStore);
@@ -9266,7 +9266,7 @@ pub(crate) mod tests {
 
     /// Create a live visa held by the Zode for the Zode -> `files` flow.
     pub(crate) async fn create_zode_files_visa(asm: &Arc<Assembly>, addr: IpAddr) -> u64 {
-        create_zode_files_visa_read_at(asm, addr, asm.journal.mark.read())
+        create_zode_files_visa_read_at(asm, addr, asm.journal.mark.read().start())
             .await
             .expect("visa must be created")
             .visa

@@ -1006,7 +1006,7 @@ pub async fn try_create_sweep_visa_on_route(
             0,
             vinst,
             SystemTime::now() + DEFAULT_EXPIRES,
-            asm.journal.mark.read(),
+            asm.journal.mark.read().start(),
         )
         .await?;
     Ok(vwmd.visa.issuer_id)

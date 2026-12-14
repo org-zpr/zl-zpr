@@ -21,14 +21,15 @@ use crate::db::{DbConnection, DbOp};
 use crate::error::StoreError;
 use crate::journal::{Committed, OpId};
 
-const KEY_POSITION: &str = "journal:position";
+/// The key of the log position.
+pub const KEY_POSITION: &str = "journal:position";
 const KEY_OUTCOME: &str = "journal:outcome";
 const KEY_SUMMARIES: &str = "journal:summaries";
 
 /// How long an outcome record is kept: longer than any caller keeps
 /// retrying the same operation. A node retries a VS-API call within its RPC
 /// timeout (10 s), an administrator within minutes.
-pub const OUTCOME_RETENTION_SECS: i64 = 600;
+pub const OUTCOME_RETENTION_SECS: u64 = 600;
 
 /// How many operation summaries are kept. Each commit adds one and, once
 /// there are this many, deletes the oldest.
@@ -68,6 +69,17 @@ impl JournalRepo {
         Ok((position, summaries))
     }
 
+    /// The summary committed at `position`, if it is still kept.
+    ///
+    /// ## Errors
+    /// A store error, or `InvalidData` if the summary does not decode.
+    pub async fn summary(&self, position: u64) -> Result<Option<JournalEntry>, StoreError> {
+        match self.db.hget(KEY_SUMMARIES, &position.to_string()).await? {
+            None => Ok(None),
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+        }
+    }
+
     /// The outcome record of the operation `id`, if it committed within the
     /// retention.
     ///
@@ -102,9 +114,10 @@ pub fn commit_ops(
             key: outcome_key(id),
             value: serde_json::to_vec(committed)?,
         },
-        DbOp::Expire {
+        DbOp::ExpireAt {
             key: outcome_key(id),
-            seconds: OUTCOME_RETENTION_SECS,
+            at: std::time::SystemTime::now()
+                + std::time::Duration::from_secs(OUTCOME_RETENTION_SECS),
         },
         DbOp::HSet {
             hash_key: KEY_SUMMARIES.to_string(),

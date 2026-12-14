@@ -2118,7 +2118,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2499,7 +2499,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2515,7 +2515,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2531,7 +2531,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2858,7 +2858,7 @@ pub(crate) mod tests {
                 policy_version,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2915,7 +2915,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2970,7 +2970,7 @@ pub(crate) mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.journal.mark.read(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();

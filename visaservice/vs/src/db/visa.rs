@@ -268,7 +268,7 @@ impl VisaRepo {
         //
         // INVARIANT B: dropping this read guard is safe — backing blocks other
         // writers, so these entries can't change under us before the apply.
-        let writes: Vec<(u64, Option<(String, u64)>)> = {
+        let writes: Vec<(u64, Option<(String, SystemTime)>)> = {
             let store = self.inner.store.read().unwrap();
             let ids: Vec<u64> = store
                 .by_node
@@ -283,13 +283,12 @@ impl VisaRepo {
                 if !entry.node_states.contains_key(node_addr) {
                     continue;
                 }
-                let ttl = remaining_secs(entry.deadline);
-                let json = if ttl > 0 {
+                let json = if remaining_secs(entry.deadline) > 0 {
                     let mut new_states = entry.node_states.clone();
                     new_states.remove(node_addr);
                     let record =
                         build_record(&entry.visa, &entry.metadata, &new_states, entry.commit)?;
-                    Some((serde_json::to_string(&record)?, ttl))
+                    Some((serde_json::to_string(&record)?, entry.visa.expires))
                 } else {
                     None
                 };
@@ -300,19 +299,16 @@ impl VisaRepo {
 
         // Redis first, as one atomic pipeline: all rewrites land or none do, so a
         // mid-flight failure can no longer half-clear Redis while memory keeps the
-        // node (SetBin + Expire per record, matching set_ex semantics).
+        // node (SetBin + ExpireAt per record: the visa's own expiry).
         let mut ops = Vec::new();
         for (id, json) in &writes {
-            if let Some((json, ttl)) = json {
+            if let Some((json, expires)) = json {
                 let key = visa_key_for_visa(*id);
                 ops.push(DbOp::SetBin {
                     key: key.clone(),
                     value: json.clone().into_bytes(),
                 });
-                ops.push(DbOp::Expire {
-                    key,
-                    seconds: *ttl as i64,
-                });
+                ops.push(DbOp::ExpireAt { key, at: *expires });
             }
         }
         if !ops.is_empty() {
@@ -786,8 +782,8 @@ pub struct HeldVisaWrites<'repo> {
 }
 
 /// What a revocation makes of one visa: its new per-node states, its record
-/// as JSON and its TTL in seconds, or `None` to delete it.
-type VisaRewrite = Option<(HashMap<IpAddr, NodeState>, String, u64)>;
+/// as JSON and its expiry (the visa's own), or `None` to delete it.
+type VisaRewrite = Option<(HashMap<IpAddr, NodeState>, String, SystemTime)>;
 
 /// A revocation planned under [HeldVisaWrites]: each visa it rewrites, with
 /// its new per-node states (`None` deletes the visa), for its holder to commit
@@ -857,7 +853,7 @@ impl HeldVisaWrites<'_> {
             }
             let record = build_record(&entry.visa, &entry.metadata, &states, entry.commit)?;
             let json = serde_json::to_string(&record)?;
-            rewrites.push((id, Some((states, json, remaining_secs(entry.deadline)))));
+            rewrites.push((id, Some((states, json, entry.visa.expires))));
         }
         Ok(VisaRevocation { rewrites, departed })
     }
@@ -869,15 +865,13 @@ impl HeldVisaWrites<'_> {
             let key = visa_key_for_visa(*id);
             match rewrite {
                 None => ops.push(DbOp::Del(key)),
-                Some((_, json, ttl)) => {
+                Some((_, json, expires)) => {
                     ops.push(DbOp::SetBin {
                         key: key.clone(),
                         value: json.clone().into_bytes(),
                     });
-                    ops.push(DbOp::Expire {
-                        key,
-                        seconds: *ttl as i64,
-                    });
+                    // Absolute: a commit sent again does not move it.
+                    ops.push(DbOp::ExpireAt { key, at: *expires });
                 }
             }
         }
@@ -1162,6 +1156,36 @@ mod test {
             record.metadata.requesting_node,
             entry.metadata.requesting_node
         );
+    }
+
+    /// A revocation writes the visa's own expiry as an absolute time, so a
+    /// commit sent again later does not move it (J1 review).
+    #[tokio::test]
+    async fn test_a_revocation_keeps_the_visas_expiry() {
+        let db = Arc::new(FakeDb::new());
+        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let node: IpAddr = "fd5a:5052::1".parse().unwrap();
+        let visa = make_visa(43, Duration::from_secs(60));
+        let expires = visa.expires;
+        repo.store_visa(
+            &visa,
+            md(node),
+            NodeVisaState::Installed,
+            CommitState::Committed,
+        )
+        .await
+        .unwrap();
+        let held = repo.hold().await;
+        let revocation = held.plan_revocation(&[md(node).five_tuple.source_addr], None).unwrap();
+        let expiries: Vec<_> = held
+            .ops(&revocation)
+            .into_iter()
+            .filter_map(|op| match op {
+                DbOp::ExpireAt { at, .. } => Some(at),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expiries, vec![expires]);
     }
 
     // --- retargeted behavioral tests ---

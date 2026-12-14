@@ -238,14 +238,14 @@ async fn main() -> std::process::ExitCode {
     let vk_client = redis::Client::open(vk_uri).expect("failed to create ValKey redis client");
     debug!(target: MAIN, "connecting to ValKey at {}...", vk_uri);
 
-    let mut vk_conn = redis::aio::ConnectionManager::new(vk_client)
+    let mut vk_conn = redis::aio::ConnectionManager::new(vk_client.clone())
         .await
         .expect("failed to get redis connection");
 
     let res: String = vk_conn.ping().await.expect("failed to ping ValKey server");
     info!(target: MAIN, "connected to ValKey at {vk_uri}, ping response: {}", res);
 
-    let db_handle = Arc::new(db::RedisDb::new(vk_conn));
+    let db_handle = Arc::new(db::RedisDb::new(vk_client, vk_conn));
 
     let vslock_desc = LockDescriptor::new(
         LockType::VsInstance,
@@ -452,17 +452,18 @@ async fn main() -> std::process::ExitCode {
     // The in-progress mark, set by the journal's applier and by the revocation
     // ledger's passes, and checked by the visa path.
     let mark = Arc::new(journal::mark::InvalidationMark::default());
-    let journal = match journal::Journal::load(db_handle.clone(), mark.clone()).await {
-        Ok(journal) => journal,
-        Err(e) => {
-            return exit_after_startup_error(
-                &format!("failed to load the control journal: {e}"),
-                || local_set.run_until(js.shutdown()),
-                || release_held_locks(db_handle.as_ref()),
-            )
-            .await;
-        }
-    };
+    let journal =
+        match journal::Journal::load(db_handle.clone(), mark.clone(), vslock_desc.clone()).await {
+            Ok(journal) => journal,
+            Err(e) => {
+                return exit_after_startup_error(
+                    &format!("failed to load the control journal: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
+            }
+        };
     let revocations = Arc::new(RevocationLedger::new(
         db_handle.clone(),
         actor_repo.reader(),

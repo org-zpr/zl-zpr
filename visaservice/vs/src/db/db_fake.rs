@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
-use crate::db::{DbConnection, DbOp, DbResult, LockDescriptor};
+use crate::db::{DbConnection, DbOp, DbResult, Fenced, LockDescriptor};
 
 /// Fault-injection mode for a specific write op, used by write-through tests.
 #[allow(dead_code)]
@@ -45,6 +45,9 @@ pub struct FakeDb {
     key_fault: std::sync::Mutex<Option<(String, FaultMode)>>,
     /// See [FakeDb::once_fault_hit].
     once_fault_hit: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
+    /// How many of the next fenced commits find a watched key written
+    /// between their read and their EXEC ([FakeDb::fire_watch]).
+    watch_fires: std::sync::atomic::AtomicU32,
 }
 
 #[allow(dead_code)]
@@ -74,7 +77,18 @@ impl FakeDb {
             scan_fault: std::sync::Mutex::new(FaultMode::None),
             key_fault: std::sync::Mutex::new(None),
             once_fault_hit: std::sync::Mutex::new(None),
+            watch_fires: 0.into(),
         }
+    }
+
+    /// Make the next `times` fenced commits abort as a real store's do when a
+    /// watched key is written between their read and their EXEC (the
+    /// instance lock renewed, say): nothing applies and the commit answers
+    /// [Fenced::Aborted].
+    #[allow(dead_code)]
+    pub fn fire_watch(&self, times: u32) {
+        self.watch_fires
+            .store(times, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Inject a fault mode on the next (and subsequent) `set_ex` calls.
@@ -178,7 +192,7 @@ fn op_key(op: &DbOp) -> &str {
     match op {
         DbOp::Del(key)
         | DbOp::SetBin { key, .. }
-        | DbOp::Expire { key, .. }
+        | DbOp::ExpireAt { key, .. }
         | DbOp::SRem { set_key: key, .. }
         | DbOp::SAdd { set_key: key, .. }
         | DbOp::HSet { hash_key: key, .. }
@@ -258,8 +272,81 @@ impl FakeDb {
                 hash_key,
                 field_values,
             } => self.hset_multiple_with_lock(hash_key, field_values).await,
-            DbOp::Expire { key, seconds } => self.expire_with_lock(key, *seconds).await,
+            DbOp::ExpireAt { key, at } => {
+                let left = at.duration_since(std::time::SystemTime::now());
+                // A time already past deletes the key, as PEXPIREAT does.
+                let seconds = left.map_or(0, |left| left.as_secs().max(1) as i64);
+                self.expire_with_lock(key, seconds).await
+            }
             DbOp::HDel { hash_key, field } => self.hdel_with_lock(hash_key, field),
+        }
+    }
+
+    /// Run `ops` as one transaction, if every key of `fence` (when given)
+    /// holds the value given with it ([DbConnection::fenced_commit]), with the
+    /// faults injected on their keys.
+    async fn exec(
+        &self,
+        ops: &[DbOp],
+        fence: Option<&[(String, Option<String>)]>,
+    ) -> DbResult<Fenced> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Models Redis MULTI/EXEC atomicity: a Reject fails the whole pipeline
+        // before any op applies, so callers can test the all-or-nothing contract.
+        let keyed = ops
+            .iter()
+            .map(|op| self.key_fault_for(op_key(op)))
+            .find(|mode| *mode != FaultMode::None)
+            .unwrap_or_default();
+        if keyed == FaultMode::Reject || *self.set_ex_fault.lock().unwrap() == FaultMode::Reject {
+            return Err(injected_fault_err());
+        }
+        let _wlock = self.lock.write().await;
+        if let Some(fence) = fence {
+            let fired = self
+                .watch_fires
+                .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                .is_ok();
+            if fired {
+                return Ok(Fenced::Aborted);
+            }
+            for (key, expected) in fence {
+                if self.get_with_lock(key)? != *expected {
+                    return Ok(Fenced::Moved);
+                }
+            }
+        }
+        // EXEC runs every queued command even when one fails (a key of the
+        // wrong type), and reports the failure after: so does this.
+        let mut failed = Ok(());
+        for op in ops {
+            let applied = self.apply_with_lock(op).await;
+            if failed.is_ok() {
+                failed = applied;
+            }
+        }
+        match keyed {
+            FaultMode::ApplyThenError => Err(injected_fault_err()),
+            FaultMode::ApplyThenErrorOnce => {
+                let prefix = self.key_fault.lock().unwrap().take().map(|(p, _)| p);
+                if let Some(prefix) = prefix {
+                    *self.once_fault_hit.lock().unwrap() = Some(self.dump(&[&prefix]));
+                }
+                Err(injected_fault_err())
+            }
+            _ => failed.map(|()| Fenced::Landed),
+        }
+    }
+
+    /// The string at `key`, if any, under the caller's lock.
+    fn get_with_lock(&self, key: &str) -> DbResult<Option<String>> {
+        match self.store.get(key) {
+            Some(entry) if Instant::now() <= entry.exp => match &entry.value {
+                FakeDbValue::Str(s) => Ok(Some(s.clone())),
+                FakeDbValue::Bin(b) => Ok(Some(String::from_utf8_lossy(b).to_string())),
+                _ => Err(wrong_type_err()),
+            },
+            _ => Ok(None),
         }
     }
 
@@ -681,37 +768,18 @@ impl DbConnection for FakeDb {
     /// To simulate atomic we take a lock that prevents all the other operations
     /// from running.
     async fn atomic_pipeline(&self, ops: &[DbOp]) -> DbResult<()> {
-        // Models Redis MULTI/EXEC atomicity: a Reject fails the whole pipeline
-        // before any op applies, so callers can test the all-or-nothing contract.
-        let keyed = ops
-            .iter()
-            .map(|op| self.key_fault_for(op_key(op)))
-            .find(|mode| *mode != FaultMode::None)
-            .unwrap_or_default();
-        if keyed == FaultMode::Reject || *self.set_ex_fault.lock().unwrap() == FaultMode::Reject {
-            return Err(injected_fault_err());
-        }
-        let _wlock = self.lock.write().await;
-        // EXEC runs every queued command even when one fails (a key of the
-        // wrong type), and reports the failure after: so does this.
-        let mut failed = Ok(());
-        for op in ops {
-            let applied = self.apply_with_lock(op).await;
-            if failed.is_ok() {
-                failed = applied;
-            }
-        }
-        match keyed {
-            FaultMode::ApplyThenError => Err(injected_fault_err()),
-            FaultMode::ApplyThenErrorOnce => {
-                let prefix = self.key_fault.lock().unwrap().take().map(|(p, _)| p);
-                if let Some(prefix) = prefix {
-                    *self.once_fault_hit.lock().unwrap() = Some(self.dump(&[&prefix]));
-                }
-                Err(injected_fault_err())
-            }
-            _ => failed,
-        }
+        self.exec(ops, None).await.map(|_| ())
+    }
+
+    /// The fence is checked and the ops run under one write lock, so nothing
+    /// comes between them, as WATCH ensures on a real store. A fire injected
+    /// by [FakeDb::fire_watch] aborts the commit instead.
+    async fn fenced_commit(
+        &self,
+        fence: &[(String, Option<String>)],
+        ops: &[DbOp],
+    ) -> DbResult<Fenced> {
+        self.exec(ops, Some(fence)).await
     }
 
     /// The kind of value at each of `keys`, as TYPE names it: "string",

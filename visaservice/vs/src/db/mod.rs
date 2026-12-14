@@ -14,9 +14,12 @@ mod visa;
 
 pub use actor::{ActorChange, ActorReader, ActorRepo, HeldActorWrites, Role, ServiceEntry};
 pub use db_redis::RedisDb;
+#[cfg(test)]
+pub(crate) use db_redis::{exec_fenced, watch_fence};
 pub use denylist::BootstrapDenylist;
 pub use journal::{
-    JournalRepo, SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT, commit_ops as journal_commit_ops,
+    JournalRepo, KEY_POSITION as JOURNAL_POSITION_KEY, SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT,
+    commit_ops as journal_commit_ops,
 };
 pub use link::LinkRepo;
 pub use node::{Node, NodeRepo};
@@ -84,6 +87,27 @@ pub trait DbConnection: Send + Sync {
 
     async fn atomic_pipeline(&self, ops: &[DbOp]) -> DbResult<()>;
 
+    /// Commit `ops` as one MULTI/EXEC only if every key of `fence` holds the
+    /// value given with it (`None`: no key), the control journal's commit
+    /// (docs/VS_CONTROL_JOURNAL.md, "A commit is conditional on the state it
+    /// expects"). The keys are WATCHed and read; if they hold what is
+    /// expected the transaction is sent, and the store runs it only if none of
+    /// them was written meanwhile.
+    ///
+    /// Only the journal's applier calls this, one commit at a time. The redis
+    /// store runs it on a connection of its own that it never reconnects: on
+    /// any error it drops the connection and opens a new one for the next
+    /// call, so an EXEC is never sent on a connection that lost its WATCH.
+    ///
+    /// ## Errors
+    /// A store error, as [Self::atomic_pipeline]. After an error, or a
+    /// [Fenced::Aborted], whether the commit landed is unknown to this call.
+    async fn fenced_commit(
+        &self,
+        fence: &[(String, Option<String>)],
+        ops: &[DbOp],
+    ) -> DbResult<Fenced>;
+
     /// The kind of value at each of `keys`, as TYPE names it ("string",
     /// "hash", "set", ..., or "none" for a key that does not exist), read in
     /// one pipeline.
@@ -102,6 +126,19 @@ pub trait DbConnection: Send + Sync {
     /// Returns FALSE only if the lock exists but is not "ours".
     #[allow(dead_code)]
     async fn release_lock(&self, desc: &LockDescriptor) -> DbResult<bool>;
+}
+
+/// How a [DbConnection::fenced_commit] ended, short of an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fenced {
+    /// The transaction ran.
+    Landed,
+    /// A fenced key did not hold the expected value: nothing was sent.
+    Moved,
+    /// A fenced key was written between the read and the EXEC (the EXEC
+    /// answered nil): the transaction did not run. A renewal of the instance
+    /// lock does this too, so it is not by itself a reason to give up.
+    Aborted,
 }
 
 #[derive(Clone)]
@@ -131,6 +168,18 @@ impl LockDescriptor {
     }
 }
 
+impl LockDescriptor {
+    /// The lock's store key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Who holds the lock when it is ours: this instance's identity.
+    pub fn ident(&self) -> &str {
+        &self.ident
+    }
+}
+
 impl Hash for LockDescriptor {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.key.hash(state);
@@ -147,6 +196,7 @@ impl PartialEq for LockDescriptor {
 impl Eq for LockDescriptor {}
 
 #[allow(dead_code)]
+#[derive(Debug)]
 pub enum DbOp {
     Del(String),
     /// Set a binary value at `key`. Lets binary blobs join an atomic pipeline.
@@ -177,9 +227,12 @@ pub enum DbOp {
         hash_key: String,
         field_values: Vec<(String, String)>,
     },
-    Expire {
+    /// Expire `key` at `at` (PEXPIREAT), a wall-clock time. Absolute, so a
+    /// commit sent again later does not move the expiry; a time already past
+    /// deletes the key.
+    ExpireAt {
         key: String,
-        seconds: i64,
+        at: std::time::SystemTime,
     },
     /// Remove `field` from the hash at `key` (HDEL).
     HDel {
@@ -192,10 +245,10 @@ impl DbOp {
     /// The key this op's command fails on if it holds the wrong kind of value
     /// (WRONGTYPE), with the kind it must hold, as TYPE names it; "none" (no
     /// key) is always fine. `None` for an op whose command cannot fail so:
-    /// DEL, SET and EXPIRE take a key of any kind.
+    /// DEL, SET and PEXPIREAT take a key of any kind.
     pub fn type_sensitive_key(&self) -> Option<(&str, &'static str)> {
         match self {
-            DbOp::Del(_) | DbOp::SetBin { .. } | DbOp::Expire { .. } => None,
+            DbOp::Del(_) | DbOp::SetBin { .. } | DbOp::ExpireAt { .. } => None,
             DbOp::SAdd { set_key, .. } | DbOp::SRem { set_key, .. } => Some((set_key, "set")),
             DbOp::HSet { hash_key, .. }
             | DbOp::HSetNx { hash_key, .. }

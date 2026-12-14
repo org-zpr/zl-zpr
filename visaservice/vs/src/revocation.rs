@@ -174,14 +174,15 @@ mod tests {
         let ledger = Arc::new(test_ledger(mark.clone()).await);
         let visa = ["fd5a:5052::1".parse().unwrap()];
         let guard = ledger.begin(Obligation::attributes(vec![])).await.unwrap();
-        let before = mark.read();
+        let reading = mark.read();
+        let before = reading.start();
         assert!(!mark.overlapped(before, &visa));
 
         let pass = tokio::spawn({
             let (ledger, mark) = (ledger.clone(), mark.clone());
             async move {
                 let pass = ledger.start_pass().await.unwrap();
-                let during = mark.read();
+                let during = mark.read().start();
                 (pass.to_vec(), during)
             }
         });
@@ -190,7 +191,7 @@ mod tests {
             !pass.is_finished(),
             "a pass must wait for the writer's guard"
         );
-        assert_eq!(mark.read(), before);
+        assert_eq!(mark.read().start(), before);
 
         drop(guard);
         let (listed, during) = pass.await.unwrap();
@@ -201,7 +202,7 @@ mod tests {
         );
         assert!(mark.overlapped(before, &visa), "a request spanning it");
         assert!(
-            !mark.overlapped(mark.read(), &visa),
+            !mark.overlapped(mark.read().start(), &visa),
             "cleared once it ended"
         );
 
@@ -299,6 +300,6 @@ mod tests {
         let mark = Arc::new(InvalidationMark::default());
         let ledger = test_ledger(mark.clone()).await;
         assert!(ledger.start_pass().await.unwrap().is_empty());
-        assert_eq!(mark.read(), 0);
+        assert_eq!(mark.read().start(), 0);
     }
 }

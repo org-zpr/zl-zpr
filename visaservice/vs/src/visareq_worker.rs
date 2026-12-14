@@ -221,7 +221,8 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     // The in-progress mark, read before anything the decision rests on (actors,
     // policy, docking): the commit check after the store compares against it
     // (zl-zipline#248, see VisaMgr::check_commit_overlap).
-    let commit_generation = asm.journal.mark.read();
+    let reading = asm.journal.mark.read();
+    let commit_generation = reading.start();
     let (source_actor, dest_actor) = get_actors(&asm, job).await?;
 
     let (mut source_actor, mut dest_actor) =
@@ -1082,7 +1083,7 @@ mod tests {
         let result = visa_from_allow(
             asm.clone(),
             &job,
-            asm.journal.mark.read(),
+            asm.journal.mark.read().start(),
             &hits,
             &policy,
             Some(route),
@@ -1134,7 +1135,7 @@ mod tests {
         let result = visa_from_allow(
             asm.clone(),
             &job,
-            asm.journal.mark.read(),
+            asm.journal.mark.read().start(),
             &hits,
             &policy,
             Some(route),

@@ -3,19 +3,50 @@ use redis::Script;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::Mutex;
 
-use crate::db::{DbConnection, DbOp, DbResult, LockDescriptor};
+use crate::db::{DbConnection, DbOp, DbResult, Fenced, LockDescriptor};
+
+/// The connection the journal's applier commits on
+/// ([DbConnection::fenced_commit]). Not a `ConnectionManager`: that one
+/// reconnects by itself, and an EXEC it sent on a new connection would run
+/// with no WATCH, unconditionally.
+pub type ApplierConn = redis::aio::MultiplexedConnection;
+
+/// How long the applier's connection waits for a reply before the commit
+/// counts as unanswered, as the `ConnectionManager`'s default.
+const APPLIER_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long opening the applier's connection may take.
+const APPLIER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub struct RedisDb {
+    client: redis::Client,
     mgr: redis::aio::ConnectionManager,
     locks: Mutex<HashSet<LockDescriptor>>,
+    /// The applier's own connection, once opened; `None` after an error
+    /// dropped it ([DbConnection::fenced_commit]).
+    applier: Mutex<Option<ApplierConn>>,
 }
 
 impl RedisDb {
-    pub fn new(mgr: redis::aio::ConnectionManager) -> Self {
+    /// The store behind `client`: every command but the journal's commits
+    /// goes through `mgr`, a connection manager over the same client.
+    pub fn new(client: redis::Client, mgr: redis::aio::ConnectionManager) -> Self {
         RedisDb {
+            client,
             mgr,
             locks: Mutex::new(HashSet::new()),
+            applier: Mutex::new(None),
         }
+    }
+
+    /// Open a new connection for the applier ([ApplierConn]).
+    pub async fn open_applier_conn(&self) -> DbResult<ApplierConn> {
+        let config = redis::AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(APPLIER_CONNECT_TIMEOUT))
+            .set_response_timeout(Some(APPLIER_RESPONSE_TIMEOUT));
+        self.client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await
     }
 
     /// Clear a lock from redis.
@@ -173,6 +204,23 @@ impl DbConnection for RedisDb {
         Ok(())
     }
 
+    async fn fenced_commit(
+        &self,
+        fence: &[(String, Option<String>)],
+        ops: &[DbOp],
+    ) -> DbResult<Fenced> {
+        let mut slot = self.applier.lock().await;
+        // Taken out while in use: if this call is dropped part way, or fails,
+        // the connection goes with it and is never used again.
+        let mut conn = match slot.take() {
+            Some(conn) => conn,
+            None => self.open_applier_conn().await?,
+        };
+        let fenced = fenced_commit_on(&mut conn, fence, ops).await?;
+        *slot = Some(conn);
+        Ok(fenced)
+    }
+
     async fn key_types(&self, keys: &[String]) -> DbResult<Vec<String>> {
         let mut pipe = redis::pipe();
         for key in keys {
@@ -310,8 +358,8 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
             } => {
                 piper.hset_multiple(hash_key, field_values);
             }
-            DbOp::Expire { key, seconds } => {
-                piper.expire(key, *seconds);
+            DbOp::ExpireAt { key, at } => {
+                piper.pexpire_at(key, unix_millis(*at));
             }
             DbOp::HDel { hash_key, field } => {
                 piper.hdel(hash_key, field);
@@ -319,6 +367,55 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
         }
     }
     piper
+}
+
+/// `at` in milliseconds since the Unix epoch, for PEXPIREAT; 0 (long past,
+/// so the key is deleted) for a time before it.
+fn unix_millis(at: std::time::SystemTime) -> i64 {
+    at.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| {
+        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+    })
+}
+
+/// The first half of a fenced commit on `conn`: WATCH the keys of `fence`,
+/// then read them. Whether they hold the values given with them; if not, the
+/// watch is dropped again.
+pub(crate) async fn watch_fence(
+    conn: &mut ApplierConn,
+    fence: &[(String, Option<String>)],
+) -> DbResult<bool> {
+    let keys: Vec<&str> = fence.iter().map(|(key, _)| key.as_str()).collect();
+    let _: () = redis::cmd("WATCH").arg(&keys).query_async(conn).await?;
+    let held: Vec<Option<String>> = redis::cmd("MGET").arg(&keys).query_async(conn).await?;
+    let expected = fence.iter().map(|(_, value)| value);
+    if held.iter().eq(expected) {
+        return Ok(true);
+    }
+    let _: () = redis::cmd("UNWATCH").query_async(conn).await?;
+    Ok(false)
+}
+
+/// The second half: send `ops` as one MULTI/EXEC on `conn`, which holds the
+/// watch [watch_fence] set. [Fenced::Aborted] if the store refused to run it
+/// because a watched key changed (EXEC answered nil).
+pub(crate) async fn exec_fenced(conn: &mut ApplierConn, ops: &[DbOp]) -> DbResult<Fenced> {
+    let ran: Option<redis::Value> = pipeline_of(ops).query_async(conn).await?;
+    Ok(match ran {
+        Some(_) => Fenced::Landed,
+        None => Fenced::Aborted,
+    })
+}
+
+/// A whole fenced commit on `conn` ([DbConnection::fenced_commit]).
+async fn fenced_commit_on(
+    conn: &mut ApplierConn,
+    fence: &[(String, Option<String>)],
+    ops: &[DbOp],
+) -> DbResult<Fenced> {
+    if !watch_fence(conn, fence).await? {
+        return Ok(Fenced::Moved);
+    }
+    exec_fenced(conn, ops).await
 }
 
 #[cfg(test)]
