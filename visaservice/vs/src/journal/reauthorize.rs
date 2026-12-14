@@ -383,10 +383,12 @@ fn no_longer_allowed(
         .live_visas_of(&addr)
         .into_iter()
         .filter(|(id, metadata)| {
-            if is_core_flow(asm, &addr, &metadata.five_tuple) {
+            // A bootstrap visa has a VS-API flow too: its peering decides it.
+            let bootstrap = metadata.zpl == BOOTSTRAP_VISA_ZPL;
+            if !bootstrap && is_core_flow(asm, &addr, &metadata.five_tuple) {
                 return false; // it follows the join, not the actor's attributes
             }
-            if !enriched && metadata.zpl != BOOTSTRAP_VISA_ZPL {
+            if !enriched && !bootstrap {
                 return true; // unknown means no
             }
             match visa_verdict(asm, metadata, &policy, actor_at) {
