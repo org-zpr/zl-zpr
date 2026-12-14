@@ -234,6 +234,22 @@ impl VisaRepo {
         Ok(next_id)
     }
 
+    /// Reserve `count` visa ids, in order, for a control operation's plan to
+    /// mint visas with (docs/VS_CONTROL_JOURNAL.md, "Operations that hand back
+    /// visas"). One INCRBY, sent before the plan and never inside a commit: a
+    /// commit holds only commands that cannot fail on a correctly typed key.
+    /// An id the plan leaves unused is a harmless gap.
+    ///
+    /// ## Errors
+    /// A store error.
+    // The bootstrap plan, its caller, moves onto the applier with
+    // `requestBootstrapVisas` (zl-zipline#357, a later commit of this step).
+    #[allow(dead_code)]
+    pub async fn reserve_visa_ids(&self, count: u64) -> Result<Vec<u64>, StoreError> {
+        let last: u64 = self.inner.db.incr(KEY_NEXT_VISA_ID, count).await?;
+        Ok((last + 1 - count..=last).collect())
+    }
+
     /// Remove all references to a visa: DEL the Redis key, then drop it from
     /// memory (Redis first so memory never claims state persistence lacks).
     ///
@@ -1131,6 +1147,20 @@ mod test {
             None,
             &make_pdesc(),
         )
+    }
+
+    /// Visa ids reserved before a plan are a run of their own: no later id,
+    /// reserved or allocated one at a time, falls inside it, and an id left
+    /// unused is only a gap.
+    #[tokio::test]
+    async fn test_reserved_visa_ids_are_never_handed_out_again() {
+        let db = Arc::new(FakeDb::new());
+        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let first = repo.get_next_visa_id().await.unwrap();
+        let reserved = repo.reserve_visa_ids(2).await.unwrap();
+        assert_eq!(reserved, vec![first + 1, first + 2]);
+        assert_eq!(repo.get_next_visa_id().await.unwrap(), first + 3);
+        assert_eq!(repo.reserve_visa_ids(1).await.unwrap(), vec![first + 4]);
     }
 
     /// Read and JSON-decode the persisted VisaRecord for `id`.

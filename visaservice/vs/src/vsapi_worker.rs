@@ -316,7 +316,7 @@ fn vs_now_ms() -> u64 {
 ///
 /// The id is `"<generation>-<uuid>"`. The generation comes from a process-wide
 /// counter that only goes up, so link-state reports can tell a newer session from
-/// an older one (zl-zipline#224, `link_state::session_generation`); the uuid keeps
+/// an older one (zl-zipline#224, `link_state::session_epoch`); the uuid keeps
 /// ids unpredictable. Session checks elsewhere compare the whole string.
 pub(crate) fn stamp_new_session(actor: &mut Actor) {
     static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

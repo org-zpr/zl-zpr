@@ -491,9 +491,7 @@ fn about(request: &Disconnect, plan: &Plan) -> About {
     About {
         kind: "disconnect",
         actors: vec![request.addr],
-        epoch: Some(crate::link_state::session_generation(
-            request.session.as_deref(),
-        )),
+        epoch: Some(crate::link_state::session_epoch(request.session.as_deref())),
         cause: Some(format!("{:?}", request.reason)),
         invalidated: plan
             .visas
