@@ -70,6 +70,11 @@ impl NodeRepo {
         Ok(())
     }
 
+    /// Whether the node at `node_addr` has a node record.
+    pub async fn has_node(&self, node_addr: &IpAddr) -> Result<bool, StoreError> {
+        Ok(self.db.exists(&node_key_for_node(node_addr)).await?)
+    }
+
     /// Keep track of the VSS address for the node.
     pub async fn set_node_vss(
         &self,

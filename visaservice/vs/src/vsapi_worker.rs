@@ -405,70 +405,6 @@ impl VSHandleImpl {
     }
 }
 
-/// The state half of `open` (a node resuming its VS-API session over an existing
-/// link): load the node's own actor, keep its substrate address current, stamp
-/// a NEW session generation and persist it -- all under the self-renewal lock
-/// (`PolicyMgr::node_commit_lock`, #63 review audit), the lock every
-/// writer of a node's own actor takes, so a concurrent login, logout or
-/// re-authentication cannot land between this load and these writes and be
-/// overwritten with the stale copy. Errors carry the `open` reply code and
-/// message.
-async fn resume_node_actor_for_open(
-    asm: &Assembly,
-    node_zpr_addr: IpAddr,
-    cn: &str,
-) -> Result<Actor, (vsapi::ErrorCode, String)> {
-    let internal = || {
-        (
-            vsapi::ErrorCode::Internal,
-            "internal error during open".to_string(),
-        )
-    };
-    let _guard = asm.policy_mgr.lock_node_commit().await;
-    let mut existing_actor = match asm.actor_mgr.get_actor_by_zpr_addr(&node_zpr_addr).await {
-        Ok(Some(actor)) => actor,
-        Ok(None) => return Err((vsapi::ErrorCode::OutOfSync, "no state".to_string())),
-        Err(e) => {
-            error!(target: API, "error checking existing state for node calling open {}: {}", node_zpr_addr, e);
-            return Err(internal());
-        }
-    };
-    if !existing_actor.is_node() {
-        warn!(target: API, "reconnect attempt denied for {}: found {:?}", node_zpr_addr, existing_actor.get_cn());
-        return Err((
-            vsapi::ErrorCode::InvalidOperation,
-            "address in use".to_string(),
-        ));
-    }
-
-    // The same substrate rule as `connect` (zl-zipline#264): a rejoin through the relay
-    // may have moved the node, so keep the stored claim current.
-    match crate::connection_control::substrate_addr_for(asm, &node_zpr_addr).await {
-        Ok(Some(addr)) => set_substrate_claim(&mut existing_actor, addr),
-        Ok(None) => {}
-        Err(e) => {
-            error!(target: API, "failed to look up the substrate address of {}: {}", cn, e);
-            return Err(internal());
-        }
-    }
-
-    // A reconnect mints a NEW session generation (zipline#123, PR #41
-    // review): stamp and persist it before building the handle, so every
-    // handle from before this open fails the liveness gate — an old
-    // revoked capability cannot ride the reconnect back to life. One write
-    // carries both the substrate update and the new session.
-    stamp_new_session(&mut existing_actor);
-    if let Err(e) = asm
-        .actor_mgr
-        .update_actor(&existing_actor, &asm.policy_service_names())
-        .await
-    {
-        error!(target: API, "failed to persist session for {}: {}", cn, e);
-        return Err(internal());
-    }
-    Ok(existing_actor)
-}
-
 /// Mint a login nonce for the node at `node_addr` whose handle was minted under
 /// VS-API session `session`. Under the self-renewal lock -- which a node's
 /// authenticate holds while it persists a new session -- the stored session is
@@ -1096,35 +1032,50 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
         let node_zpr_addr = self.remote.ip();
         info!(target: API, "node {} requests open from addr {} (CONNECT_TYPE={:?})", vs_connect_request.cn, node_zpr_addr, vs_connect_request.ctype);
 
-        // Topology operation lock (see TopoOps): held from the actor lookup through
-        // the session persist, so an overlapping authenticate, open, disconnect or
-        // link-state report sees this node's session either before or after it, and
-        // session generations are persisted in the order they are minted. Inside
-        // it, the load -> write of the node's own actor also runs under the node
-        // commit lock (#63 review audit): a concurrent login/logout of this node
-        // cannot land between them. Order: topology lock, then node commit lock.
-        let ops = self.asm.topo_mgr.ops().await;
-        let existing_actor = match resume_node_actor_for_open(
-            &self.asm,
-            node_zpr_addr,
-            &vs_connect_request.cn,
-        )
-        .await
-        {
-            Ok(actor) => actor,
-            Err((code, message)) => return self.ok_with_open_error(results, code, &message),
-        };
         if matches!(vs_connect_request.ctype, ConnectType::Reset) {
             warn!(target: API, "{} requests RESET: not yet implemented", vs_connect_request.cn);
         }
-        // A session reconnect: a pair change under the guard (failed pairs cleared, R13a;
-        // pair keys rotated; the LAN candidate recorded).
-        let cleared_pairs = session_start_pair_change(&self.asm, &ops, &node_zpr_addr, lan_addr);
-
-        drop(ops);
+        // The session's state is the open's, on the journal's applier: the
+        // node's actor with a new session (the open's log position) and its
+        // substrate claim kept current, committed at once (zl-zipline#357).
+        let request = crate::journal::Open::new(node_zpr_addr, lan_addr);
+        let opened = match crate::journal::open(&self.asm, request).await {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(crate::journal::Outcome::Rejected(why))) => {
+                let code = match why.as_str() {
+                    crate::journal::open::NO_STATE => vsapi::ErrorCode::OutOfSync,
+                    crate::journal::open::NOT_A_NODE => {
+                        warn!(target: API, "reconnect attempt denied for {node_zpr_addr}: not a node");
+                        vsapi::ErrorCode::InvalidOperation
+                    }
+                    _ => {
+                        error!(target: API, "open of {node_zpr_addr} refused: {why}");
+                        vsapi::ErrorCode::Internal
+                    }
+                };
+                return self.ok_with_open_error(results, code, &why);
+            }
+            Ok(Err(outcome)) => {
+                error!(target: API, "open of {node_zpr_addr}: {outcome:?}");
+                return self.ok_with_open_error(
+                    results,
+                    vsapi::ErrorCode::Internal,
+                    "internal error during open",
+                );
+            }
+            Err(e) => {
+                error!(target: API, "open of {node_zpr_addr} failed: {e}");
+                return self.ok_with_open_error(
+                    results,
+                    vsapi::ErrorCode::Internal,
+                    "internal error during open",
+                );
+            }
+        };
+        let existing_actor = opened.actor;
 
         // The session is committed: tell the node's peers.
-        repropose_links_to_peers(&self.asm, &node_zpr_addr, cleared_pairs);
+        repropose_links_to_peers(&self.asm, &node_zpr_addr, opened.cleared_pairs);
 
         start_session_core_visas(&self.asm, &existing_actor).await;
 
@@ -6181,10 +6132,13 @@ mod tests {
             let task = tokio::spawn({
                 let asm = asm.clone();
                 async move {
-                    resume_node_actor_for_open(&asm, NODE.parse().unwrap(), "zode")
-                        .await
-                        .map(|_| ())
-                        .map_err(|(code, msg)| format!("{code:?}: {msg}"))
+                    crate::journal::open(
+                        &asm,
+                        crate::journal::Open::new(NODE.parse().unwrap(), None),
+                    )
+                    .await
+                    .unwrap()
+                    .map(|_| ())
                 }
             });
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -6215,10 +6169,11 @@ mod tests {
             let open = |addr| {
                 let asm = asm.clone();
                 async move {
-                    resume_node_actor_for_open(&asm, addr, "zode")
+                    crate::journal::open(&asm, crate::journal::Open::new(addr, None))
                         .await
-                        .map_err(|(code, msg)| format!("{code:?}: {msg}"))
+                        .unwrap()
                         .expect("open succeeds")
+                        .actor
                 }
             };
 

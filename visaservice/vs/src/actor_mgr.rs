@@ -761,6 +761,11 @@ impl ActorMgr {
         }
     }
 
+    /// Whether the node at `node_addr` has a node record.
+    pub async fn has_node_record(&self, node_addr: &IpAddr) -> Result<bool, StoreError> {
+        self.node_db.has_node(node_addr).await
+    }
+
     /// The addresses of the nodes with a node record.
     pub async fn list_node_addrs(&self) -> Result<Vec<IpAddr>, StoreError> {
         self.node_db.list_node_addrs().await

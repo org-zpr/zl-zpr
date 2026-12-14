@@ -27,7 +27,7 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect], [join]).
+//! it ([disconnect], [join], [open]).
 //!
 //! # The interim rule
 //!
@@ -47,6 +47,7 @@
 pub(crate) mod disconnect;
 pub(crate) mod join;
 pub mod mark;
+pub(crate) mod open;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -67,6 +68,7 @@ use mark::InvalidationMark;
 
 pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
 pub use join::{Join, join};
+pub use open::{Open, open};
 
 /// How many operations may wait in the queue. A caller that finds it full
 /// waits to enqueue. At the applier's measured rate this is about a second of
@@ -124,6 +126,8 @@ pub enum OpKind {
     Disconnect(Disconnect),
     /// Start a node's session: its `authenticate` ([join]).
     Join(Join),
+    /// Resume a node's session with a new one: its `open` ([open]).
+    Open(Open),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -778,6 +782,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
     match &op.kind {
         OpKind::Disconnect(request) => disconnect::run(asm, op, request).await,
         OpKind::Join(request) => join::run(asm, op, request).await,
+        OpKind::Open(request) => open::run(asm, op, request).await,
     }
 }
 

@@ -123,7 +123,7 @@ struct Reads {
     /// The adapters docked at the node's previous session, for a fresh
     /// connect at a known address.
     docked: Vec<IpAddr>,
-    /// The nodes with a node record.
+    /// The node's policy peers with a node record.
     connected: Vec<IpAddr>,
     /// Whether the node's bootstrap identity is denylisted.
     denylisted: bool,
@@ -299,8 +299,8 @@ pub(super) async fn run(
 
 /// Read what the plan needs of the store, waiting while the store cannot be
 /// read: the adapters docked at the node's previous session (a fresh
-/// connect at a known address), the nodes with a node record, and the
-/// bootstrap denylist.
+/// connect at a known address), which of its policy peers have a node
+/// record, and the bootstrap denylist.
 ///
 /// ## Errors
 /// A store error waiting cannot clear ([super::recoverable]).
@@ -311,10 +311,26 @@ async fn read(asm: &Arc<Assembly>, request: &Join) -> Result<Reads, StoreError> 
             .unwrap_or_default(),
         _ => Vec::new(),
     };
-    let connected = super::until_answered("the nodes with a node record", || {
-        asm.actor_mgr.list_node_addrs()
-    })
-    .await?;
+    // Only the peers policy declares for the address the node carries can
+    // have a link to it; a node drawing a pool address has none.
+    let snapshot = asm.policy_mgr.get_current_snapshot();
+    let peers: Vec<IpAddr> = request
+        .preset()
+        .and_then(|addr| snapshot.policy().get_peers_for_node(&addr))
+        .unwrap_or_default()
+        .iter()
+        .map(|peer| peer.remote_zpr_addr)
+        .collect();
+    let mut connected = Vec::new();
+    for peer in peers {
+        if super::until_answered("a peer's node record", || {
+            asm.actor_mgr.has_node_record(&peer)
+        })
+        .await?
+        {
+            connected.push(peer);
+        }
+    }
     let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.approved.actor).await;
     Ok(Reads {
         docked,
@@ -394,9 +410,21 @@ fn plan(
     // The address: the one it carries, if it may have it, else one from the
     // pool.
     let reader = asm.actor_mgr.actor_reader();
-    let holder = request
+    // A record that does not decode keeps its address reserved: only an
+    // absent one is no holder.
+    let holder = match request
         .preset()
-        .and_then(|addr| reader.get_actor_by_zpr_addr(&addr).ok());
+        .map(|addr| reader.get_actor_by_zpr_addr(&addr))
+    {
+        None | Some(Err(StoreError::NotFound(_))) => None,
+        Some(Ok(holder)) => Some(holder),
+        Some(Err(e)) => {
+            warn!(target: JOURNAL, "the actor at the address node {cn} carries cannot be read: {e}");
+            return Plan::none(Outcome::Rejected(
+                "the address's current holder cannot be read".into(),
+            ));
+        }
+    };
     let claim = AddrClaim {
         endpoint_cn: cn,
         source: request.approved.addr_source,
