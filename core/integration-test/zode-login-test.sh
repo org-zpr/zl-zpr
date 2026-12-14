@@ -64,7 +64,7 @@ if [[ "$PASS" == 0 ]]; then
 
   echo "== 3. ph-cli logout"
   REVOCATIONS=$(log_count zb.log "$REVOKED")
-  SWEEPS=$(log_count vs.log "$VS_SWEEP_REVOKED")
+  REAUTHS=$(log_count vs.log "$VS_REAUTH_REVOKED")
   if zode_cli zb logout; then
     echo "assertion OK: logout exits 0"
   else
@@ -73,7 +73,7 @@ if [[ "$PASS" == 0 ]]; then
   fi
   wait_log_after 5 zb.log "$LOGGED_OUT" 0 "zb logs the logout" || PASS=1
   assert_status 0 "State: logged out" "login-status: logged out" || PASS=1
-  wait_log_after 10 vs.log "$VS_SWEEP_REVOKED" "$SWEEPS" "the visa service re-checks zb's visas and revokes the user flow's" || PASS=1
+  wait_log_after 10 vs.log "$VS_REAUTH_REVOKED" "$REAUTHS" "the visa service commits the logout with the user flow's visas revoked" || PASS=1
   wait_log_after 10 zb.log "$REVOKED" "$REVOCATIONS" "zb drops the revoked visa" || PASS=1
   zode_no_ping zb "$RELAY_ZPR_ADDR" "a new user flow is denied" || PASS=1
   zode_ping zb "$VS_ZPR_ADDR" "the device flow still works: the machine stays connected" || PASS=1
