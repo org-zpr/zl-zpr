@@ -149,7 +149,9 @@ impl Disconnect {
 }
 
 /// Disconnect the actor at `addr`, ending the session it holds now, and wait
-/// for the outcome. See [disconnect_session].
+/// for the outcome: for the tests, which drive a disconnect of whatever is
+/// there. See [disconnect_session].
+#[cfg(test)]
 pub async fn disconnect(
     asm: &Arc<Assembly>,
     addr: IpAddr,
@@ -195,20 +197,8 @@ pub async fn disconnect_session(
 /// What a disconnect's plan decided.
 struct Plan {
     outcome: Outcome,
-    /// The actors it removes: the actor, and for a node the adapters docked at
-    /// it (never the visa service's own). Empty unless applied.
-    removed: Vec<IpAddr>,
-    /// The actors whose visas it revokes: those it removes, or the address
-    /// alone when there is no actor there.
-    revoked_for: Vec<IpAddr>,
-    /// Whether the actor is a node.
-    is_node: bool,
-    /// The node the actor is docked at, for an adapter.
-    dock: Option<IpAddr>,
-    actors: Option<ActorChange>,
-    visas: Option<VisaRevocation>,
-    /// Every store key it changes.
-    ops: Vec<DbOp>,
+    /// What it tears down, if it applies.
+    teardown: Option<Teardown>,
 }
 
 impl Plan {
@@ -216,14 +206,50 @@ impl Plan {
     fn none(outcome: Outcome) -> Self {
         Plan {
             outcome,
-            removed: Vec::new(),
-            revoked_for: Vec::new(),
-            is_node: false,
-            dock: None,
-            actors: None,
-            visas: None,
-            ops: Vec::new(),
+            teardown: None,
         }
+    }
+}
+
+/// The teardown of one or more actors, planned under the applier's locks and
+/// held writes ([plan_teardown]) and applied once its commit has landed
+/// ([apply_teardown]). The disconnect is one; an operation that removes
+/// actors as part of what it does (a denylist add) composes it.
+pub(super) struct Teardown {
+    /// The actors it was asked to remove, or for an address with no actor
+    /// left, the address.
+    pub targets: Vec<IpAddr>,
+    /// The actors it removes: the targets, and for a node the adapters docked
+    /// at it (never the visa service's own).
+    pub removed: Vec<IpAddr>,
+    /// The actors whose visas it revokes: those it removes, or the address
+    /// alone when there is no actor there.
+    pub revoked_for: Vec<IpAddr>,
+    /// The nodes among the targets.
+    nodes: Vec<IpAddr>,
+    /// The adapters it undocks.
+    undocked: Vec<IpAddr>,
+    actors: Option<ActorChange>,
+    visas: VisaRevocation,
+    /// Every store key it changes.
+    pub ops: Vec<DbOp>,
+}
+
+impl Teardown {
+    /// How many visas it revokes.
+    pub fn revoked(&self) -> u64 {
+        self.visas.count()
+    }
+
+    /// The adapters it undocks.
+    pub fn undocked_adapters(&self) -> &[IpAddr] {
+        &self.undocked
+    }
+
+    /// The visas it rewrites, for the caller to withhold if its commit stops
+    /// the applier.
+    pub fn visa_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.visas.visa_ids()
     }
 }
 
@@ -280,7 +306,11 @@ pub(super) async fn run(
     .await;
 
     let about = about(request, &plan);
-    let ops = std::mem::take(&mut plan.ops);
+    let ops = plan
+        .teardown
+        .as_mut()
+        .map(|teardown| std::mem::take(&mut teardown.ops))
+        .unwrap_or_default();
     let committed = match asm
         .journal
         .commit(op, plan.outcome.clone(), about, ops)
@@ -294,7 +324,7 @@ pub(super) async fn run(
             // store may no longer match, and the visas it revokes are
             // withheld, so none is delivered from that memory either.
             std::mem::forget(in_progress);
-            for visa_id in plan.visas.iter().flat_map(|visas| visas.visa_ids()) {
+            for visa_id in plan.teardown.iter().flat_map(Teardown::visa_ids) {
                 asm.visa_mgr.quarantine(visa_id);
             }
             return Err(e);
@@ -307,8 +337,11 @@ pub(super) async fn run(
     )
     .await;
 
-    if plan.outcome == Outcome::Applied {
-        apply(asm, &topo, request, plan, &actor_writes, &visa_writes);
+    if let Some(teardown) = plan.teardown {
+        if let Some(token) = request.departure {
+            asm.topo_mgr.take_departure(&topo, &request.addr, token);
+        }
+        apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
         // The integration tests wait for this line (`disconnected` in
         // core/integration-test/lib/zode_funcs.sh): keep its wording.
         info!(target: JOURNAL, "disconnect actor at {} for reason {:?} (journal position {})", request.addr, request.reason, committed.position);
@@ -414,50 +447,76 @@ fn plan(
         }
     }
 
-    let is_node = actor.is_node();
-    if is_node != docked.is_some() {
+    if actor.is_node() != docked.is_some() {
         // Not expected under the locks [run] holds; refused rather than
         // planned without the node's docked adapters, or the mark over them.
         return Plan::none(Outcome::Rejected(
             "the actor at the address changed while the disconnect was planned".into(),
         ));
     }
-    let vs_addr = asm.config.get_vs_addr();
-    let mut removed = vec![addr];
-    let mut ops = Vec::new();
-    let dock = if let Some(docked) = docked {
-        // The visa service keeps running across its docking node's departure
-        // (zipline#167), so its own adapter is spared.
-        removed.extend(docked.iter().filter(|adapter| **adapter != vs_addr));
-        ops.extend(NodeRepo::removal_ops(&addr));
-        ops.extend(asm.topo_mgr.node_removal_ops(topo, &addr));
-        None
-    } else {
-        let dock = asm.actor_mgr.get_docking_node_for_adapter(&addr);
-        ops.extend(dock.map(|node| NodeRepo::undock_op(&node, &addr)));
-        dock
-    };
-
-    let actors = actor_writes.plan_removal(&removed);
-    let visas = match visa_writes.plan_revocation(&removed, is_node.then_some(addr)) {
-        Ok(visas) => visas,
-        Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
-    };
-    match actor_writes.ops(&actors) {
-        Ok(actor_ops) => ops.extend(actor_ops),
-        Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
+    match plan_teardown(asm, topo, &[(addr, docked)], actor_writes, visa_writes) {
+        Ok(teardown) => Plan {
+            outcome: Outcome::Applied,
+            teardown: Some(teardown),
+        },
+        Err(reason) => Plan::none(Outcome::Rejected(reason)),
     }
+}
+
+/// Plan the teardown of `targets`, actors memory holds, each with the
+/// adapters docked at it if it is a node ([docked_adapters]), else `None`:
+/// every store key that removes them, the adapters docked at the nodes (never
+/// the visa service's own: it keeps running across its docking node's
+/// departure, zipline#167), the nodes' records and router edges, the
+/// adapters' dockings, and the revocation of every live visa of the removed
+/// actors and of every copy the nodes held. Pure: reads memory only. The
+/// caller holds the locks and the held writes the disconnect's run takes,
+/// and the mark over every actor it can remove.
+///
+/// ## Errors
+/// Why it is refused: a record cannot be written.
+pub(super) fn plan_teardown(
+    asm: &Assembly,
+    topo: &TopoOps<'_>,
+    targets: &[(IpAddr, Option<&[IpAddr]>)],
+    actor_writes: &HeldActorWrites,
+    visa_writes: &HeldVisaWrites<'_>,
+) -> Result<Teardown, String> {
+    let vs_addr = asm.config.get_vs_addr();
+    let mut removed = Vec::new();
+    let mut nodes = Vec::new();
+    let mut undocked = Vec::new();
+    let mut ops = Vec::new();
+    for (addr, docked) in targets {
+        removed.push(*addr);
+        if let Some(docked) = docked {
+            removed.extend(docked.iter().filter(|adapter| **adapter != vs_addr));
+            ops.extend(NodeRepo::removal_ops(addr));
+            ops.extend(asm.topo_mgr.node_removal_ops(topo, addr));
+            nodes.push(*addr);
+        } else if let Some(node) = asm.actor_mgr.get_docking_node_for_adapter(addr) {
+            ops.push(NodeRepo::undock_op(&node, addr));
+            undocked.push(*addr);
+        }
+    }
+    removed.sort_unstable();
+    removed.dedup();
+    let actors = actor_writes.plan_removal(&removed);
+    let visas = visa_writes
+        .plan_revocation(&removed, &nodes)
+        .map_err(|e| format!("{e}"))?;
+    ops.extend(actor_writes.ops(&actors).map_err(|e| format!("{e}"))?);
     ops.extend(visa_writes.ops(&visas));
-    Plan {
-        outcome: Outcome::Applied,
+    Ok(Teardown {
+        targets: targets.iter().map(|(addr, _)| *addr).collect(),
         revoked_for: removed.clone(),
         removed,
-        is_node,
-        dock,
+        nodes,
+        undocked,
         actors: Some(actors),
-        visas: Some(visas),
+        visas,
         ops,
-    }
+    })
 }
 
 /// The plan for an address with no actor: revoke the visas it is the source
@@ -466,7 +525,7 @@ fn plan(
 /// -- in particular, release no address, which may be one handed to a node
 /// that is joining. Superseded if there is nothing to do.
 fn plan_visas_only(asm: &Assembly, request: &Disconnect, visa_writes: &HeldVisaWrites<'_>) -> Plan {
-    let visas = match visa_writes.plan_revocation(&[request.addr], None) {
+    let visas = match visa_writes.plan_revocation(&[request.addr], &[]) {
         Ok(visas) => visas,
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
@@ -478,13 +537,16 @@ fn plan_visas_only(asm: &Assembly, request: &Disconnect, visa_writes: &HeldVisaW
     ops.extend(dock.map(|node| NodeRepo::undock_op(&node, &request.addr)));
     Plan {
         outcome: Outcome::Applied,
-        removed: Vec::new(),
-        revoked_for: vec![request.addr],
-        is_node: false,
-        dock,
-        actors: None,
-        ops,
-        visas: Some(visas),
+        teardown: Some(Teardown {
+            targets: vec![request.addr],
+            removed: Vec::new(),
+            revoked_for: vec![request.addr],
+            nodes: Vec::new(),
+            undocked: dock.map(|_| request.addr).into_iter().collect(),
+            actors: None,
+            visas,
+            ops,
+        }),
     }
 }
 
@@ -497,49 +559,49 @@ fn about(request: &Disconnect, plan: &Plan) -> About {
         epoch: Some(crate::link_state::session_epoch(request.session.as_deref())),
         cause: Some(format!("{:?}", request.reason)),
         invalidated: plan
-            .visas
+            .teardown
             .as_ref()
-            .map(|visas| (plan.revoked_for.clone(), visas.count())),
+            .map(|teardown| (teardown.revoked_for.clone(), teardown.revoked())),
     }
 }
 
-/// Bring memory in line with a disconnect whose commit has landed. Synchronous:
-/// nothing can come between the store and memory.
-fn apply(
+/// Bring memory in line with a teardown whose commit has landed: the actor
+/// image and the visa store, the address pool and trusted-service revisions
+/// of every removed actor, each target's relay observation, LAN candidate
+/// and pair keys, the router and VSS worker of each node, and each undocked
+/// adapter's docking. Synchronous: nothing can come between the store and
+/// memory.
+pub(super) fn apply_teardown(
     asm: &Assembly,
     topo: &TopoOps<'_>,
-    request: &Disconnect,
-    plan: Plan,
+    teardown: Teardown,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) {
-    let addr = request.addr;
-    if let Some(actors) = plan.actors {
+    if let Some(actors) = teardown.actors {
         actor_writes.apply(actors);
     }
-    if let Some(visas) = plan.visas {
-        visa_writes.apply(visas);
-    }
-    for removed in &plan.removed {
+    visa_writes.apply(teardown.visas);
+    for removed in &teardown.removed {
         // A later actor at a recycled address must not inherit these.
         asm.ts_mgr.forget_actor_revisions(removed);
         if let Err(e) = asm.net_mgr.release_assigned(*removed) {
             warn!(target: JOURNAL, "failed to release ZPR address {removed}: {e}");
         }
     }
-    // The node is gone; its next join through the relay records a new
-    // observation (zl-zipline#264). Its LAN candidate and pair keys go too
-    // (ZBOLT v1.1).
-    if let Some(token) = request.departure {
-        asm.topo_mgr.take_departure(topo, &addr, token);
+    // A node that is gone records a new observation at its next join
+    // through the relay (zl-zipline#264). Its LAN candidate and pair keys go
+    // too (ZBOLT v1.1).
+    for target in &teardown.targets {
+        asm.observed_substrate.remove(target);
+        crate::vsapi_worker::session_end_pair_change(asm, topo, target);
     }
-    asm.observed_substrate.remove(&addr);
-    crate::vsapi_worker::session_end_pair_change(asm, topo, &addr);
-    if plan.is_node {
-        asm.topo_mgr.forget_node(topo, &addr);
-        asm.actor_mgr.forget_node(&addr);
-        ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(&addr), &addr);
-    } else if plan.dock.is_some() {
-        asm.actor_mgr.forget_docking(&addr);
+    for node in &teardown.nodes {
+        asm.topo_mgr.forget_node(topo, node);
+        asm.actor_mgr.forget_node(node);
+        ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(node), node);
+    }
+    for adapter in &teardown.undocked {
+        asm.actor_mgr.forget_docking(adapter);
     }
 }

@@ -59,6 +59,10 @@ pub struct Assembly {
     /// operations, and the in-progress mark the visa path checks. See
     /// [crate::journal].
     pub journal: crate::journal::Journal,
+    /// The bootstrap-key denylist, held in memory: loaded at startup and
+    /// changed only by the journal's denylist operations. See
+    /// [crate::db::BootstrapDenylist].
+    pub denylist: crate::db::BootstrapDenylist,
 }
 
 impl Assembly {
@@ -244,6 +248,9 @@ pub mod tests {
         let journal = crate::journal::Journal::load(db_handle.clone(), mark.clone(), instance)
             .await
             .expect("the journal loads");
+        let denylist = crate::db::BootstrapDenylist::load(db_handle.as_ref())
+            .await
+            .expect("the denylist loads");
         let policy_actor_reader = actor_repo.reader();
         let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
@@ -303,6 +310,7 @@ pub mod tests {
                 mark,
             )),
             journal,
+            denylist,
         };
         asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
         asm.policy_mgr.bind_revocations(asm.revocations.clone());

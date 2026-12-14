@@ -25,7 +25,7 @@ use super::mark::Scope;
 use super::{About, Committed, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
-    AddrAssignment, AddrClaim, Approved, ConnectionControl, assign_address, attributes_dropped,
+    AddrAssignment, AddrClaim, Approved, assign_address, attributes_dropped,
 };
 use crate::counters::CounterType;
 use crate::db::{
@@ -126,8 +126,6 @@ struct Reads {
     docked: Vec<IpAddr>,
     /// The node's policy peers with a node record.
     connected: Vec<IpAddr>,
-    /// Whether the node's bootstrap identity is denylisted.
-    denylisted: bool,
 }
 
 /// What a join's plan decided.
@@ -303,8 +301,8 @@ pub(super) async fn run(
 
 /// Read what the plan needs of the store, waiting while the store cannot be
 /// read: the adapters docked at the node's previous session (a fresh
-/// connect at a known address), which of its policy peers have a node
-/// record, and the bootstrap denylist.
+/// connect at a known address), and which of its policy peers have a node
+/// record.
 ///
 /// ## Errors
 /// A store error waiting cannot clear ([super::recoverable]).
@@ -347,12 +345,7 @@ async fn read(asm: &Arc<Assembly>, request: &Join) -> Result<Reads, StoreError> 
             connected.push(peer);
         }
     }
-    let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.approved.actor).await;
-    Ok(Reads {
-        docked,
-        connected,
-        denylisted,
-    })
+    Ok(Reads { docked, connected })
 }
 
 /// `approved` as it joins at `addr`: with its address, its AAA network and,
@@ -463,7 +456,10 @@ fn plan(
 ) -> Plan {
     let approved = &request.approved.actor;
     let cn = approved.get_cn().unwrap_or_default();
-    if reads.denylisted {
+    // The denylist, in memory, on the applier: an add queued before this
+    // join refuses it, one queued after removes the node it joins
+    // (`journal::denylist`).
+    if asm.denylist.refuses(approved, asm.config.get_vs_addr()) {
         return Plan::none(Outcome::Rejected("not authorized".into()));
     }
     // Approved (before the queue: authentication can query trusted services)
@@ -1050,5 +1046,124 @@ pub(crate) mod tests {
             allocated,
             "the drawn address is back in the pool"
         );
+    }
+
+    /// A node its bootstrap key admitted (device authority `zpr-bootstrap`),
+    /// at `addr` with CN `cn`.
+    pub(crate) fn bootstrap_node(addr: &str, cn: &str) -> Actor {
+        let mut actor = make_node_actor_defexp(addr, cn, "[fd5a:5052::1]:1");
+        actor
+            .add_attribute(
+                Attribute::builder(key::DEVICE_AUTHORITY).value(key::AUTHORITY_METHOD_BOOTSTRAP),
+            )
+            .unwrap();
+        actor
+    }
+
+    /// Wait until `asm` holds an actor at `addr`.
+    pub(crate) async fn wait_for_actor(asm: &Assembly, addr: IpAddr) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while asm
+                .actor_mgr
+                .actor_reader()
+                .get_actor_by_zpr_addr(&addr)
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the actor is admitted");
+    }
+
+    /// The denylist race, on the join (zl-zipline#358): a node approved
+    /// before its CN was denylisted, whose join is planned after the add, is
+    /// refused in the plan and leaves nothing behind.
+    #[tokio::test]
+    async fn test_a_denylist_add_before_a_join_refuses_it() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let actor = bootstrap_node("fd5a:5052:d2::1", "node-d2-1");
+        let request = approved_join(&asm, &actor, false);
+        crate::test_helpers::denylist(&asm, "node-d2-1").await;
+        let outcome = join(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Err(Outcome::Rejected(_))), "{outcome:?}");
+        assert!(!asm.topo_mgr.has_node(&"fd5a:5052:d2::1".parse().unwrap()));
+    }
+
+    /// The denylist race, on the join: an add that comes after the join
+    /// removes the node, and revokes its visas, in the add's own commit. No
+    /// sweep is involved.
+    #[tokio::test]
+    async fn test_a_denylist_add_after_a_join_removes_the_node_in_its_commit() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:d2::2".parse().unwrap();
+        join_actor(&asm, &bootstrap_node("fd5a:5052:d2::2", "node-d2-2"), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let visa = crate::test_helpers::create_sweep_visa(&asm, &node, 0).await;
+        let before = asm.journal.position();
+        let added = crate::test_helpers::denylist(&asm, "node-d2-2").await;
+        assert_eq!(added.position, before + 1, "one commit");
+        assert_eq!(asm.journal.position(), before + 1);
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!asm.topo_mgr.has_node(&node));
+        assert!(asm.visa_mgr.get_visa_by_id(visa).await.unwrap().is_none());
+        let summary = &asm.journal.page(1, None).operations[0];
+        assert_eq!(summary.kind, "denylist-add");
+        let invalidated = summary.invalidated.as_ref().expect("it revoked");
+        assert!(invalidated.actors.contains(&node.to_string()));
+    }
+
+    /// The denylist race, on the join: a join whose caller went away after
+    /// its commit, before anything in the request could check the denylist
+    /// again, is still removed by a later add.
+    #[tokio::test]
+    async fn test_a_join_whose_caller_went_away_is_removed_by_a_later_add() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:d2::3".parse().unwrap();
+        let actor = bootstrap_node("fd5a:5052:d2::3", "node-d2-3");
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterCommit);
+        let caller = tokio::spawn({
+            let asm = asm.clone();
+            async move { join_actor(&asm, &actor, false).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the join must reach its commit");
+        race_gate::disarm(&node);
+        caller.abort();
+        resume.notify_one();
+        wait_for_actor(&asm, node).await;
+        crate::test_helpers::denylist(&asm, "node-d2-3").await;
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The denylist lives in memory, so a store that fails the denylist's
+    /// reads refuses no join (on the old path, a failed read counted as a
+    /// hit).
+    #[tokio::test]
+    async fn test_a_failing_denylist_read_refuses_no_join() {
+        let (asm, _rx, db) = crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let asm = Arc::new(asm);
+        db.set_key_fault("authrevoke:", FaultMode::Reject);
+        let joined = join_actor(&asm, &bootstrap_node("fd5a:5052:d2::4", "node-d2-4"), false)
+            .await
+            .unwrap();
+        assert!(joined.is_ok(), "{joined:?}");
     }
 }

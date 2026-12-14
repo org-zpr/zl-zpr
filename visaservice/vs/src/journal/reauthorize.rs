@@ -24,8 +24,7 @@ use super::mark::Scope;
 use super::{About, Committed, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
-    ConnectionControl, IdentIssuer, actor_session, attributes_dropped,
-    logout_without_reauthorization,
+    IdentIssuer, actor_session, attributes_dropped, logout_without_reauthorization,
 };
 use crate::core_visas::is_core_flow;
 use crate::counters::CounterType;
@@ -177,9 +176,7 @@ impl Plan {
 /// Carry out the reauthorize `op` asks for (`request`) on the applier: plan,
 /// commit, apply, under the interim locks in the order the disconnect takes
 /// them (`journal::disconnect::run`): the topology operation lock, the node
-/// commit lock, then the actor and visa stores' writes. An actor whose
-/// bootstrap credential is on the denylist is refused, read under those locks
-/// before the plan, as a join and a connect read it. The mark covers the
+/// commit lock, then the actor and visa stores' writes. The mark covers the
 /// actor's address, and goes up only if the reauthorize may revoke
 /// ([Reauthorize::may_revoke]): it can revoke only that actor's visas.
 ///
@@ -193,7 +190,6 @@ pub(super) async fn run(
     let addr = request.addr();
     let _topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.renewed).await;
     let may_revoke = request.may_revoke();
     // The port the node registered its VSS at, which tells its VSS visa
     // apart from any other flow from the visa service to it. Read here, on
@@ -202,7 +198,7 @@ pub(super) async fn run(
     // revoke judges visas, so only it reads. A registration that cannot be
     // read counts as none, so nothing is kept as the VSS visa; refusing the
     // operation instead would leave a logout's login in place.
-    let vss_port = if may_revoke && !denylisted {
+    let vss_port = if may_revoke {
         let nodes = NodeRepo::new(asm.state_db.clone());
         match super::until_answered("the node's registered VSS", || nodes.get_node_vss(&addr)).await
         {
@@ -219,12 +215,8 @@ pub(super) async fn run(
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
-    let mut plan = if denylisted {
-        Plan::none(Outcome::Rejected("not authorized".into()))
-    } else {
-        let (actors, visas) = (&actor_writes, &visa_writes);
-        plan(asm, request, may_revoke, vss_port, actors, visas)
-    };
+    let (actors, visas) = (&actor_writes, &visa_writes);
+    let mut plan = plan(asm, request, may_revoke, vss_port, actors, visas);
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &addr,
@@ -296,6 +288,15 @@ fn plan(
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
     let addr = request.addr();
+    // The denylist, in memory, on the applier: an add queued before this
+    // renewal refuses it, one queued after removes the actor it renews
+    // (`journal::denylist`).
+    if asm
+        .denylist
+        .refuses(&request.renewed, asm.config.get_vs_addr())
+    {
+        return Plan::none(Outcome::Rejected("not authorized".into()));
+    }
     // The stored actor must still be in the session the renewal was prepared
     // in: otherwise the node re-authenticated, or the actor left, and the
     // write would put an old session or a removed actor back.
@@ -489,6 +490,7 @@ mod tests {
     //! renewal was prepared against.
     use super::*;
     use crate::assembly::tests::{new_assembly_on_db, new_assembly_with_event_rx_and_db};
+    use crate::connection_control::ConnectionControl;
     use crate::connection_control::tests::{
         OIDC_LIFETIME_SECS, create_zode_files_visa, create_zode_files_visa_read_at,
         create_zode_visa_read_at, has_user_attrs, make_zode_oidc_policy_full, zode_fixture_on,
@@ -987,5 +989,96 @@ mod tests {
             .unwrap();
         let actor = z.spawn_logout().await.unwrap();
         assert!(!has_user_attrs(&actor), "the logout did not land");
+    }
+
+    /// The denylist race, on a renewal (zl-zipline#358): an add that lands
+    /// while a renewal is prepared removes the actor, and the renewal is
+    /// refused and puts nothing back. An entry the add finds no actor for (a
+    /// restart loaded it with an actor it admitted) refuses the renewal in
+    /// its plan.
+    #[tokio::test]
+    async fn test_a_denylist_add_before_a_renewal_refuses_it() {
+        let z = LoggedIn::new("zode-358d1.zpr").await;
+        let request = renewal_of(&z.asm, z.addr);
+        crate::test_helpers::denylist(&z.asm, &z.cn).await;
+        let outcome = reauthorize(&z.asm, request, z.addr).await.unwrap();
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(
+            z.asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&z.addr)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let z = LoggedIn::new("zode-358d2.zpr").await;
+        z.asm.denylist.apply_add(&z.cn, 7);
+        let outcome = reauthorize(&z.asm, renewal_of(&z.asm, z.addr), z.addr)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.unwrap_err(),
+            Outcome::Rejected("not authorized".into())
+        );
+    }
+
+    /// The denylist race, on a renewal: an add that comes after the renewal
+    /// removes the actor in the add's own commit.
+    #[tokio::test]
+    async fn test_a_denylist_add_after_a_renewal_removes_the_actor_in_its_commit() {
+        let z = LoggedIn::new("zode-358d3.zpr").await;
+        reauthorize(&z.asm, renewal_of(&z.asm, z.addr), z.addr)
+            .await
+            .unwrap()
+            .unwrap();
+        let before = z.asm.journal.position();
+        let added = crate::test_helpers::denylist(&z.asm, &z.cn).await;
+        assert_eq!(added.position, before + 1, "one commit");
+        assert!(
+            z.asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&z.addr)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            z.asm
+                .visa_mgr
+                .get_visa_by_id(z.visa)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The denylist race, on a renewal: a renewal whose caller went away
+    /// after its commit is still removed by a later add.
+    #[tokio::test]
+    async fn test_a_renewal_whose_caller_went_away_is_removed_by_a_later_add() {
+        let z = LoggedIn::new("zode-358d4.zpr").await;
+        let (parked, resume) = race_gate::arm(z.addr, race_gate::Point::AfterCommit);
+        let caller = tokio::spawn({
+            let (asm, addr) = (z.asm.clone(), z.addr);
+            let request = renewal_of(&asm, addr);
+            async move { reauthorize(&asm, request, addr).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the renewal must reach its commit");
+        race_gate::disarm(&z.addr);
+        caller.abort();
+        resume.notify_one();
+        // Queued behind the renewal: the applier finishes the renewal first.
+        crate::test_helpers::denylist(&z.asm, &z.cn).await;
+        assert!(
+            z.asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&z.addr)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

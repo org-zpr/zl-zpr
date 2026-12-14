@@ -1511,7 +1511,7 @@ mod tests {
     async fn revoke_departed_node(mgr: &VisaMgr, db: &FakeDb, node: IpAddr) {
         use crate::db::DbConnection;
         let held = mgr.hold_visa_writes().await;
-        let revocation = held.plan_revocation(&[node], Some(node)).unwrap();
+        let revocation = held.plan_revocation(&[node], &[node]).unwrap();
         db.atomic_pipeline(&held.ops(&revocation)).await.unwrap();
         held.apply(revocation);
     }

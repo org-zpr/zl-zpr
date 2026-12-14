@@ -27,7 +27,7 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect], [join], [open], [connect], [reauthorize]).
+//! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist]).
 //!
 //! # The interim rule
 //!
@@ -46,6 +46,7 @@
 
 pub(crate) mod bootstrap;
 pub(crate) mod connect;
+pub(crate) mod denylist;
 pub(crate) mod disconnect;
 pub(crate) mod join;
 pub mod mark;
@@ -72,7 +73,10 @@ use mark::InvalidationMark;
 
 pub use bootstrap::{Bootstrap, bootstrap};
 pub use connect::{Connect, connect};
-pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
+pub use denylist::{Denylist, change_denylist};
+#[cfg(test)]
+pub use disconnect::disconnect;
+pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
 pub use join::{Join, join};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
@@ -97,9 +101,34 @@ const STORE_RETRY_MAX: Duration = Duration::from_secs(2);
 pub struct OpId(uuid::Uuid);
 
 impl OpId {
-    /// A new identity, for an operation the visa service asks for itself.
+    /// A new identity, for an operation the visa service asks for itself, or
+    /// for a request whose caller named none: a random (version 4) UUID.
     pub fn mint() -> Self {
         OpId(uuid::Uuid::new_v4())
+    }
+
+    /// The identity of an administrative request whose caller named it
+    /// `name`, asked with an API key of `owner`: so the same caller's retry is
+    /// recognised, and another owner using the same name is another
+    /// operation, which can neither read nor replay this one's outcome
+    /// (`docs/VS_CONTROL_JOURNAL.md`, "Operation identities and replies").
+    ///
+    /// It is a version 8 UUID made of the first 16 bytes of a SHA-256 over a
+    /// fixed label, then the owner and the name, each preceded by its length,
+    /// so the two never run together. An outcome record stays keyed by a UUID
+    /// (`journal:outcome:<identity>`), and no admin identity is a minted one
+    /// (their versions differ). The caller's name never reaches the store.
+    pub fn of_admin(owner: &str, name: &str) -> Self {
+        let mut digest = openssl::sha::Sha256::new();
+        digest.update(b"zpr visa service admin operation\0");
+        for part in [owner, name] {
+            digest.update(&(part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        let digest = digest.finish();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        OpId(uuid::Uuid::new_v8(bytes))
     }
 }
 
@@ -110,12 +139,14 @@ impl std::fmt::Display for OpId {
 }
 
 /// Who asked for an operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Requester {
     /// A node, over the VS-API.
     Node(IpAddr),
     /// The visa service's own work, named by what asked (a sweep, a check).
     Service(&'static str),
+    /// An administrator, over the admin API: the owner of the API key used.
+    Admin(String),
 }
 
 impl std::fmt::Display for Requester {
@@ -123,6 +154,7 @@ impl std::fmt::Display for Requester {
         match self {
             Requester::Node(addr) => write!(f, "node {addr}"),
             Requester::Service(name) => write!(f, "service {name}"),
+            Requester::Admin(owner) => write!(f, "admin {owner}"),
         }
     }
 }
@@ -147,6 +179,8 @@ pub enum OpKind {
     /// A node's `reauthorize` of an actor: a login, a renewal or a logout
     /// ([reauthorize]).
     Reauthorize(Reauthorize),
+    /// An administrator's change to the bootstrap-key denylist ([denylist]).
+    Denylist(Denylist),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -181,11 +215,39 @@ pub enum Outcome {
     Superseded(String),
 }
 
-/// An operation's outcome record: its log position and how it ended.
+/// An operation's outcome record: its log position, how it ended, and for
+/// a kind whose caller needs to know what it did beyond that, its reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Committed {
     pub position: u64,
     pub outcome: Outcome,
+    /// What the operation did, for its caller: kept with the outcome, so a
+    /// retry with the same identity gets the same reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Reply>,
+}
+
+/// What an operation did, beyond how it ended, for the caller's reply: only
+/// the kinds whose caller needs it, and only what it needs. It lands in the
+/// outcome record, never in the summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    /// A denylist add: the CN it put on the list, its entry id, and every
+    /// actor it removed: those the CN admitted and the adapters docked at
+    /// a node among them.
+    DenylistAdded {
+        cn: String,
+        id: u64,
+        revoked: Vec<IpAddr>,
+    },
+    /// A denylist removal: the id of the entry it removed.
+    DenylistRemoved { id: u64 },
+    /// A denylist clear: the ids of the entries it removed.
+    DenylistCleared { ids: Vec<u64> },
+    /// A denylist change that was refused: the change it asked for, so a
+    /// name reused for another request is told apart from a retry.
+    DenylistRefused { change: Denylist },
 }
 
 /// The fields of an operation's summary that its kind decides
@@ -463,11 +525,27 @@ impl Journal {
         op: &Operation,
         outcome: Outcome,
         about: About,
+        ops: Vec<DbOp>,
+    ) -> Result<Committed, StoreError> {
+        self.commit_with_reply(op, outcome, None, about, ops).await
+    }
+
+    /// [Self::commit], with the operation's `reply` in its outcome record.
+    ///
+    /// ## Errors
+    /// See [Self::commit].
+    pub(crate) async fn commit_with_reply(
+        &self,
+        op: &Operation,
+        outcome: Outcome,
+        reply: Option<Reply>,
+        about: About,
         mut ops: Vec<DbOp>,
     ) -> Result<Committed, StoreError> {
         let committed = Committed {
             position: self.position() + 1,
             outcome,
+            reply,
         };
         let fence = self.fence();
         let planned = ops.len();
@@ -817,6 +895,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::RegisterVss(request) => register_vss::run(asm, op, request).await,
         OpKind::Connect(request) => connect::run(asm, op, request).await,
         OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
+        OpKind::Denylist(change) => denylist::run(asm, op, change).await,
     }
 }
 
@@ -1130,7 +1209,8 @@ mod tests {
             first,
             Committed {
                 position: 1,
-                outcome: Outcome::Applied
+                outcome: Outcome::Applied,
+                reply: None,
             }
         );
         assert_eq!(queued_retry.await.unwrap().unwrap(), first);
@@ -2341,6 +2421,48 @@ mod tests {
                 .iter()
                 .all(|node| asm.actor_mgr.adapters_docked_at(node).is_empty()),
             "every rejoin tore its adapters down"
+        );
+    }
+
+    /// An administrative request's identity is the caller's, scoped to its
+    /// API key's owner: the same owner and name are the same operation, and
+    /// another owner with the same name is another one, so no caller can
+    /// read or replay another's outcome. The owner and the name are kept
+    /// apart, so moving characters from one to the other names another
+    /// operation, and no admin identity is a minted one.
+    #[test]
+    fn test_an_admin_identity_is_scoped_to_its_owner() {
+        let ours = OpId::of_admin("alice", "retry-1");
+        assert_eq!(ours, OpId::of_admin("alice", "retry-1"));
+        assert_ne!(ours, OpId::of_admin("bob", "retry-1"));
+        assert_ne!(
+            OpId::of_admin("ab", "c"),
+            OpId::of_admin("a", "bc"),
+            "the owner and the name do not run together"
+        );
+        assert_ne!(ours.0.get_version_num(), OpId::mint().0.get_version_num());
+    }
+
+    /// An administrative request retried with the same identity gets the
+    /// recorded outcome and is not applied again; the same identity under
+    /// another owner is another operation.
+    #[tokio::test]
+    async fn test_an_admin_retry_gets_the_recorded_outcome() {
+        let (asm, _db, node, _visa) = node_with_visa("fd5a:5052::3591").await;
+        let op = |owner: &str| Operation {
+            id: OpId::of_admin(owner, "retry-1"),
+            by: Requester::Admin(owner.to_string()),
+            kind: OpKind::Disconnect(Disconnect::of(node, None, DisconnectReason::Admin)),
+        };
+        let first = asm.journal.submit(&asm, op("alice")).await.unwrap();
+        let again = asm.journal.submit(&asm, op("alice")).await.unwrap();
+        assert_eq!(again, first, "the retry gets the recorded outcome");
+        assert_eq!(asm.journal.position(), 1, "and is not applied again");
+        let other = asm.journal.submit(&asm, op("bob")).await.unwrap();
+        assert_eq!(other.position, 2, "another owner's is another operation");
+        assert_eq!(
+            asm.journal.page(1, None).operations[0].requested_by,
+            "admin bob"
         );
     }
 }
