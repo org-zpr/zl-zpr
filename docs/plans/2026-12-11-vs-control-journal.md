@@ -169,8 +169,12 @@ What each step left, so far:
   request takes the core-visa issuance lock before them (J2). Callers
   release every one of them before they queue.
 - **J3a:** the denylist's add, removal and clear take the same locks as the
-  disconnect, and no other. Nothing outside the applier reads or writes the
-  denylist any more, so no denylist lock is left. Still outside the
+  disconnect, and no other. The applier's apply is the denylist's only
+  writer, and every admission decides against it in its plan, so no
+  operation-serialization lock is left for the denylist. Its in-memory
+  image keeps its own `RwLock` so readers see a whole state: the request
+  handlers' early check, which can only refuse and decides nothing, and
+  the admin `GET`s. Still outside the
   applier: policy installs and their reconciler pass (J3b), attribute
   refresh and administrative trusted-service changes (J5), and the
   expiry and re-authentication sweeps (`auth_sweep`, J5's housekeeper);

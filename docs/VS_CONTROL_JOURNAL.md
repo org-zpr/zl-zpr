@@ -960,7 +960,9 @@ to the control path keeps them passing:
   plan, the failed store read that counted as a hit (a store error now
   refuses no admission), and the periodic denylist sweep, which nothing
   needs: no add defers anything. The handlers' early check, before the
-  signature work, reads memory and is not what decides. A removed
+  signature work, and the admin `GET`s read the same memory under its
+  `RwLock` but decide nothing: the early check can only refuse, and the
+  applier's apply is the only writer. A removed
   adapter's docking node is asked to drop its authentication on a task of
   its own after apply; one that misses it keeps a session for an adapter
   the visa service no longer knows, which gets no visa and no renewal
