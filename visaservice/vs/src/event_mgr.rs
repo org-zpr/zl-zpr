@@ -781,10 +781,15 @@ async fn policy_pass_locked(
                 reconciled = Err(e);
             }
         }
-    } else {
+    } else if set_apart.is_empty() {
         // No node is connected, so there are no links to reconcile: apply the policy's
         // full transit set for the nodes that connect later.
         apply_policy_transit(asm, ops, &psnap).await;
+    } else {
+        // Nodes set apart are still connected, with links this pass did not
+        // reconcile. Fail closed: the grant is withheld until a later pass
+        // reconciles them.
+        warn!(target: EVENT, "policy updated vinst={vinst}: nodes whose disconnect was rejected are still connected; transit the policy grants is not applied");
     }
 
     Ok(LockedPass::Applied {
