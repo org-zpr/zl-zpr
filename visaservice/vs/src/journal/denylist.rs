@@ -407,10 +407,11 @@ fn apply(
         return;
     };
     // Read before the teardown forgets the dockings.
+    let departing: std::collections::HashSet<IpAddr> = teardown.targets.iter().copied().collect();
     let mut by_node: std::collections::BTreeMap<IpAddr, Vec<IpAddr>> = Default::default();
     for adapter in teardown.undocked_adapters() {
         if let Some(node) = asm.actor_mgr.get_docking_node_for_adapter(adapter)
-            && !teardown.targets.contains(&node)
+            && !departing.contains(&node)
         {
             by_node.entry(node).or_default().push(*adapter);
         }
