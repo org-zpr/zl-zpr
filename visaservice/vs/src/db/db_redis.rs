@@ -411,10 +411,11 @@ pub(crate) async fn watch_fence(
     fence: &[(String, Option<String>)],
 ) -> DbResult<bool> {
     let keys: Vec<&str> = fence.iter().map(|(key, _)| key.as_str()).collect();
-    let _: () = redis::cmd("WATCH").arg(&keys).query_async(conn).await?;
-    // GET, not MGET: MGET answers nil for a key of another kind, which would
-    // pass for an absent key; GET fails on it.
+    // One round trip: the store runs the WATCH before the reads that follow
+    // it in the pipeline. GET, not MGET: MGET answers nil for a key of
+    // another kind, which would pass for an absent key; GET fails on it.
     let mut reads = redis::pipe();
+    reads.cmd("WATCH").arg(&keys).ignore();
     for key in &keys {
         reads.get(key);
     }

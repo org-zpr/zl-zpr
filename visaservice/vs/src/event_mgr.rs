@@ -433,20 +433,32 @@ async fn push_policy_to_nodes(
                 }
             }
             if request_reauth {
+                // The ask stays reserved only if it reached every actor of the
+                // node: one that missed any is asked again by a retried pass.
                 let mut addrs = vec![naddr];
+                let mut whole = true;
                 match asm.actor_mgr.get_adapters_connected_to_node(&naddr).await {
                     Ok(adapters) => addrs.extend(adapters),
                     Err(e) => {
                         error!(target: EVENT, "failed to list adapters of node {naddr}: {e}");
+                        whole = false;
                     }
                 }
-                debug!(target: EVENT, "requesting re-authentication of {} actor(s) via node {naddr}", addrs.len());
+                let asked = addrs.len();
+                debug!(target: EVENT, "requesting re-authentication of {asked} actor(s) via node {naddr}");
                 match vss.request_auths(addrs).await {
-                    Ok(_) => {}
+                    Ok(accepted) if accepted == asked => {}
+                    Ok(accepted) => {
+                        warn!(target: EVENT, "node {naddr} accepted re-authentication of {accepted} of {asked} actor(s)");
+                        whole = false;
+                    }
                     Err(e) => {
                         error!(target: EVENT, "failed to request_auths on node {naddr}: {e}");
-                        asm.event_mgr.release_reauth_ask(vinst, &naddr);
+                        whole = false;
                     }
+                }
+                if !whole {
+                    asm.event_mgr.release_reauth_ask(vinst, &naddr);
                 }
             }
         });
@@ -1589,8 +1601,8 @@ pub(crate) mod tests {
 
     /// A policy pass retried because a node was set apart asks no node again
     /// to re-authenticate for that policy while an ask is in flight or once
-    /// one was accepted, and asks again a node whose ask failed (local Codex
-    /// review, P2).
+    /// one was accepted whole, and asks again a node whose ask failed or was
+    /// accepted in part (local Codex review, P2).
     #[tokio::test]
     async fn test_a_retried_policy_pass_asks_each_node_to_reauthenticate_once() {
         use crate::db::DbConnection;
@@ -1642,19 +1654,22 @@ pub(crate) mod tests {
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         crate::vss::VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
-                            let first = {
+                            // The first ask fails once notified, the second
+                            // is accepted for no actor, the rest in full.
+                            let nth = {
                                 let mut asked = asked.lock().unwrap();
                                 *asked += 1;
-                                *asked == 1
+                                *asked
                             };
-                            if first {
-                                answer_first.notified().await;
-                                let _ = resp_tx.send(Err(crate::error::VssSyncError::Timeout(
-                                    "test".to_string(),
-                                )));
-                            } else {
-                                let _ = resp_tx.send(Ok(addrs.len()));
-                            }
+                            let answer = match nth {
+                                1 => {
+                                    answer_first.notified().await;
+                                    Err(crate::error::VssSyncError::Timeout("test".to_string()))
+                                }
+                                2 => Ok(0),
+                                _ => Ok(addrs.len()),
+                            };
+                            let _ = resp_tx.send(answer);
                         }
                         crate::vss::VssCmd::SetTopology(_, resp_tx) => {
                             let _ = resp_tx.send(Ok(()));
@@ -1691,7 +1706,8 @@ pub(crate) mod tests {
         answer_first.notify_one();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(pass().await, 2, "asked again after the first ask failed");
-        assert_eq!(pass().await, 2, "and no more once it was accepted");
+        assert_eq!(pass().await, 3, "and again after an ask accepted in part");
+        assert_eq!(pass().await, 3, "and no more once it was accepted whole");
     }
 
     /// zl-zipline#290, changed by the control journal (zl-zipline#356): a disconnect
