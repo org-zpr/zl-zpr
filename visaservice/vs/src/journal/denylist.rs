@@ -600,7 +600,9 @@ mod tests {
         resume.notify_one();
         adding.await.unwrap().unwrap();
 
-        let start = asm.journal.mark.read().start();
+        // Held to the assertion, so the mark keeps its history since `start`.
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let by = || Requester::Service("test");
         let id = asm.denylist.id_of("cn-de-6").unwrap();
         for change in [
@@ -617,6 +619,7 @@ mod tests {
         }
         assert!(!asm.journal.mark.overlapped(start, &[node, other]));
         assert!(asm.denylist.list().is_empty());
+        drop(reading);
     }
 
     /// Adding a CN already listed keeps its entry and id; removing an entry
