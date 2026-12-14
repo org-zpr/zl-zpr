@@ -178,6 +178,14 @@ committed and applied. The caller may wait for it, but the operation does not
 depend on the caller waiting. A join, for example, must reply with the
 address the applier assigned, so it cannot reply earlier.
 
+While the store refuses writes (it does not answer, or it refuses a whole
+transaction for want of memory or because it is read-only), the applier
+waits until it accepts the commit. A caller sees its operation wait, until
+the store accepts it or until the caller gives up. An operation whose
+caller gave up may still land, as any queued operation does; nothing of it
+is visible before it lands. A login, for example, waits while the store
+refuses and then lands whole (planner gate g394).
+
 Identities come from the caller where the caller can retry (a node's request,
 an administrative request), and are minted by the service for its own
 operations (the housekeeper's).
@@ -739,11 +747,11 @@ to the control path keeps them passing:
 - **What a handler decided under a guard it let go, the applier decides
   again under its own (J1, PR review).** `notifyDisconnect` checked that the
   calling node owns the target, released the topology guard, then queued.
-  An adapter carries no session stamp, so one that left and docked again in
+  An adapter carried no session stamp, so one that left and docked again in
   that window, at another node or the same one, had its new docking torn
   down. The request now carries the calling node's session and the
-  authority the handler found (the node itself, an adapter's docking by an
-  incarnation unique to that docking, or an AAA registration), and the
+  authority the handler found (the node itself, an adapter's docking by its
+  epoch, or an AAA registration), and the
   applier recomputes both before planning; a mismatch is superseded. A policy pass's disconnect is likewise judged
   again under the policy it names, and superseded if the node is approved
   as it is now. The departure check's conditions (its token, the session,
@@ -840,13 +848,70 @@ to the control path keeps them passing:
   it replies.
 - **No new key families (J2).** The new commits write existing families:
   `revoke:pending` (a hash), `visa:<id>` and `node:<z>:vss` (strings).
-  `journal:applier`, which an earlier draft added, is gone.
+  `journal:applier`, which an earlier draft added, is gone. The actor
+  sessions (`authorizeConnect`, `reauthorize`) add none either: they write
+  the actor, docking, connection, router-edge and visa records the
+  in-request paths wrote, with the same types.
 - **The in-progress mark keeps the ended operations a reader still needs
   (J2).** An operation that ends while a visa request that read the mark
   before it is still in flight stays listed until that request has checked;
   a cap of 65,536 ended operations is a backstop: a request that ran while
   more than that many operations ended (one that hangs) finds its history
   gone, counts as overlapped and is refused.
+
+- **An adapter's session epoch is its connect's log position (J2).** An
+  `authorizeConnect` is one operation: its plan checks the calling node's
+  session and the policy it was prepared under, assigns the address (the
+  join's assignment, shared), and writes the actor, `node:<via>:connections`,
+  the docking and the router link in one commit. A node actor that connects
+  through another node must have joined first. The adapter's `zpr.session`
+  is the connect's position, and its docking carries the same epoch (it
+  replaced a per-docking incarnation), so `notifyDisconnect` compares
+  epochs. A cancelled connect no longer leaks its address.
+- **A reauthorize judges its own actor's visas in its commit (J2).** A login,
+  renewal or logout prepares before the queue (nonce, blobs, JWKS, the
+  policy re-run's trusted-service queries). Its plan checks that the stored
+  actor is the one prepared from, in the same session, and for a node's own
+  actor that the policy is the one it was prepared under; otherwise a login
+  or renewal is superseded and the node retries. It re-mints the identity
+  token, writes the actor, and writes in the same commit the revoke records
+  of the actor's live visas the new actor no longer allows. Each is judged
+  by one pure function, `visa_mgr::visa_verdict(asm, metadata, policy,
+  actor_at)` (builder's choice): `actor_at` resolves an address to the actor
+  to judge with, so the plan substitutes the actor it is about to write;
+  an error revokes (unknown means no). J3 reuses it for policy installs.
+  No obligation is recorded, so a login no longer runs a revocation pass
+  over every visa: J0's finding that it refused unrelated overlapping visa
+  requests is fixed. The mark covers only the actor, and goes up only if
+  the reauthorize may revoke (a logout, a namespace change, an actor
+  written without re-enrichment, a lost attribute value); a renewal that
+  can revoke nothing refuses no visa request.
+- **A logout written without re-enrichment revokes what it cannot judge
+  (J2, hardening).** A logout is never refused: if its policy re-run failed,
+  or the actor or the policy moved while it was prepared, it writes the
+  stored actor reduced (`logout_without_reauthorization`). That actor has
+  none of its trusted-service attributes, so what they are now is unknown.
+  Judging its visas against it would treat them as known to be absent and
+  keep a visa that a deny rule on one of them should block; invalidating
+  the actor's trusted-service revisions only affects later refreshes. So
+  the plan revokes every live visa of the actor unjudged: unknown means no,
+  and the node asks again. Visas that follow the node's join rather than
+  its attributes are judged as before: bootstrap visas, and core visas (the
+  VS-API pair and the VSS visa, with the visa service at one end), which
+  are revoked only when the join is over, since nothing renews a revoked
+  one. The obligation sweep this replaces had the same gap.
+- **Open: a denylist add that races a connect or a join (J2; J3 closes
+  it).** A join, a connect and a reauthorize read the bootstrap denylist
+  under the applier's locks, before their plan. An administrative denylist
+  add does not run on the applier yet, so one that lands after that read
+  leaves the revoked bootstrap actor admitted until the post-persist check
+  in the request handler removes it or, if the caller went away before that
+  check, until the next periodic denylist sweep (at most 30 seconds). On
+  `main` the same window exists and is wider: a cancelled
+  `authorizeConnect` RPC skips the post-persist check. J2 narrows it; J3
+  closes it by moving denylist adds onto the applier. A denylist read that
+  fails counts as a hit, so a store error refuses the operation; that goes
+  with it.
 
 ## Implementation status
 
@@ -857,21 +922,19 @@ the locks listed in "What goes away"; attributes are refreshed during visa
 requests; revocations use their own durable ledger. `docs/VISA_SERVICE.md`
 describes the service as it runs there.
 
-On the branch, after J1 (org-zpr/zl-zipline#356) and J2's node sessions
+On the branch, after J1 (org-zpr/zl-zipline#356) and J2
 (org-zpr/zl-zipline#357):
 
 - The queue, the applier, plan/commit/apply, outcome records, summaries and
   `GET /admin/journal` exist (`vs/src/journal/`, `vs/src/db/journal.rs`).
   On the applier: disconnect (every disconnect path queues one), a node's
   join (`authenticate`; `AuthenticateUndo` is gone), `open`, `registerVss`
-  and `requestBootstrapVisas`. Adapter connects (`authorizeConnect`) and
-  logins, renewals and logouts (`reauthorize`) still run inside their
-  requests (J2's actor sessions).
+  and `requestBootstrapVisas`, an adapter's or a linked node's connect
+  (`authorizeConnect`), and a login, renewal or logout (`reauthorize`).
 - Every commit is fenced (Design decisions, "A commit is conditional on the
   state it expects"), and the instance lock's value is per process.
-- A node's session epoch is a log position. An adapter carries no session
-  stamp yet, so a disconnect of an adapter cannot tell its sessions apart
-  (J2's actor sessions).
+- A node's session epoch, and an adapter's, is a log position; an adapter's
+  docking carries its epoch, and `notifyDisconnect` compares epochs.
 - The bootstrap pair is minted in its plan; the VS-API pair and the VSS visa
   are issued on the visa path after their operation applies.
 - The in-progress mark replaces the revocation generation, scoped to actors
@@ -879,7 +942,9 @@ On the branch, after J1 (org-zpr/zl-zipline#356) and J2's node sessions
   are the applier and, until obligations go, the revocation ledger's
   passes, which set it for every visa. The commit check refuses an overlapped
   visa request (Design decisions, above). A join that drops attributes
-  still records an obligation, in its own commit.
+  still records an obligation, in its own commit; so do administrative
+  trusted-service changes and the policy pass's pending sweep, outside the
+  applier. A reauthorize records none: it revokes in its commit.
 - Interim rule: the applier takes the topology operation lock, the node
   commit lock and the actor and visa stores' write locks around each
   operation, in that order, and the core-visa issuance lock before them for
@@ -896,4 +961,14 @@ On the branch, after J1 (org-zpr/zl-zipline#356) and J2's node sessions
   again; a join reads its peers' node records one round trip each; a join
   at a carried address reserves an obligation number even when it will not
   need one, so it is refused while that counter cannot be written.
+- A denylist add can race a connect or a join (Design decisions, "Open: a
+  denylist add that races a connect or a join"); J3 closes it. The
+  post-persist denylist check stays in the join and connect handlers until
+  then.
+- `SelfRenewals` stays until attribute refresh moves (J5).
+- Left to J3 to J5 (the plan's J2 checkpoint note): every operation that
+  writes an actor with unknown trusted-service attributes revokes its visas
+  unjudged, except those that follow the join; an operation that can revoke
+  nothing puts up no mark; the actor scope also matches path nodes, and an
+  endpoint-only scope would narrow it.
 - Everything else in this document is still to come.
