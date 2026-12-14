@@ -199,30 +199,31 @@ pub(super) async fn run(
     // apart from any other flow from the visa service to it. Read here, on
     // the applier: a `registerVss` is an applier operation too, so none can
     // land between this read and the commit. Only a reauthorize that may
-    // revoke judges visas, so only it reads.
+    // revoke judges visas, so only it reads. A registration that cannot be
+    // read counts as none, so nothing is kept as the VSS visa; refusing the
+    // operation instead would leave a logout's login in place.
     let vss_port = if may_revoke && !denylisted {
         let nodes = NodeRepo::new(asm.state_db.clone());
-        super::until_answered("the node's registered VSS", || nodes.get_node_vss(&addr))
-            .await
-            .map(|vss| vss.map(|vss| vss.port()))
+        match super::until_answered("the node's registered VSS", || nodes.get_node_vss(&addr)).await
+        {
+            Ok(vss) => vss.map(|vss| vss.port()),
+            Err(e) => {
+                warn!(target: JOURNAL, "the VSS registration of {addr} cannot be read ({e}); counting it as none");
+                None
+            }
+        }
     } else {
-        Ok(None)
+        None
     };
     let in_progress = may_revoke.then(|| asm.journal.mark.begin(Scope::Actors([addr].into())));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
-    let mut plan = match (denylisted, vss_port) {
-        (true, _) => Plan::none(Outcome::Rejected("not authorized".into())),
-        (false, Err(e)) => Plan::none(Outcome::Rejected(format!("{e}"))),
-        (false, Ok(vss_port)) => plan(
-            asm,
-            request,
-            may_revoke,
-            vss_port,
-            &actor_writes,
-            &visa_writes,
-        ),
+    let mut plan = if denylisted {
+        Plan::none(Outcome::Rejected("not authorized".into()))
+    } else {
+        let (actors, visas) = (&actor_writes, &visa_writes);
+        plan(asm, request, may_revoke, vss_port, actors, visas)
     };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -965,5 +966,26 @@ mod tests {
         assert!(revokes(false, false, true, || Some(Revoke)));
         assert!(!revokes(false, false, true, || Some(AllowSameRoute)));
         assert!(revokes(false, false, true, || None), "cannot be judged");
+    }
+
+    /// A logout is never refused for an unreadable VSS registration: the
+    /// node then counts as having registered no VSS, so nothing is exempt as
+    /// its VSS visa, and the logout lands.
+    #[tokio::test]
+    async fn test_an_unreadable_vss_registration_does_not_refuse_a_logout() {
+        let z = LoggedIn::new("zode-357r15.zpr").await;
+        // The registration's key, with a value that does not decode.
+        let any = SocketAddr::new(z.addr, 9877);
+        let Ok(DbOp::SetBin { key, .. }) = NodeRepo::vss_op(&z.addr, &any) else {
+            unreachable!("a VSS registration is a binary set")
+        };
+        let value = b"not a registration".to_vec();
+        z.asm
+            .state_db
+            .atomic_pipeline(&[DbOp::SetBin { key, value }])
+            .await
+            .unwrap();
+        let actor = z.spawn_logout().await.unwrap();
+        assert!(!has_user_attrs(&actor), "the logout did not land");
     }
 }
