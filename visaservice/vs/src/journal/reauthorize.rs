@@ -28,9 +28,10 @@ use crate::connection_control::{
     logout_without_reauthorization,
 };
 use crate::counters::CounterType;
-use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
+use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaMetadata, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
+use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::{VisaRecheck, visa_verdict};
 
 /// Why a reauthorize is superseded when the actor's session has ended since
@@ -95,6 +96,20 @@ impl Reauthorize {
             issuer,
             written: Arc::default(),
         }
+    }
+
+    /// Whether it may revoke visas of the actor: a logout, a namespace
+    /// change, an actor written without re-enrichment, or a renewal that
+    /// loses an attribute value ([attributes_dropped]). Decided from the
+    /// request alone, before the mark goes up: one that can revoke nothing
+    /// puts up no mark, so it refuses no overlapping visa request. A login or
+    /// renewal over a moved actor revokes nothing either (it is superseded),
+    /// and a logout over one is a logout.
+    fn may_revoke(&self) -> bool {
+        self.logout
+            || self.namespace_changed
+            || self.without_enrichment
+            || attributes_dropped(&self.loaded, &self.renewed)
     }
 
     /// The actor's address.
@@ -164,7 +179,8 @@ impl Plan {
 /// commit lock, then the actor and visa stores' writes. An actor whose
 /// bootstrap credential is on the denylist is refused, read under those locks
 /// before the plan, as a join and a connect read it. The mark covers the
-/// actor's address: it can revoke only that actor's visas.
+/// actor's address, and goes up only if the reauthorize may revoke
+/// ([Reauthorize::may_revoke]): it can revoke only that actor's visas.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -177,14 +193,15 @@ pub(super) async fn run(
     let _topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.renewed).await;
-    let in_progress = asm.journal.mark.begin(Scope::Actors([addr].into()));
+    let may_revoke = request.may_revoke();
+    let in_progress = may_revoke.then(|| asm.journal.mark.begin(Scope::Actors([addr].into())));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let mut plan = if denylisted {
         Plan::none(Outcome::Rejected("not authorized".into()))
     } else {
-        plan(asm, request, &actor_writes, &visa_writes)
+        plan(asm, request, may_revoke, &actor_writes, &visa_writes)
     };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -244,10 +261,13 @@ pub(super) async fn run(
 
 /// Decide the reauthorize from memory, with no I/O: whether it still applies
 /// and, if so, the actor it writes and every store key it changes. The caller
-/// holds the locks and the held writes [run] takes.
+/// holds the locks and the held writes [run] takes, and the mark over the
+/// actor if `may_revoke` ([Reauthorize::may_revoke]): only then are the
+/// actor's visas judged.
 fn plan(
     asm: &Assembly,
     request: &Reauthorize,
+    may_revoke: bool,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
@@ -305,19 +325,17 @@ fn plan(
     // re-enrichment dropped the actor's trusted-service attributes, so what
     // they are now is unknown, and a deny rule on one cannot be judged: it
     // revokes every live visa of the actor instead (unknown means no), and
-    // the node asks again.
-    let revoked = if without_enrichment {
-        let all = visa_writes.live_visas_of(&addr).into_iter();
-        Some(all.map(|(id, _)| id).collect::<Vec<_>>())
-    } else if request.namespace_changed || attributes_dropped(&stored, &actor) {
-        Some(no_longer_allowed(asm, visa_writes, &actor))
+    // the node asks again. Its visas to and from the visa service are judged
+    // as before: they follow the node's join, not its attributes
+    // ([follows_the_join]).
+    let visas = if may_revoke {
+        let revoked = no_longer_allowed(asm, visa_writes, &actor, !without_enrichment);
+        match visa_writes.plan_revocation_of(&revoked) {
+            Ok(visas) => Some(visas),
+            Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
+        }
     } else {
         None
-    };
-    let visas = match revoked.map(|ids| visa_writes.plan_revocation_of(&ids)) {
-        None => None,
-        Some(Ok(visas)) => Some(visas),
-        Some(Err(e)) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
     ops.extend(visas.iter().flat_map(|visas| visa_writes.ops(visas)));
     Plan {
@@ -334,8 +352,16 @@ fn plan(
 /// policy no longer allows with `actor` as it is about to be written, and
 /// every other actor as memory holds it. A visa that cannot be judged is
 /// revoked: unknown means no. A visa whose other actor is not stored (an
-/// anonymous AAA actor) is kept, as the sweep keeps it.
-fn no_longer_allowed(asm: &Assembly, visa_writes: &HeldVisaWrites<'_>, actor: &Actor) -> Vec<u64> {
+/// anonymous AAA actor) is kept, as the sweep keeps it. When `actor` was not
+/// re-enriched (`enriched` false), its trusted-service attributes are
+/// unknown, so every visa is revoked unjudged except those that follow the
+/// node's join ([follows_the_join]).
+fn no_longer_allowed(
+    asm: &Assembly,
+    visa_writes: &HeldVisaWrites<'_>,
+    actor: &Actor,
+    enriched: bool,
+) -> Vec<u64> {
     let addr = *actor
         .get_zpr_addr()
         .expect("a written actor has an address");
@@ -354,18 +380,33 @@ fn no_longer_allowed(asm: &Assembly, visa_writes: &HeldVisaWrites<'_>, actor: &A
     visa_writes
         .live_visas_of(&addr)
         .into_iter()
-        .filter(
-            |(id, metadata)| match visa_verdict(asm, metadata, &policy, actor_at) {
+        .filter(|(id, metadata)| {
+            if !enriched && !follows_the_join(asm, metadata) {
+                return true;
+            }
+            match visa_verdict(asm, metadata, &policy, actor_at) {
                 Ok(VisaRecheck::AllowSameRoute | VisaRecheck::SkipUnresolvedActor) => false,
                 Ok(VisaRecheck::Revoke) => true,
                 Err(e) => {
                     warn!(target: JOURNAL, "visa {id} of {addr} cannot be judged ({e}); revoking it");
                     true
                 }
-            },
-        )
+            }
+        })
         .map(|(id, _)| id)
         .collect()
+}
+
+/// Whether a visa follows its node's join rather than the node's attributes:
+/// a bootstrap visa, or a core visa (the VS-API pair, the VSS visa), which
+/// has the visa service at one end. Revoking one ends the node's control
+/// channel, and core visas are revoked only when the join they belong to is
+/// over (`core_visas`).
+fn follows_the_join(asm: &Assembly, metadata: &VisaMetadata) -> bool {
+    let vs_addr = asm.config.get_vs_addr();
+    metadata.zpl == BOOTSTRAP_VISA_ZPL
+        || metadata.five_tuple.source_addr == vs_addr
+        || metadata.five_tuple.dest_addr == vs_addr
 }
 
 /// Bring memory in line with a reauthorize whose commit has landed, and
@@ -409,8 +450,9 @@ mod tests {
     use super::*;
     use crate::assembly::tests::{new_assembly_on_db, new_assembly_with_event_rx_and_db};
     use crate::connection_control::tests::{
-        OIDC_LIFETIME_SECS, create_zode_files_visa, create_zode_files_visa_read_at, has_user_attrs,
-        make_zode_oidc_policy_full, zode_fixture_on, zode_login, zode_logout,
+        OIDC_LIFETIME_SECS, create_zode_files_visa, create_zode_files_visa_read_at,
+        create_zode_visa_read_at, has_user_attrs, make_zode_oidc_policy_full, zode_fixture_on,
+        zode_login, zode_logout,
     };
     use crate::db::{FakeDb, FaultMode};
     use crate::visareq_worker::race_gate;
@@ -686,7 +728,9 @@ mod tests {
     /// visa of the actor rather than judging them on the attributes left:
     /// unknown means no. Here the `files` visa is allowed only while the
     /// trusted-service attribute `device.quarantined` is not `true`; judged
-    /// without that attribute it would be kept.
+    /// without that attribute it would be kept. The Zode's visa to the visa
+    /// service follows its join, not its attributes: it is judged as before,
+    /// and kept, so the Zode keeps its control channel.
     #[tokio::test]
     async fn test_a_logout_without_re_enrichment_revokes_every_visa_of_the_actor() {
         for (cn, moved) in [("zode-357r11.zpr", true), ("zode-357r12.zpr", false)] {
@@ -722,6 +766,13 @@ mod tests {
                 .await
                 .unwrap();
             let visa = create_zode_files_visa(&asm, addr).await;
+            let vs_addr = asm.config.get_vs_addr();
+            let generation = asm.journal.mark.read().start();
+            let core = create_zode_visa_read_at(&asm, addr, vs_addr, 5002, generation)
+                .await
+                .expect("the visa to the visa service is stored")
+                .visa
+                .issuer_id;
 
             let mut request = renewal_of(&asm, addr);
             request.logout = true;
@@ -750,6 +801,29 @@ mod tests {
                 .await
                 .unwrap();
             assert!(revoked.contains(&visa), "moved: {moved}: visa kept");
+            assert!(
+                !revoked.contains(&core),
+                "moved: {moved}: core visa revoked"
+            );
         }
+    }
+
+    /// A renewal that keeps the actor's namespace and every attribute value
+    /// can revoke nothing, so it puts up no mark: a visa request of the actor
+    /// that overlaps it is not refused.
+    #[tokio::test]
+    async fn test_a_renewal_that_can_revoke_nothing_refuses_no_visa_request() {
+        let z = LoggedIn::new("zode-357r13.zpr").await;
+        let reading = z.asm.journal.mark.read();
+        let start = reading.start();
+        let renewal = renewal_of(&z.asm, z.addr);
+        reauthorize(&z.asm, renewal, z.addr).await.unwrap().unwrap();
+        assert!(
+            create_zode_files_visa_read_at(&z.asm, z.addr, start)
+                .await
+                .is_ok(),
+            "the renewal refused an overlapping visa request"
+        );
+        drop(reading);
     }
 }
