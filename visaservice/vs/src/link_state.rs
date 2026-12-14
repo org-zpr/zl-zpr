@@ -187,11 +187,18 @@ impl LinkStateTable {
         Some(token)
     }
 
+    /// Whether `token` is still `node`'s pending departure check
+    /// ([Self::mark_departure]): no link of the node came up since, no check for a
+    /// newer session replaced it, and it was not taken.
+    pub fn departure_pending(&self, node: IpAddr, token: u64) -> bool {
+        self.pending_departure.get(&node).map(|(t, _)| *t) == Some(token)
+    }
+
     /// Take `node`'s pending departure check if `token` is still the pending one
     /// ([Self::mark_departure]). Returns false if a link of the node came up meanwhile,
     /// a check for a newer session replaced it, or it was taken already.
     pub fn take_departure(&mut self, node: IpAddr, token: u64) -> bool {
-        if self.pending_departure.get(&node).map(|(t, _)| *t) != Some(token) {
+        if !self.departure_pending(node, token) {
             return false;
         }
         self.pending_departure.remove(&node);

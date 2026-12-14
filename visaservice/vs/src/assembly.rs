@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::error;
 
 use crate::actor_mgr::ActorMgr;
 use crate::admin_apikeys::ReloadableApiKeys;
@@ -56,6 +55,10 @@ pub struct Assembly {
     /// Durable visa-revocation obligations and the barrier that orders their writers
     /// against the reconciler (zl-zipline#289). See [crate::revocation].
     pub revocations: Arc<RevocationLedger>,
+    /// The control journal: the queue and the applier that carry out control
+    /// operations, and the in-progress mark the visa path checks. See
+    /// [crate::journal].
+    pub journal: crate::journal::Journal,
 }
 
 impl Assembly {
@@ -76,11 +79,14 @@ impl Assembly {
             .collect()
     }
 
-    /// Graceful shutdown routine.  Not guaranteed to be called
-    pub async fn shutdown(self: &Arc<Self>) {
-        if let Err(e) = self.state_db.shutdown_cleanup().await {
-            error!("Error during DB shutdown cleanup: {e}");
-        }
+    /// Stop the visa service's writers and release its instance lock, on
+    /// every exit once the assembly exists (a signal, a listener that ended,
+    /// a startup error). The control journal's applier is stopped first, so
+    /// it can no longer write once a replacement instance takes the lock.
+    /// Not guaranteed to be called: a crash skips it, and the lock expires.
+    pub async fn shutdown(&self) {
+        self.journal.stop().await;
+        crate::release_held_locks(self.state_db.as_ref()).await;
     }
 }
 
@@ -182,11 +188,13 @@ pub mod tests {
         new_assembly_on(db, Some(vreq_tx), Some(policy), ts_dir.to_path_buf()).await
     }
 
-    /// The body of the helpers above: an assembly over `db_handle`. Its policy
-    /// manager installs `initial_policy` (container bytes), or loads the stored
-    /// policy if that is `None`. Trusted services read their files from `ts_dir`.
-    async fn new_assembly_on(
-        db_handle: Arc<FakeDb>,
+    /// The body of the helpers above: an assembly over `db_handle`, any store
+    /// (the journal's throughput measurement runs it over a real ValKey). Its
+    /// policy manager installs `initial_policy` (container bytes), or loads the
+    /// stored policy if that is `None`. Trusted services read their files from
+    /// `ts_dir`.
+    pub(crate) async fn new_assembly_on(
+        db_handle: Arc<dyn crate::db::DbConnection>,
         vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
         initial_policy: Option<Vec<u8>>,
         ts_dir: PathBuf,
@@ -214,6 +222,10 @@ pub mod tests {
         let ts_mgr = Arc::new(TrustedServicesMgr::new());
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
+        let mark = Arc::new(crate::journal::mark::InvalidationMark::default());
+        let journal = crate::journal::Journal::load(db_handle.clone(), mark.clone())
+            .await
+            .expect("the journal loads");
         let policy_actor_reader = actor_repo.reader();
         let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
@@ -270,7 +282,9 @@ pub mod tests {
             revocations: Arc::new(RevocationLedger::new(
                 db_handle_for_tests.clone(),
                 ledger_actor_reader,
+                mark,
             )),
+            journal,
         };
         asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
         asm.policy_mgr.bind_revocations(asm.revocations.clone());

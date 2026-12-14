@@ -45,7 +45,6 @@ use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
 };
 use crate::policy_mgr::PolicySnapshot;
-use crate::topology_mgr::TopoOps;
 use crate::trusted_services::{
     TrustedServiceInterface, TrustedServicesMgr, derive_user_authority, lookup_identities,
 };
@@ -1861,12 +1860,15 @@ impl ConnectionControl {
             // commit lock, because a disconnect takes the topology lock (lock
             // order: topology lock, then node commit lock).
             drop(reauth_guard);
-            if let Some(addr) = renewed.get_zpr_addr()
-                && let Err(e) = self
-                    .disconnect(asm.clone(), *addr, vsapi::DisconnectReason::Admin)
-                    .await
+            if let Err(e) = crate::journal::disconnect_actor(
+                &asm,
+                &renewed,
+                vsapi::DisconnectReason::Admin,
+                crate::journal::Requester::Service("denylist"),
+            )
+            .await
             {
-                error!(target: CC, "failed to disconnect revoked actor {addr} after persist: {e}; the denylist sweep will retry");
+                error!(target: CC, "failed to disconnect revoked actor {:?} after persist: {e}; the denylist sweep will retry", renewed.get_zpr_addr());
             }
             info!(target: CC, "SS reauth rejected post-persist: cn revoked");
             return Err(ApiResponseError::new_code_msg(
@@ -1970,8 +1972,9 @@ impl ConnectionControl {
     /// (`device.zpr.authority == zpr-bootstrap`) with an authenticated CN is
     /// subject to the bootstrap denylist, and the VS's own actor is exempt.
     /// A hit (or an unreadable denylist — fail closed, as everywhere on this
-    /// path) disconnects the just-persisted actor ([Self::disconnect] with
-    /// the Admin reason, the same teardown the sweep uses for nodes) and
+    /// path) disconnects the just-persisted actor's session
+    /// ([crate::journal::disconnect_actor] with the Admin reason, the same
+    /// teardown the sweep uses for nodes) and
     /// returns the uniform credential rejection.
     pub(crate) async fn enforce_denylist_after_persist(
         &self,
@@ -1981,15 +1984,17 @@ impl ConnectionControl {
         if !Self::denylisted_after_persist(asm, actor).await {
             return Ok(());
         }
-        if let Some(addr) = actor.get_zpr_addr() {
-            if let Err(e) = self
-                .disconnect(asm.clone(), *addr, vsapi::DisconnectReason::Admin)
-                .await
-            {
-                // The refusal stands either way; the periodic sweep retries
-                // the cleanup ([crate::auth_sweep::spawn_auth_expiry_sweeper]).
-                error!(target: CC, "failed to disconnect revoked actor {addr} after persist: {e}; the denylist sweep will retry");
-            }
+        if let Err(e) = crate::journal::disconnect_actor(
+            asm,
+            actor,
+            vsapi::DisconnectReason::Admin,
+            crate::journal::Requester::Service("denylist"),
+        )
+        .await
+        {
+            // The refusal stands either way; the periodic sweep retries
+            // the cleanup ([crate::auth_sweep::spawn_auth_expiry_sweeper]).
+            error!(target: CC, "failed to disconnect revoked actor {:?} after persist: {e}; the denylist sweep will retry", actor.get_zpr_addr());
         }
         Err(ServiceError::AuthenticationFailed("not authorized".into()))
     }
@@ -2452,18 +2457,17 @@ impl ConnectionControl {
     /// running across its docking node's departure, and its actor record is re-created
     /// only at VS startup or when its adapter re-docks — so removing it here would
     /// leave the VS unable to mint its own VS→VSS visa until that re-dock, losing the
-    /// race against a restarting node's `register_vss`. This filter used to live in
-    /// each caller (and the disconnect path was missing it); it lives here so every
-    /// teardown path gets it.
+    /// race against a restarting node's `register_vss`. The disconnect operation spares
+    /// it the same way.
     ///
     /// Returns the addresses whose actor records were removed, for the caller to pass
     /// to [crate::visa_mgr::VisaMgr::remove_visas_for_actors]. Failures are logged and
     /// skipped so one bad adapter cannot strand the rest.
     ///
-    /// Used by [ConnectionControl::disconnect] for the adapters of a departing node,
-    /// by a node's fresh (`ctype=Reset`) connect, whose previously docked adapters
-    /// are gone with the node's state (zipline#138), and by the startup cull's
-    /// teardown (`teardown_culled_nodes`, zipline#145).
+    /// Used by a node's fresh (`ctype=Reset`) connect, whose previously docked
+    /// adapters are gone with the node's state (zipline#138), and by the startup
+    /// cull's teardown (`teardown_culled_nodes`, zipline#145). A disconnect removes
+    /// a departing node's adapters in its own commit (`journal::disconnect`).
     pub async fn remove_departed_adapters(
         &self,
         asm: &Assembly,
@@ -2496,37 +2500,6 @@ impl ConnectionControl {
         removed
     }
 
-    /// Disconnect logic. Cleans up actor database, visas, and our view of topology. Updates router.
-    ///
-    /// This is used only for policy disconnect calls over the VSAPI or for a policy instigated disconnect.
-    /// In both cases, it is safe to remove all state for the disconnecting actor.
-    ///
-    /// A topology operation (TopoOps invariant): the local teardown runs under one
-    /// guard, from the actor lookup to the last state removal, so a reconnect of the
-    /// same node is either fully before it or fully after it and its state is never
-    /// torn down by a disconnect that started earlier. A node's VSS worker is stopped
-    /// after the guard is released, since stopping waits on that worker.
-    ///
-    /// ### Errors
-    /// Most cleanup failures are logged and swallowed (the caller can't act on them). Only these
-    /// propagate as `Err`:
-    /// - Looking up the actor (`get_actor_by_zpr_addr`) hits a backing-store error other than
-    ///   "not found" — i.e. the DB is unreachable/misbehaving.
-    /// - Removing a node record (`remove_node`) may fail on a backing-store error.
-    ///
-    pub async fn disconnect(
-        &self,
-        asm: Arc<Assembly>,
-        zpr_addr: IpAddr,
-        reason: vsapi::DisconnectReason,
-    ) -> Result<(), ServiceError> {
-        let ops = asm.topo_mgr.ops().await;
-        let (vss, result) = self.disconnect_locked(&ops, &asm, zpr_addr, reason).await;
-        drop(ops);
-        Self::stop_vss_worker(vss, &zpr_addr);
-        result
-    }
-
     /// Stop a disconnected node's VSS worker, if it had one.
     ///
     /// The stop is queued from a detached task, so the caller never waits on the
@@ -2542,183 +2515,6 @@ impl ConnectionControl {
                 error!(target: CC, "failed to stop VSS worker for disconnected node at addr {zpr_addr}: {e}");
             }
         });
-    }
-
-    /// The local teardown of [Self::disconnect], under the caller's topology guard
-    /// (for a caller that already holds one, such as the policy pass). Returns the
-    /// node's VSS worker handle, which the caller stops with [Self::stop_vss_worker]
-    /// after releasing the guard, and the teardown result.
-    pub async fn disconnect_locked(
-        &self,
-        ops: &TopoOps<'_>,
-        asm: &Arc<Assembly>,
-        zpr_addr: IpAddr,
-        reason: vsapi::DisconnectReason,
-    ) -> (Option<VssHandle>, Result<(), ServiceError>) {
-        let mut vss = None;
-        let result = self
-            .teardown_actor(ops, asm, zpr_addr, reason, &mut vss)
-            .await;
-        (vss, result)
-    }
-
-    /// Body of [Self::disconnect_locked]; sets `vss` to the node's VSS worker handle.
-    ///
-    /// Before it removes the actor record it records a revocation obligation naming
-    /// the actor ([crate::revocation]), and holds the guard across the removal only;
-    /// it kicks the reconciler once the teardown is done. The inline visa revoke
-    /// stays the fast path; the obligation makes it durable (zl-zipline#290).
-    async fn teardown_actor(
-        &self,
-        ops: &TopoOps<'_>,
-        asm: &Arc<Assembly>,
-        zpr_addr: IpAddr,
-        reason: vsapi::DisconnectReason,
-        vss: &mut Option<VssHandle>,
-    ) -> Result<(), ServiceError> {
-        info!(target: CC, "disconnect actor at {} for reason {:?}", zpr_addr, reason);
-        // The actor record is removed under the node commit lock too (#63
-        // review): a node's reauthorization of its own actor holds it from its
-        // session check to its write, so a removal landing in between would be
-        // undone by that write. Taken inside the caller's topology guard -- lock
-        // order: topology lock, then node commit lock -- and never by a path
-        // that already holds the node commit lock (`reauthorize` disconnects
-        // only after releasing it).
-        let removal_guard = asm.policy_mgr.lock_node_commit().await;
-
-        let maybe_actor = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?;
-        if maybe_actor.is_none() {
-            warn!(target: CC, "disconnect for addr {zpr_addr} but no actor found in database");
-        }
-
-        // The departed actor's visas are revoked inline below, but a revoke whose
-        // write fails is only quarantined in memory, which a restart loses, and no
-        // sweep can judge the visas of an actor that is gone. So record an
-        // obligation naming the actor first, and hold its guard across the removal
-        // only (zl-zipline#290): the reconciler then revokes every visa of the
-        // vanished actor and keeps the obligation until each revoke is persisted.
-        // The guard is innermost (after the topology guard and the node commit
-        // lock), and no caller holds a guard of its own: `reauthorize_actor` drops
-        // its guard before it disconnects, and the policy pass, the auth sweeps,
-        // the departure check and the admin endpoint hold none. A failed record is
-        // logged and the teardown goes ahead (gate q4): keeping the actor would be
-        // worse, and its visas then wait for their expiry.
-        let obligation = match asm
-            .revocations
-            .begin(Obligation::attributes(vec![zpr_addr]))
-            .await
-        {
-            Ok(guard) => Some(guard),
-            Err(e) => {
-                error!(target: CC, "failed to record the revocation obligation for disconnected actor {zpr_addr}: {e}; tearing it down anyway");
-                None
-            }
-        };
-
-        // Test seam (zl-zipline#290): a gated test parks here, between the record
-        // and the removal. Compiled out of release.
-        #[cfg(test)]
-        crate::visareq_worker::race_gate::pause_if_gated(
-            &zpr_addr,
-            crate::visareq_worker::race_gate::Point::BeforeActorRemoval,
-        )
-        .await;
-
-        // Once the removal commits, purge recorded trusted-service revisions before
-        // the address returns to the pool: addresses are recycled, and a later actor
-        // at this address must not inherit them. Its relay observation goes too: the
-        // node is gone, and its next join through the relay records a new one
-        // (zl-zipline#264). Both run as the removal's post-commit step, so a
-        // cancelled disconnect cannot skip them (zl-zipline#327).
-        let after_removal = {
-            let asm = asm.clone();
-            move |committed: bool| {
-                if committed {
-                    asm.ts_mgr.forget_actor_revisions(&zpr_addr);
-                    asm.observed_substrate.remove(&zpr_addr);
-                }
-            }
-        };
-        match asm
-            .actor_mgr
-            .remove_actor_by_zpr_addr_then(&zpr_addr, after_removal)
-            .await
-        {
-            Ok(()) => {
-                // Its LAN candidate and pair keys go too (ZBOLT v1.1). This needs the
-                // topology guard, so it stays here.
-                crate::vsapi_worker::session_end_pair_change(asm, ops, &zpr_addr);
-            }
-            Err(e) => {
-                // Caller can't do anything with this. So just log and continue.
-                error!(target: CC, "failed to remove disconnected actor with addr {zpr_addr} from actor db: {e}");
-            }
-        };
-        let recorded = obligation.is_some();
-        drop(obligation);
-        drop(removal_guard);
-
-        let mut removed_zpr_addrs = Vec::new();
-        removed_zpr_addrs.push(zpr_addr);
-
-        if let Some(actor) = maybe_actor {
-            if actor.is_node() {
-                asm.topo_mgr.remove_node(ops, &zpr_addr).await;
-                *vss = asm.vss_mgr.get_handle(&zpr_addr);
-                if vss.is_none() {
-                    debug!(target: CC, "no VSS worker found for disconnected node at addr {zpr_addr}");
-                }
-                let connected_adapters = match asm
-                    .actor_mgr
-                    .get_adapters_connected_to_node(&zpr_addr)
-                    .await
-                {
-                    Ok(addrs) => addrs,
-                    Err(e) => {
-                        error!(target: CC, "failed to get connected adapters for disconnected node at addr {zpr_addr}: {e}");
-                        Vec::new()
-                    }
-                };
-                removed_zpr_addrs.extend(
-                    self.remove_departed_adapters(asm, &connected_adapters)
-                        .await,
-                );
-                asm.actor_mgr.remove_node(&zpr_addr).await?;
-                if let Err(e) = asm.visa_mgr.remove_visas_for_node(&zpr_addr).await {
-                    error!(target: CC, "failed to remove visas for disconnected node at addr {zpr_addr}: {e}");
-                }
-            }
-        }
-        if let Err(e) = asm
-            .visa_mgr
-            .remove_visas_for_actors(&removed_zpr_addrs)
-            .await
-        {
-            error!(target: CC, "failed to remove visas for disconnected actor at addr {zpr_addr}: {e}");
-        }
-
-        // The reconciler satisfies the obligation; when the inline revoke above
-        // succeeded, it finds nothing left to revoke and completes it.
-        if recorded {
-            asm.event_mgr.kick_reconcile();
-        }
-
-        if asm.net_mgr.is_managed_address(&zpr_addr) {
-            // De-allocating an address may error but it only indicates that the
-            // address is not part of our pool.  We just log that if it occurs
-            // and call the "disconnect" successful anyway.
-            // ponytail: the address is free again before the reconciler has run.
-            // If the inline revoke failed and an actor holds the address again
-            // before the next pass (a new actor from the pool, or the same node at
-            // its pinned address), the pass finds an actor there and sweeps the old
-            // visas against it instead of revoking them all. Name the departed
-            // session's visa IDs in the obligation if that ever matters
-            // (zl-zipline#290, gate g240 q6).
-            if let Err(e) = asm.net_mgr.release_zpr_addr(zpr_addr) {
-                warn!(target: CC, "failed to release managed ZPR addr {zpr_addr} for actor disconnect: {e}");
-            }
-        }
-        Ok(())
     }
 }
 
@@ -4183,7 +3979,6 @@ pub(crate) mod tests {
         use crate::test_helpers::make_node_actor_defexp;
 
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
-        let cc = Arc::new(make_cc("test-vs"));
         let node_addr: IpAddr = "fd5a:5052::10".parse().unwrap();
         let node = make_node_actor_defexp("fd5a:5052::10", "node-1", "[fd5a:5052::100]:1234");
         asm.actor_mgr
@@ -4196,10 +3991,15 @@ pub(crate) mod tests {
             .run_until(async {
                 let held = asm.topo_mgr.ops().await;
                 let dc = tokio::task::spawn_local({
-                    let (asm, cc) = (asm.clone(), cc.clone());
+                    let asm = asm.clone();
                     async move {
-                        cc.disconnect(asm, node_addr, vsapi::DisconnectReason::Admin)
-                            .await
+                        crate::journal::disconnect(
+                            &asm,
+                            node_addr,
+                            vsapi::DisconnectReason::Admin,
+                            crate::journal::Requester::Service("test"),
+                        )
+                        .await
                     }
                 });
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -4225,6 +4025,138 @@ pub(crate) mod tests {
             .await;
     }
 
+    /// A node at a pool address with its actor, node record and router node, for the
+    /// teardown regressions of zl-zipline#350. Returns the assembly, the address and
+    /// the store.
+    async fn pooled_node_fixture() -> (Arc<Assembly>, IpAddr, Arc<crate::db::FakeDb>) {
+        use crate::test_helpers::make_node_actor_defexp;
+        let (asm, event_rx, db) =
+            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        std::mem::forget(event_rx);
+        let asm = Arc::new(asm);
+        let addr = asm
+            .net_mgr
+            .get_next_zpr_addr(&libeval::actor::Role::Node)
+            .unwrap();
+        let node = make_node_actor_defexp(&addr.to_string(), "node-350", "[fd5a:5052::100]:1234");
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+        asm.topo_mgr.add_node(addr).unwrap();
+        (asm, addr, db)
+    }
+
+    /// How much of the node at `addr` is still there, part by part: its actor in
+    /// memory, its actor keys in the store, its node record, its router node and its
+    /// pool address. A teardown leaves all of them or none.
+    async fn node_parts(asm: &Assembly, db: &crate::db::FakeDb, addr: IpAddr) -> [bool; 5] {
+        let in_memory = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&addr)
+            .await
+            .unwrap()
+            .is_some();
+        let zaddr = addr.to_string().replace(':', "-");
+        let in_store = !db.dump(&[&format!("actor:{zaddr}")]).is_empty();
+        let node_record = asm
+            .actor_mgr
+            .list_node_addrs()
+            .await
+            .unwrap()
+            .contains(&addr);
+        let router = asm.topo_mgr.has_node(&addr);
+        // Taking the address succeeds only if it was free; give it back if so.
+        let allocated = match asm.net_mgr.take_zpr_addr(&addr) {
+            Ok(()) => {
+                asm.net_mgr.release_zpr_addr(addr).unwrap();
+                false
+            }
+            Err(_) => true,
+        };
+        [in_memory, in_store, node_record, router, allocated]
+    }
+
+    /// Poll `fut` `polls` times, letting other tasks run in between, then drop it
+    /// unless it finished: a caller that goes away at its `polls`-th await.
+    async fn poll_then_drop<F: std::future::Future>(fut: F, polls: usize) {
+        let mut fut = std::pin::pin!(fut);
+        for _ in 0..polls {
+            let ready =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_ready()))
+                    .await;
+            if ready {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// zl-zipline#350, the teardown case: a disconnect whose caller goes away at any
+    /// of its awaits leaves the node whole or removes it whole -- never its actor
+    /// removed with its node record, router node or address left behind.
+    #[tokio::test]
+    async fn test_a_cancelled_disconnect_never_leaves_a_partial_teardown() {
+        let mut partial = Vec::new();
+        for polls in 1..40 {
+            let (asm, addr, db) = pooled_node_fixture().await;
+            let disconnect = crate::journal::disconnect(
+                &asm,
+                addr,
+                vsapi::DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            );
+            poll_then_drop(disconnect, polls).await;
+            // Let whatever the dropped caller left running finish.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            asm.actor_mgr.actor_reader().settle().await.unwrap();
+            let parts = node_parts(&asm, &db, addr).await;
+            if parts.iter().any(|p| *p) && !parts.iter().all(|p| *p) {
+                partial.push(format!("cancelled after {polls} poll(s): {parts:?}"));
+            }
+        }
+        assert!(
+            partial.is_empty(),
+            "[actor in memory, actor in store, node record, router node, address]: {partial:#?}"
+        );
+    }
+
+    /// zl-zipline#350, the lost-reply follow-up: a disconnect whose store write
+    /// lands but whose reply is lost leaves memory and the store agreeing, and the
+    /// node whole or removed whole -- never removed from the router with its actor
+    /// still in memory. A restart over the store sees the same.
+    #[tokio::test]
+    async fn test_a_disconnect_with_a_lost_reply_never_leaves_a_partial_teardown() {
+        let (asm, addr, db) = pooled_node_fixture().await;
+        db.set_key_fault("actor:", crate::db::FaultMode::ApplyThenErrorOnce);
+        let _ = crate::journal::disconnect(
+            &asm,
+            addr,
+            vsapi::DisconnectReason::Admin,
+            crate::journal::Requester::Service("test"),
+        )
+        .await;
+        let parts = node_parts(&asm, &db, addr).await;
+        assert!(
+            parts.iter().all(|p| !p) || parts.iter().all(|p| *p),
+            "[actor in memory, actor in store, node record, router node, address]: {parts:?}"
+        );
+
+        let (restarted, _rx) = crate::assembly::tests::new_assembly_on_db(db).await;
+        assert_eq!(
+            restarted
+                .actor_mgr
+                .get_actor_by_zpr_addr(&addr)
+                .await
+                .unwrap()
+                .is_some(),
+            parts[0],
+            "a restart loads what memory held"
+        );
+    }
+
     /// Disconnect purges recorded trusted-service revisions for the actor AND for every
     /// cascaded adapter, before the addresses return to the pool -- so a recycled ZPR
     /// address cannot inherit the previous actor's revision records. This same
@@ -4235,7 +4167,6 @@ pub(crate) mod tests {
         use crate::test_helpers::{make_adapter_actor_defexp, make_node_actor_defexp, register_ts};
 
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
-        let cc = make_cc("test-vs");
         register_ts(&asm, &[("user.dept", "eng")]);
 
         let node_addr: IpAddr = "fd5a:5052::10".parse().unwrap();
@@ -4260,9 +4191,14 @@ pub(crate) mod tests {
         }
 
         // Node disconnect cascades to the attached adapter.
-        cc.disconnect(asm.clone(), node_addr, vsapi::DisconnectReason::Admin)
-            .await
-            .unwrap();
+        crate::journal::disconnect(
+            &asm,
+            node_addr,
+            vsapi::DisconnectReason::Admin,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .unwrap();
 
         // Every source is stale again for both addresses: the records are gone, so a
         // recycled address starts from scratch.
@@ -4280,7 +4216,6 @@ pub(crate) mod tests {
         use std::time::Instant;
 
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
-        let cc = make_cc("test-vs");
         let node_addr: IpAddr = "fd5a:5052::10".parse().unwrap();
         let node = make_node_actor_defexp("fd5a:5052::10", "node-1", "[fd5a:5052::100]:1234");
         asm.actor_mgr
@@ -4294,9 +4229,14 @@ pub(crate) mod tests {
         let peer: IpAddr = "fd5a:5052::20".parse().unwrap();
         let key = asm.topo_mgr.zbolt_key(&node_addr, &peer).unwrap();
 
-        cc.disconnect(asm.clone(), node_addr, vsapi::DisconnectReason::Admin)
-            .await
-            .unwrap();
+        crate::journal::disconnect(
+            &asm,
+            node_addr,
+            vsapi::DisconnectReason::Admin,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(asm.lan_candidates.get(&node_addr), None);
         assert_ne!(
@@ -8297,7 +8237,6 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn disconnect_spares_vs_own_adapter() {
             let asm = Arc::new(new_assembly_for_tests(None).await);
-            let cc = make_cc("test-vs");
             let node_addr: IpAddr = NODE.parse().unwrap();
             let other_addr: IpAddr = OTHER_ADAPTER.parse().unwrap();
             let vs_addr = IpAddr::V6(config::VS_ZPR_ADDR);
@@ -8329,9 +8268,14 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-            cc.disconnect(asm.clone(), node_addr, vsapi::DisconnectReason::LinkError)
-                .await
-                .unwrap();
+            crate::journal::disconnect(
+                &asm,
+                node_addr,
+                vsapi::DisconnectReason::LinkError,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
 
             assert!(
                 asm.actor_mgr
@@ -8386,7 +8330,6 @@ pub(crate) mod tests {
             .unwrap();
             let asm = Arc::new(asm_inner);
             let arena = tokio::spawn(crate::visareq_worker::launch_arena(asm.clone(), vreq_rx, 1));
-            let cc = make_cc("test-vs");
 
             let node_addr: IpAddr = NODE.parse().unwrap();
             let vs_addr = IpAddr::V6(config::VS_ZPR_ADDR);
@@ -8411,9 +8354,14 @@ pub(crate) mod tests {
                 .unwrap();
 
             // The node goes away (LinkError disconnect, as in the issue log).
-            cc.disconnect(asm.clone(), node_addr, vsapi::DisconnectReason::LinkError)
-                .await
-                .unwrap();
+            crate::journal::disconnect(
+                &asm,
+                node_addr,
+                vsapi::DisconnectReason::LinkError,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
 
             // Operator concern (zipline#167 amendment): does the spared VS
             // actor's in-memory connection_table entry stay pointing at the
@@ -8894,15 +8842,16 @@ pub(crate) mod tests {
             RevocationSource::Logout => {
                 zode_logout(&asm, &cc, addr, &privkey, cn).await;
             }
-            RevocationSource::Disconnect => asm
-                .cc
-                .disconnect(
-                    asm.clone(),
+            RevocationSource::Disconnect => {
+                crate::journal::disconnect(
+                    &asm,
                     FILES_ADDR.parse().unwrap(),
                     vsapi::DisconnectReason::Admin,
+                    crate::journal::Requester::Service("test"),
                 )
                 .await
-                .unwrap(),
+                .unwrap();
+            }
             RevocationSource::PolicyInstall => {
                 asm.policy_mgr
                     .update_policy_from_container_bytes(
@@ -9075,7 +9024,7 @@ pub(crate) mod tests {
 
         // A pass overlaps the request, so its commit check refuses the visa, and the
         // revoke write fails.
-        let generation = asm.revocations.generation();
+        let generation = asm.journal.mark.read();
         record_attribute_obligation(&asm).await;
         let pass = asm.revocations.start_pass().await.unwrap();
         let (parked, resume) = race_gate::arm(addr, race_gate::Point::AfterStore);
@@ -9317,15 +9266,15 @@ pub(crate) mod tests {
 
     /// Create a live visa held by the Zode for the Zode -> `files` flow.
     pub(crate) async fn create_zode_files_visa(asm: &Arc<Assembly>, addr: IpAddr) -> u64 {
-        create_zode_files_visa_read_at(asm, addr, asm.revocations.generation())
+        create_zode_files_visa_read_at(asm, addr, asm.journal.mark.read())
             .await
             .expect("visa must be created")
             .visa
             .issuer_id
     }
 
-    /// As [create_zode_files_visa], for a request that read the revocation generation
-    /// `generation` before its actors and policy; returns the outcome of `create_visa`.
+    /// As [create_zode_files_visa], for a request that read the in-progress mark
+    /// at `generation` before its actors and policy; returns the outcome of `create_visa`.
     pub(crate) async fn create_zode_files_visa_read_at(
         asm: &Arc<Assembly>,
         addr: IpAddr,
@@ -10118,14 +10067,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_disconnect_waits_for_self_renewal_lock() {
         let cn = "zode-z.zpr";
-        let (asm, cc, addr, _privkey) = zode_fixture(cn).await;
-        let cc = Arc::new(cc);
+        let (asm, _cc, addr, _privkey) = zode_fixture(cn).await;
         let guard = asm.policy_mgr.lock_node_commit().await;
         let task = tokio::spawn({
-            let (asm, cc) = (asm.clone(), cc.clone());
+            let asm = asm.clone();
             async move {
-                cc.disconnect(asm, addr, vsapi::DisconnectReason::Admin)
-                    .await
+                crate::journal::disconnect(
+                    &asm,
+                    addr,
+                    vsapi::DisconnectReason::Admin,
+                    crate::journal::Requester::Service("test"),
+                )
+                .await
             }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -12319,9 +12272,14 @@ pub(crate) mod tests {
         completes_promptly(parked.notified()).await;
         race_gate::disarm(&via);
         asm.ts_mgr.flush_one("google").await.unwrap();
-        cc.disconnect(asm.clone(), addr, vsapi::DisconnectReason::Admin)
-            .await
-            .expect("the node at the address leaves");
+        crate::journal::disconnect(
+            &asm,
+            addr,
+            vsapi::DisconnectReason::Admin,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .expect("the node at the address leaves");
         resume.notify_one();
         let node = persist_new_node(
             &asm,

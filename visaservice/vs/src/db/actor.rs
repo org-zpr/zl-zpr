@@ -474,6 +474,17 @@ impl ActorRepo {
         self.reader.clone()
     }
 
+    /// Hold off every other actor write, for a transaction the caller commits
+    /// itself ([HeldActorWrites]). Waits for a write in flight to finish.
+    pub async fn hold(&self) -> HeldActorWrites {
+        let inner = Arc::clone(&self.reader.inner);
+        let backing = Arc::clone(&inner.backing).lock_owned().await;
+        HeldActorWrites {
+            inner,
+            _backing: backing,
+        }
+    }
+
     /// Replace the whole image with a fresh load from ValKey, as a restart over
     /// the persisted state would. Test-only: lets a test reach an image built
     /// from state that only a store edit can produce (an undecodable record).
@@ -651,41 +662,101 @@ async fn commit<F>(inner: &ActorRepoInner, plan: F) -> Result<usize, StoreError>
 where
     F: FnOnce(&mut Planner<'_>) -> Result<(), StoreError>,
 {
-    // The image read guard and the unsure lock are std locks, dropped before
-    // the commit's `.await`.
-    let change = {
-        let image = inner.image.read().expect("actor image lock poisoned");
-        let mut planner = Planner::new(&image);
-        plan(&mut planner)?;
-        let mut change = planner.change;
-        let unsure = inner
-            .unsure
-            .lock()
-            .expect("actor unsure keys lock poisoned");
-        change.repair(&unsure, &image);
-        change
-    };
+    let change = plan_change(inner, plan)?;
     let ops = change.ops(&gen_timestamp())?;
     let committed = match ops.is_empty() {
         true => Ok(()),
         false => inner.db.atomic_pipeline(&ops).await,
     };
-    let mut unsure = inner
-        .unsure
-        .lock()
-        .expect("actor unsure keys lock poisoned");
     if let Err(e) = committed {
         // The reply may be lost with the commit applied: remember every key
         // it wrote, so the next write repairs them.
-        unsure.add(&change);
+        inner
+            .unsure
+            .lock()
+            .expect("actor unsure keys lock poisoned")
+            .add(&change);
         return Err(e.into());
     }
-    // This commit rewrote every unsure key from memory.
-    *unsure = Keys::default();
-    drop(unsure);
     let rejected_claims = change.rejected_claims;
-    change.apply(&mut inner.image.write().expect("actor image lock poisoned"));
+    apply_committed(inner, change);
     Ok(rejected_claims)
+}
+
+/// Plan a write from the image with `plan` ([Planner]) and add the repair of
+/// every unsure key ([Change::repair]). The caller holds `backing`. The image
+/// read guard and the unsure lock are std locks, released before this returns.
+///
+/// ## Errors
+/// The error `plan` returns.
+fn plan_change<F>(inner: &ActorRepoInner, plan: F) -> Result<Change, StoreError>
+where
+    F: FnOnce(&mut Planner<'_>) -> Result<(), StoreError>,
+{
+    let image = inner.image.read().expect("actor image lock poisoned");
+    let mut planner = Planner::new(&image);
+    plan(&mut planner)?;
+    let mut change = planner.change;
+    let unsure = inner
+        .unsure
+        .lock()
+        .expect("actor unsure keys lock poisoned");
+    change.repair(&unsure, &image);
+    Ok(change)
+}
+
+/// Apply `change` to the image once its commit has landed. The commit
+/// rewrote every unsure key from memory, so none is unsure any more. The
+/// caller holds `backing`.
+fn apply_committed(inner: &ActorRepoInner, change: Change) {
+    *inner
+        .unsure
+        .lock()
+        .expect("actor unsure keys lock poisoned") = Keys::default();
+    change.apply(&mut inner.image.write().expect("actor image lock poisoned"));
+}
+
+/// Every actor write held off while another component commits an actor
+/// change in its own transaction: the journal's applier, whose operations
+/// change actors together with other state (`docs/VS_CONTROL_JOURNAL.md`).
+/// It holds `backing` from the plan ([Self::plan_removal]) through the apply
+/// ([Self::apply]), as [ActorReader::write] does, so no other actor write
+/// lands in between and [ActorReader::settle] waits for it.
+pub struct HeldActorWrites {
+    inner: Arc<ActorRepoInner>,
+    _backing: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// An actor change planned under [HeldActorWrites], for its holder to
+/// commit and then apply.
+pub struct ActorChange(Change);
+
+impl HeldActorWrites {
+    /// Plan the removal of every actor in `addrs`, with the repair of the
+    /// keys an earlier lost reply left unsure. Pure: reads the image only.
+    pub fn plan_removal(&self, addrs: &[IpAddr]) -> ActorChange {
+        let planned = plan_change(&self.inner, |planner| {
+            for addr in addrs {
+                planner.remove_actor(addr);
+            }
+            Ok(())
+        });
+        ActorChange(planned.expect("a removal plan never fails"))
+    }
+
+    /// The store ops that commit `change`.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn ops(&self, change: &ActorChange) -> Result<Vec<DbOp>, StoreError> {
+        change.0.ops(&gen_timestamp())
+    }
+
+    /// Apply `change` to the image, once the transaction holding its ops has
+    /// landed.
+    pub fn apply(&self, change: ActorChange) {
+        apply_committed(&self.inner, change.0);
+    }
 }
 
 /// What one planned write changes, built by [Planner] from the image and

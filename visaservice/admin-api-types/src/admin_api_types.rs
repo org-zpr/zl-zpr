@@ -407,6 +407,62 @@ pub struct DenyRecord {
     pub deny_code: String,
 }
 
+/// The summary of one committed control operation, as `GET /admin/journal`
+/// lists it. The visa service builds it from a fixed list of fields per kind
+/// of operation, never by serialising the operation, so it holds no token,
+/// key, challenge response or attribute value. It is stored in the same
+/// commit as the operation.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct JournalEntry {
+    /// The operation's log position.
+    pub position: u64,
+    /// When it committed, in Unix seconds.
+    pub time: u64,
+    /// What kind of operation it is, for example `disconnect`.
+    pub kind: String,
+    /// The operation's identity.
+    pub id: String,
+    /// Who asked for it: `node <address>`, or `service <name>` for the visa
+    /// service's own work.
+    pub requested_by: String,
+    /// The actors it names, by ZPR address.
+    pub actors: Vec<String>,
+    /// The epoch it answered, if it named one: for a disconnect, the
+    /// generation of the session it ends.
+    pub epoch: Option<u64>,
+    /// Why it was asked for, if its kind carries a cause: for a disconnect,
+    /// the disconnect reason.
+    pub cause: Option<String>,
+    /// `applied`, `rejected` or `superseded`.
+    pub outcome: String,
+    /// Why it was rejected or superseded.
+    pub reason: Option<String>,
+    /// The visas it revoked, if it could invalidate any.
+    pub invalidated: Option<JournalInvalidated>,
+}
+
+/// The visas a committed control operation revoked ([JournalEntry]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct JournalInvalidated {
+    /// `actors` (the visas of the listed actors) or `all` (every visa).
+    pub scope: String,
+    /// The actors whose visas it covered, for the `actors` scope.
+    pub actors: Vec<String>,
+    /// How many visas it revoked.
+    pub visas: u64,
+}
+
+/// One page of `GET /admin/journal`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct JournalPage {
+    /// The current log position: the position of the last committed operation.
+    pub position: u64,
+    /// How many operations are waiting in the queue.
+    pub queued: u64,
+    /// The operations, newest first.
+    pub operations: Vec<JournalEntry>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -218,10 +218,10 @@ async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
 
 /// Run visa request.
 async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaRequestResult {
-    // The revocation generation, read before anything the decision rests on (actors,
+    // The in-progress mark, read before anything the decision rests on (actors,
     // policy, docking): the commit check after the store compares against it
-    // (zl-zipline#248, see VisaMgr::check_commit_generation).
-    let commit_generation = asm.revocations.generation();
+    // (zl-zipline#248, see VisaMgr::check_commit_overlap).
+    let commit_generation = asm.journal.mark.read();
     let (source_actor, dest_actor) = get_actors(&asm, job).await?;
 
     let (mut source_actor, mut dest_actor) =
@@ -859,8 +859,14 @@ pub(crate) mod race_gate {
         BeforeReauthEnrichment,
         /// `reauthorize_actor`, right after the actor write.
         AfterActorWrite,
-        /// A disconnect, between recording its obligation and removing the actor.
-        BeforeActorRemoval,
+        /// The journal's applier, after an operation's plan and before its
+        /// commit, keyed by the address the operation is about.
+        AfterPlan,
+        /// The journal's applier, after an operation's commit and before its
+        /// memory apply.
+        AfterCommit,
+        /// The journal's applier, after an operation's memory apply.
+        AfterApply,
         /// `VisaMgr::get_pending_visas_for_node`, after the pending rows are read.
         AfterPendingSnapshot,
     }
@@ -1076,7 +1082,7 @@ mod tests {
         let result = visa_from_allow(
             asm.clone(),
             &job,
-            asm.revocations.generation(),
+            asm.journal.mark.read(),
             &hits,
             &policy,
             Some(route),
@@ -1128,7 +1134,7 @@ mod tests {
         let result = visa_from_allow(
             asm.clone(),
             &job,
-            asm.revocations.generation(),
+            asm.journal.mark.read(),
             &hits,
             &policy,
             Some(route),

@@ -5,8 +5,7 @@
 //!
 //! A state write that can make live visas unacceptable -- a policy install, an
 //! actor losing attributes (logout, a session replacement, a lossy renewal), a
-//! trusted-service change, a disconnect removing an actor (zl-zipline#290) --
-//! records a revocation obligation durably ([RevocationLedger::begin]) BEFORE it
+//! trusted-service change -- records a revocation obligation durably ([RevocationLedger::begin]) BEFORE it
 //! writes. A policy obligation names the vinst it installs, and the reconciler
 //! completes it only once that vinst is published. One reconciler
 //! (`event_mgr::reconcile_obligations`, on the event worker) satisfies the
@@ -20,20 +19,22 @@
 //!
 //! A writer holds the barrier's read side ([ObligationGuard]) from recording
 //! its obligation until its write has committed (or failed). A reconciler
-//! pass takes the write side only to list the pending obligations and bump
-//! the [generation](RevocationLedger::generation) ([RevocationLedger::start_pass]),
-//! then releases it before it sweeps. So every obligation a pass lists has
+//! pass takes the write side only to list the pending obligations and set
+//! the in-progress mark ([RevocationLedger::start_pass]), then releases it before it sweeps. So every obligation a pass lists has
 //! its write already committed or abandoned: a pass never deletes an
 //! obligation whose write lands after the pass read the state.
 //!
-//! # The generation
+//! # The in-progress mark
 //!
-//! The generation is a sequence lock over passes (zl-zipline#248): a pass that
-//! lists obligations bumps it at its start, making it odd, and again when it
-//! ends ([Pass] drops), making it even. A visa request reads it before it reads
-//! anything its decision rests on, and commits its visa only if no pass
-//! overlapped it ([RevocationLedger::no_pass_overlapped]): the generation was
-//! even then and is unchanged after the store.
+//! A pass that lists at least one obligation marks itself in progress with
+//! [Scope::All] in the journal's [InvalidationMark] at its start, before it
+//! reads any state, and clears the mark when it ends ([Pass] drops). A visa
+//! request checks the mark before it commits its visa (zl-zipline#248, see
+//! `VisaMgr::check_commit_overlap`): a pass overlaps every request.
+//!
+//! A disconnect records no obligation: it runs on the journal's applier and
+//! writes the revocation of its visas in its own commit
+//! (`docs/VS_CONTROL_JOURNAL.md`).
 //!
 //! # Lock rule
 //!
@@ -47,32 +48,33 @@
 //! deadlock with the pass.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{RwLock, RwLockReadGuard};
 
 use crate::db::{ActorReader, DbConnection, Obligation, RevocationRepo};
 use crate::error::StoreError;
+use crate::journal::mark::{InProgress, InvalidationMark, Scope};
 
-/// The durable obligation store plus the barrier and generation that order
-/// writers against reconciler passes. Lives in the `Assembly` as
-/// `revocations`.
+/// The durable obligation store plus the barrier that orders writers against
+/// reconciler passes, and the in-progress mark the passes set. Lives in the
+/// `Assembly` as `revocations`.
 pub struct RevocationLedger {
     repo: RevocationRepo,
     /// The actor store, settled by every pass before it lists (see
     /// [RevocationLedger::start_pass]).
     actors: ActorReader,
     barrier: RwLock<()>,
-    generation: AtomicU64,
+    /// The journal's in-progress mark, which every pass sets for its length.
+    mark: Arc<InvalidationMark>,
 }
 
 /// A reconciler pass in progress ([RevocationLedger::start_pass]): derefs to the
 /// obligations it listed. Dropping it ends the pass -- on every exit, a panic
-/// included -- by bumping the generation back to even, if the pass bumped it at
-/// its start. Drop it only once the pass has recorded every revocation.
+/// included -- and clears the in-progress mark, if the pass set it at its
+/// start. Drop it only once the pass has recorded every revocation.
 pub struct Pass<'ledger> {
     pending: Vec<(u64, Obligation)>,
-    ledger: &'ledger RevocationLedger,
+    _in_progress: Option<InProgress<'ledger>>,
 }
 
 impl std::ops::Deref for Pass<'_> {
@@ -80,15 +82,6 @@ impl std::ops::Deref for Pass<'_> {
 
     fn deref(&self) -> &Self::Target {
         &self.pending
-    }
-}
-
-impl Drop for Pass<'_> {
-    fn drop(&mut self) {
-        // start_pass bumped only for a non-empty list.
-        if !self.pending.is_empty() {
-            self.ledger.generation.fetch_add(1, Ordering::SeqCst);
-        }
     }
 }
 
@@ -100,21 +93,26 @@ pub struct ObligationGuard<'ledger> {
 }
 
 impl RevocationLedger {
-    /// A ledger over `db`, whose passes settle the actor store `actors`.
-    pub fn new(db: Arc<dyn DbConnection>, actors: ActorReader) -> Self {
+    /// A ledger over `db`, whose passes settle the actor store `actors` and
+    /// set the in-progress mark `mark`.
+    pub fn new(
+        db: Arc<dyn DbConnection>,
+        actors: ActorReader,
+        mark: Arc<InvalidationMark>,
+    ) -> Self {
         RevocationLedger {
             repo: RevocationRepo::new(db),
             actors,
             barrier: RwLock::new(()),
-            generation: AtomicU64::new(0),
+            mark,
         }
     }
 
     /// Record `obligation` and return the guard the caller holds across its state
     /// write. A failed record is returned as an error: the caller must then not
     /// write (fail closed), because nothing would revoke what the write
-    /// invalidates. The one exception is a disconnect, which tears down anyway
-    /// (`ConnectionControl::teardown_actor`).
+    /// invalidates. The one exception is the `authenticate` undo, which removes
+    /// the half-authenticated node anyway (`AuthenticateUndo` in `vsapi_worker`).
     pub async fn begin(&self, obligation: Obligation) -> Result<ObligationGuard<'_>, StoreError> {
         let read = self.barrier.read().await;
         self.repo.add(&obligation).await?;
@@ -122,9 +120,10 @@ impl RevocationLedger {
     }
 
     /// Start a reconciler pass: wait until no writer holds a guard, list the
-    /// pending obligations and, if there are any, bump the generation (to odd),
-    /// then release the barrier. Every listed obligation's write has committed or
-    /// been abandoned by the time this returns. A writer cancelled mid-write
+    /// pending obligations and, if there are any, set the in-progress mark for
+    /// every visa ([Scope::All]), then release the barrier. Every listed
+    /// obligation's write has committed or been abandoned by the time this
+    /// returns. A writer cancelled mid-write
     /// drops its guard while its actor write, which runs detached, may still be
     /// in flight (zl-zipline#327), so the pass settles the actor store under the
     /// barrier first. The pass ends when the returned [Pass] is dropped.
@@ -138,12 +137,10 @@ impl RevocationLedger {
         let _write = self.barrier.write().await;
         self.actors.settle().await?;
         let pending = self.repo.list().await?;
-        if !pending.is_empty() {
-            self.generation.fetch_add(1, Ordering::SeqCst);
-        }
+        let in_progress = (!pending.is_empty()).then(|| self.mark.begin(Scope::All));
         Ok(Pass {
             pending,
-            ledger: self,
+            _in_progress: in_progress,
         })
     }
 
@@ -154,28 +151,6 @@ impl RevocationLedger {
         }
         Ok(())
     }
-
-    /// The revocation generation (SeqCst): bumped to odd under the exclusive
-    /// barrier at the start of every reconciler pass that lists at least one
-    /// obligation -- after every write whose obligation it lists has committed,
-    /// and before the pass reads any state -- and back to even when that pass
-    /// ends. Odd means a pass is in progress. A visa request reads it before it
-    /// reads its actors and policy (zl-zipline#248, see
-    /// [RevocationLedger::no_pass_overlapped]).
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    /// Whether no reconciler pass overlapped a visa request that read
-    /// [RevocationLedger::generation] `start` before it read anything its decision
-    /// rests on, called after its visa is stored: no pass was in progress then
-    /// (`start` even) and none started since (unchanged). Then every pass for a
-    /// write the request did not see starts after the store, and lists the visa.
-    /// Otherwise a pass may have read the state, or listed the visas, before the
-    /// visa was stored, and the request must not commit it (`VisaMgr::create_visa`).
-    pub fn no_pass_overlapped(&self, start: u64) -> bool {
-        start.is_multiple_of(2) && self.generation() == start
-    }
 }
 
 #[cfg(test)]
@@ -184,25 +159,29 @@ mod tests {
     use crate::db::FakeDb;
     use std::time::Duration;
 
+    /// A ledger over an empty store whose passes set `mark`.
+    async fn test_ledger(mark: Arc<InvalidationMark>) -> RevocationLedger {
+        RevocationLedger::new(Arc::new(FakeDb::new()), test_actors().await, mark)
+    }
+
     /// The barrier: while a writer holds its guard a pass cannot start; once
-    /// the guard is dropped the pass lists the obligation, and the generation
-    /// is odd while the pass runs and even again once it ended. A request that
-    /// read the generation before the pass sees it overlapped.
+    /// the guard is dropped the pass lists the obligation, and the in-progress
+    /// mark is set while the pass runs and cleared once it ended. A request
+    /// that read the mark before the pass, or during it, sees it overlapped.
     #[tokio::test]
-    async fn test_pass_waits_for_the_guard_and_bumps_the_generation() {
-        let ledger = Arc::new(RevocationLedger::new(
-            Arc::new(FakeDb::new()),
-            test_actors().await,
-        ));
+    async fn test_pass_waits_for_the_guard_and_sets_the_mark() {
+        let mark = Arc::new(InvalidationMark::default());
+        let ledger = Arc::new(test_ledger(mark.clone()).await);
+        let visa = ["fd5a:5052::1".parse().unwrap()];
         let guard = ledger.begin(Obligation::attributes(vec![])).await.unwrap();
-        let before = ledger.generation();
-        assert!(ledger.no_pass_overlapped(before));
+        let before = mark.read();
+        assert!(!mark.overlapped(before, &visa));
 
         let pass = tokio::spawn({
-            let ledger = ledger.clone();
+            let (ledger, mark) = (ledger.clone(), mark.clone());
             async move {
                 let pass = ledger.start_pass().await.unwrap();
-                let during = ledger.generation();
+                let during = mark.read();
                 (pass.to_vec(), during)
             }
         });
@@ -211,18 +190,20 @@ mod tests {
             !pass.is_finished(),
             "a pass must wait for the writer's guard"
         );
-        assert_eq!(ledger.generation(), before);
+        assert_eq!(mark.read(), before);
 
         drop(guard);
         let (listed, during) = pass.await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(during, before + 1, "odd while the pass runs");
         assert!(
-            !ledger.no_pass_overlapped(during),
+            mark.overlapped(during, &visa),
             "a request starting meanwhile"
         );
-        assert_eq!(ledger.generation(), before + 2, "even once it ended");
-        assert!(!ledger.no_pass_overlapped(before), "a request spanning it");
+        assert!(mark.overlapped(before, &visa), "a request spanning it");
+        assert!(
+            !mark.overlapped(mark.read(), &visa),
+            "cleared once it ended"
+        );
 
         // Completing deletes it; the next pass lists nothing.
         ledger.complete(&[listed[0].0]).await.unwrap();
@@ -238,7 +219,8 @@ mod tests {
         let repo = crate::db::ActorRepo::new(Arc::new(FakeDb::new()))
             .await
             .unwrap();
-        let ledger = RevocationLedger::new(Arc::new(FakeDb::new()), repo.reader());
+        let ledger =
+            RevocationLedger::new(Arc::new(FakeDb::new()), repo.reader(), Default::default());
         let actor = crate::test_helpers::make_adapter_actor_defexp("fd5a:5052::77", "late");
         let addr: std::net::IpAddr = "fd5a:5052::77".parse().unwrap();
         {
@@ -272,7 +254,8 @@ mod tests {
     async fn test_pass_fails_and_keeps_obligations_when_the_repair_fails() {
         let actor_db = Arc::new(FakeDb::new());
         let repo = crate::db::ActorRepo::new(actor_db.clone()).await.unwrap();
-        let ledger = RevocationLedger::new(Arc::new(FakeDb::new()), repo.reader());
+        let ledger =
+            RevocationLedger::new(Arc::new(FakeDb::new()), repo.reader(), Default::default());
         let actor = crate::test_helpers::make_adapter_actor_defexp("fd5a:5052::78", "lost");
         let addr: std::net::IpAddr = "fd5a:5052::78".parse().unwrap();
         let (no_services, counters) = (Default::default(), Default::default());
@@ -310,11 +293,12 @@ mod tests {
             .reader()
     }
 
-    /// A pass with nothing pending does not bump the generation.
+    /// A pass with nothing pending does not set the mark.
     #[tokio::test]
-    async fn test_empty_pass_keeps_the_generation() {
-        let ledger = RevocationLedger::new(Arc::new(FakeDb::new()), test_actors().await);
+    async fn test_empty_pass_leaves_the_mark() {
+        let mark = Arc::new(InvalidationMark::default());
+        let ledger = test_ledger(mark.clone()).await;
         assert!(ledger.start_pass().await.unwrap().is_empty());
-        assert_eq!(ledger.generation(), 0);
+        assert_eq!(mark.read(), 0);
     }
 }
