@@ -6,10 +6,14 @@
 //! - `journal:outcome:<id>` -- string: JSON [Committed], the outcome record of
 //!   the operation with identity `<id>`. It expires [OUTCOME_RETENTION_SECS]
 //!   after its commit.
+//! - `journal:applier` -- string: the token of the process whose applier
+//!   may commit, claimed when its journal loads (`Journal::load`). Every
+//!   commit is fenced on it, so of two processes sharing the instance lock's
+//!   identity only the last loaded commits.
 //! - `journal:summaries` -- hash: log position -> JSON [JournalEntry], the
 //!   summaries of the last [SUMMARIES_KEPT] operations.
 //!
-//! Every one of them is written only in an operation's commit, by the
+//! Every one but `journal:applier` is written only in an operation's commit, by the
 //! journal's applier, in the same transaction as the keys the operation
 //! changes ([commit_ops]).
 
@@ -24,6 +28,8 @@ use crate::journal::{Committed, OpId};
 /// The key of the log position.
 pub const KEY_POSITION: &str = "journal:position";
 const KEY_OUTCOME: &str = "journal:outcome";
+/// The key of the applier token.
+pub const KEY_APPLIER: &str = "journal:applier";
 const KEY_SUMMARIES: &str = "journal:summaries";
 
 /// How long an outcome record is kept: longer than any caller keeps
@@ -67,6 +73,15 @@ impl JournalRepo {
             .collect::<Result<Vec<_>, _>>()?;
         summaries.sort_by_key(|entry| entry.position);
         Ok((position, summaries))
+    }
+
+    /// Claim the applier for the process holding `token`: from now on only
+    /// its commits pass the fence.
+    ///
+    /// ## Errors
+    /// A store error.
+    pub async fn claim_applier(&self, token: &str) -> Result<(), StoreError> {
+        Ok(self.db.set(KEY_APPLIER, token).await?)
     }
 
     /// The summary committed at `position`, if it is still kept.

@@ -191,18 +191,21 @@ async fn satisfy_obligations(asm: &Arc<Assembly>, pending: &[(u64, Obligation)])
     let policy_step = pending
         .iter()
         .any(|(_, ob)| ob.kind == ObligationKind::Policy && landed(ob));
+    let mut nodes_left = false;
     if policy_step {
         match policy_pass(asm).await {
-            Ok(true) => {}
+            Ok(PolicyPass::Applied) => {}
+            // The visas are still swept, but the policy step runs again.
+            Ok(PolicyPass::NodesLeft) => nodes_left = true,
             // A newer install committed during the refresh; its pass applies.
-            Ok(false) => return PassOutcome::Pending,
+            Ok(PolicyPass::Deferred) => return PassOutcome::Pending,
             Err(e) => {
                 error!(target: EVENT, "policy pass failed: {e}");
                 return PassOutcome::Pending;
             }
         }
     }
-    let unfinished = if policy_step {
+    let unfinished = if policy_step && !nodes_left {
         PassOutcome::SweepPending
     } else {
         PassOutcome::Pending
@@ -225,6 +228,7 @@ async fn satisfy_obligations(asm: &Arc<Assembly>, pending: &[(u64, Obligation)])
     // A refresh that failed left that actor's old claims in the store, and the sweep
     // judged it on them: keep the work pending until the refresh lands.
     if failures > 0
+        || nodes_left
         || !failed.is_empty()
         || asm.policy_mgr.get_current_snapshot().vinst() != psnap.vinst()
     {
@@ -395,10 +399,8 @@ async fn push_policy_to_nodes(
 
 /// The policy step of a reconciler pass ([satisfy_obligations]): bring nodes,
 /// links, transit and the re-authentication obligation in line with the current
-/// policy. Returns `Ok(false)` when a newer policy was installed during the
-/// attribute refresh (nothing applied; that install's own obligation drives the
-/// next pass). The visa sweep is not part of it: the caller runs it next.
-async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
+/// policy. The visa sweep is not part of it: the caller runs it next.
+async fn policy_pass(asm: &Arc<Assembly>) -> Result<PolicyPass, ServiceError> {
     /*
     When we get here we have already updated policy.
 
@@ -488,7 +490,7 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
         set_apart,
     } = policy_pass_guarded(asm, snapshot_vinst, &unrefreshed).await?
     else {
-        return Ok(false);
+        return Ok(PolicyPass::Deferred);
     };
     // The VSS workers of the nodes cut off under the guard are
     // stopped now that it is released, before any reconciliation error is returned:
@@ -534,16 +536,28 @@ async fn policy_pass(asm: &Arc<Assembly>) -> Result<bool, ServiceError> {
     // The rest of the pass is done; the nodes whose disconnect was rejected
     // are judged again by the next one.
     if !set_apart.is_empty() {
-        return Err(ServiceError::Internal(format!(
-            "the disconnect of nodes {set_apart:?}, which the policy no longer approves, was rejected"
-        )));
+        error!(target: EVENT, "policy pass vinst={snapshot_vinst}: the disconnect of nodes {:?}, which the policy no longer approves, was rejected; a later pass judges them again", set_apart.iter().map(|(addr, _)| addr).collect::<Vec<_>>());
+        return Ok(PolicyPass::NodesLeft);
     }
 
     // The visa sweep the caller runs next re-checks every live visa against this
     // policy, including one requested between the install and this pass: it was
     // judged on the services its endpoints stored under the previous policy, which
     // this pass may since have recalculated (zl-zipline#273).
-    Ok(true)
+    Ok(PolicyPass::Applied)
+}
+
+/// How a [policy_pass] ended, short of an error.
+#[derive(Debug, PartialEq, Eq)]
+enum PolicyPass {
+    /// A newer policy was installed during the attribute refresh: nothing
+    /// applied; that install's own obligation drives the next pass.
+    Deferred,
+    /// Applied in full.
+    Applied,
+    /// Applied, except to nodes the policy no longer approves whose
+    /// disconnect was rejected: the policy step must run again.
+    NodesLeft,
 }
 
 /// What the guarded part of a policy pass ([policy_pass_locked]) did.
@@ -566,10 +580,9 @@ enum LockedPass {
         /// Link reconciliation result, returned after the workers are stopped.
         reconciled: Result<(), ServiceError>,
         /// Nodes the policy no longer approves whose disconnect the applier
-        /// rejected: neither judged valid nor disconnected again by this pass.
-        /// The caller fails the pass once the rest of it is done, so a later
-        /// pass judges them again.
-        set_apart: Vec<IpAddr>,
+        /// rejected, with the session judged: neither judged valid nor
+        /// disconnected again by this pass. A later pass judges them again.
+        set_apart: Vec<(IpAddr, Option<String>)>,
     },
 }
 
@@ -599,6 +612,7 @@ async fn policy_pass_guarded(
         };
         for request in disconnects {
             let naddr = request.addr;
+            let session = request.session.clone();
             info!(target: EVENT, "connected node {naddr} is no longer approved by policy, disconnecting");
             let outcome = crate::journal::disconnect_session(
                 asm,
@@ -617,7 +631,7 @@ async fn policy_pass_guarded(
             // the pass, which fails once done and is retried later.
             if let crate::journal::Outcome::Rejected(why) = outcome {
                 error!(target: EVENT, "disconnect of {naddr} rejected: {why}");
-                set_apart.insert(naddr);
+                set_apart.insert((naddr, session));
             }
         }
     }
@@ -632,7 +646,8 @@ async fn policy_pass_guarded(
 /// apart the nodes those links cut off from the visa service ([nodes_cut_off]).
 ///
 /// `set_apart` are nodes whose disconnect the applier rejected earlier in the
-/// pass: they are left out, neither judged valid nor returned again.
+/// pass, with the session judged: while in that session they are left out,
+/// neither judged valid nor returned again.
 ///
 /// `unrefreshed` are the actors whose attribute refresh failed: their claims are
 /// indeterminate, so their services are not recalculated (a policy condition a
@@ -650,7 +665,7 @@ async fn policy_pass_locked(
     ops: &TopoOps<'_>,
     refreshed_vinst: u64,
     unrefreshed: &HashSet<IpAddr>,
-    set_apart: &HashSet<IpAddr>,
+    set_apart: &HashSet<(IpAddr, Option<String>)>,
 ) -> Result<LockedPass, ServiceError> {
     let psnap = asm.policy_mgr.get_current_snapshot();
     if psnap.vinst() != refreshed_vinst {
@@ -661,9 +676,11 @@ async fn policy_pass_locked(
 
     // The new policy may invalidate some existing nodes. Read the live-node set
     // under the guard, so the pass cannot re-add a node that has disconnected.
-    // A node set apart (its disconnect was rejected) is not judged again.
+    // A node set apart (its disconnect was rejected) is not judged again in
+    // the session it was judged in; a new session of it is.
     let mut connected_node_addrs = asm.actor_mgr.list_node_addrs().await?;
-    connected_node_addrs.retain(|naddr| !set_apart.contains(naddr));
+    connected_node_addrs
+        .retain(|naddr| !set_apart.contains(&(*naddr, session_of_node(asm, naddr))));
 
     // Recalculate each node's services under the new policy before judging it
     // (zl-zipline#273): a node still offering a service the policy deleted would
@@ -692,14 +709,7 @@ async fn policy_pass_locked(
         let disconnects = invalid_node_addrs
             .into_iter()
             .map(|naddr| {
-                let session = asm
-                    .actor_mgr
-                    .actor_reader()
-                    .get_actor_by_zpr_addr(&naddr)
-                    .ok()
-                    .and_then(|actor| {
-                        crate::connection_control::actor_session(&actor).map(str::to_string)
-                    });
+                let session = session_of_node(asm, &naddr);
                 crate::journal::Disconnect {
                     policy: Some(vinst),
                     ..crate::journal::Disconnect::of(naddr, session, DisconnectReason::Admin)
@@ -781,8 +791,17 @@ async fn policy_pass_locked(
         valid_node_addrs,
         stopped_workers,
         reconciled,
-        set_apart: set_apart.iter().copied().collect(),
+        set_apart: set_apart.iter().cloned().collect(),
     })
+}
+
+/// The session (`zpr.session`) of the actor at `addr` as memory holds it now.
+fn session_of_node(asm: &Assembly, addr: &IpAddr) -> Option<String> {
+    asm.actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .ok()
+        .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string))
 }
 
 /// The early transit step of a policy pass: take transit away from every node `psnap`'s
@@ -1498,7 +1517,10 @@ pub(crate) mod tests {
         let Ok(LockedPass::Applied { set_apart, .. }) = pass else {
             panic!("the pass must reach its end");
         };
-        assert_eq!(set_apart, vec![nodes[0]]);
+        assert_eq!(set_apart, vec![(nodes[0], None)]);
+        // The whole pass says the policy step must run again, so its caller
+        // keeps the obligation pending but still sweeps the visas.
+        assert_eq!(policy_pass(&asm).await.unwrap(), PolicyPass::NodesLeft);
         let live = asm.actor_mgr.list_node_addrs().await.unwrap();
         assert!(live.contains(&nodes[0]), "the rejected node stays");
         assert!(!live.contains(&nodes[1]), "the other node is disconnected");

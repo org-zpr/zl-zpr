@@ -359,7 +359,10 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
                 piper.hset_multiple(hash_key, field_values);
             }
             DbOp::ExpireAt { key, at } => {
-                piper.pexpire_at(key, unix_millis(*at));
+                // Sent as the time left on this host's clock, worked out at
+                // each send: a store whose clock differs keeps the lifetime,
+                // and a commit sent again later does not extend it.
+                piper.pexpire(key, millis_until(*at));
             }
             DbOp::HDel { hash_key, field } => {
                 piper.hdel(hash_key, field);
@@ -369,12 +372,13 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
     piper
 }
 
-/// `at` in milliseconds since the Unix epoch, for PEXPIREAT; 0 (long past,
-/// so the key is deleted) for a time before it.
-fn unix_millis(at: std::time::SystemTime) -> i64 {
-    at.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| {
-        i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-    })
+/// The milliseconds from now until `at`, for PEXPIRE; 0 (the key is deleted)
+/// for a time already past.
+fn millis_until(at: std::time::SystemTime) -> i64 {
+    at.duration_since(std::time::SystemTime::now())
+        .map_or(0, |left| {
+            i64::try_from(left.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// The first half of a fenced commit on `conn`: WATCH the keys of `fence`,
@@ -386,7 +390,13 @@ pub(crate) async fn watch_fence(
 ) -> DbResult<bool> {
     let keys: Vec<&str> = fence.iter().map(|(key, _)| key.as_str()).collect();
     let _: () = redis::cmd("WATCH").arg(&keys).query_async(conn).await?;
-    let held: Vec<Option<String>> = redis::cmd("MGET").arg(&keys).query_async(conn).await?;
+    // GET, not MGET: MGET answers nil for a key of another kind, which would
+    // pass for an absent key; GET fails on it.
+    let mut reads = redis::pipe();
+    for key in &keys {
+        reads.get(key);
+    }
+    let held: Vec<Option<String>> = reads.query_async(conn).await?;
     let expected = fence.iter().map(|(_, value)| value);
     if held.iter().eq(expected) {
         return Ok(true);

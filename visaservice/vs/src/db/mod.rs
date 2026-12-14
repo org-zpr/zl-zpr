@@ -18,8 +18,8 @@ pub use db_redis::RedisDb;
 pub(crate) use db_redis::{exec_fenced, watch_fence};
 pub use denylist::BootstrapDenylist;
 pub use journal::{
-    JournalRepo, KEY_POSITION as JOURNAL_POSITION_KEY, SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT,
-    commit_ops as journal_commit_ops,
+    JournalRepo, KEY_APPLIER as JOURNAL_APPLIER_KEY, KEY_POSITION as JOURNAL_POSITION_KEY,
+    SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT, commit_ops as journal_commit_ops,
 };
 pub use link::LinkRepo;
 pub use node::{Node, NodeRepo};
@@ -227,9 +227,10 @@ pub enum DbOp {
         hash_key: String,
         field_values: Vec<(String, String)>,
     },
-    /// Expire `key` at `at` (PEXPIREAT), a wall-clock time. Absolute, so a
-    /// commit sent again later does not move the expiry; a time already past
-    /// deletes the key.
+    /// Expire `key` at `at`, a time on this host's clock. Each send sets the
+    /// time left until then (PEXPIRE), so a commit sent again later does not
+    /// move the expiry, and the store's own clock does not matter; a time
+    /// already past deletes the key.
     ExpireAt {
         key: String,
         at: std::time::SystemTime,
@@ -245,7 +246,7 @@ impl DbOp {
     /// The key this op's command fails on if it holds the wrong kind of value
     /// (WRONGTYPE), with the kind it must hold, as TYPE names it; "none" (no
     /// key) is always fine. `None` for an op whose command cannot fail so:
-    /// DEL, SET and PEXPIREAT take a key of any kind.
+    /// DEL, SET and PEXPIRE take a key of any kind.
     pub fn type_sensitive_key(&self) -> Option<(&str, &'static str)> {
         match self {
             DbOp::Del(_) | DbOp::SetBin { .. } | DbOp::ExpireAt { .. } => None,

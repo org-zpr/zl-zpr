@@ -1176,7 +1176,9 @@ mod test {
         .await
         .unwrap();
         let held = repo.hold().await;
-        let revocation = held.plan_revocation(&[md(node).five_tuple.source_addr], None).unwrap();
+        let revocation = held
+            .plan_revocation(&[md(node).five_tuple.source_addr], None)
+            .unwrap();
         let expiries: Vec<_> = held
             .ops(&revocation)
             .into_iter()

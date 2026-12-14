@@ -274,7 +274,7 @@ impl FakeDb {
             } => self.hset_multiple_with_lock(hash_key, field_values).await,
             DbOp::ExpireAt { key, at } => {
                 let left = at.duration_since(std::time::SystemTime::now());
-                // A time already past deletes the key, as PEXPIREAT does.
+                // A time already past deletes the key, as PEXPIRE 0 does.
                 let seconds = left.map_or(0, |left| left.as_secs().max(1) as i64);
                 self.expire_with_lock(key, seconds).await
             }

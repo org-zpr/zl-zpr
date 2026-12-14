@@ -201,6 +201,12 @@ pub struct Journal {
     /// The instance lock this visa service holds: every commit is fenced on
     /// it ([Journal::commit]).
     instance: LockDescriptor,
+    /// This process's applier token, claimed at load: every commit is fenced
+    /// on it too. The instance lock names the service's identity, which a
+    /// second process launched with the same identity shares; the token is
+    /// this process's alone, so the last one loaded is the only one that
+    /// commits.
+    applier_token: String,
     tx: mpsc::Sender<Queued>,
     /// The queue's receiving end, until the applier takes it ([Self::start]).
     rx: Mutex<Option<mpsc::Receiver<Queued>>>,
@@ -238,12 +244,15 @@ impl Journal {
     ) -> Result<Self, StoreError> {
         let repo = JournalRepo::new(db.clone());
         let (position, summaries) = repo.load().await?;
+        let applier_token = uuid::Uuid::new_v4().to_string();
+        repo.claim_applier(&applier_token).await?;
         let (tx, rx) = mpsc::channel(QUEUE_BOUND);
         Ok(Journal {
             mark,
             db,
             repo,
             instance,
+            applier_token,
             tx,
             rx: Mutex::new(Some(rx)),
             applier: Mutex::new(None),
@@ -408,8 +417,8 @@ impl Journal {
     /// the applier calls this, between an operation's plan and its apply.
     ///
     /// The commit is conditional on the state the applier expects
-    /// ([Self::fence]): the log position it last committed, and the instance
-    /// lock held by this visa service. So an attempt still in flight on a
+    /// ([Self::fence]): the log position it last committed, the instance lock
+    /// held by this visa service, and this process's applier token. So an attempt still in flight on a
     /// connection the applier gave up on can never land once a later one has,
     /// nor any attempt once another instance holds the lock.
     ///
@@ -484,8 +493,8 @@ impl Journal {
     }
 
     /// What a commit is conditional on: the log position the applier last
-    /// committed (no key before the first commit), and the instance lock
-    /// holding this visa service's identity.
+    /// committed (no key before the first commit), the instance lock holding
+    /// this visa service's identity, and the applier token of this process.
     fn fence(&self) -> Vec<(String, Option<String>)> {
         let position = self.position();
         vec![
@@ -496,6 +505,10 @@ impl Journal {
             (
                 self.instance.key().to_string(),
                 Some(self.instance.ident().to_string()),
+            ),
+            (
+                crate::db::JOURNAL_APPLIER_KEY.to_string(),
+                Some(self.applier_token.clone()),
             ),
         ]
     }
@@ -526,20 +539,22 @@ impl Journal {
         for (key, _) in fence {
             held.push(until_answered(key, || async { Ok(self.db.get(key).await?) }).await?);
         }
+        let [(_, position), (_, lock), (_, applier)] = fence else {
+            unreachable!("a fence is the position, the lock and the applier")
+        };
+        // Checked before the outcome record: an applier that is no longer the
+        // instance's applies nothing, even a commit of its own that landed.
+        if held[1] != *lock || held[2] != *applier {
+            return Err(StoreError::Fenced(format!(
+                "the instance lock is no longer held by this visa service's applier (operation {}, position {})",
+                op.id, committed.position
+            )));
+        }
         if self.read_outcome(&op.id).await?.as_ref() == Some(committed) {
             // The outcome record landed, but the reply that would have
             // reported a command failing beside it is lost.
             self.check_key_types(ops).await?;
             return Ok(true);
-        }
-        let [(_, position), (_, lock)] = fence else {
-            unreachable!("a fence is the position and the lock")
-        };
-        if held[1] != *lock {
-            return Err(StoreError::Fenced(format!(
-                "the instance lock is no longer held by this visa service (operation {}, position {})",
-                op.id, committed.position
-            )));
         }
         if held[0] != *position {
             return Err(StoreError::Fenced(format!(
@@ -975,6 +990,19 @@ mod tests {
             spawn_disconnect(&asm, node).await.unwrap().is_err(),
             "the applier has stopped"
         );
+    }
+
+    /// A second process launched with the same identity takes the applier
+    /// over: the first one's commits no longer pass the fence, and it stops
+    /// without applying (local Codex review, P1: the instance lock names the
+    /// identity, which both share).
+    #[tokio::test]
+    async fn test_a_second_process_with_the_same_identity_fences_the_first() {
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::358a").await;
+        let (_second, _event_rx) = new_assembly_on_db(db.clone()).await;
+        let result = spawn_disconnect(&asm, node).await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(held(&asm, node, id).await, BEFORE);
     }
 
     /// A log position some other writer moved stops the applier: its memory
@@ -1944,6 +1972,14 @@ mod tests {
                 .unwrap(),
             Fenced::Landed
         );
+
+        // (e) A fenced key of the wrong kind is not taken for an absent one.
+        let _: () = conn.del("journal:position").await.unwrap();
+        let _: () = conn.hset("journal:position", "f", "v").await.unwrap();
+        let wrong = db.fenced_commit(&fence(None), &write("wrong", "3")).await;
+        println!("(e) a hash at the position key: {wrong:?}");
+        assert!(wrong.is_err(), "a wrong-kind fence key fails the commit");
+        assert!(!exists("wrong").await);
     }
 
     /// The applier's throughput against a real ValKey (zl-zipline#356, plan
