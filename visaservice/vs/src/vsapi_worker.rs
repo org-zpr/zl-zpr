@@ -2056,11 +2056,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             // Release the address only if it is not live elsewhere (a node already in
             // the router keeps it).
             if !self.asm.topo_mgr.has_node(&actor_addr)
-                && self.asm.net_mgr.is_managed_address(&actor_addr)
+                && let Err(e) = self.asm.net_mgr.release_assigned(actor_addr)
             {
-                if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
-                    warn!(target: API, "failed to release address, actor={}: {}", actor_addr, e);
-                }
+                warn!(target: API, "failed to release address, actor={}: {}", actor_addr, e);
             }
             let mut err_builder = results.get().init_resp().init_error();
             write_error(&mut err_builder, code, msg);
@@ -2089,11 +2087,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 // pre-existing node the address is still live in actor/router state, so
                 // releasing it would corrupt the allocator.
                 if matches!(add_err, AddLinkedNodeError::NewNodeFailed(_))
-                    && self.asm.net_mgr.is_managed_address(&actor_addr)
+                    && let Err(e) = self.asm.net_mgr.release_assigned(actor_addr)
                 {
-                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
-                        warn!(target: API, "failed to release node address in error handler, actor={}: {}", actor_addr, e);
-                    }
+                    warn!(target: API, "failed to release node address in error handler, actor={}: {}", actor_addr, e);
                 }
 
                 let mut err_builder = results.get().init_resp().init_error();
@@ -2115,10 +2111,8 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             {
                 error!(target: API, "failed to add authenticated adapter {:?} to actor db: {}", actor.get_cn(), e);
 
-                if self.asm.net_mgr.is_managed_address(&actor_addr) {
-                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
-                        warn!(target: API, "failed to release adapter address {}: {}", actor_addr, e);
-                    }
+                if let Err(e) = self.asm.net_mgr.release_assigned(actor_addr) {
+                    warn!(target: API, "failed to release adapter address {}: {}", actor_addr, e);
                 }
 
                 let mut err_builder = results.get().init_resp().init_error();

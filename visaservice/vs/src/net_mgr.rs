@@ -165,6 +165,20 @@ impl NetMgr {
         )))
     }
 
+    /// Return the address an actor was assigned ([crate::connection_control::assign_address])
+    /// once the actor is gone: back to its pool if it came from one; a static
+    /// address (a pin or a grant) lives outside the pools and needs nothing.
+    ///
+    /// ## Errors
+    /// A pool address that was not allocated.
+    pub fn release_assigned(&self, addr: IpAddr) -> Result<(), ServiceError> {
+        if self.is_managed_address(&addr) {
+            self.release_zpr_addr(addr)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Take an address out of the pool, returning an error if it is already allocated or outside the pool.
     pub fn take_zpr_addr(&self, addr: &IpAddr) -> Result<(), ServiceError> {
         {

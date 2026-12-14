@@ -1113,10 +1113,8 @@ async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::Culle
         }
         match asm.actor_mgr.finish_cull(&node.node_addr).await {
             Ok(()) => {
-                if asm.net_mgr.is_managed_address(&node.node_addr) {
-                    if let Err(e) = asm.net_mgr.release_zpr_addr(node.node_addr) {
-                        error!(target: MAIN, "failed to release ZPR addr {} for culled node: {e}", node.node_addr);
-                    }
+                if let Err(e) = asm.net_mgr.release_assigned(node.node_addr) {
+                    error!(target: MAIN, "failed to release ZPR addr {} for culled node: {e}", node.node_addr);
                 }
             }
             Err(e) => {

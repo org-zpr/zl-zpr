@@ -520,10 +520,7 @@ fn apply(
     for removed in &plan.removed {
         // A later actor at a recycled address must not inherit these.
         asm.ts_mgr.forget_actor_revisions(removed);
-        if asm.net_mgr.is_managed_address(removed)
-            && let Err(e) = asm.net_mgr.release_zpr_addr(*removed)
-        {
-            // Only means the address is not from our pool.
+        if let Err(e) = asm.net_mgr.release_assigned(*removed) {
             warn!(target: JOURNAL, "failed to release ZPR address {removed}: {e}");
         }
     }

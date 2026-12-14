@@ -41,6 +41,7 @@ use crate::db::Obligation;
 use crate::error::ServiceError;
 use crate::logging::targets::CC;
 use crate::login_nonce::LoginNonceStore;
+use crate::net_mgr::NetMgr;
 use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
 };
@@ -2263,12 +2264,6 @@ impl ConnectionControl {
             }
         }
 
-        let actor_role = if authd_actor.is_node() {
-            Role::Node
-        } else {
-            Role::Adapter
-        };
-
         // zipline#99 (A3): a trusted service may grant the device's requested ZPR
         // address by vending an authenticated `device.zpr_addr` attribute. Promote
         // the grant to the requested `zpr.addr` HERE — before the pre-set-address
@@ -2347,100 +2342,38 @@ impl ConnectionControl {
             }
         }
 
-        if let Some(addr) = authd_actor.get_zpr_addr() {
-            // A pre-set address is either STATIC -- a policy pin committed under a
-            // matched join policy (zipline#97) or, later, a trusted-service grant
-            // (zipline#99) -- or a VS-assigned address riding back through a
-            // re-authorization (session renewal per zipline#43, a node reconnect,
-            // the VS adapter's own connect). Who holds the address decides which
-            // (zipline#98):
-            //
-            // - Held by a live actor: accepted ONLY under a proven
-            //   re-authorization or reconnect (PR #33 review, P1). CN equality
-            //   alone is NOT ownership -- the repository supports multiple
-            //   same-CN actors, and two CN-less OIDC actors both report `None`,
-            //   which must never count as a match. The proofs accepted:
-            //   - the caller proved this endpoint's session against the live
-            //     actor at exactly this address (`renewal_of`, the zipline#43
-            //     REAUTH path);
-            //   - a node reconnecting to its own live node record: node
-            //     identity is RSA-proven against the policy bootstrap key for
-            //     its CN, and a second holder of that key IS the node;
-            //   - the visa service re-authorizing itself at its own address
-            //     across a restart (CN authenticated by construction or
-            //     against the VS bootstrap key).
-            //   Anything else -- including a same-CN adapter -- is a collision:
-            //   rejected and logged, never silently renumbered or overwritten.
-            //   A rejected same-CN adapter reconnects once its stale record
-            //   expires or is disconnected; it must not evict it.
-            // - Held by nobody: a fresh static address. It must be inside the
-            //   ZPR range, not the visa service's own address (unless this IS
-            //   the visa service authorizing itself), and OUTSIDE both managed
-            //   pools -- static addresses live in a separate address space, so
-            //   the allocator can never double-allocate one and there is
-            //   nothing to reserve or undo.
-            //
-            // A proven renewal does not read the holder again: the caller
-            // loaded it under the node commit lock, and its commit-time recheck
-            // proves under that lock that it is still there and unchanged. A
-            // read here would run without the lock and could see another
-            // writer's update half done (zl-zipline#247).
-            let addr = *addr;
-            if renewal_of == Some(addr) {
-                info!(target: CC, "re-authorizing {actor_role:?} cn {} at its live ZPR addr {} (proven session renewal)", endpoint_cn, addr);
-                return Ok(authd_actor);
+        // The holder of a pre-set address, read here so that the decision below
+        // is pure. A proven renewal does not read the holder again: the caller
+        // loaded it under the node commit lock, and its commit-time recheck
+        // proves under that lock that it is still there and unchanged. A read
+        // here would run without the lock and could see another writer's update
+        // half done (zl-zipline#247).
+        let holder = match authd_actor.get_zpr_addr() {
+            Some(addr) if renewal_of != Some(*addr) => {
+                asm.actor_mgr.get_actor_by_zpr_addr(addr).await?
             }
-            match asm.actor_mgr.get_actor_by_zpr_addr(&addr).await? {
-                Some(holder)
-                    if holder.is_node()
-                        && authd_actor.is_node()
-                        && holder.get_cn().is_some()
-                        && holder.get_cn() == authd_actor.get_cn() =>
-                {
-                    info!(target: CC, "re-authorizing node cn {} at its live ZPR addr {} (RSA-proven node reconnect)", endpoint_cn, addr);
-                }
-                Some(holder)
-                    if addr == asm.config.get_vs_addr()
-                        && holder.get_cn() == Some(config::VS_CN)
-                        && authd_actor.get_cn() == Some(config::VS_CN) =>
-                {
-                    info!(target: CC, "re-authorizing the visa service at its own ZPR addr {}", addr);
-                }
-                Some(_) => {
-                    warn!(target: CC, "rejecting {addr_source} zpr address already held by a live actor, claimed by cn {}: {}", endpoint_cn, addr);
-                    return Err(ServiceError::AuthenticationFailed(format!(
-                        "{addr_source} zpr address already held by a live actor: {addr}"
-                    )));
-                }
-                None => {
-                    let is_vs_self = addr == asm.config.get_vs_addr()
-                        && authd_actor.get_cn() == Some(config::VS_CN);
-                    if !zpr::addrs::is_zpr_addr(&addr)
-                        || (addr == asm.config.get_vs_addr() && !is_vs_self)
-                    {
-                        warn!(target: CC, "rejecting {addr_source} zpr address out of range for cn {}: {}", endpoint_cn, addr);
-                        return Err(ServiceError::AuthenticationFailed(format!(
-                            "{addr_source} zpr address out of range: {addr}"
-                        )));
-                    }
-                    if asm.net_mgr.is_managed_address(&addr) {
-                        warn!(target: CC, "rejecting {addr_source} zpr address inside a managed pool for cn {}: {}", endpoint_cn, addr);
-                        return Err(ServiceError::AuthenticationFailed(format!(
-                            "{addr_source} zpr address inside a managed pool: {addr}"
-                        )));
-                    }
-                    info!(target: CC, "authorized connection of {actor_role:?} cn {} with {addr_source} ZPR addr {}", endpoint_cn, addr);
-                }
-            }
-        } else {
-            match asm.net_mgr.get_next_zpr_addr(&actor_role) {
+            _ => None,
+        };
+        let assignment = assign_address(
+            &authd_actor,
+            &AddrClaim {
+                endpoint_cn,
+                source: addr_source,
+                renewal_of,
+                holder: holder.as_ref(),
+            },
+            asm.config.get_vs_addr(),
+            &asm.net_mgr,
+        )?;
+        if let AddrAssignment::Pool(role) = assignment {
+            match asm.net_mgr.get_next_zpr_addr(&role) {
                 Ok(addr) => {
                     authd_actor
                         .add_attribute(Attribute::builder(key::ZPR_ADDR).value(addr.to_string()))?;
-                    info!(target: CC, "authorized adapter/{actor_role:?} cn {} assigned ZPR addr {}", endpoint_cn, addr);
+                    info!(target: CC, "authorized adapter/{role:?} cn {} assigned ZPR addr {}", endpoint_cn, addr);
                 }
                 Err(e) => {
-                    error!(target: CC, "failed to assign ZPR addr to authorized adapter/{actor_role:?} cn {}: {}", endpoint_cn, e);
+                    error!(target: CC, "failed to assign ZPR addr to authorized adapter/{role:?} cn {}: {}", endpoint_cn, e);
                     return Err(ServiceError::Internal("address assignment failed".into()));
                 }
             }
@@ -2491,10 +2424,8 @@ impl ConnectionControl {
             // this address must not inherit its revision records.
             asm.ts_mgr.forget_actor_revisions(&adapter_addr);
             removed.push(adapter_addr);
-            if asm.net_mgr.is_managed_address(&adapter_addr) {
-                if let Err(s) = asm.net_mgr.release_zpr_addr(adapter_addr) {
-                    error!(target: CC, "failed to release ZPR addr {adapter_addr} for orphaned adapter: {s}");
-                }
+            if let Err(s) = asm.net_mgr.release_assigned(adapter_addr) {
+                error!(target: CC, "failed to release ZPR addr {adapter_addr} for orphaned adapter: {s}");
             }
         }
         removed
@@ -2516,6 +2447,138 @@ impl ConnectionControl {
             }
         });
     }
+}
+
+/// Where an authorized actor's ZPR address comes from ([assign_address]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AddrAssignment {
+    /// The address the actor carries: a policy pin, a trusted-service grant,
+    /// or a visa-service-assigned address riding back through a proven
+    /// re-authorization.
+    Carried(IpAddr),
+    /// A fresh address from the pool for this role.
+    Pool(Role),
+}
+
+/// What [assign_address] needs besides the actor and the pool: who claims
+/// the actor's pre-set address, and who holds it now.
+pub(crate) struct AddrClaim<'a> {
+    /// The connecting endpoint's CN, for the log only.
+    pub endpoint_cn: &'a str,
+    /// Where a pre-set address came from, for the log and errors: "static" (a
+    /// policy pin) or "granted" (a trusted-service grant).
+    pub source: &'a str,
+    /// The live address whose session the caller has proven (the zipline#43
+    /// REAUTH path), if any.
+    pub renewal_of: Option<IpAddr>,
+    /// The live actor at the pre-set address, if any. Not read for a proven
+    /// renewal at that address.
+    pub holder: Option<&'a Actor>,
+}
+
+/// Decide where the authorized `actor`'s ZPR address comes from: pure, it
+/// reads only its arguments and the pool's ranges (`pool`), and takes nothing
+/// from the pool. Its teardown counterpart is [NetMgr::release_assigned].
+///
+/// A pre-set address is either STATIC -- a policy pin committed under a
+/// matched join policy (zipline#97) or a trusted-service grant (zipline#99) --
+/// or a VS-assigned address riding back through a re-authorization (session
+/// renewal per zipline#43, a node reconnect, the VS adapter's own connect).
+/// Who holds the address decides which (zipline#98):
+///
+/// - Held by a live actor: accepted ONLY under a proven re-authorization or
+///   reconnect (PR #33 review, P1). CN equality alone is NOT ownership -- the
+///   repository supports multiple same-CN actors, and two CN-less OIDC actors
+///   both report `None`, which must never count as a match. The proofs
+///   accepted:
+///   - the caller proved this endpoint's session against the live actor at
+///     exactly this address (`renewal_of`, the zipline#43 REAUTH path);
+///   - a node reconnecting to its own live node record: node identity is
+///     RSA-proven against the policy bootstrap key for its CN, and a second
+///     holder of that key IS the node;
+///   - the visa service re-authorizing itself at its own address across a
+///     restart (CN authenticated by construction or against the VS bootstrap
+///     key).
+///
+///   Anything else -- including a same-CN adapter -- is a collision: rejected
+///   and logged, never silently renumbered or overwritten. A rejected same-CN
+///   adapter reconnects once its stale record expires or is disconnected; it
+///   must not evict it.
+/// - Held by nobody: a fresh static address. It must be inside the ZPR range,
+///   not the visa service's own address (`vs_addr`, unless this IS the visa
+///   service authorizing itself), and OUTSIDE both managed pools -- static
+///   addresses live in a separate address space, so the allocator can never
+///   double-allocate one and there is nothing to reserve or undo.
+///
+/// An actor with no pre-set address gets one from the pool for its role.
+///
+/// ## Errors
+/// `AuthenticationFailed` for a pre-set address that collides, is out of
+/// range or is inside a pool.
+pub(crate) fn assign_address(
+    actor: &Actor,
+    claim: &AddrClaim<'_>,
+    vs_addr: IpAddr,
+    pool: &NetMgr,
+) -> Result<AddrAssignment, ServiceError> {
+    let actor_role = if actor.is_node() {
+        Role::Node
+    } else {
+        Role::Adapter
+    };
+    let Some(addr) = actor.get_zpr_addr().copied() else {
+        return Ok(AddrAssignment::Pool(actor_role));
+    };
+    let AddrClaim {
+        endpoint_cn,
+        source: addr_source,
+        renewal_of,
+        holder,
+    } = *claim;
+    if renewal_of == Some(addr) {
+        info!(target: CC, "re-authorizing {actor_role:?} cn {} at its live ZPR addr {} (proven session renewal)", endpoint_cn, addr);
+        return Ok(AddrAssignment::Carried(addr));
+    }
+    match holder {
+        Some(holder)
+            if holder.is_node()
+                && actor.is_node()
+                && holder.get_cn().is_some()
+                && holder.get_cn() == actor.get_cn() =>
+        {
+            info!(target: CC, "re-authorizing node cn {} at its live ZPR addr {} (RSA-proven node reconnect)", endpoint_cn, addr);
+        }
+        Some(holder)
+            if addr == vs_addr
+                && holder.get_cn() == Some(config::VS_CN)
+                && actor.get_cn() == Some(config::VS_CN) =>
+        {
+            info!(target: CC, "re-authorizing the visa service at its own ZPR addr {}", addr);
+        }
+        Some(_) => {
+            warn!(target: CC, "rejecting {addr_source} zpr address already held by a live actor, claimed by cn {}: {}", endpoint_cn, addr);
+            return Err(ServiceError::AuthenticationFailed(format!(
+                "{addr_source} zpr address already held by a live actor: {addr}"
+            )));
+        }
+        None => {
+            let is_vs_self = addr == vs_addr && actor.get_cn() == Some(config::VS_CN);
+            if !zpr::addrs::is_zpr_addr(&addr) || (addr == vs_addr && !is_vs_self) {
+                warn!(target: CC, "rejecting {addr_source} zpr address out of range for cn {}: {}", endpoint_cn, addr);
+                return Err(ServiceError::AuthenticationFailed(format!(
+                    "{addr_source} zpr address out of range: {addr}"
+                )));
+            }
+            if pool.is_managed_address(&addr) {
+                warn!(target: CC, "rejecting {addr_source} zpr address inside a managed pool for cn {}: {}", endpoint_cn, addr);
+                return Err(ServiceError::AuthenticationFailed(format!(
+                    "{addr_source} zpr address inside a managed pool: {addr}"
+                )));
+            }
+            info!(target: CC, "authorized connection of {actor_role:?} cn {} with {addr_source} ZPR addr {}", endpoint_cn, addr);
+        }
+    }
+    Ok(AddrAssignment::Carried(addr))
 }
 
 /// A node's own substrate address, taken from the resolved topology: for a peer `P` sharing
@@ -2708,6 +2771,64 @@ fn a2a_dh_pubkey_claim(key: &PublicKey) -> Option<Attribute> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// [assign_address]'s decisions, without a visa service around it.
+    #[test]
+    fn assign_address_decides_from_the_holder_and_the_pool() {
+        use crate::test_helpers::{make_adapter_actor_defexp, make_node_actor_defexp};
+        let pool = NetMgr::new_v6().unwrap();
+        let vs_addr: IpAddr = "fd5a:5052::1".parse().unwrap();
+        let claim = |renewal_of, holder| AddrClaim {
+            endpoint_cn: "cn",
+            source: "static",
+            renewal_of,
+            holder,
+        };
+        let node = make_node_actor_defexp("fd5a:5052::3d1", "node-3d1", "[fd5a:5052::13d1]:1234");
+        let addr = *node.get_zpr_addr().unwrap();
+        // Held by nobody, outside the pools: carried.
+        assert_eq!(
+            assign_address(&node, &claim(None, None), vs_addr, &pool).unwrap(),
+            AddrAssignment::Carried(addr)
+        );
+        // Held by the same node (a reconnect) or proven by a renewal: carried.
+        assert_eq!(
+            assign_address(&node, &claim(None, Some(&node)), vs_addr, &pool).unwrap(),
+            AddrAssignment::Carried(addr)
+        );
+        let other = make_adapter_actor_defexp("fd5a:5052::3d1", "node-3d1");
+        assert_eq!(
+            assign_address(&node, &claim(Some(addr), Some(&other)), vs_addr, &pool).unwrap(),
+            AddrAssignment::Carried(addr)
+        );
+        // Held by another actor: refused.
+        assert!(assign_address(&node, &claim(None, Some(&other)), vs_addr, &pool).is_err());
+        // Inside a pool, or the visa service's own: refused.
+        let pooled =
+            make_node_actor_defexp("fd5a:5052:90de:1::7", "node-p", "[fd5a:5052::17]:1234");
+        assert!(assign_address(&pooled, &claim(None, None), vs_addr, &pool).is_err());
+        let vs = make_node_actor_defexp("fd5a:5052::1", "node-vs", "[fd5a:5052::11]:1234");
+        assert!(assign_address(&vs, &claim(None, None), vs_addr, &pool).is_err());
+        // No pre-set address: one from the pool for the actor's role.
+        let mut bare = node.clone();
+        bare.remove_attribute(key::ZPR_ADDR);
+        assert_eq!(
+            assign_address(&bare, &claim(None, None), vs_addr, &pool).unwrap(),
+            AddrAssignment::Pool(Role::Node)
+        );
+    }
+
+    /// [NetMgr::release_assigned] returns a pool address to its pool and
+    /// leaves a static one alone.
+    #[test]
+    fn release_assigned_returns_only_pool_addresses() {
+        let pool = NetMgr::new_v6().unwrap();
+        let drawn = pool.get_next_zpr_addr(&Role::Node).unwrap();
+        pool.release_assigned(drawn).unwrap();
+        pool.take_zpr_addr(&drawn).expect("back in the pool");
+        pool.release_assigned("fd5a:5052::3d1".parse().unwrap())
+            .expect("a static address needs nothing");
+    }
 
     /// Persist a connected adapter the way `vsapi_worker::authorize_connect`
     /// does: write the actor.
