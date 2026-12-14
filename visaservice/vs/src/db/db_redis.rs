@@ -346,6 +346,12 @@ impl DbConnection for RedisDb {
 fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
     let mut piper = redis::pipe();
     piper.atomic();
+    add_ops(&mut piper, ops);
+    piper
+}
+
+/// Add the command each of `ops` stands for to `piper`, in order.
+fn add_ops(piper: &mut redis::Pipeline, ops: &[DbOp]) {
     for op in ops {
         match op {
             DbOp::Del(key) => {
@@ -391,7 +397,6 @@ fn pipeline_of(ops: &[DbOp]) -> redis::Pipeline {
             }
         }
     }
-    piper
 }
 
 /// The milliseconds from now until `at`, for PEXPIRE; 0 (the key is deleted)
@@ -431,12 +436,52 @@ pub(crate) async fn watch_fence(
 /// The second half: send `ops` as one MULTI/EXEC on `conn`, which holds the
 /// watch [watch_fence] set. [Fenced::Aborted] if the store refused to run it
 /// because a watched key changed (EXEC answered nil).
+///
+/// The MULTI and EXEC are sent as plain commands, so this reads EXEC's own
+/// answer ([exec_outcome]): redis-rs's atomic pipeline reports an error
+/// answer to EXEC as a reply of the wrong shape, and loses the store's
+/// reason, such as running out of memory after the commands were queued.
 pub(crate) async fn exec_fenced(conn: &mut ApplierConn, ops: &[DbOp]) -> DbResult<Fenced> {
-    let ran: Option<redis::Value> = pipeline_of(ops).query_async(conn).await?;
-    Ok(match ran {
-        Some(_) => Fenced::Landed,
-        None => Fenced::Aborted,
-    })
+    let mut piper = redis::pipe();
+    piper.ignore_errors().cmd("MULTI");
+    add_ops(&mut piper, ops);
+    piper.cmd("EXEC");
+    let replies: Vec<redis::Value> = piper.query_async(conn).await?;
+    exec_outcome(replies)
+}
+
+/// How a fenced commit ended, from the replies to its MULTI, its queued
+/// commands and its EXEC, in that order: landed (EXEC ran them), aborted (a
+/// watched key changed: EXEC answered nil), or the store's error. A command
+/// the store refused to queue is reported rather than the EXECABORT that
+/// follows it, which only says there were earlier errors; an EXECABORT the
+/// store gave at EXEC itself names its reason in its detail.
+pub(crate) fn exec_outcome(mut replies: Vec<redis::Value>) -> DbResult<Fenced> {
+    use redis::Value;
+    let exec = replies.pop();
+    let queue_error = replies.into_iter().find_map(|reply| match reply {
+        Value::ServerError(e) => Some(e),
+        _ => None,
+    });
+    if let Some(e) = queue_error {
+        return Err(e.into());
+    }
+    match exec {
+        Some(Value::Nil) => Ok(Fenced::Aborted),
+        Some(Value::Array(results)) => match results.into_iter().find_map(|result| match result {
+            Value::ServerError(e) => Some(e),
+            _ => None,
+        }) {
+            Some(e) => Err(e.into()),
+            None => Ok(Fenced::Landed),
+        },
+        Some(Value::ServerError(e)) => Err(e.into()),
+        _ => Err((
+            redis::ErrorKind::UnexpectedReturnType,
+            "a fenced commit's EXEC answered neither results, nil nor an error",
+        )
+            .into()),
+    }
 }
 
 /// A whole fenced commit on `conn` ([DbConnection::fenced_commit]).
@@ -454,6 +499,49 @@ async fn fenced_commit_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The replies of a fenced commit's MULTI, its queued commands and its
+    /// EXEC, in RESP.
+    fn replies(raw: &[&[u8]]) -> Vec<redis::Value> {
+        raw.iter()
+            .map(|raw| redis::parse_redis_value(raw).unwrap())
+            .collect()
+    }
+
+    /// An EXEC the store refused for a state of its own (out of memory after
+    /// the commands were queued) comes back as that refusal, not as a reply
+    /// of the wrong shape, so the applier can wait it out; a nil EXEC is
+    /// aborted; a command refused at queueing or failing inside the EXEC is
+    /// its own error.
+    #[test]
+    fn test_a_fenced_commit_reports_what_the_store_answered() {
+        let oom = b"-EXECABORT Transaction discarded because of: OOM command not allowed\r\n";
+        let err = exec_outcome(replies(&[b"+OK\r\n", b"+QUEUED\r\n", oom])).unwrap_err();
+        assert_eq!(err.code(), Some("EXECABORT"), "{err:?}");
+        assert!(err.detail().is_some_and(|d| d.contains("OOM")), "{err:?}");
+        assert_eq!(
+            exec_outcome(replies(&[b"+OK\r\n", b"+QUEUED\r\n", b"*-1\r\n"])).unwrap(),
+            Fenced::Aborted
+        );
+        assert_eq!(
+            exec_outcome(replies(&[b"+OK\r\n", b"+QUEUED\r\n", b"*1\r\n:1\r\n"])).unwrap(),
+            Fenced::Landed
+        );
+        let queued = exec_outcome(replies(&[
+            b"+OK\r\n",
+            b"-OOM command not allowed\r\n",
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n",
+        ]))
+        .unwrap_err();
+        assert_eq!(queued.code(), Some("OOM"), "{queued:?}");
+        let inside = exec_outcome(replies(&[
+            b"+OK\r\n",
+            b"+QUEUED\r\n",
+            b"*1\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+        ]))
+        .unwrap_err();
+        assert_eq!(inside.code(), Some("WRONGTYPE"), "{inside:?}");
+    }
 
     /// zl-zipline#290 (local codex P1): `atomic_pipeline` must be atomic, as its
     /// callers rely on (e.g. a policy write's container, `phash` and `vinst`), so it

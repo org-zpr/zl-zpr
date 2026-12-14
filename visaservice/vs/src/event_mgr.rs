@@ -1799,19 +1799,13 @@ pub(crate) mod tests {
     /// service it is authenticating with.
     #[tokio::test]
     async fn test_vanished_actor_step_spares_a_rejoining_nodes_bootstrap_visas() {
-        use libeval::eval_result::Direction;
         let (asm, addr, id, _db) = zode_with_visa("zode-290d.zpr").await;
         asm.actor_mgr.remove_actor_by_zpr_addr(&addr).await.unwrap();
 
         // The node rejoins through a relay: bootstrap visas, no actor yet.
         let relay: IpAddr = "fd5a:5052::1".parse().unwrap();
-        let policy = asm.policy_mgr.get_current();
-        let bootstrap = asm
-            .visa_mgr
-            .mint_bootstrap_visa(&asm, &policy, &addr, &relay, Direction::Forward)
-            .await
-            .unwrap()
-            .issuer_id;
+        let [forward, _] = crate::core_visas::tests::mint_bootstrap_pair(&asm, &relay, &addr).await;
+        let bootstrap = forward.issuer_id;
 
         assert_eq!(
             asm.visa_mgr

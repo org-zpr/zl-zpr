@@ -28,7 +28,7 @@ pub use reauth::{ReauthObligation, ReauthRepo};
 pub use revocation::{Obligation, ObligationKind, RevocationRepo};
 pub(crate) use visa::PURGE_MIN_INTERVAL;
 pub use visa::{
-    CommitState, HeldVisaWrites, NodeVisaState, VisaMetadata, VisaRepo, VisaRevocation,
+    CommitState, HeldVisaWrites, NodeVisaState, VisaMetadata, VisaMint, VisaRepo, VisaRevocation,
 };
 
 #[cfg(test)]

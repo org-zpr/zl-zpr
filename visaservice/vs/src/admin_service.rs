@@ -3862,8 +3862,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let vss_addr: SocketAddr = "[fd5a:5052::146]:9877".parse().unwrap();
-        asm.actor_mgr
-            .set_node_vss(&node_addr, &vss_addr)
+        asm.state_db
+            .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&node_addr, &vss_addr).unwrap()])
             .await
             .unwrap();
 
@@ -3909,8 +3909,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let vss_addr: SocketAddr = "[fd5a:5052::148]:9877".parse().unwrap();
-        asm.actor_mgr
-            .set_node_vss(&node_addr, &vss_addr)
+        asm.state_db
+            .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&node_addr, &vss_addr).unwrap()])
             .await
             .unwrap();
 
@@ -3960,8 +3960,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let vss_addr: SocketAddr = "[fd5a:5052::147]:9877".parse().unwrap();
-        asm.actor_mgr
-            .set_node_vss(&node_addr, &vss_addr)
+        asm.state_db
+            .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&node_addr, &vss_addr).unwrap()])
             .await
             .unwrap();
 

@@ -34,6 +34,7 @@ use crate::db::{
 };
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
+use crate::revocation::Reservation;
 use crate::topology_mgr::TopoOps;
 use libeval::policy::LinkDescription;
 
@@ -149,6 +150,9 @@ struct Plan {
     undescribed: usize,
     actors: Option<ActorChange>,
     visas: Option<VisaRevocation>,
+    /// Whether its commit writes a revocation obligation: the join drops
+    /// attributes of the stored actor.
+    obligated: bool,
     /// Every store key it changes.
     ops: Vec<DbOp>,
 }
@@ -166,6 +170,7 @@ impl Plan {
             undescribed: 0,
             actors: None,
             visas: None,
+            obligated: false,
             ops: Vec::new(),
         }
     }
@@ -201,31 +206,27 @@ pub(super) async fn run(
         .copied();
     let in_progress = asm.journal.mark.begin(Scope::Actors(scope.collect()));
     // A join that drops attributes of the stored actor names it in a
-    // revocation obligation first, held across the commit, so the reconciler
-    // re-checks the visas that needed them (zl-zipline#265, #289). Recorded
-    // inside the topology guard and the node commit lock, as every actor
-    // write's obligation is.
-    // Only for a join the current policy still admits: a refused one
-    // changes nothing, so it must not start a reconciler pass either.
-    let admitted = crate::vsapi_worker::approved_under_current_policy(asm, &request.approved.actor);
-    let obligation = match preset {
-        Some(addr) if admitted && drops_attributes(asm, request, addr) => Some(
-            asm.revocations
-                .begin(Obligation::attributes(vec![addr]))
-                .await,
-        ),
-        _ => None,
+    // revocation obligation, so the reconciler re-checks the visas that
+    // needed them (zl-zipline#265, #289). Its number is reserved here, inside
+    // the topology guard and the node commit lock as every obligation is,
+    // and held across the commit; the plan alone decides whether the
+    // obligation is written, in the join's own commit, so it exists if and
+    // only if the join landed.
+    let reservation = match preset {
+        Some(_) => Some(asm.revocations.reserve().await),
+        None => None,
     };
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let position = asm.journal.position() + 1;
-    let mut plan = match (&reads, &obligation) {
+    let mut plan = match (&reads, &reservation) {
         (Ok(reads), None | Some(Ok(_))) => plan(
             asm,
             &topo,
             request,
             reads,
+            reservation.as_ref().and_then(|r| r.as_ref().ok()),
             position,
             &actor_writes,
             &visa_writes,
@@ -252,6 +253,7 @@ pub(super) async fn run(
     .await;
 
     let about = about(&plan, position, gate);
+    let plan_obligated = plan.obligated;
     let ops = std::mem::take(&mut plan.ops);
     let committed = match asm
         .journal
@@ -286,9 +288,8 @@ pub(super) async fn run(
         release_drawn(asm, plan.drawn);
         debug!(target: JOURNAL, "join of {:?} at position {}: {:?}", request.approved.actor.get_cn(), committed.position, committed.outcome);
     }
-    drop((actor_writes, visa_writes));
-    if let Some(Ok(obligation)) = obligation {
-        drop(obligation);
+    drop((actor_writes, visa_writes, reservation));
+    if plan_obligated && committed.outcome == Outcome::Applied {
         asm.event_mgr.kick_reconcile();
     }
     #[cfg(test)]
@@ -354,17 +355,6 @@ async fn read(asm: &Arc<Assembly>, request: &Join) -> Result<Reads, StoreError> 
     })
 }
 
-/// Whether the join at `addr` replaces a stored actor holding attributes the
-/// joining node lacks ([attributes_dropped], zl-zipline#265): a fresh,
-/// device-only node actor drops a logged-in user's login. A first join drops
-/// nothing.
-fn drops_attributes(asm: &Assembly, request: &Join, addr: IpAddr) -> bool {
-    let Ok(stored) = asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) else {
-        return false;
-    };
-    attributes_dropped(&stored, &joining_actor(&request.approved.actor, addr, None))
-}
-
 /// `approved` as it joins at `addr`: with its address, its AAA network and,
 /// if given, its session.
 fn joining_actor(approved: &Actor, addr: IpAddr, session: Option<u64>) -> Actor {
@@ -403,6 +393,7 @@ fn plan(
     topo: &TopoOps<'_>,
     request: &Join,
     reads: &Reads,
+    reservation: Option<&Reservation<'_>>,
     position: u64,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
@@ -521,6 +512,23 @@ fn plan(
         Err(e) => return Plan::rejected(drawn, format!("{e}")),
     }
     ops.extend(visas.iter().flat_map(|visas| visa_writes.ops(visas)));
+    // The obligation for the attributes the join drops of the actor stored
+    // at the address it carries, written in this commit ([run] reserved its
+    // number for any join that carries an address). A first join, or one at
+    // a pool address, drops nothing.
+    let obligated = drawn.is_none()
+        && holder
+            .as_ref()
+            .is_some_and(|stored| attributes_dropped(stored, &actor));
+    if obligated {
+        let Some(reservation) = reservation else {
+            return Plan::rejected(drawn, "no revocation obligation was reserved");
+        };
+        match reservation.op(&Obligation::attributes(vec![addr])) {
+            Ok(op) => ops.push(op),
+            Err(e) => return Plan::rejected(drawn, format!("{e}")),
+        }
+    }
     match Node::new_from_node_actor(&actor).and_then(|node| NodeRepo::record_ops(&node)) {
         Ok(node_ops) => ops.extend(node_ops),
         Err(e) => return Plan::rejected(drawn, format!("{e}")),
@@ -558,6 +566,7 @@ fn plan(
         undescribed,
         actors: Some(actors),
         visas,
+        obligated,
         ops,
     }
 }
@@ -668,7 +677,7 @@ pub(crate) mod tests {
     }
 
     /// The [Join] [join_actor] queues.
-    fn approved_join(asm: &Assembly, actor: &Actor, reconnect: bool) -> Join {
+    pub(crate) fn approved_join(asm: &Assembly, actor: &Actor, reconnect: bool) -> Join {
         let mut actor = actor.clone();
         if actor.get_attribute(key::VINST).is_none() {
             let vinst = asm.policy_mgr.get_current_snapshot().vinst();

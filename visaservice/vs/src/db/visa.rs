@@ -242,9 +242,6 @@ impl VisaRepo {
     ///
     /// ## Errors
     /// A store error.
-    // The bootstrap plan, its caller, moves onto the applier with
-    // `requestBootstrapVisas` (zl-zipline#357, a later commit of this step).
-    #[allow(dead_code)]
     pub async fn reserve_visa_ids(&self, count: u64) -> Result<Vec<u64>, StoreError> {
         let last: u64 = self.inner.db.incr(KEY_NEXT_VISA_ID, count).await?;
         Ok((last + 1 - count..=last).collect())
@@ -813,6 +810,20 @@ pub struct VisaRevocation {
     revoked: u64,
 }
 
+/// Visas a control operation's plan minted ([HeldVisaWrites::plan_mint]),
+/// each with its per-node states and its record as JSON, for its holder to
+/// commit and then apply.
+pub struct VisaMint {
+    minted: Vec<(Visa, VisaMetadata, HashMap<IpAddr, NodeState>, String)>,
+}
+
+impl VisaMint {
+    /// The visas it stores.
+    pub fn visas(&self) -> impl Iterator<Item = &Visa> {
+        self.minted.iter().map(|(visa, ..)| visa)
+    }
+}
+
 impl VisaRevocation {
     /// How many visas it revokes.
     pub fn count(&self) -> u64 {
@@ -857,6 +868,151 @@ impl HeldVisaWrites<'_> {
         node: IpAddr,
     ) -> Result<VisaRevocation, StoreError> {
         self.plan(actors, Some(node), false)
+    }
+
+    /// Plan what a relay's bootstrap request does to the visas of the joiner
+    /// `peer`, whose previous join the request proves is over (ZODE_LINKS.md
+    /// J6, R9). Every live visa between `peer` and the visa service `vs` --
+    /// its bootstrap and VS-API pairs, its VSS visas -- is revoked as
+    /// [Self::plan_revocation] revokes. With `forget_installs` (the peer
+    /// keeps its state, so it can `reconnect`), every other live visa whose
+    /// copy on `peer` is installed goes pending install again, so it is pushed
+    /// once the peer is back: it lost every visa with its links. Every live
+    /// visa whose path crosses one of `down` (links `(a, b)` the rejoin takes
+    /// down, either direction) is revoked too, as a link-down report would
+    /// (zl-zipline#224). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn plan_rejoin(
+        &self,
+        peer: IpAddr,
+        vs: IpAddr,
+        forget_installs: bool,
+        down: &[(IpAddr, IpAddr)],
+    ) -> Result<VisaRevocation, StoreError> {
+        let store = self.inner.store.read().unwrap();
+        let held_by_peer = forget_installs.then(|| store.by_node.get(&peer)).flatten();
+        let on_down_links = down
+            .iter()
+            .flat_map(|(a, b)| [store.by_node.get(a), store.by_node.get(b)]);
+        let mut ids: Vec<u64> = store
+            .by_actor
+            .get(&peer)
+            .into_iter()
+            .chain(held_by_peer)
+            .chain(on_down_links.flatten())
+            .flatten()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rewrites = Vec::new();
+        let mut revoked = 0;
+        for id in ids {
+            let Some(entry) = live_entry(&store, id) else {
+                continue;
+            };
+            let ft = &entry.metadata.five_tuple;
+            let of_previous_join = (ft.source_addr == peer && ft.dest_addr == vs)
+                || (ft.source_addr == vs && ft.dest_addr == peer);
+            let crosses_down = entry.metadata.path.as_ref().is_some_and(|path| {
+                path.windows(2).any(|hop| {
+                    down.iter().any(|(a, b)| {
+                        (hop[0] == *a && hop[1] == *b) || (hop[0] == *b && hop[1] == *a)
+                    })
+                })
+            });
+            let mut states = entry.node_states.clone();
+            if of_previous_join || crosses_down {
+                revoked += 1;
+                if states.is_empty() {
+                    rewrites.push((id, None));
+                    continue;
+                }
+                for state in states.values_mut() {
+                    state.state = NodeVisaState::PendingRevoke;
+                }
+            } else {
+                match states.get_mut(&peer) {
+                    Some(state) if forget_installs && state.state == NodeVisaState::Installed => {
+                        state.state = NodeVisaState::PendingInstall;
+                    }
+                    _ => continue,
+                }
+            }
+            let record = build_record(&entry.visa, &entry.metadata, &states, entry.commit)?;
+            let json = serde_json::to_string(&record)?;
+            rewrites.push((id, Some((states, json, entry.visa.expires))));
+        }
+        Ok(VisaRevocation {
+            rewrites,
+            departed: None,
+            revoked,
+        })
+    }
+
+    /// Plan storing `visas`, which a control operation's plan built with ids
+    /// it reserved: committed, and installed on every node on each one's path
+    /// and on its requesting node at once, never pending, because the
+    /// requester hands the copies over itself (the bootstrap pair). Pure.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn plan_mint(&self, visas: Vec<(Visa, VisaMetadata)>) -> Result<VisaMint, StoreError> {
+        let mut minted = Vec::with_capacity(visas.len());
+        for (visa, metadata) in visas {
+            let node_states: HashMap<IpAddr, NodeState> = metadata
+                .path
+                .iter()
+                .flatten()
+                .chain(std::iter::once(&metadata.requesting_node))
+                .map(|node| {
+                    let state = NodeState {
+                        state: NodeVisaState::Installed,
+                    };
+                    (*node, state)
+                })
+                .collect();
+            let record = build_record(&visa, &metadata, &node_states, CommitState::Committed)?;
+            let json = serde_json::to_string(&record)?;
+            minted.push((visa, metadata, node_states, json));
+        }
+        Ok(VisaMint { minted })
+    }
+
+    /// The store ops that commit `mint`.
+    pub fn mint_ops(&self, mint: &VisaMint) -> Vec<DbOp> {
+        let mut ops = Vec::new();
+        for (visa, _, _, json) in &mint.minted {
+            let key = visa_key_for_visa(visa.issuer_id);
+            ops.push(DbOp::SetBin {
+                key: key.clone(),
+                value: json.clone().into_bytes(),
+            });
+            ops.push(DbOp::ExpireAt {
+                key,
+                at: visa.expires,
+            });
+        }
+        ops
+    }
+
+    /// Add `mint`'s visas to the image, once the transaction holding its ops
+    /// has landed.
+    pub fn apply_mint(&self, mint: VisaMint) {
+        let mut store = self.inner.store.write().unwrap();
+        for (visa, metadata, node_states, _) in mint.minted {
+            let id = visa.issuer_id;
+            let entry = VisaEntry {
+                deadline: Instant::now() + Duration::from_secs(seconds_until(visa.expires)),
+                visa,
+                metadata,
+                node_states,
+                commit: CommitState::Committed,
+            };
+            insert_entry(&mut store, id, entry);
+        }
     }
 
     /// [Self::plan_revocation] and [Self::plan_reset]: with

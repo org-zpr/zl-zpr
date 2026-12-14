@@ -1347,6 +1347,19 @@ impl TopologyMgr {
     }
 
     /// Whether any router link of `node` is up (both ends report it up).
+    /// The links of `node` that are up now, as `(node, peer)`: those that go down
+    /// once its link-state reports are forgotten ([Self::forget_link_states]), since a
+    /// link one end has not reported is never usable (R14). For a plan that revokes the
+    /// visas crossing them in its own commit; the caller holds [TopoOps], so no report
+    /// changes them before it applies.
+    pub fn links_up(&self, _ops: &TopoOps<'_>, node: &IpAddr) -> Vec<(IpAddr, IpAddr)> {
+        self.get_peers(node)
+            .into_iter()
+            .filter(|peer| self.link_up(node, peer))
+            .map(|peer| (*node, peer))
+            .collect()
+    }
+
     pub fn has_a_link_up(&self, node: &IpAddr) -> bool {
         self.get_peers(node)
             .iter()
@@ -2510,11 +2523,11 @@ mod tests {
     fn test_failed_report_from_a_superseded_session_marks_nothing() {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
-        topo.record_link_states_with_cns(&topo.ops_now(), &a, Some("7-new"), vec![], &cn_of);
+        topo.record_link_states_with_cns(&topo.ops_now(), &a, Some("7"), vec![], &cn_of);
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("6-old"),
+            Some("6"),
             vec![report("b.zpr", LinkState::Failed)],
             &cn_of,
         );
@@ -3017,7 +3030,7 @@ mod tests {
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &b,
-            Some("1-b"),
+            Some("1"),
             vec![report("a.zpr", LinkState::Up)],
             &cn_of,
         );
@@ -3027,7 +3040,7 @@ mod tests {
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("7-new"),
+            Some("7"),
             vec![report("b.zpr", LinkState::Down)],
             &cn_of,
         );
@@ -3037,7 +3050,7 @@ mod tests {
         let down = topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("6-old"),
+            Some("6"),
             vec![report("b.zpr", LinkState::Up)],
             &cn_of,
         );
@@ -3051,7 +3064,7 @@ mod tests {
         topo.record_link_states_with_cns(
             &topo.ops_now(),
             &a,
-            Some("7-new"),
+            Some("7"),
             vec![report("b.zpr", LinkState::Up)],
             &cn_of,
         );

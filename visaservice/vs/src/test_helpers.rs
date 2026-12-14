@@ -1166,3 +1166,14 @@ pub async fn make_actor_records_undecodable(asm: &Assembly, db: &crate::db::Fake
     }
     asm.actor_mgr.reload_actor_store().await;
 }
+
+/// Give `actor` a new VS-API session, later than every one this helper gave
+/// before: a session start's log position stands in for it in tests that do
+/// not run the journal.
+pub fn stamp_test_session(actor: &mut Actor) {
+    static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let session = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    actor
+        .add_attribute(Attribute::builder(key::SESSION).value(session.to_string()))
+        .expect("session attribute is unvalidated and cannot fail");
+}

@@ -85,14 +85,9 @@ pub(crate) fn pair_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr) {
 /// The epoch of a VS-API session (`zpr.session`): the log position of the
 /// control operation that started it (docs/VS_CONTROL_JOURNAL.md, "Epochs are
 /// log positions"), so a later session has a larger epoch, across restarts too.
-/// A session stamped off the journal (`stamp_new_session` in vsapi_worker,
-/// until every session start runs on the applier) is `"<generation>-<uuid>"`,
-/// and counts as its generation. Anything else, or no session, counts as 0.
+/// Anything else, or no session, counts as 0.
 pub fn session_epoch(session: Option<&str>) -> u64 {
-    session
-        .map(|s| s.split_once('-').map_or(s, |(generation, _)| generation))
-        .and_then(|epoch| epoch.parse().ok())
-        .unwrap_or(0)
+    session.and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 impl LinkStateTable {
@@ -596,7 +591,8 @@ mod tests {
     #[test]
     fn session_epoch_is_the_position() {
         assert_eq!(session_epoch(Some("57")), 57);
-        assert_eq!(session_epoch(Some("42-6f1c")), 42);
+        // Nothing stamps a session off the journal any more.
+        assert_eq!(session_epoch(Some("42-6f1c")), 0);
         assert_eq!(session_epoch(Some("6f1c-no-number")), 0);
         assert_eq!(session_epoch(Some("plain")), 0);
         assert_eq!(session_epoch(None), 0);

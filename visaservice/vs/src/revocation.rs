@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use tokio::sync::{RwLock, RwLockReadGuard};
 
-use crate::db::{ActorReader, DbConnection, Obligation, RevocationRepo};
+use crate::db::{ActorReader, DbConnection, DbOp, Obligation, RevocationRepo};
 use crate::error::StoreError;
 use crate::journal::mark::{InProgress, InvalidationMark, Scope};
 
@@ -82,6 +82,28 @@ impl std::ops::Deref for Pass<'_> {
 
     fn deref(&self) -> &Self::Target {
         &self.pending
+    }
+}
+
+/// A sequence number reserved for an obligation that a control operation on
+/// the journal's applier writes in its own commit
+/// ([RevocationLedger::reserve]). Holds the barrier's read side as an
+/// [ObligationGuard] does, so a pass cannot list the obligations while that
+/// commit may still land. Drop it once the commit is done, whatever its
+/// outcome.
+pub struct Reservation<'ledger> {
+    seq: u64,
+    _read: RwLockReadGuard<'ledger, ()>,
+}
+
+impl Reservation<'_> {
+    /// The store op that records `obligation` under this reservation, for
+    /// the operation's commit.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn op(&self, obligation: &Obligation) -> Result<DbOp, StoreError> {
+        RevocationRepo::record_op(self.seq, obligation)
     }
 }
 
@@ -116,6 +138,19 @@ impl RevocationLedger {
         let read = self.barrier.read().await;
         self.repo.add(&obligation).await?;
         Ok(ObligationGuard { _read: read })
+    }
+
+    /// Reserve a sequence number for an obligation that a control operation
+    /// writes in its own commit, if its plan decides it needs one: the
+    /// obligation then exists if and only if the operation landed. Taken
+    /// where [Self::begin] would be, under the same lock rule.
+    ///
+    /// ## Errors
+    /// A store error: the caller must then not write (fail closed).
+    pub async fn reserve(&self) -> Result<Reservation<'_>, StoreError> {
+        let read = self.barrier.read().await;
+        let seq = self.repo.reserve().await?;
+        Ok(Reservation { seq, _read: read })
     }
 
     /// Start a reconciler pass: wait until no writer holds a guard, list the
@@ -161,6 +196,30 @@ mod tests {
     /// A ledger over an empty store whose passes set `mark`.
     async fn test_ledger(mark: Arc<InvalidationMark>) -> RevocationLedger {
         RevocationLedger::new(Arc::new(FakeDb::new()), test_actors().await, mark)
+    }
+
+    /// A reservation holds the barrier as a guard does: a pass waits until
+    /// the operation that reserved is done, and then lists what its commit
+    /// wrote.
+    #[tokio::test]
+    async fn test_a_pass_waits_for_a_reservation() {
+        let db = Arc::new(FakeDb::new());
+        let ledger = Arc::new(RevocationLedger::new(
+            db.clone(),
+            test_actors().await,
+            Arc::new(InvalidationMark::default()),
+        ));
+        let reservation = ledger.reserve().await.unwrap();
+        let pass = tokio::spawn({
+            let ledger = ledger.clone();
+            async move { ledger.start_pass().await.unwrap().to_vec() }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pass.is_finished(), "a pass must wait for the reservation");
+        let op = reservation.op(&Obligation::attributes(vec![])).unwrap();
+        db.atomic_pipeline(&[op]).await.unwrap();
+        drop(reservation);
+        assert_eq!(pass.await.unwrap().len(), 1);
     }
 
     /// The barrier: while a writer holds its guard a pass cannot start; once

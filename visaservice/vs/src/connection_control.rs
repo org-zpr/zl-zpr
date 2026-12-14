@@ -2722,6 +2722,19 @@ pub(crate) fn substrate_addr_given(
     }
 }
 
+/// The substrate address of `node_addr` once the relay observed it at `observed`: the one
+/// policy declares, if any, else the observed one ([substrate_addr_given] with that
+/// observation recorded). For a bootstrap's plan, which records the observation only at
+/// apply.
+pub(crate) fn substrate_addr_observed(
+    asm: &Assembly,
+    node_addr: &IpAddr,
+    observed: SocketAddr,
+) -> SocketAddr {
+    substrate_addr_from_topology(&asm.policy_mgr.get_current_snapshot(), node_addr)
+        .unwrap_or(observed)
+}
+
 /// The dialable substrate address in `actor`'s `key::SUBSTRATE_ADDR` claim, or `None`.
 ///
 /// A claim that names no place to dial is treated as no claim, with a warning: it would
@@ -8789,8 +8802,8 @@ pub(crate) mod tests {
 
     /// The node actor a Zode's VS-API authentication builds: authenticated
     /// through `authenticate_node` with its bootstrap key (so device-only),
-    /// and stamped with the VS-API session generation `session`, as
-    /// `VSHandleImpl::stamp_new_session` does. Not persisted.
+    /// and stamped with the VS-API session `session`, as a join's plan
+    /// stamps its log position. Not persisted.
     pub(crate) async fn authenticate_zode(
         asm: &Arc<Assembly>,
         cc: &ConnectionControl,

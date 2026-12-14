@@ -376,16 +376,7 @@ impl ActorMgr {
         Ok(self.node_db.get_last_seen_time(node_addr).await?)
     }
 
-    /// Update vss socket for given node in the DB.
-    pub async fn set_node_vss(
-        &self,
-        node_addr: &IpAddr,
-        vss: &SocketAddr,
-    ) -> Result<(), ServiceError> {
-        self.node_db.set_node_vss(node_addr, vss).await?;
-        Ok(())
-    }
-
+    /// The VSS socket the node at `node_addr` registered, if any.
     pub async fn get_node_vss(
         &self,
         node_addr: &IpAddr,
@@ -820,7 +811,7 @@ mod test {
 
     use bytes::Bytes;
     use libeval::policy::Policy;
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::IpAddr;
     use std::sync::Arc;
     use std::time::Duration;
     use zpr::policy::v1 as capnp_policy;
@@ -879,9 +870,6 @@ mod test {
             .unwrap();
         let loaded = mgr.get_actor_by_zpr_addr(&node_addr).await.unwrap();
         assert!(matches!(loaded, Some(a) if a.is_node()));
-
-        let vss_addr: SocketAddr = "[fd5a:5052::200]:4000".parse().unwrap();
-        mgr.set_node_vss(&node_addr, &vss_addr).await.unwrap();
     }
 
     #[tokio::test]
@@ -995,19 +983,6 @@ mod test {
         mgr.remove_actor_by_zpr_addr(&adapter_addr).await.unwrap();
         let loaded = mgr.get_actor_by_zpr_addr(&adapter_addr).await.unwrap();
         assert!(loaded.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_set_node_vss_missing_node() {
-        let mgr = make_mgr().await;
-        let node_addr: IpAddr = "fd5a:5052::8".parse().unwrap();
-        let vss_addr: SocketAddr = "[fd5a:5052::201]:4000".parse().unwrap();
-
-        let err = mgr.set_node_vss(&node_addr, &vss_addr).await.unwrap_err();
-        match err {
-            ServiceError::Store(StoreError::NotFound(_)) => {}
-            other => panic!("unexpected error: {:?}", other),
-        }
     }
 
     /// A policy declaring an `api = "oidc"` trusted service yields an off-net IdP

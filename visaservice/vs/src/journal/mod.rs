@@ -44,10 +44,12 @@
 //! its outcome record in the store, or the applier does when it takes the
 //! retry from the queue, and nothing is applied twice.
 
+pub(crate) mod bootstrap;
 pub(crate) mod disconnect;
 pub(crate) mod join;
 pub mod mark;
 pub(crate) mod open;
+pub(crate) mod register_vss;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -66,9 +68,11 @@ use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use mark::InvalidationMark;
 
+pub use bootstrap::{Bootstrap, bootstrap};
 pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
 pub use join::{Join, join};
 pub use open::{Open, open};
+pub use register_vss::{RegisterVss, register_vss};
 
 /// How many operations may wait in the queue. A caller that finds it full
 /// waits to enqueue. At the applier's measured rate this is about a second of
@@ -128,6 +132,11 @@ pub enum OpKind {
     Join(Join),
     /// Resume a node's session with a new one: its `open` ([open]).
     Open(Open),
+    /// A relay's request for a joining peer's bootstrap visas, which ends
+    /// the peer's previous join ([bootstrap]).
+    Bootstrap(Bootstrap),
+    /// A node registering its VSS: its `registerVss` ([register_vss]).
+    RegisterVss(RegisterVss),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -671,11 +680,22 @@ const REFUSALS: [&str; 3] = ["OOM", "MISCONF", "READONLY"];
 /// Whether `e` is the store refusing a write, or a whole transaction, for one
 /// of the [REFUSALS]. The store checks them before it runs any command of an
 /// EXEC, so nothing of the transaction applied, and they pass once memory is
-/// freed, the disk recovers or a primary is back.
+/// freed, the disk recovers or a primary is back. The store checks them when
+/// a command is queued, and again at EXEC, which then answers EXECABORT
+/// naming the refusal ("Transaction discarded because of: OOM ...").
 fn refused_whole(e: &redis::RedisError) -> bool {
     if let Some(code) = e.code() {
         if REFUSALS.contains(&code) {
             return true;
+        }
+        if code == "EXECABORT"
+            && let Some(reason) = e
+                .detail()
+                .and_then(|detail| detail.strip_prefix("Transaction discarded because of: "))
+        {
+            return REFUSALS
+                .iter()
+                .any(|refusal| reason.split_whitespace().next() == Some(refusal));
         }
     }
     e.clone().into_server_errors().is_some_and(|errors| {
@@ -783,6 +803,8 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Disconnect(request) => disconnect::run(asm, op, request).await,
         OpKind::Join(request) => join::run(asm, op, request).await,
         OpKind::Open(request) => open::run(asm, op, request).await,
+        OpKind::Bootstrap(request) => bootstrap::run(asm, op, request).await,
+        OpKind::RegisterVss(request) => register_vss::run(asm, op, request).await,
     }
 }
 
@@ -797,6 +819,30 @@ mod tests {
     use crate::test_helpers::{create_sweep_visa, make_node_actor_defexp};
     use crate::visareq_worker::race_gate;
     use zpr::vsapi::v1::DisconnectReason;
+
+    /// The error a store reply of `raw` (RESP) is, as the applier sees it.
+    fn reply_error(raw: &[u8]) -> StoreError {
+        let value = redis::parse_redis_value(raw).unwrap();
+        StoreError::from(value.extract_error().unwrap_err())
+    }
+
+    /// ValKey refuses a transaction at EXEC, not at queueing, when it ran
+    /// out of memory (or can no longer persist, or became a replica) after
+    /// the commands were queued: EXEC answers EXECABORT naming the refusal.
+    /// That is waited out like the refusal itself. An EXECABORT for a
+    /// command the store refused to queue is not.
+    #[test]
+    fn test_an_exec_refused_for_a_store_state_is_waited_out() {
+        for code in REFUSALS {
+            let raw = format!(
+                "-EXECABORT Transaction discarded because of: {code} the store refuses writes\r\n"
+            );
+            assert!(recoverable(&reply_error(raw.as_bytes())), "{code}");
+        }
+        assert!(!recoverable(&reply_error(
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        )));
+    }
 
     /// What a visa service holds of a fixture node: whether its actor, its node
     /// record and its visa exist, and the journal's position.
@@ -1861,6 +1907,25 @@ mod tests {
             .unwrap();
         println!("(b) key kinds after: {types:?}");
         assert_eq!(types, ["none", "none", "none"], "refused whole");
+
+        // (c) The same refusal of the applier's own commit, which goes out
+        // under a watch and reads EXEC's answer itself (`exec_fenced`).
+        let err = db
+            .fenced_commit(
+                &[("journal:position".to_string(), None)],
+                &[sadd("oom-fenced")],
+            )
+            .await
+            .expect_err("a fenced commit with no memory to write in fails");
+        println!("(c) error: {err:?}");
+        assert!(
+            recoverable(&StoreError::from(err)),
+            "a fenced commit refused for want of memory is waited out"
+        );
+        assert_eq!(
+            db.key_types(&["oom-fenced".into()]).await.unwrap(),
+            ["none"]
+        );
     }
 
     /// The commit fence of docs/VS_CONTROL_JOURNAL.md ("A commit is

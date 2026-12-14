@@ -218,29 +218,6 @@ fn vs_now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Mint a fresh session id and stamp it on `actor` (zipline#123, PR #41
-/// review). The authenticate and reconnect paths call this BEFORE
-/// persisting the actor and before building its handle: the persisted
-/// session is the current generation, the handle captures it, and every
-/// handle bound to an earlier generation fails [VSHandleImpl::node_is_live].
-/// A rejoin (`visa_bootstrap::end_previous_join`) stamps one to end a session
-/// nobody holds a handle for yet.
-///
-/// The id is `"<generation>-<uuid>"`. The generation comes from a process-wide
-/// counter that only goes up, so link-state reports can tell a newer session from
-/// an older one (zl-zipline#224, `link_state::session_epoch`); the uuid keeps
-/// ids unpredictable. Session checks elsewhere compare the whole string.
-pub(crate) fn stamp_new_session(actor: &mut Actor) {
-    static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let generation = SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    actor
-        .add_attribute(
-            Attribute::builder(key::SESSION)
-                .value(format!("{generation}-{}", uuid::Uuid::new_v4())),
-        )
-        .expect("session attribute is unvalidated and cannot fail");
-}
-
 /// Set `actor`'s substrate address claim to `addr` (the address its peers dial), logging a
 /// change. `addr` is [crate::connection_control::substrate_addr_for]'s answer, never the
 /// node's own word (zl-zipline#264). The caller persists the actor.
@@ -1381,13 +1358,48 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         }
 
         let saddr: SocketAddr = vss_sockaddr.into();
-        let amgr_asm = self.asm.clone();
 
+        // The registration itself is a control operation on the journal's applier: it
+        // records the VSS address and starts the node's VSS worker, if the node is still
+        // in this handle's session.
+        let request = crate::journal::RegisterVss {
+            addr: *node_zpr_addr,
+            session: self.session.clone(),
+            vss: saddr,
+        };
+        match crate::journal::register_vss(&self.asm, request).await {
+            Ok(crate::journal::Outcome::Applied) => {}
+            Ok(outcome) => {
+                warn!(target: API, "register_vss from superseded handle {:?}: refused ({outcome:?})", self.node.get_cn());
+                let res_builder = res.get().init_res();
+                let mut err_builder = res_builder.init_error();
+                write_error(
+                    &mut err_builder,
+                    vsapi::ErrorCode::AuthRequired,
+                    "node is no longer connected; re-authenticate",
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                error!(target: API, "failed to register VSS for {:?}: {}", self.node.get_cn(), e);
+                let res_builder = res.get().init_res();
+                let mut err_builder = res_builder.init_error();
+                write_error(
+                    &mut err_builder,
+                    vsapi::ErrorCode::Internal,
+                    "failed to initialize node VSS",
+                );
+                return Ok(());
+            }
+        }
+
+        // The node's VSS visa, on the visa path once the registration has applied:
+        // issued only while this handle's session is still current.
         let prepared = self
             .asm
             .visa_mgr
             .post_register_vss_visas_for_node(
-                amgr_asm,
+                self.asm.clone(),
                 node_zpr_addr,
                 &saddr,
                 self.session.as_deref(),
@@ -1403,26 +1415,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         )
         .await;
 
-        // Topology operation lock (see TopoOps), taken after the visa preparation
-        // above (which can wait on the visa request queue and remote attribute
-        // services, so it stays outside): the caller's liveness is rechecked under it
-        // and it is held through the local registration and worker start, so a
-        // handle whose node reconnected or disconnected meanwhile cannot register a
-        // VSS for the new session or for a node that is gone.
-        let ops = self.asm.topo_mgr.ops().await;
-        if !self.node_is_live().await {
-            warn!(target: API, "register_vss from superseded handle {:?}: refused", self.node.get_cn());
-            let res_builder = res.get().init_res();
-            let mut err_builder = res_builder.init_error();
-            write_error(
-                &mut err_builder,
-                vsapi::ErrorCode::AuthRequired,
-                "node is no longer connected; re-authenticate",
-            );
-            return Ok(());
-        }
-        // A superseded handle is told to re-authenticate (above) before it hears
-        // about a preparation failure.
         let initial_visas = match prepared {
             Ok(visas) => visas,
             Err(e) => {
@@ -1438,8 +1430,8 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         };
 
-        // The atomic grant (zl-zipline#248): the visas were prepared before the guard,
-        // and one may have been revoked, acknowledged or quarantined meanwhile (a
+        // The atomic grant (zl-zipline#248): the visas were prepared after the
+        // registration applied, and one may have been revoked, acknowledged or quarantined meanwhile (a
         // link-down report can revoke one while preparation waits). One store step per
         // visa decides whether it goes out, before the reply is built; it also releases
         // the ingress (relay-side) copy of the VSS visa to the relay's VSS push (ingress
@@ -1483,45 +1475,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
             let vop = VisaOp::Grant(visa.clone());
             vop.write_to(&mut vop_builder);
-        }
-
-        // Finally, update DB with node vss
-        self.asm
-            .actor_mgr
-            .set_node_vss(&self.node.get_zpr_addr().unwrap(), &saddr)
-            .await
-            .unwrap_or_else(|e| {
-                error!(target: API, "failed to set VSS for node {:?}: {}", self.node.get_cn(), e);
-            });
-
-        // As we return we kick off the vss worker for this node which will send config and list of services.
-        // but will not work until visas are installed... So start it with small delay.
-        //
-        // A worker may already be running for this node — a reconnecting node
-        // re-registers its VSS while the previous session's worker is still
-        // around (zipline#123, K2). The node just restarted its listener, so
-        // the old worker's connection is dead: replace it rather than warn and
-        // leave the node without a live VSS channel.
-        let node_zpr_addr = self.node.get_zpr_addr().unwrap();
-        let start_result = if self.asm.vss_mgr.get_handle(node_zpr_addr).is_some() {
-            info!(target: API, "VSS worker already running for node {:?}; restarting it for the re-registered VSS", self.node.get_cn());
-            self.asm.vss_mgr.restart_vss_worker(
-                self.asm.clone(),
-                node_zpr_addr,
-                &saddr,
-                config::VSS_START_DELAY,
-            )
-        } else {
-            self.asm.vss_mgr.start_vss_worker(
-                self.asm.clone(),
-                node_zpr_addr,
-                &saddr,
-                config::VSS_START_DELAY,
-            )
-        };
-        drop(ops);
-        if let Err(e) = start_result {
-            warn!(target: API, "failed to start VSS worker for node {:?}: {}", self.node.get_cn(), e);
         }
 
         Ok(())
@@ -2647,7 +2600,7 @@ mod tests {
 
                 // The calling node, live under its current session.
                 let mut caller = make_node_actor_defexp(via, "via.zpr", "[fd5a:5052::1215]:1234");
-                stamp_new_session(&mut caller);
+                crate::test_helpers::stamp_test_session(&mut caller);
                 asm.actor_mgr
                     .add_node(&caller, false, &Default::default())
                     .await
@@ -3581,7 +3534,7 @@ mod tests {
             let node_addr: std::net::IpAddr = NODE.parse().unwrap();
 
             let mut node_a = make_node_actor_defexp(NODE, "node-a", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node_a);
+            crate::test_helpers::stamp_test_session(&mut node_a);
             asm.actor_mgr
                 .add_node(&node_a, false, &Default::default())
                 .await
@@ -3603,7 +3556,7 @@ mod tests {
             // A different node authenticates at the reused address (fresh
             // session stamped, as the authenticate path does).
             let mut node_b = make_node_actor_defexp(NODE, "node-b", "[fd5a:5052:3000::102]:1234");
-            stamp_new_session(&mut node_b);
+            crate::test_helpers::stamp_test_session(&mut node_b);
             asm.actor_mgr
                 .add_node(&node_b, false, &Default::default())
                 .await
@@ -3629,7 +3582,7 @@ mod tests {
             let asm = Arc::new(new_assembly_for_tests(None).await);
 
             let mut node = make_node_actor_defexp(NODE, "node-k2", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
@@ -3640,7 +3593,7 @@ mod tests {
             // The node reconnects at its pinned address: same CN, fresh
             // session stamped and persisted (what authenticate/open do).
             let mut renewed = make_node_actor_defexp(NODE, "node-k2", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut renewed);
+            crate::test_helpers::stamp_test_session(&mut renewed);
             asm.actor_mgr
                 .add_node(&renewed, true, &Default::default())
                 .await
@@ -3666,7 +3619,7 @@ mod tests {
         async fn test_admission_under_guard_rejects_a_superseded_handle() {
             let asm = Arc::new(new_assembly_for_tests(None).await);
             let mut node = make_node_actor_defexp(NODE, "node-k3", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
@@ -3681,7 +3634,7 @@ mod tests {
                 .unwrap();
 
             let mut renewed = make_node_actor_defexp(NODE, "node-k3", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut renewed);
+            crate::test_helpers::stamp_test_session(&mut renewed);
             asm.actor_mgr
                 .add_node(&renewed, true, &Default::default())
                 .await
@@ -3790,7 +3743,7 @@ mod tests {
                     let node_addr: std::net::IpAddr = NODE_A.parse().unwrap();
                     let mut node_a =
                         make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut node_a);
+                    crate::test_helpers::stamp_test_session(&mut node_a);
                     asm.actor_mgr
                         .add_node(&node_a, false, &Default::default())
                         .await
@@ -3818,7 +3771,7 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     let mut renewed =
                         make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut renewed);
+                    crate::test_helpers::stamp_test_session(&mut renewed);
                     asm.actor_mgr
                         .add_node(&renewed, true, &Default::default())
                         .await
@@ -3843,7 +3796,7 @@ mod tests {
                     let node_addr: std::net::IpAddr = NODE_A.parse().unwrap();
                     let mut node_a =
                         make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut node_a);
+                    crate::test_helpers::stamp_test_session(&mut node_a);
                     asm.actor_mgr
                         .add_node(&node_a, false, &Default::default())
                         .await
@@ -3860,7 +3813,7 @@ mod tests {
                     // The node reconnects meanwhile: a new session is persisted.
                     let mut renewed =
                         make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut renewed);
+                    crate::test_helpers::stamp_test_session(&mut renewed);
                     asm.actor_mgr
                         .add_node(&renewed, true, &Default::default())
                         .await
@@ -5060,7 +5013,7 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("a stored node actor");
-            stamp_new_session(&mut actor);
+            crate::test_helpers::stamp_test_session(&mut actor);
             asm.actor_mgr
                 .update_actor(&actor, &Default::default())
                 .await
@@ -5462,7 +5415,7 @@ mod tests {
 
                     let mut back =
                         make_node_actor_defexp(NODE_B, "node-b", "[fd5a:5052::102]:1234");
-                    stamp_new_session(&mut back);
+                    crate::test_helpers::stamp_test_session(&mut back);
                     asm.actor_mgr
                         .add_node(&back, false, &Default::default())
                         .await
@@ -5764,6 +5717,65 @@ mod tests {
             actor
         }
 
+        /// The join's revocation obligation is written in its own commit, so
+        /// it exists if and only if the join landed: a join that would drop
+        /// the login but that its plan refuses (here: it joined over a link
+        /// and asked for an address other than the one it carries) records
+        /// none, and starts no reconciler pass.
+        #[tokio::test]
+        async fn test_a_join_its_plan_refuses_records_no_obligation() {
+            use crate::connection_control::tests::{zode_fixture, zode_login};
+            let cn = "zode-265d.zpr";
+            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+            zode_login(&asm, &cc, addr, &privkey, cn).await;
+            crate::event_mgr::reconcile_obligations(&asm).await;
+
+            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
+            let mut request = crate::journal::join::tests::approved_join(&asm, &fresh, true);
+            request.over_link = true;
+            request.requested = "fd5a:5052::265d".parse().unwrap();
+            let outcome = crate::journal::join::join(
+                &asm,
+                request,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, Err(crate::journal::Outcome::Rejected(_))),
+                "{outcome:?}"
+            );
+            assert!(
+                attribute_obligation_actors(&asm).await.is_empty(),
+                "a join its plan refused records no obligation"
+            );
+        }
+
+        /// A join that would drop the login, whose commit the fence stops
+        /// (another process holds the instance lock), records no obligation
+        /// either: the obligation was to go out in that commit.
+        #[tokio::test]
+        async fn test_a_join_the_fence_stops_records_no_obligation() {
+            use crate::connection_control::tests::{zode_fixture, zode_login};
+            let cn = "zode-265e.zpr";
+            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+            zode_login(&asm, &cc, addr, &privkey, cn).await;
+            crate::event_mgr::reconcile_obligations(&asm).await;
+
+            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
+            asm.state_db.del("lock:vsinstance").await.unwrap();
+            asm.state_db
+                .set("lock:vsinstance", "another-instance")
+                .await
+                .unwrap();
+            let result = crate::journal::join::tests::join_actor(&asm, &fresh, true).await;
+            assert!(result.is_err(), "the applier stops: {result:?}");
+            assert!(
+                attribute_obligation_actors(&asm).await.is_empty(),
+                "a join that did not land records no obligation"
+            );
+        }
+
         /// Local review (Codex P1), restated for the join on the applier
         /// (zl-zipline#357): a reconnect that would drop the login but is
         /// refused commits nothing, so the stored actor keeps its login, and
@@ -5928,7 +5940,7 @@ mod tests {
         /// Persist a live node with a fresh session and return its handle.
         async fn live_node(asm: &Arc<Assembly>) -> vsapi::v_s_handle::Client {
             let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
@@ -6052,7 +6064,7 @@ mod tests {
         async fn test_stale_handle_mint_refused_and_keeps_new_nonces() {
             let asm = Arc::new(new_assembly_for_tests(None).await);
             let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
@@ -6753,7 +6765,7 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
-                    stamp_new_session(&mut actor);
+                    crate::test_helpers::stamp_test_session(&mut actor);
                     asm.actor_mgr
                         .update_actor(&actor, &Default::default())
                         .await
@@ -6915,7 +6927,7 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
-                    stamp_new_session(&mut actor);
+                    crate::test_helpers::stamp_test_session(&mut actor);
                     asm.actor_mgr
                         .update_actor(&actor, &Default::default())
                         .await
@@ -7043,7 +7055,7 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
-                    stamp_new_session(&mut actor);
+                    crate::test_helpers::stamp_test_session(&mut actor);
                     asm.actor_mgr
                         .update_actor(&actor, &Default::default())
                         .await
@@ -7062,8 +7074,12 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    asm.actor_mgr
-                        .set_node_vss(&zode, &SocketAddr::new(zode, VSS_PORT))
+                    asm.state_db
+                        .atomic_pipeline(&[crate::db::NodeRepo::vss_op(
+                            &zode,
+                            &SocketAddr::new(zode, VSS_PORT),
+                        )
+                        .unwrap()])
                         .await
                         .unwrap();
                     let [fwd, rev] =
