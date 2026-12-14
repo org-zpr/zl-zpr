@@ -1,0 +1,672 @@
+//! The reauthorize operation: a node's `reauthorize` of an actor, which logs
+//! a user in or out of a node's own actor, or renews an actor's credentials
+//! (`docs/VS_CONTROL_JOURNAL.md`; zl-zipline#357).
+//!
+//! The caller does everything that can wait on another service before it
+//! queues the operation: it spends a login's nonce, validates the blobs and
+//! re-runs policy with its trusted-service queries. The plan decides what
+//! depends on the state: whether the actor and the policy are still the ones
+//! the renewal was prepared against, the actor it writes with a fresh
+//! identity token, and the revocation of the actor's own live visas that the
+//! new actor no longer allows, judged one by one
+//! ([crate::visa_mgr::visa_verdict]). One commit writes the actor and those
+//! revoke records. So a login that changes what an actor may reach is as
+//! durable as its revocations, and a login runs no revocation pass over every
+//! visa: a visa request of another actor is not refused for it.
+
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
+
+use libeval::actor::Actor;
+use tracing::{debug, info, warn};
+
+use super::mark::Scope;
+use super::{About, Committed, OpKind, Operation, Outcome, Requester};
+use crate::assembly::Assembly;
+use crate::connection_control::{
+    ConnectionControl, IdentIssuer, actor_session, attributes_dropped,
+    logout_without_reauthorization,
+};
+use crate::counters::CounterType;
+use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
+use crate::error::{ServiceError, StoreError};
+use crate::logging::targets::JOURNAL;
+use crate::visa_mgr::{VisaRecheck, visa_verdict};
+
+/// Why a reauthorize is superseded when the actor's session has ended since
+/// the caller loaded it (the node re-authenticated, or the actor left).
+pub const SESSION_ENDED: &str = "the actor's session ended while it was prepared";
+
+/// Why a login or renewal is superseded when the actor, or for a node's own
+/// actor the policy, changed since the caller prepared it: the node retries
+/// under the new state.
+pub const STATE_MOVED: &str = "the actor or the policy changed while it was prepared";
+
+/// A request to write the actor a `reauthorize` prepared.
+#[derive(Debug, Clone)]
+pub struct Reauthorize {
+    /// The actor as the caller loaded it and prepared the renewal from.
+    pub loaded: Actor,
+    /// The actor the renewal writes, before its identity token is re-minted.
+    pub renewed: Actor,
+    /// For a node renewing its own actor: the policy instance (vinst) the
+    /// renewal was authorized under. Another one current is
+    /// [STATE_MOVED].
+    pub prepared_vinst: Option<u64>,
+    /// Whether it logs a user out. A logout is never refused for a changed
+    /// actor or a moved policy, which would leave the login in place: it
+    /// reduces the stored actor instead ([logout_without_reauthorization]).
+    pub logout: bool,
+    /// Whether `renewed` is a logout the caller reduced without re-enrichment
+    /// (its policy re-run failed): the actor's trusted-service revisions are
+    /// then invalidated, so the next refresh fetches every source again.
+    pub without_enrichment: bool,
+    /// Whether the actor's namespace set changes (a login or a logout): its
+    /// live visas are judged again. A renewal that keeps it has them judged
+    /// only if it loses an attribute value ([attributes_dropped]).
+    pub namespace_changed: bool,
+    /// What the plan signs the actor's new identity token with.
+    pub issuer: IdentIssuer,
+    /// Where the applier leaves the written actor for the caller. A
+    /// reauthorize's identity is never retried (a retried `reauthorize` is a
+    /// new one), so only the call that queued it reads this.
+    written: Arc<OnceLock<Actor>>,
+}
+
+impl Reauthorize {
+    /// A reauthorize that writes `renewed` over `loaded`; see the fields.
+    pub fn new(
+        loaded: Actor,
+        renewed: Actor,
+        prepared_vinst: Option<u64>,
+        logout: bool,
+        without_enrichment: bool,
+        namespace_changed: bool,
+        issuer: IdentIssuer,
+    ) -> Self {
+        Reauthorize {
+            loaded,
+            renewed,
+            prepared_vinst,
+            logout,
+            without_enrichment,
+            namespace_changed,
+            issuer,
+            written: Arc::default(),
+        }
+    }
+
+    /// The actor's address.
+    fn addr(&self) -> IpAddr {
+        *self
+            .renewed
+            .get_zpr_addr()
+            .expect("a renewed actor keeps its address")
+    }
+}
+
+/// Queue `request`, asked for by the node at `by`, and wait for its outcome:
+/// the written actor if it applied, else how it ended. Carried out once
+/// queued, whether or not the caller still waits. The caller must hold none
+/// of the locks the applier takes.
+///
+/// ## Errors
+/// See [super::Journal::submit].
+pub async fn reauthorize(
+    asm: &Arc<Assembly>,
+    request: Reauthorize,
+    by: IpAddr,
+) -> Result<Result<Actor, Outcome>, ServiceError> {
+    let written = request.written.clone();
+    let op = Operation::new(OpKind::Reauthorize(request), Requester::Node(by));
+    let committed = asm.journal.submit(asm, op).await?;
+    match (committed.outcome, written.get()) {
+        (Outcome::Applied, Some(actor)) => Ok(Ok(actor.clone())),
+        (Outcome::Applied, None) => Err(ServiceError::Internal(
+            "the reauthorize applied without its actor".into(),
+        )),
+        (outcome, _) => Ok(Err(outcome)),
+    }
+}
+
+/// What a reauthorize's plan decided.
+struct Plan {
+    outcome: Outcome,
+    /// The actor it writes.
+    actor: Option<Actor>,
+    /// Whether that actor was reduced without re-enrichment.
+    without_enrichment: bool,
+    actors: Option<ActorChange>,
+    /// The revocation of the actor's visas it no longer allows, if judged.
+    visas: Option<VisaRevocation>,
+    /// Every store key it changes.
+    ops: Vec<DbOp>,
+}
+
+impl Plan {
+    /// A plan that changes nothing, ending as `outcome`.
+    fn none(outcome: Outcome) -> Self {
+        Plan {
+            outcome,
+            actor: None,
+            without_enrichment: false,
+            actors: None,
+            visas: None,
+            ops: Vec::new(),
+        }
+    }
+}
+
+/// Carry out the reauthorize `op` asks for (`request`) on the applier: plan,
+/// commit, apply, under the interim locks in the order the disconnect takes
+/// them (`journal::disconnect::run`): the topology operation lock, the node
+/// commit lock, then the actor and visa stores' writes. An actor whose
+/// bootstrap credential is on the denylist is refused, read under those locks
+/// before the plan, as a join and a connect read it. The mark covers the
+/// actor's address: it can revoke only that actor's visas.
+///
+/// ## Errors
+/// A store error the commit cannot wait out ([super::Journal::commit]).
+pub(super) async fn run(
+    asm: &Arc<Assembly>,
+    op: &Operation,
+    request: &Reauthorize,
+) -> Result<Committed, StoreError> {
+    let addr = request.addr();
+    let _topo = asm.topo_mgr.ops().await;
+    let _node_commit = asm.policy_mgr.lock_node_commit().await;
+    let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.renewed).await;
+    let in_progress = asm.journal.mark.begin(Scope::Actors([addr].into()));
+    let actor_writes = asm.actor_mgr.hold_actor_writes().await;
+    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
+
+    let mut plan = if denylisted {
+        Plan::none(Outcome::Rejected("not authorized".into()))
+    } else {
+        plan(asm, request, &actor_writes, &visa_writes)
+    };
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &addr,
+        crate::visareq_worker::race_gate::Point::AfterPlan,
+    )
+    .await;
+
+    let about = About {
+        kind: "reauthorize",
+        actors: vec![addr],
+        epoch: None,
+        cause: None,
+        invalidated: plan.visas.as_ref().map(|visas| (vec![addr], visas.count())),
+    };
+    let ops = std::mem::take(&mut plan.ops);
+    let committed = match asm
+        .journal
+        .commit(op, plan.outcome.clone(), about, ops)
+        .await
+    {
+        Ok(committed) => committed,
+        Err(e) => {
+            // As for a disconnect: the store may hold part of the commit, so
+            // the mark stays up for the actor and the visas it revokes are
+            // withheld until the visa service restarts.
+            std::mem::forget(in_progress);
+            for visa_id in plan.visas.iter().flat_map(|visas| visas.visa_ids()) {
+                asm.visa_mgr.quarantine(visa_id);
+            }
+            return Err(e);
+        }
+    };
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &addr,
+        crate::visareq_worker::race_gate::Point::AfterCommit,
+    )
+    .await;
+
+    if plan.outcome == Outcome::Applied {
+        let revoked = plan.visas.as_ref().map_or(0, |visas| visas.count());
+        let actor = apply(asm, addr, plan, &actor_writes, &visa_writes);
+        info!(target: JOURNAL, "reauthorized {:?} at {addr}, {revoked} visas revoked (journal position {})", actor.get_cn(), committed.position);
+        let _ = request.written.set(actor);
+    } else {
+        debug!(target: JOURNAL, "reauthorize of {addr} at position {}: {:?}", committed.position, committed.outcome);
+    }
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &addr,
+        crate::visareq_worker::race_gate::Point::AfterApply,
+    )
+    .await;
+    Ok(committed)
+}
+
+/// Decide the reauthorize from memory, with no I/O: whether it still applies
+/// and, if so, the actor it writes and every store key it changes. The caller
+/// holds the locks and the held writes [run] takes.
+fn plan(
+    asm: &Assembly,
+    request: &Reauthorize,
+    actor_writes: &HeldActorWrites,
+    visa_writes: &HeldVisaWrites<'_>,
+) -> Plan {
+    let addr = request.addr();
+    // The stored actor must still be in the session the renewal was prepared
+    // in: otherwise the node re-authenticated, or the actor left, and the
+    // write would put an old session or a removed actor back.
+    let Ok(stored) = asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) else {
+        return Plan::none(Outcome::Superseded(SESSION_ENDED.into()));
+    };
+    if actor_session(&stored) != actor_session(&request.loaded) {
+        return Plan::none(Outcome::Superseded(SESSION_ENDED.into()));
+    }
+    // A renewal prepares without the locks (zl-zipline#247): another write of
+    // the actor, or a policy install, may have landed since. A login or
+    // renewal is then retried under the new state; a logout reduces the
+    // actor now stored under the current policy.
+    let policy = asm.policy_mgr.get_current_snapshot();
+    let moved = stored != request.loaded
+        || request
+            .prepared_vinst
+            .is_some_and(|vinst| vinst != policy.vinst());
+    let (mut actor, without_enrichment) = match (moved, request.logout) {
+        (false, _) => (request.renewed.clone(), request.without_enrichment),
+        (true, false) => return Plan::none(Outcome::Superseded(STATE_MOVED.into())),
+        (true, true) => {
+            info!(target: JOURNAL, "logout of {addr}: policy or actor changed; writing it without re-enrichment");
+            (
+                logout_without_reauthorization(&stored, policy.policy()),
+                true,
+            )
+        }
+    };
+    // A fresh identity token, minted for the actor that is written (#63
+    // review, PR #19 review): the old one is capped by the authorities the
+    // renewal replaced.
+    if let Err(e) = request
+        .issuer
+        .stamp(&mut actor, stored.get_cn().unwrap_or_default())
+    {
+        return Plan::none(Outcome::Rejected(format!("{e}")));
+    }
+    let actors = match actor_writes.plan_update(&actor, &asm.policy_service_names()) {
+        Ok(actors) => actors,
+        Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
+    };
+    let mut ops = match actor_writes.ops(&actors) {
+        Ok(ops) => ops,
+        Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
+    };
+    // Visas follow a namespace change (g27 q4): a logout revokes those that
+    // needed user attributes, and a login can invalidate some through a
+    // `never allow` on a user attribute. So does a renewal that lost an
+    // attribute value (zl-zipline#265).
+    let visas = if request.namespace_changed || attributes_dropped(&stored, &actor) {
+        let revoked = no_longer_allowed(asm, visa_writes, &actor);
+        match visa_writes.plan_revocation_of(&revoked) {
+            Ok(visas) => Some(visas),
+            Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
+        }
+    } else {
+        None
+    };
+    ops.extend(visas.iter().flat_map(|visas| visa_writes.ops(visas)));
+    Plan {
+        outcome: Outcome::Applied,
+        actor: Some(actor),
+        without_enrichment,
+        actors: Some(actors),
+        visas,
+        ops,
+    }
+}
+
+/// The live visas of `actor` (as its source or destination) that the current
+/// policy no longer allows with `actor` as it is about to be written, and
+/// every other actor as memory holds it. A visa that cannot be judged is
+/// revoked: unknown means no. A visa whose other actor is not stored (an
+/// anonymous AAA actor) is kept, as the sweep keeps it.
+fn no_longer_allowed(asm: &Assembly, visa_writes: &HeldVisaWrites<'_>, actor: &Actor) -> Vec<u64> {
+    let addr = *actor
+        .get_zpr_addr()
+        .expect("a written actor has an address");
+    let policy = asm.policy_mgr.get_current_snapshot();
+    let reader = asm.actor_mgr.actor_reader();
+    let actor_at = |at: &IpAddr| -> Result<Option<Actor>, ServiceError> {
+        if *at == addr {
+            return Ok(Some(actor.clone()));
+        }
+        match reader.get_actor_by_zpr_addr(at) {
+            Ok(actor) => Ok(Some(actor)),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    visa_writes
+        .live_visas_of(&addr)
+        .into_iter()
+        .filter(
+            |(id, metadata)| match visa_verdict(asm, metadata, &policy, actor_at) {
+                Ok(VisaRecheck::AllowSameRoute | VisaRecheck::SkipUnresolvedActor) => false,
+                Ok(VisaRecheck::Revoke) => true,
+                Err(e) => {
+                    warn!(target: JOURNAL, "visa {id} of {addr} cannot be judged ({e}); revoking it");
+                    true
+                }
+            },
+        )
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Bring memory in line with a reauthorize whose commit has landed, and
+/// return the written actor. Synchronous: nothing can come between the store
+/// and memory.
+fn apply(
+    asm: &Assembly,
+    addr: IpAddr,
+    plan: Plan,
+    actor_writes: &HeldActorWrites,
+    visa_writes: &HeldVisaWrites<'_>,
+) -> Actor {
+    if let Some(actors) = plan.actors {
+        for _ in 0..actors.rejected_claims() {
+            asm.counters.incr(CounterType::HostnameClaimRejected);
+        }
+        actor_writes.apply(actors);
+    }
+    if let Some(visas) = plan.visas {
+        visa_writes.apply(visas);
+    }
+    // A logout written without re-enrichment dropped trusted-service
+    // attributes it could not fetch again, possibly ones a deny rule depends
+    // on: the next refresh fetches every source, and while one is still down
+    // a visa request is indeterminate and denied, rather than going ahead as
+    // if the dropped attributes were known to be absent (#63 review).
+    if plan.without_enrichment {
+        asm.ts_mgr.invalidate_actor_revisions(&addr);
+    }
+    plan.actor.expect("an applied reauthorize has its actor")
+}
+
+#[cfg(test)]
+mod tests {
+    //! The reauthorize on the applier, for a Zode's own logout and a no-op
+    //! renewal: whole or absent across a crash at each step, a lost reply, a
+    //! cancelled caller, one landing for a retried identity, the mark over
+    //! the actor while it is planned, and the plan's checks of the state the
+    //! renewal was prepared against.
+    use super::*;
+    use crate::assembly::tests::{new_assembly_on_db, new_assembly_with_event_rx_and_db};
+    use crate::connection_control::tests::{
+        create_zode_files_visa, create_zode_files_visa_read_at, has_user_attrs, zode_fixture_on,
+        zode_login, zode_logout,
+    };
+    use crate::db::{FakeDb, FaultMode};
+    use crate::visareq_worker::race_gate;
+    use openssl::pkey::{PKey, Private};
+    use std::time::Duration;
+
+    /// A Zode logged in on a fake store, with a visa to `files` that its login
+    /// allows: the visa service, its store, the Zode's connection control,
+    /// address, key and CN, and the visa's id.
+    struct LoggedIn {
+        asm: Arc<Assembly>,
+        db: Arc<FakeDb>,
+        cc: Arc<ConnectionControl>,
+        addr: IpAddr,
+        privkey: PKey<Private>,
+        cn: String,
+        visa: u64,
+    }
+
+    impl LoggedIn {
+        /// Log in the Zode `cn` and have it granted its `files` visa.
+        async fn new(cn: &str) -> Self {
+            let (asm, event_rx, db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+            zode_login(&asm, &cc, addr, &privkey, cn).await;
+            let visa = create_zode_files_visa(&asm, addr).await;
+            LoggedIn {
+                asm,
+                db,
+                cc: Arc::new(cc),
+                addr,
+                privkey,
+                cn: cn.to_string(),
+                visa,
+            }
+        }
+
+        /// Log the Zode out in a task of its own.
+        fn spawn_logout(&self) -> tokio::task::JoinHandle<Actor> {
+            let (asm, cc, privkey, cn) = (
+                self.asm.clone(),
+                self.cc.clone(),
+                self.privkey.clone(),
+                self.cn.clone(),
+            );
+            let addr = self.addr;
+            tokio::spawn(async move { zode_logout(&asm, &cc, addr, &privkey, &cn).await })
+        }
+
+        /// Park the logout at `point` and return the gate's resume handle.
+        async fn park_logout_at(
+            &self,
+            point: race_gate::Point,
+        ) -> (tokio::task::JoinHandle<Actor>, Arc<tokio::sync::Notify>) {
+            let (parked, resume) = race_gate::arm(self.addr, point);
+            let logout = self.spawn_logout();
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the logout must reach the gate");
+            race_gate::disarm(&self.addr);
+            (logout, resume)
+        }
+    }
+
+    /// What `asm` holds of the Zode's logout: whether its actor still has the
+    /// user's attributes, and whether the `files` visa is revoked.
+    async fn held(asm: &Assembly, addr: IpAddr, visa: u64) -> (bool, bool) {
+        let actor = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&addr)
+            .await
+            .unwrap()
+            .expect("the Zode stays connected");
+        let revoked = asm
+            .visa_mgr
+            .get_pending_revoke_visa_ids_for_node(&addr)
+            .await
+            .unwrap();
+        (has_user_attrs(&actor), revoked == vec![visa])
+    }
+
+    /// A logout "crashed" at each step and restarted on the same store is
+    /// there whole (logged out, its visa revoked) or not at all.
+    #[tokio::test]
+    async fn test_a_crash_leaves_the_logout_whole_or_absent() {
+        for (cn, point, expected) in [
+            ("zode-357r1.zpr", race_gate::Point::AfterPlan, (true, false)),
+            (
+                "zode-357r2.zpr",
+                race_gate::Point::AfterCommit,
+                (false, true),
+            ),
+            (
+                "zode-357r3.zpr",
+                race_gate::Point::AfterApply,
+                (false, true),
+            ),
+        ] {
+            let z = LoggedIn::new(cn).await;
+            let (_parked_logout, _resume) = z.park_logout_at(point).await;
+            let (restarted, _rx) = new_assembly_on_db(z.db.clone()).await;
+            assert_eq!(
+                held(&restarted, z.addr, z.visa).await,
+                expected,
+                "{point:?}"
+            );
+        }
+    }
+
+    /// A logout whose commit reply is lost lands once: logged out with its
+    /// visa revoked, in memory and after a restart.
+    #[tokio::test]
+    async fn test_a_logout_with_a_lost_reply_lands_once() {
+        let z = LoggedIn::new("zode-357r4.zpr").await;
+        let position = z.asm.journal.position();
+        z.db.set_key_fault("journal:", FaultMode::ApplyThenErrorOnce);
+        z.spawn_logout().await.unwrap();
+        assert_eq!(z.asm.journal.position(), position + 1, "one commit");
+        assert_eq!(held(&z.asm, z.addr, z.visa).await, (false, true));
+        let (restarted, _rx) = new_assembly_on_db(z.db.clone()).await;
+        assert_eq!(held(&restarted, z.addr, z.visa).await, (false, true));
+    }
+
+    /// A logout whose caller goes away once it is queued is carried out
+    /// whole: the applier does not depend on the caller.
+    #[tokio::test]
+    async fn test_a_cancelled_logout_is_carried_out() {
+        let z = LoggedIn::new("zode-357r5.zpr").await;
+        let (logout, resume) = z.park_logout_at(race_gate::Point::AfterPlan).await;
+        logout.abort();
+        let _ = logout.await;
+        resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while held(&z.asm, z.addr, z.visa).await != (false, true) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cancelled logout lands");
+    }
+
+    /// A visa of the Zode decided before its logout's plan read the visa set,
+    /// and stored once the logout has applied, is refused: the mark is up
+    /// over the Zode's address from before that read until the apply. (It
+    /// cannot be stored in between: the applier holds the visa writes.)
+    #[tokio::test]
+    async fn test_a_visa_decided_across_the_logout_is_refused() {
+        let z = LoggedIn::new("zode-357r6.zpr").await;
+        // Held as a visa request holds it: the mark remembers what ends meanwhile.
+        let reading = z.asm.journal.mark.read();
+        let start = reading.start();
+        let (logout, resume) = z.park_logout_at(race_gate::Point::AfterPlan).await;
+        let store = tokio::spawn({
+            let asm = z.asm.clone();
+            let addr = z.addr;
+            async move { create_zode_files_visa_read_at(&asm, addr, start).await }
+        });
+        resume.notify_one();
+        logout.await.unwrap();
+        assert!(
+            store.await.unwrap().is_err(),
+            "the visa escaped the logout's revocation"
+        );
+        drop(reading);
+    }
+
+    /// A no-op renewal of the Zode's stored actor, prepared from it now.
+    fn renewal_of(asm: &Assembly, addr: IpAddr) -> Reauthorize {
+        let actor = asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&addr)
+            .unwrap();
+        Reauthorize::new(
+            actor.clone(),
+            actor,
+            None,
+            false,
+            false,
+            false,
+            asm.cc.ident.clone(),
+        )
+    }
+
+    /// A retry with the same identity gets the first outcome and writes
+    /// nothing more.
+    #[tokio::test]
+    async fn test_a_reauthorize_retried_with_the_same_identity_lands_once() {
+        let z = LoggedIn::new("zode-357r7.zpr").await;
+        let position = z.asm.journal.position();
+        let op = Operation::new(
+            OpKind::Reauthorize(renewal_of(&z.asm, z.addr)),
+            Requester::Node(z.addr),
+        );
+        let first = z.asm.journal.submit(&z.asm, op.clone()).await.unwrap();
+        let again = z.asm.journal.submit(&z.asm, op).await.unwrap();
+        assert_eq!(first.outcome, Outcome::Applied);
+        assert_eq!(again, first, "the retry gets the first outcome");
+        assert_eq!(z.asm.journal.position(), position + 1, "one commit");
+    }
+
+    /// A renewal prepared in a session that has ended since is superseded
+    /// and writes nothing.
+    #[tokio::test]
+    async fn test_a_renewal_of_an_ended_session_is_superseded() {
+        let z = LoggedIn::new("zode-357r8.zpr").await;
+        let mut request = renewal_of(&z.asm, z.addr);
+        request
+            .loaded
+            .add_attribute(
+                libeval::attribute::Attribute::builder(libeval::attribute::key::SESSION)
+                    .value("an ended session"),
+            )
+            .unwrap();
+        let before = z.db.dump(&["actor:"]);
+        let outcome = reauthorize(&z.asm, request, z.addr).await.unwrap();
+        assert_eq!(
+            outcome.unwrap_err(),
+            Outcome::Superseded(SESSION_ENDED.into())
+        );
+        assert_eq!(z.db.dump(&["actor:"]), before);
+    }
+
+    /// A login or renewal prepared from an actor that changed since, or for a
+    /// node's own actor under a policy no longer current, is superseded and
+    /// writes nothing: the node retries under the new state (zl-zipline#247).
+    #[tokio::test]
+    async fn test_a_renewal_over_moved_state_is_superseded() {
+        let z = LoggedIn::new("zode-357r9.zpr").await;
+        let mut changed = renewal_of(&z.asm, z.addr);
+        changed
+            .loaded
+            .add_attribute(
+                libeval::attribute::Attribute::builder("device.clearance").value("secret"),
+            )
+            .unwrap();
+        let mut moved = renewal_of(&z.asm, z.addr);
+        moved.prepared_vinst = Some(z.asm.policy_mgr.get_current_snapshot().vinst() + 1);
+        let before = z.db.dump(&["actor:"]);
+        for request in [changed, moved] {
+            let outcome = reauthorize(&z.asm, request, z.addr).await.unwrap();
+            assert_eq!(
+                outcome.unwrap_err(),
+                Outcome::Superseded(STATE_MOVED.into())
+            );
+        }
+        assert_eq!(z.db.dump(&["actor:"]), before);
+    }
+
+    /// A logout prepared from an actor that changed since is never refused,
+    /// which would leave the login in place: it writes the stored actor
+    /// reduced, and revokes what the login allowed.
+    #[tokio::test]
+    async fn test_a_logout_over_a_changed_actor_reduces_the_stored_one() {
+        let z = LoggedIn::new("zode-357r10.zpr").await;
+        let mut request = renewal_of(&z.asm, z.addr);
+        request
+            .loaded
+            .add_attribute(
+                libeval::attribute::Attribute::builder("device.clearance").value("secret"),
+            )
+            .unwrap();
+        request.logout = true;
+        request.namespace_changed = true;
+        reauthorize(&z.asm, request, z.addr).await.unwrap().unwrap();
+        assert_eq!(held(&z.asm, z.addr, z.visa).await, (false, true));
+    }
+}

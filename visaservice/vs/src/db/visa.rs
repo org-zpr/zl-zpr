@@ -1038,36 +1038,36 @@ impl HeldVisaWrites<'_> {
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        let mut rewrites = Vec::new();
-        let mut revoked = 0;
-        for id in ids {
-            let Some(entry) = live_entry(&store, id) else {
-                continue;
-            };
-            let mut states = entry.node_states.clone();
-            if let Some(node) = departed {
-                states.remove(&node);
-            }
-            let revoke = revoke_departed_copies || of_actors.contains(&id);
-            if revoke {
-                revoked += 1;
-                if states.is_empty() {
-                    rewrites.push((id, None));
-                    continue;
-                }
-                for state in states.values_mut() {
-                    state.state = NodeVisaState::PendingRevoke;
-                }
-            }
-            let record = build_record(&entry.visa, &entry.metadata, &states, entry.commit)?;
-            let json = serde_json::to_string(&record)?;
-            rewrites.push((id, Some((states, json, entry.visa.expires))));
-        }
-        Ok(VisaRevocation {
-            rewrites,
-            departed,
-            revoked,
+        plan_rewrites(&store, ids, departed, |id| {
+            revoke_departed_copies || of_actors.contains(&id)
         })
+    }
+
+    /// Every live visa whose source or destination is `actor`, with its
+    /// metadata, for a plan to judge ([crate::visa_mgr::visa_verdict]).
+    pub fn live_visas_of(&self, actor: &IpAddr) -> Vec<(u64, VisaMetadata)> {
+        let store = self.inner.store.read().unwrap();
+        let mut visas: Vec<(u64, VisaMetadata)> = store
+            .by_actor
+            .get(actor)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| live_entry(&store, *id).map(|entry| (*id, entry.metadata.clone())))
+            .collect();
+        visas.sort_unstable_by_key(|(id, _)| *id);
+        visas
+    }
+
+    /// Plan the revocation of exactly the live visas `ids`, as
+    /// [Self::plan_revocation] revokes each: every copy goes `PendingRevoke`,
+    /// and a visa with no copy is deleted. A visa no longer live is left out.
+    /// Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn plan_revocation_of(&self, ids: &[u64]) -> Result<VisaRevocation, StoreError> {
+        let store = self.inner.store.read().unwrap();
+        plan_rewrites(&store, ids.to_vec(), None, |_| true)
     }
 
     /// The store ops that commit `revocation`.
@@ -1108,6 +1108,48 @@ impl HeldVisaWrites<'_> {
             }
         }
     }
+}
+
+/// The revocation of the live visas `ids` (sorted, without duplicates) in
+/// `store`, shared by every plan of [HeldVisaWrites]: `departed`'s copy is
+/// dropped from each, and each one `revoke` picks is revoked (every copy left
+/// goes `PendingRevoke`; a visa with no copy left is deleted). A visa no longer
+/// live is left out.
+fn plan_rewrites(
+    store: &VisaStoreInner,
+    ids: Vec<u64>,
+    departed: Option<IpAddr>,
+    revoke: impl Fn(u64) -> bool,
+) -> Result<VisaRevocation, StoreError> {
+    let mut rewrites = Vec::new();
+    let mut revoked = 0;
+    for id in ids {
+        let Some(entry) = live_entry(store, id) else {
+            continue;
+        };
+        let mut states = entry.node_states.clone();
+        if let Some(node) = departed {
+            states.remove(&node);
+        }
+        if revoke(id) {
+            revoked += 1;
+            if states.is_empty() {
+                rewrites.push((id, None));
+                continue;
+            }
+            for state in states.values_mut() {
+                state.state = NodeVisaState::PendingRevoke;
+            }
+        }
+        let record = build_record(&entry.visa, &entry.metadata, &states, entry.commit)?;
+        let json = serde_json::to_string(&record)?;
+        rewrites.push((id, Some((states, json, entry.visa.expires))));
+    }
+    Ok(VisaRevocation {
+        rewrites,
+        departed,
+        revoked,
+    })
 }
 
 /// Build the in-memory image by scanning `visa:[0-9]*`, decoding each value as

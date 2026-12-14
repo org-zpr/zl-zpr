@@ -74,8 +74,9 @@ pub(crate) async fn docking_node_for_addr(asm: &Assembly, zpr_addr: &IpAddr) -> 
 
 /// Shared policy-evaluation core: resolve both docking nodes, require a route,
 /// then run the actors and packet through the policy (handling `NeedsRoute` route
-/// evaluation). An undocked endpoint or no best route falls out as `Deny`.
-pub(crate) async fn evaluate_against_policy(
+/// evaluation). An undocked endpoint or no best route falls out as `Deny`. Reads
+/// memory only, with no await, so a journal plan can call it.
+pub(crate) fn evaluate_against_policy(
     asm: &Assembly,
     src: &Actor,
     dst: &Actor,

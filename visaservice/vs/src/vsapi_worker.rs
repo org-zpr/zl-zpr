@@ -22,7 +22,6 @@ use zpr::write_to::WriteTo;
 
 use crate::assembly::Assembly;
 use crate::config;
-use crate::connection_control::{Expect, recheck_before_commit};
 use crate::counters::CounterType;
 use crate::error::ServiceError;
 use crate::event_mgr::VsEvent;
@@ -369,7 +368,7 @@ async fn mint_login_nonce_for_handle(
     session: &str,
 ) -> Result<(String, SystemTime), MintError> {
     let _guard = asm.policy_mgr.lock_node_commit().await;
-    if recheck_before_commit(asm, &node_addr, Expect::Session(session), None)
+    if crate::core_visas::require_current_session(asm, &node_addr, Some(session))
         .await
         .is_err()
     {

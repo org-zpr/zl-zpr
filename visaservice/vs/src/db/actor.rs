@@ -784,6 +784,23 @@ impl HeldActorWrites {
         .map(ActorChange)
     }
 
+    /// Plan writing `actor` over the record stored at its address (a
+    /// `reauthorize`). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// The actor has no address, no actor is stored there, or it would change
+    /// role.
+    pub fn plan_update(
+        &self,
+        actor: &Actor,
+        policy_service_names: &HashSet<String>,
+    ) -> Result<ActorChange, StoreError> {
+        plan_change(&self.inner, |planner| {
+            planner.update_actor(actor, policy_service_names)
+        })
+        .map(ActorChange)
+    }
+
     /// Plan adding `actor` (an adapter's connect): it takes its address only
     /// if no other record holds it, or replaces the one there if `replace`
     /// (the visa service's own adapter). Pure: reads the image only.

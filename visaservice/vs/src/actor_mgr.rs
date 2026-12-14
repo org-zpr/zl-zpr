@@ -259,22 +259,8 @@ impl ActorMgr {
         actor: &Actor,
         policy_service_names: &HashSet<String>,
     ) -> Result<(), ServiceError> {
-        self.update_actor_then(actor, policy_service_names, |_| {})
-            .await
-    }
-
-    /// As [Self::update_actor], with the post-commit step `after`, which runs
-    /// in the detached write task whatever the outcome, so a cancelled caller
-    /// cannot skip it (zl-zipline#327). It must be synchronous and in-memory
-    /// only; see [db::ActorRepo::update_actor_then].
-    pub async fn update_actor_then(
-        &self,
-        actor: &Actor,
-        policy_service_names: &HashSet<String>,
-        after: impl FnOnce(bool) + Send + 'static,
-    ) -> Result<(), ServiceError> {
         self.actor_db
-            .update_actor_then(actor, policy_service_names, &self.counters, after)
+            .update_actor_then(actor, policy_service_names, &self.counters, |_| {})
             .await?;
         Ok(())
     }

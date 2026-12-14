@@ -27,7 +27,7 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect], [join], [open], [connect]).
+//! it ([disconnect], [join], [open], [connect], [reauthorize]).
 //!
 //! # The interim rule
 //!
@@ -50,6 +50,7 @@ pub(crate) mod disconnect;
 pub(crate) mod join;
 pub mod mark;
 pub(crate) mod open;
+pub(crate) mod reauthorize;
 pub(crate) mod register_vss;
 
 use std::collections::{HashMap, VecDeque};
@@ -74,6 +75,7 @@ pub use connect::{Connect, connect};
 pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
 pub use join::{Join, join};
 pub use open::{Open, open};
+pub use reauthorize::{Reauthorize, reauthorize};
 pub use register_vss::{RegisterVss, register_vss};
 
 /// How many operations may wait in the queue. A caller that finds it full
@@ -142,6 +144,9 @@ pub enum OpKind {
     /// An actor connecting through a node: its `authorizeConnect`
     /// ([connect]).
     Connect(Connect),
+    /// A node's `reauthorize` of an actor: a login, a renewal or a logout
+    /// ([reauthorize]).
+    Reauthorize(Reauthorize),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -811,6 +816,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Bootstrap(request) => bootstrap::run(asm, op, request).await,
         OpKind::RegisterVss(request) => register_vss::run(asm, op, request).await,
         OpKind::Connect(request) => connect::run(asm, op, request).await,
+        OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
     }
 }
 
