@@ -205,8 +205,11 @@ pub(super) async fn run(
     // re-checks the visas that needed them (zl-zipline#265, #289). Recorded
     // inside the topology guard and the node commit lock, as every actor
     // write's obligation is.
+    // Only for a join the current policy still admits: a refused one
+    // changes nothing, so it must not start a reconciler pass either.
+    let admitted = crate::vsapi_worker::approved_under_current_policy(asm, &request.approved.actor);
     let obligation = match preset {
-        Some(addr) if drops_attributes(asm, request, addr) => Some(
+        Some(addr) if admitted && drops_attributes(asm, request, addr) => Some(
             asm.revocations
                 .begin(Obligation::attributes(vec![addr]))
                 .await,
@@ -305,10 +308,22 @@ pub(super) async fn run(
 /// ## Errors
 /// A store error waiting cannot clear ([super::recoverable]).
 async fn read(asm: &Arc<Assembly>, request: &Join) -> Result<Reads, StoreError> {
+    // From memory and from the store: a docking whose write the store holds
+    // but memory does not is torn down too, and so is one whose node actor
+    // is gone while its node record stayed.
     let docked = match request.preset() {
-        Some(addr) if !request.reconnect => super::disconnect::docked_adapters(asm, &addr)
-            .await?
-            .unwrap_or_default(),
+        Some(addr) if !request.reconnect => {
+            let mut docked = asm.actor_mgr.adapters_docked_at(&addr);
+            docked.extend(
+                super::until_answered("the adapters docked at the node", || {
+                    asm.actor_mgr.get_adapters_connected_to_node(&addr)
+                })
+                .await?,
+            );
+            docked.sort_unstable();
+            docked.dedup();
+            docked
+        }
         _ => Vec::new(),
     };
     // Only the peers policy declares for the address the node carries can
@@ -918,6 +933,40 @@ pub(crate) mod tests {
         );
         resume.notify_one();
         assert!(rejoin.await.unwrap().unwrap().is_ok());
+    }
+
+    /// Codex review: a fresh rejoin of a node whose actor is gone but whose
+    /// node record and docking set stayed tears the docked adapters down.
+    #[tokio::test]
+    async fn test_a_reset_reads_the_docking_set_without_the_node_actor() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052::357b".parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::357b".parse().unwrap();
+        let actor = make_node_actor_defexp("fd5a:5052::357b", "node-357b", "[fd5a:5052::1]:1");
+        asm.actor_mgr
+            .add_node(&actor, false, &Default::default())
+            .await
+            .unwrap();
+        asm.actor_mgr
+            .add_adapter_via_node(
+                &crate::test_helpers::make_adapter_actor_defexp("fd5a:5052:4000::357b", "a"),
+                &node,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        asm.actor_mgr.remove_actor_by_zpr_addr(&node).await.unwrap();
+        asm.actor_mgr.forget_docking(&adapter);
+
+        join_actor(&asm, &actor, false).await.unwrap().unwrap();
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_none(),
+            "the docked adapter goes with the node's previous session"
+        );
     }
 
     /// The join takes no core-visa issuance lock (`core_visas::ISSUE_LOCK`), so

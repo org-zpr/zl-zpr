@@ -5766,11 +5766,10 @@ mod tests {
 
         /// Local review (Codex P1), restated for the join on the applier
         /// (zl-zipline#357): a reconnect that would drop the login but is
-        /// refused commits nothing, so the stored actor keeps its login. Its
-        /// obligation is recorded before the plan and stays: the sweep judges
-        /// the stored actor, and a pass with nothing to revoke is harmless.
+        /// refused commits nothing, so the stored actor keeps its login, and
+        /// records no obligation: a refused join starts no reconciler pass.
         #[tokio::test]
-        async fn test_refused_reconnect_still_reports_the_drop() {
+        async fn test_refused_reconnect_keeps_the_login() {
             use crate::connection_control::tests::{
                 create_zode_files_visa, has_user_attrs, zode_fixture, zode_login,
             };
@@ -5793,10 +5792,9 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(has_user_attrs(&stored), "nothing was committed");
-            assert_eq!(
-                attribute_obligation_actors(&asm).await,
-                vec![addr],
-                "the refused join still leaves its obligation"
+            assert!(
+                attribute_obligation_actors(&asm).await.is_empty(),
+                "a refused join records no obligation"
             );
 
             crate::event_mgr::reconcile_obligations(&asm).await;
