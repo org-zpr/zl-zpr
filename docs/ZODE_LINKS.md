@@ -1704,9 +1704,9 @@ merge set C, which merges together with this document.
 | J5 (connect only after a hand-off), J10 (`rejoin`), the `registerVss` retries, R16 | `core/adapter/ph/src/vs_worker.rs` |
 | J11 supersede in the visa table (`insert_superseding`, `commit_supersede`, `has_same_session_keys`) | `core/adapter/ph/src/visa_table.rs` |
 | J11 rebind at the ingress (`rebind_stream`, counted `RebindFailed`), started by `visa_mgmt.rs::insert_visa`; the in-place PFT swap | `core/adapter/ph/src/mgmt/node.rs`, `forwarding_tables.rs` |
-| `requestBootstrapVisas`: the handler, the rule (`request_bootstrap_visas`), the rejoin teardown (`end_previous_join`), the sweep recheck (`bootstrap_visa_authorized`) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/visa_bootstrap.rs` |
-| The bootstrap mint (`mint_bootstrap_visa`), ingress-last delivery (`deliverable_visas_for_node`), the by-ID fetch (`visas_for_node_by_ids`), no keys on node-to-VS flows (`session_key_for`, `is_node_vs_flow`), a rejoin's re-push (`forget_installs_on_node`) | `visaservice/vs/src/visa_mgr.rs` |
-| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); the issuance lock and its lock order (`lock_issuance`); a join's core-visa revocation (`revoke_previous_join`) | `visaservice/vs/src/core_visas.rs` |
+| `requestBootstrapVisas`: the handler, the rule (`request_bootstrap_visas`), the rejoin teardown (`journal::bootstrap`), the sweep recheck (`bootstrap_visa_authorized`) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/visa_bootstrap.rs` |
+| The bootstrap mint (`VisaMgr::bootstrap_visa`, stored in the bootstrap operation's commit), ingress-last delivery (`deliverable_visas_for_node`), the by-ID fetch (`visas_for_node_by_ids`), no keys on node-to-VS flows (`session_key_for`, `is_node_vs_flow`), a rejoin's re-push (`forget_installs_on_node`) | `visaservice/vs/src/visa_mgr.rs` |
+| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); the issuance lock and its lock order (`lock_issuance`) | `visaservice/vs/src/core_visas.rs`; a join's core-visa revocation is in the bootstrap operation's plan (`HeldVisaWrites::plan_rejoin`, `vs/src/db/visa.rs`) |
 | The policy pass's pushes (`push_policy_to_nodes`) and the cut-off rule (`nodes_cut_off`); stopping a VSS worker without waiting (`ConnectionControl::stop_vss_worker`) | `visaservice/vs/src/event_mgr.rs`, `vs/src/connection_control.rs` |
 | Topology without visas (`topology_links`) | `visaservice/vs/src/vss_worker.rs` |
 
@@ -2009,7 +2009,7 @@ Zode enforces visa expiry when it matches a flow, with no sweep" above.
 bootstrap hand-off). `VisaTable::handle_expirations` had no
 production caller, and `match_traffic` did not check expiry. The visa
 service forgets a visa when it expires, so the revocations a rejoin or a
-link loss triggers (`end_previous_join`, `revoke_visas_over_link`) never
+link loss triggers (`journal::bootstrap`, `revoke_visas_over_link`) never
 include an expired one. A Zode kept matching every new flow to its expired
 copy. Once a next hop had lost its own copy (its link dropped, or it
 restarted), every bind was refused ("visa N not found", a refused `Stream
@@ -2170,7 +2170,7 @@ The check records the actor's `zpr.session` and a token
 
 1. Its token is still pending (`departure_pending`).
 2. Its session is unchanged (the disconnect names it). A
-   rejoin always stamps a new session, through `end_previous_join` on the
+   rejoin always stamps a new session, through the bootstrap operation (`journal::bootstrap`) on the
    relay's `requestBootstrapVisas` or any node `authenticate`, so a Zode that
    came back within the grace is kept, even before its new link is routable.
    A Zode that already disconnected fails this check too, and is left alone.

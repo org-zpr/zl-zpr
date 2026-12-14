@@ -1174,7 +1174,7 @@ distributes next hops **per visa** instead. Nodes hold no routing table at all.
 | DNS resolution of substrate hostnames | `vs/src/policy_mgr.rs` (`PolicyResolver`) |
 | Docking-node resolution, route selection, `NoRoute` | `vs/src/visa_policy.rs` |
 | Path orientation, per-node visa actualization, re-check | `vs/src/visa_mgr.rs` |
-| Bootstrap visas for a joining peer (`requestBootstrapVisas`) | `vs/src/visa_bootstrap.rs`, `vs/src/visa_mgr.rs` (`mint_bootstrap_visa`) |
+| Bootstrap visas for a joining peer (`requestBootstrapVisas`) | `vs/src/visa_bootstrap.rs`, `vs/src/journal/bootstrap.rs`, `vs/src/visa_mgr.rs` (`bootstrap_visa`) |
 | Policy-pass pushes; nodes cut off by a removed link | `vs/src/event_mgr.rs` (`push_policy_to_nodes`, `nodes_cut_off`) |
 | Node: the relay's request and the joiner's hand-off (ZDP 146) | `core/adapter/ph/src/bootstrap_handoff.rs` |
 | Link install on node connect | `vs/src/vsapi_worker.rs` |

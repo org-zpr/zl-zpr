@@ -198,72 +198,27 @@ and queues new operations; it does not continue the old one.
 
 Some control operations must return visas in their reply: a node's
 authentication returns its VS-API visas, a VSS registration returns the VSS
-visa, and a bootstrap request returns bootstrap visas. These visas are not
-decided by policy; they follow from control state (the node's session, the
-relay's peering).
+visa, and a bootstrap request returns bootstrap visas. They are of two kinds.
 
-They are minted in the operation's plan and their visa records are written in
-its commit, so they are exactly as consistent with control state as the rest
-of the operation. In particular, a bootstrap visa can no longer be minted
-from a peering that a concurrent policy install is replacing: today the
-topology operation lock prevents that, and with one applier there is no
-concurrent install. The outcome record names the visas by ID, so a retry with
-the same identity returns the same visas.
+- **The bootstrap pair is control state.** It follows from the relay's
+  peering, not from policy evaluation, so it is minted in the bootstrap
+  operation's plan, with visa IDs reserved before the plan, and its records
+  are written in the operation's commit. It is exactly as consistent with
+  control state as the rest of the operation: it cannot be minted from a
+  peering that a concurrent policy install is replacing, because with one
+  applier there is no concurrent install.
+- **The VS-API pair and the VSS visa are policy visas.** They go through
+  policy evaluation and the route, and on a first join the route often does
+  not exist yet, which a plan cannot wait for. So they are issued on the visa
+  path after the operation applies, as before, each checked against the
+  session it is issued for (its epoch), and delivered as before. The
+  in-progress mark covers them like any policy visa: one that an operation
+  on its node overlapped is refused, and its retry then fails the session
+  check because the epoch has moved. Nodes see no difference.
 
-### Restart
-
-On restart the service loads its state from the store and rebuilds memory,
-as it does today. There is nothing half run to resume: every operation either
-committed whole or did not happen. An operation queued but not committed when
-the service stopped is lost; its caller never got a reply and retries with
-the same identity. Nodes resend until they get an acknowledgement (see
-"Messages from nodes"), and the housekeeper rediscovers its work from state.
-
-### What the journal holds and what it does not
-
-The journal holds the log position and the outcome record of each committed
-operation, so that retries are recognised, and a **summary of each recent
-operation** by position, so that operators can see what the control path has
-done (see "Observing the journal"). It is not the state itself, and it is not
-the history the state is derived from: the store remains the record of what
-is true. Outcome records are kept only as long as a caller might retry, and
-summaries only up to a fixed count.
-
-### Observing the journal
-
-The admin API lists the most recent committed operations:
-
-```
-GET /admin/journal?limit=N[&before=P]
-X-API-Key: <key with read permission>
-```
-
-It returns up to `N` operations, newest first, ending before position `P` if
-given, so an operator can page back through what is kept. `N` has a default
-and a maximum. Each entry is the operation's summary, written in its own
-commit:
-
-- its log position and commit time;
-- its kind (a join, a link-state report, a policy install, a refresh result,
-  ...) and its identity;
-- who asked for it: the node, the administrative key's owner, or the
-  housekeeper;
-- what it is about: the actors, nodes and links it names, and the epoch it
-  answered;
-- its outcome: applied, rejected (with the reason) or superseded;
-- what it invalidated: the scope of the visas it revoked, and how many.
-
-The response also gives the current log position and the number of
-operations waiting in the queue, so an applier that is held up (for example
-by an unreachable store) shows as a queue that grows while the position
-stays put.
-
-**A summary never holds secrets or attribute values.** No tokens, keys, visa
-key material, challenge responses or attribute values: an attribute change
-is summarised by the attribute keys and source, not what they hold. The
-summary is built from a fixed list of fields per kind, never by serialising
-the operation, so a field added to an operation later does not leak into the
-journal by default.
+A caller hands a visa over only if it is still grantable when the reply is
+built: a later operation (a newer bootstrap request, a disconnect) may have
+withdrawn it after the operation applied.
 
 ## Epochs are log positions
 
@@ -388,17 +343,18 @@ must not outlive the change. The rule:
   pass a check of the log position alone.
 - A visa request reads the mark before it reads any state, and after it
   stores its visa checks that no invalidating operation was in progress or
-  applied in the meantime. Otherwise it decides again. The argument that a
+  applied in the meantime. Otherwise the visa is revoked and the request
+  refused, and the node requests again (#248). The argument that a
   visa is either seen by the plan or sees the mark is the one #248 already
   relies on (see "A grant is atomic against revocation (#248)" in
   `docs/VISA_SERVICE.md`).
 - **The check is scoped.** An operation declares what it can invalidate: the
   visas of named actors (a refresh result, a removal, a change-notice
   deadline), the visas over named links (a link down), or every visa (a
-  policy install). A visa request decides again only if an operation that
+  policy install). A visa request is refused only if an operation that
   overlapped it covers the visa's actors or route. Refresh results are the
-  most frequent control operation, so a global check would make each one
-  send every visa request in flight back to decide again.
+  most frequent control operation, so a global check would refuse every
+  visa request in flight on each one.
 
 Today's revocation ledger, its obligations and its reconciler exist to
 connect a state write to its later revocation sweep. With the revocation in
@@ -547,8 +503,8 @@ to the control path keeps them passing:
   check that the outcome is the same;
 - **a visa between plan and commit.** Store a visa after an invalidating
   operation's plan and before its commit, for each scope (actor, link,
-  every visa), and check that the visa request decides again or the visa is
-  revoked; and that a non-overlapping operation sends no request back;
+  every visa), and check that the visa request is refused or the visa is
+  revoked; and that a non-overlapping operation refuses no request;
 - **stale messages.** Each message from a node that names an old epoch
   completes as superseded and changes nothing;
 - **change notices.** A refresh that lands before the deadline revokes only
@@ -637,7 +593,9 @@ to the control path keeps them passing:
 - **Store layout and limits (J1, builder's choices).** The log position is
   the string `journal:position`. An outcome record is
   `journal:outcome:<identity>`, JSON `{position, outcome}`, kept 600 seconds
-  (`EXPIRE`): longer than any caller waits to retry. Summaries are the hash
+  (an absolute expiry, sent as `PEXPIRE` of the time left, worked out again
+  at each send, so a commit sent again does not extend it): longer than any
+  caller waits to retry. Summaries are the hash
   `journal:summaries`, field = position, value = the `GET /admin/journal`
   entry; the last 1000 are kept, and the commit that adds one deletes the one
   1000 positions back. The visa service mirrors them in memory, loaded at
@@ -682,13 +640,15 @@ to the control path keeps them passing:
   restarts and reloads from the store. Why that is a broken store and not a
   case to carry on through is the next entry.
 - **A commit lands whole or the applier stops (J1, PR review).** A commit
-  uses only DEL, SET, EXPIRE, SADD, SREM, HSET, HSETNX and HDEL (HSET with
+  uses only DEL, SET, PEXPIRE, SADD, SREM, HSET, HSETNX and HDEL (HSET with
   several fields included). On a sound store the only error any of them can
   raise inside EXEC is WRONGTYPE: a set or hash command on a key holding
-  another kind of value; DEL, SET and EXPIRE take a key of any kind. Arity
+  another kind of value; DEL, SET and PEXPIRE take a key of any kind. Arity
   and syntax errors are caught as the commands are queued, and a store out
   of memory, unable to persist or read-only refuses the whole EXEC before
-  running any of it; in both cases nothing applies. Every key family holds
+  running any of it, either as each command is queued or at EXEC itself,
+  which then answers EXECABORT naming the refusal; in every case nothing
+  applies, and the applier waits the refusal out like an unreachable store. Every key family holds
   one kind of value, fixed by its key function, and no two families' keys
   can be equal: each variable part is a parsed IP address, a number, a UUID
   or a cleaned name, under a prefix of the family's own. **A new key family
@@ -703,12 +663,13 @@ to the control path keeps them passing:
   rejected: other writers share some of these keys (the paths not yet on
   the applier, and the visa path for good), so a write landing in between
   would pass a whole commit for a partial one, and an expected value is not
-  defined for every command (HSETNX, an EXPIRE, a key deleted again).
+  defined for every command (HSETNX, a PEXPIRE, a key deleted again).
   Halting on every lost reply was rejected because a network blip would
   stop the control path. Scripts are not used (operator decision).
   `journal::tests::valkey_commit_errors` checks against a real ValKey that
   a wrong-kind command fails the commit with an error the applier does not
-  wait out, and that a store out of memory refuses the commit whole.
+  wait out, and that a store out of memory refuses the commit whole and is
+  waited out, the applier's fenced commit included.
 - **What a handler decided under a guard it let go, the applier decides
   again under its own (J1, PR review).** `notifyDisconnect` checked that the
   calling node owns the target, released the topology guard, then queued.
@@ -728,13 +689,98 @@ to the control path keeps them passing:
   startup error before the assembly exists stops the lock renewal and
   releases the locks the same way. A replacement instance that takes the
   lock never races this one's applier.
-- **The commit check still refuses (J1).** "Keeping the two paths
-  consistent" says an overlapped visa request decides again. J1 keeps
-  today's rule instead: the visa is revoked and the request refused, and the
-  node re-requests, as the operator decided for #248. What J1 changes is the
-  scope: only an overlapping operation that covers one of the visa's actors
-  or path nodes refuses it. Deciding again inside the service is left to the
-  checkpoint.
+- **The commit check refuses (J1; kept at J2's checkpoint).** An overlapped
+  visa request is not decided again inside the service: the visa is revoked
+  and the request refused, and the node requests again, as the operator
+  decided for #248. Only an overlapping operation that covers one of the
+  visa's actors or path nodes refuses it. Deciding again was rejected: nodes
+  already request again, and it would add a second evaluation inside the
+  commit path for a rare case.
+- **A commit is conditional on the state it expects (J2).** The applier
+  commits on a connection of its own, never reconnected under a commit: on
+  any error or timeout it is dropped and a new one opened. Each attempt
+  WATCHes `journal:position` and `lock:vsinstance`, reads both, checks that
+  the position is the applier's and the lock holds this process's value,
+  then sends MULTI ... EXEC, reading EXEC's own answer. A nil EXEC, a fence
+  that moved or a lost reply is resolved by reading the lock first (not
+  ours: stop), then the outcome record (present: landed, after the kind
+  check of the previous entry), then the position (moved without the
+  outcome: stop); otherwise the commit is sent again. The lock's renewal
+  fires the watch too, so a commit it aborts is simply sent again. No
+  scripts in the commit path (operator rule).
+- **The instance lock's value is per process (J2).** `lock:vsinstance` holds
+  `<token>:<identity>`: a fresh UUID, fixed length and first so the identity
+  part is unambiguous, then the instance identity. The commit fence, the
+  renewal and the release compare the whole value. A startup acquire takes
+  the lock: an absent key is set; a lock held under the same identity, with
+  any token, is taken over at once (logged as a warning); another identity
+  is refused. A renewal never takes over, or two live processes would trade
+  the lock back and forth; a release deletes only its own value. Taking over
+  keeps a crash restart from waiting up to the lock's timeout (90 s) for its
+  own old lock, which buys nothing: the takeover's write fires every old
+  commit's watch, so an old applier's EXEC either landed before it, and the
+  new process loads it, or is aborted, and the old applier finds the lock
+  not its own and stops. The acquire, renew and release scripts are outside
+  the commit path and stay scripts. A separate per-process key next to the
+  lock was rejected: two keys cannot be taken in one step without a script.
+- **The takeover window is accepted (J2).** A second live process of one
+  identity (an operator error; a crashed process writes nothing) can still
+  write outside the fence, on the paths not yet on the applier, until it
+  notices it lost the lock: it exits on its first renewal that finds
+  another value, so within one renewal period (30 s), or within the lock's
+  timeout (90 s) if its renewals fail with errors instead. Every journal
+  commit stops at the takeover. Making the new process wait one renewal
+  period before it loads was rejected: it taxes every crash restart and
+  still misses the error case; waiting for the lock's timeout is what the
+  takeover replaced. The window closes as the remaining writers move onto
+  the applier; the last step checks that no store write is left outside the
+  fenced commit apart from liveness timestamps.
+- **Session epochs are log positions (J2).** A node's `zpr.session` is the
+  log position of the operation that started the session: its join, its
+  `open`, or the bootstrap request that ended its previous join. The plan
+  writes it; every reader compares it as before. Positions survive a
+  restart, so epochs only go up. `open` rewrites the node's actor (its
+  session and substrate claim), not its node record. Login nonces stay
+  memory only and bind to the session, so to its epoch.
+- **Visa IDs for visas a plan mints are reserved before the plan (J2).** One
+  INCRBY of `visa:next_visa_id` under the applier, outside any commit, once
+  the request has passed its checks: the bootstrap reserves two, one per
+  direction. An ID left unused is a harmless gap.
+- **An operation's revocation obligation is written in its own commit
+  (J2).** A join that drops attributes of the stored actor still needs the
+  reconciler's pass until the revocation moves into the commit itself. Its
+  sequence number is reserved before the plan (under the ledger's barrier,
+  held across the commit), and the plan alone decides whether to write the
+  obligation, in the join's commit, so it exists if and only if the join
+  landed. Deciding before the plan was rejected: every refusal path added to
+  the plan was a new way for the two decisions to disagree. A reserved
+  number never written is a gap. Policy installs and attribute writes follow
+  the same rule when they move onto the applier.
+- **The bootstrap request is one operation (J2).** Its plan checks the
+  narrow rule, then revokes every visa between the joiner and the visa
+  service and every visa crossing a link of the joiner that is up (its
+  reports are forgotten at apply, so those links go down), puts the
+  joiner's other installed copies back to pending install, gives a joiner
+  that still has a session a new one with its substrate claim from the
+  observation, and mints the pair; one commit writes all of it, and the
+  observation, the pair state and the link reports follow at apply. Until
+  core-visa issuance moves off its global lock, the applier takes that lock
+  for the bootstrap, as the old path did (interim rule).
+- **`registerVss` is one operation (J2).** The handler prepares the VSS visa
+  on the visa path first, so a registration whose visa cannot be issued
+  changes nothing; the operation checks the session, records
+  `node:<z>:vss` in its commit and starts or restarts the worker at apply;
+  the handler then grants the visa and checks the session once more before
+  it replies.
+- **No new key families (J2).** The new commits write existing families:
+  `revoke:pending` (a hash), `visa:<id>` and `node:<z>:vss` (strings).
+  `journal:applier`, which an earlier draft added, is gone.
+- **The in-progress mark keeps the ended operations a reader still needs
+  (J2).** An operation that ends while a visa request that read the mark
+  before it is still in flight stays listed until that request has checked;
+  a cap of 65,536 ended operations is a backstop: a request that ran while
+  more than that many operations ended (one that hangs) finds its history
+  gone, counts as overlapped and is refused.
 
 ## Implementation status
 
@@ -745,34 +791,43 @@ the locks listed in "What goes away"; attributes are refreshed during visa
 requests; revocations use their own durable ledger. `docs/VISA_SERVICE.md`
 describes the service as it runs there.
 
-On the branch, after J1 (org-zpr/zl-zipline#356):
+On the branch, after J1 (org-zpr/zl-zipline#356) and J2's node sessions
+(org-zpr/zl-zipline#357):
 
 - The queue, the applier, plan/commit/apply, outcome records, summaries and
   `GET /admin/journal` exist (`vs/src/journal/`, `vs/src/db/journal.rs`).
-  Disconnect is the only operation on the applier; every disconnect path
-  (the VS-API `notifyDisconnect`, the Zode departure check, the policy pass,
-  the denylist and re-authentication sweeps, the `reauthorize` undo and the
-  post-persist denylist check) queues one.
-- A disconnect names the session it ends by the actor's `zpr.session`
-  stamp, not yet a log position (J2 makes epochs log positions). Adapters
-  carry no stamp, so a disconnect of an adapter cannot tell its sessions
-  apart.
+  On the applier: disconnect (every disconnect path queues one), a node's
+  join (`authenticate`; `AuthenticateUndo` is gone), `open`, `registerVss`
+  and `requestBootstrapVisas`. Adapter connects (`authorizeConnect`) and
+  logins, renewals and logouts (`reauthorize`) still run inside their
+  requests (J2's actor sessions).
+- Every commit is fenced (Design decisions, "A commit is conditional on the
+  state it expects"), and the instance lock's value is per process.
+- A node's session epoch is a log position. An adapter carries no session
+  stamp yet, so a disconnect of an adapter cannot tell its sessions apart
+  (J2's actor sessions).
+- The bootstrap pair is minted in its plan; the VS-API pair and the VSS visa
+  are issued on the visa path after their operation applies.
 - The in-progress mark replaces the revocation generation, scoped to actors
-  or to every visa; link scopes come with link-state reports (J2). Its
-  writers are the applier and, until obligations go, the revocation
-  ledger's passes, which set it for every visa. The commit check refuses
-  rather than decides again (Design decisions, above).
+  or to every visa; link scopes come with link-state reports. Its writers
+  are the applier and, until obligations go, the revocation ledger's
+  passes, which set it for every visa. The commit check refuses an overlapped
+  visa request (Design decisions, above). A join that drops attributes
+  still records an obligation, in its own commit.
 - Interim rule: the applier takes the topology operation lock, the node
   commit lock and the actor and visa stores' write locks around each
-  disconnect, in that order. A caller therefore never waits for the applier
-  while it holds one of them: the policy pass disconnects the nodes it finds
-  invalid between two guards and judges the nodes again, and the departure
-  check and `notifyDisconnect` release the topology guard before they queue.
-- A commit isn't yet fenced against losing `lock:vsinstance`: a commit in
-  flight when another instance takes the lock can still land. Nor against
-  itself: after a reconnect, the outcome lookup can miss an EXEC still in
-  flight on the old connection, and the commit sent again can land before
-  it, so the late one lands on newer state. Both need a commit made
-  conditional on the state it expects (WATCH on the applier's own
-  connection, no scripts). Planned for J2.
+  operation, in that order, and the core-visa issuance lock before them for
+  a bootstrap request. A caller never waits for the applier while it holds
+  one of them: the policy pass disconnects the nodes it finds invalid
+  between two guards and judges the nodes again, and the departure check,
+  `notifyDisconnect` and the VS-API handlers release their guards before
+  they queue.
+- Known gaps, left to later steps: the work a join or `open` does after its
+  operation applies (telling peers about cleared pairs, issuing the VS-API
+  pair) runs in the request, so a caller that goes away skips it until the
+  node's next session start; a re-registration that fails to get its VSS
+  visa has already replaced the node's VSS worker, and the node registers
+  again; a join reads its peers' node records one round trip each; a join
+  at a carried address reserves an obligation number even when it will not
+  need one, so it is refused while that counter cannot be written.
 - Everything else in this document is still to come.

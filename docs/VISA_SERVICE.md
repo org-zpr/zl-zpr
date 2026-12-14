@@ -1315,7 +1315,7 @@ and denied. The rules:
   `[joiner, relay]`, not routed. Each visa is recorded installed on both Zodes
   at once, so ingress-last delivery never holds the relay's copy back.
 - **Every request is a join** (J6) and mints new visas, with no dedup. It first
-  ends the joiner's previous join (`end_previous_join`): every visa between the
+  ends the joiner's previous join (`journal::bootstrap`, one control operation): every visa between the
   joiner and the visa service is revoked (bootstrap pairs, VS-API pairs, VSS
   visas on any port).
 - **The rejoin rule.** If the joiner still has a live VS-API session, the
@@ -2316,7 +2316,7 @@ no adapter docks on a Zode.
 | Routing, transit | `vs/src/topology_mgr.rs`, `router.rs`; `libeval/src/policy.rs` (`transitNodes`) |
 | A node's substrate address (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded in `request_bootstrap_visas`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs` |
 | Which links a node is offered (`proposed_links`, `known_substrate_addr`) | `vs/src/vss_worker.rs` |
-| Bootstrap visas (`requestBootstrapVisas`, the rejoin teardown, the sweep recheck) | `vs/src/visa_bootstrap.rs`, `vsapi_worker.rs`, `visa_mgr.rs` (`mint_bootstrap_visa`) |
+| Bootstrap visas (`requestBootstrapVisas`, the rejoin teardown, the sweep recheck) | `vs/src/visa_bootstrap.rs`, `vsapi_worker.rs`, `journal/bootstrap.rs`, `visa_mgr.rs` (`bootstrap_visa`) |
 | A node's core visas (J5a, J5b, J9), none for the relay (`visa_bootstrap::is_relay`), ingress-last delivery, the by-ID fetch | `vs/src/core_visas.rs`, `visa_mgr.rs` (`deliverable_visas_for_node`, `visas_for_node_by_ids`) |
 | The atomic grant, the commit check and the grant horizon (zl-zipline#248) | `vs/src/visa_mgr.rs` (`grant_copy`, `create_visa`, `check_commit_overlap`, `revoke_uncommitted_visas`, `GrantHorizons`, `revoke_acked`), `revocation.rs` (`Pass`), `journal/mark.rs` (`InvalidationMark`), `db/visa.rs` (`CommitState`), `main.rs` (`revoke_uncommitted_visas` at startup), `vsapi_worker.rs` (`visa_request`, `register_vss`), `vss_worker.rs` (`push_queued_visas`, `send_pending_revokes`), `config.rs` (`GRANT_HORIZON`) |
 | Removing a departed Zode (`schedule_departure_check`, `remove_if_departed`; the pending checks in `LinkStateTable`) | `vs/src/vsapi_worker.rs`, `link_state.rs`, `topology_mgr.rs` |
