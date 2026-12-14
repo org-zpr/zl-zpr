@@ -1015,14 +1015,14 @@ mod tests {
     #[tokio::test]
     async fn test_a_summary_has_the_time_of_the_attempt_that_landed() {
         let (asm, db, node, _id) = node_with_visa("fd5a:5052::3589").await;
-        db.set_key_fault("journal:", FaultMode::Reject);
+        db.set_key_fault("journal:summaries", FaultMode::Reject);
         let disconnect = spawn_disconnect(&asm, node);
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let back = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        db.set_key_fault("journal:", FaultMode::None);
+        db.set_key_fault("journal:summaries", FaultMode::None);
         tokio::time::timeout(Duration::from_secs(10), disconnect)
             .await
             .expect("the disconnect commits once the store is back")

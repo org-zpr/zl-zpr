@@ -830,7 +830,9 @@ impl DbConnection for FakeDb {
     }
 
     async fn acquire_lock(&self, desc: &LockDescriptor) -> DbResult<LockAcquired> {
-        let _rlock = self.lock.read().await;
+        // Exclusive, as the store runs a lock script: the check and the
+        // write it decides are one step.
+        let _wlock = self.lock.write().await;
         let taken = match self.live_lock_value(desc) {
             None => LockAcquired::Taken,
             Some(held) if desc.same_identity(&held) => LockAcquired::TakenOver,
@@ -847,7 +849,9 @@ impl DbConnection for FakeDb {
     }
 
     async fn renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
-        let _rlock = self.lock.read().await;
+        // Exclusive, as the store runs a lock script: the check and the
+        // write it decides are one step.
+        let _wlock = self.lock.write().await;
         if self.live_lock_value(desc).as_deref() != Some(desc.value()) {
             return Ok(false);
         }
@@ -858,7 +862,9 @@ impl DbConnection for FakeDb {
     }
 
     async fn release_lock(&self, desc: &LockDescriptor) -> DbResult<bool> {
-        let _rlock = self.lock.read().await;
+        // Exclusive, as the store runs a lock script: the check and the
+        // write it decides are one step.
+        let _wlock = self.lock.write().await;
         match self.live_lock_value(desc) {
             None => Ok(true),
             Some(held) if held == desc.value() => {

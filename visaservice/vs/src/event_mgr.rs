@@ -45,7 +45,8 @@ pub enum VsEvent {
 pub struct EventMgr {
     event_queue: mpsc::Sender<VsEvent>,
     /// The policy generation whose re-authentication the policy passes have
-    /// asked for, and the nodes asked so far ([EventMgr::first_reauth_asks]).
+    /// asked for, and the nodes that accepted the ask so far
+    /// ([EventMgr::reauth_unasked]).
     /// Memory only: after a restart every node is asked again, as before.
     /// Shared by the clones of this manager.
     reauth_asked: Arc<std::sync::Mutex<(u64, HashSet<IpAddr>)>>,
@@ -59,20 +60,29 @@ impl EventMgr {
         }
     }
 
-    /// Of `nodes`, those not yet asked to re-authenticate under policy
-    /// generation `vinst`, which are now taken as asked. A policy pass that
-    /// leaves nodes it could not disconnect is retried, and the retry asks only
-    /// nodes no earlier pass of that generation asked: a node needs asking once.
-    fn first_reauth_asks(&self, vinst: u64, nodes: &[IpAddr]) -> Vec<IpAddr> {
-        let mut asked = self.reauth_asked.lock().expect("reauth_asked poisoned");
-        if asked.0 != vinst {
-            *asked = (vinst, HashSet::new());
-        }
+    /// Of `nodes`, those that have not accepted an ask to re-authenticate
+    /// under policy generation `vinst` ([EventMgr::record_reauth_asked]). A
+    /// policy pass that leaves nodes it could not disconnect is retried, and
+    /// the retry asks only these: a node that accepted the ask needs it once.
+    fn reauth_unasked(&self, vinst: u64, nodes: &[IpAddr]) -> HashSet<IpAddr> {
+        let asked = self.reauth_asked.lock().expect("reauth_asked poisoned");
         nodes
             .iter()
             .copied()
-            .filter(|naddr| asked.1.insert(*naddr))
+            .filter(|naddr| asked.0 != vinst || !asked.1.contains(naddr))
             .collect()
+    }
+
+    /// Record that node `naddr` accepted the ask to re-authenticate under
+    /// policy generation `vinst`. A newer generation forgets the older one's.
+    fn record_reauth_asked(&self, vinst: u64, naddr: IpAddr) {
+        let mut asked = self.reauth_asked.lock().expect("reauth_asked poisoned");
+        if asked.0 < vinst {
+            *asked = (vinst, HashSet::new());
+        }
+        if asked.0 == vinst {
+            asked.1.insert(naddr);
+        }
     }
 
     /// Non-blocking enqueue; false when the queue is full. Test-only: lets a
@@ -360,7 +370,7 @@ pub(crate) async fn send_topology_to(asm: &Assembly, psnap: &PolicySnapshot, nod
 /// Push a policy pass's results to each of `node_addrs` over its VSS: the node's
 /// topology under `psnap`, then the current auth-services list (OIDC providers are
 /// declared in policy, so it can change with it), then -- if `request_reauth`, and no
-/// earlier pass under this policy asked the node ([EventMgr::first_reauth_asks]) -- the
+/// earlier pass under this policy got the node to accept it ([EventMgr::reauth_unasked]) -- the
 /// request to re-authenticate the node and its docked adapters (zipline#123).
 ///
 /// One detached task per node (g101): a node whose VSS is slow or unreachable, where
@@ -382,11 +392,9 @@ async fn push_policy_to_nodes(
     if node_addrs.is_empty() {
         return;
     }
-    let reauth_asks: HashSet<IpAddr> = if request_reauth {
-        asm.event_mgr
-            .first_reauth_asks(psnap.vinst(), node_addrs)
-            .into_iter()
-            .collect()
+    let vinst = psnap.vinst();
+    let reauth_asks = if request_reauth {
+        asm.event_mgr.reauth_unasked(vinst, node_addrs)
     } else {
         HashSet::new()
     };
@@ -424,8 +432,11 @@ async fn push_policy_to_nodes(
                     }
                 }
                 debug!(target: EVENT, "requesting re-authentication of {} actor(s) via node {naddr}", addrs.len());
-                if let Err(e) = vss.request_auths(addrs).await {
-                    error!(target: EVENT, "failed to request_auths on node {naddr}: {e}");
+                match vss.request_auths(addrs).await {
+                    Ok(_) => asm.event_mgr.record_reauth_asked(vinst, naddr),
+                    Err(e) => {
+                        error!(target: EVENT, "failed to request_auths on node {naddr}: {e}");
+                    }
                 }
             }
         });
@@ -1566,9 +1577,9 @@ pub(crate) mod tests {
         assert!(!live.contains(&nodes[1]), "the other node is disconnected");
     }
 
-    /// A policy pass retried because a node was set apart asks the nodes it
-    /// already asked to re-authenticate for that policy no more: once per
-    /// node and policy (local Codex review, P2).
+    /// A policy pass retried because a node was set apart asks the nodes that
+    /// accepted its ask to re-authenticate for that policy no more, and asks
+    /// again a node whose ask failed (local Codex review, P2).
     #[tokio::test]
     async fn test_a_retried_policy_pass_asks_each_node_to_reauthenticate_once() {
         use crate::db::DbConnection;
@@ -1617,8 +1628,14 @@ pub(crate) mod tests {
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         crate::vss::VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
-                            *asked.lock().unwrap() += 1;
-                            let _ = resp_tx.send(Ok(addrs.len()));
+                            // The first ask fails, the others are accepted.
+                            let mut asked = asked.lock().unwrap();
+                            *asked += 1;
+                            let _ = resp_tx.send(if *asked == 1 {
+                                Err(crate::error::VssSyncError::Timeout("test".to_string()))
+                            } else {
+                                Ok(addrs.len())
+                            });
                         }
                         crate::vss::VssCmd::SetTopology(_, resp_tx) => {
                             let _ = resp_tx.send(Ok(()));
@@ -1641,13 +1658,14 @@ pub(crate) mod tests {
 
         for _ in 0..3 {
             assert_eq!(policy_pass(&asm).await.unwrap(), PolicyPass::NodesLeft);
+            // The pushes run on tasks of their own: let them finish.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while *asked.lock().unwrap() == 0 && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(*asked.lock().unwrap(), 1, "asked once for this policy");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            2,
+            "asked again after the failed ask, then no more for this policy"
+        );
     }
 
     /// zl-zipline#290, changed by the control journal (zl-zipline#356): a disconnect
