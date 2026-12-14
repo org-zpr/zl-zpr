@@ -228,14 +228,15 @@ async fn satisfy_obligations(asm: &Arc<Assembly>, pending: &[(u64, Obligation)])
     // A refresh that failed left that actor's old claims in the store, and the sweep
     // judged it on them: keep the work pending until the refresh lands.
     if failures > 0
-        || nodes_left
         || !failed.is_empty()
         || asm.policy_mgr.get_current_snapshot().vinst() != psnap.vinst()
     {
         return unfinished;
     }
 
-    if revoke_visas_of_vanished_actors(asm, pending).await {
+    // Nodes left by the policy step do not hold up the cleanup; they keep the
+    // policy obligation pending.
+    if revoke_visas_of_vanished_actors(asm, pending).await && !nodes_left {
         PassOutcome::Satisfied
     } else {
         unfinished

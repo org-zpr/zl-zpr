@@ -80,6 +80,9 @@ pub const PAGE_MAX: usize = crate::db::JOURNAL_SUMMARIES_KEPT as usize;
 /// The longest the applier waits between two attempts to reach the store.
 const STORE_RETRY_MAX: Duration = Duration::from_secs(2);
 
+/// This process's claim on the journal's applier ([Journal::claim]).
+pub struct ApplierClaim(String);
+
 /// The identity of an operation: its outcome record's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpId(uuid::Uuid);
@@ -233,7 +236,8 @@ impl Journal {
     /// The journal over `db`, starting from what the store holds: the last
     /// position and the kept summaries. `mark` is the in-progress mark, which
     /// the revocation ledger's passes set too. `instance` is the instance lock
-    /// the visa service holds: a commit lands only while it does.
+    /// the visa service holds: a commit lands only while it does. `claim` is
+    /// this process's claim on the applier ([Journal::claim]).
     ///
     /// ## Errors
     /// A store error, or a journal key that does not decode.
@@ -241,11 +245,11 @@ impl Journal {
         db: Arc<dyn DbConnection>,
         mark: Arc<InvalidationMark>,
         instance: LockDescriptor,
+        claim: ApplierClaim,
     ) -> Result<Self, StoreError> {
         let repo = JournalRepo::new(db.clone());
         let (position, summaries) = repo.load().await?;
-        let applier_token = uuid::Uuid::new_v4().to_string();
-        repo.claim_applier(&applier_token).await?;
+        let applier_token = claim.0;
         let (tx, rx) = mpsc::channel(QUEUE_BOUND);
         Ok(Journal {
             mark,
@@ -264,6 +268,21 @@ impl Journal {
                 summaries: summaries.into(),
             }),
         })
+    }
+
+    /// Claim the applier for this process, with a token of its own: from now
+    /// on only this process's commits pass the fence ([Journal::commit]), so
+    /// an applier of an earlier process sharing the instance lock's identity
+    /// commits nothing more. Call it right after taking the instance lock,
+    /// before loading any state the applier's commits rest on, so that state
+    /// is read after every earlier applier's last commit.
+    ///
+    /// ## Errors
+    /// A store error.
+    pub async fn claim(db: Arc<dyn DbConnection>) -> Result<ApplierClaim, StoreError> {
+        let token = uuid::Uuid::new_v4().to_string();
+        JournalRepo::new(db).claim_applier(&token).await?;
+        Ok(ApplierClaim(token))
     }
 
     /// Queue `op` and wait for its outcome. If an operation with the same

@@ -287,6 +287,21 @@ async fn main() -> std::process::ExitCode {
     // listener failure (zl-zipline#266).
     js.spawn(db_worker::launch(db_handle.clone(), vslock_desc.clone()));
 
+    // This process's claim on the journal's applier, taken before any state
+    // is loaded: an earlier process of the same identity commits nothing more,
+    // so what is loaded below is what this applier's first commit is fenced on.
+    let applier_claim = match journal::Journal::claim(db_handle.clone()).await {
+        Ok(claim) => claim,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to claim the control journal's applier: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
+
     let counters = Arc::new(Counters::default());
 
     let (vreq_tx, vreq_rx) =
@@ -452,18 +467,24 @@ async fn main() -> std::process::ExitCode {
     // The in-progress mark, set by the journal's applier and by the revocation
     // ledger's passes, and checked by the visa path.
     let mark = Arc::new(journal::mark::InvalidationMark::default());
-    let journal =
-        match journal::Journal::load(db_handle.clone(), mark.clone(), vslock_desc.clone()).await {
-            Ok(journal) => journal,
-            Err(e) => {
-                return exit_after_startup_error(
-                    &format!("failed to load the control journal: {e}"),
-                    || local_set.run_until(js.shutdown()),
-                    || release_held_locks(db_handle.as_ref()),
-                )
-                .await;
-            }
-        };
+    let journal = match journal::Journal::load(
+        db_handle.clone(),
+        mark.clone(),
+        vslock_desc.clone(),
+        applier_claim,
+    )
+    .await
+    {
+        Ok(journal) => journal,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to load the control journal: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
     let revocations = Arc::new(RevocationLedger::new(
         db_handle.clone(),
         actor_repo.reader(),
