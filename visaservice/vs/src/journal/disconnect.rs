@@ -111,7 +111,7 @@ pub enum Authority {
     /// The actor is the node itself.
     Itself,
     /// The actor is an adapter docked at the node, in the docking with this
-    /// incarnation ([crate::actor_mgr::Docking::incarnation]).
+    /// session epoch ([crate::actor_mgr::Docking::epoch]).
     Docked(u64),
     /// The actor is an AAA actor registered to the node.
     Aaa,
@@ -128,7 +128,7 @@ fn authority_over(asm: &Assembly, caller: IpAddr, target: IpAddr) -> Option<Auth
     if let Some(docking) = asm.actor_mgr.docking_of(&target)
         && docking.node == caller
     {
-        return Some(Authority::Docked(docking.incarnation));
+        return Some(Authority::Docked(docking.epoch));
     }
     (asm.actor_mgr.get_docking_node_for_aaa(&target) == Some(caller)).then_some(Authority::Aaa)
 }
@@ -326,8 +326,8 @@ pub(super) async fn run(
 
 /// The adapters docked at `addr` if memory holds a node there, `None` if it
 /// holds anything else: those memory records, and those the store records. A
-/// docking write whose caller went away before memory followed is in the
-/// store only (`add_adapter_via_node`), and the node's removal must take that
+/// docking a restart did not load into memory, or a commit that stopped the
+/// applier left, is in the store only, and the node's removal must take that
 /// adapter too. Waits, as the commit does, while the store cannot be read.
 ///
 /// ## Errors

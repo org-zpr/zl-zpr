@@ -597,20 +597,39 @@ impl ConnectionControl {
         Ok(approved)
     }
 
-    /// Confirm adapter/node authentication and then get policy authorization, resulting in an Actor if
-    /// everything checks out. An OIDC blob's session state is part of the
-    /// actor's claims, so it is persisted if, and only if, the caller persists
-    /// the actor.
-    ///
-    /// This is used during a connection attempt to ZPR (as opposed to the VSAPI connection which right
-    /// now is serviced by [ConnectionControl::authenticate_node]).
-    ///
+    /// Test fixture: [Self::approve_adapter_or_node], then the address
+    /// assignment a connect's plan makes (`journal::connect`), at once.
+    #[cfg(test)]
     pub async fn authenticate_adapter_or_node(
         &self,
         asm: Arc<Assembly>,
         req: ConnectRequest,
         connect_via: &IpAddr,
     ) -> Result<Actor, ServiceError> {
+        let approved = self
+            .approve_adapter_or_node(asm.clone(), req, connect_via)
+            .await?;
+        let cn = approved.actor.get_cn().unwrap_or_default().to_string();
+        Self::assign(&asm, approved, &cn, None).await
+    }
+
+    /// Confirm adapter/node authentication and then get policy approval,
+    /// resulting in the approved actor if everything checks out: the work of
+    /// an `authorizeConnect` before it is queued (`journal::connect`). The
+    /// actor carries the address it was pinned or granted, if any; the
+    /// connect's plan decides its address. An OIDC blob's session state is
+    /// part of the actor's claims, so it is persisted if, and only if, the
+    /// connect commits.
+    ///
+    /// This is used during a connection attempt to ZPR (as opposed to the VSAPI connection which right
+    /// now is serviced by [ConnectionControl::authenticate_node]).
+    ///
+    pub async fn approve_adapter_or_node(
+        &self,
+        asm: Arc<Assembly>,
+        req: ConnectRequest,
+        connect_via: &IpAddr,
+    ) -> Result<Approved, ServiceError> {
         if req.blobs.is_empty() {
             return Err(ServiceError::Param(
                 "at least one auth blob is required".into(),
@@ -707,9 +726,9 @@ impl ConnectionControl {
 
         // Every presented blob validated -- now run through policy.
         let endpoint_cn = authd_or_claimed_cn(&authd_claims, &scrubbed_claims);
-        let mut actor = self
-            .authorize_connection(
-                asm.clone(),
+        let mut approved = self
+            .approve_endpoint(
+                &asm,
                 &psnap,
                 &endpoint_cn,
                 scrubbed_claims,
@@ -717,11 +736,12 @@ impl ConnectionControl {
                 req.dock_interface,
             )
             .await?;
+        let actor = &mut approved.actor;
 
         // The `zpr.vs.bootstrap.ident` token follows the actor's authority
         // expiries (zipline#119): it is a proxy credential and must not gate
         // the authentication window on its own.
-        let ident_expires = vs_ident_expiration(&actor);
+        let ident_expires = vs_ident_expiration(actor);
         let jwt_lifetime = ident_expires
             .duration_since(SystemTime::now())
             .unwrap_or(config::DEFAULT_AUTH_EXPIRATION);
@@ -738,7 +758,8 @@ impl ConnectionControl {
         let _ = actor.add_identity_key(0, ATTR_KEY_VS_IDENT);
 
         // Our own adapter connects late: the node self-authorizes it during bootstrap and
-        // sends the real request once it has VSAPI access.
+        // sends the real request once it has VSAPI access. Approval gave it
+        // its own address, which no plan replaces with another.
         if actor.get_cn() == Some(config::VS_CN) {
             let vs_addr = IpAddr::V6(config::VS_ZPR_ADDR);
             if actor.get_zpr_addr() != Some(&vs_addr) {
@@ -758,7 +779,7 @@ impl ConnectionControl {
             )?;
         }
 
-        Ok(actor)
+        Ok(approved)
     }
 
     pub async fn authenticate_visa_service(
@@ -3158,7 +3179,7 @@ pub(crate) mod tests {
 
     // --- authenticate_node helpers ---
 
-    fn gen_rsa_test_keypair() -> (PKey<Private>, Vec<u8>) {
+    pub(crate) fn gen_rsa_test_keypair() -> (PKey<Private>, Vec<u8>) {
         let rsa = Rsa::generate(2048).unwrap();
         let privkey = PKey::from_rsa(rsa).unwrap();
         let pubkey_der = privkey.public_key_to_der().unwrap();
@@ -4312,7 +4333,7 @@ pub(crate) mod tests {
 
     /// Poll `fut` `polls` times, letting other tasks run in between, then drop it
     /// unless it finished: a caller that goes away at its `polls`-th await.
-    async fn poll_then_drop<F: std::future::Future>(fut: F, polls: usize) {
+    pub(crate) async fn poll_then_drop<F: std::future::Future>(fut: F, polls: usize) {
         let mut fut = std::pin::pin!(fut);
         for _ in 0..polls {
             let ready =
@@ -4532,7 +4553,7 @@ pub(crate) mod tests {
 
     // ---- multi-blob authentication (zipline#7) ----
 
-    fn make_connect_request(blobs: Vec<AuthBlob>, cn: &str) -> ConnectRequest {
+    pub(crate) fn make_connect_request(blobs: Vec<AuthBlob>, cn: &str) -> ConnectRequest {
         ConnectRequest {
             blobs,
             claims: vec![claim(key::CN, cn)],
@@ -4546,7 +4567,7 @@ pub(crate) mod tests {
     /// stamped `now`: since zipline#137 every SS path enforces the
     /// ±[config::MAX_CLOCK_SKEW_SECS] window, so a fixed timestamp would never
     /// authenticate. Tests that need a specific timestamp use [make_ss_blob_at].
-    fn make_valid_ss_blob(privkey: &PKey<Private>, cn: &str) -> AuthBlob {
+    pub(crate) fn make_valid_ss_blob(privkey: &PKey<Private>, cn: &str) -> AuthBlob {
         let challenge = b"multi-blob-challenge";
         let timestamp = unix_now();
         let signature = sign_node_challenge(privkey, timestamp, cn, challenge);
@@ -5037,7 +5058,7 @@ pub(crate) mod tests {
         "hd -> user.domain",
     ];
     /// `expiration_seconds` in the zipline#11 test policies (12 h).
-    const OIDC_LIFETIME_SECS: u32 = 43200;
+    pub(crate) const OIDC_LIFETIME_SECS: u32 = 43200;
 
     /// Unix seconds for "now" (the JWT library validates `exp` against real time).
     fn unix_now() -> u64 {
@@ -8187,7 +8208,7 @@ pub(crate) mod tests {
 
     /// Install a join-any policy carrying `cn`'s bootstrap key (no Node flag:
     /// SS-only connects yield adapters).
-    async fn install_bootstrap_policy(asm: &Arc<Assembly>, cn: &str, pubkey_der: &[u8]) {
+    pub(crate) async fn install_bootstrap_policy(asm: &Arc<Assembly>, cn: &str, pubkey_der: &[u8]) {
         asm.policy_mgr
             .update_policy_from_container_bytes(make_oidc_connect_policy(
                 "google",
@@ -8686,7 +8707,7 @@ pub(crate) mod tests {
     /// as the compiler does for a node's `zpr_address`, so the node connects
     /// (and reconnects) at it, and the topology declares a link between it
     /// and the node `peer`.
-    fn make_zode_oidc_policy_full(
+    pub(crate) fn make_zode_oidc_policy_full(
         cn: &str,
         pubkey_der: &[u8],
         join_condition: Option<(&str, &str)>,

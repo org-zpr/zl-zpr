@@ -28,8 +28,6 @@ pub struct ActorMgr {
     counters: Arc<Counters>,
     /// adapter_zpr_addr -> where the adapter is docked.
     connection_table: Arc<DashMap<IpAddr, Docking>>,
-    /// The incarnation the next docking gets ([Docking::incarnation]).
-    next_docking: std::sync::atomic::AtomicU64,
 
     /// Maps AAA address → (docking_node, expiry). Registered on the request side when an
     /// unauthenticated adapter contacts an auth service. Looked up on the response side to
@@ -43,11 +41,13 @@ pub struct ActorMgr {
 pub struct Docking {
     /// The node the adapter is docked at.
     pub node: IpAddr,
-    /// Unique to this docking within the process: an adapter that docks again
-    /// at the same address, at the same node or another, gets a new one. A
-    /// decision about one docking can so tell it from a later one, which
-    /// carries no session stamp of its own.
-    pub incarnation: u64,
+    /// The adapter's session epoch: the log position of the connect that
+    /// docked it (`journal::connect`), which is also its `zpr.session`. An
+    /// adapter that docks again at the same address, at the same node or
+    /// another, has a later one, so a decision about one docking can tell it
+    /// from a later one, across a restart too. 0 for a docking no connect
+    /// made: the visa service's own adapter, before its dock joins.
+    pub epoch: u64,
 }
 
 pub struct ServiceDetail {
@@ -92,7 +92,6 @@ impl ActorMgr {
             node_db: node_repo,
             counters,
             connection_table: Arc::new(DashMap::new()),
-            next_docking: 0.into(),
             aaa_table: DashMap::new(),
         }
     }
@@ -153,7 +152,7 @@ impl ActorMgr {
             match self.node_db.get_connected_adapters(node_addr).await {
                 Ok(adapters) => {
                     for adapter_addr in adapters {
-                        self.dock(adapter_addr, *node_addr);
+                        self.dock(adapter_addr, *node_addr, self.session_epoch(&adapter_addr));
                     }
                 }
                 Err(StoreError::NotFound(_)) => {
@@ -199,6 +198,10 @@ impl ActorMgr {
         Ok(())
     }
 
+    /// Test fixture: write the node `actor`, its node record and its
+    /// last-seen time, replacing what is stored for it unless `reconnect`,
+    /// as a join commits them (`journal::join`).
+    #[cfg(test)]
     pub async fn add_node(
         &self,
         actor: &Actor,
@@ -329,19 +332,28 @@ impl ActorMgr {
         self.counters.remove_node_info(node_addr);
     }
 
-    /// Record that the adapter at `adapter_addr` is docked at `node_addr`, as a
-    /// new docking ([Docking::incarnation]).
-    pub(crate) fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr) {
-        let incarnation = self
-            .next_docking
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    /// Record that the adapter at `adapter_addr` is docked at `node_addr`, in
+    /// the session `epoch` ([Docking::epoch]).
+    pub(crate) fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr, epoch: u64) {
         self.connection_table.insert(
             adapter_addr,
             Docking {
                 node: node_addr,
-                incarnation,
+                epoch,
             },
         );
+    }
+
+    /// The session epoch the actor at `addr` carries (its `zpr.session`), or
+    /// 0 if it carries none or is not there.
+    fn session_epoch(&self, addr: &IpAddr) -> u64 {
+        self.actor_db
+            .get_actor_by_zpr_addr(addr)
+            .ok()
+            .and_then(|actor| {
+                crate::connection_control::actor_session(&actor).and_then(|s| s.parse().ok())
+            })
+            .unwrap_or(0)
     }
 
     /// Where the adapter at `adapter_addr` is docked, and which docking it is.
@@ -385,8 +397,12 @@ impl ActorMgr {
         Ok(vss)
     }
 
-    /// Add an adapter that is connected to a node.
-    /// Also updates our in-memory connection table.
+    /// Test fixture: add an adapter that is connected to a node, and dock it
+    /// in a docking of its own, as a connect does in one commit
+    /// (`journal::connect`). Its docking epoch is its `zpr.session` if it
+    /// carries one, else a fresh one from a test-only counter that no log
+    /// position reaches.
+    #[cfg(test)]
     pub async fn add_adapter_via_node(
         &self,
         actor: &Actor,
@@ -428,7 +444,12 @@ impl ActorMgr {
             .add_connected_adater(connected_to_node, adapter_addr)
             .await?;
 
-        self.dock(*adapter_addr, *connected_to_node);
+        static FIXTURE_EPOCHS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1 << 62);
+        let epoch = crate::connection_control::actor_session(actor)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| FIXTURE_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        self.dock(*adapter_addr, *connected_to_node, epoch);
 
         Ok(())
     }
@@ -472,7 +493,7 @@ impl ActorMgr {
             .add_connected_adater(node_zpr_addr, &vs_zpr_addr)
             .await?;
 
-        self.dock(vs_zpr_addr, *node_zpr_addr);
+        self.dock(vs_zpr_addr, *node_zpr_addr, 0);
         Ok(())
     }
 

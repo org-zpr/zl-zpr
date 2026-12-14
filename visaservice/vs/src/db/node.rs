@@ -57,6 +57,9 @@ impl NodeRepo {
     /// A node record is assoicated with an actor that is a node role.
     /// Nodes authenticate with the visa service directly.
     /// One node is also the visa service's dock.
+    ///
+    /// A test fixture: a join commits [Self::record_ops].
+    #[cfg(test)]
     pub async fn add_node(&self, node: &Node) -> Result<(), StoreError> {
         //
         // node:<ZADDR> -> string, json formatted Node struct.
@@ -135,7 +138,9 @@ impl NodeRepo {
         Ok(Some(SystemTime::from(dt)))
     }
 
-    /// Add state that an adapter is connected to a node.
+    /// Add state that an adapter is connected to a node. A test fixture: a
+    /// connect commits [Self::dock_op].
+    #[cfg(test)]
     pub async fn add_connected_adater(
         &self,
         node_addr: &IpAddr,
