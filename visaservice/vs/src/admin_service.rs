@@ -42,7 +42,7 @@ use crate::assembly::Assembly;
 use crate::counters::CounterType;
 use crate::db::{Obligation, Role};
 use crate::error::ServiceError;
-use crate::journal::OpId;
+use crate::journal::{OpId, Outcome, Reply, Requester};
 use crate::listeners::{
     ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
 };
@@ -1441,23 +1441,13 @@ async fn get_revokes(
     }
     debug!(target: ADMIN, "GET /admin/authrevoke");
     let asm = state.read().await.asm.clone();
-    match crate::db::BootstrapDenylist::new(asm.state_db.clone())
+    let list: Vec<ListEntry> = asm
+        .denylist
         .list()
-        .await
-    {
-        Ok(mut entries) => {
-            entries.sort();
-            let list: Vec<ListEntry> = entries
-                .into_iter()
-                .map(|(id, _cn)| ListEntry { id })
-                .collect();
-            (StatusCode::OK, Json(list)).into_response()
-        }
-        Err(e) => {
-            error!(target: ADMIN, "failed to list the bootstrap denylist: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
+        .into_iter()
+        .map(|(id, _cn)| ListEntry { id })
+        .collect();
+    (StatusCode::OK, Json(list)).into_response()
 }
 
 /// GET /admin/authrevoke/{id} (zipline#136): the descriptor behind one
@@ -1475,11 +1465,8 @@ async fn get_revoke(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let asm = state.read().await.asm.clone();
-    match crate::db::BootstrapDenylist::new(asm.state_db.clone())
-        .cn_by_id(id)
-        .await
-    {
-        Ok(Some(cn)) => (
+    match asm.denylist.cn_by_id(id) {
+        Some(cn) => (
             StatusCode::OK,
             Json(AuthRevokeDescriptor {
                 ty: AUTHREVOKE_TYPE_BOOTSTRAP.to_string(),
@@ -1487,55 +1474,88 @@ async fn get_revoke(
             }),
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            error!(target: ADMIN, "failed to read the bootstrap denylist: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Queue the denylist change `change` as the operation the request names
+/// ([operation_id]), asked for by `owner`, and return what it did: its
+/// reply, which `expected` must accept. A retry under the same identity gets
+/// the first attempt's reply.
+///
+/// ## Errors
+/// `400` for an identity header that is not valid; `404` for a removal of
+/// an entry that does not exist; `422` when the identity was used before for
+/// another request, whose reply `expected` refuses; `500` if the journal
+/// cannot take the operation or it was refused for another reason.
+async fn change_denylist(
+    asm: &Arc<Assembly>,
+    headers: &axum::http::HeaderMap,
+    owner: ApiKeyOwner,
+    change: crate::journal::Denylist,
+    expected: impl Fn(&Reply) -> bool,
+) -> Result<Reply, StatusCode> {
+    let id = operation_id(headers, &owner.0)?;
+    let committed =
+        crate::journal::change_denylist(asm, change.clone(), id, Requester::Admin(owner.0))
+            .await
+            .map_err(|e| {
+                error!(target: ADMIN, "the denylist change {change:?} was not carried out: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+    match (committed.outcome, committed.reply) {
+        (Outcome::Applied, Some(reply)) if expected(&reply) => Ok(reply),
+        (Outcome::Applied, _) => {
+            warn!(target: ADMIN, "operation {id} was used before for another request than {change:?}");
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
+        }
+        (Outcome::Rejected(why), _) if why == crate::journal::denylist::NO_SUCH_ENTRY => {
+            Err(StatusCode::NOT_FOUND)
+        }
+        (outcome, _) => {
+            error!(target: ADMIN, "the denylist change {change:?} ended as {outcome:?}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
 
 /// POST /admin/authrevoke/clear (zipline#136): empty the denylist. Returns
 /// the removed entries as `ListEntry` ids. Revoked keys become connectable
-/// again wherever policy still carries them.
+/// again wherever policy still carries them. One operation on the journal,
+/// which may be named by [OPERATION_ID_HEADER].
 async fn clear_revokes(
     State(state): State<SharedState>,
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     if !perm.can_write() {
         return StatusCode::FORBIDDEN.into_response();
     }
     debug!(target: ADMIN, "POST /admin/authrevoke/clear");
     let asm = state.read().await.asm.clone();
-    let denylist = crate::db::BootstrapDenylist::new(asm.state_db.clone());
-    let entries = match denylist.list().await {
-        Ok(entries) => entries,
-        Err(e) => {
-            error!(target: ADMIN, "failed to list the bootstrap denylist: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let change = crate::journal::Denylist::Clear;
+    let expected = |reply: &Reply| matches!(reply, Reply::DenylistCleared { .. });
+    match change_denylist(&asm, &headers, owner, change, expected).await {
+        Ok(Reply::DenylistCleared { ids }) => {
+            info!(target: ADMIN, "bootstrap denylist cleared: entries {ids:?} may authenticate again");
+            let removed: Vec<ListEntry> = ids.into_iter().map(|id| ListEntry { id }).collect();
+            (StatusCode::OK, Json(removed)).into_response()
         }
-    };
-    if let Err(e) = denylist.clear().await {
-        error!(target: ADMIN, "failed to clear the bootstrap denylist: {e}");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        Ok(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(status) => status.into_response(),
     }
-    let mut removed: Vec<ListEntry> = entries
-        .into_iter()
-        .map(|(id, cn)| {
-            info!(target: ADMIN, "bootstrap denylist cleared: cn {cn} may authenticate again");
-            ListEntry { id }
-        })
-        .collect();
-    removed.sort_by_key(|e| e.id);
-    (StatusCode::OK, Json(removed)).into_response()
 }
 
 /// DELETE /admin/authrevoke/{id} (zipline#136): remove one denylist entry —
 /// the explicit un-revocation. 400 for a non-numeric id, 404 for an unknown
-/// one.
+/// one. One operation on the journal, which may be named by
+/// [OPERATION_ID_HEADER].
 async fn remove_revoke(
     State(state): State<SharedState>,
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
+    headers: axum::http::HeaderMap,
     EPath(id): EPath<String>,
 ) -> impl IntoResponse {
     if !perm.can_write() {
@@ -1546,19 +1566,14 @@ async fn remove_revoke(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let asm = state.read().await.asm.clone();
-    match crate::db::BootstrapDenylist::new(asm.state_db.clone())
-        .remove(id)
-        .await
-    {
-        Ok(Some(cn)) => {
-            info!(target: ADMIN, "bootstrap denylist entry {id} removed: cn {cn} may authenticate again");
+    let change = crate::journal::Denylist::Remove { id };
+    let expected = |reply: &Reply| *reply == Reply::DenylistRemoved { id };
+    match change_denylist(&asm, &headers, owner, change, expected).await {
+        Ok(_) => {
+            info!(target: ADMIN, "bootstrap denylist entry {id} removed: its cn may authenticate again");
             (StatusCode::OK, Json(ListEntry { id })).into_response()
         }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            error!(target: ADMIN, "failed to remove bootstrap denylist entry {id}: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+        Err(status) => status.into_response(),
     }
 }
 
@@ -1568,16 +1583,17 @@ async fn remove_revoke(
 const AUTHREVOKE_TYPE_BOOTSTRAP: &str = "bootstrap";
 
 /// POST /admin/authrevoke/{cn} (zipline#136): revoke a bootstrap
-/// authentication root. The CN goes on the persisted denylist — consulted by
-/// the connect and SS-renewal paths, surviving policy installs until
-/// explicitly removed — and every connected actor the key admitted is revoked
-/// immediately through the zipline#123 pipeline: nodes are disconnected with
-/// their docked adapters, adapters are revoked on their docking node and
-/// removed on the positive ack. A revocation the node did not ack is retried
-/// by the periodic sweep; the response lists only what was revoked now.
+/// authentication root. One operation on the journal, which may be named by
+/// [OPERATION_ID_HEADER]: its commit puts the CN on the denylist --
+/// consulted by every admission, surviving policy installs until explicitly
+/// removed -- and removes every actor the key admitted, a node with the
+/// adapters docked at it, revoking their visas (`journal::denylist`). The
+/// response lists the actors the key admitted that it removed.
 async fn add_revoke(
     State(state): State<SharedState>,
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
+    headers: axum::http::HeaderMap,
     EPath(cn): EPath<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<AuthRevokeResult>, StatusCode> {
@@ -1599,30 +1615,20 @@ async fn add_revoke(
     }
 
     let asm = state.read().await.asm.clone();
-    let id = crate::db::BootstrapDenylist::new(asm.state_db.clone())
-        .add(&cn)
-        .await
-        .map_err(|e| {
-            error!(target: ADMIN, "failed to add {cn} to the bootstrap denylist: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    info!(target: ADMIN, "bootstrap key revoked for cn {cn} (denylist entry {id}); revoking admitted actors");
-
-    // Enforce immediately — no policy install, no reauth_deadline wait. The
-    // sweep covers every denylisted CN; report the actors revoked under THIS
-    // one. Deferred entries (VSS outage) are retried by the periodic sweep.
-    let stats = crate::auth_sweep::sweep_denylisted_actors(&asm).await;
-    let revoked: Vec<String> = stats
-        .revoked
-        .into_iter()
-        .filter(|(_, revoked_cn)| revoked_cn == &cn)
-        .map(|(addr, _)| addr.to_string())
-        .collect();
+    let change = crate::journal::Denylist::Add { cn: cn.clone() };
+    let expected =
+        |reply: &Reply| matches!(reply, Reply::DenylistAdded { cn: added, .. } if *added == cn);
+    let Reply::DenylistAdded { id, revoked, .. } =
+        change_denylist(&asm, &headers, owner, change, expected).await?
+    else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    info!(target: ADMIN, "bootstrap key revoked for cn {cn} (denylist entry {id}); actors it admitted removed: {revoked:?}");
     Ok(Json(AuthRevokeResult {
         id,
         ty: AUTHREVOKE_TYPE_BOOTSTRAP.to_string(),
         cn,
-        revoked,
+        revoked: revoked.iter().map(IpAddr::to_string).collect(),
     }))
 }
 
@@ -1875,10 +1881,21 @@ pub(crate) mod tests {
         service: Option<String>,
         key_id: u32,
     ) -> String {
+        setup_test_api_key_owned(asm, permission, service, key_id, "test")
+    }
+
+    /// As [setup_test_api_key_full], for a key of `owner`.
+    fn setup_test_api_key_owned(
+        asm: &Arc<Assembly>,
+        permission: Permission,
+        service: Option<String>,
+        key_id: u32,
+        owner: &str,
+    ) -> String {
         let secret_bytes: [u8; 32] = (0u8..32).collect::<Vec<_>>().try_into().unwrap();
         let apikey = ApiKey::new(key_id, secret_bytes);
         let record = ApiKeyRecord {
-            owner: "test".to_string(),
+            owner: owner.to_string(),
             permission,
             status: KeyStatus::Active,
             created: "2026-01-01".to_string(),
@@ -4634,7 +4651,6 @@ pub(crate) mod tests {
 
     // ---- bootstrap-key revocation endpoints (zipline#136) ----
 
-    use crate::db::BootstrapDenylist;
     use crate::test_helpers::make_adapter_actor;
     use crate::vss::VssCmd;
     use std::sync::Mutex;
@@ -4754,8 +4770,16 @@ pub(crate) mod tests {
             "the response lists exactly the actors the CN admitted"
         );
 
-        // The revoke went through the pipeline (no deadline wait) and only
-        // the denylisted CN's actor is gone.
+        // The add removed the actor in its commit, and the docking node is
+        // asked, on a task of its own, to drop its authentication; only the
+        // denylisted CN's actor is gone.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while revokes.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the docking node is told");
         assert_eq!(revokes.lock().unwrap().as_slice(), &[vec![bad]]);
         assert!(
             asm.actor_mgr
@@ -4776,10 +4800,7 @@ pub(crate) mod tests {
 
         // And the CN is persisted on the denylist.
         assert!(
-            BootstrapDenylist::new(asm.state_db.clone())
-                .contains("laptop-7.zpr")
-                .await
-                .unwrap(),
+            asm.denylist.contains("laptop-7.zpr"),
             "the CN must be on the persisted denylist"
         );
     }
@@ -4870,12 +4891,7 @@ pub(crate) mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
         assert!(entries.is_empty(), "clear must empty the denylist");
-        assert!(
-            !BootstrapDenylist::new(asm.state_db.clone())
-                .contains("sensor-3.zpr")
-                .await
-                .unwrap()
-        );
+        assert!(!asm.denylist.contains("sensor-3.zpr"));
     }
 
     /// Error shapes (zipline#136): a body whose `ty` is not `bootstrap` or
@@ -4916,11 +4932,7 @@ pub(crate) mod tests {
 
         // Nothing was added by the rejected requests.
         assert!(
-            BootstrapDenylist::new(asm.state_db.clone())
-                .list()
-                .await
-                .unwrap()
-                .is_empty(),
+            asm.denylist.list().is_empty(),
             "a rejected add must not touch the denylist"
         );
 
@@ -4941,6 +4953,68 @@ pub(crate) mod tests {
             let response = admin_request(&app, method, path, &api_key, None).await;
             assert_eq!(response.status(), expected, "for {method} {path}");
         }
+    }
+
+    /// An admin request sent again with the same identity header gets the
+    /// first attempt's reply and is not carried out again; the same name under
+    /// another owner's key is another operation; and a name used before for
+    /// another request is refused (422).
+    #[tokio::test]
+    async fn test_authrevoke_retried_with_the_same_identity_gets_the_same_reply() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let alice = setup_test_api_key_owned(&asm, Permission::ReadWrite, None, 0xa1, "alice");
+        let bob = setup_test_api_key_owned(&asm, Permission::ReadWrite, None, 0xb0, "bob");
+        let app = admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(
+            asm.clone(),
+        ))));
+        let send = |key: &str, method: &'static str, path: String, name: &'static str| {
+            let builder = Request::builder()
+                .method(method)
+                .uri(path.clone())
+                .header("X-API-Key", key)
+                .header(OPERATION_ID_HEADER, name)
+                .header("content-type", "application/json");
+            let cn = path.rsplit('/').next().unwrap().to_string();
+            let body = serde_json::json!({"ty": "bootstrap", "cn": cn}).to_string();
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(builder.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, body)
+            }
+        };
+        let add = |cn: &str| format!("/admin/authrevoke/{cn}");
+
+        let first = send(&alice, "POST", add("laptop-7.zpr"), "k1").await;
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(send(&alice, "POST", add("laptop-7.zpr"), "k1").await, first);
+        assert_eq!(asm.journal.position(), 1, "carried out once");
+
+        let other_owner = send(&bob, "POST", add("laptop-7.zpr"), "k1").await;
+        assert_eq!(other_owner.0, StatusCode::OK);
+        assert_eq!(
+            asm.journal.position(),
+            2,
+            "another owner's is another operation"
+        );
+
+        let reused = send(&alice, "POST", add("sensor-3.zpr"), "k1").await;
+        assert_eq!(reused.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!asm.denylist.contains("sensor-3.zpr"));
+
+        let id = asm.denylist.id_of("laptop-7.zpr").unwrap();
+        let remove = || format!("/admin/authrevoke/{id}");
+        let removed = send(&alice, "DELETE", remove(), "k2").await;
+        assert_eq!(removed.0, StatusCode::OK);
+        assert_eq!(send(&alice, "DELETE", remove(), "k2").await, removed);
+        assert_eq!(
+            send(&alice, "DELETE", remove(), "k3").await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     /// An administrative operation's identity: with the identity header, the

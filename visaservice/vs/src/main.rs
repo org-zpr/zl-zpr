@@ -457,6 +457,17 @@ async fn main() -> std::process::ExitCode {
                 .await;
             }
         };
+    let denylist = match db::BootstrapDenylist::load(db_handle.as_ref()).await {
+        Ok(denylist) => denylist,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to load the bootstrap denylist: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
     let revocations = Arc::new(RevocationLedger::new(
         db_handle.clone(),
         actor_repo.reader(),
@@ -483,6 +494,7 @@ async fn main() -> std::process::ExitCode {
         lan_candidates: Default::default(),
         revocations,
         journal,
+        denylist,
     });
     // Policy installs commit under the topology operation lock (TopoOps invariant),
     // and record their revocation obligation first (zl-zipline#289).

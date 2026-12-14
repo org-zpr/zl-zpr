@@ -1,10 +1,10 @@
-//! Redis/ValKey operations for the bootstrap-key denylist (zipline#136).
+//! The bootstrap-key denylist (zipline#136): the bootstrap authentication
+//! roots an administrator revoked, by CN.
 //!
-//! An administrative revocation of a bootstrap authentication root
-//! (`POST /admin/authrevoke/{cn}`) records the CN here. The connect and SS
-//! renewal paths consult the denylist beside the policy key lookup, so a
-//! re-connect presenting a revoked key is refused even while a stale policy
-//! still carries the key.
+//! An administrative revocation (`POST /admin/authrevoke/{cn}`) puts the CN
+//! here. Every admission of a bootstrap-authenticated actor (a node's join, a
+//! connect, a renewal) is refused while its CN is on the list, even while a
+//! stale policy still carries the key.
 //!
 //! Unlike the admin actor disconnects, entries deliberately **persist across
 //! policy installs** (operator decision on zipline#136, Q1): a compromised key
@@ -12,127 +12,188 @@
 //! removed (`DELETE /admin/authrevoke/{id}`) or the list is cleared
 //! (`POST /admin/authrevoke/clear`).
 //!
+//! The list is control state (`docs/VS_CONTROL_JOURNAL.md`): it is held in
+//! memory, loaded from the store at startup, and changed only by the
+//! journal's denylist operations, which write the store in their commit and
+//! then apply the change here (`journal::denylist`). So an admission, planned
+//! on the same applier, reads it in log order: an add and an admission are
+//! ordered one after the other, whichever came first.
+//!
 //! Storage, in the same state DB as the rest of VS state so a VS restart does
 //! not forget revocations:
 //!
 //! - `authrevoke:bootstrap` is a hash mapping the revoked CN to its numeric
 //!   entry id (decimal string). The id is what the admin API lists and keys
 //!   removal by.
-//! - `authrevoke:bootstrap:next-id` is the id counter (INCR).
+//! - `authrevoke:bootstrap:next-id` is the id counter, a string, moved on by
+//!   INCR outside any commit ([BootstrapDenylist::reserve_id]).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::RwLock;
 
-use crate::db::DbConnection;
+use libeval::actor::Actor;
+use libeval::attribute::key;
+use tracing::error;
+
+use crate::config;
+use crate::db::{DbConnection, DbOp};
 use crate::error::StoreError;
 
 const KEY_DENYLIST: &str = "authrevoke:bootstrap";
 const KEY_NEXT_ID: &str = "authrevoke:bootstrap:next-id";
 
+/// The denylist, in memory. Read by anyone; written only by the journal's
+/// applier, once a denylist operation's commit has landed.
 pub struct BootstrapDenylist {
-    db: Arc<dyn DbConnection>,
+    /// Each denylisted CN with its entry id, or `None` for a stored entry
+    /// whose id does not parse: it still refuses its CN, but cannot be listed
+    /// or removed by id, only cleared.
+    entries: RwLock<HashMap<String, Option<u64>>>,
 }
 
 impl BootstrapDenylist {
-    pub fn new(db: Arc<dyn DbConnection>) -> Self {
-        BootstrapDenylist { db }
-    }
-
-    /// Add `cn` to the denylist and return its entry id. Adding a CN that is
-    /// already denylisted is idempotent: the existing entry (and id) is kept.
+    /// The denylist the store holds. An entry whose id does not parse is
+    /// kept, so it still refuses its CN, and logged.
     ///
-    /// Concurrency (PR #42 review, P2): the insert is an atomic set-if-absent
-    /// ([DbConnection::hset_nx]), so two racing adds of the same absent CN
-    /// cannot overwrite each other — one claims the field, the loser reads
-    /// back the winner's stored id and returns that. A pre-allocated id that
-    /// lost the claim is simply abandoned (the counter only ever moves
-    /// forward, so ids stay unique; gaps are fine).
-    pub async fn add(&self, cn: &str) -> Result<u64, StoreError> {
-        if let Some(existing) = self.db.hget(KEY_DENYLIST, cn).await? {
-            if let Ok(id) = existing.parse::<u64>() {
-                return Ok(id);
-            }
-            // Unparseable id: this entry has no usable removal handle
-            // (`remove()` is id-keyed), so re-mint it. hdel-then-claim keeps
-            // the window where the CN is briefly absent, but revocation
-            // enforcement re-reads the store (contains(), the sweep), and
-            // this path only runs on an already-corrupt record.
-            self.db.hdel(KEY_DENYLIST, cn).await?;
-        }
-        let id = self.db.incr(KEY_NEXT_ID, 1).await?;
-        if self.db.hset_nx(KEY_DENYLIST, cn, &id.to_string()).await? {
-            return Ok(id);
-        }
-        // Lost the claim to a concurrent add: return the id the store kept.
-        match self.db.hget(KEY_DENYLIST, cn).await? {
-            Some(stored) => stored.parse::<u64>().map_err(|_| {
-                StoreError::InvalidData(format!("denylist entry for {cn} has a non-numeric id"))
-            }),
-            // Claim lost, then the entry vanished: a concurrent remove/clear.
-            // One more claim attempt with our id; a second loss is contention
-            // beyond anything the admin surface can generate.
-            None => {
-                if self.db.hset_nx(KEY_DENYLIST, cn, &id.to_string()).await? {
-                    Ok(id)
-                } else {
-                    Err(StoreError::InvalidData(format!(
-                        "denylist add for {cn} lost two consecutive claim races"
-                    )))
+    /// ## Errors
+    /// A store error.
+    pub async fn load(db: &dyn DbConnection) -> Result<Self, StoreError> {
+        let stored = db.hgetall(KEY_DENYLIST.to_string()).await?;
+        let entries = stored
+            .into_iter()
+            .map(|(cn, id)| {
+                let parsed = id.parse::<u64>().ok();
+                if parsed.is_none() {
+                    error!("denylist entry for cn {cn} has an id that does not parse ({id}); it refuses the cn, and only a clear removes it");
                 }
-            }
+                (cn, parsed)
+            })
+            .collect();
+        Ok(BootstrapDenylist {
+            entries: RwLock::new(entries),
+        })
+    }
+
+    /// An empty denylist, for an assembly built without a store to load.
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        BootstrapDenylist {
+            entries: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Whether `cn` is denylisted — the connect / SS-renewal check.
-    pub async fn contains(&self, cn: &str) -> Result<bool, StoreError> {
-        Ok(self.db.hget(KEY_DENYLIST, cn).await?.is_some())
+    /// Whether `cn` is denylisted.
+    pub fn contains(&self, cn: &str) -> bool {
+        self.read().contains_key(cn)
     }
 
-    /// All entries as `(id, cn)`, unordered. An entry whose id does not parse
-    /// is dropped from the listing with an error log rather than wedging the
-    /// caller on one bad record (it still blocks connects via [Self::contains],
-    /// which never parses the id).
-    pub async fn list(&self) -> Result<Vec<(u64, String)>, StoreError> {
-        let map = self.db.hgetall(KEY_DENYLIST.to_string()).await?;
-        let mut entries = Vec::with_capacity(map.len());
-        for (cn, id_str) in map {
-            match id_str.parse::<u64>() {
-                Ok(id) => entries.push((id, cn)),
-                Err(_) => {
-                    tracing::error!("dropping unparseable denylist entry: cn={cn} id={id_str}");
-                }
-            }
-        }
-        Ok(entries)
+    /// Whether the denylist refuses `actor`, with the visa service at
+    /// `vs_addr`: an actor its bootstrap key admitted whose CN is denylisted
+    /// ([Self::admitted_by]).
+    pub fn refuses(&self, actor: &Actor, vs_addr: IpAddr) -> bool {
+        Self::admitted_by(actor, vs_addr).is_some_and(|cn| self.contains(cn))
+    }
+
+    /// The CN whose bootstrap key admitted `actor`, with the visa service at
+    /// `vs_addr`: only an actor whose device authority is `zpr-bootstrap` has
+    /// one. The CN of an actor that authenticated otherwise (an OIDC-only
+    /// actor) is a display label, not a key binding. The visa service's own
+    /// actor has none: the denylist never refuses it.
+    pub fn admitted_by(actor: &Actor, vs_addr: IpAddr) -> Option<&str> {
+        let bootstrap_admitted = actor
+            .get_attribute(key::DEVICE_AUTHORITY)
+            .and_then(|a| a.get_single_value().ok())
+            .is_some_and(|method| method == key::AUTHORITY_METHOD_BOOTSTRAP);
+        let cn = actor.get_cn()?;
+        let vs_itself = cn == config::VS_CN && actor.get_zpr_addr() == Some(&vs_addr);
+        (bootstrap_admitted && !vs_itself).then_some(cn)
+    }
+
+    /// The id of `cn`'s entry, if it is denylisted under a usable id.
+    pub fn id_of(&self, cn: &str) -> Option<u64> {
+        self.read().get(cn).copied().flatten()
+    }
+
+    /// Every entry with a usable id, as `(id, cn)`, in id order.
+    pub fn list(&self) -> Vec<(u64, String)> {
+        let mut entries: Vec<(u64, String)> = self
+            .read()
+            .iter()
+            .filter_map(|(cn, id)| id.map(|id| (id, cn.clone())))
+            .collect();
+        entries.sort();
+        entries
     }
 
     /// The CN behind entry `id`, if any.
-    pub async fn cn_by_id(&self, id: u64) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .list()
-            .await?
-            .into_iter()
-            .find(|(eid, _)| *eid == id)
-            .map(|(_, cn)| cn))
+    pub fn cn_by_id(&self, id: u64) -> Option<String> {
+        self.read()
+            .iter()
+            .find(|(_, entry)| **entry == Some(id))
+            .map(|(cn, _)| cn.clone())
     }
 
-    /// Remove entry `id`. Returns the removed CN, or `None` when no such
-    /// entry exists.
-    pub async fn remove(&self, id: u64) -> Result<Option<String>, StoreError> {
-        let Some(cn) = self.cn_by_id(id).await? else {
-            return Ok(None);
-        };
-        self.db.hdel(KEY_DENYLIST, &cn).await?;
-        Ok(Some(cn))
+    /// Reserve the id of a new entry: INCR of the id counter. Called by the
+    /// applier before an add's plan, never inside a commit. An id an add does
+    /// not use is a harmless gap.
+    ///
+    /// ## Errors
+    /// A store error.
+    pub async fn reserve_id(db: &dyn DbConnection) -> Result<u64, StoreError> {
+        Ok(db.incr(KEY_NEXT_ID, 1).await?)
     }
 
-    /// Remove every entry. Deletes the raw hash key rather than iterating
-    /// [Self::list]: a malformed record (unparseable id) is invisible to
-    /// `list()` but still blocks connects via [Self::contains], and clear is
-    /// the only removal path that can reach it — `remove()` is id-keyed
-    /// (PR #42 review, P2).
-    pub async fn clear(&self) -> Result<(), StoreError> {
-        self.db.del(KEY_DENYLIST).await?;
-        Ok(())
+    /// The store op that puts `cn` on the list as entry `id`, replacing an
+    /// entry for it whose id does not parse.
+    pub fn add_op(cn: &str, id: u64) -> DbOp {
+        DbOp::HSet {
+            hash_key: KEY_DENYLIST.to_string(),
+            field: cn.to_string(),
+            value: id.to_string(),
+        }
+    }
+
+    /// The store op that takes `cn` off the list.
+    pub fn remove_op(cn: &str) -> DbOp {
+        DbOp::HDel {
+            hash_key: KEY_DENYLIST.to_string(),
+            field: cn.to_string(),
+        }
+    }
+
+    /// The store op that empties the list, entries whose id does not parse
+    /// included (PR #42 review, P2: removal by id cannot reach them).
+    pub fn clear_op() -> DbOp {
+        DbOp::Del(KEY_DENYLIST.to_string())
+    }
+
+    /// Put `cn` on the list as entry `id`, once the commit of [Self::add_op]
+    /// has landed. Only the applier calls this.
+    pub fn apply_add(&self, cn: &str, id: u64) {
+        self.write().insert(cn.to_string(), Some(id));
+    }
+
+    /// Take `cn` off the list, once the commit of [Self::remove_op] has
+    /// landed. Only the applier calls this.
+    pub fn apply_remove(&self, cn: &str) {
+        self.write().remove(cn);
+    }
+
+    /// Empty the list, once the commit of [Self::clear_op] has landed. Only
+    /// the applier calls this.
+    pub fn apply_clear(&self) {
+        self.write().clear();
+    }
+
+    /// The entries, for reading.
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Option<u64>>> {
+        self.entries.read().expect("denylist lock poisoned")
+    }
+
+    /// The entries, for the applier to change.
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Option<u64>>> {
+        self.entries.write().expect("denylist lock poisoned")
     }
 }
 
@@ -140,166 +201,111 @@ impl BootstrapDenylist {
 mod tests {
     use super::*;
     use crate::db::FakeDb;
+    use crate::test_helpers::make_adapter_actor_defexp;
+    use libeval::attribute::Attribute;
+    use std::sync::Arc;
 
-    /// Entries round-trip: what was added is listed back with a stable id,
-    /// `contains` sees it, and removal by id prunes exactly one entry.
+    /// A denylist holding `cn` as entry `id`, written to `db` the way a
+    /// commit writes it, and loaded back.
+    async fn stored(db: &Arc<dyn DbConnection>, entries: &[(&str, &str)]) -> BootstrapDenylist {
+        for (cn, id) in entries {
+            db.hset(KEY_DENYLIST, cn, id).await.unwrap();
+        }
+        BootstrapDenylist::load(db.as_ref()).await.unwrap()
+    }
+
+    /// What a commit stores is what a restart loads: entries are listed in id
+    /// order and found by id and by CN. An entry whose id does not parse
+    /// still refuses its CN, is not listed, and goes with a clear.
     #[tokio::test]
-    async fn test_denylist_roundtrip_and_remove() {
+    async fn test_the_denylist_loads_what_the_store_holds() {
         let db: Arc<dyn DbConnection> = Arc::new(FakeDb::new());
-        let deny = BootstrapDenylist::new(db.clone());
-        assert!(deny.list().await.unwrap().is_empty());
-        assert!(!deny.contains("laptop-7.zpr").await.unwrap());
-
-        let id1 = deny.add("laptop-7.zpr").await.unwrap();
-        let id2 = deny.add("sensor-3.zpr").await.unwrap();
-        assert_ne!(id1, id2, "entries get distinct ids");
-
-        assert!(deny.contains("laptop-7.zpr").await.unwrap());
-        assert!(deny.contains("sensor-3.zpr").await.unwrap());
-        assert!(!deny.contains("innocent.zpr").await.unwrap());
-
-        let mut got = deny.list().await.unwrap();
-        got.sort();
+        let deny = stored(
+            &db,
+            &[
+                ("sensor-3.zpr", "9"),
+                ("laptop-7.zpr", "4"),
+                ("stuck.zpr", "x"),
+            ],
+        )
+        .await;
         assert_eq!(
-            got,
+            deny.list(),
             vec![
-                (id1, "laptop-7.zpr".to_string()),
-                (id2, "sensor-3.zpr".to_string())
+                (4, "laptop-7.zpr".to_string()),
+                (9, "sensor-3.zpr".to_string())
             ]
         );
-        assert_eq!(
-            deny.cn_by_id(id1).await.unwrap().as_deref(),
-            Some("laptop-7.zpr")
+        assert_eq!(deny.cn_by_id(9).as_deref(), Some("sensor-3.zpr"));
+        assert_eq!(deny.id_of("laptop-7.zpr"), Some(4));
+        assert!(
+            deny.contains("stuck.zpr"),
+            "a malformed entry still refuses"
         );
-
-        assert_eq!(
-            deny.remove(id1).await.unwrap().as_deref(),
-            Some("laptop-7.zpr")
-        );
-        assert!(!deny.contains("laptop-7.zpr").await.unwrap());
-        assert_eq!(
-            deny.list().await.unwrap(),
-            vec![(id2, "sensor-3.zpr".to_string())]
-        );
-
-        // Removing an absent id is a no-op returning None.
-        assert_eq!(deny.remove(9999).await.unwrap(), None);
-        assert_eq!(deny.list().await.unwrap().len(), 1);
+        assert_eq!(deny.id_of("stuck.zpr"), None);
+        deny.apply_clear();
+        assert!(!deny.contains("stuck.zpr"));
     }
 
-    /// Adding a CN twice is idempotent: same id, one entry.
+    /// The ops a commit carries change the store as the matching apply
+    /// changes memory, so a restart loads what memory held.
     #[tokio::test]
-    async fn test_denylist_add_idempotent() {
-        let deny = BootstrapDenylist::new(Arc::new(FakeDb::new()));
-        let id1 = deny.add("laptop-7.zpr").await.unwrap();
-        let id2 = deny.add("laptop-7.zpr").await.unwrap();
-        assert_eq!(id1, id2, "re-adding the same CN keeps the entry id");
-        assert_eq!(deny.list().await.unwrap().len(), 1);
-    }
-
-    /// PR #42 review (P2): idempotency must hold under CONCURRENT adds too.
-    /// Two adds of the same absent CN can both pass the exists-check, allocate
-    /// distinct ids, and overwrite each other — one caller is then handed an
-    /// id that no entry carries, so its GET/DELETE 404s. Every concurrent add
-    /// must return the id the store actually kept. Multi-threaded flavor: the
-    /// race needs true parallelism to interleave FakeDb operations.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn test_denylist_concurrent_adds_agree_on_one_entry() {
-        const TASKS: usize = 8;
-        for round in 0..200 {
-            let db: Arc<dyn DbConnection> = Arc::new(FakeDb::new());
-            let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
-            let mut handles = Vec::with_capacity(TASKS);
-            for _ in 0..TASKS {
-                let db = db.clone();
-                let barrier = barrier.clone();
-                handles.push(tokio::spawn(async move {
-                    let deny = BootstrapDenylist::new(db);
-                    barrier.wait().await;
-                    deny.add("raced.zpr").await.unwrap()
-                }));
-            }
-            let mut returned = Vec::with_capacity(TASKS);
-            for handle in handles {
-                returned.push(handle.await.unwrap());
-            }
-
-            let deny = BootstrapDenylist::new(db);
-            let entries = deny.list().await.unwrap();
-            assert_eq!(
-                entries.len(),
-                1,
-                "round {round}: concurrent adds of one CN must leave one entry"
-            );
-            let stored = entries[0].0;
-            for id in returned {
-                assert_eq!(
-                    id, stored,
-                    "round {round}: an add returned id {id} but the store kept \
-                     {stored} — that id 404s on GET/DELETE"
-                );
-            }
-        }
-    }
-
-    /// Clear empties the list; contains goes false for every former entry.
-    #[tokio::test]
-    async fn test_denylist_clear() {
-        let deny = BootstrapDenylist::new(Arc::new(FakeDb::new()));
-        deny.add("a.zpr").await.unwrap();
-        deny.add("b.zpr").await.unwrap();
-        deny.clear().await.unwrap();
-        assert!(deny.list().await.unwrap().is_empty());
-        assert!(!deny.contains("a.zpr").await.unwrap());
-        assert!(!deny.contains("b.zpr").await.unwrap());
-    }
-
-    /// PR #42 review (P2): a hash field whose id does not parse must not
-    /// survive `clear()`. `list()` drops such an entry, but `contains()` reads
-    /// the raw field — so a clear that only walks `list()` leaves the CN
-    /// permanently revoked with no removal path (`remove()` is id-keyed and
-    /// the id is unusable).
-    #[tokio::test]
-    async fn test_denylist_clear_removes_malformed_entries() {
+    async fn test_the_denylist_ops_match_their_apply() {
         let db: Arc<dyn DbConnection> = Arc::new(FakeDb::new());
-        let deny = BootstrapDenylist::new(db.clone());
-        deny.add("good.zpr").await.unwrap();
-        // A malformed record, written behind the repo's back (a corrupted
-        // store, or a different code version): unparseable id.
-        db.hset(KEY_DENYLIST, "stuck.zpr", "not-a-number")
+        let deny = BootstrapDenylist::load(db.as_ref()).await.unwrap();
+        let id = BootstrapDenylist::reserve_id(db.as_ref()).await.unwrap();
+        assert_ne!(
+            id,
+            BootstrapDenylist::reserve_id(db.as_ref()).await.unwrap()
+        );
+        db.atomic_pipeline(&[
+            BootstrapDenylist::add_op("a.zpr", id),
+            BootstrapDenylist::add_op("b.zpr", id + 1),
+            BootstrapDenylist::remove_op("a.zpr"),
+        ])
+        .await
+        .unwrap();
+        deny.apply_add("a.zpr", id);
+        deny.apply_add("b.zpr", id + 1);
+        deny.apply_remove("a.zpr");
+        let loaded = BootstrapDenylist::load(db.as_ref()).await.unwrap();
+        assert_eq!(loaded.list(), deny.list());
+        db.atomic_pipeline(&[BootstrapDenylist::clear_op()])
             .await
             .unwrap();
         assert!(
-            deny.contains("stuck.zpr").await.unwrap(),
-            "precondition: contains() sees the malformed entry"
+            BootstrapDenylist::load(db.as_ref())
+                .await
+                .unwrap()
+                .list()
+                .is_empty()
         );
-
-        deny.clear().await.unwrap();
-
-        assert!(
-            !deny.contains("stuck.zpr").await.unwrap(),
-            "clear() must remove entries list() cannot parse"
-        );
-        assert!(!deny.contains("good.zpr").await.unwrap());
-        assert!(deny.list().await.unwrap().is_empty());
     }
 
-    /// Entries survive rehydration: a fresh repo over the same DB sees them —
-    /// the write-through property that makes the denylist outlive a VS
-    /// restart, like `ReauthRepo` (zipline#123).
-    #[tokio::test]
-    async fn test_denylist_survives_rehydration() {
-        let db: Arc<dyn DbConnection> = Arc::new(FakeDb::new());
-        let id = BootstrapDenylist::new(db.clone())
-            .add("laptop-7.zpr")
-            .await
-            .unwrap();
-
-        let fresh = BootstrapDenylist::new(db);
-        assert!(fresh.contains("laptop-7.zpr").await.unwrap());
-        assert_eq!(
-            fresh.list().await.unwrap(),
-            vec![(id, "laptop-7.zpr".to_string())]
-        );
+    /// Only a bootstrap-admitted actor is refused, and never the visa
+    /// service's own actor.
+    #[test]
+    fn test_the_denylist_refuses_only_bootstrap_admitted_actors() {
+        let deny = BootstrapDenylist::empty();
+        deny.apply_add("laptop-7.zpr", 1);
+        deny.apply_add(config::VS_CN, 2);
+        let vs_addr: IpAddr = "fd5a:5052::5".parse().unwrap();
+        let bootstrap = |addr: &str, cn: &str| {
+            let mut actor = make_adapter_actor_defexp(addr, cn);
+            actor
+                .add_attribute(
+                    Attribute::builder(key::DEVICE_AUTHORITY)
+                        .value(key::AUTHORITY_METHOD_BOOTSTRAP),
+                )
+                .unwrap();
+            actor
+        };
+        assert!(deny.refuses(&bootstrap("fd5a:5052::7", "laptop-7.zpr"), vs_addr));
+        assert!(!deny.refuses(&bootstrap("fd5a:5052::7", "innocent.zpr"), vs_addr));
+        assert!(!deny.refuses(
+            &make_adapter_actor_defexp("fd5a:5052::7", "laptop-7.zpr"),
+            vs_addr
+        ));
+        assert!(!deny.refuses(&bootstrap("fd5a:5052::5", config::VS_CN), vs_addr));
     }
 }

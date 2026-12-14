@@ -8,7 +8,7 @@
 //! calling node's session and the approval still hold, and the actor's
 //! address (the one it carries, or one from the pool). For an adapter, one
 //! commit writes the actor, with its session (the connect's log position),
-//! and its docking at the node; for a node, the node if it is new and the
+//! and its docking at the node; for a node, which must have joined, the
 //! link's edge. Only then is memory brought in line. So a caller that goes
 //! away, or a commit whose reply is lost, never leaves an adapter without
 //! its docking, or an address taken that no actor holds.
@@ -25,9 +25,9 @@ use super::join::{Placed, place, release_drawn};
 use super::mark::Scope;
 use super::{About, Committed, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
-use crate::connection_control::{Approved, ConnectionControl, actor_session};
+use crate::connection_control::{Approved, actor_session};
 use crate::counters::CounterType;
-use crate::db::{ActorChange, DbOp, HeldActorWrites, LinkRepo, Node, NodeRepo};
+use crate::db::{ActorChange, DbOp, HeldActorWrites, LinkRepo, NodeRepo};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use crate::topology_mgr::TopoOps;
@@ -103,8 +103,8 @@ struct Plan {
     /// The address drawn from the pool for it, returned if the connect is
     /// not applied.
     drawn: Option<IpAddr>,
-    /// The actor store's change: the adapter, or a node not yet in the
-    /// router.
+    /// The actor store's change: the adapter (a node keeps the actor its join
+    /// wrote).
     actors: Option<ActorChange>,
     /// For a node, the link to install between it and the calling node, if
     /// the router does not have it yet.
@@ -132,9 +132,7 @@ impl Plan {
 /// commit, apply, under the interim locks `authorizeConnect` took and in the
 /// order the disconnect takes them (`journal::disconnect::run`): the
 /// topology operation lock, the node commit lock, then the actor store's
-/// writes. An actor whose bootstrap credential is on the denylist is
-/// refused, read under those locks before the plan. A connect revokes
-/// nothing, but its mark covers the address the
+/// writes. A connect revokes nothing, but its mark covers the address the
 /// actor carries, whose holder's record it can replace (the visa service's
 /// own adapter).
 ///
@@ -147,8 +145,6 @@ pub(super) async fn run(
 ) -> Result<Committed, StoreError> {
     let topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    // Read under the applier's locks, before the plan, as a join reads it.
-    let denylisted = ConnectionControl::bootstrap_denylisted(asm, &request.approved.actor).await;
     let preset = request.approved.actor.get_zpr_addr().copied();
     let in_progress = asm
         .journal
@@ -157,11 +153,7 @@ pub(super) async fn run(
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
 
     let position = asm.journal.position() + 1;
-    let mut plan = if denylisted {
-        Plan::none(Outcome::Rejected("not authorized".into()), None)
-    } else {
-        plan(asm, request, position, &actor_writes)
-    };
+    let mut plan = plan(asm, request, position, &actor_writes);
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &request.via,
@@ -248,6 +240,12 @@ fn plan(asm: &Assembly, request: &Connect, position: u64, actor_writes: &HeldAct
     // may have run without this actor: superseded, the node retries and the
     // actor is judged under the current policy.
     let approved = &request.approved.actor;
+    // The denylist, in memory, on the applier: an add queued before this
+    // connect refuses it, one queued after removes the actor it admits
+    // (`journal::denylist`).
+    if asm.denylist.refuses(approved, asm.config.get_vs_addr()) {
+        return Plan::none(Outcome::Rejected("not authorized".into()), None);
+    }
     if !crate::vsapi_worker::approved_under_current_policy(asm, approved) {
         return Plan::none(Outcome::Superseded(POLICY_MOVED.into()), None);
     }
@@ -260,7 +258,7 @@ fn plan(asm: &Assembly, request: &Connect, position: u64, actor_writes: &HeldAct
         .add_attribute(Attribute::builder(key::ZPR_ADDR).value(addr.to_string()))
         .expect("an address attribute is valid");
     let planned = if actor.is_node() {
-        plan_node(asm, request.via, actor, actor_writes)
+        plan_node(asm, request.via, actor)
     } else {
         plan_adapter(asm, request.via, actor, position, actor_writes)
     };
@@ -308,55 +306,42 @@ fn plan_adapter(
     })
 }
 
-/// The plan of a node coming up over a link to `via`: the node's record if
-/// it is not in the router yet, and the link's edge. A node in the router
-/// keeps its actor; one already linked to `via` gets its edge written again,
-/// which repairs a store that missed it.
+/// Why a node's connect through another node is refused when the node has
+/// not joined: a node joins itself first (`authenticate`), and then comes up
+/// over a link.
+pub const NOT_JOINED: &str = "a node must join before it connects through another node";
+
+/// The plan of a node coming up over a link to `via`: the link's edge. The
+/// node must have joined ([NOT_JOINED]): its actor is the one its join wrote,
+/// and stays. One already linked to `via` gets its edge written again, which
+/// repairs a store that missed it.
 ///
 /// ## Errors
-/// Why it is refused: policy does not describe the link, or a new node's
-/// record cannot be written.
-fn plan_node(
-    asm: &Assembly,
-    via: IpAddr,
-    actor: Actor,
-    actor_writes: &HeldActorWrites,
-) -> Result<Plan, String> {
+/// Why it is refused: the node has not joined, or policy does not describe
+/// the link.
+fn plan_node(asm: &Assembly, via: IpAddr, actor: Actor) -> Result<Plan, String> {
     let addr = *actor.get_zpr_addr().expect("the plan gave it an address");
     // The router refuses a link from a node to itself, so the plan does too:
     // a commit memory cannot follow must never land.
     if addr == via {
         return Err("a node cannot connect through itself".into());
     }
+    if !asm.topo_mgr.has_node(&addr) {
+        return Err(NOT_JOINED.into());
+    }
     let link = asm
         .policy_mgr
         .get_current_snapshot()
         .describe_link(&via, &addr)
         .map_err(|e| format!("{e}"))?;
-    let mut ops = Vec::new();
-    let actors = if asm.topo_mgr.has_node(&addr) {
-        None
-    } else {
-        // A node new to the router: its record replaces whatever is stored at
-        // the address, as a fresh join's does.
-        let node = Node::new_from_node_actor(&actor).map_err(|e| format!("{e}"))?;
-        ops.extend(NodeRepo::removal_ops(&addr));
-        let actors = actor_writes
-            .plan_join(&[], &actor, &asm.policy_service_names(), true)
-            .map_err(|e| format!("{e}"))?;
-        ops.extend(actor_writes.ops(&actors).map_err(|e| format!("{e}"))?);
-        ops.extend(NodeRepo::record_ops(&node).map_err(|e| format!("{e}"))?);
-        Some(actors)
-    };
     let linked = asm.topo_mgr.get_peers(&addr).contains(&via);
-    ops.push(LinkRepo::edge_add_op(&via, &addr));
     Ok(Plan {
         outcome: Outcome::Applied,
         actor: Some(actor),
         drawn: None,
-        actors,
+        actors: None,
         link: (!linked).then_some(link),
-        ops,
+        ops: vec![LinkRepo::edge_add_op(&via, &addr)],
     })
 }
 
@@ -375,7 +360,6 @@ fn apply(
     let addr = *actor
         .get_zpr_addr()
         .expect("a connected actor has an address");
-    let new_node = actor.is_node() && plan.actors.is_some();
     if let Some(actors) = plan.actors {
         for _ in 0..actors.rejected_claims() {
             asm.counters.incr(CounterType::HostnameClaimRejected);
@@ -383,9 +367,6 @@ fn apply(
         actor_writes.apply(actors);
     }
     if actor.is_node() {
-        if new_node {
-            asm.counters.remove_node_info(&addr);
-        }
         let snapshot = asm.policy_mgr.get_current_snapshot();
         let links = plan
             .link
@@ -560,10 +541,7 @@ mod tests {
                 Attribute::builder(key::DEVICE_AUTHORITY).value(key::AUTHORITY_METHOD_BOOTSTRAP),
             )
             .unwrap();
-        crate::db::BootstrapDenylist::new(asm.state_db.clone())
-            .add("adapter-357c")
-            .await
-            .unwrap();
+        crate::test_helpers::denylist(&asm, "adapter-357c").await;
         let before = db.dump(&["actor:", "node:"]);
         let outcome = connect(&asm, request).await.unwrap().unwrap_err();
         assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}");
@@ -580,5 +558,105 @@ mod tests {
         let outcome = connect(&asm, request).await.unwrap().unwrap_err();
         assert_eq!(outcome, Outcome::Superseded(CALLER_GONE.into()));
         assert_eq!(db.dump(&["actor:", "node:"]), before);
+    }
+
+    /// [fixture], with the adapter admitted by its bootstrap key under CN
+    /// `adapter-357c`.
+    async fn bootstrap_fixture(via: &str, adapter: &str) -> (Arc<Assembly>, Arc<FakeDb>, Connect) {
+        let (asm, db, mut request) = fixture(via, adapter).await;
+        request
+            .approved
+            .actor
+            .add_attribute(
+                Attribute::builder(key::DEVICE_AUTHORITY).value(key::AUTHORITY_METHOD_BOOTSTRAP),
+            )
+            .unwrap();
+        (asm, db, request)
+    }
+
+    /// The denylist race, on the connect (zl-zipline#358): an add that comes
+    /// after the connect removes the adapter, undocked, in the add's own
+    /// commit; its node stays.
+    #[tokio::test]
+    async fn test_a_denylist_add_after_a_connect_removes_the_adapter_in_its_commit() {
+        let (asm, _db, request) = bootstrap_fixture("fd5a:5052:c0::31", "fd5a:5052:90de::31").await;
+        let via: IpAddr = "fd5a:5052:c0::31".parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:90de::31".parse().unwrap();
+        connect(&asm, request).await.unwrap().unwrap();
+        let before = asm.journal.position();
+        let added = crate::test_helpers::denylist(&asm, "adapter-357c").await;
+        assert_eq!(added.position, before + 1, "one commit");
+        assert_eq!(
+            added.reply,
+            Some(super::super::Reply::DenylistAdded {
+                cn: "adapter-357c".into(),
+                id: 1,
+                revoked: vec![adapter],
+            })
+        );
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(asm.actor_mgr.get_docking_node_for_adapter(&adapter), None);
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&via)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// The denylist race, on the connect: a connect whose caller went away
+    /// after its commit is still removed by a later add (on `main`, a
+    /// cancelled `authorizeConnect` skipped its post-persist check).
+    #[tokio::test]
+    async fn test_a_connect_whose_caller_went_away_is_removed_by_a_later_add() {
+        let (asm, _db, request) = bootstrap_fixture("fd5a:5052:c0::32", "fd5a:5052:90de::32").await;
+        let via: IpAddr = "fd5a:5052:c0::32".parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:90de::32".parse().unwrap();
+        let (parked, resume) = race_gate::arm(via, race_gate::Point::AfterCommit);
+        let caller = tokio::spawn({
+            let asm = asm.clone();
+            async move { connect(&asm, request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the connect must reach its commit");
+        race_gate::disarm(&via);
+        caller.abort();
+        resume.notify_one();
+        super::super::join::tests::wait_for_actor(&asm, adapter).await;
+        crate::test_helpers::denylist(&asm, "adapter-357c").await;
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&adapter)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A node connecting through another node must have joined: one that
+    /// has not is refused in the plan and changes nothing.
+    #[tokio::test]
+    async fn test_a_node_that_has_not_joined_is_refused() {
+        let (asm, db, mut request) = fixture("fd5a:5052:c0::33", "fd5a:5052:90de::33").await;
+        request.approved.actor =
+            make_node_actor_defexp("fd5a:5052:c0::34", "node-c0-34", "[fd5a:5052::1]:1");
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        request
+            .approved
+            .actor
+            .add_attribute(Attribute::builder(key::VINST).value(vinst.to_string()))
+            .unwrap();
+        let before = db.dump(&["actor:", "node:", "link"]);
+        let outcome = connect(&asm, request).await.unwrap().unwrap_err();
+        assert_eq!(outcome, Outcome::Rejected(NOT_JOINED.into()));
+        assert_eq!(db.dump(&["actor:", "node:", "link"]), before);
     }
 }

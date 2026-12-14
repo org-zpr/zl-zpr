@@ -804,8 +804,8 @@ type VisaRewrite = Option<(HashMap<IpAddr, NodeState>, String, SystemTime)>;
 pub struct VisaRevocation {
     /// Each visa it changes, with what it becomes.
     rewrites: Vec<(u64, VisaRewrite)>,
-    /// The node whose copies are dropped, if any.
-    departed: Option<IpAddr>,
+    /// The nodes whose copies are dropped.
+    departed: Vec<IpAddr>,
     /// How many of the visas it rewrites it revokes.
     revoked: u64,
 }
@@ -838,18 +838,19 @@ impl VisaRevocation {
 
 impl HeldVisaWrites<'_> {
     /// Plan the revocation of every live visa whose source or destination is
-    /// one of `actors`, and of every live visa the node `departed` holds a copy
-    /// of. Every copy of such a visa goes `PendingRevoke`, so VSS housekeeping
-    /// revokes it from the nodes still holding it, except `departed`'s own
-    /// copy, which is dropped: that node is gone and can never acknowledge a
-    /// revoke. A visa left with no copy is deleted. Pure: reads the image only.
+    /// one of `actors`, and of every live visa one of the nodes `departed`
+    /// holds a copy of. Every copy of such a visa goes `PendingRevoke`, so VSS
+    /// housekeeping revokes it from the nodes still holding it, except the
+    /// `departed` nodes' own copies, which are dropped: those nodes are gone
+    /// and can never acknowledge a revoke. A visa left with no copy is deleted.
+    /// Pure: reads the image only.
     ///
     /// ## Errors
     /// A serialization error.
     pub fn plan_revocation(
         &self,
         actors: &[IpAddr],
-        departed: Option<IpAddr>,
+        departed: &[IpAddr],
     ) -> Result<VisaRevocation, StoreError> {
         self.plan(actors, departed, true)
     }
@@ -867,7 +868,7 @@ impl HeldVisaWrites<'_> {
         actors: &[IpAddr],
         node: IpAddr,
     ) -> Result<VisaRevocation, StoreError> {
-        self.plan(actors, Some(node), false)
+        self.plan(actors, &[node], false)
     }
 
     /// Plan what a relay's bootstrap request does to the visas of the joiner
@@ -947,7 +948,7 @@ impl HeldVisaWrites<'_> {
         }
         Ok(VisaRevocation {
             rewrites,
-            departed: None,
+            departed: Vec::new(),
             revoked,
         })
     }
@@ -1016,12 +1017,12 @@ impl HeldVisaWrites<'_> {
     }
 
     /// [Self::plan_revocation] and [Self::plan_reset]: with
-    /// `revoke_departed_copies`, a visa `departed` holds a copy of is revoked
-    /// like those of `actors`; without, only `departed`'s copy is dropped.
+    /// `revoke_departed_copies`, a visa one of `departed` holds a copy of is
+    /// revoked like those of `actors`; without, only their copies are dropped.
     fn plan(
         &self,
         actors: &[IpAddr],
-        departed: Option<IpAddr>,
+        departed: &[IpAddr],
         revoke_departed_copies: bool,
     ) -> Result<VisaRevocation, StoreError> {
         let store = self.inner.store.read().unwrap();
@@ -1038,7 +1039,7 @@ impl HeldVisaWrites<'_> {
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        plan_rewrites(&store, ids, departed, |id| {
+        plan_rewrites(&store, ids, departed.to_vec(), |id| {
             revoke_departed_copies || of_actors.contains(&id)
         })
     }
@@ -1067,7 +1068,7 @@ impl HeldVisaWrites<'_> {
     /// A serialization error.
     pub fn plan_revocation_of(&self, ids: &[u64]) -> Result<VisaRevocation, StoreError> {
         let store = self.inner.store.read().unwrap();
-        plan_rewrites(&store, ids.to_vec(), None, |_| true)
+        plan_rewrites(&store, ids.to_vec(), Vec::new(), |_| true)
     }
 
     /// The store ops that commit `revocation`.
@@ -1101,8 +1102,8 @@ impl HeldVisaWrites<'_> {
                     if let Some(entry) = store.visas.get_mut(&id) {
                         entry.node_states = states;
                     }
-                    if let Some(node) = revocation.departed {
-                        unindex_node(&mut store, &node, id);
+                    for node in &revocation.departed {
+                        unindex_node(&mut store, node, id);
                     }
                 }
             }
@@ -1111,14 +1112,14 @@ impl HeldVisaWrites<'_> {
 }
 
 /// The revocation of the live visas `ids` (sorted, without duplicates) in
-/// `store`, shared by every plan of [HeldVisaWrites]: `departed`'s copy is
-/// dropped from each, and each one `revoke` picks is revoked (every copy left
+/// `store`, shared by every plan of [HeldVisaWrites]: the `departed` nodes'
+/// copies are dropped from each, and each one `revoke` picks is revoked (every copy left
 /// goes `PendingRevoke`; a visa with no copy left is deleted). A visa no longer
 /// live is left out.
 fn plan_rewrites(
     store: &VisaStoreInner,
     ids: Vec<u64>,
-    departed: Option<IpAddr>,
+    departed: Vec<IpAddr>,
     revoke: impl Fn(u64) -> bool,
 ) -> Result<VisaRevocation, StoreError> {
     let mut rewrites = Vec::new();
@@ -1128,8 +1129,8 @@ fn plan_rewrites(
             continue;
         };
         let mut states = entry.node_states.clone();
-        if let Some(node) = departed {
-            states.remove(&node);
+        for node in &departed {
+            states.remove(node);
         }
         if revoke(id) {
             revoked += 1;
@@ -1445,7 +1446,7 @@ mod test {
         .unwrap();
         let held = repo.hold().await;
         let revocation = held
-            .plan_revocation(&[md(node).five_tuple.source_addr], None)
+            .plan_revocation(&[md(node).five_tuple.source_addr], &[])
             .unwrap();
         let expiries: Vec<_> = held
             .ops(&revocation)

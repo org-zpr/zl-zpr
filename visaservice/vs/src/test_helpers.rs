@@ -772,6 +772,20 @@ pub fn make_container_bytes(maj: u32, min: u32, patch: u32, policy: &[u8]) -> Ve
 // Shared by `visa_reconciler` (the sweep itself) and `event_mgr` (the handlers that
 // drive it), so they live here rather than in either module's test block.
 
+/// Put `cn` on `asm`'s bootstrap denylist as an administrator does: one
+/// denylist add on the journal, which also removes every actor the CN
+/// admitted. Returns its outcome record.
+pub async fn denylist(asm: &Arc<Assembly>, cn: &str) -> crate::journal::Committed {
+    crate::journal::change_denylist(
+        asm,
+        crate::journal::Denylist::Add { cn: cn.to_string() },
+        crate::journal::OpId::mint(),
+        crate::journal::Requester::Service("test"),
+    )
+    .await
+    .expect("the denylist add is carried out")
+}
+
 /// Build an assembly with two docked adapters (`::4000::a`/`::4000::b`) whose
 /// nodes are in the topology. `with_link` controls whether a route exists.
 /// The default (empty) policy denies everything (NoMatch), so with a route

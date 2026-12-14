@@ -27,7 +27,7 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect], [join], [open], [connect], [reauthorize]).
+//! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist]).
 //!
 //! # The interim rule
 //!
@@ -46,6 +46,7 @@
 
 pub(crate) mod bootstrap;
 pub(crate) mod connect;
+pub(crate) mod denylist;
 pub(crate) mod disconnect;
 pub(crate) mod join;
 pub mod mark;
@@ -72,7 +73,10 @@ use mark::InvalidationMark;
 
 pub use bootstrap::{Bootstrap, bootstrap};
 pub use connect::{Connect, connect};
-pub use disconnect::{Disconnect, disconnect, disconnect_actor, disconnect_session};
+pub use denylist::{Denylist, change_denylist};
+#[cfg(test)]
+pub use disconnect::disconnect;
+pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
 pub use join::{Join, join};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
@@ -175,6 +179,8 @@ pub enum OpKind {
     /// A node's `reauthorize` of an actor: a login, a renewal or a logout
     /// ([reauthorize]).
     Reauthorize(Reauthorize),
+    /// An administrator's change to the bootstrap-key denylist ([denylist]).
+    Denylist(Denylist),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -209,11 +215,35 @@ pub enum Outcome {
     Superseded(String),
 }
 
-/// An operation's outcome record: its log position and how it ended.
+/// An operation's outcome record: its log position, how it ended, and for
+/// a kind whose caller needs to know what it did beyond that, its reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Committed {
     pub position: u64,
     pub outcome: Outcome,
+    /// What the operation did, for its caller: kept with the outcome, so a
+    /// retry with the same identity gets the same reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Reply>,
+}
+
+/// What an operation did, beyond how it ended, for the caller's reply: only
+/// the kinds whose caller needs it, and only what it needs. It lands in the
+/// outcome record, never in the summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    /// A denylist add: the CN it put on the list, its entry id, and the
+    /// actors the CN admitted, which it removed.
+    DenylistAdded {
+        cn: String,
+        id: u64,
+        revoked: Vec<IpAddr>,
+    },
+    /// A denylist removal: the id of the entry it removed.
+    DenylistRemoved { id: u64 },
+    /// A denylist clear: the ids of the entries it removed.
+    DenylistCleared { ids: Vec<u64> },
 }
 
 /// The fields of an operation's summary that its kind decides
@@ -491,11 +521,27 @@ impl Journal {
         op: &Operation,
         outcome: Outcome,
         about: About,
+        ops: Vec<DbOp>,
+    ) -> Result<Committed, StoreError> {
+        self.commit_with_reply(op, outcome, None, about, ops).await
+    }
+
+    /// [Self::commit], with the operation's `reply` in its outcome record.
+    ///
+    /// ## Errors
+    /// See [Self::commit].
+    pub(crate) async fn commit_with_reply(
+        &self,
+        op: &Operation,
+        outcome: Outcome,
+        reply: Option<Reply>,
+        about: About,
         mut ops: Vec<DbOp>,
     ) -> Result<Committed, StoreError> {
         let committed = Committed {
             position: self.position() + 1,
             outcome,
+            reply,
         };
         let fence = self.fence();
         let planned = ops.len();
@@ -845,6 +891,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::RegisterVss(request) => register_vss::run(asm, op, request).await,
         OpKind::Connect(request) => connect::run(asm, op, request).await,
         OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
+        OpKind::Denylist(change) => denylist::run(asm, op, change).await,
     }
 }
 
@@ -1158,7 +1205,8 @@ mod tests {
             first,
             Committed {
                 position: 1,
-                outcome: Outcome::Applied
+                outcome: Outcome::Applied,
+                reply: None,
             }
         );
         assert_eq!(queued_retry.await.unwrap().unwrap(), first);

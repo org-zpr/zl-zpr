@@ -1229,25 +1229,6 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
             net_mgr::aaa_network_for_node(&node_zpr_addr),
         );
 
-        // PR #42 review (P1): the node is persisted -- re-check the denylist to
-        // close the check-then-persist race with an admin revocation. A hit
-        // disconnects the node. Checked before the node is announced, so its
-        // peers are never proposed a node the check removes (zl-zipline#323).
-        // A caller that goes away before this leaves it to the periodic sweep.
-        if let Err(e) = self
-            .asm
-            .cc
-            .enforce_denylist_after_persist(&self.asm, &node_actor)
-            .await
-        {
-            warn!(target: API, "node authentication revoked post-persist for {}: {}", node_cn, e);
-            return self.ok_with_authenticate_error(
-                results,
-                vsapi::ErrorCode::AuthError,
-                "authentication failed: not authorized",
-            );
-        }
-
         // The join has committed: announce it and tell the node's peers.
         if let Err(e) = self
             .asm
@@ -1589,27 +1570,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         let actor_addr = *actor
             .get_zpr_addr()
             .expect("a connected actor has an address");
-
-        // PR #42 review (P1): the actor is persisted — re-check the denylist
-        // to close the check-then-persist race with an admin revocation. On a
-        // hit the gate has already disconnected the actor; report the same
-        // uniform credential rejection a pre-check hit gets.
-        if let Err(e) = self
-            .asm
-            .cc
-            .enforce_denylist_after_persist(&self.asm, &actor)
-            .await
-        {
-            warn!(target: API, "connection authorization revoked post-persist for node {:?}: {}", connect_via, e);
-            let mut err_builder = results.get().init_resp().init_error();
-            write_error(
-                &mut err_builder,
-                vsapi::ErrorCode::AuthError,
-                "adapter authorization failed: not authorized",
-            );
-            self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
-            return Ok(());
-        }
 
         {
             let expires_val = if let Some(exp) = actor.get_authentication_expiration() {
