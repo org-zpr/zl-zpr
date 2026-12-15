@@ -2417,8 +2417,9 @@ pub(crate) mod tests {
     }
 
     /// A login whose `reauthorize` answer never comes (the RPC timed out
-    /// after the visa service may have committed it) is cleaned up with a
-    /// device-only `reauthorize` before it is reported as failed.
+    /// after the visa service may have committed it) is sent once more
+    /// under the same `opId`, and when that is not answered either, cleaned
+    /// up with a device-only `reauthorize` before it is reported as failed.
     #[tokio::test]
     async fn an_indeterminate_login_is_cleaned_up() {
         LocalSet::new()
@@ -2443,7 +2444,11 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     reauth_shapes(&fake),
-                    vec![with_user("vs-nonce-1"), device_only()]
+                    vec![
+                        with_user("vs-nonce-1"),
+                        with_user("vs-nonce-1"),
+                        device_only()
+                    ]
                 );
             })
             .await;

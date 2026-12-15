@@ -487,6 +487,24 @@ impl VisaMgr {
         }
         let visa_id =
             crate::core_visas::issue_vss_visa(&asm, node_addr, vss_addr.port(), session).await?;
+        self.vss_visas_by_id(node_addr, Some(visa_id)).await
+    }
+
+    /// The VSS visa `visa_id` of `node_addr`, read from the store and made
+    /// ready to grant to the node, or none if `visa_id` is none (the relay
+    /// gets no VSS visa): what a `registerVss` answers with, the first time
+    /// and on a retry.
+    ///
+    /// ## Errors
+    /// The visa cannot be read, or is gone (revoked or purged).
+    pub async fn vss_visas_by_id(
+        &self,
+        node_addr: &IpAddr,
+        visa_id: Option<u64>,
+    ) -> Result<Vec<Visa>, ServiceError> {
+        let Some(visa_id) = visa_id else {
+            return Ok(Vec::new());
+        };
         let visa = self.repo.get_visa_by_id(visa_id)?;
         Ok(vec![
             self.actualize_visa_for_target_node(visa, node_addr).await?,

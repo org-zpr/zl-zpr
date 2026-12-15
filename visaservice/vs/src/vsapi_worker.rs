@@ -25,7 +25,7 @@ use crate::config;
 use crate::counters::CounterType;
 use crate::error::{ServiceError, StoreError};
 use crate::event_mgr::VsEvent;
-use crate::journal::Outcome;
+use crate::journal::{OpId, Outcome};
 use crate::link_state::validate_snapshot;
 use crate::listeners::{
     ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
@@ -172,6 +172,12 @@ struct VSGateImpl {
     lan_addr: Option<SocketAddr>,
 }
 
+/// The answer to a call from a handle whose session has ended.
+const NOT_CONNECTED: (vsapi::ErrorCode, &str) = (
+    vsapi::ErrorCode::AuthRequired,
+    "node is no longer connected; re-authenticate",
+);
+
 #[allow(dead_code)]
 struct VSHandleImpl {
     asm: Arc<Assembly>,
@@ -264,6 +270,102 @@ impl VSHandleImpl {
             .get_attribute(key::SESSION)
             .and_then(|a| a.get_single_value().ok().map(str::to_string));
         stored_session == self.session
+    }
+
+    /// The identity of a request this handle's node named `wire` (its
+    /// `opId`): scoped to the node's CN ([OpId::of_node]). Refused unless
+    /// `wire` is 16 bytes.
+    fn request_id(&self, wire: &[u8]) -> Result<OpId, &'static str> {
+        let wire: &[u8; 16] = wire.try_into().map_err(|_| "opId must be 16 bytes")?;
+        let cn = self.node.get_cn().ok_or("node has no CN")?;
+        Ok(OpId::of_node(cn, wire))
+    }
+
+    /// The first try of a `registerVss` named `id`: prepare the node's VSS
+    /// visa, then register the VSS at `vss` on the applier. Returns the
+    /// visas to grant, or the error to answer with.
+    async fn register_vss_once(
+        &self,
+        id: OpId,
+        node: &IpAddr,
+        vss: SocketAddr,
+    ) -> Result<Vec<zpr::vsapi_types::Visa>, (vsapi::ErrorCode, &'static str)> {
+        // The node's VSS visa, on the visa path, prepared first so a registration
+        // whose visa cannot be issued replaces nothing: issued only while this
+        // handle's session is still current.
+        let prepared = self
+            .asm
+            .visa_mgr
+            .post_register_vss_visas_for_node(self.asm.clone(), node, &vss, self.session.as_deref())
+            .await;
+
+        // Test seam (zl-zipline#248): a revoke landing between the preparation and
+        // the grant. Compiled out of release.
+        #[cfg(test)]
+        crate::visareq_worker::race_gate::pause_if_gated(
+            node,
+            crate::visareq_worker::race_gate::Point::BeforeGrant,
+        )
+        .await;
+
+        // A visa that cannot be issued leaves the registration as it is. A superseded
+        // handle is told to re-authenticate rather than hear about the failure.
+        let initial_visas = match prepared {
+            Ok(visas) => visas,
+            Err(e) if self.node_is_live().await => {
+                error!(target: API, "failed to initialize node VSS for {:?}: {}", self.node.get_cn(), e);
+                return Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"));
+            }
+            Err(_) => {
+                warn!(target: API, "register_vss from superseded handle {:?}: refused", self.node.get_cn());
+                return Err(NOT_CONNECTED);
+            }
+        };
+
+        // The registration itself is a control operation on the journal's applier: it
+        // records the VSS address and starts the node's VSS worker, if the node is still
+        // in this handle's session. Its outcome record keeps the VSS visa's id, so a
+        // retry is answered with the same visa.
+        let request = crate::journal::RegisterVss {
+            addr: *node,
+            session: self.session.clone(),
+            vss,
+            vss_visa: initial_visas.first().map(|visa| visa.issuer_id),
+        };
+        match crate::journal::register_vss(&self.asm, id, request).await {
+            Ok(committed) => self.registered_vss_visas(node, committed).await,
+            Err(e) => {
+                error!(target: API, "failed to register VSS for {:?}: {}", self.node.get_cn(), e);
+                Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"))
+            }
+        }
+    }
+
+    /// The visas to grant for the `registerVss` of `node` that ended as
+    /// `committed`: the VSS visa its outcome record names, read from the
+    /// store, if it applied. One that did not apply was superseded: the
+    /// node's session ended, so it re-authenticates. The visa is gone if it
+    /// was revoked or purged since: the node registers again.
+    async fn registered_vss_visas(
+        &self,
+        node: &IpAddr,
+        committed: crate::journal::Committed,
+    ) -> Result<Vec<zpr::vsapi_types::Visa>, (vsapi::ErrorCode, &'static str)> {
+        let visa = match (committed.outcome, committed.reply) {
+            (Outcome::Applied, Some(crate::journal::Reply::VssRegistered { visa })) => visa,
+            (outcome, _) => {
+                warn!(target: API, "register_vss from superseded handle {:?}: refused ({outcome:?})", self.node.get_cn());
+                return Err(NOT_CONNECTED);
+            }
+        };
+        self.asm
+            .visa_mgr
+            .vss_visas_by_id(node, visa)
+            .await
+            .map_err(|e| {
+                error!(target: API, "failed to read the VSS visa of {:?}: {}", self.node.get_cn(), e);
+                (vsapi::ErrorCode::Internal, "failed to initialize node VSS")
+            })
     }
 
     /// Squash (but log) any errors.
@@ -1227,91 +1329,34 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         }
 
         let saddr: SocketAddr = vss_sockaddr.into();
-
-        // The node's VSS visa, on the visa path, prepared first so a registration
-        // whose visa cannot be issued replaces nothing: issued only while this
-        // handle's session is still current.
-        let prepared = self
-            .asm
-            .visa_mgr
-            .post_register_vss_visas_for_node(
-                self.asm.clone(),
-                node_zpr_addr,
-                &saddr,
-                self.session.as_deref(),
-            )
-            .await;
-
-        // Test seam (zl-zipline#248): a revoke landing between the preparation and
-        // the grant. Compiled out of release.
-        #[cfg(test)]
-        crate::visareq_worker::race_gate::pause_if_gated(
-            node_zpr_addr,
-            crate::visareq_worker::race_gate::Point::BeforeGrant,
-        )
-        .await;
-
-        // A visa that cannot be issued leaves the registration as it is. A superseded
-        // handle is told to re-authenticate rather than hear about the failure.
-        let initial_visas = match prepared {
-            Ok(visas) => visas,
-            Err(e) if self.node_is_live().await => {
-                error!(target: API, "failed to initialize node VSS for {:?}: {}", self.node.get_cn(), e);
-                let res_builder = res.get().init_res();
-                let mut err_builder = res_builder.init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::Internal,
-                    "failed to initialize node VSS",
-                );
-                return Ok(());
-            }
-            Err(_) => {
-                warn!(target: API, "register_vss from superseded handle {:?}: refused", self.node.get_cn());
-                let res_builder = res.get().init_res();
-                let mut err_builder = res_builder.init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::AuthRequired,
-                    "node is no longer connected; re-authenticate",
-                );
+        let id = match self.request_id(params.get()?.get_op_id()?) {
+            Ok(id) => id,
+            Err(why) => {
+                let mut err_builder = res.get().init_res().init_error();
+                write_error(&mut err_builder, vsapi::ErrorCode::ParamError, why);
                 return Ok(());
             }
         };
 
-        // The registration itself is a control operation on the journal's applier: it
-        // records the VSS address and starts the node's VSS worker, if the node is still
-        // in this handle's session.
-        let request = crate::journal::RegisterVss {
-            addr: *node_zpr_addr,
-            session: self.session.clone(),
-            vss: saddr,
-        };
-        match crate::journal::register_vss(&self.asm, request).await {
-            Ok(crate::journal::Outcome::Applied) => {}
-            Ok(outcome) => {
-                warn!(target: API, "register_vss from superseded handle {:?}: refused ({outcome:?})", self.node.get_cn());
-                let res_builder = res.get().init_res();
-                let mut err_builder = res_builder.init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::AuthRequired,
-                    "node is no longer connected; re-authenticate",
-                );
-                return Ok(());
-            }
+        // A retry of a registration that got no answer is answered from its
+        // outcome record, with the VSS visa the first try prepared, read again
+        // from the store; otherwise this is the first try.
+        let registered = match self.asm.journal.outcome_of(&id).await {
+            Ok(Some(committed)) => self.registered_vss_visas(node_zpr_addr, committed).await,
+            Ok(None) => self.register_vss_once(id, node_zpr_addr, saddr).await,
             Err(e) => {
-                error!(target: API, "failed to register VSS for {:?}: {}", self.node.get_cn(), e);
-                let res_builder = res.get().init_res();
-                let mut err_builder = res_builder.init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::Internal,
-                    "failed to initialize node VSS",
-                );
+                error!(target: API, "failed to read the registerVss outcome for {:?}: {}", self.node.get_cn(), e);
+                Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"))
+            }
+        };
+        let initial_visas = match registered {
+            Ok(visas) => visas,
+            Err((code, msg)) => {
+                let mut err_builder = res.get().init_res().init_error();
+                write_error(&mut err_builder, code, msg);
                 return Ok(());
             }
-        }
+        };
 
         // The atomic grant (zl-zipline#248): the visas were prepared before the
         // registration applied, and one may have been revoked, acknowledged or quarantined meanwhile (a
@@ -1540,27 +1585,60 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             return Ok(());
         }
 
-        let req = ReauthRequest::try_from(params.get()?.get_req()?)
+        let params = params.get()?;
+        let req = ReauthRequest::try_from(params.get_req()?)
             .map_err(|e| capnp::Error::failed(format!("failed to parse ReauthRequest: {}", e)))?;
         let zpr_addr = req.zpr_addr;
         let blobs = req.blobs;
+        let id = match self.request_id(params.get_op_id()?) {
+            Ok(id) => id,
+            Err(why) => {
+                let mut err_builder = results.get().init_resp().init_error();
+                write_error(&mut err_builder, vsapi::ErrorCode::ParamError, why);
+                return Ok(());
+            }
+        };
 
         let connect_via = self.node.get_zpr_addr().unwrap();
         self.update_last_seen_time(connect_via).await;
 
-        let actor = match self
-            .asm
-            .cc
-            .reauthorize_actor(
-                self.asm.clone(),
-                zpr_addr,
-                blobs,
-                connect_via,
-                self.session.as_deref(),
-            )
-            .await
-        {
-            Ok(actor) => actor,
+        // A retry of a reauthorize that got no answer is answered from its
+        // outcome record: its blobs are not checked again (a login's nonce is
+        // spent), and it is not applied again. Otherwise this is the first try.
+        let auth_expires = match self.asm.journal.outcome_of(&id).await {
+            Ok(Some(committed)) => match (committed.outcome, committed.reply) {
+                (Outcome::Applied, Some(crate::journal::Reply::Reauthorized { auth_expires })) => {
+                    Ok(auth_expires)
+                }
+                (outcome, _) => Err(crate::connection_control::reauthorize_refusal(outcome)),
+            },
+            Ok(None) => self
+                .asm
+                .cc
+                .reauthorize_actor_as(
+                    id,
+                    self.asm.clone(),
+                    zpr_addr,
+                    blobs,
+                    connect_via,
+                    self.session.as_deref(),
+                )
+                .await
+                .map(|actor| {
+                    let dt: DateTime<Utc> = connect_auth_expires(&actor).into();
+                    info!(
+                        target: API,
+                        "reauthorized {} {:?} at address {zpr_addr} (expires {})",
+                        if actor.is_node() { "node" } else { "adapter" },
+                        actor.get_cn(),
+                        dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    );
+                    connect_auth_expires_secs(&actor)
+                }),
+            Err(e) => Err(e),
+        };
+        let auth_expires = match auth_expires {
+            Ok(auth_expires) => auth_expires,
             Err(e) => {
                 info!(target: API, "reauthorize failed for actor {zpr_addr} via node {:?}: {}", self.node.get_cn(), e);
                 let mut err_builder = results.get().init_resp().init_error();
@@ -1584,18 +1662,10 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         };
 
-        let auth_expires = connect_auth_expires(&actor);
-        {
-            let dt: DateTime<Utc> = auth_expires.into();
-            info!(
-                target: API,
-                "reauthorized {} {:?} at address {zpr_addr} (expires {})",
-                if actor.is_node() { "node" } else { "adapter" },
-                actor.get_cn(),
-                dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            );
-        }
-        let zpr_con = Connection::new(zpr_addr, auth_expires);
+        let zpr_con = Connection {
+            zpr_addr,
+            auth_expires,
+        };
         let mut resp_builder = results.get().init_resp().init_ok();
         zpr_con.write_to(&mut resp_builder);
         Ok(())
@@ -2322,13 +2392,20 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 /// lease here (previous behaviour of `authorize_connect`) told the node its
 /// authentication lasted ~100 years, so it never scheduled silent OIDC
 /// renewal.
-fn connect_auth_expires(actor: &Actor) -> SystemTime {
+pub(crate) fn connect_auth_expires(actor: &Actor) -> SystemTime {
     actor.get_authentication_expiration().unwrap_or_else(|| {
         actor
             .get_attribute(key::ZPR_ADDR)
             .expect("connected actor must carry a zpr.addr attribute")
             .get_expires()
     })
+}
+
+/// [connect_auth_expires] in Unix seconds, as a `Connection` carries it.
+pub(crate) fn connect_auth_expires_secs(actor: &Actor) -> u64 {
+    connect_auth_expires(actor)
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -2488,6 +2565,7 @@ mod tests {
                 let handle: vsapi::v_s_handle::Client =
                     capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), actor));
                 let mut req = handle.register_vss_request();
+                req.get().set_op_id(&crate::test_harness::new_op_id());
                 {
                     let mut sa = req.get().init_addr();
                     zode.write_to(&mut sa.reborrow().init_addr());
@@ -3945,6 +4023,7 @@ mod tests {
                     let handle: vsapi::v_s_handle::Client =
                         capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), actor.clone()));
                     let mut req = handle.register_vss_request();
+                    req.get().set_op_id(&crate::test_harness::new_op_id());
                     {
                         let mut sa = req.get().init_addr();
                         zode.write_to(&mut sa.reborrow().init_addr());
@@ -3998,6 +4077,7 @@ mod tests {
                     let handle: vsapi::v_s_handle::Client =
                         capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node_a));
                     let mut req = handle.register_vss_request();
+                    req.get().set_op_id(&crate::test_harness::new_op_id());
                     {
                         let mut sa = req.get().init_addr();
                         node_addr.write_to(&mut sa.reborrow().init_addr());

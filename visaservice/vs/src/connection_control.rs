@@ -117,6 +117,20 @@ pub(crate) fn actor_session(actor: &Actor) -> Option<&str> {
         .and_then(|a| a.get_single_value().ok())
 }
 
+/// The error a node is answered with for a reauthorize that did not apply,
+/// ending as `outcome`: retry later if the actor or the policy moved while it
+/// was prepared, otherwise a plain authentication refusal.
+pub(crate) fn reauthorize_refusal(outcome: crate::journal::Outcome) -> ServiceError {
+    match outcome {
+        crate::journal::Outcome::Superseded(reason)
+            if reason == crate::journal::reauthorize::STATE_MOVED =>
+        {
+            policy_moved_error()
+        }
+        _ => ApiResponseError::new_code_msg(ErrorCode::AuthError, "authentication rejected").into(),
+    }
+}
+
 /// The refusal for a write whose policy generation, or stored actor, moved
 /// before it committed (`journal::reauthorize::STATE_MOVED`):
 /// `temporarilyUnavailable` with a short
@@ -1305,8 +1319,13 @@ impl ConnectionControl {
     /// `caller_session` is the VS-API session generation (`zpr.session`) the
     /// calling handle was minted under; a node's renewal of its own actor is
     /// refused unless it is the actor's current one.
-    pub(crate) async fn reauthorize_actor(
+    ///
+    /// `id` is the operation's identity: the node names it (`opId`), so its
+    /// retry is answered from the outcome record (vsapi_worker's
+    /// `reauthorize`).
+    pub(crate) async fn reauthorize_actor_as(
         &self,
+        id: crate::journal::OpId,
         asm: Arc<Assembly>,
         zpr_addr: IpAddr,
         blobs: Vec<AuthBlob>,
@@ -1680,20 +1699,11 @@ impl ConnectionControl {
             user_change != UserNamespaceChange::Keep,
             self.ident.clone(),
         );
-        let renewed = match crate::journal::reauthorize(&asm, request, *connect_via).await? {
+        let renewed = match crate::journal::reauthorize(&asm, id, request, *connect_via).await? {
             Ok(renewed) => renewed,
-            Err(crate::journal::Outcome::Superseded(reason))
-                if reason == crate::journal::reauthorize::STATE_MOVED =>
-            {
-                return Err(policy_moved_error());
-            }
             Err(outcome) => {
                 info!(target: CC, "reauthorize of {zpr_addr} refused: {outcome:?}");
-                return Err(ApiResponseError::new_code_msg(
-                    ErrorCode::AuthError,
-                    "authentication rejected",
-                )
-                .into());
+                return Err(reauthorize_refusal(outcome));
             }
         };
 
@@ -1707,6 +1717,28 @@ impl ConnectionControl {
         .await;
 
         Ok(renewed)
+    }
+
+    /// [Self::reauthorize_actor_as] under a new identity: a request whose
+    /// retry the test does not exercise.
+    #[cfg(test)]
+    pub(crate) async fn reauthorize_actor(
+        &self,
+        asm: Arc<Assembly>,
+        zpr_addr: IpAddr,
+        blobs: Vec<AuthBlob>,
+        connect_via: &IpAddr,
+        caller_session: Option<&str>,
+    ) -> Result<Actor, ServiceError> {
+        self.reauthorize_actor_as(
+            crate::journal::OpId::mint(),
+            asm,
+            zpr_addr,
+            blobs,
+            connect_via,
+            caller_session,
+        )
+        .await
     }
 
     /// Spend a node's login nonce for a `user` namespace gain on its own actor

@@ -127,11 +127,33 @@ impl OpId {
     /// (`journal:outcome:<identity>`), and no admin identity is a minted one
     /// (their versions differ). The caller's name never reaches the store.
     pub fn of_admin(owner: &str, name: &str) -> Self {
+        Self::derived(
+            b"zpr visa service admin operation\0",
+            [owner.as_bytes(), name.as_bytes()],
+        )
+    }
+
+    /// The identity of a node's request (`registerVss`, `reauthorize`) that
+    /// the node named `wire_id`, from the node whose CN is `cn`: so the
+    /// node's retry is recognised, and another node sending the same bytes
+    /// names another operation. Made as [Self::of_admin] makes an admin
+    /// identity, under a label of its own, so no node identity is an admin
+    /// one.
+    pub fn of_node(cn: &str, wire_id: &[u8; 16]) -> Self {
+        Self::derived(
+            b"zpr visa service node operation\0",
+            [cn.as_bytes(), wire_id.as_slice()],
+        )
+    }
+
+    /// A version 8 UUID of the first 16 bytes of a SHA-256 over `label`, then
+    /// each of `parts` preceded by its length.
+    fn derived(label: &[u8], parts: [&[u8]; 2]) -> Self {
         let mut digest = openssl::sha::Sha256::new();
-        digest.update(b"zpr visa service admin operation\0");
-        for part in [owner, name] {
+        digest.update(label);
+        for part in parts {
             digest.update(&(part.len() as u64).to_be_bytes());
-            digest.update(part.as_bytes());
+            digest.update(part);
         }
         let digest = digest.finish();
         let mut bytes = [0u8; 16];
@@ -229,11 +251,13 @@ pub struct Operation {
 impl Operation {
     /// A new operation of `kind` asked for by `by`, with a new identity.
     pub fn new(kind: OpKind, by: Requester) -> Self {
-        Operation {
-            id: OpId::mint(),
-            by,
-            kind,
-        }
+        Self::named(OpId::mint(), kind, by)
+    }
+
+    /// An operation of `kind` asked for by `by`, with the identity `id` its
+    /// caller named.
+    pub fn named(id: OpId, kind: OpKind, by: Requester) -> Self {
+        Operation { id, by, kind }
     }
 }
 
@@ -287,6 +311,13 @@ pub enum Reply {
     /// was asked to install, so a name reused for another policy is told
     /// apart from a retry, and the vinst it gave the policy if it applied.
     PolicyInstall { phash: String, vinst: Option<u64> },
+    /// A reauthorize that applied: the actor's authentication expiry, in Unix
+    /// seconds, as the `Connection` reply carries it.
+    Reauthorized { auth_expires: u64 },
+    /// A VSS registration: the id of the VSS visa prepared for it, if the node
+    /// gets one (the relay does not), so a retry is answered with the same
+    /// visa, read from the store. Never the visa's key material.
+    VssRegistered { visa: Option<u64> },
 }
 
 /// The fields of an operation's summary that its kind decides
@@ -2596,6 +2627,20 @@ mod tests {
             "the owner and the name do not run together"
         );
         assert_ne!(ours.0.get_version_num(), OpId::mint().0.get_version_num());
+    }
+
+    /// A node's request identity is scoped to its CN: the same bytes from
+    /// another node name another operation, and no node identity is an
+    /// admin one with the same parts.
+    #[test]
+    fn test_a_node_identity_is_scoped_to_its_cn() {
+        let wire = [7u8; 16];
+        let ours = OpId::of_node("zode-a.zpr", &wire);
+        assert_eq!(ours, OpId::of_node("zode-a.zpr", &wire));
+        assert_ne!(ours, OpId::of_node("zode-b.zpr", &wire));
+        assert_ne!(ours, OpId::of_node("zode-a.zpr", &[8u8; 16]));
+        let wire_text = std::str::from_utf8(&wire).unwrap();
+        assert_ne!(ours, OpId::of_admin("zode-a.zpr", wire_text));
     }
 
     /// An administrative request retried with the same identity gets the

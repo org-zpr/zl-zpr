@@ -404,10 +404,16 @@ interface VSGate {
 # the relay's request for that rejoin carries the new observation. There is no
 # call to change the address inside a session.
 interface VSHandle {
-  registerVss       @0 (addr :SockAddr) -> (res :Result(List(VisaOp)));
+  # opId (registerVss, reauthorize): 16 bytes naming the request, so a retry
+  # is recognised and gets the first try's answer, whatever it was. The node
+  # sends the same opId again only to retry a try that got no answer (a
+  # timeout); after any answer it uses a new one. The visa service scopes it
+  # to the node's CN, so one node cannot name another's request. Any other
+  # length is a paramError.
+  registerVss       @0 (addr :SockAddr, opId :Data) -> (res :Result(List(VisaOp)));
 
   authorizeConnect  @1 (req :ConnectRequest) -> (resp :Result(Connection));
-  reauthorize       @2 (req :ReauthRequest) -> (resp :Result(Connection));
+  reauthorize       @2 (req :ReauthRequest, opId :Data) -> (resp :Result(Connection));
 
   # req - To disconnect itself a node can omit the zpr_address arg.
   notifyDisconnect  @3 (req :DisconnectNotice) -> (res :OkOrError);

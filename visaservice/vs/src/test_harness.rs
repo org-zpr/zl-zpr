@@ -959,6 +959,13 @@ fn api_error(reader: vsapi::error::Reader<'_>) -> ApiResponseError {
 
 /// A Zode's VS-API session: the calls a node makes on its `VSHandle`, and the stub
 /// VSS it registers ([NodeConn::register_vss]). Dropping it drops the connection.
+/// A new `opId` for a node's request: random, as a node names one.
+pub(crate) fn new_op_id() -> [u8; 16] {
+    let mut op_id = [0u8; 16];
+    openssl::rand::rand_bytes(&mut op_id).expect("random bytes");
+    op_id
+}
+
 /// The next `seq` for a test's `reportLinkStates`: increasing across the
 /// process, so across every session, as a node numbers its reports within one.
 pub(crate) fn next_report_seq() -> u64 {
@@ -992,11 +999,20 @@ impl NodeConn {
     /// `registerVss` at this node's address, [VSS_PORT]: the service's VSS worker
     /// for the node reaches [NodeConn::vss]. Returns the visas in the reply.
     pub(crate) async fn register_vss(&self) -> Result<Vec<VisaOp>, ApiResponseError> {
+        self.register_vss_as(new_op_id()).await
+    }
+
+    /// [Self::register_vss], naming the request `op_id`.
+    pub(crate) async fn register_vss_as(
+        &self,
+        op_id: [u8; 16],
+    ) -> Result<Vec<VisaOp>, ApiResponseError> {
         let vss_addr = SocketAddr::new(self.addr, VSS_PORT);
         self.asm
             .vss_mgr
             .register_stub_vss(vss_addr, self.vss.clone());
         let mut req = self.handle.register_vss_request();
+        req.get().set_op_id(&op_id);
         SockAddr {
             addr: self.addr,
             port: VSS_PORT,
@@ -1165,7 +1181,17 @@ impl NodeConn {
         &self,
         blobs: Vec<AuthBlob>,
     ) -> Result<Connection, ApiResponseError> {
+        self.reauthorize_as(new_op_id(), blobs).await
+    }
+
+    /// [Self::reauthorize], naming the request `op_id`.
+    pub(crate) async fn reauthorize_as(
+        &self,
+        op_id: [u8; 16],
+        blobs: Vec<AuthBlob>,
+    ) -> Result<Connection, ApiResponseError> {
         let mut req = self.handle.reauthorize_request();
+        req.get().set_op_id(&op_id);
         ReauthRequest {
             zpr_addr: self.addr,
             blobs,

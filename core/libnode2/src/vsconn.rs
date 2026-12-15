@@ -644,8 +644,11 @@ impl VSConn {
                         "not connected to VS-API".to_string(),
                     ))
                 } else {
-                    self.do_register_vss(cmd_state.vs_handle.as_ref().unwrap(), saddr)
-                        .await
+                    let vs_h = cmd_state.vs_handle.as_ref().unwrap();
+                    retried_while_unanswered("register_vss", |op_id| {
+                        self.do_register_vss(vs_h, saddr, op_id)
+                    })
+                    .await
                 };
                 if let Err(e) = resp_tx.send(resp) {
                     error!(target: VS_RPC, "failed to send register_vss response: {:?}", e);
@@ -676,8 +679,11 @@ impl VSConn {
                         "not connected to VS-API".to_string(),
                     ))
                 } else {
-                    self.do_reauthorize(cmd_state.vs_handle.as_ref().unwrap(), req)
-                        .await
+                    let vs_h = cmd_state.vs_handle.as_ref().unwrap();
+                    retried_while_unanswered("reauthorize", |op_id| {
+                        self.do_reauthorize(vs_h, req.clone(), op_id)
+                    })
+                    .await
                 };
                 if let Err(e) = resp_tx.send(resp) {
                     error!(target: VS_RPC, "failed to send reauthorize response: {:?}", e);
@@ -865,8 +871,12 @@ impl VSConn {
                         // zl-zipline#247) must not hold up the next command,
                         // e.g. its K2 re-authentication, for the rest of the
                         // RPC timeout. Its answer has nowhere to go.
+                        let reauthorize = retried_while_unanswered("reauthorize", |op_id| {
+                            let blobs = blobs.clone();
+                            self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs }, op_id)
+                        });
                         tokio::select! {
-                            resp = self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs }) => resp,
+                            resp = reauthorize => resp,
                             _ = resp_tx.closed() => {
                                 debug!(target: VS_RPC, "VSConn: reauthorize own actor abandoned: its caller gave up");
                                 return Ok(());
@@ -1105,8 +1115,10 @@ impl VSConn {
         &self,
         vs_h: &vsapi2::v_s_handle::Client,
         req: ReauthRequest,
+        op_id: OpId,
     ) -> Result<Connection, VSApiError> {
         let mut ra_request = vs_h.reauthorize_request();
+        ra_request.get().set_op_id(&op_id);
         let mut rr_bldr = ra_request.get().init_req();
         req.write_to(&mut rr_bldr);
 
@@ -1248,8 +1260,10 @@ impl VSConn {
         &self,
         vs_h: &vsapi2::v_s_handle::Client,
         saddr: SocketAddr,
+        op_id: OpId,
     ) -> Result<Vec<VisaOp>, VSApiError> {
         let mut rvs_request = vs_h.register_vss_request();
+        rvs_request.get().set_op_id(&op_id);
         write_sock_addr(saddr, rvs_request.get().init_addr());
 
         let rvs_response = rpc_with_timeout(
@@ -1618,6 +1632,40 @@ fn sign_payload(
 }
 
 /// Wrap a Cap'n Proto RPC future with a timeout, mapping errors to VSApiError.
+/// The `opId` naming a `registerVss` or `reauthorize` (vs.capnp): the visa
+/// service answers a retry under the same one with the first try's outcome.
+type OpId = [u8; 16];
+
+/// How many times a request named by an `opId` is sent while no try is
+/// answered: the first try and one retry.
+const UNANSWERED_TRIES: usize = 2;
+
+/// Send a request named by an `opId` with `send`, under a new `opId`, and
+/// again under the same one while a try timed out with no answer, up to
+/// [UNANSWERED_TRIES] tries. A timed-out try may have landed, and its retry
+/// gets its outcome rather than doing it twice. Any answer, an error
+/// included, ends it: a later request is another one, under a new `opId`.
+/// A lost connection ends it too: the session is gone, and the next one
+/// starts afresh.
+async fn retried_while_unanswered<T, F, Fut>(name: &str, send: F) -> Result<T, VSApiError>
+where
+    F: Fn(OpId) -> Fut,
+    Fut: Future<Output = Result<T, VSApiError>>,
+{
+    let mut op_id: OpId = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut op_id).expect("the system RNG failed");
+    let mut tries = 1;
+    loop {
+        match send(op_id).await {
+            Err(VSApiError::Timeout(_)) if tries < UNANSWERED_TRIES => {
+                warn!(target: VS_RPC, "VS-API {name}: no answer; retrying under the same opId");
+                tries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn rpc_with_timeout<F, T>(
     name: &'static str,
     duration: Duration,
@@ -1737,6 +1785,44 @@ mod tests {
     use super::*;
     use aws_lc_rs::rsa::KeySize;
     use zpr::vsapi_types::ParamValue;
+
+    /// The `opId`s a request named by one is sent under, when its tries are
+    /// answered as `answers` says in turn.
+    async fn op_ids_sent(answers: Vec<Result<(), VSApiError>>) -> Vec<OpId> {
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let sent = std::sync::Mutex::new(Vec::new());
+        let _ = retried_while_unanswered("test", |op_id| {
+            sent.lock().unwrap().push(op_id);
+            let answer = answers.lock().unwrap().next().expect("an answer per try");
+            async move { answer }
+        })
+        .await;
+        sent.into_inner().unwrap()
+    }
+
+    /// A node reuses an `opId` only to retry a try that got no answer (a
+    /// timeout), once; any answer, an error included, ends the request, and
+    /// the next request is named afresh.
+    #[tokio::test]
+    async fn an_op_id_is_reused_only_after_a_try_with_no_answer() {
+        let timeout = || Err(VSApiError::Timeout("test".into()));
+        let refused = || Err(VSApiError::CommandFailed("refused".into()));
+
+        let answered = op_ids_sent(vec![Ok(())]).await;
+        assert_eq!(answered.len(), 1);
+        assert_eq!(op_ids_sent(vec![refused()]).await.len(), 1);
+
+        let retried = op_ids_sent(vec![timeout(), Ok(())]).await;
+        assert_eq!(retried.len(), 2);
+        assert_eq!(retried[0], retried[1], "the retry reuses the opId");
+        assert_eq!(
+            op_ids_sent(vec![timeout(), timeout()]).await.len(),
+            UNANSWERED_TRIES
+        );
+
+        let next = op_ids_sent(vec![Ok(())]).await;
+        assert_ne!(next[0], answered[0], "a new request, a new opId");
+    }
 
     impl VSConn {
         /// Construct a VSConn with a custom connect function.
