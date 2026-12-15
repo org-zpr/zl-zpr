@@ -61,10 +61,6 @@ pub struct LinkStateTable {
     /// ([Self::record_failures]). Kept across [Self::remove_node]: the first report after
     /// a reconnect may still list the failure the reconnect has just cleared.
     listed_failed: HashSet<(IpAddr, IpAddr)>,
-    /// Unordered node pairs whose link newly went `down` and is waiting to be proposed
-    /// again (zl-zipline#268), each stored as [pair_key]. Coalesces every further `down`
-    /// for the pair until the delayed re-proposal takes the mark.
-    pending_repropose: HashSet<(IpAddr, IpAddr)>,
     /// Node -> the token and VS-API session of its pending departure check
     /// (zl-zipline#284). A further loss in the same session is covered by the pending
     /// check and does not extend its grace; a link coming up drops the entry
@@ -75,8 +71,8 @@ pub struct LinkStateTable {
     last_departure_token: u64,
 }
 
-/// The key of the unordered pair {a, b} in [LinkStateTable::failed_pairs],
-/// [LinkStateTable::pending_repropose] and the ZBOLT pair-key map
+/// The key of the unordered pair {a, b} in [LinkStateTable::failed_pairs] and the
+/// ZBOLT pair-key map
 /// (`TopologyMgr::zbolt_key`).
 pub(crate) fn pair_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr) {
     if a <= b { (a, b) } else { (b, a) }
@@ -154,18 +150,6 @@ impl LinkStateTable {
             .filter(|e| previous.and_then(|p| p.get(&e.peer_cn)) != Some(&LinkState::Down))
             .map(|e| e.peer_cn.clone())
             .collect()
-    }
-
-    /// Mark the link between `a` and `b` as waiting to be proposed again (zl-zipline#268).
-    /// Returns false if a mark is already pending, so the caller schedules nothing more.
-    pub fn mark_repropose(&mut self, a: IpAddr, b: IpAddr) -> bool {
-        self.pending_repropose.insert(pair_key(a, b))
-    }
-
-    /// Take the pending mark of the link between `a` and `b`, set by
-    /// [Self::mark_repropose]. Returns false if there was none.
-    pub fn take_repropose(&mut self, a: IpAddr, b: IpAddr) -> bool {
-        self.pending_repropose.remove(&pair_key(a, b))
     }
 
     /// Record that `node`, in VS-API session `session`, has no up link left
@@ -470,19 +454,6 @@ mod tests {
             t.newly_down(&ip(A), &[entry("b.zpr", LinkState::Down)]),
             vec!["b.zpr".to_string()]
         );
-    }
-
-    #[test]
-    fn a_pending_repropose_is_marked_once_per_unordered_pair() {
-        let mut t = LinkStateTable::new();
-        assert!(t.mark_repropose(ip(A), ip(B)), "first mark");
-        assert!(
-            !t.mark_repropose(ip(B), ip(A)),
-            "already pending, either order"
-        );
-        assert!(t.take_repropose(ip(B), ip(A)), "taken");
-        assert!(!t.take_repropose(ip(A), ip(B)), "nothing left to take");
-        assert!(t.mark_repropose(ip(A), ip(B)), "can be marked again");
     }
 
     #[test]

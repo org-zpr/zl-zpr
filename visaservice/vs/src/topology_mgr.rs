@@ -54,9 +54,9 @@ use zpr::vsapi_types::{LinkState, LinkStateReport, ZBOLT_KEY_LEN, ZboltKey};
 /// trusted service, an event-queue send or a node RPC. Those can be slow, and can wait on a task that wants the guard (a visa
 /// request refreshes actor attributes, whose commit takes it). So `authenticate` drops
 /// it before recording `ActorJoins`, the departure check and `notify_disconnect`
-/// before queueing a disconnect, `register_vss` prepares its visas before taking it, and a policy install
-/// sends `setTopology` from a task of its own (as does a re-proposal after a `down`
-/// report, `vsapi_worker::repropose_link_after_down`).
+/// before queueing a disconnect, and `register_vss` prepares its visas before taking it.
+/// No guard holder sends `setTopology`: a VSS worker sends it, nudged by the applier
+/// ([crate::node_topology]).
 ///
 /// Actor attribute refreshes query trusted services outside the guard and commit
 /// under it, applying only the attributes they changed onto the actor as stored then
@@ -465,12 +465,12 @@ impl TopologyMgr {
 
     /// Clear every failed pair `node` is part of (R13a): something about those pairs
     /// changed, so the visa service proposes their links again. Returns the other end
-    /// of each cleared pair; the caller sends those nodes `setTopology` once it has
-    /// dropped the guard (see `vsapi_worker::repropose_links_to_peers`).
+    /// of each cleared pair. The topology refresh after the operation that clears them
+    /// sends the changed links ([crate::node_topology]).
     ///
     /// This is the one entry point for "the pair changed". Today there are two such
-    /// events: a (re)connect of the node's VS-API session, and the first topology sync of
-    /// the node's VSS worker (`vss_worker::send_topology`, zl-zipline#287). v2's
+    /// events: a (re)connect of the node's VS-API session, and the first topology a
+    /// node acks under a VSS registration (`journal::topology`, zl-zipline#287). v2's
     /// ZBOLT/rendezvous step is meant to call it too.
     pub fn clear_failed_pairs_for(&self, _ops: &TopoOps<'_>, node: &IpAddr) -> Vec<IpAddr> {
         self.link_state.lock().unwrap().clear_failed_for(node)
@@ -530,20 +530,6 @@ impl TopologyMgr {
                 };
                 *seq >= epoch || keep.contains(other)
             });
-    }
-
-    /// Mark the link between `a` and `b` as waiting to be proposed again after a `down`
-    /// report (zl-zipline#268). Returns false if a re-proposal is already pending, in
-    /// which case the caller schedules nothing: the pending one covers this report too.
-    pub fn mark_repropose(&self, _ops: &TopoOps<'_>, a: &IpAddr, b: &IpAddr) -> bool {
-        self.link_state.lock().unwrap().mark_repropose(*a, *b)
-    }
-
-    /// Take the pending re-proposal mark of the link between `a` and `b`
-    /// ([Self::mark_repropose]), so the next `down` schedules a new one. Returns false if
-    /// there was none.
-    pub fn take_repropose(&self, _ops: &TopoOps<'_>, a: &IpAddr, b: &IpAddr) -> bool {
-        self.link_state.lock().unwrap().take_repropose(*a, *b)
     }
 
     /// Record that `node`, in VS-API session `session`, has no up link left

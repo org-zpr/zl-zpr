@@ -6,14 +6,12 @@ use tokio::sync::oneshot;
 use zpr::vsapi_types::{Param, ServiceDescriptor, Visa};
 
 use crate::error::VssSyncError;
-use crate::policy_mgr::PolicySnapshot;
 
 pub type VssPushResponse = Result<usize, VssSyncError>; // usize is number items pushed.
 pub type VssRevokeAuthResponse = Result<usize, VssSyncError>; // usize is number of items revoked.
 pub type VssRequestAuthResponse = Result<usize, VssSyncError>; // usize is number of re-auth requests accepted.
 pub type VssSetServicesResponse = Result<(), VssSyncError>;
 pub type VssConfigureResponse = Result<(), VssSyncError>;
-pub type VssSetTopologyResponse = Result<(), VssSyncError>;
 
 // Each API call is expressed as a message using this enum.
 #[allow(dead_code)]
@@ -33,8 +31,8 @@ pub enum VssCmd {
         oneshot::Sender<VssSetServicesResponse>,
     ), // (version, services-descriptor-list, channel)
     Configure(Vec<Param>, oneshot::Sender<VssConfigureResponse>),
-    /// The policy snapshot to build the node's topology from. The worker builds the
-    /// wire-level `Link` structs from this one snapshot (peers, CNs and policy
-    /// addresses), so they never mix two policies (see `vss_worker::proposed_links`).
-    SetTopology(PolicySnapshot, oneshot::Sender<VssSetTopologyResponse>),
+    /// Send the node its desired topology now, if it has not acked it
+    /// ([crate::node_topology]). The worker reads the version and links when it
+    /// sends, so a nudge never carries an older topology than the newest.
+    SetTopology,
 }

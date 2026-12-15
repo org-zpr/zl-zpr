@@ -720,6 +720,7 @@ fn apply(
             return true;
         }
         info!(target: JOURNAL, "policy install vinst={vinst}: node {node} is cut off from the visa service, stopping its VSS worker");
+        asm.node_topologies.forget(node);
         ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(node), node);
         false
     });
@@ -808,10 +809,11 @@ fn nodes_cut_off(
         .collect()
 }
 
-/// Send each of `nodes` the installed policy over its VSS: its topology under
-/// `psnap`, the auth-services list (OIDC providers are declared in policy),
-/// and the request to re-authenticate the node and the adapters docked at it
-/// under the new generation (zipline#123).
+/// Send each of `nodes` the installed policy over its VSS: the auth-services
+/// list (OIDC providers are declared in policy), and the request to
+/// re-authenticate the node and the adapters docked at it under the new
+/// generation (zipline#123). Its topology goes by the refresh that follows the
+/// install on the applier ([crate::node_topology]).
 ///
 /// Detached, one task per node (g101): a node whose VSS is slow or
 /// unreachable delays only its own calls, never the applier. A node without a
@@ -847,9 +849,6 @@ fn push_policy_to_nodes(asm: &Arc<Assembly>, psnap: PolicySnapshot, nodes: Vec<I
                 if current != psnap.vinst() {
                     debug!(target: JOURNAL, "policy vinst={} replaced by vinst={current}, not pushing it to node {node}", psnap.vinst());
                     return;
-                }
-                if let Err(e) = vss.set_topology(psnap).await {
-                    error!(target: JOURNAL, "failed to set topology for node {node}: {e}");
                 }
                 if let Some(services) = services
                     && let Err(e) = vss.set_services(services).await
@@ -1912,7 +1911,7 @@ pub(crate) mod tests {
         let sent = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("the current policy is pushed");
-        assert!(matches!(sent, Some(crate::vss::VssCmd::SetTopology(..))));
+        assert!(is_policy_push(&sent));
     }
 
     /// Two installs prepared against the same policy: the first lands, and
@@ -2309,6 +2308,17 @@ pub(crate) mod tests {
         );
     }
 
+    /// Whether `cmd` is the first push of an install to a node
+    /// ([push_policy_to_nodes]): its services list, or, if the list could
+    /// not be read, its re-authentication request.
+    fn is_policy_push(cmd: &Option<crate::vss::VssCmd>) -> bool {
+        matches!(
+            cmd,
+            Some(crate::vss::VssCmd::SetServices(..))
+                | Some(crate::vss::VssCmd::RequestAuthsByZprAddr(..))
+        )
+    }
+
     /// The next command a test VSS handle receives, or `None` if none arrives
     /// within a second (or the channel closed).
     async fn next_cmd(rx: &mut mpsc::Receiver<crate::vss::VssCmd>) -> Option<crate::vss::VssCmd> {
@@ -2347,7 +2357,7 @@ pub(crate) mod tests {
             .await
             .expect("the node's push runs off the applier")
             .unwrap();
-        assert!(matches!(first, crate::vss::VssCmd::SetTopology(..)));
+        assert!(is_policy_push(&Some(first)));
     }
 
     /// g101 (zl-zipline#252): a policy that removes the only link between the
@@ -2411,11 +2421,8 @@ pub(crate) mod tests {
             "and nothing is pushed to it over the removed link"
         );
         assert!(
-            matches!(
-                next_cmd(&mut relay_rx).await,
-                Some(crate::vss::VssCmd::SetTopology(..))
-            ),
-            "the relay, still reachable, gets its topology"
+            is_policy_push(&next_cmd(&mut relay_rx).await),
+            "the relay, still reachable, gets its pushes"
         );
     }
 
@@ -2534,11 +2541,8 @@ pub(crate) mod tests {
         .await;
 
         assert!(
-            matches!(
-                next_cmd(&mut zode_rx).await,
-                Some(crate::vss::VssCmd::SetTopology(..))
-            ),
-            "the Zode is still reached through C: it gets its topology, not a Stop"
+            is_policy_push(&next_cmd(&mut zode_rx).await),
+            "the Zode is still reached through C: it gets its pushes, not a Stop"
         );
     }
 

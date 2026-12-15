@@ -27,7 +27,9 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist]).
+//! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist],
+//! [install], [register_vss], [topology]). After an operation that can change
+//! a node's links, the applier recomputes them ([refresh_topologies]).
 //!
 //! # The interim rule
 //!
@@ -54,6 +56,7 @@ pub mod mark;
 pub(crate) mod open;
 pub(crate) mod reauthorize;
 pub(crate) mod register_vss;
+pub(crate) mod topology;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -83,6 +86,7 @@ pub use join::{Join, join};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
 pub use register_vss::{RegisterVss, register_vss};
+pub use topology::{Repropose, TopologyAck, repropose, topology_acked};
 
 /// How many operations may wait in the queue. A caller that finds it full
 /// waits to enqueue. At the applier's measured rate this is about a second of
@@ -195,6 +199,19 @@ pub enum OpKind {
     Denylist(Denylist),
     /// An administrator's policy install ([install]).
     Install(Install),
+    /// A node's ack of a topology version, from its VSS worker ([topology]).
+    TopologyAck(TopologyAck),
+    /// A link proposed to its owner again after it went down ([topology]).
+    Repropose(Repropose),
+}
+
+impl OpKind {
+    /// Whether applying an operation of this kind can change the links the
+    /// visa service gives a node ([crate::node_topology]): every kind but
+    /// those that only concern adapters.
+    fn can_change_topology(&self) -> bool {
+        !matches!(self, OpKind::Connect(_) | OpKind::Reauthorize(_))
+    }
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -944,6 +961,12 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
             return;
         };
         let carried_out = apply(&asm, &op).await;
+        if let Ok(committed) = &carried_out
+            && committed.outcome == Outcome::Applied
+            && op.kind.can_change_topology()
+        {
+            refresh_topologies(&asm, committed.position);
+        }
         // Latched before the pending entry ends, so a retry never reads the
         // outcome record of an operation that was not applied.
         if carried_out.is_err() {
@@ -970,6 +993,18 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
     }
 }
 
+/// Recompute every registered node's links after the operation at log
+/// position `position` applied, and nudge the VSS worker of each node whose
+/// links changed ([crate::node_topology::NodeTopologies::refresh]). Part of
+/// the operation's apply: it runs before the next operation is taken.
+fn refresh_topologies(asm: &Assembly, position: u64) {
+    for node in asm.node_topologies.refresh(asm, position) {
+        if let Some(handle) = asm.vss_mgr.get_handle(&node) {
+            handle.nudge_topology();
+        }
+    }
+}
+
 /// Plan, commit and apply `op` with the module of its kind.
 ///
 /// ## Errors
@@ -985,6 +1020,8 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
         OpKind::Denylist(change) => denylist::run(asm, op, change).await,
         OpKind::Install(request) => install::run(asm, op, request).await,
+        OpKind::TopologyAck(ack) => topology::run_ack(asm, op, ack).await,
+        OpKind::Repropose(request) => topology::run_repropose(asm, op, request).await,
     }
 }
 

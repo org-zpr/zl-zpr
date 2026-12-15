@@ -52,6 +52,10 @@ pub struct Assembly {
     /// claim and not an actor attribute: a restart forgets it, and the Zode reports
     /// it again on its next `open` or `connect`. See [crate::lan_candidates].
     pub lan_candidates: crate::lan_candidates::LanCandidates,
+    /// Each registered node's desired and acked topology, and when each pair
+    /// was last proposed to its owner. In memory only. See
+    /// [crate::node_topology].
+    pub node_topologies: crate::node_topology::NodeTopologies,
     /// Durable visa-revocation obligations and the barrier that orders their writers
     /// against the reconciler (zl-zipline#289). See [crate::revocation].
     pub revocations: Arc<RevocationLedger>,
@@ -320,6 +324,7 @@ pub mod tests {
             deny_log: Default::default(),
             observed_substrate: Default::default(),
             lan_candidates: Default::default(),
+            node_topologies: Default::default(),
             revocations: Arc::new(RevocationLedger::new(
                 db_handle_for_tests.clone(),
                 ledger_actor_reader,

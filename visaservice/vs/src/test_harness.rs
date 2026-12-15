@@ -1530,7 +1530,7 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
         Ok(())
     }
 
-    /// Record the topology.
+    /// Record the topology, and echo its version.
     async fn set_topology(
         self: Rc<Self>,
         params: vsapi::v_s_s_handle::SetTopologyParams,
@@ -1542,8 +1542,10 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
             .iter()
             .map(|l| Link::try_from(l).map_err(|e| capnp::Error::failed(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
+        let version = params.get()?.get_version();
         let ok = self.receive(vec![NodeMsg::Topology(links)]).await;
         Self::ok_or_error(results.get().init_res(), ok);
+        results.get().set_version(version);
         Ok(())
     }
 

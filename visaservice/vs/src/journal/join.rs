@@ -60,13 +60,12 @@ pub struct Join {
     joined: Arc<OnceLock<Joined>>,
 }
 
-/// A join that applied: the node as it joined, and the peers whose failed
-/// pairs it cleared, for the caller to tell
-/// ([crate::vsapi_worker::repropose_links_to_peers]).
+/// A join that applied: the node as it joined. Its peers learn of it from the
+/// topology refresh that follows the join on the applier
+/// ([crate::node_topology]), whether or not the caller is still there.
 #[derive(Debug, Clone)]
 pub struct Joined {
     pub actor: Actor,
-    pub cleared_pairs: Vec<IpAddr>,
 }
 
 impl Join {
@@ -669,13 +668,9 @@ fn apply(
     }
     // A new connect, reconnect or reset is a pair change (failed pairs
     // cleared, R13a; pair keys rotated; the LAN candidate recorded). The
-    // caller tells the peers.
-    let cleared_pairs =
-        crate::vsapi_worker::session_start_pair_change(asm, topo, &addr, request.lan_addr);
-    Joined {
-        actor,
-        cleared_pairs,
-    }
+    // refresh after the join tells the peers.
+    crate::vsapi_worker::session_start_pair_change(asm, topo, &addr, request.lan_addr);
+    Joined { actor }
 }
 
 #[cfg(test)]
@@ -897,18 +892,14 @@ pub(crate) mod tests {
             .expect("the join must reach its plan");
         race_gate::disarm(&node);
         assert_eq!(
-            crate::vss_worker::known_substrate_addr(&asm, None, &node)
-                .await
-                .unwrap(),
+            crate::vss_worker::known_substrate_addr(&asm, None, &node).unwrap(),
             None,
             "a peer's topology built now does not name the joiner"
         );
         resume.notify_one();
         assert!(joining.await.unwrap().unwrap().is_ok(), "the join applies");
         assert_eq!(
-            crate::vss_worker::known_substrate_addr(&asm, None, &node)
-                .await
-                .unwrap(),
+            crate::vss_worker::known_substrate_addr(&asm, None, &node).unwrap(),
             Some(observed),
             "once joined, it is named at its observed address"
         );

@@ -2,8 +2,6 @@
 //! visa service system such as actor joins/leaves. Operations in here
 //! are not able to report back success/failure to the "caller".
 
-use futures::future::join_all;
-
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -17,7 +15,6 @@ use crate::assembly::Assembly;
 use crate::db::Obligation;
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::EVENT;
-use crate::policy_mgr::PolicySnapshot;
 use crate::visa_reconciler::revalidate_visas;
 
 #[derive(Debug)]
@@ -245,21 +242,6 @@ async fn handle_actor_leaves(
 ) -> Result<(), ServiceError> {
     info!(target: EVENT, "actor left: {}", actor_addr);
     Ok(())
-}
-
-/// Send `setTopology` from `psnap` to every node in `nodes` that has a VSS worker, in
-/// parallel. A node without one is skipped (it gets topology when its worker starts).
-/// Failures are logged. Never call this under a [crate::topology_mgr::TopoOps]: it
-/// waits on node RPCs.
-pub(crate) async fn send_topology_to(asm: &Assembly, psnap: &PolicySnapshot, nodes: &[IpAddr]) {
-    let futs = nodes.iter().filter_map(|naddr| {
-        asm.vss_mgr.get_handle(naddr).map(|vss_handle| async move {
-            if let Err(e) = vss_handle.set_topology(psnap.clone()).await {
-                error!(target: EVENT, "failed to set topology for node {}: {}", naddr, e);
-            }
-        })
-    });
-    join_all(futs).await;
 }
 
 /// The distinct actor addresses referenced by a live visa (both ends of every visa's

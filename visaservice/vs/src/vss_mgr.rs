@@ -12,7 +12,6 @@ use zpr::vsapi_types::{ServiceDescriptor, Visa};
 use crate::assembly::Assembly;
 use crate::error::VssSyncError;
 use crate::logging::targets::VSS;
-use crate::policy_mgr::PolicySnapshot;
 use crate::vss::VssCmd;
 use crate::vss_worker;
 
@@ -42,6 +41,9 @@ enum Job {
         asm: Arc<Assembly>,
         node_addr: IpAddr,
         vss_addr: SocketAddr,
+        /// The node's VSS registration the worker serves
+        /// ([crate::node_topology]).
+        registration: u64,
         delay: std::time::Duration,
         cmd_rx: mpsc::Receiver<VssCmd>,
     },
@@ -90,6 +92,10 @@ impl VssMgr {
     ///
     /// It them will periodically ping the vss API.
     ///
+    /// `registration` is the node's VSS registration the worker serves
+    /// ([crate::node_topology::NodeTopologies::registration]): the worker sends
+    /// topology only while it is current, and its acks are judged against it.
+    ///
     /// Error is returned if a worker is already running for the node. If that happens caller
     /// should use [VssMgr::get_handle] to obtain the existing handle and then call [VssHandle::stop].
     /// Note that it takes time for handle to respond to stop and clear out state in this manager.
@@ -98,6 +104,7 @@ impl VssMgr {
         asm: Arc<Assembly>,
         node_addr: &IpAddr,
         vss_addr: &SocketAddr,
+        registration: u64,
         delay: std::time::Duration,
     ) -> Result<(), VssSyncError> {
         // Return error if we already have a worker for this node.
@@ -111,6 +118,7 @@ impl VssMgr {
             asm,
             node_addr: node_addr.clone(),
             vss_addr: *vss_addr,
+            registration,
             delay,
             cmd_rx,
         };
@@ -135,6 +143,7 @@ impl VssMgr {
         asm: Arc<Assembly>,
         node_addr: &IpAddr,
         vss_addr: &SocketAddr,
+        registration: u64,
         delay: std::time::Duration,
     ) -> Result<bool, VssSyncError> {
         // entry() holds the DashMap shard lock for the duration of the match, making the
@@ -147,6 +156,7 @@ impl VssMgr {
                     asm,
                     node_addr: *node_addr,
                     vss_addr: *vss_addr,
+                    registration,
                     delay,
                     cmd_rx,
                 };
@@ -174,6 +184,7 @@ impl VssMgr {
         asm: Arc<Assembly>,
         node_addr: &IpAddr,
         vss_addr: &SocketAddr,
+        registration: u64,
         delay: std::time::Duration,
     ) -> Result<(), VssSyncError> {
         if let Some(old) = self.get_handle(node_addr) {
@@ -183,7 +194,7 @@ impl VssMgr {
             let _ = old.cmd_tx.try_send(VssCmd::Stop());
             self.workers.remove(node_addr);
         }
-        self.start_vss_worker(asm, node_addr, vss_addr, delay)
+        self.start_vss_worker(asm, node_addr, vss_addr, registration, delay)
     }
 
     /// Obtain a handle to the VSS worker for the given node. Using the handle you can
@@ -306,13 +317,12 @@ impl VssHandle {
         resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
     }
 
-    /// Send a `setTopology` message to the node, built from `psnap` (see
-    /// `vss_worker::proposed_links`).
-    pub async fn set_topology(&self, psnap: PolicySnapshot) -> Result<(), VssSyncError> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        let cmd = VssCmd::SetTopology(psnap, resp_tx);
-        self.send_command(cmd).await?;
-        resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
+    /// Nudge the worker to send the node its desired topology
+    /// ([crate::node_topology]) now rather than at its next heartbeat. Never
+    /// waits: a full queue already holds work that the worker answers by
+    /// sending the newest topology anyway.
+    pub fn nudge_topology(&self) {
+        let _ = self.cmd_tx.try_send(VssCmd::SetTopology);
     }
 }
 
@@ -330,12 +340,13 @@ async fn run_vss_job(job: Job) {
             asm,
             node_addr,
             vss_addr,
+            registration,
             delay,
             cmd_rx,
         } => {
             debug!(target: VSS, "starting VSS worker for node {} at {}", node_addr, vss_addr);
             tokio::time::sleep(delay).await;
-            vss_worker::vss_worker_loop(asm.clone(), vss_addr, cmd_rx).await;
+            vss_worker::vss_worker_loop(asm.clone(), vss_addr, registration, cmd_rx).await;
             // When we exit the worker loop, we are done but the handle is still sitting in
             // the manager. So we clean it out here:
             asm.vss_mgr.clear_handle(&node_addr);
