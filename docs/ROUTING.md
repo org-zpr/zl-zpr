@@ -975,6 +975,9 @@ the direct link comes back, so moving it is left to its visa's expiry or a
 later optimization. Since #268, a direct link reported down is also proposed
 to its ends once more after `LINK_REPROPOSE_DELAY`, so a short outage heals
 without a policy install. Only new visas take the link when it comes back.
+A loss counts even when the Zode's `down` report was replaced by a later `up`
+before it was sent: each report entry names the link's last loss (`lost`,
+ZODE_LINKS.md "Reporting contract"), and a newer one revokes as a `down` does.
 ([#224](https://github.com/org-zpr/zl-zipline/issues/224),
 [#268](https://github.com/org-zpr/zl-zipline/issues/268))
 

@@ -1862,16 +1862,19 @@ mod tests {
                 peer_cn: "a.zpr".to_string(),
                 state: LinkState::Up,
                 attempt: 0,
+                lost: 0,
             },
             LinkStateReport {
                 peer_cn: "b.zpr".to_string(),
                 state: LinkState::Failed,
                 attempt: 17,
+                lost: 0,
             },
             LinkStateReport {
                 peer_cn: "c.zpr".to_string(),
                 state: LinkState::Down,
                 attempt: 3,
+                lost: 0,
             },
         ];
         let mut msg = capnp::message::Builder::new_default();

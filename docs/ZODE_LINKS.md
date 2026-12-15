@@ -362,6 +362,9 @@ the new one (rule 5), and both report `up`.
 | Established link lost or closed | `down` | `down` |
 | Removed from topology | nothing (no longer in topology) | nothing |
 
+Every listed entry also carries `lost`: the Zode's loss epoch when it last lost
+that link while up, 0 if it has not (see "Reporting contract").
+
 ## Scope of #250 (decided)
 
 core `feature/zodes` has none of core#104's link code, so #250 builds the Zode link
@@ -386,7 +389,8 @@ layer from scratch:
 
 - **Each snapshot is sent until it is acknowledged.** It carries `seq`, which
   increases with every snapshot in the VS-API session, and each entry carries the
-  `attempt` it reports on (rule 13). An `ok` answer means the snapshot is committed,
+  `attempt` it reports on (rule 13) and the loss it last saw (`lost`, below). An
+  `ok` answer means the snapshot is committed,
   or was overtaken by a newer one already applied (at or below the last applied
   `seq`): either way the Zode stops sending it. A send that times out, loses its
   connection, or is answered `internal` or `temporarilyUnavailable` (the visa service
@@ -408,6 +412,19 @@ layer from scratch:
   snapshot between the two failures was replaced before it was sent. That prevents a
   re-proposed link from being dropped before it is ever tried. *(Agreed between core
   and the visa service while implementing #250, from a Copilot review finding on visaservice#66.)*
+- **A loss is named, not inferred from two snapshots.** Each entry carries `lost`,
+  the Zode's loss epoch (a counter of its link losses, F6, that never goes back
+  while the Zode runs) at its last loss of that link while up; 0 if it has not lost
+  it. A snapshot may replace an older one before it is sent, so a `down` can be
+  followed by an `up` the visa service sees first. The visa service treats an entry
+  whose `lost` is above the one it stored for that link as "went down", whatever the
+  entry's state: it revokes the visas crossing the pair in the report's commit, as
+  for a `down`, and if the entry is `down` it is a new `down` (re-proposed), even
+  after a `down`. With no stored entry (the session's first report, or after its
+  reports were forgotten) the state alone counts. A restarted Zode starts its epoch
+  again at 0, but it also rejoins, which forgets its stored reports. So any snapshot
+  may replace any older one without losing a transition: the queue-cap merge and
+  the resend's replacement are lossless.
 
 ## Forwarding over Zode links (#251, design approved 2026-11-12, implemented)
 

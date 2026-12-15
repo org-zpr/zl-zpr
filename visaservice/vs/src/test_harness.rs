@@ -1105,6 +1105,7 @@ impl NodeConn {
                 peer_cn: cn.to_string(),
                 state: *state,
                 attempt,
+                lost: 0,
             }
             .write_to(&mut list.reborrow().get(i as u32));
         }

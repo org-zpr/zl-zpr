@@ -470,12 +470,18 @@ impl ZodeLinkTable {
     /// (`zode_links::link_dropped`). `drop_peer`, the reporter and the visa
     /// requests all run on the node's LocalSet, so no snapshot can be taken
     /// between the two.
-    pub fn register_loss(&self) {
-        self.loss_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ///
+    /// Returns the new loss epoch, which a record that moved to `down`
+    /// keeps as its `lost`.
+    pub fn register_loss(&self) -> u64 {
+        let epoch = self
+            .loss_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.report_urgent
             .store(true, std::sync::atomic::Ordering::Release);
         self.request_report();
+        epoch
     }
 
     /// F6 (zl-zipline#251): wait until the reporter has sent a snapshot
@@ -550,6 +556,7 @@ impl ZodeLinkTable {
                     peer_cn: cn.clone(),
                     state,
                     attempt: record.attempt,
+                    lost: record.lost,
                 })
             })
             .collect();
@@ -683,14 +690,20 @@ impl ZodeLinkTable {
                         | crate::zode_link_record::Outcome::Failed
                 )
             );
-        drop(guard);
         if loss {
             // F6: `down` and `failed` go out at once, and visa requests
-            // wait for them.
-            self.register_loss();
+            // wait for them. A `down` keeps its loss epoch, under the lock
+            // so no snapshot lists the `down` without it: a later snapshot
+            // that replaces this one before it is sent (the link up again)
+            // still tells the visa service the link went down.
+            let epoch = self.register_loss();
+            if record.outcome == Some(crate::zode_link_record::Outcome::Down) {
+                record.lost = epoch;
+            }
         } else if changed {
             self.request_report();
         }
+        drop(guard);
         Some((actions, serial, dial_addr))
     }
 }
@@ -1329,7 +1342,8 @@ fn send_result(result: &Result<(), VSApiError>) -> SendResult {
 /// "Messages from nodes"; org-zpr/zl-zipline#323, "report not retried"). A
 /// send that times out or loses its connection is sent again after a pause
 /// that grows from [REPORT_RETRY_MIN] to [REPORT_RETRY_MAX]; the newest
-/// snapshot queued meanwhile replaces it, since a snapshot lists every link.
+/// snapshot queued meanwhile replaces it, since a snapshot lists every link
+/// and, by its `lost`, every loss of one.
 /// A send the visa service answers `internal` or `temporarilyUnavailable`
 /// (it could not record it) is sent again the same way.
 /// It ends when the visa service acknowledges it, when the VS-API session is
@@ -1377,13 +1391,12 @@ where
                 let seq = links.report_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let snapshot = links.snapshot();
                 let mut queue = queue.borrow_mut();
-                // ponytail: a stall longer than REPORT_QUEUE_MAX snapshots
-                // merges the newest changes into the last queued snapshot,
-                // so transitions inside that tail can be lost. Bounded
-                // memory wins over that corner; each send is bounded by the
-                // RPC timeout, so only a long run of stalls gets there.
-                // The merged snapshot carries the newest epoch, so the
-                // merge stays epoch-correct.
+                // Past REPORT_QUEUE_MAX the newest snapshot replaces the
+                // last queued one. Nothing is lost: it lists every link,
+                // with the loss epoch of each one's last loss, so a `down`
+                // it replaces still reads as one (vs.capnp
+                // `LinkStateReport.lost`). It carries the newest epoch too,
+                // so the merge stays epoch-correct.
                 if queue.len() >= REPORT_QUEUE_MAX {
                     queue.pop_back();
                 }
@@ -3967,6 +3980,7 @@ pub(crate) mod tests {
                         peer_cn: "b".to_owned(),
                         state: Reported::Failed,
                         attempt,
+                        lost: 0,
                     }]
                 };
                 assert_eq!(*sent.borrow(), vec![failed(1), Vec::new(), failed(2)]);
@@ -4041,6 +4055,7 @@ pub(crate) mod tests {
                         peer_cn: "b".to_owned(),
                         state: Reported::Up,
                         attempt: 0,
+                        lost: 0,
                     }]
                 );
 
@@ -4220,6 +4235,86 @@ pub(crate) mod tests {
                 let sent = sent.borrow();
                 assert_eq!(sent.len(), 2, "{sent:?}");
                 assert!(sent[1].0 > sent[0].0, "the newer snapshot went instead");
+            })
+            .await
+    }
+
+    /// A `down` whose send fails, and a link that comes up again while it
+    /// waits to be sent again: the `up` snapshot replaces it, and carries the
+    /// loss epoch of the loss, so the visa service still learns the link
+    /// went down (vs.capnp `LinkStateReport.lost`).
+    #[tokio::test(start_paused = true)]
+    async fn test_an_up_that_replaces_an_unsent_down_names_the_loss() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7165)]);
+                let link = answered_up(&asm, "b", 7265);
+                let sent = scripted_reporter(&asm, vec![Ok(()), timed_out()]);
+                tokio::time::sleep(REPORT_COALESCE * 3).await;
+                assert_eq!(sent.borrow()[0].1[0].lost, 0, "never lost yet");
+
+                asm.drop_peer(link);
+                settle().await;
+                answered_up(&asm, "b", 7266);
+                tokio::time::sleep(REPORT_RETRY_MIN * 2).await;
+
+                let sent = sent.borrow();
+                let (down, up) = (&sent[1].1[0], &sent.last().unwrap().1[0]);
+                assert_eq!(down.state, Reported::Down);
+                assert!(down.lost > 0, "the down names its loss");
+                assert_eq!(up.state, Reported::Up, "{sent:?}");
+                assert_eq!(up.lost, down.lost, "the up names the same loss");
+            })
+            .await
+    }
+
+    /// The queue-cap merge keeps the newest loss: past [REPORT_QUEUE_MAX]
+    /// the newest snapshot replaces the last queued one, and lists the
+    /// newest `lost` of each link.
+    #[tokio::test(start_paused = true)]
+    async fn test_the_queue_cap_merge_keeps_the_newest_loss() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7167)]);
+                let sent: SeqLog = Default::default();
+                let release = std::rc::Rc::new(tokio::sync::Notify::new());
+                let (log, gate) = (sent.clone(), release.clone());
+                tokio::task::spawn_local(run_link_state_reporter(
+                    asm.clone(),
+                    move |reports, seq| {
+                        log.borrow_mut().push((seq, reports));
+                        let wait = (log.borrow().len() == 1).then(|| gate.clone());
+                        async move {
+                            if let Some(gate) = wait {
+                                gate.notified().await;
+                            }
+                            Ok(())
+                        }
+                    },
+                ));
+                asm.zode_links.request_report();
+                tokio::time::sleep(REPORT_COALESCE * 2).await;
+                // The first send is blocked: fill the queue past its cap
+                // with losses of b, ending with b up.
+                let mut lost = 0;
+                for port in 0..(REPORT_QUEUE_MAX as u16 + 2) {
+                    let link = answered_up(&asm, "b", 7300 + port);
+                    tokio::time::sleep(REPORT_COALESCE * 2).await;
+                    asm.drop_peer(link);
+                    settle().await;
+                    lost = asm.zode_links.snapshot()[0].lost;
+                }
+                answered_up(&asm, "b", 7299);
+                tokio::time::sleep(REPORT_COALESCE * 2).await;
+                release.notify_one();
+                tokio::time::sleep(REPORT_COALESCE * 2).await;
+
+                let sent = sent.borrow();
+                let last = &sent.last().unwrap().1[0];
+                assert_eq!(last.state, Reported::Up);
+                assert_eq!(last.lost, lost, "the newest loss");
             })
             .await
     }

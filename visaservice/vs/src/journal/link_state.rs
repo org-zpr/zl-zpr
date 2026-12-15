@@ -368,11 +368,13 @@ mod tests {
                 peer_cn: "relay".into(),
                 state: LinkState::Up,
                 attempt: 0,
+                lost: 0,
             },
             LinkStateReport {
                 peer_cn: "b".into(),
                 state,
                 attempt,
+                lost: 0,
             },
         ]
     }
@@ -672,6 +674,39 @@ mod tests {
                 resume.notify_one();
                 let _ = caller.await;
             }
+        })
+        .await;
+    }
+
+    /// A `down` the Zode could not send before the link came up again is
+    /// replaced by an `up` naming the loss (a raised `lost`): the report
+    /// revokes the visas crossing the pair in its commit, as for a `down`,
+    /// and leaves the link up (it is not newly `down`, so nothing is
+    /// proposed again: `LinkStateTable::newly_down`).
+    #[tokio::test]
+    async fn test_an_up_naming_a_new_loss_revokes_the_visas_over_the_link() {
+        local(async {
+            let (h, _net, nodes) = settled(26).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            report(&h.asm, a, next_report_seq(), a_sees_b(LinkState::Up, 0)).await;
+            let visa = visa_over_ab(&h.asm, a, b).await;
+
+            let mut lost = a_sees_b(LinkState::Up, 0);
+            lost[1].lost = 5;
+            let seq = next_report_seq();
+            assert_eq!(report(&h.asm, a, seq, lost).await, Outcome::Applied);
+
+            let entry = h.asm.journal.page(1, None).operations.remove(0);
+            assert_eq!(entry.cause, Some(format!("report {seq}")));
+            assert_eq!(entry.invalidated.unwrap().visas, 1, "revoked in the commit");
+            let pending = h
+                .asm
+                .visa_mgr
+                .get_pending_revoke_visa_ids_for_node(&a)
+                .await
+                .unwrap();
+            assert!(pending.contains(&visa));
+            assert!(h.asm.topo_mgr.link_up(&a, &b), "the link is up");
         })
         .await;
     }

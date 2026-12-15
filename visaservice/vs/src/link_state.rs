@@ -47,8 +47,9 @@ use zpr::vsapi_types::{LinkState, LinkStateReport};
 /// Latest link-state snapshot of every node that has reported.
 #[derive(Debug, Default)]
 pub struct LinkStateTable {
-    /// Reporting node's ZPR address -> (peer CN -> reported state).
-    snapshots: HashMap<IpAddr, HashMap<String, LinkState>>,
+    /// Reporting node's ZPR address -> (peer CN -> reported state, and the
+    /// reporter's loss epoch at its last loss of the link: `LinkStateReport.lost`).
+    snapshots: HashMap<IpAddr, HashMap<String, (LinkState, u64)>>,
     /// Node's ZPR address -> the highest VS-API session generation a report from it
     /// has carried (see [session_epoch]). A report from a lower generation is from
     /// a session the node has since replaced, and is dropped.
@@ -98,7 +99,10 @@ impl LinkStateTable {
     /// Replace `reporter`'s snapshot with `entries`. The entries must already have
     /// passed [validate_snapshot].
     pub fn set_snapshot(&mut self, reporter: IpAddr, entries: Vec<LinkStateReport>) {
-        let snapshot = entries.into_iter().map(|e| (e.peer_cn, e.state)).collect();
+        let snapshot = entries
+            .into_iter()
+            .map(|e| (e.peer_cn, (e.state, e.lost)))
+            .collect();
         self.snapshots.insert(reporter, snapshot);
     }
 
@@ -139,21 +143,49 @@ impl LinkStateTable {
     }
 
     /// The peer CNs that `entries` (a snapshot from `reporter`, not yet stored) lists as
-    /// `down` while `reporter`'s stored snapshot did not (zl-zipline#268). Call it before
+    /// `down` as a new loss (zl-zipline#268): `reporter`'s stored snapshot did not list
+    /// it `down`, or names an older loss of it ([Self::lost_since]). Call it before
     /// [Self::set_snapshot] replaces the stored one.
     ///
-    /// Only a move into `down` counts. A snapshot sent for some other change repeats the
-    /// `down` it listed before, and a link the owner retries from `down` stays listed
-    /// `down` during its window, so neither counts again: a new `down` needs the link to
-    /// have been up in between (ZODE_LINKS.md "Reporting summary"). A reporter with no
-    /// stored snapshot (it never reported, or [Self::remove_node] forgot it) has nothing
-    /// to compare against, so each `down` it lists counts.
+    /// A snapshot sent for some other change repeats the `down` it listed before, and a
+    /// link the owner retries from `down` stays listed `down` during its window, so
+    /// neither counts again: a new `down` needs the link to have been up in between
+    /// (ZODE_LINKS.md "Reporting summary"), which the raised `lost` of a `down` that
+    /// follows a `down` tells. A reporter with no stored snapshot (it never reported, or
+    /// [Self::remove_node] forgot it) has nothing to compare against, so each `down` it
+    /// lists counts.
     pub fn newly_down(&self, reporter: &IpAddr, entries: &[LinkStateReport]) -> Vec<String> {
         let previous = self.snapshots.get(reporter);
         entries
             .iter()
             .filter(|e| e.state == LinkState::Down)
-            .filter(|e| previous.and_then(|p| p.get(&e.peer_cn)) != Some(&LinkState::Down))
+            .filter(|e| match previous.and_then(|p| p.get(&e.peer_cn)) {
+                Some((LinkState::Down, lost)) => e.lost > *lost,
+                _ => true,
+            })
+            .map(|e| e.peer_cn.clone())
+            .collect()
+    }
+
+    /// The peer CNs whose entry in `entries` (a snapshot from `reporter`, not yet stored)
+    /// names a loss newer than the one `reporter`'s stored snapshot names for that peer:
+    /// the link went down since, whatever its state now (vs.capnp
+    /// `LinkStateReport.lost`). A Zode may replace a `down` it could not send yet with a
+    /// newer snapshot, so this, not two states in a row, is how the visa service learns
+    /// of every loss. A peer with no stored entry (the reporter's first report, or one
+    /// after [Self::remove_node], or a peer it did not list) has nothing to compare
+    /// against: its state alone counts.
+    pub fn lost_since(&self, reporter: &IpAddr, entries: &[LinkStateReport]) -> Vec<String> {
+        let Some(previous) = self.snapshots.get(reporter) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter(|e| {
+                previous
+                    .get(&e.peer_cn)
+                    .is_some_and(|(_, lost)| e.lost > *lost)
+            })
             .map(|e| e.peer_cn.clone())
             .collect()
     }
@@ -287,7 +319,7 @@ impl LinkStateTable {
         let Some(snapshot) = self.snapshots.get(reporter) else {
             return false;
         };
-        peer_cn.is_some_and(|cn| snapshot.get(cn) == Some(&LinkState::Up))
+        peer_cn.is_some_and(|cn| snapshot.get(cn).map(|(state, _)| state) == Some(&LinkState::Up))
     }
 
     /// True if the link between `a` and `b` may carry routes: each end has reported the
@@ -350,6 +382,7 @@ mod tests {
             peer_cn: cn.to_string(),
             state,
             attempt: 0,
+            lost: 0,
         }
     }
 
@@ -490,6 +523,49 @@ mod tests {
             t.newly_down(&ip(A), &[entry("b.zpr", LinkState::Down)]),
             vec!["b.zpr".to_string()]
         );
+    }
+
+    /// `entry`, naming the reporter's loss epoch `lost`.
+    fn lost_at(cn: &str, state: LinkState, lost: u64) -> LinkStateReport {
+        LinkStateReport {
+            lost,
+            ..entry(cn, state)
+        }
+    }
+
+    #[test]
+    fn a_raised_loss_on_a_repeated_down_is_newly_down() {
+        // The link came up and went down again between two snapshots: a new loss.
+        let mut t = LinkStateTable::new();
+        t.set_snapshot(ip(A), vec![lost_at("b.zpr", LinkState::Down, 3)]);
+        let again = [lost_at("b.zpr", LinkState::Down, 4)];
+        assert_eq!(t.newly_down(&ip(A), &again), vec!["b.zpr".to_string()]);
+        assert_eq!(t.lost_since(&ip(A), &again), vec!["b.zpr".to_string()]);
+        let same = [lost_at("b.zpr", LinkState::Down, 3)];
+        assert!(t.newly_down(&ip(A), &same).is_empty());
+    }
+
+    #[test]
+    fn a_raised_loss_on_an_up_went_down_but_is_not_newly_down() {
+        // A `down` the Zode replaced with an `up` before sending it.
+        let mut t = LinkStateTable::new();
+        t.set_snapshot(ip(A), vec![lost_at("b.zpr", LinkState::Up, 0)]);
+        let up = [lost_at("b.zpr", LinkState::Up, 5)];
+        assert_eq!(t.lost_since(&ip(A), &up), vec!["b.zpr".to_string()]);
+        assert!(t.newly_down(&ip(A), &up).is_empty(), "the link is up");
+        t.set_snapshot(ip(A), up.to_vec());
+        assert!(t.lost_since(&ip(A), &up).is_empty(), "counted once");
+    }
+
+    #[test]
+    fn with_no_stored_entry_a_loss_alone_counts_for_nothing() {
+        // The first report of a session, or after `remove_node`: the state alone
+        // counts, as the `lost` has nothing to be compared with.
+        let mut t = LinkStateTable::new();
+        let up = [lost_at("b.zpr", LinkState::Up, 5)];
+        assert!(t.lost_since(&ip(A), &up).is_empty());
+        t.set_snapshot(ip(A), vec![lost_at("c.zpr", LinkState::Up, 0)]);
+        assert!(t.lost_since(&ip(A), &up).is_empty(), "b was not listed");
     }
 
     #[test]

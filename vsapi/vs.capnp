@@ -998,6 +998,15 @@ struct LinkStateReport {
                          # window, or the newest one applied while it was
                          # open. 0 when no topology opened one (an initial
                          # link, a link this node does not own).
+  lost    @3 :UInt64;    # the node's loss epoch when it last lost this link
+                         # while up: a counter of the node's link losses that
+                         # never goes back while the node runs. 0 when it has
+                         # not lost it. A value above the last one the visa
+                         # service stored for the link means the link went
+                         # down since, whatever `state` says now: a node may
+                         # replace an unsent snapshot with a newer one, so a
+                         # `down` can be followed by an `up` the service sees
+                         # first (docs/ZODE_LINKS.md, "Reporting contract").
 }
 
 # Reported per ZODE_LINKS.md "Reporting summary". The owner of a topology link

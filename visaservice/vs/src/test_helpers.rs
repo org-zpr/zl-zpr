@@ -1019,6 +1019,7 @@ pub fn report_transit_asm_links(asm: &Assembly, direct_up: bool) {
                 peer_cn: cn.to_string(),
                 state: LinkState::Up,
                 attempt: 0,
+                lost: 0,
             })
             .collect()
     };

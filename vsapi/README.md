@@ -12,7 +12,8 @@ or repeated one harmless (`vs.capnp` documents each field):
 - `setTopology` carries a `version`, echoed by its reply; a node applies a
   version only once;
 - `reportLinkStates` carries a `seq` per VS-API session, and each entry the
-  `attempt` it reports on; a node resends a report until it is answered;
+  `attempt` it reports on and the loss epoch of the link's last loss
+  (`lost`); a node resends a report until it is answered;
 - `registerVss` and `reauthorize` carry an `opId`, which a node reuses only
   to retry a try that got no answer, and which gets it the first try's answer.
 

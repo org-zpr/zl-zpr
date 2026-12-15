@@ -4594,6 +4594,7 @@ mod tests {
                 peer_cn: cn.to_string(),
                 state,
                 attempt: 0,
+                lost: 0,
             }
         }
 
@@ -4874,6 +4875,7 @@ mod tests {
                     .node_topologies
                     .desired_version(&NODE_A.parse().unwrap())
                     .unwrap_or(0),
+                lost: 0,
                 ..entry("node-b", LinkState::Failed)
             };
             assert_eq!(send_report(handle, &[failed]).await, Ok(()));
@@ -6998,6 +7000,7 @@ mod tests {
                                     peer_cn: peer_cn.to_string(),
                                     state: LinkState::Up,
                                     attempt: 0,
+                                    lost: 0,
                                 }],
                                 &|| asm.policy_mgr.get_current_snapshot(),
                             );
@@ -7142,6 +7145,7 @@ mod tests {
                             peer_cn: "zode.zpr".to_string(),
                             state: LinkState::Failed,
                             attempt: 0,
+                            lost: 0,
                         }],
                         &|| asm.policy_mgr.get_current_snapshot(),
                     );
@@ -7375,6 +7379,7 @@ mod tests {
                                 peer_cn: peer_cn.to_string(),
                                 state: LinkState::Up,
                                 attempt: 0,
+                                lost: 0,
                             }],
                             &|| asm.policy_mgr.get_current_snapshot(),
                         );

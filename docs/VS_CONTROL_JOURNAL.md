@@ -558,7 +558,9 @@ What the wire must carry is what the service cannot infer:
 - `setTopology` carries the topology version, and its acknowledgement echoes
   it.
 - A link-state report, including a dial's `failed`, names the link attempt
-  (the topology version that proposed the link) it reports on.
+  (the topology version that proposed the link) it reports on, and each
+  link's last loss (the Zode's loss epoch at it), so a `down` replaced by a
+  newer snapshot before it was sent is not lost.
 - A link-state report's acknowledgement means the report has committed; the
   Zode resends until it gets one.
 - Requests a caller can retry carry an operation identity.
@@ -1170,7 +1172,11 @@ to the control path keeps them passing:
   schedules the re-proposal and departure timers, which queue operations of
   their own. A Zode resends a report until it is acknowledged; the newest
   snapshot replaces an unacknowledged older one (`docs/ZODE_LINKS.md`,
-  "Reporting contract"). A `failed` report now gives both ends a topology
+  "Reporting contract"). That replacement, and the merge at the queue's
+  cap, lose no transition: each entry carries `lost`, the Zode's loss epoch
+  at its last loss of the link, and the plan counts an entry whose `lost` is
+  above the stored one as a link that went down, whatever its state now. The
+  service infers no event from two snapshots in a row. A `failed` report now gives both ends a topology
   without the failed link, through the refresh after its apply: it opens no
   attempt, so the two cannot loop.
 - **A re-proposal is an operation (J4a).** A newly listed `down` of a direct

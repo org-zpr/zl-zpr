@@ -379,12 +379,17 @@ impl TopologyMgr {
         }
     }
 
-    /// The links incident to `reporter` that are up now and that storing the
-    /// snapshot `entries` would take down, as `(reporter, peer)`: what
-    /// [Self::record_link_states] would return as `went_down`, computed without
-    /// storing anything, so a link-state report's plan can revoke the visas
-    /// crossing them in its commit. Under the caller's guard nothing else
-    /// changes the table or the router between this and the apply.
+    /// The links incident to `reporter` that went down by the snapshot
+    /// `entries`, as `(reporter, peer)`, computed without storing anything, so
+    /// a link-state report's plan can revoke the visas crossing them in its
+    /// commit. Under the caller's guard nothing else changes the table or the
+    /// router between this and the apply.
+    ///
+    /// A link went down if it is up now and storing `entries` would take it
+    /// down (what [Self::record_link_states] would return as `went_down`), or
+    /// if its entry names a newer loss than the stored one
+    /// (`LinkStateTable::lost_since`), whatever its state now: the reporter
+    /// lost it, and the visas bound over the lost link are gone on that node.
     pub fn links_a_report_takes_down(
         &self,
         _ops: &TopoOps<'_>,
@@ -403,17 +408,20 @@ impl TopologyMgr {
             .map(|entry| (entry.peer_cn.clone(), entry.state))
             .collect();
         let reporter_cn = cn_of(reporter);
+        let lost = table.lost_since(reporter, entries);
         self.router
             .get_peers(reporter)
             .into_iter()
             .filter(|peer| {
-                self.link_up(reporter, peer)
+                let peer_cn = cn_of(peer);
+                let taken_down = self.link_up(reporter, peer)
                     && !table.edge_usable_with(
                         &reported,
                         peer,
                         reporter_cn.as_deref(),
-                        cn_of(peer).as_deref(),
-                    )
+                        peer_cn.as_deref(),
+                    );
+                taken_down || peer_cn.is_some_and(|cn| lost.contains(&cn))
             })
             .map(|peer| (*reporter, peer))
             .collect()
@@ -1937,6 +1945,7 @@ mod tests {
             peer_cn: cn.to_string(),
             state,
             attempt: 0,
+            lost: 0,
         }
     }
 
