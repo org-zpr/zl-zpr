@@ -139,9 +139,10 @@ pub const OWNER_UNREGISTERED: &str = "the link's owner has no registered VSS";
 /// The plan supersedes it if policy no longer declares the link, an end is
 /// the relay, the pair was reported failed or is up, the pair was proposed to
 /// its owner since the down report (at a version above `after`), or the owner has no registered
-/// VSS. Apply moves the owner's desired version to the operation's position,
-/// so its next topology opens one more dial window (rules 6 and 13), records
-/// the pair as proposed then, and nudges the owner's worker.
+/// VSS. Apply moves both ends' desired versions to the operation's position,
+/// so the owner's next topology opens one more dial window (rules 6 and 13)
+/// and the answering end re-arms its side of the link, records the pair as
+/// proposed then, and nudges both ends' workers.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -175,14 +176,18 @@ pub(super) async fn run_repropose(
         crate::visareq_worker::race_gate::Point::AfterCommit,
     )
     .await;
-    if let Some((owner, peer)) = pair
-        && asm
-            .node_topologies
+    let bumped = pair.map_or_else(Vec::new, |(owner, peer)| {
+        asm.node_topologies
             .repropose(asm, &owner, &peer, committed.position)
+    });
+    if let Some((owner, peer)) = pair
+        && !bumped.is_empty()
     {
         info!(target: JOURNAL, "proposing link {owner} -> {peer} again after a down report (position {})", committed.position);
-        if let Some(handle) = asm.vss_mgr.get_handle(&owner) {
-            handle.nudge_topology();
+        for node in &bumped {
+            if let Some(handle) = asm.vss_mgr.get_handle(node) {
+                handle.nudge_topology();
+            }
         }
     } else {
         debug!(target: JOURNAL, "re-proposal of {} <-> {} at position {}: {:?}", request.a, request.b, committed.position, committed.outcome);
@@ -240,14 +245,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::assembly::tests::new_assembly_on_db;
     use crate::db::FaultMode;
-    use crate::test_harness::{Harness, Net, NodeMsg, eventually, local};
+    use crate::test_harness::{Harness, Net, NodeMsg, Reply, eventually, local};
     use crate::visareq_worker::race_gate;
     use std::time::Duration;
     use zpr::vsapi_types::LinkState;
 
     /// A relay and two Zodes `a` and `b` with a direct link, all joined, under
     /// `fd5a:5052:b7:<n>::/64`, which no other test uses (`n` names the test:
-    /// 1-10 here, 11-20 in [crate::journal::link_state]); `a` has the lower
+    /// 1-10 and 21-30 here, 11-20 in [crate::journal::link_state]); `a` has the lower
     /// address, so it owns the a-b link. Waits until every node holds its
     /// topology. Returns the harness and the joined nodes.
     pub(crate) async fn settled(n: u8) -> (Harness, Net, Vec<crate::test_harness::NodeConn>) {
@@ -394,6 +399,120 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// A re-proposal bumps both ends: the answering end is sent a new
+    /// version too, though its links did not change, so it applies it and
+    /// re-arms its side of the link (a ZBOLT punch run and answering window
+    /// restart on every topology it applies).
+    #[tokio::test]
+    async fn test_a_re_proposal_bumps_the_answering_end_too() {
+        local(async {
+            let (h, _net, nodes) = settled(23).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            ab_down(&nodes).await;
+            eventually("every node holds its topology", || async {
+                h.asm.node_topologies.settled().then_some(())
+            })
+            .await;
+            let answerer = h.asm.node_topologies.desired(&b).unwrap().0;
+            let sent_before = nodes[2].vss.received().len();
+
+            let after = owner_version(&h.asm, a);
+            let applied = repropose(&h.asm, Repropose { a, b, after }).await.unwrap();
+            assert_eq!(applied, Outcome::Applied);
+            assert!(
+                h.asm.node_topologies.desired(&b).unwrap().0 > answerer,
+                "the answering end b is bumped"
+            );
+            eventually("b is sent its topology again", || async {
+                nodes[2].vss.received()[sent_before..]
+                    .iter()
+                    .any(|msg| {
+                        matches!(msg, NodeMsg::Topology(links)
+                            if links.iter().any(|link| link.zpr_addr == a))
+                    })
+                    .then_some(())
+            })
+            .await;
+        })
+        .await;
+    }
+
+    /// The answering end's ack of a link counts only while the link stays
+    /// in its topology: once a refresh takes the link out, a refresh that puts
+    /// it back does not give the owner the link's `peer` until the answering
+    /// end acks it again (org-zpr/zl-zipline#323, the re-proposal before the
+    /// corrected topology), though its ack of the removal was lost.
+    #[tokio::test]
+    async fn test_an_ack_of_a_removed_link_does_not_release_the_owner() {
+        local(async {
+            let (h, _net, nodes) = settled(22).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            let peer_of_b = |asm: &Assembly| {
+                asm.node_topologies
+                    .desired(&a)
+                    .unwrap()
+                    .1
+                    .into_iter()
+                    .find(|link| link.zpr_addr == b)
+                    .map(|link| link.peer.is_some())
+            };
+            assert_eq!(peer_of_b(&h.asm), Some(true), "b acked the link");
+
+            nodes[2].vss.set_reply(Reply::Refuse);
+            nodes[1]
+                .report_links(&[("relay", LinkState::Up), ("b", LinkState::Failed)])
+                .await
+                .unwrap();
+            assert!(!names(&h.asm, b, a), "the failed pair leaves b's topology");
+
+            {
+                let topo = h.asm.topo_mgr.ops().await;
+                h.asm.topo_mgr.clear_failed_pairs_for(&topo, &a);
+            }
+            h.asm
+                .node_topologies
+                .refresh(&h.asm, h.asm.journal.position());
+            assert!(names(&h.asm, b, a), "the link is back in b's topology");
+            assert_eq!(peer_of_b(&h.asm), Some(false), "held back until b acks");
+        })
+        .await;
+    }
+
+    /// A ping that finds a node unregistered registers it, unless the
+    /// applier registered it meanwhile: that registration survives, and the
+    /// worker it started is still served. (The ping looks and registers
+    /// under one lock; run concurrently here, round after round.)
+    #[tokio::test]
+    async fn test_a_ping_keeps_a_registration_the_applier_installs_meanwhile() {
+        local(async {
+            let (h, _net, nodes) = settled(24).await;
+            let (asm, a) = (&*h.asm, nodes[1].addr);
+            let topologies = &asm.node_topologies;
+            for round in 0..500 {
+                topologies.forget(&a);
+                let registration = 1_000_000 + round;
+                let start = std::sync::Barrier::new(2);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        start.wait();
+                        topologies.ensure_registered(asm, a);
+                    });
+                    threads.spawn(|| {
+                        start.wait();
+                        topologies.register(asm, a, registration);
+                    });
+                });
+                assert_eq!(
+                    topologies.registration(&a),
+                    Some(registration),
+                    "round {round}"
+                );
+                assert!(topologies.to_send(&a, registration).is_some());
+            }
+        })
+        .await;
+    }
+
     /// A crash after the plan leaves no record of either kind; one after the
     /// commit leaves its outcome record. Their effect is memory only, which a
     /// restart rebuilds empty: nodes register their VSS again.
@@ -532,7 +651,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_a_reconnect_keeps_the_nodes_topology_flowing() {
         local(async {
-            let (h, net, nodes) = settled(9).await;
+            let (h, net, nodes) = settled(21).await;
             let (a, b) = (nodes[1].addr, nodes[2].addr);
             let registration = h.asm.node_topologies.registration(&a);
             h.authenticate(net.n("a"), true).await.unwrap();

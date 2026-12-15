@@ -253,9 +253,11 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
     **A `down` report gets one re-proposal** (zl-zipline#268, visaservice#71).
     When either end of a direct link newly reports it `down` (its previous
     snapshot did not list the peer as `down`), the visa service waits
-    `LINK_REPROPOSE_DELAY` (5 s) and then gives the link's **owner** a new topology
-    version. The other end's `down`, and any repeated `down`, within the delay
-    coalesce into that one version. When the delay ends, the re-proposal is
+    `LINK_REPROPOSE_DELAY` (5 s) and then gives **both ends** a new topology
+    version: the owner dials again, and the other end, whose links did not
+    change, re-arms its side of the link (ZBOLT's punch run and answering window
+    restart on every topology it applies). The other end's `down`, and any
+    repeated `down`, within the delay coalesce into that one version. When the delay ends, the re-proposal is
     superseded if the pair has been marked failed, the link is up again, policy
     no longer declares it, the owner has no registered VSS (its next registration
     proposes its links), or the pair was proposed to the owner again since the

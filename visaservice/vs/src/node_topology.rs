@@ -68,7 +68,8 @@ struct Registered {
     desired: u64,
     links: Vec<Link>,
     /// The newest version the node acked under this registration (0: none),
-    /// and the peers of the links at that version.
+    /// and the peers of the links at that version that every desired topology
+    /// since still holds ([NodeTopologies::refresh] drops the others).
     acked: u64,
     acked_peers: HashSet<IpAddr>,
 }
@@ -86,39 +87,22 @@ impl NodeTopologies {
     pub fn register(&self, asm: &Assembly, node: IpAddr, registration: u64) {
         let psnap = asm.policy_mgr.get_current_snapshot();
         let mut inner = self.inner.lock().unwrap();
-        let links = match node_links(asm, &psnap, &inner, &node) {
-            Ok(links) => links,
-            Err(e) => {
-                warn!(target: VSS, "topology of node {node} at its registration: {e}; it gets its links at the next change");
-                Vec::new()
-            }
-        };
-        debug!(target: VSS, "node {node}: VSS registered at position {registration}, {} link(s)", links.len());
-        // Version 0 means "none" to a Zode, so a registration at position 0
-        // (nothing committed yet) still sends version 1.
-        let desired = registration.max(1);
-        propose_owned(asm, &mut inner.proposed, node, &links, desired);
-        inner.nodes.insert(
-            node,
-            Registered {
-                registration,
-                desired,
-                links,
-                acked: 0,
-                acked_peers: HashSet::new(),
-            },
-        );
+        register_locked(asm, &psnap, &mut inner, node, registration);
     }
 
     /// The registration of `node`, registering it at the current log position
     /// if it has none: for a VSS worker started by a `ping` after a restart,
-    /// which no registration preceded.
+    /// which no registration preceded. Looked up and registered under one
+    /// lock, so a registration the applier installs meanwhile is never
+    /// overwritten: it is returned instead.
     pub fn ensure_registered(&self, asm: &Assembly, node: IpAddr) -> u64 {
-        if let Some(registration) = self.registration(&node) {
-            return registration;
+        let psnap = asm.policy_mgr.get_current_snapshot();
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(state) = inner.nodes.get(&node) {
+            return state.registration;
         }
         let registration = asm.journal.position();
-        self.register(asm, node, registration);
+        register_locked(asm, &psnap, &mut inner, node, registration);
         registration
     }
 
@@ -209,20 +193,38 @@ impl NodeTopologies {
     }
 
     /// Re-propose the link of `owner` to `peer` at log position `position`:
-    /// the owner's desired version moves to `position` ([bumped]), so its next topology
-    /// opens a new dial window (rule 6), and the pair, with every other link
-    /// the owner may dial ([propose_owned]), is recorded as proposed then.
-    /// Returns false, changing nothing, if `owner` is not registered.
-    pub fn repropose(&self, asm: &Assembly, owner: &IpAddr, peer: &IpAddr, position: u64) -> bool {
+    /// both ends' desired versions move to `position` ([bumped]), so the
+    /// owner's next topology opens a new dial window (rule 6), and the
+    /// answering end applies a new topology too, though its links did not
+    /// change, which re-arms its side of the link (a ZBOLT punch run and
+    /// answering window restart on every topology a Zode applies). The pair,
+    /// with every other link either end owns and may dial ([propose_owned]),
+    /// is recorded as proposed then. Returns the bumped nodes, whose workers
+    /// the caller nudges: none, changing nothing, if `owner` is not
+    /// registered; the owner alone if `peer` is not.
+    pub fn repropose(
+        &self,
+        asm: &Assembly,
+        owner: &IpAddr,
+        peer: &IpAddr,
+        position: u64,
+    ) -> Vec<IpAddr> {
         let mut inner = self.inner.lock().unwrap();
         let Inner { nodes, proposed } = &mut *inner;
-        let Some(state) = nodes.get_mut(owner) else {
-            return false;
-        };
-        state.desired = bumped(state.desired, position);
-        propose_owned(asm, proposed, *owner, &state.links, state.desired);
-        proposed.insert((*owner, *peer), state.desired);
-        true
+        if !nodes.contains_key(owner) {
+            return Vec::new();
+        }
+        let mut bumped_nodes = Vec::new();
+        for node in [owner, peer] {
+            if let Some(state) = nodes.get_mut(node) {
+                state.desired = bumped(state.desired, position);
+                propose_owned(asm, proposed, *node, &state.links, state.desired);
+                bumped_nodes.push(*node);
+            }
+        }
+        let owner_version = nodes.get(owner).expect("checked above").desired;
+        proposed.insert((*owner, *peer), owner_version);
+        bumped_nodes
     }
 
     /// Recompute the links of every registered node after the operation at
@@ -258,6 +260,13 @@ impl NodeTopologies {
             let version = bumped(state.desired, position);
             propose_owned(asm, &mut inner.proposed, node, &links, version);
             let state = inner.nodes.get_mut(&node).expect("listed above");
+            // An ack counts only for the links still held: a peer the node
+            // acked a link to and no longer has one with must ack the link
+            // again, once restored, before its owner may dial it (the
+            // node's ack of the removal may have been lost).
+            state
+                .acked_peers
+                .retain(|peer| links.iter().any(|link| link.zpr_addr == *peer));
             state.links = links;
             state.desired = version;
             changed.push(node);
@@ -296,6 +305,40 @@ impl NodeTopologies {
             .get(node)
             .map(|state| (state.desired, state.links.clone()))
     }
+}
+
+/// Register `node`'s VSS at log position `registration` in `inner`, as
+/// [NodeTopologies::register] describes, with its links computed under
+/// `psnap`.
+fn register_locked(
+    asm: &Assembly,
+    psnap: &PolicySnapshot,
+    inner: &mut Inner,
+    node: IpAddr,
+    registration: u64,
+) {
+    let links = match node_links(asm, psnap, inner, &node) {
+        Ok(links) => links,
+        Err(e) => {
+            warn!(target: VSS, "topology of node {node} at its registration: {e}; it gets its links at the next change");
+            Vec::new()
+        }
+    };
+    debug!(target: VSS, "node {node}: VSS registered at position {registration}, {} link(s)", links.len());
+    // Version 0 means "none" to a Zode, so a registration at position 0
+    // (nothing committed yet) still sends version 1.
+    let desired = registration.max(1);
+    propose_owned(asm, &mut inner.proposed, node, &links, desired);
+    inner.nodes.insert(
+        node,
+        Registered {
+            registration,
+            desired,
+            links,
+            acked: 0,
+            acked_peers: HashSet::new(),
+        },
+    );
 }
 
 /// The desired version a bump at log position `position` moves `desired` to:

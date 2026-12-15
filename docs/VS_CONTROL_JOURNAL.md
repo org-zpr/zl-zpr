@@ -1140,7 +1140,11 @@ to the control path keeps them passing:
   The owner's computed topology gives a link's `peer` only once the
   answering end has acked a topology containing the link under its current
   registration, or the link is up (rule 13b keeps the owner off it until
-  then). The answerer's ack bumps the owner through the refresh above. This
+  then). The answerer's ack bumps the owner through the refresh above. An
+  ack counts only while the link stays in the answerer's desired topology:
+  a refresh that takes the link out drops the ack, so a link put back
+  waits for a new one (the answerer's ack of the removal may have been
+  lost). This
   closes org-zpr/zl-zipline#323's "re-proposal before the corrected
   topology".
 - **A link attempt is named by the owner's topology version (J4a, gate
@@ -1174,8 +1178,10 @@ to the control path keeps them passing:
   policy, an end is the relay, the pair was reported failed or is up again,
   the owner has no registered VSS, or the pair was proposed above that
   version since. Its apply moves the owner's desired version to its
-  position and records the proposal. It bumps the owner only: the other
-  end's topology does not change.
+  position and records the proposal. It bumps both ends: the answering
+  end's links do not change, but it applies the new version, which re-arms
+  its side of the link (a ZBOLT punch run and answering window restart on
+  every topology a Zode applies).
 - **Identities only where a node retries without an answer (J4a, gate
   answer `retried-only`).** `registerVss` and `reauthorize` carry `opId`, 16
   bytes, and the service makes the operation's identity a version 8 UUID
