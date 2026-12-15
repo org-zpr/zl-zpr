@@ -1708,6 +1708,9 @@ pub(crate) mod tests {
 
         let (restarted, _event_rx) =
             crate::assembly::tests::new_assembly_on(db, None, None, dir.path().to_path_buf()).await;
+        // Restore the dockings, as a start does, so the pass judges the visa
+        // on its attributes and not on undocked ends.
+        restarted.actor_mgr.refresh_state().await.unwrap();
         let restarted = Arc::new(restarted);
         assert!(
             crate::db::RevocationRepo::new(restarted.state_db.clone())
@@ -1728,6 +1731,11 @@ pub(crate) mod tests {
         assert!(
             revoked(&restarted, node, visa).await,
             "the start's pass revokes the visa the withdrawn attribute allowed"
+        );
+        assert_eq!(
+            stored_attr(&restarted, "fd5a:5052:4000::a", "user.color").await,
+            None,
+            "the start's pass refreshed the actor"
         );
     }
 
