@@ -1027,10 +1027,12 @@ to the control path keeps them passing:
   A connected node whose refresh failed is judged on its held attributes
   (interim, until J5's housekeeper refreshes nodes). A flush always reaches
   the store that is published after it returns: a cache flush, or an empty
-  change notice, of a trusted service the install rebuilds that lands after
-  the install began preparing reaches only the store published then, so the
-  apply flushes the rebuilt store again once it is published, under the
-  revocation obligation, and queues the reconcile. The flush counts itself
+  change notice, of a queryable trusted service the install rebuilds that
+  lands after the install began preparing reaches only the store published
+  then, so the apply flushes the rebuilt store again once it is published,
+  under the revocation obligation, and queues the reconcile, retrying until
+  the flush succeeds. A rebuilt OIDC store is not flushed again: it starts at
+  a fresh revision, which invalidates the old claims as a flush would. The flush counts itself
   before it picks its store and the apply reads the counts after it
   publishes, so every flush is either seen by the apply or reaches the new
   store itself. The refresh asks the

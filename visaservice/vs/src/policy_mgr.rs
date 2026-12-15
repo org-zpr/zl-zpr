@@ -314,13 +314,20 @@ pub struct PreparedPolicy {
 impl PreparedPolicy {
     /// Record, from `before` (the flush counts taken before the install began
     /// preparing, [crate::trusted_services::TrustedServicesMgr::flush_counts]),
-    /// those of the trusted services the candidate rebuilds.
+    /// those of the queryable trusted services the candidate rebuilds: the
+    /// stores that hold data read before a flush could reach them. A rebuilt
+    /// store whose attributes arrive with a credential (OIDC) is left out: it
+    /// starts at a fresh revision, which invalidates every claim validated
+    /// against the old store just as a flush would.
     pub fn note_flushes(&mut self, before: &HashMap<String, u64>) {
         self.flushes = self
-            .candidate
-            .rebuilt
+            .changed_stores()
             .iter()
-            .map(|id| (id.clone(), before.get(id).copied().unwrap_or(0)))
+            .filter(|store| store.lookup().is_some())
+            .map(|store| {
+                let id = store.get_source_id();
+                (id.to_string(), before.get(id).copied().unwrap_or(0))
+            })
             .collect();
     }
 
@@ -1291,6 +1298,55 @@ mod tests {
         assert_eq!(ts_mgr.stale_sources_for_actor(&addr).len(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Publishing an install reports, for a flush again, only the rebuilt
+    /// stores that can hold data from before a flush: a queryable store
+    /// flushed since the install began preparing. A rebuilt OIDC store starts
+    /// at a fresh revision, which already invalidates every claim validated
+    /// against the old one; flushing it again would strip logins made against
+    /// the new store.
+    #[tokio::test]
+    async fn test_publish_reports_only_queryable_rebuilt_stores_flushed_since() {
+        use crate::test_helpers::{
+            TrustedServiceSpec, make_test_oidc_config, make_trusted_services_policy,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("attrfile.json"),
+            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
+        )
+        .unwrap();
+        let oidc_spec = |secs: u32| TrustedServiceSpec {
+            id: "google",
+            api: "oidc",
+            expiration_seconds: Some(secs),
+            mappings: &["sub -> user.oidc-subject"],
+            identity: &["sub"],
+            oidc: Some(make_test_oidc_config()),
+            attr_query: None,
+        };
+        let file_spec = |secs: u32| TrustedServiceSpec {
+            id: "attrfile",
+            api: "file",
+            expiration_seconds: Some(secs),
+            mappings: &[],
+            identity: &[],
+            oidc: None,
+            attr_query: None,
+        };
+        let ts_mgr = Arc::new(TrustedServicesMgr::new());
+        let policy = make_trusted_services_policy(&[oidc_spec(300), file_spec(3600)]);
+        let mgr = make_policy_mgr_with_ts(policy, ts_mgr.clone(), dir.path()).await;
+
+        let before = ts_mgr.flush_counts();
+        let changed = make_trusted_services_policy(&[oidc_spec(600), file_spec(7200)]);
+        let mut prepared = mgr.prepare_install(changed).await.unwrap();
+        prepared.note_flushes(&before);
+        ts_mgr.flush_one("google").await.unwrap();
+        ts_mgr.flush_one("attrfile").await.unwrap();
+
+        assert_eq!(mgr.publish_prepared(prepared), vec!["attrfile".to_string()]);
     }
 
     /// Per-service store reuse (PR #5 review): changing ONE trusted-service

@@ -821,21 +821,38 @@ fn apply(
 /// prepared or queued ([crate::policy_mgr::PolicyMgr::publish_prepared]), and
 /// queue the reconcile, so a flush always reaches the store that is published
 /// after it returns. Detached: a reload may wait on a remote service, and the
-/// applier does not.
+/// applier does not. A failed flush is retried, backing off, until it succeeds
+/// or the service is no longer configured: the flush it carries over has
+/// already returned, so nothing else would reload the store before its data
+/// expires. Each service is flushed on its own task, so one that keeps
+/// failing holds up no other.
 fn reflush(asm: &Arc<Assembly>, vinst: u64, flushed: Vec<String>) {
-    if flushed.is_empty() {
-        return;
-    }
-    let asm = asm.clone();
-    tokio::spawn(async move {
-        for source in flushed {
+    for source in flushed {
+        let asm = asm.clone();
+        tokio::spawn(async move {
             info!(target: JOURNAL, "policy install vinst={vinst}: trusted service {source} was flushed meanwhile, flushing its new store");
-            if let Err(e) = crate::actor_attributes::flush_and_revalidate(&asm, &source).await {
-                error!(target: JOURNAL, "policy install vinst={vinst}: could not flush the new store of trusted service {source}: {e}");
+            let mut backoff = REFLUSH_FIRST_BACKOFF;
+            loop {
+                match crate::actor_attributes::flush_and_revalidate(&asm, &source).await {
+                    Ok(()) => return,
+                    Err(ServiceError::TrustedServiceNotFound(_)) => {
+                        info!(target: JOURNAL, "policy install vinst={vinst}: trusted service {source} is no longer configured, not flushing it again");
+                        return;
+                    }
+                    Err(e) => {
+                        error!(target: JOURNAL, "policy install vinst={vinst}: could not flush the new store of trusted service {source}, retrying in {backoff:?}: {e}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(REFLUSH_MAX_BACKOFF);
+                    }
+                }
             }
-        }
-    });
+        });
+    }
 }
+
+/// The first and the longest wait before [reflush] tries a failed flush again.
+const REFLUSH_FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const REFLUSH_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// The connected nodes the visa service can no longer reach: those with no
 /// route from the node it docks on (the relay). Candidates are the ends of
@@ -1377,6 +1394,69 @@ pub(crate) mod tests {
                 panic!("the published store keeps a withdrawn attribute, park={park}")
             });
         }
+    }
+
+    /// A flush again of a rebuilt store that fails is retried until it
+    /// succeeds: the flush it carries over already returned, so nothing else
+    /// would reload the store before its data expires. Here the attribute file
+    /// is unreadable when the flush lands and is fixed afterwards.
+    #[tokio::test]
+    async fn test_a_failed_flush_of_a_rebuilt_store_is_retried() {
+        use crate::test_helpers::{TrustedServiceSpec, make_trusted_services_policy};
+        let dir = tempfile::tempdir().unwrap();
+        let attrs = dir.path().join("attrfile.json");
+        std::fs::write(
+            &attrs,
+            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
+        )
+        .unwrap();
+        let file_spec = |secs: u32| TrustedServiceSpec {
+            id: "attrfile",
+            api: "file",
+            expiration_seconds: Some(secs),
+            mappings: &["color -> user.color"],
+            identity: &[],
+            oidc: None,
+            attr_query: None,
+        };
+        let (asm, event_rx) = crate::assembly::tests::new_assembly_on(
+            Arc::new(FakeDb::new()),
+            None,
+            Some(make_trusted_services_policy(&[file_spec(3600)])),
+            dir.path().to_path_buf(),
+        )
+        .await;
+        std::mem::forget(event_rx);
+        let asm = Arc::new(asm);
+
+        let op = prepared_op(
+            &asm,
+            make_trusted_services_policy(&[file_spec(7200)]),
+            None,
+            OpId::mint(),
+        )
+        .await;
+        std::fs::write(&attrs, "not json").unwrap();
+        assert!(asm.ts_mgr.flush_one("attrfile").await.is_err());
+        let committed = asm.journal.submit(&asm, op).await.unwrap();
+        assert_eq!(committed.outcome, Outcome::Applied);
+        std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"alice": {}}}"#).unwrap();
+
+        let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let found = asm
+                    .ts_mgr
+                    .get_attributes_from_source_for_actor("attrfile", &alice)
+                    .await;
+                if found.iter().all(|r| r.as_ref().is_ok_and(|a| a.is_empty())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the failed flush of the rebuilt store is retried");
     }
 
     /// A node push sends only the policy still published: a push whose
