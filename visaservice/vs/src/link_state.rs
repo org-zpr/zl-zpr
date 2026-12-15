@@ -329,6 +329,7 @@ mod tests {
         LinkStateReport {
             peer_cn: cn.to_string(),
             state,
+            attempt: 0,
         }
     }
 

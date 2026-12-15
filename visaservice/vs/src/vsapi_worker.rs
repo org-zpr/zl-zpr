@@ -4602,6 +4602,7 @@ mod tests {
             LinkStateReport {
                 peer_cn: cn.to_string(),
                 state,
+                attempt: 0,
             }
         }
 
@@ -7023,6 +7024,7 @@ mod tests {
                                 vec![LinkStateReport {
                                     peer_cn: peer_cn.to_string(),
                                     state: LinkState::Up,
+                                    attempt: 0,
                                 }],
                                 &|| asm.policy_mgr.get_current_snapshot(),
                             );
@@ -7166,6 +7168,7 @@ mod tests {
                         vec![LinkStateReport {
                             peer_cn: "zode.zpr".to_string(),
                             state: LinkState::Failed,
+                            attempt: 0,
                         }],
                         &|| asm.policy_mgr.get_current_snapshot(),
                     );
@@ -7398,6 +7401,7 @@ mod tests {
                             vec![LinkStateReport {
                                 peer_cn: peer_cn.to_string(),
                                 state: LinkState::Up,
+                                attempt: 0,
                             }],
                             &|| asm.policy_mgr.get_current_snapshot(),
                         );

@@ -968,7 +968,10 @@ async fn vss_do_set_topology(
         .map_err(|e| VssSyncError::Internal(format!("building the topology: {e}")))?;
 
     let mut req = vss_handle.set_topology_request();
-    let req_builder = req.get();
+    let mut req_builder = req.get();
+    // ponytail: the journal's position stands in for the node's topology
+    // version until the visa service keeps one per node.
+    req_builder.set_version(asm.journal.position());
     let mut peer_list_builder = req_builder.init_links(links.len() as u32);
 
     for (i, link) in links.iter().enumerate() {
@@ -1830,6 +1833,7 @@ mod tests {
                 vec![zpr::vsapi_types::LinkStateReport {
                     peer_cn: B.to_string(),
                     state,
+                    attempt: 0,
                 }],
                 &|| asm.policy_mgr.get_current_snapshot(),
             );

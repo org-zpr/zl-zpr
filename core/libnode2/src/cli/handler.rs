@@ -233,9 +233,9 @@ pub async fn run_handler(
                             ));
                             let _ = resp_tx.send(Ok(()));
                         }
-                        VSSMessage::SetTopology(links, resp_tx) => {
+                        VSSMessage::SetTopology(links, version, resp_tx) => {
                             let _ = output_tx.send(format!(
-                                "[VSS incoming] SetTopology with {} links", links.len()
+                                "[VSS incoming] SetTopology version {version} with {} links", links.len()
                             ));
                             let _ = resp_tx.send(Ok(()));
                         }

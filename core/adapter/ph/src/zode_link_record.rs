@@ -185,6 +185,12 @@ pub struct LinkRecord {
     pub link_id: Option<LinkId>,
     /// How the link is doing.
     pub state: RecordState,
+    /// The link attempt its report names (vs.capnp
+    /// `LinkStateReport.attempt`): the topology version that opened the
+    /// owner's current or last link-up window, or was applied while it was
+    /// open. 0 until a topology opens one. Set by the driver
+    /// ([crate::zode_links::receive_topology]).
+    pub attempt: u64,
     /// What the link-state report says about the link.
     pub outcome: Option<Outcome>,
     /// When `state` last changed, or the record was made.
@@ -231,6 +237,7 @@ impl LinkRecord {
             lan_triggered: None,
             link_id: None,
             state: RecordState::Idle,
+            attempt: 0,
             outcome: None,
             since: now,
             last_failure: None,

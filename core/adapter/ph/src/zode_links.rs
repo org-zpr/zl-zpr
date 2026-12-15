@@ -354,6 +354,15 @@ pub struct ZodeLinkTable {
     /// The probe task of each peer CN (L2): at most one, each driving one
     /// probe run.
     probe_tasks: RunSet,
+    /// The version of the last topology applied in this VS-API session
+    /// ([receive_topology]); 0 before the first. A topology at or below it
+    /// is acknowledged and not applied, so one the visa service sends again
+    /// opens no new link-up window.
+    applied_version: std::sync::atomic::AtomicU64,
+    /// The sequence number of the last snapshot taken for
+    /// `reportLinkStates`. It only grows, so it increases within every
+    /// VS-API session.
+    report_seq: std::sync::atomic::AtomicU64,
 }
 
 /// What the link layer keeps about a link's LAN candidate, beside its
@@ -486,6 +495,31 @@ impl ZodeLinkTable {
             .await;
     }
 
+    /// A new VS-API session has started: topology versions start afresh
+    /// (vs.capnp `setTopology`), so its first topology is applied whatever
+    /// the last session's was.
+    pub fn start_session(&self) {
+        self.applied_version
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Take `version` as the next topology to apply if it is above the last
+    /// one applied in this VS-API session, and return whether it is.
+    fn take_version(&self, version: u64) -> bool {
+        self.applied_version
+            .fetch_max(version, std::sync::atomic::Ordering::AcqRel)
+            < version
+    }
+
+    /// Name the attempt of the link to `peer_cn`: the topology `version`
+    /// that opened its owner window, or was applied while it was open.
+    fn set_attempt(&self, peer_cn: &str, version: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some((_, record)) = inner.records.get_mut(peer_cn) {
+            record.attempt = version;
+        }
+    }
+
     /// Whether a report has been asked for and not yet sent.
     #[cfg(test)]
     pub fn report_pending(&self) -> bool {
@@ -515,6 +549,7 @@ impl ZodeLinkTable {
                 Some(LinkStateReport {
                     peer_cn: cn.clone(),
                     state,
+                    attempt: record.attempt,
                 })
             })
             .collect();
@@ -782,7 +817,27 @@ pub fn start_initial_link(asm: &Arc<Assembly>) {
     drive(asm, &link.cn, None, Event::Start);
 }
 
-/// Apply the topology just stored in `asm.topology` (rules 12 and 13):
+/// Apply the topology `links` the visa service sent at `version`, unless
+/// this VS-API session has already applied one at or above it: store it in
+/// `asm.topology` and apply it ([apply_topology]). Returns whether it was
+/// applied. A topology sent again (its acknowledgement was lost, say) is
+/// acknowledged without being applied, so it opens no second link-up window
+/// (org-zpr/zl-zipline#323, "lost ack gives two retries").
+pub fn receive_topology(
+    asm: &Arc<Assembly>,
+    links: Vec<zpr::vsapi_types::Link>,
+    version: u64,
+) -> bool {
+    if !asm.zode_links.take_version(version) {
+        return false;
+    }
+    *asm.topology.write().unwrap() = links;
+    apply_topology(asm, version);
+    true
+}
+
+/// Apply the topology just stored in `asm.topology`, at `version` (rules 12
+/// and 13):
 ///
 /// - a link that left it is closed, its record forgotten, its punch and
 ///   probe runs stopped, and its pair key retired;
@@ -790,6 +845,9 @@ pub fn start_initial_link(asm: &Arc<Assembly>) {
 ///   link once more (rule 6), an up link is left alone, and the non-owner
 ///   waits, punching toward the owner while it does (P1-P4, docs/ZBOLT.md
 ///   "Punching");
+/// - an owned link whose record is in a link-up window once started
+///   reports `version` as its attempt: the window answers this topology
+///   (a `failed` from an older window can then be told apart, rule 13a);
 /// - a link with a pair key gets its answering window (re)opened, and a
 ///   probe run when a trigger says so (L1-L3, docs/ZBOLT.md "LAN
 ///   candidates", [probe_if_triggered]);
@@ -801,7 +859,7 @@ pub fn start_initial_link(asm: &Arc<Assembly>) {
 ///
 /// Connections this Zode answered that the acceptance rules now refuse are
 /// closed too ([close_refused_zode_links]).
-pub fn apply_topology(asm: &Arc<Assembly>) {
+fn apply_topology(asm: &Arc<Assembly>, version: u64) {
     let config = asm.config.get();
     let initial_cn = config.initial_link.as_ref().map(|link| link.cn.clone());
     let mut wanted: HashMap<String, WantedLink> = HashMap::new();
@@ -946,6 +1004,11 @@ pub fn apply_topology(asm: &Arc<Assembly>) {
         // L2: the owner's record opened a new link-up window (a rule 13
         // retry, or the first window).
         let new_window = window_after.is_some() && window_after != window_before;
+        // The window, new or still open, now answers this topology: its
+        // outcome names this version as its attempt.
+        if window_after.is_some() {
+            asm.zode_links.set_attempt(&cn, version);
+        }
         punch_if_eligible(asm, &config, &cn);
         probe_if_triggered(asm, &config, &cn, new_window || changed.contains(&cn));
     }
@@ -1196,28 +1259,79 @@ pub const REPORT_COALESCE: std::time::Duration = std::time::Duration::from_milli
 /// flight. Past it, the newest snapshot replaces the last queued one.
 pub const REPORT_QUEUE_MAX: usize = 32;
 
+/// The first pause before a report whose send failed is sent again; each
+/// further failure doubles it, up to [REPORT_RETRY_MAX].
+pub const REPORT_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The longest pause between two sends of an unacknowledged report.
+pub const REPORT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What became of one send of a link-state report.
+#[derive(Debug, PartialEq, Eq)]
+enum SendResult {
+    /// The visa service acknowledged it: the report is committed.
+    Acked,
+    /// The VS-API session is over (none, or the visa service asks for
+    /// re-authentication): the next session sends a fresh snapshot.
+    SessionOver,
+    /// It may not have arrived (a timeout, a lost connection): send it, or a
+    /// newer one, again.
+    Retry,
+    /// The visa service refused it; sending it again would be refused too.
+    Refused,
+}
+
+/// Sort the result of one `reportLinkStates` send.
+fn send_result(result: &Result<(), VSApiError>) -> SendResult {
+    use zpr::vsapi_types::ErrorCode;
+    match result {
+        Ok(()) => SendResult::Acked,
+        // No VS-API session (a joiner before its hand-off, or any Zode
+        // between sessions): VSConn refuses the call locally, so nothing
+        // goes on the wire.
+        Err(VSApiError::ConnClosed | VSApiError::CommandFailed(_)) => SendResult::SessionOver,
+        Err(VSApiError::CodedError(e)) if e.code == ErrorCode::AuthRequired => {
+            SendResult::SessionOver
+        }
+        Err(VSApiError::CodedError(_)) => SendResult::Refused,
+        Err(_) => SendResult::Retry,
+    }
+}
+
 /// Send this Zode's link-state snapshot whenever one is asked for
 /// ([ZodeLinkTable::request_report]), with `send` (in production,
-/// `VSConnHandle::report_link_states`). Requests within [REPORT_COALESCE] of
-/// each other coalesce into one snapshot, except that an urgent request
-/// ([ZodeLinkTable::register_loss]: a `down` or `failed`) is snapshotted at
-/// once (F6, zl-zipline#251). Runs for the life of the node.
+/// `VSConnHandle::report_link_states`), until the visa service acknowledges
+/// it. Requests within [REPORT_COALESCE] of each other coalesce into one
+/// snapshot, except that an urgent request ([ZodeLinkTable::register_loss]:
+/// a `down` or `failed`) is snapshotted at once (F6, zl-zipline#251). Runs
+/// for the life of the node.
+///
+/// Each snapshot carries the next sequence number, which `send` puts on the
+/// wire: the visa service applies a snapshot only if its number is above the
+/// last one it applied in the session, and acknowledges it either way, so a
+/// snapshot sent twice is applied once.
 ///
 /// Taking snapshots and sending them are two loops joined by a queue, so a
 /// send that waits on the visa service (up to the RPC timeout) never merges
-/// the snapshots taken meanwhile: each one is sent, in order. That matters
-/// for the visa service's "new failure" rule (ZODE_LINKS.md "Reporting
-/// contract"): failed -> retry (not listed) -> failed must arrive as three
-/// snapshots, not two `failed` ones. A failed send is logged; the next change
-/// or VS-API registration asks for a fresh snapshot.
+/// the snapshots taken meanwhile: each one is sent, in order.
+///
+/// A report is never sent once and forgotten (docs/VS_CONTROL_JOURNAL.md,
+/// "Messages from nodes"; org-zpr/zl-zipline#323, "report not retried"). A
+/// send that times out or loses its connection is sent again after a pause
+/// that grows from [REPORT_RETRY_MIN] to [REPORT_RETRY_MAX]; the newest
+/// snapshot queued meanwhile replaces it, since a snapshot lists every link.
+/// It ends when the visa service acknowledges it, when the VS-API session is
+/// over (no session, or `authRequired`: the next session asks for a fresh
+/// snapshot), or when the visa service refuses it (the next change sends a
+/// fresh one).
 ///
 /// Each snapshot carries the loss epoch read just before it was taken. Once
-/// its send returns, with Ok or an error, the reporter publishes that epoch,
-/// which releases the visa requests waiting in
-/// [ZodeLinkTable::wait_for_loss_reports] (F6).
+/// its sending ends, the reporter publishes that epoch, which releases the
+/// visa requests waiting in [ZodeLinkTable::wait_for_loss_reports] (F6): the
+/// loss barrier opens on the acknowledgement, or when the session is over.
 pub async fn run_link_state_reporter<F, Fut>(asm: Arc<Assembly>, send: F)
 where
-    F: Fn(Vec<zpr::vsapi_types::LinkStateReport>) -> Fut,
+    F: Fn(Vec<zpr::vsapi_types::LinkStateReport>, u64) -> Fut,
     Fut: std::future::Future<Output = Result<(), VSApiError>>,
 {
     use std::sync::atomic::Ordering;
@@ -1248,6 +1362,7 @@ where
                 // Read the epoch before the snapshot, so the snapshot
                 // reflects every loss up to it.
                 let epoch = links.loss_epoch.load(Ordering::Acquire);
+                let seq = links.report_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let snapshot = links.snapshot();
                 let mut queue = queue.borrow_mut();
                 // ponytail: a stall longer than REPORT_QUEUE_MAX snapshots
@@ -1260,7 +1375,7 @@ where
                 if queue.len() >= REPORT_QUEUE_MAX {
                     queue.pop_back();
                 }
-                queue.push_back((epoch, snapshot));
+                queue.push_back((epoch, seq, snapshot));
                 drop(queue);
                 queued.notify_one();
             }
@@ -1272,31 +1387,49 @@ where
             // Take the next snapshot without holding the borrow across the
             // await below.
             let next = queue.borrow_mut().pop_front();
-            let Some((epoch, snapshot)) = next else {
+            let Some(mut current) = next else {
                 queued.notified().await;
                 continue;
             };
-            let summary: Vec<String> = snapshot
-                .iter()
-                .map(|r| format!("{}={:?}", r.peer_cn, r.state))
-                .collect();
-            match send(snapshot).await {
-                Ok(()) => {
-                    info!(target: LINK_STATE, "reported Zode link states to the visa service: [{}]", summary.join(", "))
+            let mut pause = REPORT_RETRY_MIN;
+            loop {
+                let (_, seq, snapshot) = &current;
+                let summary: Vec<String> = snapshot
+                    .iter()
+                    .map(|r| format!("{}={:?}", r.peer_cn, r.state))
+                    .collect();
+                let result = send(snapshot.clone(), *seq).await;
+                match send_result(&result) {
+                    // The netns tests match this line
+                    // (integration-test/lib/zode_funcs.sh).
+                    SendResult::Acked => {
+                        info!(target: LINK_STATE, "reported Zode link states to the visa service: [{}] (seq {seq})", summary.join(", "));
+                        break;
+                    }
+                    SendResult::SessionOver => {
+                        debug!(target: LINK_STATE, "link-state report seq {seq} not sent, the VS-API session is over: {result:?}");
+                        break;
+                    }
+                    SendResult::Refused => {
+                        warn!(target: LINK_STATE, "link-state report seq {seq} refused: {result:?}; the next change sends a fresh one");
+                        break;
+                    }
+                    SendResult::Retry => {
+                        warn!(target: LINK_STATE, "link-state report seq {seq} failed: {result:?}; sending again in {pause:?}");
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(REPORT_RETRY_MAX);
+                        // The newest snapshot replaces the unacknowledged
+                        // one: it lists every link, and its epoch covers
+                        // every loss the older ones did.
+                        if let Some(newer) = queue.borrow_mut().drain(..).last() {
+                            current = newer;
+                        }
+                    }
                 }
-                // No VS-API session (a joiner before its hand-off, or any
-                // Zode between sessions): VSConn refuses the call locally, so
-                // nothing goes on the wire. The session's (re)connect asks
-                // for a fresh report.
-                Err(e @ (VSApiError::ConnClosed | VSApiError::CommandFailed(_))) => {
-                    debug!(target: LINK_STATE, "link-state report not sent, no VS-API session: {e}")
-                }
-                // The call reached the visa service and failed: worth a
-                // warning. The next change or reconnect sends a fresh snapshot.
-                Err(e) => warn!(target: LINK_STATE, "link-state report failed: {e}"),
             }
-            // F6: the send has returned, so visa requests waiting on this
-            // epoch may go.
+            // F6: sending has ended, so visa requests waiting on this epoch
+            // may go.
+            let epoch = current.0;
             links
                 .reported_epoch
                 .send_modify(|reported| *reported = (*reported).max(epoch));
@@ -1930,10 +2063,25 @@ pub(crate) mod tests {
         link
     }
 
-    /// Store `links` as the topology and apply it, as `setTopology` does.
+    /// Store `links` as the topology and apply it, as `setTopology` does,
+    /// at the version after the last one applied.
     pub(crate) fn set_topology(asm: &Arc<Assembly>, links: Vec<zpr::vsapi_types::Link>) {
-        *asm.topology.write().unwrap() = links;
-        apply_topology(asm);
+        let next = asm
+            .zode_links
+            .applied_version
+            .load(std::sync::atomic::Ordering::Acquire)
+            + 1;
+        assert!(set_topology_at(asm, links, next));
+    }
+
+    /// Hand `links` to the Zode as `setTopology` at `version` does; returns
+    /// whether it was applied.
+    fn set_topology_at(
+        asm: &Arc<Assembly>,
+        links: Vec<zpr::vsapi_types::Link>,
+        version: u64,
+    ) -> bool {
+        receive_topology(asm, links, version)
     }
 
     /// The Zode connections in the peer table.
@@ -3740,17 +3888,20 @@ pub(crate) mod tests {
                     Default::default();
                 let release = std::rc::Rc::new(tokio::sync::Notify::new());
                 let (log, gate) = (sent.clone(), release.clone());
-                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |reports| {
-                    log.borrow_mut().push(reports);
-                    // Only the first send blocks, until the test releases it.
-                    let wait = (log.borrow().len() == 1).then(|| gate.clone());
-                    async move {
-                        if let Some(gate) = wait {
-                            gate.notified().await;
+                tokio::task::spawn_local(run_link_state_reporter(
+                    asm.clone(),
+                    move |reports, _seq| {
+                        log.borrow_mut().push(reports);
+                        // Only the first send blocks, until the test releases it.
+                        let wait = (log.borrow().len() == 1).then(|| gate.clone());
+                        async move {
+                            if let Some(gate) = wait {
+                                gate.notified().await;
+                            }
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                }));
+                    },
+                ));
 
                 let links = vec![peer("b", "fd5a::20", 7142)];
                 set_topology(&asm, links.clone());
@@ -3769,11 +3920,15 @@ pub(crate) mod tests {
                 release.notify_one();
                 tokio::time::sleep(REPORT_COALESCE * 3).await;
 
-                let failed = vec![LinkStateReport {
-                    peer_cn: "b".to_owned(),
-                    state: Reported::Failed,
-                }];
-                assert_eq!(*sent.borrow(), vec![failed.clone(), Vec::new(), failed]);
+                // Each failure names the topology that opened its window.
+                let failed = |attempt| {
+                    vec![LinkStateReport {
+                        peer_cn: "b".to_owned(),
+                        state: Reported::Failed,
+                        attempt,
+                    }]
+                };
+                assert_eq!(*sent.borrow(), vec![failed(1), Vec::new(), failed(2)]);
             })
             .await
     }
@@ -3790,7 +3945,7 @@ pub(crate) mod tests {
                 let sent = std::rc::Rc::new(std::cell::Cell::new(0usize));
                 let release = std::rc::Rc::new(tokio::sync::Notify::new());
                 let (count, gate) = (sent.clone(), release.clone());
-                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |_| {
+                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |_, _| {
                     count.set(count.get() + 1);
                     let wait = (count.get() == 1).then(|| gate.clone());
                     async move {
@@ -3823,10 +3978,13 @@ pub(crate) mod tests {
                 let sent: std::rc::Rc<std::cell::RefCell<Vec<Vec<LinkStateReport>>>> =
                     Default::default();
                 let log = sent.clone();
-                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |reports| {
-                    log.borrow_mut().push(reports);
-                    async { Err(VSApiError::ConnClosed) }
-                }));
+                tokio::task::spawn_local(run_link_state_reporter(
+                    asm.clone(),
+                    move |reports, _seq| {
+                        log.borrow_mut().push(reports);
+                        async { Err(VSApiError::ConnClosed) }
+                    },
+                ));
 
                 set_topology(&asm, vec![peer("b", "fd5a::9", 7139)]);
                 // Three answered links from b in a row (each replaces the
@@ -3840,7 +3998,8 @@ pub(crate) mod tests {
                     sent.borrow()[0],
                     vec![LinkStateReport {
                         peer_cn: "b".to_owned(),
-                        state: Reported::Up
+                        state: Reported::Up,
+                        attempt: 0,
                     }]
                 );
 
@@ -3848,6 +4007,203 @@ pub(crate) mod tests {
                 tokio::time::sleep(REPORT_COALESCE * 3).await;
                 assert_eq!(sent.borrow().len(), 2, "a reconnect sends again");
                 assert!(!asm.zode_links.report_pending());
+            })
+            .await
+    }
+
+    // ---- Topology versions, link attempts and the resend (zl-zipline#359) ----
+
+    /// org-zpr/zl-zipline#323, "lost ack gives two retries": a topology at
+    /// or below the version last applied in the VS-API session (the visa
+    /// service sent it again after losing the acknowledgement) is
+    /// acknowledged and not applied, so it opens no second link-up window.
+    /// A newer version does, and so does the first topology of a new
+    /// session.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_topology_at_or_below_the_applied_version_opens_no_window() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                let links = vec![peer("b", "fd5a::20", 7160)];
+                assert!(set_topology_at(&asm, links.clone(), 5));
+                tokio::time::sleep(
+                    crate::zode_link_record::LINK_UP_WINDOW + Duration::from_secs(1),
+                )
+                .await;
+                assert_eq!(record_of(&asm, "b").state, RecordState::Failed);
+
+                for version in [5, 4] {
+                    assert!(!set_topology_at(&asm, links.clone(), version));
+                    assert_eq!(
+                        record_of(&asm, "b").state,
+                        RecordState::Failed,
+                        "version {version} opens no window"
+                    );
+                }
+                assert!(set_topology_at(&asm, links.clone(), 6));
+                assert!(matches!(
+                    record_of(&asm, "b").state,
+                    RecordState::Dialing { .. }
+                ));
+
+                asm.zode_links.start_session();
+                assert!(
+                    set_topology_at(&asm, links, 1),
+                    "a new session applies its first topology"
+                );
+            })
+            .await
+    }
+
+    /// The attempt an owned link reports is the topology version that
+    /// opened its link-up window, or the newest one applied while it was
+    /// open: so the visa service can tell a `failed` from an older window
+    /// (org-zpr/zl-zipline#323, "late failed"). A link the Zode does not own
+    /// reports 0.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_owned_link_reports_the_version_of_its_window() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                let window = crate::zode_link_record::LINK_UP_WINDOW;
+                let links = vec![peer("b", "fd5a::20", 7161), peer("c", "fd5a::9", 7162)];
+                let attempts = |asm: &Arc<Assembly>| -> Vec<(String, Reported, u64)> {
+                    asm.zode_links
+                        .snapshot()
+                        .into_iter()
+                        .map(|r| (r.peer_cn, r.state, r.attempt))
+                        .collect()
+                };
+
+                assert!(set_topology_at(&asm, links.clone(), 7));
+                tokio::time::sleep(window + Duration::from_secs(1)).await;
+                assert_eq!(
+                    attempts(&asm),
+                    vec![("b".to_owned(), Reported::Failed, 7)],
+                    "c owns its link, and has not reported it up"
+                );
+
+                assert!(set_topology_at(&asm, links.clone(), 9));
+                tokio::time::sleep(window / 2).await;
+                // Applied while the window opened at 9 is still open: the
+                // window now answers 11.
+                assert!(set_topology_at(&asm, links.clone(), 11));
+                tokio::time::sleep(window).await;
+                assert_eq!(attempts(&asm), vec![("b".to_owned(), Reported::Failed, 11)]);
+
+                answered_up(&asm, "c", 7262);
+                assert!(
+                    attempts(&asm).contains(&("c".to_owned(), Reported::Up, 0)),
+                    "a link this Zode does not own names no attempt"
+                );
+            })
+            .await
+    }
+
+    /// A send log of the snapshots, with their sequence numbers.
+    type SeqLog = std::rc::Rc<std::cell::RefCell<Vec<(u64, Vec<LinkStateReport>)>>>;
+
+    /// Run the reporter for `asm` with a send that logs each snapshot and
+    /// its sequence number and answers with the next of `answers`, then
+    /// `Ok` once they run out.
+    fn scripted_reporter(asm: &Arc<Assembly>, answers: Vec<Result<(), VSApiError>>) -> SeqLog {
+        let sent: SeqLog = Default::default();
+        let log = sent.clone();
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(VecDeque::from(answers)));
+        tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |reports, seq| {
+            log.borrow_mut().push((seq, reports));
+            let answer = answers.borrow_mut().pop_front().unwrap_or(Ok(()));
+            async move { answer }
+        }));
+        sent
+    }
+
+    /// A send that timed out.
+    fn timed_out() -> Result<(), VSApiError> {
+        Err(VSApiError::Timeout("report_link_states".to_owned()))
+    }
+
+    /// org-zpr/zl-zipline#323, "report not retried": a report whose send
+    /// times out is sent again, with the same sequence number, until it is
+    /// acknowledged. Each new snapshot takes a higher one. The loss barrier
+    /// opens only on the acknowledgement.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_report_is_sent_again_until_it_is_acked() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7163)]);
+                let link = answered_up(&asm, "b", 7263);
+                let sent = scripted_reporter(&asm, vec![Ok(()), timed_out(), timed_out()]);
+                tokio::time::sleep(REPORT_COALESCE * 3).await;
+                assert_eq!(sent.borrow().len(), 1, "the up report");
+
+                asm.drop_peer(link);
+                let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+                let (flag, waiter) = (opened.clone(), asm.clone());
+                tokio::task::spawn_local(async move {
+                    waiter.zode_links.wait_for_loss_reports().await;
+                    flag.set(true);
+                });
+                tokio::time::sleep(REPORT_RETRY_MIN / 2).await;
+                assert!(!opened.get(), "closed while the down report is unacked");
+                tokio::time::sleep(REPORT_RETRY_MIN * 4).await;
+
+                let sent = sent.borrow();
+                let seqs: Vec<u64> = sent.iter().map(|(seq, _)| *seq).collect();
+                assert_eq!(seqs.len(), 4, "up, then down three times: {seqs:?}");
+                assert!(seqs[1] > seqs[0]);
+                assert_eq!(seqs[1..], [seqs[1]; 3], "the same snapshot is sent again");
+                assert_eq!(sent[3].1[0].state, Reported::Down);
+                assert!(opened.get(), "open once the down report is acked");
+            })
+            .await
+    }
+
+    /// While a report waits to be sent again, a newer snapshot replaces it:
+    /// the newest snapshot lists every link.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_newer_snapshot_replaces_an_unacked_one() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7164)]);
+                let sent = scripted_reporter(&asm, vec![timed_out()]);
+                answered_up(&asm, "b", 7264);
+                tokio::time::sleep(REPORT_COALESCE * 3).await;
+                assert_eq!(sent.borrow().len(), 1);
+                // A change while the up report waits to be sent again.
+                asm.zode_links.request_report();
+                tokio::time::sleep(REPORT_RETRY_MIN * 2).await;
+
+                let sent = sent.borrow();
+                assert_eq!(sent.len(), 2, "{sent:?}");
+                assert!(sent[1].0 > sent[0].0, "the newer snapshot went instead");
+            })
+            .await
+    }
+
+    /// `authRequired` ends the sending: the session is over, and the next
+    /// one asks for a fresh snapshot. So does having no VS-API session.
+    #[tokio::test(start_paused = true)]
+    async fn test_auth_required_ends_the_resend() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                let auth_required = Err(VSApiError::CodedError(
+                    zpr::vsapi_types::ApiResponseError::new_code_msg(
+                        zpr::vsapi_types::ErrorCode::AuthRequired,
+                        "node is no longer connected; re-authenticate",
+                    ),
+                ));
+                let sent =
+                    scripted_reporter(&asm, vec![auth_required, Err(VSApiError::ConnClosed)]);
+                asm.zode_links.request_report();
+                tokio::time::sleep(REPORT_RETRY_MAX * 2).await;
+                assert_eq!(sent.borrow().len(), 1, "authRequired is not retried");
+                asm.zode_links.request_report();
+                tokio::time::sleep(REPORT_RETRY_MAX * 2).await;
+                assert_eq!(sent.borrow().len(), 2, "no session is not retried");
             })
             .await
     }
@@ -3864,11 +4220,14 @@ pub(crate) mod tests {
     fn logging_reporter(asm: &Arc<Assembly>) -> SentLog {
         let sent: SentLog = Default::default();
         let log = sent.clone();
-        tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |reports| {
-            log.borrow_mut()
-                .push((tokio::time::Instant::now(), reports));
-            async { Err(VSApiError::ConnClosed) }
-        }));
+        tokio::task::spawn_local(run_link_state_reporter(
+            asm.clone(),
+            move |reports, _seq| {
+                log.borrow_mut()
+                    .push((tokio::time::Instant::now(), reports));
+                async { Err(VSApiError::ConnClosed) }
+            },
+        ));
         sent
     }
 
@@ -3947,14 +4306,17 @@ pub(crate) mod tests {
                     Default::default();
                 let release = std::rc::Rc::new(tokio::sync::Notify::new());
                 let (log, gate) = (sent.clone(), release.clone());
-                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |reports| {
-                    log.borrow_mut().push(reports);
-                    let gate = gate.clone();
-                    async move {
-                        gate.notified().await;
-                        Ok(())
-                    }
-                }));
+                tokio::task::spawn_local(run_link_state_reporter(
+                    asm.clone(),
+                    move |reports, _seq| {
+                        log.borrow_mut().push(reports);
+                        let gate = gate.clone();
+                        async move {
+                            gate.notified().await;
+                            Ok(())
+                        }
+                    },
+                ));
                 // Let the `up` report reach the (blocked) send, and release it.
                 tokio::time::sleep(REPORT_COALESCE * 3).await;
                 release.notify_one();
@@ -4020,7 +4382,7 @@ pub(crate) mod tests {
                 // Every send blocks until the test releases it.
                 let release = std::rc::Rc::new(tokio::sync::Notify::new());
                 let gate = release.clone();
-                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |_| {
+                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |_, _| {
                     let gate = gate.clone();
                     async move {
                         gate.notified().await;

@@ -67,9 +67,9 @@ pub async fn launch(asm: Arc<Assembly>, mut queue: mpsc::Receiver<VSSMessage>) {
                 let _ = resp_tx.send(resp);
             }
 
-            VSSMessage::SetTopology(links, resp_tx) => {
-                debug!(target: VSS_RPC, "received topology update with {} links", links.len());
-                let resp = process_topology(&asm, links);
+            VSSMessage::SetTopology(links, version, resp_tx) => {
+                debug!(target: VSS_RPC, "setTopology version {version} with {} links", links.len());
+                let resp = process_topology(&asm, links, version);
                 let _ = resp_tx.send(resp);
             }
         }
@@ -293,10 +293,30 @@ fn process_configuration(asm: &Arc<Assembly>, params: Vec<Param>) -> ConfigureRe
     Ok(())
 }
 
-/// Store the topology the visa service pushed and apply it to the Zode link
-/// records (zl-zipline#250, ZODE_LINKS.md rules 12 and 13).
-fn process_topology(asm: &Arc<Assembly>, links: Vec<Link>) -> SetTopologyResponse {
-    info!(target: VSS_RPC, "received topology update with {} links", links.len());
+/// Store the topology the visa service pushed at `version` and apply it to
+/// the Zode link records (zl-zipline#250, ZODE_LINKS.md rules 12 and 13),
+/// unless this VS-API session already applied one at or above `version`:
+/// that one is acknowledged and not applied
+/// ([crate::zode_links::receive_topology]).
+fn process_topology(asm: &Arc<Assembly>, links: Vec<Link>, version: u64) -> SetTopologyResponse {
+    let count = links.len();
+    let described = describe_links(&links);
+    if !crate::zode_links::receive_topology(asm, links, version) {
+        info!(target: VSS_RPC, "topology version {version} already applied; acknowledged, not applied again");
+        return Ok(());
+    }
+    // The netns tests match this line (integration-test/lib/zode_funcs.sh).
+    info!(target: VSS_RPC, "received topology update with {count} links (version {version})");
+    for line in described {
+        info!(target: VSS_RPC, "{line}");
+    }
+    Ok(())
+}
+
+/// One log line per link of a topology: its peer, ZPR address, CN and LAN
+/// fields. The pair key itself is never logged (H2).
+fn describe_links(links: &[Link]) -> Vec<String> {
+    let mut lines = Vec::with_capacity(links.len());
     for (i, link) in links.iter().enumerate() {
         // `peer` is unset when the visa service does not know the peer's
         // substrate address (ZODE_LINKS.md rule 13b).
@@ -315,11 +335,9 @@ fn process_topology(asm: &Arc<Assembly>, links: Vec<Link>) -> SetTopologyRespons
         } else {
             "unset"
         };
-        info!(target: VSS_RPC, "[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}, lan peer {lan_peer}, pair key {pair_key}", link.zpr_addr, link.peer_cn);
+        lines.push(format!("[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}, lan peer {lan_peer}, pair key {pair_key}", link.zpr_addr, link.peer_cn));
     }
-    *asm.topology.write().unwrap() = links;
-    crate::zode_links::apply_topology(asm);
-    Ok(())
+    lines
 }
 
 #[cfg(test)]
@@ -460,8 +478,12 @@ mod tests {
                 let asm = Arc::new(create_assembly(node_builder(
                     "fd5a:5052::10".parse().unwrap(),
                 )));
-                process_topology(&asm, vec![topology_link("a.zpr"), topology_link("b.zpr")])
-                    .unwrap();
+                process_topology(
+                    &asm,
+                    vec![topology_link("a.zpr"), topology_link("b.zpr")],
+                    1,
+                )
+                .unwrap();
                 let answered = |cn| {
                     let id = insert_zode_peer_with_verified_cn(&asm, cn, LinkState::Active);
                     let peer = asm.peer_table.get(id).unwrap();
@@ -473,7 +495,7 @@ mod tests {
                 let a = answered("a.zpr");
                 let b = answered("b.zpr");
 
-                process_topology(&asm, vec![topology_link("a.zpr")]).unwrap();
+                process_topology(&asm, vec![topology_link("a.zpr")], 2).unwrap();
 
                 let state = |id| {
                     asm.peer_table

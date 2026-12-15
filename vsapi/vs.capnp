@@ -439,7 +439,14 @@ interface VSHandle {
   # change); that is not an error. A link that has never been up on the
   # non-owner side is not listed (see LinkState and ZODE_LINKS.md "Reporting
   # summary").
-  reportLinkStates  @8 (links :List(LinkStateReport)) -> (res :OkOrError);
+  #
+  # seq: increases with every snapshot the node sends within one VS-API
+  # session, so the visa service applies snapshots in order and only once: a
+  # snapshot at or below the last one applied for the session is answered ok
+  # and changes nothing. An ok answer means the snapshot is committed; the
+  # node sends a snapshot again, or a newer one in its place, until it gets
+  # one (docs/ZODE_LINKS.md, "Reporting contract").
+  reportLinkStates  @8 (links :List(LinkStateReport), seq :UInt64) -> (res :OkOrError);
 
   # The node asks for a nonce for its own OIDC login (adding user attributes to
   # its own actor through `reauthorize`). The visa service mints a fresh,
@@ -858,7 +865,12 @@ interface VSSHandle {
   setServices           @2 (svcs :List(ServiceDescriptor)) -> (res :OkOrError);
   ping                  @3 () -> (res :OkOrError);
   configure             @4 (params :List(Param)) -> (res: OkOrError);
-  setTopology           @5 (links :List(Link)) -> (res :OkOrError);
+  # version: the topology version, the visa service's log position of the
+  # change it carries. A node applies a topology only if its version is above
+  # the last one it applied in its VS-API session; one at or below is answered
+  # ok and not applied, so a topology sent again opens no new link-up window.
+  # The answer echoes the version it acknowledges.
+  setTopology           @5 (links :List(Link), version :UInt64) -> (res :OkOrError, version :UInt64);
   requestAuthentication @6 (addrs :List(IpAddr)) -> (ack: Ack);
 }
 
@@ -973,8 +985,13 @@ enum LinkRole {
 }
 
 struct LinkStateReport {
-  peerCn @0 :Text;       # the peer's link-certificate CN, as in Link.peerCn
-  state  @1 :LinkState;
+  peerCn  @0 :Text;      # the peer's link-certificate CN, as in Link.peerCn
+  state   @1 :LinkState;
+  attempt @2 :UInt64;    # the link attempt the entry reports on: the version
+                         # of the topology that opened the owner's link-up
+                         # window, or the newest one applied while it was
+                         # open. 0 when no topology opened one (an initial
+                         # link, a link this node does not own).
 }
 
 # Reported per ZODE_LINKS.md "Reporting summary". The owner of a topology link

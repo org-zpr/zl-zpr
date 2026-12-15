@@ -1062,6 +1062,7 @@ impl NodeConn {
             LinkStateReport {
                 peer_cn: cn.to_string(),
                 state: *state,
+                attempt: 0,
             }
             .write_to(&mut list.reborrow().get(i as u32));
         }

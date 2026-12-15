@@ -175,6 +175,7 @@ enum VS2Command {
     /// (zl-zipline#250, ZODE_LINKS.md "Reporting summary").
     ReportLinkStates(
         Vec<LinkStateReport>,
+        u64,
         oneshot::Sender<VSReportLinkStatesResponse>,
     ),
 
@@ -787,14 +788,14 @@ impl VSConn {
                 Ok(())
             }
 
-            VS2Command::ReportLinkStates(reports, resp_tx) => {
-                debug!(target: VS_RPC, "VSConn: report_link_states ({} links)", reports.len());
+            VS2Command::ReportLinkStates(reports, seq, resp_tx) => {
+                debug!(target: VS_RPC, "VSConn: report_link_states seq {seq} ({} links)", reports.len());
                 let resp = if !cmd_state.is_connected() {
                     Err(VSApiError::CommandFailed(
                         "not connected to VS-API".to_string(),
                     ))
                 } else {
-                    self.do_report_link_states(cmd_state.vs_handle.as_ref().unwrap(), reports)
+                    self.do_report_link_states(cmd_state.vs_handle.as_ref().unwrap(), reports, seq)
                         .await
                 };
                 if let Err(e) = resp_tx.send(resp) {
@@ -1159,9 +1160,10 @@ impl VSConn {
         &self,
         vs_h: &vsapi2::v_s_handle::Client,
         reports: Vec<LinkStateReport>,
+        seq: u64,
     ) -> Result<(), VSApiError> {
         let mut request = vs_h.report_link_states_request();
-        write_link_state_reports(&reports, request.get())?;
+        write_link_state_reports(&reports, seq, request.get())?;
         debug!(target: VS_RPC, "VS-API -> report_link_states");
         let response = rpc_with_timeout(
             "report_link_states",
@@ -1510,13 +1512,16 @@ impl VSConnHandle {
 
     /// Report this node's link states to the visa service (zl-zipline#250).
     /// `reports` is the whole snapshot: a link it leaves out is one the node
-    /// has nothing to say about.
+    /// has nothing to say about. `seq` is the snapshot's sequence number,
+    /// increasing within the VS-API session (vs.capnp `reportLinkStates`). An
+    /// `Ok` means the visa service has committed the snapshot.
     pub async fn report_link_states(
         &self,
         reports: Vec<LinkStateReport>,
+        seq: u64,
     ) -> Result<(), VSApiError> {
         let (resp_tx, resp_rx) = oneshot::channel();
-        let cmd = VS2Command::ReportLinkStates(reports, resp_tx);
+        let cmd = VS2Command::ReportLinkStates(reports, seq, resp_tx);
         self.send_command(cmd).await?;
         resp_rx.await.map_err(|_| VSApiError::ConnClosed)?
     }
@@ -1574,18 +1579,19 @@ fn write_sock_addr(addr: SocketAddr, mut bldr: vsapi2::sock_addr::Builder<'_>) {
     addr.ip().write_to(&mut bldr.init_addr());
 }
 
-/// Write `reports` into a `reportLinkStates` request's parameters.
+/// Write `reports`, the snapshot numbered `seq`, into a `reportLinkStates`
+/// request's parameters.
 fn write_link_state_reports(
     reports: &[LinkStateReport],
-    params: vsapi2::v_s_handle::report_link_states_params::Builder<'_>,
+    seq: u64,
+    mut params: vsapi2::v_s_handle::report_link_states_params::Builder<'_>,
 ) -> Result<(), VSApiError> {
     let len = u32::try_from(reports.len())
         .map_err(|_| VSApiError::CommandFailed("too many link-state reports".to_string()))?;
+    params.set_seq(seq);
     let mut list = params.init_links(len);
     for (i, report) in reports.iter().enumerate() {
-        let mut entry = list.reborrow().get(i as u32);
-        entry.set_peer_cn(report.peer_cn.as_str());
-        entry.set_state(report.state.into());
+        report.write_to(&mut list.reborrow().get(i as u32));
     }
     Ok(())
 }
@@ -1760,7 +1766,8 @@ mod tests {
 
     /// zl-zipline#250: a link-state snapshot round-trips through the
     /// `reportLinkStates` parameters exactly as `do_report_link_states`
-    /// writes them.
+    /// writes them: each entry with its link attempt, and the snapshot's
+    /// sequence number.
     #[test]
     fn report_link_states_capnp_builder_round_trip() {
         use zpr::vsapi_types::LinkState;
@@ -1768,22 +1775,26 @@ mod tests {
             LinkStateReport {
                 peer_cn: "a.zpr".to_string(),
                 state: LinkState::Up,
+                attempt: 0,
             },
             LinkStateReport {
                 peer_cn: "b.zpr".to_string(),
                 state: LinkState::Failed,
+                attempt: 17,
             },
             LinkStateReport {
                 peer_cn: "c.zpr".to_string(),
                 state: LinkState::Down,
+                attempt: 3,
             },
         ];
         let mut msg = capnp::message::Builder::new_default();
         let params = msg.init_root::<vsapi2::v_s_handle::report_link_states_params::Builder>();
-        write_link_state_reports(&reports, params).unwrap();
+        write_link_state_reports(&reports, 9, params).unwrap();
         let reader = msg
             .get_root_as_reader::<vsapi2::v_s_handle::report_link_states_params::Reader>()
             .unwrap();
+        assert_eq!(reader.get_seq(), 9);
         let decoded: Vec<LinkStateReport> = reader
             .get_links()
             .unwrap()
@@ -1813,7 +1824,7 @@ mod tests {
         let (resp_tx, resp_rx) = oneshot::channel();
         conn.handle_command(
             &mut cmd_state,
-            VS2Command::ReportLinkStates(Vec::new(), resp_tx),
+            VS2Command::ReportLinkStates(Vec::new(), 1, resp_tx),
         )
         .await
         .unwrap();

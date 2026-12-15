@@ -2475,6 +2475,7 @@ pub(crate) mod tests {
                 .map(|k| LinkStateReport {
                     peer_cn: cns[k].to_string(),
                     state: LinkState::Up,
+                    attempt: 0,
                 })
                 .collect();
             asm.topo_mgr.record_link_states_with_cns(
