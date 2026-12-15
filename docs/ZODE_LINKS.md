@@ -386,8 +386,9 @@ layer from scratch:
   increases with every snapshot in the VS-API session, and each entry carries the
   `attempt` it reports on (rule 13). An `ok` answer means the snapshot is committed,
   or was overtaken by a newer one already applied (at or below the last applied
-  `seq`): either way the Zode stops sending it. A send that times out or loses its
-  connection is sent again after a pause that grows from 500 ms to 8 s, and the newest
+  `seq`): either way the Zode stops sending it. A send that times out, loses its
+  connection, or is answered `internal` or `temporarilyUnavailable` (the visa service
+  could not record it) is sent again after a pause that grows from 500 ms to 8 s, and the newest
   snapshot taken meanwhile replaces it. `authRequired` ends it: the next session
   sends a fresh snapshot.
 

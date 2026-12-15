@@ -1128,7 +1128,10 @@ to the control path keeps them passing:
   comes under a registration that is not the node's current one (a
   replaced VSS worker) or names a version at or below the acked one. A
   worker sends only while the desired version is above the acked one, so
-  the 800 ms heartbeat commits nothing on an idle network. The state is
+  the 800 ms heartbeat commits nothing on an idle network. A fresh
+  connect (`Reset`) and a disconnect forget the node's registration; a
+  reconnect keeps it, since the Zode keeps its state and VSS worker (an
+  in-place self re-authentication registers nothing again). The state is
   rebuilt empty at a start: nodes register again. The cost: every
   registered node is recomputed after each such operation, an
   O(nodes x links) pass on the applier. Tracking the nodes an operation
