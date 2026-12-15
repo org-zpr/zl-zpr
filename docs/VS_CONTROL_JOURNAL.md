@@ -768,9 +768,10 @@ to the control path keeps them passing:
   down. The request now carries the calling node's session and the
   authority the handler found (the node itself, an adapter's docking by its
   epoch, or an AAA registration), and the
-  applier recomputes both before planning; a mismatch is superseded. A policy pass's disconnect is likewise judged
-  again under the policy it names, and superseded if the node is approved
-  as it is now. The departure check's conditions (its token, the session,
+  applier recomputes both before planning; a mismatch is superseded. (A
+  policy pass's disconnect was likewise judged again until J3 made the
+  install one operation that tears its nodes down in its own commit.) The
+  departure check's conditions (its token, the session,
   no link up) were already rechecked by the applier.
 - **Every exit stops the applier before it releases the instance lock (J1,
   PR review).** `Assembly::shutdown` is the one exit path once the assembly
@@ -844,8 +845,9 @@ to the control path keeps them passing:
   obligation, in the join's commit, so it exists if and only if the join
   landed. Deciding before the plan was rejected: every refusal path added to
   the plan was a new way for the two decisions to disagree. A reserved
-  number never written is a gap. Policy installs and attribute writes follow
-  the same rule when they move onto the applier.
+  number never written is a gap. Superseded at J3: the join now revokes in
+  its commit and records no obligation ("A join revokes what the attributes
+  it drops allowed, in its commit", below).
 - **The bootstrap request is one operation (J2).** Its plan checks the
   narrow rule, then revokes every visa between the joiner and the visa
   service and every visa crossing a link of the joiner that is up (its
@@ -978,6 +980,74 @@ to the control path keeps them passing:
   existing hash `authrevoke:bootstrap` (HSET, HDEL, DEL); the id counter
   `authrevoke:bootstrap:next-id` moves outside the commit. No new `DbOp`.
 
+- **A policy install is one operation (J3b).** Before the queue, the
+  handler decodes and hashes the bundle, compiles and validates the policy
+  and builds its candidate state against the policy current then
+  (`PolicyMgr::prepare_install`), and refreshes the attributes the changed
+  trusted services vouch for (the next entry). One commit then writes the
+  policy record and its re-authentication deadline, the refreshed actors,
+  each node's services under the candidate, the hostname claims the
+  candidate's service names evict, the teardown of every node the candidate
+  no longer approves (composed from the disconnect's), the router edges, and
+  a revoke record for every live visa the candidate no longer allows. The
+  candidate is published in the apply; the pushes to the nodes (policy,
+  services, re-authentication requests) and the stop of the VSS workers of
+  nodes the new links cut off follow it, waiting on no node. Nothing
+  reconciles an install afterwards: the policy obligation, the reconciler's
+  policy pass, catching up with the store, the separate node disconnects and
+  `PolicyMgr::update_lock` are gone. An install always raises the mark over
+  every visa. The policy generation (`vinst`) stays a counter: the
+  candidate's is the base's plus one, and an install whose base is no longer
+  current is superseded (`409 Conflict` on the admin API); the caller
+  installs again, under a new identity. The outcome record answers with the
+  policy's hash, so a retried request with the same identity and another
+  bundle is refused (`422`) rather than answered with the first install's
+  outcome. The re-authentication deadline is stored in milliseconds and
+  written in the install's commit (`reauth:pending`), so one install has one
+  deadline and it never fires early.
+- **A changed trusted service is refreshed before the queue (J3b, gate
+  answer `refresh-before`).** For an install that changes a trusted
+  service's declaration, the handler refreshes only the attributes from the
+  changed services, for actors with live visas and for connected nodes,
+  against the candidate's stores, as the reconciler's policy pass used to.
+  The results are inputs to the operation. The plan writes a refreshed
+  actor only if the stored actor is still the one the refresh read: any
+  write of the actor since then (a login, a renewal, a rejoin) counts as
+  moved, which is stricter than comparing session epochs, because a write
+  inside one session can change the identities the refresh looked up. A
+  refresh that failed, or whose actor moved, leaves those attributes
+  unknown, and unknown means no: the actor's visas are revoked unjudged,
+  except its core visas and its bootstrap visas, which its peering decides.
+  A connected node whose refresh failed is judged on its held attributes
+  (interim, until J5's housekeeper refreshes nodes).
+- **An install judges routes as they stand (J3b).** The plan judges each
+  live visa with the per-visa verdict against the router as it is before
+  the install, and revokes as well every visa whose path crosses a link the
+  install takes down or removes, or an interior node the candidate does not
+  make transit-capable. A visa whose path stays whole is kept even if the
+  candidate's link costs would choose another route: re-routing live visas
+  is not an install's to decide.
+- **A join revokes what the attributes it drops allowed, in its commit
+  (J3b).** A join at the address it carries that drops attributes of the
+  actor stored there (a device-only authentication replacing a login)
+  judges the node's visas as a reauthorize does and revokes the ones no
+  longer allowed in its own commit; its core visas are kept, its bootstrap
+  visas are decided by their peering, and the node, just authenticated, is
+  known. The join records no obligation, and no longer reserves an
+  obligation number. After J3 the revocation ledger keeps only the
+  administrative trusted-service changes, until J5.
+- **A policy install fits in one operation (J3b measurement).** On the
+  10,000-actor network with 9,900 live visas, all judged and revoked, the
+  plan takes about 100 ms, the commit 40 ms and the apply 3 ms (local
+  ValKey, release build), far inside the tightest node timeout on a call
+  the applier carries out (a relay's bootstrap request, 5 s). The scope
+  `All` mark refuses overlapping visa requests for that long. The install
+  is not split.
+- **No new key families (J3b).** The install writes the existing families:
+  the policy record (`policies:<hash>:container`, `policy:current`),
+  `reauth:pending`, the router edges and the actor and visa families. No new
+  `DbOp`.
+
 ## Implementation status
 
 Nothing in this document is implemented on `main` yet; the work is tracked in
@@ -988,15 +1058,15 @@ requests; revocations use their own durable ledger. `docs/VISA_SERVICE.md`
 describes the service as it runs there.
 
 On the branch, after J1 (org-zpr/zl-zipline#356), J2
-(org-zpr/zl-zipline#357) and the first part of J3 (org-zpr/zl-zipline#358):
+(org-zpr/zl-zipline#357) and J3 (org-zpr/zl-zipline#358):
 
 - The queue, the applier, plan/commit/apply, outcome records, summaries and
   `GET /admin/journal` exist (`vs/src/journal/`, `vs/src/db/journal.rs`).
   On the applier: disconnect (every disconnect path queues one), a node's
   join (`authenticate`; `AuthenticateUndo` is gone), `open`, `registerVss`
   and `requestBootstrapVisas`, an adapter's or a linked node's connect
-  (`authorizeConnect`), a login, renewal or logout (`reauthorize`), and
-  the denylist's add, removal and clear.
+  (`authorizeConnect`), a login, renewal or logout (`reauthorize`), the
+  denylist's add, removal and clear, and a policy install.
 - Every commit is fenced (Design decisions, "A commit is conditional on the
   state it expects"), and the instance lock's value is per process.
 - A node's session epoch, and an adapter's, is a log position; an adapter's
@@ -1007,32 +1077,31 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   or to every visa; link scopes come with link-state reports. Its writers
   are the applier and, until obligations go, the revocation ledger's
   passes, which set it for every visa. The commit check refuses an overlapped
-  visa request (Design decisions, above). A join that drops attributes
-  still records an obligation, in its own commit; so do administrative
-  trusted-service changes and the policy pass's pending sweep, outside the
-  applier. A reauthorize records none: it revokes in its commit.
+  visa request (Design decisions, above). Only administrative
+  trusted-service changes still record an obligation, outside the applier;
+  a join, a reauthorize and a policy install revoke in their commits.
 - Interim rule: the applier takes the topology operation lock, the node
   commit lock and the actor and visa stores' write locks around each
   operation, in that order, and the core-visa issuance lock before them for
   a bootstrap request. A caller never waits for the applier while it holds
-  one of them: the policy pass disconnects the nodes it finds invalid
-  between two guards and judges the nodes again, and the departure check,
-  `notifyDisconnect` and the VS-API handlers release their guards before
-  they queue.
+  one of them: the departure check, `notifyDisconnect`, the VS-API
+  handlers and the admin handlers release their guards before they queue.
 - Known gaps, left to later steps: the work a join or `open` does after its
   operation applies (telling peers about cleared pairs, issuing the VS-API
   pair) runs in the request, so a caller that goes away skips it until the
   node's next session start; a re-registration that fails to get its VSS
   visa has already replaced the node's VSS worker, and the node registers
-  again; a join reads its peers' node records one round trip each; a join
-  at a carried address reserves an obligation number even when it will not
-  need one, so it is refused while that counter cannot be written.
+  again; a join reads its peers' node records one round trip each.
 - The denylist is on the applier (J3a, org-zpr/zl-zipline#358): held in
   memory, changed by three admin operations, checked in every admission
   plan; an add removes what its CN admitted in its own commit (Design
   decisions, "A denylist add is ordered against every admission"). Admin
   requests that change state may name their operation in
   `Idempotency-Key`.
+- Policy installs are on the applier (J3b): one operation, one commit, no
+  reconciler pass (Design decisions, "A policy install is one operation").
+  A connected node whose refresh at install failed is judged on its held
+  attributes until J5.
 - `SelfRenewals` stays until attribute refresh moves (J5).
 - Left to J3 to J5 (the plan's J2 checkpoint note): every operation that
   writes an actor with unknown trusted-service attributes revokes its visas
