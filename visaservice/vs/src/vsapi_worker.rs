@@ -25,7 +25,7 @@ use crate::config;
 use crate::counters::CounterType;
 use crate::error::{ServiceError, StoreError};
 use crate::event_mgr::VsEvent;
-use crate::journal::{OpId, Outcome};
+use crate::journal::{Claimed, OpId, Outcome};
 use crate::link_state::validate_snapshot;
 use crate::listeners::{
     ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
@@ -281,12 +281,13 @@ impl VSHandleImpl {
         Ok(OpId::of_node(cn, wire))
     }
 
-    /// The first try of a `registerVss` named `id`: prepare the node's VSS
-    /// visa, then register the VSS at `vss` on the applier. Returns the
-    /// visas to grant, or the error to answer with.
+    /// The first try of a `registerVss`, which holds `claim`, the claim of
+    /// the identity the node named it by: prepare the node's VSS visa, then
+    /// register the VSS at `vss` on the applier. Returns the visas to grant,
+    /// or the error to answer with.
     async fn register_vss_once(
         &self,
-        id: OpId,
+        claim: crate::journal::Claim<'_>,
         node: &IpAddr,
         vss: SocketAddr,
     ) -> Result<Vec<zpr::vsapi_types::Visa>, (vsapi::ErrorCode, &'static str)> {
@@ -332,7 +333,7 @@ impl VSHandleImpl {
             vss,
             vss_visa: initial_visas.first().map(|visa| visa.issuer_id),
         };
-        match crate::journal::register_vss(&self.asm, id, request).await {
+        match crate::journal::register_vss(&self.asm, claim, request).await {
             Ok(committed) => self.registered_vss_visas(node, committed).await,
             Err(e) => {
                 error!(target: API, "failed to register VSS for {:?}: {}", self.node.get_cn(), e);
@@ -1336,12 +1337,16 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         };
 
-        // A retry of a registration that got no answer is answered from its
-        // outcome record, with the VSS visa the first try prepared, read again
-        // from the store; otherwise this is the first try.
-        let registered = match self.asm.journal.outcome_of(&id).await {
-            Ok(Some(committed)) => self.registered_vss_visas(node_zpr_addr, committed).await,
-            Ok(None) => self.register_vss_once(id, node_zpr_addr, saddr).await,
+        // The identity is claimed before the preparation: a retry of a
+        // registration that got no answer joins the first try, if it is still
+        // being prepared or applied, or is answered from its outcome record,
+        // with the VSS visa the first try prepared, read again from the
+        // store; otherwise this is the first try.
+        let registered = match self.asm.journal.claim(id).await {
+            Ok(Claimed::Done(committed)) => {
+                self.registered_vss_visas(node_zpr_addr, committed).await
+            }
+            Ok(Claimed::First(claim)) => self.register_vss_once(claim, node_zpr_addr, saddr).await,
             Err(e) => {
                 error!(target: API, "failed to read the registerVss outcome for {:?}: {}", self.node.get_cn(), e);
                 Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"))
@@ -1600,21 +1605,23 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         let connect_via = self.node.get_zpr_addr().unwrap();
         self.update_last_seen_time(connect_via).await;
 
-        // A retry of a reauthorize that got no answer is answered from its
-        // outcome record: its blobs are not checked again (a login's nonce is
-        // spent), and it is not applied again. Otherwise this is the first try.
-        let auth_expires = match self.asm.journal.outcome_of(&id).await {
-            Ok(Some(committed)) => match (committed.outcome, committed.reply) {
+        // The identity is claimed before the preparation: a retry of a
+        // reauthorize that got no answer joins the first try, if it is still
+        // being prepared or applied, or is answered from its outcome record.
+        // Its blobs are not checked again (a login's nonce is spent), and it
+        // is not applied again. Otherwise this is the first try.
+        let auth_expires = match self.asm.journal.claim(id).await {
+            Ok(Claimed::Done(committed)) => match (committed.outcome, committed.reply) {
                 (Outcome::Applied, Some(crate::journal::Reply::Reauthorized { auth_expires })) => {
                     Ok(auth_expires)
                 }
                 (outcome, _) => Err(crate::connection_control::reauthorize_refusal(outcome)),
             },
-            Ok(None) => self
+            Ok(Claimed::First(claim)) => self
                 .asm
                 .cc
                 .reauthorize_actor_as(
-                    id,
+                    claim,
                     self.asm.clone(),
                     zpr_addr,
                     blobs,

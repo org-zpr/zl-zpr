@@ -1183,10 +1183,17 @@ to the control path keeps them passing:
   another label), so one node cannot name another's operation. The node
   uses a new `opId` for every request and sends the same one again only
   after a try that timed out on the same session; any answer, an error
-  included, ends the request. A handler first looks for the identity's
-  outcome (a pending operation is joined), so a retry is answered with the
-  first try's outcome without its blobs being checked again (a login's
-  nonce is spent). The outcome record of a reauthorize keeps the
+  included, ends the request. A handler first claims the identity in the
+  journal's pending table, before its preparation (blob checks, the
+  trusted-service fetch, the VSS visa): a request whose identity is claimed
+  or pending joins it, and one whose identity has an outcome record gets
+  that outcome. So a retry is answered with the first try's outcome without
+  its blobs being checked again (a login's nonce is spent). A claim released
+  without being queued (its preparation refused it, or its call was
+  cancelled) wakes the requests that joined it, and each runs as a first
+  try: a spent nonce refuses it. The claim is in memory only, as the
+  preparation is. A node's timeout cancels its call, and with it a first try
+  still in preparation, so the retry that follows runs as a first try. The outcome record of a reauthorize keeps the
   authentication expiry it granted; that of a `registerVss` keeps the id of
   the VSS visa it prepared, and a retry reads that visa from the store.
   Neither holds key material. A retried join, connect or bootstrap request

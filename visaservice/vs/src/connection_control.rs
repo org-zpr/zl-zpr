@@ -1320,12 +1320,13 @@ impl ConnectionControl {
     /// calling handle was minted under; a node's renewal of its own actor is
     /// refused unless it is the actor's current one.
     ///
-    /// `id` is the operation's identity: the node names it (`opId`), so its
-    /// retry is answered from the outcome record (vsapi_worker's
-    /// `reauthorize`).
+    /// `claim` is the claim of the operation's identity, taken before this
+    /// preparation ([crate::journal::Journal::claim]): the node names it
+    /// (`opId`), so its retry joins this try, or is answered from the outcome
+    /// record (vsapi_worker's `reauthorize`).
     pub(crate) async fn reauthorize_actor_as(
         &self,
-        id: crate::journal::OpId,
+        claim: crate::journal::Claim<'_>,
         asm: Arc<Assembly>,
         zpr_addr: IpAddr,
         blobs: Vec<AuthBlob>,
@@ -1699,7 +1700,7 @@ impl ConnectionControl {
             user_change != UserNamespaceChange::Keep,
             self.ident.clone(),
         );
-        let renewed = match crate::journal::reauthorize(&asm, id, request, *connect_via).await? {
+        let renewed = match crate::journal::reauthorize(&asm, claim, request, *connect_via).await? {
             Ok(renewed) => renewed,
             Err(outcome) => {
                 info!(target: CC, "reauthorize of {zpr_addr} refused: {outcome:?}");
@@ -1731,8 +1732,8 @@ impl ConnectionControl {
         caller_session: Option<&str>,
     ) -> Result<Actor, ServiceError> {
         self.reauthorize_actor_as(
-            crate::journal::OpId::mint(),
-            asm,
+            asm.journal.claim_new().await,
+            asm.clone(),
             zpr_addr,
             blobs,
             connect_via,
