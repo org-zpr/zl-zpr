@@ -1012,7 +1012,8 @@ to the control path keeps them passing:
   changed services, for actors with live visas and for connected nodes,
   against the candidate's stores, as the reconciler's policy pass used to.
   The results are inputs to the operation. The plan writes a refreshed
-  actor only if the stored actor is still the one the refresh read: any
+  actor only if the stored actor is still the one the refresh read and no
+  change notice for the refreshed sources came after the lookup: any
   write of the actor since then (a login, a renewal, a rejoin) counts as
   moved, which is stricter than comparing session epochs, because a write
   inside one session can change the identities the refresh looked up. A

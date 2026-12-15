@@ -417,9 +417,10 @@ pub(super) async fn run(
 /// mark and the held writes [run] takes.
 ///
 /// - Superseded if the current policy is not the one `prepared` was built on.
-/// - Each refresh in `refreshed` is written only over the actor it was
-///   refreshed from: any write to the actor since, or a refresh that left
-///   what the changed services vouch for unknown, makes the actor unknown.
+/// - Each refresh in `refreshed` is written only while it still holds
+///   ([still_current]): any write to the actor since, a change notice for
+///   one of its sources since its lookup, or a refresh that left what the
+///   changed services vouch for unknown, makes the actor unknown.
 ///   So does no refresh at all, for a stored actor with a live visa or a
 ///   connected node, when the candidate changes a trusted service. An
 ///   unknown actor is not written.
@@ -458,7 +459,7 @@ fn plan(
             InstallRefreshOutcome::Fresh {
                 actor,
                 revisions: fresh,
-            } if current == refresh.read => {
+            } if still_current(asm, &current, refresh, fresh) => {
                 updates.insert(*addr, actor.clone());
                 revisions.extend(
                     fresh.iter().map(|(source, rev, generation)| {
@@ -628,6 +629,27 @@ fn plan(
             ops,
         }),
     }
+}
+
+/// Whether a fresh refresh (`refresh`, with the trusted-service `revisions`
+/// it saw: source, revision, invalidation generation observed) still holds
+/// for the actor stored now (`current`): the actor is the one it read, and no
+/// change notice for any of its sources came after its lookup (the source's
+/// invalidation generation has not moved). Otherwise what it found may be out
+/// of date, and the actor counts as unknown.
+fn still_current(
+    asm: &Assembly,
+    current: &Actor,
+    refresh: &InstallRefresh,
+    revisions: &[(String, u64, u64)],
+) -> bool {
+    let Some(addr) = current.get_zpr_addr() else {
+        return false;
+    };
+    *current == refresh.read
+        && revisions.iter().all(|(source, _, generation)| {
+            asm.ts_mgr.invalidation_generation(addr, source) == *generation
+        })
 }
 
 /// The live visas an install revokes beside its teardown's, judged under the
@@ -2000,14 +2022,19 @@ pub(crate) mod tests {
         assert_eq!(stored, read, "an unknown actor is not written");
     }
 
-    /// A refresh is written only over the actor it was refreshed from: if
-    /// the actor was written since, what the changed service vouches for it
-    /// is unknown, and unknown means no. The newer actor stays, and its
-    /// visas other than the core ones are revoked. Over an unchanged actor,
-    /// the same refresh is written and its visas judged.
+    /// A refresh is written only over the actor it was refreshed from, and
+    /// only if no change notice for its sources came after its lookup: if
+    /// the actor was written since, or a notice came, what the changed
+    /// service vouches for it is unknown, and unknown means no. The stored
+    /// actor stays, and its visas other than the core ones are revoked. Over
+    /// an unchanged actor, the same refresh is written and its visas judged.
     #[tokio::test]
     async fn test_a_refresh_over_an_actor_written_since_counts_as_unknown() {
-        for (cn, moved) in [("zode-358i2.zpr", true), ("zode-358i3.zpr", false)] {
+        for (cn, moved, noticed) in [
+            ("zode-358i2.zpr", true, false),
+            ("zode-358i3.zpr", false, false),
+            ("zode-358i5.zpr", false, true),
+        ] {
             let (asm, addr, policy, [files, vsapi, vss, other]) = zode_with_core_visas(cn).await;
             let read = asm
                 .actor_mgr
@@ -2043,8 +2070,14 @@ pub(crate) mod tests {
                     },
                 },
             )]));
+            if noticed {
+                // A change notice for the refreshed source, after the lookup:
+                // what the refresh read may predate it.
+                asm.ts_mgr.forget_source_revision(&addr, "hr");
+            }
             let op = prepared_op(&asm, policy, refreshed, OpId::mint()).await;
             asm.journal.submit(&asm, op).await.unwrap();
+            let unknown = moved || noticed;
 
             let stored = asm
                 .actor_mgr
@@ -2052,7 +2085,7 @@ pub(crate) mod tests {
                 .get_actor_by_zpr_addr(&addr)
                 .unwrap();
             let written = stored.get_attribute(TS_KEY).is_some();
-            assert_eq!(written, !moved, "moved: {moved}: the refresh written");
+            assert_eq!(written, !unknown, "unknown: {unknown}: the refresh written");
             assert_eq!(
                 stored.get_attribute("device.clearance").is_some(),
                 moved,
@@ -2063,8 +2096,12 @@ pub(crate) mod tests {
             // files visa's other end, which the refresh did not cover, is
             // unknown either way.
             let revoked = revoked_on(&asm, &addr).await;
-            assert_eq!(revoked.contains(&other), moved, "moved: {moved}: other");
-            assert!(revoked.contains(&files), "moved: {moved}: files");
+            assert_eq!(
+                revoked.contains(&other),
+                unknown,
+                "unknown: {unknown}: other"
+            );
+            assert!(revoked.contains(&files), "unknown: {unknown}: files");
             assert!(
                 !revoked.contains(&vsapi) && !revoked.contains(&vss),
                 "moved: {moved}: core"
