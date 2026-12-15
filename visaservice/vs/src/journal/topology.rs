@@ -178,7 +178,7 @@ pub(super) async fn run_repropose(
     if let Some((owner, peer)) = pair
         && asm
             .node_topologies
-            .repropose(&owner, &peer, committed.position)
+            .repropose(asm, &owner, &peer, committed.position)
     {
         info!(target: JOURNAL, "proposing link {owner} -> {peer} again after a down report (position {})", committed.position);
         if let Some(handle) = asm.vss_mgr.get_handle(&owner) {
@@ -521,6 +521,38 @@ pub(crate) mod tests {
                 Some(format!("down reported at owner version {after}"))
             );
             assert_eq!(reproposal.outcome, "applied");
+        })
+        .await;
+    }
+
+    /// A reconnect (a Zode's in-place self re-authentication) keeps the node's
+    /// state and its running VSS worker, which registers nothing again: the
+    /// node keeps its VSS registration, so a later topology change still
+    /// reaches it.
+    #[tokio::test]
+    async fn test_a_reconnect_keeps_the_nodes_topology_flowing() {
+        local(async {
+            let (h, net, nodes) = settled(9).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            let registration = h.asm.node_topologies.registration(&a);
+            h.authenticate(net.n("a"), true).await.unwrap();
+            assert_eq!(h.asm.node_topologies.registration(&a), registration);
+
+            let sent_before = nodes[1].vss.received().len();
+            nodes[2]
+                .report_links(&[("relay", LinkState::Up), ("a", LinkState::Failed)])
+                .await
+                .unwrap();
+            eventually("a is sent its topology without b", || async {
+                nodes[1].vss.received()[sent_before..]
+                    .iter()
+                    .any(|msg| {
+                        matches!(msg, NodeMsg::Topology(links)
+                            if !links.iter().any(|link| link.zpr_addr == b))
+                    })
+                    .then_some(())
+            })
+            .await;
         })
         .await;
     }

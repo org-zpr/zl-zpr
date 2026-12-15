@@ -1825,7 +1825,7 @@ mod tests {
                 .await;
         }
 
-        /// p89 finding (a): the first topology a node acks under a registration is a
+        /// The first topology a node acks under a registration is a
         /// pair change (R13a): it clears the node's failed pairs, and the refresh that
         /// follows gives both ends the link again.
         #[tokio::test]

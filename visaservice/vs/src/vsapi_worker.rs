@@ -488,13 +488,12 @@ async fn mint_login_nonce_for_handle(
 /// - rotate the ZBOLT pair keys of `node`'s pairs, so a Zode that left or rejoined
 ///   holds no key a current peer still answers to (ZBOLT v1.1);
 /// - record the session's LAN candidate `lan_addr`, subject to the change limit
-///   ([crate::lan_candidates::LanCandidates::start_session]);
-/// - forget `node`'s VSS registration ([crate::node_topology::NodeTopologies::forget]):
-///   until the new session registers its VSS and acks a topology, its peers are not
-///   told to dial it.
+///   ([crate::lan_candidates::LanCandidates::start_session]).
 ///
 /// The topology refresh after the operation proposes the changed links to the peers,
-/// and hands them the new keys.
+/// and hands them the new keys. The node's VSS registration stays: a reconnect keeps
+/// the node's state and its VSS worker, and a fresh connect forgets it in its own apply
+/// ([crate::journal::join]).
 pub(crate) fn session_start_pair_change(
     asm: &Assembly,
     ops: &TopoOps<'_>,
@@ -505,7 +504,6 @@ pub(crate) fn session_start_pair_change(
     asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
     asm.lan_candidates
         .start_session(*node, lan_addr, std::time::Instant::now());
-    asm.node_topologies.forget(node);
 }
 
 /// The steps of a VS-API session end of `node` (a disconnect, or a rejoin that ends the
@@ -4928,9 +4926,9 @@ mod tests {
         }
 
         /// A session reconnect of either end clears the mark and sends `setTopology`
-        /// to the other end, which now names the link again; R13 then makes the owner
-        /// try once more. The reconnecting end gets topology from its own connect
-        /// sync, not from here.
+        /// to both ends, which now name the link again; R13 then makes the owner
+        /// try once more. The reconnecting end keeps its VSS registration (a
+        /// reconnect keeps the Zode's state and VSS worker), so it is told too.
         #[tokio::test]
         async fn reconnect_of_either_end_clears_the_pair_and_tells_the_other_end() {
             for (reconnecting, cn, other) in
@@ -4952,7 +4950,10 @@ mod tests {
                             gets_topology(&mut other_vss).await,
                             "{other} is sent topology with the link again"
                         );
-                        assert!(gets_nothing(&mut reconnecting_vss).await);
+                        assert!(
+                            gets_topology(&mut reconnecting_vss).await,
+                            "{reconnecting} is sent topology with the link again"
+                        );
                     })
                     .await;
             }

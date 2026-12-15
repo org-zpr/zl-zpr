@@ -89,16 +89,21 @@ pub(super) async fn run(
     let epoch = session_epoch(report.session.as_deref());
     let current_policy = || asm.policy_mgr.get_current_snapshot();
     let checked = check(asm, report, epoch);
-    let entries = match &checked {
-        Ok(()) => current_attempts(asm, report),
-        Err(_) => Vec::new(),
+    // A report the check refuses takes nothing down: an empty report would
+    // read as every link of the reporter gone.
+    let (entries, went_down) = match &checked {
+        Ok(()) => {
+            let entries = current_attempts(asm, report);
+            let went_down: HashSet<(IpAddr, IpAddr)> = asm
+                .topo_mgr
+                .links_a_report_takes_down(&topo, &report.reporter, &entries, &current_policy)
+                .into_iter()
+                .map(|(a, b)| pair_key(a, b))
+                .collect();
+            (entries, went_down)
+        }
+        Err(_) => (Vec::new(), HashSet::new()),
     };
-    let went_down: HashSet<(IpAddr, IpAddr)> = asm
-        .topo_mgr
-        .links_a_report_takes_down(&topo, &report.reporter, &entries, &current_policy)
-        .into_iter()
-        .map(|(a, b)| pair_key(a, b))
-        .collect();
     // The mark goes up before the visa set is read, over the links the report
     // takes down (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths
     // consistent").
@@ -222,7 +227,8 @@ fn current_attempts(asm: &Assembly, report: &LinkStates) -> Vec<LinkStateReport>
 
 /// The revocation of every live visa whose recorded path crosses one of the
 /// links in `went_down`, as unordered pairs. A visa with no path (both ends
-/// on one node) crosses no link.
+/// on one node) crosses no link. With no link down, the live visas are not
+/// read: the 800 ms heartbeat reports seldom take one down.
 ///
 /// ## Errors
 /// The revocation cannot be planned from the image: rejected.
@@ -230,17 +236,21 @@ fn plan_revocation(
     visa_writes: &HeldVisaWrites<'_>,
     went_down: &HashSet<(IpAddr, IpAddr)>,
 ) -> Result<VisaRevocation, Outcome> {
-    let ids: Vec<u64> = visa_writes
-        .live_visas()
-        .into_iter()
-        .filter(|(_, metadata)| {
-            metadata.path.as_deref().is_some_and(|path| {
-                path.windows(2)
-                    .any(|hop| went_down.contains(&pair_key(hop[0], hop[1])))
+    let ids: Vec<u64> = if went_down.is_empty() {
+        Vec::new()
+    } else {
+        visa_writes
+            .live_visas()
+            .into_iter()
+            .filter(|(_, metadata)| {
+                metadata.path.as_deref().is_some_and(|path| {
+                    path.windows(2)
+                        .any(|hop| went_down.contains(&pair_key(hop[0], hop[1])))
+                })
             })
-        })
-        .map(|(id, _)| id)
-        .collect();
+            .map(|(id, _)| id)
+            .collect()
+    };
     visa_writes.plan_revocation_of(&ids).map_err(|e| {
         // The store's error can quote what it holds: to the log only.
         warn!(target: JOURNAL, "cannot plan the revocation of the visas over links taken down: {e}");
@@ -367,11 +377,13 @@ mod tests {
         ]
     }
 
-    /// Park the report of `b` down by `nodes[1]` (`a`) to `asm` at `point`. Returns the
+    /// Park the report of `b` down by `nodes[1]` (`a`), numbered `seq`, to
+    /// `asm` at `point`. Returns the
     /// caller's task and the gate's resume handle.
     async fn park_a_down_report(
         asm: &Arc<Assembly>,
         nodes: &[NodeConn],
+        seq: u64,
         point: race_gate::Point,
     ) -> (
         tokio::task::JoinHandle<Outcome>,
@@ -380,7 +392,7 @@ mod tests {
         let (asm, a) = (asm.clone(), nodes[1].addr);
         let (parked, resume) = race_gate::arm(a, point);
         let caller = tokio::task::spawn_local(async move {
-            report(&asm, a, next_report_seq(), a_sees_b(LinkState::Down, 0)).await
+            report(&asm, a, seq, a_sees_b(LinkState::Down, 0)).await
         });
         tokio::time::timeout(Duration::from_secs(5), parked.notified())
             .await
@@ -442,8 +454,13 @@ mod tests {
             let (h, _net, nodes) = settled(13).await;
             let (relay, a, b) = (nodes[0].addr, nodes[1].addr, nodes[2].addr);
             let reading = h.asm.journal.mark.read();
-            let (caller, resume) =
-                park_a_down_report(&h.asm, &nodes, race_gate::Point::AfterPlan).await;
+            let (caller, resume) = park_a_down_report(
+                &h.asm,
+                &nodes,
+                next_report_seq(),
+                race_gate::Point::AfterPlan,
+            )
+            .await;
             let over = |path: &[IpAddr]| {
                 h.asm.journal.mark.overlapped(
                     reading.start(),
@@ -457,6 +474,86 @@ mod tests {
             assert!(!over(&[relay, b]), "a visa over relay-b");
             resume.notify_one();
             assert_eq!(caller.await.unwrap(), Outcome::Applied);
+        })
+        .await;
+    }
+
+    /// A superseded report (here: an old `seq`) puts up no mark: it takes no
+    /// link down, so it refuses no visa routed over the reporter's links.
+    #[tokio::test]
+    async fn test_a_superseded_report_marks_no_link() {
+        local(async {
+            let (h, _net, nodes) = settled(18).await;
+            let (relay, a, b) = (nodes[0].addr, nodes[1].addr, nodes[2].addr);
+            let reading = h.asm.journal.mark.read();
+            let (caller, resume) =
+                park_a_down_report(&h.asm, &nodes, 0, race_gate::Point::AfterPlan).await;
+            for path in [[relay, a], [a, b]] {
+                let reach = VisaReach {
+                    endpoints: &path,
+                    path: &path,
+                };
+                assert!(
+                    !h.asm.journal.mark.overlapped(reading.start(), reach),
+                    "{path:?}"
+                );
+            }
+            resume.notify_one();
+            assert_eq!(
+                caller.await.unwrap(),
+                Outcome::Superseded(OLD_REPORT.into())
+            );
+        })
+        .await;
+    }
+
+    /// Every new topology version restarts the owner's `failed` and `down`
+    /// links (ZODE_LINKS.md rule 13), so a bump for an unrelated change
+    /// proposes them again too: a `failed` from the attempt before it is
+    /// stale.
+    #[tokio::test]
+    async fn test_a_failed_from_before_an_unrelated_bump_changes_nothing() {
+        local(async {
+            let net = crate::test_harness::Net::new()
+                .node("relay", "fd5a:5052:b7:19::1")
+                .node("a", "fd5a:5052:b7:19::7")
+                .node("b", "fd5a:5052:b7:19::8")
+                .node("c", "fd5a:5052:b7:19::9")
+                .link("relay", "a")
+                .link("relay", "b")
+                .link("relay", "c")
+                .link("a", "b")
+                .link("a", "c")
+                .transit("relay");
+            let h = crate::test_harness::Harness::start(&net).await;
+            let nodes = h.join_all(&net, &["relay", "a", "b"]).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            crate::test_harness::eventually("a holds its topology", || async {
+                h.asm.node_topologies.settled().then_some(())
+            })
+            .await;
+            let before = h.asm.node_topologies.desired_version(&a).unwrap();
+
+            // c joins: a is given its link to c, an unrelated change.
+            let c = h.authenticate(net.n("c"), false).await.unwrap();
+            c.report_links(&[("relay", LinkState::Up)]).await.unwrap();
+            nodes[0]
+                .report_links(&[
+                    ("a", LinkState::Up),
+                    ("b", LinkState::Up),
+                    ("c", LinkState::Up),
+                ])
+                .await
+                .unwrap();
+            c.register_vss().await.unwrap();
+            crate::test_harness::eventually("a is bumped", || async {
+                (h.asm.node_topologies.desired_version(&a).unwrap() > before).then_some(())
+            })
+            .await;
+
+            let stale = a_sees_b(LinkState::Failed, before);
+            report(&h.asm, a, next_report_seq(), stale).await;
+            assert!(!h.asm.topo_mgr.is_failed_pair(&a, &b));
         })
         .await;
     }
@@ -516,7 +613,8 @@ mod tests {
                 let (h, _net, nodes) = settled(n).await;
                 let (a, b) = (nodes[1].addr, nodes[2].addr);
                 let visa = visa_over_ab(&h.asm, a, b).await;
-                let (caller, resume) = park_a_down_report(&h.asm, &nodes, point).await;
+                let (caller, resume) =
+                    park_a_down_report(&h.asm, &nodes, next_report_seq(), point).await;
                 let (restarted, _rx) = new_assembly_on_db(h.db.clone()).await;
                 let pending = restarted
                     .visa_mgr

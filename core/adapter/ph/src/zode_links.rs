@@ -1293,6 +1293,16 @@ fn send_result(result: &Result<(), VSApiError>) -> SendResult {
         Err(VSApiError::CodedError(e)) if e.code == ErrorCode::AuthRequired => {
             SendResult::SessionOver
         }
+        // The visa service could not record it: the report is not committed,
+        // so it is sent again and the loss barrier stays closed (F6).
+        Err(VSApiError::CodedError(e))
+            if matches!(
+                e.code,
+                ErrorCode::Internal | ErrorCode::TemporarilyUnavailable
+            ) =>
+        {
+            SendResult::Retry
+        }
         Err(VSApiError::CodedError(_)) => SendResult::Refused,
         Err(_) => SendResult::Retry,
     }
@@ -1320,6 +1330,8 @@ fn send_result(result: &Result<(), VSApiError>) -> SendResult {
 /// send that times out or loses its connection is sent again after a pause
 /// that grows from [REPORT_RETRY_MIN] to [REPORT_RETRY_MAX]; the newest
 /// snapshot queued meanwhile replaces it, since a snapshot lists every link.
+/// A send the visa service answers `internal` or `temporarilyUnavailable`
+/// (it could not record it) is sent again the same way.
 /// It ends when the visa service acknowledges it, when the VS-API session is
 /// over (no session, or `authRequired`: the next session asks for a fresh
 /// snapshot), or when the visa service refuses it (the next change sends a
@@ -1503,6 +1515,35 @@ pub(crate) mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// A report the visa service could not record (`internal`, or
+    /// `temporarilyUnavailable`) is sent again, holding the loss barrier;
+    /// one it refuses for what it says (`paramError`) is not.
+    #[test]
+    fn a_report_the_visa_service_could_not_record_is_sent_again() {
+        use zpr::vsapi_types::{ApiResponseError, ErrorCode};
+        let coded = |code| {
+            Err(VSApiError::CodedError(ApiResponseError::new_code_msg(
+                code, "x",
+            )))
+        };
+        assert!(matches!(
+            send_result(&coded(ErrorCode::Internal)),
+            SendResult::Retry
+        ));
+        assert!(matches!(
+            send_result(&coded(ErrorCode::TemporarilyUnavailable)),
+            SendResult::Retry
+        ));
+        assert!(matches!(
+            send_result(&coded(ErrorCode::ParamError)),
+            SendResult::Refused
+        ));
+        assert!(matches!(
+            send_result(&coded(ErrorCode::AuthRequired)),
+            SendResult::SessionOver
+        ));
     }
 
     /// The lower address owns: IPv6 against IPv6, IPv4 against IPv4, and

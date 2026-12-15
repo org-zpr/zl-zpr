@@ -97,12 +97,7 @@ impl NodeTopologies {
         // Version 0 means "none" to a Zode, so a registration at position 0
         // (nothing committed yet) still sends version 1.
         let desired = registration.max(1);
-        // Each link the node may dial is proposed to it at this version.
-        for link in &links {
-            if link.peer.is_some() && owns(asm, &node, &link.zpr_addr) {
-                inner.proposed.insert((node, link.zpr_addr), desired);
-            }
-        }
+        propose_owned(asm, &mut inner.proposed, node, &links, desired);
         inner.nodes.insert(
             node,
             Registered {
@@ -215,24 +210,26 @@ impl NodeTopologies {
 
     /// Re-propose the link of `owner` to `peer` at log position `position`:
     /// the owner's desired version moves to `position` ([bumped]), so its next topology
-    /// opens a new dial window (rule 6), and the pair is recorded as proposed
-    /// then. Returns false, changing nothing, if `owner` is not registered.
-    pub fn repropose(&self, owner: &IpAddr, peer: &IpAddr, position: u64) -> bool {
+    /// opens a new dial window (rule 6), and the pair, with every other link
+    /// the owner may dial ([propose_owned]), is recorded as proposed then.
+    /// Returns false, changing nothing, if `owner` is not registered.
+    pub fn repropose(&self, asm: &Assembly, owner: &IpAddr, peer: &IpAddr, position: u64) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        let Some(state) = inner.nodes.get_mut(owner) else {
+        let Inner { nodes, proposed } = &mut *inner;
+        let Some(state) = nodes.get_mut(owner) else {
             return false;
         };
         state.desired = bumped(state.desired, position);
-        let version = state.desired;
-        inner.proposed.insert((*owner, *peer), version);
+        propose_owned(asm, proposed, *owner, &state.links, state.desired);
+        proposed.insert((*owner, *peer), state.desired);
         true
     }
 
     /// Recompute the links of every registered node after the operation at
     /// log position `position` applied, and bump each node whose links
-    /// changed to `position` ([bumped]). A link that became dialable for its
-    /// owner is recorded as proposed at the owner's new version. Returns the bumped nodes, whose
-    /// workers the caller nudges.
+    /// changed to `position` ([bumped]). Each link a bumped node owns and may
+    /// dial is recorded as proposed at its new version ([propose_owned]).
+    /// Returns the bumped nodes, whose workers the caller nudges.
     ///
     /// A node whose links cannot be computed (a store record that does not
     /// decode) keeps its previous ones, and the error is logged.
@@ -258,22 +255,8 @@ impl NodeTopologies {
             if state.links == links {
                 continue;
             }
-            let newly_dialable: Vec<IpAddr> = links
-                .iter()
-                .filter(|link| {
-                    link.peer.is_some()
-                        && owns(asm, &node, &link.zpr_addr)
-                        && !state
-                            .links
-                            .iter()
-                            .any(|old| old.zpr_addr == link.zpr_addr && old.peer == link.peer)
-                })
-                .map(|link| link.zpr_addr)
-                .collect();
             let version = bumped(state.desired, position);
-            for peer in newly_dialable {
-                inner.proposed.insert((node, peer), version);
-            }
+            propose_owned(asm, &mut inner.proposed, node, &links, version);
             let state = inner.nodes.get_mut(&node).expect("listed above");
             state.links = links;
             state.desired = version;
@@ -334,6 +317,24 @@ pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
     order(node) < order(peer)
         && !crate::visa_bootstrap::is_relay(asm, node)
         && !crate::visa_bootstrap::is_relay(asm, peer)
+}
+
+/// Record every link in `links` that `node` owns and may dial (it has a
+/// `peer`) as proposed to it at `version`: a Zode restarts each such link
+/// that is `failed` or `down` on every new topology version (ZODE_LINKS.md
+/// rule 13), so a `failed` from an attempt before `version` is stale.
+fn propose_owned(
+    asm: &Assembly,
+    proposed: &mut HashMap<(IpAddr, IpAddr), u64>,
+    node: IpAddr,
+    links: &[Link],
+    version: u64,
+) {
+    for link in links {
+        if link.peer.is_some() && owns(asm, &node, &link.zpr_addr) {
+            proposed.insert((node, link.zpr_addr), version);
+        }
+    }
 }
 
 /// The links the visa service gives `node` now: [crate::vss_worker::proposed_links]
