@@ -329,6 +329,64 @@ mod test {
     use zpr::packet_info::{KM_ID_NOISE, SubstrateAddr};
     use zpr_utils::net_defs;
 
+    /// zl-zipline#351: an `SaEstablished` signal from a link that has since
+    /// been dropped must not reach a new link in the same peer-table slot.
+    /// The new link gets neither the old session's SA nor a `KeyingDone`.
+    #[tokio::test(flavor = "local")]
+    async fn test_stale_sa_established_does_not_reach_reused_slot() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let old = peer_table::test::insert_zode_peer_with_verified_cn(
+            &asm,
+            "zb",
+            crate::link_state::LinkState::Keying,
+        );
+        peer_table::test::remove_and_free_slot(&asm.peer_table, old);
+
+        // The new link, still keying, with no SA yet.
+        let new = peer_table::test::insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::NodeToNode,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9000),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        );
+        assert_ne!(new, old, "a reused slot must get a new link ID");
+        asm.peer_table
+            .get(new)
+            .unwrap()
+            .link_state_machine
+            .test_set_keying();
+
+        let (sig_tx, sig_rx) = mpsc::channel(1);
+        let worker = task::spawn_local(launch_signal_worker(asm.clone(), sig_rx));
+        let sa = KmTransportSA::new_with_zpis(ZPIPair::new(1, 2), ZPIPair::new(3, 4));
+        sig_tx
+            .send(KmLinkMsg {
+                link_id: old,
+                msg: KmSignal::SaEstablished(sa),
+            })
+            .await
+            .unwrap();
+        // Let the worker take and handle the signal, then stop it.
+        while sig_tx.capacity() < sig_tx.max_capacity() {
+            yield_now().await;
+        }
+        for _ in 0..10 {
+            yield_now().await;
+        }
+        asm.km_state.ctok.cancel();
+        worker.await.unwrap();
+
+        assert!(!asm.peer_table.is_security_association_established(new));
+        assert_eq!(
+            asm.peer_table
+                .get(new)
+                .unwrap()
+                .link_state_machine
+                .get_state(),
+            crate::link_state::LinkState::Keying
+        );
+    }
+
     #[tokio::test]
     async fn test_km_multiplexor_updates_assembly_state() {
         // Both Zodes hold CA-signed link keys, as a Zode link requires.
@@ -356,25 +414,24 @@ mod test {
                 // add a Zode link that this Zode dials.
                 let dialer_link_id: LinkId;
                 {
-                    let entry = asm.peer_table.vacant_entry().unwrap();
-
-                    let worker_config = mgmt_processor_worker::Config {
-                        link_id: entry.key(),
-                    };
-
                     let fake_sa = SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9000);
 
                     let fake_intf_addr = net_defs::ScopedIpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
-                    let peer_state = peer_table::PeerState::new(
-                        entry.key(),
-                        LinkType::NodeToNode,
-                        fake_sa,
-                        fake_intf_addr,
-                        |q| mgmt_processor_worker::launch(worker_config, asm.clone(), q),
-                    );
-
-                    dialer_link_id = entry.insert(peer_state).get();
+                    dialer_link_id = asm
+                        .peer_table
+                        .insert_with(true, |link_id| {
+                            let worker_config = mgmt_processor_worker::Config { link_id };
+                            peer_table::PeerState::new(
+                                link_id,
+                                LinkType::NodeToNode,
+                                fake_sa,
+                                fake_intf_addr,
+                                |q| mgmt_processor_worker::launch(worker_config, asm.clone(), q),
+                            )
+                        })
+                        .unwrap()
+                        .get();
                 }
 
                 // Adding a link starts a KM

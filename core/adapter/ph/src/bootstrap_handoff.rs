@@ -390,19 +390,16 @@ pub fn start_relay_hand_off(asm: &Arc<Assembly>, link_id: LinkId, peer_cn: &str)
     });
 }
 
-/// The connection (its transaction manager) and peer substrate address of
-/// link `link_id`, if it is Active and its verified CN is `peer_cn`; else
-/// None. The relay checks this before its bootstrap-visa request and again
-/// after the answer.
-fn active_link_for(
-    asm: &Assembly,
-    link_id: LinkId,
-    peer_cn: &str,
-) -> Option<(Arc<crate::mgmt::txn_mgr::TxnMgr>, SocketAddr)> {
+/// The peer substrate address of link `link_id`, if it is Active and its
+/// verified CN is `peer_cn`; else None. The relay checks this before its
+/// bootstrap-visa request and again after the answer. A link ID is never
+/// reused (zl-zipline#351), and a Zode link that leaves Active is dropped,
+/// never brought back up, so passing both checks means the same connection.
+fn active_link_for(asm: &Assembly, link_id: LinkId, peer_cn: &str) -> Option<SocketAddr> {
     let peer = asm.peer_table.get(link_id)?;
     let up = peer.link_state_machine.get_state() == LinkState::Active
         && peer.verified_peer_cn().as_deref() == Some(peer_cn);
-    up.then(|| (peer.txn_mgr.clone(), peer.substrate_addr))
+    up.then_some(peer.substrate_addr)
 }
 
 /// Relay side (J2, J7): ask the visa service, through `request`, for the
@@ -426,8 +423,8 @@ fn active_link_for(
 /// the link is closed and nothing is handed off. There is no retry: the
 /// joiner's initial-link backoff (R11) brings a new link and a new request.
 ///
-/// If the link dropped while the request was in flight (or its slot now
-/// holds another connection), the answer is dropped: nothing is installed
+/// If the link dropped or left Active while the request was in flight,
+/// the answer is dropped: nothing is installed
 /// for a dead link. Installing and sending do not await, so the link cannot
 /// drop between them.
 pub async fn relay_hand_off<F, Fut>(
@@ -439,10 +436,9 @@ pub async fn relay_hand_off<F, Fut>(
     F: FnOnce(String, SocketAddr) -> Fut,
     Fut: std::future::Future<Output = Result<BootstrapVisas, VSApiError>>,
 {
-    // The hand-off task runs after `link_up`, so the slot may hold another
-    // peer by now, or the link may be closing: then ask nothing, so one
-    // peer's address is never reported under another's CN.
-    let Some((connection, observed)) = active_link_for(asm, link_id, &peer_cn) else {
+    // The hand-off task runs after `link_up`, so the link may be gone or
+    // closing by now: then ask nothing.
+    let Some(observed) = active_link_for(asm, link_id, &peer_cn) else {
         info!(target: VISA_MGMT, "{}: link to {peer_cn:?} is no longer up; not requesting bootstrap visas", asm.formatted_link_id(link_id));
         return;
     };
@@ -453,12 +449,7 @@ pub async fn relay_hand_off<F, Fut>(
     )
     .await;
 
-    // The peer entry's transaction manager is created with the connection,
-    // so the same `Arc` means the same connection, not a later one that
-    // reuses the slot.
-    let still_up = active_link_for(asm, link_id, &peer_cn)
-        .is_some_and(|(now, _)| Arc::ptr_eq(&now, &connection));
-    if !still_up {
+    if active_link_for(asm, link_id, &peer_cn).is_none() {
         info!(target: VISA_MGMT, "{}: link to {peer_cn:?} went away during the bootstrap-visa request; dropping the answer", asm.formatted_link_id(link_id));
         return;
     }
@@ -1632,16 +1623,16 @@ mod tests {
     }
 
     /// Hosted review (Copilot): the hand-off task runs after `link_up`, so
-    /// by then the link's slot may hold another peer, or the link may be
-    /// closing. The relay then asks nothing: it never reports one peer's
-    /// address under another's CN (zl-zipline#264).
+    /// by then the link may not be the CN's, or may be closing. The relay
+    /// then asks nothing: it never reports one peer's address under
+    /// another's CN (zl-zipline#264).
     #[tokio::test(start_paused = true)]
     async fn test_relay_asks_nothing_unless_the_link_is_active_for_the_cn() {
         LocalSet::new()
             .run_until(async {
                 let asked = Rc::new(RefCell::new(0));
 
-                // The slot now holds a peer with another verified CN.
+                // The link's verified CN is another one.
                 let (asm, link, mut egress) = relay_with_joiner();
                 let asked_by = asked.clone();
                 relay_hand_off(&asm, link, "someone-else".to_owned(), |_, _| async move {

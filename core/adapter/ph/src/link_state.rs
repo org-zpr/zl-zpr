@@ -1827,6 +1827,56 @@ mod tests {
             .await
     }
 
+    /// zl-zipline#351: a `CloseDone` or `Timeout` left over from a link
+    /// that has since been dropped must not reach a new link in the same
+    /// peer-table slot. A late `CloseDone` would drop the new link if it
+    /// was closing too.
+    #[tokio::test(start_paused = true)]
+    async fn test_stale_link_event_does_not_reach_reused_slot() {
+        LocalSet::new()
+            .run_until(async {
+                let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+                let old = crate::peer_table::test::insert_zode_peer_with_verified_cn(
+                    &asm,
+                    "b.zpr",
+                    LinkState::Closing,
+                );
+                crate::peer_table::test::remove_and_free_slot(&asm.peer_table, old);
+                let new = crate::peer_table::test::insert_zode_peer_with_verified_cn(
+                    &asm,
+                    "b.zpr",
+                    LinkState::Closing,
+                );
+                assert_ne!(new, old, "a reused slot must get a new link ID");
+                let logical_clock = asm
+                    .peer_table
+                    .get(new)
+                    .unwrap()
+                    .link_state_machine
+                    .locked_fsm
+                    .lock()
+                    .unwrap()
+                    .logical_clock;
+
+                for event in [LinkEvent::Timeout { logical_clock }, LinkEvent::CloseDone] {
+                    assert!(matches!(
+                        asm.process_link_state_event(old, event),
+                        Err(LinkStateError::NotFound(id)) if id == old
+                    ));
+                }
+                settle().await;
+                assert_eq!(
+                    asm.peer_table
+                        .get(new)
+                        .unwrap()
+                        .link_state_machine
+                        .get_state(),
+                    LinkState::Closing
+                );
+            })
+            .await
+    }
+
     /// Complete a close of `link_id` (Closing -> CloseDone), as the
     /// terminate handshake does.
     fn complete_close_of(asm: &Arc<Assembly>, link_id: LinkId) {
@@ -2063,7 +2113,7 @@ mod tests {
 
                 // A previous dock attempt received the peer's first two
                 // management packets, then the link was torn down.
-                let generation_before = {
+                let session_before = {
                     let peer = asm.peer_table.get(link_id).unwrap();
                     let mut recv = peer.zdpr_recv.lock().unwrap();
                     assert!(recv.should_process_packet(0));
@@ -2074,7 +2124,7 @@ mod tests {
                         "test precondition: sequence number 0 is now a duplicate"
                     );
                     drop(recv);
-                    peer.zdpr_generation()
+                    peer.zdpr_send.lock().unwrap().session()
                 };
 
                 asm.process_link_state_event(link_id, LinkEvent::Start)
@@ -2089,8 +2139,8 @@ mod tests {
                      duplicates"
                 );
                 assert_ne!(
-                    peer.zdpr_generation(),
-                    generation_before,
+                    peer.zdpr_send.lock().unwrap().session(),
+                    session_before,
                     "the new session must be distinguishable from the old one"
                 );
             })
