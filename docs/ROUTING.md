@@ -288,42 +288,43 @@ its links up, and what it reports when, is
   sent for some other change, marks nothing, so a link proposed again is not
   dropped before it is tried. `topology_links`, which every `setTopology` goes
   through, leaves a marked pair out of **both** ends' topology, and dropping
-  it closes the link on the nodes (rule 12). A `failed` report never itself
-  sends topology, so a node and the visa service cannot loop. `up` and `down`
-  set and clear no mark. `TopologyMgr::clear_failed_pairs_for` is the one entry
-  point that clears a node's marks, when something about its pairs changed.
-  Today that is the node (re)connecting its VS-API session (`authenticate` and
-  `open`), or its VSS worker's first topology sync (`vss_worker::send_topology`,
-  [#287](https://github.com/org-zpr/zl-zipline/issues/287)), and the other end
-  of each cleared pair is sent `setTopology` again. A failed pair so gets one
-  more try per VSS worker start; a link's outcome never starts a worker, so
-  this cannot loop.
+  it closes the link on the nodes (rule 12). A `failed` report gives both ends
+  a topology without the link, which opens no attempt, so a node and the visa
+  service cannot loop. A `failed` naming an attempt older than the pair's
+  latest proposal to its owner is ignored (ZODE_LINKS.md rule 13a). `up` and
+  `down` set and clear no mark. `TopologyMgr::clear_failed_pairs_for` is the
+  one entry point that clears a node's marks, when something about its pairs
+  changed. Today that is the node (re)connecting its VS-API session
+  (`authenticate` and `open`), or its first topology acknowledgement under a
+  VSS registration (`journal::topology`,
+  [#287](https://github.com/org-zpr/zl-zipline/issues/287),
+  [#359](https://github.com/org-zpr/zl-zipline/issues/359)), and the topology
+  refresh after that operation gives the other end of each cleared pair a new
+  version. A failed pair so gets one more try per VSS registration; a link's
+  outcome never starts one, so this cannot loop.
   A changed substrate address also arrives only that way (see "Substrate
   address changes"). A policy install keeps the marks. The marks live in
   memory: a restart forgets them, so every link is proposed again.
 - **A `down` report re-proposes the link once (rules 10 and 13a).** Since
   [#268](https://github.com/org-zpr/zl-zipline/issues/268) (visaservice#71,
   release `v0.22.0-zodes.9`), a direct link that an end **newly** reports
-  `down` is proposed to both ends again. Newly means that the reporter's
+  `down` is proposed to its owner again. Newly means that the reporter's
   previous snapshot did not list that peer as `down`
   (`LinkStateTable::newly_down`); the CN is resolved to a peer as for `failed`.
   Either end's report is enough, because one `down` already makes the link
-  unusable. `report_link_states` marks the pair as pending under the topology
-  guard it already holds (`TopologyMgr::mark_repropose`), and a second report
-  for a pair already pending, from either end, adds nothing. For each new mark
-  it spawns `repropose_link_after_down`, which sleeps `LINK_REPROPOSE_DELAY`
-  (5 s, `vs/src/config.rs`) holding no lock. It then takes the guard, clears the
-  mark (`take_repropose`), and sends nothing if the pair is failed (rule 13a),
-  the link is up again, or policy no longer declares it. It drops the guard
-  before it sends, and sends nothing unless both ends have a live VSS worker:
-  an end without one proposes its links again at its next worker's first
-  topology sync. Otherwise it calls `send_topology_to` for both ends, and the owner makes one
-  more attempt (ZODE_LINKS.md rule 13). A link with the relay at either end is
+  unusable. Since [#359](https://github.com/org-zpr/zl-zipline/issues/359) the
+  report's apply schedules, after `LINK_REPROPOSE_DELAY` (5 s,
+  `vs/src/config.rs`), a re-proposal operation (`journal::Repropose`) naming
+  the owner's topology version at report time. The applier supersedes it if
+  the pair is failed (rule 13a), the link is up again, policy no longer
+  declares it, the owner has no registered VSS, or the pair was proposed to
+  the owner at a later version (which also coalesces the two ends' reports
+  into one re-proposal). Otherwise it gives the owner a new topology version,
+  and the owner makes one more attempt (ZODE_LINKS.md rule 13). A link with the relay at either end is
   never scheduled: its endpoint redials the initial link itself, and the rejoin
   proposes its links again. Each re-proposal needs a new `down`, and a new
   `down` needs the link to have been `up`. A failed attempt ends in `failed`,
-  which marks the pair, so one real `up` buys at most one retry. A `failed`
-  report still never sends topology itself.
+  which marks the pair, so one real `up` buys at most one retry.
 - **What a change does.** A link that is not usable stays in the graph and in
   persisted state with its id, attributes and cost; both route queries simply
   skip it, so policy revalidation does not mistake it for drift, and a policy
@@ -484,11 +485,10 @@ to propose (ZODE_LINKS.md rule 13b, `vss_worker::proposed_links`). A relay
 link is always proposed, with `peer` unset when the address is unknown. A
 direct link is proposed only when both ends' addresses are known. If a lookup
 fails, the send fails and the topology is sent again later: no address is
-guessed. When a node's session starts, and again at its VSS worker's first
-topology sync (`vss_worker::send_topology`), its policy peers that have a live
-VSS connection get a new `setTopology`
-(`vsapi_worker::repropose_links_to_peers`), which names the node at its known
-address.
+guessed. When a node's session starts, and again after its first topology
+acknowledgement under a VSS registration, the topology refresh after that
+operation (`NodeTopologies::refresh`) gives its policy peers whose links
+changed a new topology version, which names the node at its known address.
 
 ---
 
@@ -1168,8 +1168,8 @@ distributes next hops **per visa** instead. Nodes hold no routing table at all.
 | Graph, Dijkstra, all-paths DFS, route cache, link up/down flag, transit set | `visaservice/vs/src/router.rs` |
 | `Policy.transitNodes` loaded (`is_transit_node`) | `visaservice/libeval/src/policy.rs` |
 | Transit in a policy pass (`withdraw_policy_transit`, `apply_policy_transit`) and at startup (`restore_topology`); revoking visas through a non-transit node | `vs/src/event_mgr.rs`, `vs/src/main.rs`, `vs/src/visa_reconciler.rs` (`revoke_visas_through_non_transit`) |
-| A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); re-proposal on session start and on a VSS worker's first topology sync (`send_topology`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/vsapi_worker.rs` (`repropose_links_to_peers`) |
-| Link-state snapshots, the both-ends rule, failed pairs (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, handled in `vs/src/vsapi_worker.rs` (`report_link_states`), revocation in `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
+| A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); topology versions and their refresh after each applied operation (`NodeTopologies`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/node_topology.rs` |
+| Link-state snapshots, the both-ends rule, failed pairs (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, decoded in `vs/src/vsapi_worker.rs` (`report_link_states`) and applied as an operation in `vs/src/journal/link_state.rs`, which revokes the visas over the links it takes down in its commit; at startup `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
 | Live graph, persistence, policy revalidation | `vs/src/topology_mgr.rs`, `vs/src/db/link.rs` |
 | DNS resolution of substrate hostnames | `vs/src/policy_mgr.rs` (`PolicyResolver`) |
 | Docking-node resolution, route selection, `NoRoute` | `vs/src/visa_policy.rs` |

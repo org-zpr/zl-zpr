@@ -662,9 +662,9 @@ first needs it, so both ends get the same key. A session start of either
 end rotates it before any topology is built for that session, so once
 each peer has applied the topology that carries the new key, a Zode that
 left holds no key a current peer still answers to (until then a peer may
-still hold the old one: delivery is best effort); rotating at the VSS
-worker's first sync instead would split the keys, because that sync sends
-the node its topology before the peers are re-proposed. Keys are also
+still hold the old one: delivery is best effort); rotating at the node's
+first topology acknowledgement instead would split the keys, because the
+node already holds its topology then. Keys are also
 dropped when a session ends and when a topology build no longer gives the
 pair the LAN fields, and a fresh one is minted when the pair qualifies again
 (VISA_SERVICE.md, "LAN candidates and pair keys"). A key mismatch fails closed into v1
