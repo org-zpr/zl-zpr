@@ -602,11 +602,15 @@ pub struct ResolvedBlock {
     pub built_at: String,
     /// `REF` as given on the command line (`HEAD` by default).
     pub requested_ref: String,
-    /// Host os/arch and toolchain versions that produced the binaries:
-    /// recorded because reproducible *inputs* are guaranteed and
-    /// byte-identical binaries are not — the toolchain is what varied.
+    /// The os and arch of the machine that built.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub host: BTreeMap<String, String>,
+    /// Per repository, the version line of each tool that built it, taken
+    /// in the directory where the build ran it (zl-zipline#346): recorded
+    /// because reproducible *inputs* are guaranteed and byte-identical
+    /// binaries are not — the toolchain is what varied.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub toolchains: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub binaries: Vec<Binary>,
     /// The literal `--test` value (`default` when absent): what was asked
@@ -1056,7 +1060,7 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
                 listener.event(Event::PhaseFinished(phase, PhaseOutcome::Skipped(reason)));
             }
         }
-        write_report(inputs, &dist, Vec::new(), tier_results, false, None)?;
+        write_report(inputs, &dist, &[], Vec::new(), tier_results, false, None)?;
         for line in tier_failure_lines(&refused, &inputs.refused) {
             listener.say(line);
         }
@@ -1289,6 +1293,7 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
     let report = write_report(
         inputs,
         &dist,
+        &worktrees,
         digest_binaries(&dist, &worktrees)?,
         tier_results,
         failure.is_some(),
@@ -1333,8 +1338,36 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
     Ok(true)
 }
 
+/// The tag message's entries for one `tool` (zl-zipline#346): the version
+/// number from each repository's recorded version line, as `<tool> <version>`.
+/// When every repository that recorded the tool agrees, that is one entry;
+/// otherwise each is named with its repository, as `<tool> <version>
+/// (<repo>)`, so the message never picks one of two toolchains that built.
+fn toolchain_versions(resolved: &ResolvedBlock, tool: &str) -> Vec<String> {
+    let versions: Vec<(&str, &str)> = resolved
+        .toolchains
+        .iter()
+        .filter_map(|(repo, tools)| {
+            let version = tools.get(tool)?.split_whitespace().find_map(|word| {
+                let digits = word.trim_start_matches(|c: char| !c.is_ascii_digit());
+                (!digits.is_empty()).then_some(digits)
+            })?;
+            Some((repo.as_str(), version))
+        })
+        .collect();
+    let agree = versions.windows(2).all(|pair| pair[0].1 == pair[1].1);
+    match versions.first() {
+        Some((_, version)) if agree => vec![format!("{tool} {version}")],
+        _ => versions
+            .iter()
+            .map(|(repo, version)| format!("{tool} {version} ({repo})"))
+            .collect(),
+    }
+}
+
 /// Writes the build report to `dist/zpr-build-report.yaml` and returns it:
-/// the resolution, the host stamps, `binaries`, the tier results and the
+/// the resolution, the host stamps, the toolchains of the `worktrees` it
+/// built (none for a run that built nothing), `binaries`, the tier results and the
 /// coverage they leave out (zipline#87) — a green report must never leave
 /// the tiers it skipped to inference. Sends the report's path and its notes
 /// as messages, so the run's summary and the file it wrote never disagree
@@ -1342,6 +1375,7 @@ fn build_and_test(inputs: &BuildInputs) -> Result<bool> {
 fn write_report(
     inputs: &BuildInputs,
     dist: &Path,
+    worktrees: &[(&recipes::Recipe, PathBuf)],
     binaries: Vec<Binary>,
     tier_results: BTreeMap<String, Tier>,
     build_failed: bool,
@@ -1349,6 +1383,7 @@ fn write_report(
 ) -> Result<BuildReport> {
     let mut report = new_report(inputs.name, inputs.reference, inputs.resolved);
     report.resolved.host = host_stamps();
+    report.resolved.toolchains = toolchain_stamps(worktrees);
     report.resolved.binaries = binaries;
     let coverage = coverage_summary(
         inputs.selection,
@@ -1429,17 +1464,7 @@ pub fn tag_message(report: &BuildReport) -> Option<String> {
     // whitespace the parser trims, so it copies as one shell argument.
     let mut toolchain: Vec<String> = ["rustc", "go"]
         .iter()
-        .filter_map(|tool| {
-            let version = resolved
-                .host
-                .get(*tool)?
-                .split_whitespace()
-                .find_map(|word| {
-                    let digits = word.trim_start_matches(|c: char| !c.is_ascii_digit());
-                    (!digits.is_empty()).then_some(digits)
-                })?;
-            Some(format!("{tool} {version}"))
-        })
+        .flat_map(|tool| toolchain_versions(resolved, tool))
         .collect();
     toolchain.push(format!(
         "{} {}",
@@ -1581,7 +1606,7 @@ fn digest_binaries(dist: &Path, worktrees: &[(&recipes::Recipe, PathBuf)]) -> Re
             // Only the marked binaries are run: any other might start a
             // server instead of printing a version.
             let version = if staged.version {
-                first_stdout_line(path.as_os_str(), &["--version"])
+                first_stdout_line(path.as_os_str(), &["--version"], None)
             } else {
                 None
             };
@@ -1597,37 +1622,63 @@ fn digest_binaries(dist: &Path, worktrees: &[(&recipes::Recipe, PathBuf)]) -> Re
     Ok(binaries)
 }
 
-/// The host block of the build report (spec-003): os, arch, and the
-/// version line of each toolchain that produced binaries. A tool that is not
-/// installed is recorded as absent rather than failing the build — the demo
-/// repo needs no Go on a machine that never builds `coredns`.
+/// The host block of the build report (spec-003): the os and arch of the
+/// machine that built. The toolchain versions are per repository, in
+/// [`toolchain_stamps`].
 fn host_stamps() -> BTreeMap<String, String> {
-    let mut host = BTreeMap::new();
-    host.insert("os".to_string(), std::env::consts::OS.to_string());
-    host.insert("arch".to_string(), std::env::consts::ARCH.to_string());
-    for (name, args) in [
-        ("rustc", &["--version"][..]),
-        ("cargo", &["--version"][..]),
-        ("go", &["version"][..]),
-        ("capnp", &["--version"][..]),
-    ] {
-        if let Some(version) = first_stdout_line(name.as_ref(), args) {
-            host.insert(name.to_string(), version);
+    BTreeMap::from([
+        ("os".to_string(), std::env::consts::OS.to_string()),
+        ("arch".to_string(), std::env::consts::ARCH.to_string()),
+    ])
+}
+
+/// The `toolchains:` block of the build report (zl-zipline#346): for each
+/// built repository, the version line of each tool its recipe lists, run in
+/// the directory inside that repository's worktree where the build ran the
+/// tool. That directory decides which toolchain a pin selects
+/// (`rust-toolchain.toml`, a `go.mod` `go` or `toolchain` line), so a tool
+/// run anywhere else can report a toolchain that built nothing. A tool that
+/// is not installed, or whose directory does not exist because the build
+/// failed first, is recorded as absent rather than failing the build; a
+/// repository with no answer at all has no entry.
+fn toolchain_stamps(
+    worktrees: &[(&recipes::Recipe, PathBuf)],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut toolchains = BTreeMap::new();
+    for (recipe, worktree) in worktrees {
+        let tools: BTreeMap<String, String> = recipe
+            .stamps
+            .iter()
+            .filter_map(|stamp| {
+                let dir = worktree.join(stamp.dir);
+                let line = first_stdout_line(stamp.program.as_ref(), stamp.args, Some(&dir))?;
+                Some((stamp.name.to_string(), line))
+            })
+            .collect();
+        if !tools.is_empty() {
+            toolchains.insert(recipe.repo.to_string(), tools);
         }
     }
-    host
+    toolchains
 }
 
 /// Runs `program` with `args` and returns the first line of its stdout, or
 /// `None` when it cannot be started, exits unsuccessfully, or prints
 /// nothing. Used for version lines, where an absent answer is recorded as
-/// absent rather than failing the build.
-fn first_stdout_line(program: &std::ffi::OsStr, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())?;
+/// absent rather than failing the build. `dir`, when given, is the working
+/// directory; one that does not exist makes the spawn fail, so the answer
+/// is `None`.
+fn first_stdout_line(
+    program: &std::ffi::OsStr,
+    args: &[&str],
+    dir: Option<&Path>,
+) -> Option<String> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command.output().ok().filter(|out| out.status.success())?;
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .next()
@@ -2004,6 +2055,7 @@ mod tests {
                 args: Box::leak(Box::new(["-c", Box::leak(script.into_boxed_str())])),
             }])),
             staged: &[],
+            stamps: &[],
         }
     }
 
@@ -2183,6 +2235,12 @@ mod tests {
                 source: "out/bin1",
                 version: false,
             }],
+            stamps: &[recipes::Stamp {
+                name: "rustc",
+                program: "rustc",
+                args: &["--version"],
+                dir: ".",
+            }],
         }
     }
 
@@ -2196,6 +2254,7 @@ mod tests {
                 args: &["-c", "echo broken build; exit 3"],
             }],
             staged: &[],
+            stamps: &[],
         }
     }
 
@@ -2346,9 +2405,15 @@ mod tests {
                 .any(|line| line.contains("sha256:") && line.trim().len() >= 64),
             "no sha256 in manifest: {text}"
         );
-        // Toolchain stamps: rustc and cargo exist on any machine that builds
-        // this tool.
-        assert!(text.contains("rustc"), "{text}");
+        // Toolchain stamps, per repository: rustc exists on any machine that
+        // builds this tool, and the host block keeps only os and arch.
+        assert!(
+            reread["resolved"]["toolchains"]["zl-zpr"]["rustc"]
+                .as_str()
+                .is_some_and(|line| line.starts_with("rustc ")),
+            "{text}"
+        );
+        assert!(reread["resolved"]["host"]["rustc"].is_null(), "{text}");
 
         // The worktree was pruned on success (no --keep).
         assert!(!build_dir.join("src").join("zl-zpr").exists());
@@ -2434,6 +2499,7 @@ mod tests {
                     source: "out/bin2",
                     version: false,
                 }],
+                stamps: &[],
             },
         ];
         let ok = execute_build(&inputs(
@@ -3433,6 +3499,7 @@ mod tests {
                     version: false,
                 },
             ],
+            stamps: &[],
         };
         let worktrees = vec![(&recipe, tmp.path().join("wt"))];
         let binaries = digest_binaries(&dist, &worktrees).unwrap();
@@ -3445,6 +3512,49 @@ mod tests {
             !dist.join("server.ran").exists(),
             "a binary not marked `version` was run"
         );
+    }
+
+    // -- toolchain stamps (zl-zipline#346) -------------------------------------
+
+    /// A recipe whose one stamp, `where`, prints the directory it runs in.
+    fn pwd_stamp_recipe(dir: &'static str) -> recipes::Recipe {
+        recipes::Recipe {
+            repo: "zl-zpr",
+            steps: &[],
+            staged: &[],
+            stamps: Box::leak(Box::new([recipes::Stamp {
+                name: "where",
+                program: "pwd",
+                args: &[],
+                dir,
+            }])),
+        }
+    }
+
+    /// Each stamp runs in its directory inside the worktree, because that is
+    /// where a toolchain pin (`rust-toolchain.toml`, `go.mod`) is resolved
+    /// from. Before zl-zipline#346 the tools ran in the invoking directory,
+    /// so a pinned worktree could be recorded with the wrong toolchain.
+    #[test]
+    fn toolchain_stamps_run_in_the_build_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().canonicalize().unwrap().join("wt");
+        std::fs::create_dir_all(worktree.join("sub")).unwrap();
+        let recipe = pwd_stamp_recipe("sub");
+        let stamps = toolchain_stamps(&[(&recipe, worktree.clone())]);
+        let expected = worktree.join("sub").display().to_string();
+        assert_eq!(stamps["zl-zpr"]["where"], expected);
+    }
+
+    /// A stamp whose directory does not exist (a build that failed before
+    /// generating it) is absent, not an error, and its repository has no
+    /// entry at all.
+    #[test]
+    fn toolchain_stamps_omit_a_missing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recipe = pwd_stamp_recipe("never-built");
+        let stamps = toolchain_stamps(&[(&recipe, tmp.path().to_path_buf())]);
+        assert!(stamps.is_empty(), "{stamps:?}");
     }
 
     /// A version is skip-serialized when absent, so the report's shape is
@@ -3475,6 +3585,16 @@ mod tests {
 
     /// A report that proves a known-good commit: `--test all`, nothing
     /// skipped, every tier passed. Two binaries carry a version, two do not.
+    /// Records `line` as the version of `tool` that built `repo`.
+    fn set_toolchain(report: &mut BuildReport, repo: &str, tool: &str, line: &str) {
+        report
+            .resolved
+            .toolchains
+            .entry(repo.to_string())
+            .or_default()
+            .insert(tool.to_string(), line.to_string());
+    }
+
     fn proven_report() -> BuildReport {
         let resolved = vec![
             Resolved {
@@ -3493,14 +3613,32 @@ mod tests {
         let mut report = new_report("0123456789ab", "HEAD", &resolved);
         report.resolved.built_at = "2026-12-07T15:41:26Z".to_string();
         report.resolved.host = BTreeMap::from(
-            [
-                ("os", "linux"),
-                ("arch", "x86_64"),
-                ("rustc", "rustc 1.98.1 (48a229cea 2026-09-01)"),
-                ("cargo", "cargo 1.98.1 (797e8a9bc 2026-08-05)"),
-                ("go", "go version go1.27.0 linux/amd64"),
-            ]
-            .map(|(key, value)| (key.to_string(), value.to_string())),
+            [("os", "linux"), ("arch", "x86_64")]
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        set_toolchain(
+            &mut report,
+            MONOREPO,
+            "rustc",
+            "rustc 1.98.1 (48a229cea 2026-09-01)",
+        );
+        set_toolchain(
+            &mut report,
+            MONOREPO,
+            "cargo",
+            "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+        );
+        set_toolchain(
+            &mut report,
+            MONOREPO,
+            "go",
+            "go version go1.27.0 linux/amd64",
+        );
+        set_toolchain(
+            &mut report,
+            COREDNS,
+            "go",
+            "go version go1.27.0 linux/amd64",
         );
         let binary = |name: &str, version: Option<&str>| Binary {
             name: name.to_string(),
@@ -3565,6 +3703,28 @@ Notes:
 
     /// With no notes there is no `Notes:` block, and the message ends after
     /// the binary set.
+    /// When the repositories were built with different Go versions, the
+    /// toolchain line names each with its repository rather than picking
+    /// one (zl-zipline#346).
+    #[test]
+    fn tag_message_names_each_go_version_when_they_differ() {
+        let mut report = proven_report();
+        set_toolchain(
+            &mut report,
+            COREDNS,
+            "go",
+            "go version go1.25.0 linux/amd64",
+        );
+        let message = tag_message(&report).unwrap();
+        assert!(
+            message.contains(
+                "(no tier skipped; rustc 1.98.1, go 1.27.0 (zl-zpr), \
+                 go 1.25.0 (zl-zpr-coredns), linux x86_64):"
+            ),
+            "{message}"
+        );
+    }
+
     #[test]
     fn tag_message_omits_an_empty_notes_block() {
         let message = tag_message(&proven_report()).unwrap();
@@ -3681,7 +3841,16 @@ Notes:
         let recorder = Recorder::default();
         let mut in_ = inputs(&resolved, tmp.path(), &[], true, false, &selection);
         in_.listener = &recorder;
-        write_report(&in_, &dist, Vec::new(), tier_results, build_failed, None).unwrap();
+        write_report(
+            &in_,
+            &dist,
+            &[],
+            Vec::new(),
+            tier_results,
+            build_failed,
+            None,
+        )
+        .unwrap();
         let said = messages(&recorder);
         (tmp, dist, said)
     }
