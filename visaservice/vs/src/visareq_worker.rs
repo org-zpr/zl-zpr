@@ -1971,19 +1971,18 @@ mod tests {
     #[tokio::test]
     async fn visa_request_refreshes_a_condition_attribute_about_to_expire() {
         use crate::test_helpers::{
-            TS_KEY, TS_SOURCE, make_allow_policy_for_tcp_service_with_client_cond, register_ts,
-            seed_source_attr_expiring,
+            TS_KEY, TS_SOURCE, make_trusted_services_policy_allowing, register_ts,
+            seed_source_attr_expiring, ts_source_spec,
         };
         use crate::trusted_services::TrustedServiceInterface;
         const CLIENT_A: &str = "fd5a:5052:4000::a";
 
         let asm = build_binding_test_asm().await;
         asm.policy_mgr
-            .update_policy_from_container_bytes(make_allow_policy_for_tcp_service_with_client_cond(
-                "svc:web",
-                8080,
-                TS_KEY,
-                "engineering",
+            .update_policy_from_container_bytes(make_trusted_services_policy_allowing(
+                &[ts_source_spec()],
+                &[("svc:web", 8080)],
+                Some((TS_KEY, "engineering")),
             ))
             .await
             .unwrap();
@@ -2016,5 +2015,62 @@ mod tests {
             Ok(VisaDecision::Deny(code)) => panic!("expected Allow, got Deny({code:?})"),
             Err(e) => panic!("expected Allow, got Err({e:?})"),
         }
+    }
+
+    /// Attributes from a trusted service the published policy no longer
+    /// declares vouch for nothing: after an install drops the service, a visa
+    /// request that only its attribute could grant is refused, though the
+    /// actor still holds that attribute, unexpired.
+    #[tokio::test]
+    async fn visa_request_on_an_attribute_from_a_dropped_service_is_refused() {
+        use crate::test_helpers::{
+            TS_KEY, make_trusted_services_policy_allowing, register_ts, seed_source_attr_expiring,
+            ts_source_spec,
+        };
+        const CLIENT_A: &str = "fd5a:5052:4000::a";
+        let policy = |specs: &[crate::test_helpers::TrustedServiceSpec]| {
+            make_trusted_services_policy_allowing(
+                specs,
+                &[("svc:web", 8080)],
+                Some((TS_KEY, "engineering")),
+            )
+        };
+
+        let asm = build_binding_test_asm().await;
+        asm.policy_mgr
+            .update_policy_from_container_bytes(policy(&[ts_source_spec()]))
+            .await
+            .unwrap();
+        register_ts(&asm, &[(TS_KEY, "engineering")]);
+        seed_source_attr_expiring(
+            &asm,
+            CLIENT_A,
+            TS_KEY,
+            "engineering",
+            SystemTime::now() + Duration::from_secs(600),
+        )
+        .await;
+        asm.policy_mgr
+            .update_policy_from_container_bytes(policy(&[]))
+            .await
+            .unwrap();
+
+        let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
+        let (job, _rx) = VisaRequestJob::new(requesting_node, binding_allowed_pkt());
+        match process_visa_request(asm.clone(), &job).await {
+            Ok(VisaDecision::Deny(_)) => {}
+            Ok(VisaDecision::Allow(..)) => panic!("expected Deny, got Allow"),
+            Err(e) => panic!("expected Deny, got Err({e:?})"),
+        }
+        let client = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&CLIENT_A.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            client.get_attribute(TS_KEY).is_some(),
+            "the actor still holds the attribute"
+        );
     }
 }

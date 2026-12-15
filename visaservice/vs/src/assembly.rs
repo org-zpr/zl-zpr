@@ -167,7 +167,7 @@ pub mod tests {
         let db = Arc::new(FakeDb::new());
         let policy = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
         let (asm, event_rx) =
-            new_assembly_on(db.clone(), vreq_tx_chan, Some(policy), PathBuf::from(".")).await;
+            new_assembly_on(db.clone(), vreq_tx_chan, Some(policy), test_ts_dir()).await;
         (asm, event_rx, db)
     }
 
@@ -176,7 +176,7 @@ pub mod tests {
     /// service started without a policy file, it loads the stored policy
     /// (`PolicyMgr::new_from_state`).
     pub async fn new_assembly_on_db(db: Arc<FakeDb>) -> (Assembly, mpsc::Receiver<VsEvent>) {
-        new_assembly_on(db, None, None, PathBuf::from(".")).await
+        new_assembly_on(db, None, None, test_ts_dir()).await
     }
 
     /// A new assembly over `db` that starts with `policy` (container bytes) installed,
@@ -190,6 +190,22 @@ pub mod tests {
         ts_dir: &std::path::Path,
     ) -> (Assembly, mpsc::Receiver<VsEvent>) {
         new_assembly_on(db, Some(vreq_tx), Some(policy), ts_dir.to_path_buf()).await
+    }
+
+    /// The trusted-service directory of the test assemblies that name none: a
+    /// directory, made once per process, holding an empty attribute file for
+    /// [crate::test_helpers::TS_SOURCE], so a test policy can declare that
+    /// service ([crate::test_helpers::ts_source_spec]).
+    pub(crate) fn test_ts_dir() -> PathBuf {
+        static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = format!("{}.json", crate::test_helpers::TS_SOURCE);
+            std::fs::write(dir.path().join(file), "{}").unwrap();
+            dir
+        })
+        .path()
+        .to_path_buf()
     }
 
     /// The identity of every test assembly's instance lock.

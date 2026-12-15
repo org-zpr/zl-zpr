@@ -566,23 +566,6 @@ pub fn make_allow_policy_for_tcp_service(service_id: &str, port: u16) -> Vec<u8>
 /// As [make_allow_policy_for_tcp_service], with one unconditional ALLOW
 /// communication policy per `(service_id, port)`.
 pub fn make_allow_policy_for_tcp_services(services: &[(&str, u16)]) -> Vec<u8> {
-    make_allow_tcp_policy(services, None)
-}
-
-/// As [make_allow_policy_for_tcp_service], with the ALLOW conditioned on the client
-/// actor's `cond_key` attribute equalling `cond_value`.
-pub fn make_allow_policy_for_tcp_service_with_client_cond(
-    service_id: &str,
-    port: u16,
-    cond_key: &str,
-    cond_value: &str,
-) -> Vec<u8> {
-    make_allow_tcp_policy(&[(service_id, port)], Some((cond_key, cond_value)))
-}
-
-/// Build the policy container for [make_allow_policy_for_tcp_services], with an
-/// optional `(key, value)` equality condition on the client of every com policy.
-fn make_allow_tcp_policy(services: &[(&str, u16)], client_cond: Option<(&str, &str)>) -> Vec<u8> {
     let mut msg = capnp::message::Builder::new_default();
     {
         let mut policy_bldr = msg.init_root::<capnp_policy::policy::Builder>();
@@ -590,7 +573,6 @@ fn make_allow_tcp_policy(services: &[(&str, u16)], client_cond: Option<(&str, &s
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
         init_allow_tcp_com_policies(&mut policy_bldr, services);
-        set_client_cond(&mut policy_bldr, client_cond);
     }
     let mut bytes = Vec::new();
     capnp::serialize::write_message(&mut bytes, &msg).unwrap();
@@ -646,10 +628,49 @@ fn init_allow_tcp_com_policies(
     }
 }
 
+/// The declaration of the trusted service [TS_SOURCE] as a file store, for a
+/// test policy whose conditions key on attributes a [MutableTrustedService]
+/// vends under that source: the evaluator ignores attributes from a source the
+/// policy does not declare. The test assemblies' trusted-service directory
+/// ([crate::assembly::tests::test_ts_dir]) holds its (empty) attribute file.
+pub fn ts_source_spec() -> TrustedServiceSpec<'static> {
+    TrustedServiceSpec {
+        id: TS_SOURCE,
+        api: "file",
+        expiration_seconds: Some(3600),
+        mappings: &[],
+        identity: &[],
+        oidc: None,
+        attr_query: None,
+    }
+}
+
+/// The join-policy service entry of [ts_source_spec].
+fn ts_source_service() -> Service {
+    Service {
+        id: TS_SOURCE.to_string(),
+        endpoints: Vec::new(),
+        kind: ServiceType::Trusted("file".to_string()),
+    }
+}
+
+/// The trusted-service record of [ts_source_spec], vending `key`.
+fn ts_source_record(key: &str) -> TrustedService {
+    TrustedService {
+        service_id: TS_SOURCE.to_string(),
+        expiration_seconds: 3600,
+        returns_attrs: vec![parse_attribute_mapping(&format!("{key} -> {key}")).unwrap()],
+        identity_attrs: Vec::new(),
+        oidc: None,
+        attr_query: None,
+    }
+}
+
 /// Build a policy container in which `service_id` (TCP `port`) is hosted by any
 /// actor whose `host_key` attribute equals `host_value`, and anyone may access it:
 /// one join policy granting the service on that condition, plus one unconditional
-/// ALLOW communication policy for it. The ZPL equivalent is
+/// ALLOW communication policy for it. The policy declares [TS_SOURCE] ([ts_source_spec]), whose
+/// service the hosts provide too. The ZPL equivalent is
 /// `define <service_id> as a service with <host_key>:'<host_value>'.` followed by
 /// `allow devices to access <service_id>.` (zipline#181). `flags` are the join
 /// policy's flags, e.g. [PFlags::node] for a service only nodes may host.
@@ -668,16 +689,19 @@ pub fn make_attr_hosted_service_policy(
                 .unwrap(),
         ],
         flags,
-        provides: Some(vec![Service {
-            id: service_id.to_string(),
-            endpoints: vec![Scope {
-                protocol: 6, // TCP
-                flag: None,
-                port: Some(port),
-                port_range: None,
-            }],
-            kind: ServiceType::Regular,
-        }]),
+        provides: Some(vec![
+            Service {
+                id: service_id.to_string(),
+                endpoints: vec![Scope {
+                    protocol: 6, // TCP
+                    flag: None,
+                    port: Some(port),
+                    port_range: None,
+                }],
+                kind: ServiceType::Regular,
+            },
+            ts_source_service(),
+        ]),
     };
 
     let mut msg = capnp::message::Builder::new_default();
@@ -687,6 +711,8 @@ pub fn make_attr_hosted_service_policy(
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
         jp.write_to(&mut policy_bldr.reborrow().init_join_policies(1).get(0));
+        ts_source_record(host_key)
+            .write_to(&mut policy_bldr.reborrow().init_trusted_services(1).get(0));
         let mut coms = policy_bldr.reborrow().init_com_policies(1);
         let mut com = coms.reborrow().get(0);
         com.set_allow(true);
