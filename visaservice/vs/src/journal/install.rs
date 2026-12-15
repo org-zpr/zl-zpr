@@ -1816,7 +1816,8 @@ pub(crate) mod tests {
     /// A flush again of a rebuilt store that fails is retried until it
     /// succeeds: the flush it carries over already returned, so nothing else
     /// would reload the store before its data expires. Here the attribute file
-    /// is unreadable when the flush lands and is fixed afterwards.
+    /// is unreadable when the flush lands, and is fixed only once the rebuilt
+    /// store's flush has failed: a later attempt must then succeed.
     #[tokio::test]
     async fn test_a_failed_flush_of_a_rebuilt_store_is_retried() {
         use crate::test_helpers::{TrustedServiceSpec, make_trusted_services_policy};
@@ -1854,8 +1855,21 @@ pub(crate) mod tests {
         .await;
         std::fs::write(&attrs, "not json").unwrap();
         assert!(asm.ts_mgr.flush_one("attrfile").await.is_err());
+        let flushes = || asm.ts_mgr.flush_counts()["attrfile"];
+        let failed_once = flushes();
         let committed = asm.journal.submit(&asm, op).await.unwrap();
         assert_eq!(committed.outcome, Outcome::Applied);
+
+        // The rebuilt store's flush is the next one to start, and a second
+        // starts only after it failed: wait for that second one before fixing
+        // the file, so the flush is seen failing on the rebuilt store first.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while flushes() < failed_once + 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the rebuilt store's flush fails and is tried again");
         std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"alice": {}}}"#).unwrap();
 
         let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
