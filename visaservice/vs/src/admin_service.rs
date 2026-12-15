@@ -1910,11 +1910,17 @@ pub(crate) mod tests {
     /// FakeResolver in the test assembly resolves it cleanly) at the minimum
     /// supported compiler version, for use as `install_policy` request input.
     fn make_valid_policy_bundle() -> PolicyBundle {
+        make_policy_bundle_version(1)
+    }
+
+    /// As [make_valid_policy_bundle], with the policy at `version`: bundles
+    /// of two versions carry different policies.
+    fn make_policy_bundle_version(version: u64) -> PolicyBundle {
         let mut msg = capnp::message::Builder::new_default();
         {
             let mut policy = msg.init_root::<zpr::policy::v1::policy::Builder>();
             policy.set_created("2026-01-01T00:00:00Z");
-            policy.set_version(1);
+            policy.set_version(version);
             policy.set_metadata("");
         }
         let mut inner = Vec::new();
@@ -2073,6 +2079,116 @@ pub(crate) mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let curr: PolicyBundle = serde_json::from_slice(&body).unwrap();
         assert_eq!(curr.decode().unwrap(), bundle.decode().unwrap());
+    }
+
+    /// POST /admin/policies with `bundle` through `app`, under the identity
+    /// `name` if given. Returns the status and the body.
+    async fn post_policy(
+        app: &Router,
+        api_key: &str,
+        bundle: &PolicyBundle,
+        name: Option<&str>,
+    ) -> (StatusCode, axum::body::Bytes) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/admin/policies")
+            .header("X-API-Key", api_key)
+            .header("Content-Type", "application/json");
+        if let Some(name) = name {
+            builder = builder.header(OPERATION_ID_HEADER, name);
+        }
+        let body = Body::from(serde_json::to_vec(bundle).unwrap());
+        let response = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        (
+            status,
+            response.into_body().collect().await.unwrap().to_bytes(),
+        )
+    }
+
+    /// POST /admin/policies sent again with the same identity and bundle gets
+    /// the first reply and installs nothing more; the same identity with
+    /// another bundle is refused (422) and installs nothing.
+    #[tokio::test]
+    async fn test_install_policy_retried_with_the_same_identity() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let api_key = setup_test_api_rw_key(&asm);
+        let app = admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(
+            asm.clone(),
+        ))));
+        let bundle = make_valid_policy_bundle();
+        let before = asm.journal.position();
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+
+        let first = post_policy(&app, &api_key, &bundle, Some("p1")).await;
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(
+            post_policy(&app, &api_key, &bundle, Some("p1")).await,
+            first
+        );
+        assert_eq!(asm.journal.position(), before + 1, "installed once");
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), vinst + 1);
+
+        let other = make_policy_bundle_version(2);
+        let reused = post_policy(&app, &api_key, &other, Some("p1")).await;
+        assert_eq!(reused.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            asm.journal.position(),
+            before + 1,
+            "nothing more is installed"
+        );
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), vinst + 1);
+    }
+
+    /// POST /admin/policies answers 409 when another install landed after
+    /// this one was prepared: here the other install holds the applier,
+    /// parked after its plan, while this one is prepared and queued.
+    #[tokio::test]
+    async fn test_install_policy_superseded_is_a_conflict() {
+        use crate::journal::{OpId, Requester};
+        use crate::visareq_worker::race_gate;
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let api_key = setup_test_api_rw_key(&asm);
+        let app = admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(
+            asm.clone(),
+        ))));
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+
+        let id = OpId::mint();
+        let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
+        let landing = tokio::spawn({
+            let asm = asm.clone();
+            let container = make_policy_bundle_version(2).decode().unwrap();
+            async move { crate::journal::install(&asm, container, id, Requester::Service("test")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the other install must reach its plan");
+        race_gate::disarm(&id.gate_addr());
+
+        let request = tokio::spawn({
+            let app = app.clone();
+            let api_key = api_key.clone();
+            async move { post_policy(&app, &api_key, &make_valid_policy_bundle(), None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while asm.journal.page(0, None).queued == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request's install must be queued");
+        resume.notify_one();
+
+        let landed = landing.await.unwrap().unwrap();
+        assert_eq!(landed.outcome, crate::journal::Outcome::Applied);
+        let (status, _) = request.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), vinst + 1);
     }
 
     /// POST /admin/policies rejects a bundle whose container can't be decoded.
