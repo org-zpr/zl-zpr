@@ -353,8 +353,8 @@ impl PreparedPolicy {
     }
 
     /// The stores of the trusted services whose declaration the candidate
-    /// changes against its base: new, or declared differently. Only their
-    /// attributes are refreshed before an install's queue.
+    /// changes against its base: new, or declared differently. An install
+    /// reads no attributes, so what they vouch for is unknown to its plan.
     pub fn changed_stores(&self) -> Vec<Arc<dyn TrustedServiceInterface>> {
         self.candidate
             .state

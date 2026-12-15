@@ -24,8 +24,7 @@ use crate::db::Obligation;
 use crate::error::ServiceError;
 use crate::logging::targets::VREQ;
 use crate::trusted_services::{
-    REVISION_NEVER, TrustedServiceInterface, TrustedServicesMgr, claims_stamp_key,
-    derive_user_authority, lookup_identities,
+    REVISION_NEVER, TrustedServicesMgr, claims_stamp_key, derive_user_authority, lookup_identities,
 };
 
 /// What a refresh pass found. Kept separate from the act of applying it so the caller
@@ -487,14 +486,20 @@ fn withdraw_unless_stamped(actor: &mut Actor, source: &str, revision: u64) -> bo
     let current = stamp.is_some_and(|stamp| {
         stamp.get_source() == source && stamp.get_value() == [revision.to_string()]
     });
-    let holds = stamp.is_some() || actor.attrs_iter().any(|a| a.get_source() == source);
-    if current || !holds {
+    if current || !holds_attributes_from(actor, source) {
         return false;
     }
     debug!(target: VREQ, "withdrawing the claims of source '{source}': not stamped with its revision {revision}");
     prune_from_source(actor, source, |_| true);
     actor.remove_attribute(&stamp_key);
     true
+}
+
+/// Whether `actor` holds anything `source` vouched for: an attribute from it,
+/// or its claims stamp ([claims_stamp_key]).
+pub(crate) fn holds_attributes_from(actor: &Actor, source: &str) -> bool {
+    actor.get_attribute(&claims_stamp_key(source)).is_some()
+        || actor.attrs_iter().any(|a| a.get_source() == source)
 }
 
 /// Removes every attribute on `actor` from `source` that matches `pred`.
@@ -573,117 +578,6 @@ pub(crate) async fn refresh_actors(
         }
     }
     (refreshed, unresolved, failed)
-}
-
-/// What the refresh before a policy install found for one actor
-/// ([refresh_for_install]).
-pub(crate) struct InstallRefresh {
-    /// The actor as read: the install writes the refresh only if this same
-    /// actor is still stored when it is planned.
-    pub read: Actor,
-    pub outcome: InstallRefreshOutcome,
-}
-
-/// Whether what the changed trusted services vouch for an actor is known.
-pub(crate) enum InstallRefreshOutcome {
-    /// Every changed store that can be queried answered: `actor` is the actor
-    /// with their answers in place of what they vouched for before (equal to
-    /// the one read if nothing changed), and `revisions` the source revisions
-    /// to record once it is written, each with the invalidation generation
-    /// observed before the source was asked ([RefreshOutcome::revisions]).
-    Fresh {
-        actor: Actor,
-        revisions: Vec<(String, u64, u64)>,
-    },
-    /// A changed store could not be asked, or a changed source whose
-    /// attributes arrive with a credential (OIDC) vouched for something: its
-    /// rebuilt store has a new revision, so those claims are no longer
-    /// current. What the changed services vouch for the actor is unknown, and
-    /// unknown means no.
-    Unknown,
-}
-
-/// How many actors the refresh before a policy install asks the stores about
-/// at once ([refresh_for_install]).
-pub(crate) const REFRESH_CONCURRENCY: usize = 16;
-
-/// The refresh before a policy install's queue (refresh-before,
-/// `journal::install`): for each actor at `addrs` that memory holds, ask every
-/// store in `stores` (the trusted services whose declaration the install
-/// changes, from its candidate) what it vouches for, and replace what that
-/// source vouched for before with the answer. Network-bound and outside every
-/// lock: it writes nothing, and the install's plan writes each result only
-/// over the actor it was refreshed from. `lookup_keys` are the candidate
-/// policy's lookup-identity keys. Up to [REFRESH_CONCURRENCY] actors are
-/// refreshed at once, each asking the stores in turn, so a large network does
-/// not send every lookup to a store together: one that throttles or times out
-/// under a burst would leave valid attributes unknown.
-pub(crate) async fn refresh_for_install(
-    asm: &Assembly,
-    stores: &[std::sync::Arc<dyn TrustedServiceInterface>],
-    lookup_keys: &[&str],
-    addrs: impl IntoIterator<Item = IpAddr>,
-) -> HashMap<IpAddr, InstallRefresh> {
-    let reader = asm.actor_mgr.actor_reader();
-    let refreshes = addrs.into_iter().filter_map(|addr| {
-        let read = reader.get_actor_by_zpr_addr(&addr).ok()?;
-        Some(async move {
-            let outcome = refresh_one_for_install(&asm.ts_mgr, stores, lookup_keys, &read).await;
-            (addr, InstallRefresh { read, outcome })
-        })
-    });
-    use futures::StreamExt;
-    futures::stream::iter(refreshes)
-        .buffer_unordered(REFRESH_CONCURRENCY)
-        .collect()
-        .await
-}
-
-/// One actor's refresh for [refresh_for_install]: ask each of `stores` in
-/// turn, from a copy of `read`, stopping at the first that leaves the answer
-/// unknown.
-async fn refresh_one_for_install(
-    ts_mgr: &TrustedServicesMgr,
-    stores: &[std::sync::Arc<dyn TrustedServiceInterface>],
-    lookup_keys: &[&str],
-    read: &Actor,
-) -> InstallRefreshOutcome {
-    let Some(addr) = read.get_zpr_addr().copied() else {
-        return InstallRefreshOutcome::Unknown;
-    };
-    let mut actor = read.clone();
-    let identities = lookup_identities(lookup_keys, actor.attrs_iter());
-    // As in [refresh_expired_attributes]: the authority at the start gates
-    // derivation for every source, whatever order they are asked in.
-    let starting_authority: Option<String> = actor
-        .get_attribute(key::USER_AUTHORITY)
-        .and_then(|a| a.get_value().first().cloned());
-    let mut revisions = Vec::new();
-    for store in stores {
-        let source = store.get_source_id();
-        let Some(lookup) = store.lookup() else {
-            let stamp = actor.get_attribute(&claims_stamp_key(source));
-            if stamp.is_some() || actor.attrs_iter().any(|a| a.get_source() == source) {
-                debug!(target: VREQ, "install refresh: the claims of {addr} from rebuilt source '{source}' are no longer current");
-                return InstallRefreshOutcome::Unknown;
-            }
-            continue;
-        };
-        let generation = ts_mgr.invalidation_generation(&addr, source);
-        match lookup.get_attributes_for_actor(&identities).await {
-            Ok(ts_attrs) => {
-                let (_, returned) =
-                    add_vended(&mut actor, source, ts_attrs, starting_authority.as_deref());
-                prune_from_source(&mut actor, source, |a| !returned.contains(a.get_key()));
-                revisions.push((source.to_string(), store.current_revision(), generation));
-            }
-            Err(e) => {
-                warn!(target: VREQ, "install refresh: source '{source}' could not be asked about {addr}: {e}");
-                return InstallRefreshOutcome::Unknown;
-            }
-        }
-    }
-    InstallRefreshOutcome::Fresh { actor, revisions }
 }
 
 /// How many times [refresh_actors] refreshes an actor that keeps changing while it

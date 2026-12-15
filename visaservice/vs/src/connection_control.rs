@@ -11319,7 +11319,7 @@ pub(crate) mod tests {
             attrs: std::sync::Mutex::new(Vec::new()),
             fail: std::sync::atomic::AtomicBool::new(true),
             revision: std::sync::atomic::AtomicU64::new(1),
-            ..Default::default()
+            lookups: std::sync::atomic::AtomicUsize::new(0),
         };
         asm.policy_mgr.add_trusted_service_for_tests(Arc::new(down));
 
