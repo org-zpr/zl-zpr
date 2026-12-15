@@ -1787,8 +1787,8 @@ impl ConnectionControl {
     /// actor (zl-zipline#232). The nonce must have been issued by
     /// [LoginNonceStore::mint] to exactly this actor in its current VS-API
     /// session (`zpr.session`) and be unexpired. A nonce that fails this is
-    /// spent at once; one that passes is reserved for the caller to spend
-    /// ([Reservation]). Every failure is the generic `AuthError` -- a probing
+    /// spent at once, and one another login holds is refused and left to it;
+    /// one that passes is reserved for the caller to spend ([Reservation]). Every failure is the generic `AuthError` -- a probing
     /// caller learns only "rejected"; the reason goes to the log.
     fn consume_login_nonce(
         &self,
