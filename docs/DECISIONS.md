@@ -108,6 +108,24 @@ the whole feature. Either the implementing or the coordinating agent may open
 it. The planner's note, not the failed session, is what the next agent starts
 from, because that session's context still holds the approach that failed.
 
+**A plan states invariants and checked premises, not only mechanisms**
+(org-zpr/zl-zpr#64). That PR took three hosted review rounds and several local
+passes. Most findings were one bug class: the visa service decided what a
+node meant from something less exact than what the node sent. Examples are a
+failure deduplicated by snapshot rather than by attempt, an ack counted by
+peer address rather than by the link as sent, and a coalesced report that lost
+a `down`. The plan gave a mechanism (versions, attempts, sequence numbers) but
+not the rule behind it, so each review round found one more instance. About a
+third of the findings came from plan decisions or review rulings, not from the
+first code:
+- a ruling assumed that a retry could reach the server while its first try
+  still ran, but capnp-rpc cancels the first try on the client's timeout;
+- that ruling's replacement let reserved nonces escape a quota;
+- a narrowed mark scope missed one writer.
+So a plan names the invariant for each piece of state it changes, checks its
+premises against the runtime, lists every caller a narrowing affects, and
+plans a test for each bug class instead of leaving the class to review.
+
 ### Review, merge and done
 
 **The agent never merges; the operator merges and closes the issue.** Closing
