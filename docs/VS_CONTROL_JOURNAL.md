@@ -1214,7 +1214,9 @@ to the control path keeps them passing:
   carries. A links scope covers a visa whose recorded path has the pair
   adjacent, in either order. An operation that removes a node (a
   disconnect, a denylist add's teardown, a bootstrap request's end of the
-  previous join) declares the node's router links as well as its actors.
+  previous join) declares the node's router links as well as its actors,
+  and so does a fresh (`reset`) join, which drops the node's copy of every
+  visa routed through it. A reconnect declares only actors.
   The install keeps the `All` scope. The journal summary of an operation
   scoped to links names them by address pair (`a <-> b`).
 
