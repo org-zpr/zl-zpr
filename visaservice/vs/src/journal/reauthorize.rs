@@ -1273,24 +1273,17 @@ mod tests {
         .await;
     }
 
-    /// A login whose caller gives up while the store refuses writes, and
-    /// which the node retries with the same `opId`, lands once: the retry
-    /// joins it rather than checking its spent nonce again, and is answered
-    /// with its outcome once the store is back.
+    /// A login whose call is cancelled after it was handed to the journal
+    /// (its nonce spent, its operation parked after the plan), and which the
+    /// node retries with the same `opId` and blobs, lands once: the retry
+    /// joins the pending operation rather than checking its spent nonce
+    /// again, and is answered with its outcome.
     #[tokio::test]
     async fn test_a_login_retried_with_the_same_op_id_lands_once() {
-        use crate::test_harness::{Harness, Net, local, new_op_id, oidc_claims, oidc_login_blob};
+        use crate::test_harness::{local, new_op_id, oidc_claims, oidc_login_blob};
         local(async {
-            let net = Net::new()
-                .node("relay", "fd5a:5052:b5:1::1")
-                .node("zode", "fd5a:5052:b5:1::7")
-                .link("relay", "zode")
-                .transit("relay")
-                .oidc("google", &["hd -> user.domain"], &["sub"]);
-            let h = Harness::start(&net).await;
-            let nodes = std::rc::Rc::new(h.join_all(&net, &["relay", "zode"]).await);
+            let (h, net, nodes, nonce) = oidc_zode(3).await;
             let zode = nodes[1].addr;
-            let nonce = nodes[1].login_nonce().await.unwrap().nonce;
             let blobs = || {
                 vec![
                     net.n("zode").ss_blob(),
@@ -1299,29 +1292,39 @@ mod tests {
             };
             let op_id = new_op_id();
             let position = h.asm.journal.position();
-
-            h.db.set_key_fault("journal:", FaultMode::Reject);
-            let send = |blobs: Vec<zpr::vsapi_types::AuthBlob>| {
-                let nodes = nodes.clone();
+            let send = || {
+                let (nodes, blobs) = (nodes.clone(), blobs());
                 tokio::task::spawn_local(async move { nodes[1].reauthorize_as(op_id, blobs).await })
             };
-            let first = send(blobs());
+
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::AfterPlan);
+            let first = send();
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the login must reach the journal's plan");
+            race_gate::disarm(&zode);
+            first.abort(); // the node times out: its call is cancelled
+            let _ = first.await;
+
+            let retry = send();
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert!(!first.is_finished(), "the login waits for the store");
-            first.abort(); // the node gives up: no answer
-            let retry = send(blobs());
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            h.db.set_key_fault("journal:", FaultMode::None);
+            assert!(!retry.is_finished(), "the retry waits for the parked login");
+            resume.notify_one();
 
             let answer = tokio::time::timeout(Duration::from_secs(10), retry)
                 .await
-                .expect("the retry is answered once the store is back")
+                .expect("the retry is answered once the login applies")
                 .unwrap()
                 .expect("the retry gets the login's outcome");
             assert_eq!(answer.zpr_addr, zode);
             assert_eq!(h.asm.journal.position(), position + 1, "one commit");
             assert_eq!(h.attr(zode, "user.domain").await, vec!["example.com"]);
 
+            let spent = nodes[1].reauthorize_as(new_op_id(), blobs()).await;
+            assert!(
+                spent.is_err(),
+                "the nonce was spent at the handover: {spent:?}"
+            );
             let again = nodes[1].reauthorize_as(op_id, Vec::new()).await.unwrap();
             assert_eq!(again.auth_expires, answer.auth_expires, "a later retry too");
             assert_eq!(h.asm.journal.position(), position + 1);
