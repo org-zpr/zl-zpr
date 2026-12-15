@@ -424,12 +424,8 @@ fn plan(
 
     // The unknown actors, among the ends of the live visas and the connected
     // nodes: those holding anything from a trusted service the candidate
-    // changes, and those whose record does not decode.
-    let changed: Vec<String> = prepared
-        .changed_stores()
-        .iter()
-        .map(|store| store.get_source_id().to_string())
-        .collect();
+    // changes or no longer declares, and those whose record does not decode.
+    let changed = prepared.changed_sources();
     let mut unknown: HashSet<IpAddr> = HashSet::new();
     let live = visa_writes.live_visas();
     let ends = live
@@ -1583,6 +1579,58 @@ pub(crate) mod tests {
         );
         assert_eq!(held, expected, "its services are recalculated");
         assert!(!stored_services(&asm, &node).await.contains("svc-gone"));
+    }
+
+    /// A policy like [attr_policy] that no longer declares `attrfile`: another
+    /// file store, `otherfile`, vends `user.color` instead, and `svc:web` is
+    /// still open to clients whose `user.color` is red. Writes `otherfile`'s
+    /// (empty) attribute file into `dir`.
+    fn policy_without_attrfile(dir: &Path) -> Vec<u8> {
+        std::fs::write(dir.join("otherfile.json"), "{}").unwrap();
+        make_trusted_services_policy_allowing(
+            &[TrustedServiceSpec {
+                id: "otherfile",
+                ..attrfile_spec(3600)
+            }],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+        )
+    }
+
+    /// Attributes from a trusted service the policy no longer declares vouch
+    /// for nothing: an install that drops `attrfile` changes it, so it
+    /// revokes, unjudged, the visa of an actor holding an attribute from it.
+    /// The candidate would allow that visa if judged: another declared service
+    /// vends an attribute of the same name, and the rule matches it.
+    #[tokio::test]
+    async fn test_an_install_dropping_a_trusted_service_revokes_its_actors_visas_unjudged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        install_policy(&asm, policy_without_attrfile(dir.path())).await;
+        assert!(revoked(&asm, node, visa).await, "the visa is revoked");
+    }
+
+    /// The same install keeps the core visas of a node holding an attribute
+    /// from the dropped service, and lets its peering decide its bootstrap
+    /// visa (none authorizes it here); its other visas are revoked.
+    #[tokio::test]
+    async fn test_an_install_dropping_a_trusted_service_keeps_a_nodes_core_visas() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        give_attrfile_attr(&asm, node).await;
+        let [vsapi, vss, bootstrap, other] = node_visas(&asm, node).await;
+        install_policy(&asm, policy_without_attrfile(dir.path())).await;
+
+        let revoked = revoked_on(&asm, &node).await;
+        assert!(revoked.contains(&other), "the other visa is revoked");
+        assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
+        assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(
+            revoked.contains(&bootstrap),
+            "no peering keeps the bootstrap visa"
+        );
     }
 
     /// An install that changes no trusted service revokes nothing on

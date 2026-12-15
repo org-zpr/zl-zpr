@@ -105,6 +105,9 @@ struct CandidateState {
     /// The ids of the trusted services whose stores were built afresh: a
     /// declaration that is new or changed against the state it was built on.
     rebuilt: Vec<String>,
+    /// The ids of the trusted services the state it was built on declares and
+    /// it does not: what they vouched for, no declared service vouches for now.
+    removed: Vec<String>,
     /// Service ids of reused OIDC stores whose running refresher must move
     /// over from the previous state at commit.
     carried_over: Vec<String>,
@@ -366,6 +369,19 @@ impl PreparedPolicy {
                     .iter()
                     .any(|id| id == store.get_source_id())
             })
+            .cloned()
+            .collect()
+    }
+
+    /// The ids of the trusted services whose declaration the candidate changes
+    /// against its base: rebuilt ([Self::changed_stores]) or no longer
+    /// declared. An install reads no attributes, so what they vouch for is
+    /// unknown to its plan; a removed service vouches for nothing at all.
+    pub fn changed_sources(&self) -> Vec<String> {
+        self.candidate
+            .rebuilt
+            .iter()
+            .chain(&self.candidate.removed)
             .cloned()
             .collect()
     }
@@ -862,6 +878,16 @@ impl PolicyMgr {
                 }
             }
         }
+        let removed = previous
+            .map(|prev| {
+                prev.ts_definitions
+                    .iter()
+                    .map(|prev_def| prev_def.id())
+                    .filter(|id| !ts_definitions.iter().any(|def| def.id() == *id))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(CandidateState {
             state: Arc::new(PolicyState {
                 policy,
@@ -873,6 +899,7 @@ impl PolicyMgr {
                 oidc_refreshers: std::sync::Mutex::new(HashMap::new()),
             }),
             rebuilt,
+            removed,
             carried_over,
             to_spawn,
         })
