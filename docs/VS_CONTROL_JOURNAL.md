@@ -994,10 +994,9 @@ to the control path keeps them passing:
 - **A policy install is one operation (J3b).** Before the queue, the
   handler decodes and hashes the bundle, compiles and validates the policy
   and builds its candidate state against the policy current then
-  (`PolicyMgr::prepare_install`), and refreshes the attributes the changed
-  trusted services vouch for (the next entry). One commit then writes the
-  policy record and its re-authentication deadline, the refreshed actors,
-  each node's services under the candidate, the hostname claims the
+  (`PolicyMgr::prepare_install`); it reads no attributes (the next entry).
+  One commit then writes the policy record and its re-authentication
+  deadline, each node's services under the candidate, the hostname claims the
   candidate's service names evict, the teardown of every node the candidate
   no longer approves (composed from the disconnect's), the router edges, and
   a revoke record for every live visa the candidate no longer allows. The
@@ -1021,40 +1020,45 @@ to the control path keeps them passing:
   deadline and it never fires early. It is stamped for each commit attempt,
   so the window starts when the install lands, however long the store held
   the commit back.
-- **A changed trusted service is refreshed before the queue (J3b, gate
-  answer `refresh-before`).** For an install that changes a trusted
-  service's declaration, the handler refreshes only the attributes from the
-  changed services, for actors with live visas and for connected nodes,
-  against the candidate's stores, as the reconciler's policy pass used to.
-  The results are inputs to the operation. The plan writes a refreshed
-  actor only if the stored actor is still the one the refresh read and no
-  change notice for the refreshed sources came after the lookup: any
-  write of the actor since then (a login, a renewal, a rejoin) counts as
-  moved, which is stricter than comparing session epochs, because a write
-  inside one session can change the identities the refresh looked up. A
-  refresh that failed, or whose actor moved, leaves those attributes
-  unknown, and so does no refresh at all for a stored actor with a live
-  visa or a connected node (its first visa, or its node's connect, landed
-  while the refresh ran). So, for any install, does a stored actor whose
-  record does not decode: it is never taken for an absent one. Unknown
-  means no: the actor's visas are revoked unjudged, except its core visas
-  and its bootstrap visas, which its peering decides. A
-  denylist add likewise tears down an actor listed under its CN whose
-  record does not decode.
-  A connected node whose refresh failed is judged on its held attributes
-  (interim, until J5's housekeeper refreshes nodes). A flush always reaches
-  the store that is published after it returns: a cache flush, or an empty
-  change notice, of a queryable trusted service the install rebuilds that
-  lands after the install began preparing reaches only the store published
-  then, so the apply flushes the rebuilt store again once it is published,
-  under the revocation obligation, and queues the reconcile, retrying until
-  the flush succeeds or a later install has replaced that store. A rebuilt OIDC store is not flushed again: it starts at
-  a fresh revision, which invalidates the old claims as a flush would. The flush counts itself
-  before it picks its store and the apply reads the counts after it
-  publishes, so every flush is either seen by the apply or reaches the new
-  store itself. The refresh asks the
-  stores about at most 16 actors at once, so a large network does not send
-  them every lookup together.
+- **A policy install reads no attributes (J3b).** An install that changes
+  a trusted service's declaration (new, or declared differently, so its
+  store is rebuilt) does not refresh what that service vouches for: to its
+  plan, those attributes are unknown, and unknown means no. Every stored
+  actor behind a live visa, and every connected node, that holds an
+  attribute from such a service, or its claims stamp, has its visas revoked
+  unjudged in the install's commit, except those that follow its join: its
+  core visas are kept and its bootstrap visas are decided by their peering,
+  the rule of a logout written without re-enrichment, through the same
+  decision function. No actor's attributes are written. The rebuilt store
+  starts at a new revision, so the actor's next visa request refreshes it
+  against the new store and is decided on what that store says (from J5,
+  the housekeeper refreshes it). A connected node is judged, and its
+  services recalculated, on the attributes it holds (interim, until J5
+  decides how nodes are refreshed). For any install, a stored actor whose
+  record does not decode is unknown too: it is never taken for an absent
+  one. A denylist add likewise tears down an actor listed under its CN
+  whose record does not decode. An install that changes no trusted service
+  revokes nothing on attribute grounds. The cost: every flow that relies on
+  a changed trusted service drops at such an install until its node asks
+  again, which is one re-request and one refresh. Rejected: refreshing those
+  attributes before the queue and having the plan write the results, the
+  earlier choice. The plan then has to validate an I/O result, read outside
+  the applier, against several in-memory clocks, and every review of that
+  check found another interleaving it missed: it did not converge. J5 makes
+  refresh results applier operations instead.
+- **A flush always reaches the store that is published after it returns
+  (J3b).** A rebuilt store loads its data while the install prepares, and
+  the visa requests after the install refresh against it. A cache flush, or
+  an empty change notice, of a queryable trusted service the install
+  rebuilds that lands after the install began preparing reaches only the
+  store published then, so the apply flushes the rebuilt store again once
+  it is published, under the revocation obligation, and queues the
+  reconcile, retrying until the flush succeeds or a later install has
+  replaced that store. A rebuilt OIDC store is not flushed again: it starts
+  at a fresh revision, which invalidates the old claims as a flush would.
+  The flush counts itself before it picks its store and the apply reads the
+  counts after it publishes, so every flush is either seen by the apply or
+  reaches the new store itself.
 - **An install judges routes as they stand (J3b).** The plan judges each
   live visa with the per-visa verdict against the router as it is before
   the install, and revokes as well every visa whose path crosses a link the
@@ -1159,8 +1163,9 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   `Idempotency-Key`.
 - Policy installs are on the applier (J3b): one operation, one commit, no
   reconciler pass (Design decisions, "A policy install is one operation").
-  A connected node whose refresh at install failed is judged on its held
-  attributes until J5.
+  An install reads no attributes: a connected node holding attributes from
+  a trusted service the install changes is judged, and its services
+  recalculated, on the attributes it holds until J5.
 - `SelfRenewals` stays until attribute refresh moves (J5).
 - Left to J3 to J5 (the plan's J2 checkpoint note): every operation that
   writes an actor with unknown trusted-service attributes revokes its visas

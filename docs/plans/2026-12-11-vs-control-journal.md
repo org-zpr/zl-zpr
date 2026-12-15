@@ -168,15 +168,16 @@ For the J4 and J5 plans to take in before they start:
   close together can still reach a node out of order. That window, and
   ordering a node's sends by generation in its VSS worker, are carried over
   from the shipped design: J4's deliverer owns them.
-- **Nodes are refreshed only at install, and only on changed services.**
-  A connected node whose refresh at install fails is judged on its held
-  attributes (gate answer). J5's housekeeper refreshes nodes; it should then
-  treat a failed refresh as unknown, as the install does for other actors.
-- **A refreshed actor is written only over the actor it read.** The install
-  compares the whole stored actor, not its session epoch: any write since
-  the refresh makes its attributes unknown for that install. J5's refresh
-  operation can reuse `actor_attributes::refresh_for_install` and the same
-  rule.
+- **An install reads no attributes.** Refreshing a changed trusted
+  service's attributes before the queue, with the plan validating each
+  result against the in-memory freshness state, did not converge: every
+  review found another interleaving. An install now treats those
+  attributes as unknown and revokes the affected visas unjudged; the visa
+  path refreshes them on the next request. J5's refresh results must be
+  applier operations that each carry the one freshness token they were
+  read under, accepted only on an exact match. A connected node holding
+  such attributes is judged on what it holds (interim); J5's housekeeper
+  refreshes nodes and decides the lasting rule.
 - **The install judges routes on the router as it stands.** A live visa is
   revoked if its path crosses a link going down or a node losing transit;
   a whole path whose cost changed keeps its visa, but the next install's
@@ -229,8 +230,8 @@ What each step left, so far:
 - **J3b:** a policy install takes the same locks as the disconnect, and no
   other: `PolicyMgr::update_lock` is gone, with the policy obligation, the
   reconciler's policy pass and its catch-up with the store. The install
-  handler compiles, prepares and refreshes before it queues, holding none
-  of them. Still outside the applier: attribute refresh and administrative
+  handler compiles and prepares before it queues, holding none of them,
+  and reads no attributes. Still outside the applier: attribute refresh and administrative
   trusted-service changes (J5), and the expiry and re-authentication
   sweeps (`auth_sweep`, J5's housekeeper); its denylist sweep is gone.
 
@@ -282,7 +283,7 @@ that must make it pass in its row; J0 found none.
 | 10. A departed Zode is removed after a grace (#284) | Kept | `e10_a_departed_zode_is_removed_after_the_grace`, `e10_a_link_back_up_within_the_grace_keeps_the_zode`, `e10_a_graceful_stop_deregisters_at_once` | |
 | 11. A lost attribute re-checks the live visas (#265) | Kept; change notices changed (J5) | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | |
 | 12. A policy install recalculates a node's services (#273) | Kept | `e12_an_install_recalculates_a_nodes_services` | J3b: the install's commit writes each node's services under the candidate (`journal/install.rs` tests); `e12` runs unchanged. |
-| 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). J2a: a join's obligation is written in the join's own commit, so it exists if and only if the join landed (`vsapi_worker` tests `test_a_join_its_plan_refuses_records_no_obligation`, `test_a_join_the_fence_stops_records_no_obligation`). J2b: a login, renewal or logout records no obligation and revokes in its own commit (`journal/reauthorize.rs` tests); `e13_a_logout_revokes_after_it_returns` runs unchanged. J3b: a policy install records no obligation: its commit holds the revocations and the deadline, and a refresh before the queue that failed revokes unjudged (`journal/install.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, a superseded install, the mark, the refresh outcomes). A join that drops attributes revokes in its own commit and records no obligation (`vsapi_worker` tests `test_session_replacement_revokes_user_visas_on_{reconnect,reset}`, `test_a_join_that_drops_the_login_keeps_the_core_visas`); the two J2a obligation tests went with it. Only administrative trusted-service changes still record one, until J5; `e13_a_store_flush_that_drops_an_attribute_revokes` covers them. |
+| 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). J2a: a join's obligation is written in the join's own commit, so it exists if and only if the join landed (`vsapi_worker` tests `test_a_join_its_plan_refuses_records_no_obligation`, `test_a_join_the_fence_stops_records_no_obligation`). J2b: a login, renewal or logout records no obligation and revokes in its own commit (`journal/reauthorize.rs` tests); `e13_a_logout_revokes_after_it_returns` runs unchanged. J3b: a policy install records no obligation: its commit holds the revocations and the deadline, and the visas of an actor holding attributes from a trusted service it changes are revoked unjudged (`journal/install.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, a superseded install, the mark, unknown attributes and the re-grant). A join that drops attributes revokes in its own commit and records no obligation (`vsapi_worker` tests `test_session_replacement_revokes_user_visas_on_{reconnect,reset}`, `test_a_join_that_drops_the_login_keeps_the_core_visas`); the two J2a obligation tests went with it. Only administrative trusted-service changes still record one, until J5; `e13_a_store_flush_that_drops_an_attribute_revokes` covers them. |
 | 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas`; J1: `event_mgr` tests `test_disconnect_with_a_failing_store_waits_then_commits_whole`, `test_policy_pass_disconnect_revokes_in_its_commit` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. J1 puts the disconnect's revocation in its commit: no obligation is recorded, and a store failure makes the disconnect wait and then commit whole. J2a: a fresh connect's teardown and a bootstrap's revoke in their own commits too. J3a: `/admin/authrevoke` is an operation; the add tears down every actor its CN admitted in its own commit, composed from the disconnect's teardown (`journal/denylist.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, one landing for a retried identity, the mark over what it removes; the race tests on the join, connect and renewal paths in `journal/join.rs`, `connect.rs`, `reauthorize.rs`). J3b: a policy install tears down every node it no longer approves in its own commit, composed from the disconnect's teardown (`journal/install.rs` tests); the policy pass's separate disconnects are gone. Both `e14` tests run unchanged. |
 | 15. A grant is atomic against revocation (#248) | Kept; J4 to confirm the resend | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4's deliverer orders installs and revocations on one task; if that makes the resend unnecessary, J4 changes this row and the test. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
 | 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. The refresh moves off the visa path to the housekeeper; J5 writes its test. |
