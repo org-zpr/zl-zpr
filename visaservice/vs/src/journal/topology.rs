@@ -180,7 +180,7 @@ pub(super) async fn run_repropose(
             .node_topologies
             .repropose(&owner, &peer, committed.position)
     {
-        info!(target: JOURNAL, "proposing link {owner} -> {peer} again after its down report (position {})", committed.position);
+        info!(target: JOURNAL, "proposing link {owner} -> {peer} again after a down report (position {})", committed.position);
         if let Some(handle) = asm.vss_mgr.get_handle(&owner) {
             handle.nudge_topology();
         }
