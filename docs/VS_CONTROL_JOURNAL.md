@@ -1006,11 +1006,13 @@ to the control path keeps them passing:
   nodes the new links cut off follow it, waiting on no node. Nothing
   reconciles an install afterwards: the policy obligation, the reconciler's
   policy pass, catching up with the store, the separate node disconnects and
-  `PolicyMgr::update_lock` are gone. An install always raises the mark over
-  every visa. The policy generation (`vinst`) stays a counter: the
-  candidate's is the base's plus one, and an install whose base is no longer
-  current is superseded (`409 Conflict` on the admin API); the caller
-  installs again, under a new identity. The outcome record answers with the
+  `PolicyMgr::update_lock` are gone. An install raises the mark over every
+  visa. The policy generation (`vinst`) stays a counter: the candidate's is
+  the base's plus one, and an install whose base is no longer current is
+  superseded (`409 Conflict` on the admin API); the caller installs again,
+  under a new identity. Such an install answers before it raises the mark
+  or reads node state, so it refuses no visa request; the plan checks the
+  base again under the same locks. The outcome record answers with the
   policy's hash, so a retried request with the same identity and another
   bundle is refused (`422`) rather than answered with the first install's
   outcome; a retry made while the first attempt is pending waits until it
@@ -1033,8 +1035,12 @@ to the control path keeps them passing:
   refresh that failed, or whose actor moved, leaves those attributes
   unknown, and so does no refresh at all for a stored actor with a live
   visa or a connected node (its first visa, or its node's connect, landed
-  while the refresh ran). Unknown means no: the actor's visas are revoked unjudged,
-  except its core visas and its bootstrap visas, which its peering decides.
+  while the refresh ran). So, for any install, does a stored actor whose
+  record does not decode: it is never taken for an absent one. Unknown
+  means no: the actor's visas are revoked unjudged, except its core visas
+  and its bootstrap visas, which its peering decides. A
+  denylist add likewise tears down an actor listed under its CN whose
+  record does not decode.
   A connected node whose refresh failed is judged on its held attributes
   (interim, until J5's housekeeper refreshes nodes). A flush always reaches
   the store that is published after it returns: a cache flush, or an empty
