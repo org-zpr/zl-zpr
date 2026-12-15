@@ -69,9 +69,15 @@ struct Registered {
     links: Vec<Link>,
     /// The newest version the node acked under this registration (0: none),
     /// and the peers of the links at that version that every desired topology
-    /// since still holds ([NodeTopologies::refresh] drops the others).
+    /// since that version holds ([NodeTopologies::refresh] drops a peer when
+    /// it removes the link, and [NodeTopologies::record_ack] leaves out one
+    /// whose link a later version removed).
     acked: u64,
     acked_peers: HashSet<IpAddr>,
+    /// Peer to the desired version that last took the link to it out of
+    /// this node's topology: an ack of an older version, though it lists
+    /// the peer, does not count for the link.
+    removed: HashMap<IpAddr, u64>,
 }
 
 /// Why a topology ack changes nothing, for the operation's outcome.
@@ -156,8 +162,9 @@ impl NodeTopologies {
     }
 
     /// Record an ack that [Self::check_ack] passed: the node holds the links
-    /// to `peers` at `version`. Returns true if it is the first ack under the
-    /// registration.
+    /// to `peers` at `version`. A peer whose link a later version removed is
+    /// not recorded: the node may hold that removal. Returns true if it is
+    /// the first ack under the registration.
     pub fn record_ack(
         &self,
         node: &IpAddr,
@@ -175,7 +182,12 @@ impl NodeTopologies {
         };
         let first = state.acked == 0;
         state.acked = version;
-        state.acked_peers = peers.iter().copied().collect();
+        let removed = &state.removed;
+        state.acked_peers = peers
+            .iter()
+            .copied()
+            .filter(|peer| removed.get(peer).is_none_or(|at| version >= *at))
+            .collect();
         first
     }
 
@@ -264,9 +276,13 @@ impl NodeTopologies {
             // acked a link to and no longer has one with must ack the link
             // again, once restored, before its owner may dial it (the
             // node's ack of the removal may have been lost).
-            state
-                .acked_peers
-                .retain(|peer| links.iter().any(|link| link.zpr_addr == *peer));
+            let holds = |peer: &IpAddr| links.iter().any(|link| link.zpr_addr == *peer);
+            for gone in state.links.iter().map(|link| link.zpr_addr) {
+                if !holds(&gone) {
+                    state.removed.insert(gone, version);
+                }
+            }
+            state.acked_peers.retain(|peer| holds(peer));
             state.links = links;
             state.desired = version;
             changed.push(node);
@@ -337,6 +353,7 @@ fn register_locked(
             links,
             acked: 0,
             acked_peers: HashSet::new(),
+            removed: HashMap::new(),
         },
     );
 }

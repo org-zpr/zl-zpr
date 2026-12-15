@@ -1142,9 +1142,10 @@ to the control path keeps them passing:
   registration, or the link is up (rule 13b keeps the owner off it until
   then). The answerer's ack bumps the owner through the refresh above. An
   ack counts only while the link stays in the answerer's desired topology:
-  a refresh that takes the link out drops the ack, so a link put back
-  waits for a new one (the answerer's ack of the removal may have been
-  lost). This
+  a refresh that takes the link out drops the ack, and a late ack of a
+  version from before the removal does not count for it, so a link put
+  back waits for an ack of a version that holds it again (the answerer
+  may hold the removal, its ack lost). This
   closes org-zpr/zl-zipline#323's "re-proposal before the corrected
   topology".
 - **A link attempt is named by the owner's topology version (J4a, gate

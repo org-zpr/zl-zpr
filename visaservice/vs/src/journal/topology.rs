@@ -478,6 +478,41 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// An ack of a version from before a link was removed does not count for
+    /// the link: once the link is put back, its owner is not given the
+    /// `peer` until the answering end acks a version from after the removal
+    /// (it may hold the removal, its ack lost).
+    #[tokio::test]
+    async fn test_a_late_ack_from_before_a_removal_does_not_release_the_owner() {
+        local(async {
+            let (h, _net, nodes) = settled(25).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            let topologies = &h.asm.node_topologies;
+            // A registration of b that b's own worker does not serve: the
+            // test acks for it.
+            let ack = fresh_ack(&h.asm, b);
+            assert!(ack.peers.contains(&a), "the link is in b's topology");
+
+            nodes[1]
+                .report_links(&[("relay", LinkState::Up), ("b", LinkState::Failed)])
+                .await
+                .unwrap();
+            assert!(!names(&h.asm, b, a), "the failed pair leaves b's topology");
+            assert!(topologies.record_ack(&b, ack.registration, ack.version, &ack.peers));
+
+            {
+                let topo = h.asm.topo_mgr.ops().await;
+                h.asm.topo_mgr.clear_failed_pairs_for(&topo, &a);
+            }
+            topologies.refresh(&h.asm, h.asm.journal.position());
+            assert!(names(&h.asm, b, a), "the link is back in b's topology");
+            let (_, links) = topologies.desired(&a).unwrap();
+            let link = links.iter().find(|link| link.zpr_addr == b).unwrap();
+            assert!(link.peer.is_none(), "held back until b acks the link again");
+        })
+        .await;
+    }
+
     /// A ping that finds a node unregistered registers it, unless the
     /// applier registered it meanwhile: that registration survives, and the
     /// worker it started is still served. (The ping looks and registers
