@@ -337,6 +337,13 @@ impl ActorReader {
         }
     }
 
+    /// The role set the actor at `zpra` is stored in, if any. Read from the
+    /// record's place, not its attributes, so it is known for a record that
+    /// does not decode too.
+    pub fn role_of(&self, zpra: &IpAddr) -> Option<Role> {
+        self.image().actors.get(zpra).and_then(|entry| entry.role)
+    }
+
     /// List all connected actors, optionally filtered by role, keyed on the ZPR
     /// address. Each entry carries the actor's CN when it has one -- the CN is a
     /// display label that may be absent (e.g. an OIDC-only connect), never a key.

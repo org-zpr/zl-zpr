@@ -295,10 +295,18 @@ async fn read_add(asm: &Arc<Assembly>, cn: &str) -> Result<AddReads, StoreError>
         if listed_cn.as_deref() != Some(cn) {
             continue;
         }
-        let Ok(actor) = reader.get_actor_by_zpr_addr(&addr) else {
-            continue;
+        // A record that does not decode cannot show that the CN did not
+        // admit it: unknown means no, so it is torn down too. One gone since
+        // the listing was read is not.
+        let admitted = match reader.get_actor_by_zpr_addr(&addr) {
+            Ok(actor) => BootstrapDenylist::admitted_by(&actor, vs_addr) == Some(cn),
+            Err(StoreError::NotFound(_)) => false,
+            Err(e) => {
+                warn!(target: JOURNAL, "the actor at {addr}, listed under {cn}, cannot be read; the denylist add tears it down: {e}");
+                true
+            }
         };
-        if BootstrapDenylist::admitted_by(&actor, vs_addr) == Some(cn) {
+        if admitted {
             targets.push((addr, docked_adapters(asm, &addr).await?));
         }
     }
@@ -512,6 +520,30 @@ mod tests {
         race_gate::disarm(&node);
         let (restarted, _rx) = new_assembly_on_db(db).await;
         held(&restarted, &cn, node, visa).await
+    }
+
+    /// An actor listed under the CN whose record does not decode cannot be
+    /// shown not to be one the CN admitted: unknown means no, so the add
+    /// tears it down with its visas.
+    #[tokio::test]
+    async fn test_an_add_tears_down_an_unreadable_actor_listed_under_its_cn() {
+        let cn = "cn-unreadable.zpr";
+        let (asm, db, node, visa) = fixture("fd5a:5052:3a::40", cn).await;
+        crate::test_helpers::make_actor_records_undecodable(&asm, &db).await;
+        let committed = asm
+            .journal
+            .submit(&asm, add(cn, OpId::mint()))
+            .await
+            .unwrap();
+        assert_eq!(committed.outcome, Outcome::Applied);
+        let listed = asm
+            .actor_mgr
+            .actor_reader()
+            .list_actors(None)
+            .iter()
+            .any(|(addr, _)| *addr == node);
+        assert!(!listed, "the unreadable actor is torn down");
+        assert!(asm.visa_mgr.get_visa_by_id(visa).await.unwrap().is_none());
     }
 
     /// A crash after the plan leaves nothing of the add.

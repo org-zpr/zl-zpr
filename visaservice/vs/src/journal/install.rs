@@ -289,7 +289,9 @@ struct Applied {
 /// commit, apply. Takes the interim locks in the order the disconnect takes
 /// them (`journal::disconnect::run`): the topology operation lock and the
 /// node commit lock, then puts up the mark over every visa, reads what the
-/// plan needs, and holds the actor and visa stores' writes.
+/// plan needs, and holds the actor and visa stores' writes. An install
+/// another one overtook since it was prepared is answered Superseded before
+/// the mark goes up or anything is read: it changes no visa.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -300,23 +302,32 @@ pub(super) async fn run(
 ) -> Result<Committed, StoreError> {
     let topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    // An install can revoke any visa: the mark goes up over all of them before
-    // the plan reads the visa set. From here until the operation ends, every
-    // visa request that overlaps it is refused; the timings logged when it
-    // is applied measure that window.
-    let in_progress = asm.journal.mark.begin(Scope::All);
-    let started = Instant::now();
     let prepared = request
         .prepared
         .lock()
         .expect("install prepared lock poisoned")
         .take();
-    let reads = read(asm).await;
+    // The plan checks this again, under the same locks; checked here too, so
+    // an overtaken install refuses no visa request and reads nothing.
+    let overtaken = prepared.as_ref().is_some_and(|prepared| {
+        asm.policy_mgr.get_current_snapshot().vinst() != prepared.base_vinst()
+    });
+    // An install can revoke any visa: the mark goes up over all of them before
+    // the plan reads the visa set. From here until the operation ends, every
+    // visa request that overlaps it is refused; the timings logged when it
+    // is applied measure that window.
+    let in_progress = (!overtaken).then(|| asm.journal.mark.begin(Scope::All));
+    let started = Instant::now();
+    let reads = match overtaken {
+        true => None,
+        false => Some(read(asm).await),
+    };
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let mut plan = match (&prepared, &reads) {
-        (Some(prepared), Ok(reads)) => plan(
+        (_, None) => Plan::none(Outcome::Superseded(SUPERSEDED.into())),
+        (Some(prepared), Some(Ok(reads))) => plan(
             asm,
             &topo,
             prepared,
@@ -331,7 +342,7 @@ pub(super) async fn run(
         )),
         // The reason is published (`GET /admin/journal`): the store's error
         // goes to the log only.
-        (Some(_), Err(e)) => {
+        (Some(_), Some(Err(e))) => {
             warn!(target: JOURNAL, "cannot read what a policy install needs: {e}");
             Plan::none(Outcome::Rejected(
                 "the state the policy install needs cannot be read".into(),
@@ -450,12 +461,14 @@ pub(super) async fn run(
 ///   one of its sources since its lookup, or a refresh that left what the
 ///   changed services vouch for unknown, makes the actor unknown.
 ///   So does no refresh at all, for a stored actor with a live visa or a
-///   connected node, when the candidate changes a trusted service. An
-///   unknown actor is not written.
+///   connected node, when the candidate changes a trusted service; and,
+///   for any install, a record that does not decode. An unknown actor is
+///   not written.
 /// - The services of each connected node and each refreshed actor are
 ///   recalculated under the candidate, except an unknown actor's.
 /// - Each node is judged under the candidate, an unknown one on its held
-///   attributes; one it no longer approves is torn down.
+///   attributes (one whose record does not decode is kept); one it no
+///   longer approves is torn down.
 /// - The router links are planned for the nodes it keeps.
 /// - Every other live visa is judged ([judge_visas]).
 fn plan(
@@ -473,7 +486,14 @@ fn plan(
     let candidate = prepared.snapshot();
     let policy = candidate.policy_arc();
     let reader = asm.actor_mgr.actor_reader();
-    let stored = |addr: &IpAddr| reader.get_actor_by_zpr_addr(addr).ok();
+    // The stored actor at an address: `Ok(None)` if there is none, an error
+    // if its record does not decode, which is not the same as absent.
+    let read_actor = |addr: &IpAddr| match reader.get_actor_by_zpr_addr(addr) {
+        Ok(actor) => Ok(Some(actor)),
+        Err(StoreError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let stored = |addr: &IpAddr| read_actor(addr).ok().flatten();
 
     // The refreshed actors still as they were refreshed, and the unknown ones.
     let mut updates: HashMap<IpAddr, Actor> = HashMap::new();
@@ -503,21 +523,31 @@ fn plan(
     // An install that changes a trusted service needs a refresh of every
     // stored actor with a live visa and every connected node. One the
     // refresh did not cover (its first visa, or its node's connect, landed
-    // while the refresh ran) has those attributes unknown as well.
-    if let Some(refreshed) = refreshed {
-        let live = visa_writes.live_visas();
-        let ends = live
-            .iter()
-            .flat_map(|(_, metadata)| {
-                [
-                    metadata.five_tuple.source_addr,
-                    metadata.five_tuple.dest_addr,
-                ]
-            })
-            .chain(reads.nodes.iter().copied());
-        for addr in ends {
-            if !refreshed.contains_key(&addr) && stored(&addr).is_some() {
-                unknown.insert(addr);
+    // while the refresh ran) has those attributes unknown as well. So, for
+    // any install, has an actor whose record does not decode: nothing about
+    // it can be judged.
+    let live = visa_writes.live_visas();
+    let ends = live
+        .iter()
+        .flat_map(|(_, metadata)| {
+            [
+                metadata.five_tuple.source_addr,
+                metadata.five_tuple.dest_addr,
+            ]
+        })
+        .chain(reads.nodes.iter().copied());
+    for addr in ends {
+        match read_actor(&addr) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                if refreshed.is_some_and(|refreshed| !refreshed.contains_key(&addr)) {
+                    unknown.insert(addr);
+                }
+            }
+            Err(e) => {
+                if unknown.insert(addr) {
+                    warn!(target: JOURNAL, "policy install vinst={}: the actor at {addr} cannot be read, its visas are revoked unjudged: {e}", prepared.vinst());
+                }
             }
         }
     }
@@ -545,12 +575,26 @@ fn plan(
 
     // The nodes the candidate no longer approves, with their docked adapters.
     let ectx = EvalContext::new(policy.clone());
-    let actor_at = |addr: &IpAddr| updates.get(addr).cloned().or_else(|| stored(addr));
+    // An actor whose record does not decode is an error here, never an
+    // absent actor: a visa of it is revoked, not skipped as unresolved.
+    let actor_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
+        match updates.get(addr) {
+            Some(actor) => Ok(Some(actor.clone())),
+            None => Ok(read_actor(addr)?),
+        }
+    };
+    // A node whose record does not decode cannot be judged, so is kept; its
+    // visas are revoked unjudged (it is unknown).
     let invalid: Vec<IpAddr> = reads
         .docked
         .keys()
         .copied()
-        .filter(|node| actor_at(node).is_some_and(|actor| rejected_by(&ectx, &actor)))
+        .filter(|node| {
+            actor_at(node)
+                .ok()
+                .flatten()
+                .is_some_and(|actor| rejected_by(&ectx, &actor))
+        })
         .collect();
     let vs_addr = asm.config.get_vs_addr();
     // As the teardown removes them: each node, and the adapters docked at it
@@ -703,10 +747,8 @@ fn judge_visas(
     removed: &HashSet<IpAddr>,
     unknown: &HashSet<IpAddr>,
     vss_ports: &HashMap<IpAddr, u16>,
-    actor_at: &dyn Fn(&IpAddr) -> Option<Actor>,
+    actor_at: &dyn Fn(&IpAddr) -> Result<Option<Actor>, ServiceError>,
 ) -> Vec<u64> {
-    let verdict_actor_at =
-        |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> { Ok(actor_at(addr)) };
     visa_writes
         .live_visas()
         .into_iter()
@@ -724,7 +766,7 @@ fn judge_visas(
             });
             let enriched = !ends.iter().any(|end| unknown.contains(end));
             revokes(bootstrap, core, enriched, || {
-                match visa_verdict(asm, metadata, candidate, verdict_actor_at) {
+                match visa_verdict(asm, metadata, candidate, actor_at) {
                     Ok(verdict) => Some(verdict),
                     Err(e) => {
                         warn!(target: JOURNAL, "visa {id} cannot be judged under the new policy ({e}); revoking it");
@@ -1489,6 +1531,44 @@ pub(crate) mod tests {
                 "the queued pass revokes the visa the withdrawn attribute allowed, park={park}"
             );
         }
+    }
+
+    /// A live visa whose actor's record does not decode cannot be judged:
+    /// unknown means no, so the install revokes it unjudged, as for an actor
+    /// whose refresh failed. It is never skipped as if its actor were gone.
+    #[tokio::test]
+    async fn test_an_install_revokes_a_visa_of_an_unreadable_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(FakeDb::new());
+        let (asm, _attrs, node, visa) = attr_visa_fixture(db.clone(), dir.path()).await;
+        crate::test_helpers::make_actor_records_undecodable(&asm, &db).await;
+        let committed = install_policy(&asm, attr_policy(7200)).await;
+        assert_eq!(committed.outcome, Outcome::Applied);
+        let kept = asm.visa_mgr.get_visa_by_id(visa).await.unwrap().is_some();
+        assert!(
+            !kept || revoked(&asm, node, visa).await,
+            "the visa of an unreadable actor is revoked"
+        );
+    }
+
+    /// An install another one overtook answers Superseded at once: it puts
+    /// up no mark, so a visa request overlapping it is not refused.
+    #[tokio::test]
+    async fn test_a_superseded_install_puts_up_no_mark() {
+        let (asm, _db, node, _visa) = fixture("fd5a:5052:3b::41").await;
+        let first = prepared_op(&asm, make_node_join_policy(None), None, OpId::mint()).await;
+        let second = prepared_op(&asm, make_node_join_policy(None), None, OpId::mint()).await;
+        assert_eq!(
+            asm.journal.submit(&asm, first).await.unwrap().outcome,
+            Outcome::Applied
+        );
+        let reading = asm.journal.mark.read();
+        let refused = asm.journal.submit(&asm, second).await.unwrap();
+        assert_eq!(refused.outcome, Outcome::Superseded(SUPERSEDED.into()));
+        assert!(
+            !asm.journal.mark.overlapped(reading.start(), &[node]),
+            "a superseded install marks nothing"
+        );
     }
 
     /// A start trusts none of the freshness state a previous run held in

@@ -367,11 +367,8 @@ pub(super) async fn docked_adapters(
     asm: &Assembly,
     addr: &IpAddr,
 ) -> Result<Option<Vec<IpAddr>>, StoreError> {
-    let is_node = asm
-        .actor_mgr
-        .actor_reader()
-        .get_actor_by_zpr_addr(addr)
-        .is_ok_and(|actor| actor.is_node());
+    // By the role it is stored in: known for a record that does not decode.
+    let is_node = asm.actor_mgr.actor_reader().role_of(addr) == Some(crate::db::Role::Node);
     if !is_node {
         return Ok(None);
     }
