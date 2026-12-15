@@ -6,6 +6,7 @@ use crate::link_state::{LinkStateWrapper, LinkType};
 use crate::mgmt::{self, txn_mgr};
 use crate::prelude::*;
 use crate::queues;
+use crate::slot_ids::SlotIds;
 use crate::zdpr;
 use bytes::Bytes;
 use cslab::{RcuCslab, RcuCslabReader};
@@ -30,37 +31,13 @@ const PEER_TABLE_SIZE: usize = config::MAX_ACTIVE_LINKS;
 // Link IDs are never reused within a process (zl-zipline#351). Per-link work
 // (timers, echo and Terminate tasks, queued key-management and management
 // messages) holds a bare link ID and is not stopped when its peer is removed,
-// so a new peer must never answer to an old peer's ID. Each slot of the peer
-// table has a generation, advanced when the slot's peer is removed, and a
-// link ID encodes both:
-//
-//     id = generation * PEER_TABLE_SIZE + slot + 1
-//
-// Generation 0 gives `slot + 1`, so IDs are unchanged until a slot is first
-// reused, and the internal links keep IDs 1 and 2. A lookup by ID returns the
-// slot's occupant only if its stored ID is the requested one.
+// so a new peer must never answer to an old peer's ID. Link IDs encode a
+// per-slot generation ([SlotIds] has the encoding and its wrap ceiling); the
+// internal links keep IDs 1 and 2. A lookup by ID returns the slot's
+// occupant only if its stored ID is the requested one.
 
-/// The largest slot generation: the last slot's ID at this generation still
-/// fits in a [LinkId]. The generation wraps to 0 after it, so a slot reused
-/// more than about 4.19 million times hands out an old ID again. That is
-/// acceptable: stale per-link work ends when the old [PeerState] is reclaimed
-/// (its sender and queues are dropped), long before one slot is reused that
-/// many times.
-const MAX_GENERATION: u32 = (LinkId::MAX - PEER_TABLE_SIZE as LinkId) / PEER_TABLE_SIZE as LinkId;
-
-/// The link ID of `slot` at `generation`.
-fn encode_link_id(generation: u32, slot: usize) -> NonZero<LinkId> {
-    debug_assert!(generation <= MAX_GENERATION && slot < PEER_TABLE_SIZE);
-    NonZero::new(generation * PEER_TABLE_SIZE as LinkId + slot as LinkId + 1).unwrap()
-}
-
-/// The peer-table slot that `link_id` names, or `None` for ID 0, which
-/// names no peer. Whether the slot's occupant still has this ID is up to
-/// the caller to check.
-fn slot_of(link_id: LinkId) -> Option<usize> {
-    let slot = (link_id.checked_sub(1)? as usize) % PEER_TABLE_SIZE;
-    Some(slot)
-}
+/// The link IDs of the peer table's slots.
+type PeerSlotIds = SlotIds<PEER_TABLE_SIZE>;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -288,17 +265,17 @@ type AtomicLinkId = atomic::AtomicU32;
 const _: () = assert!(std::mem::size_of::<AtomicLinkId>() == std::mem::size_of::<LinkId>());
 
 /// The writer side of the peer table: the slab, and each slot's current
-/// generation (see [encode_link_id]). Both change only under one mutex.
+/// link ID ([SlotIds]). Both change only under one mutex.
 struct PeerSlab {
     slab: RcuCslab<PeerState>,
-    generations: Box<[u32]>,
+    ids: PeerSlotIds,
 }
 
 impl PeerSlab {
     /// The occupant of `link_id`'s slot, if it still has that ID.
     fn get(&self, link_id: LinkId) -> Option<&PeerState> {
         self.slab
-            .get(slot_of(link_id)?)
+            .get(PeerSlotIds::slot_of(link_id)?)
             .filter(|peer| peer.link_state_machine.id == link_id)
     }
 }
@@ -331,7 +308,7 @@ impl PeerTable {
         Self {
             peer_slab: Mutex::new(PeerSlab {
                 slab,
-                generations: vec![0; PEER_TABLE_SIZE].into_boxed_slice(),
+                ids: PeerSlotIds::new(),
             }),
             peer_slab_reader,
             sa_to_link: DashMap::with_capacity(PEER_TABLE_SIZE),
@@ -410,12 +387,12 @@ impl PeerTable {
     ) -> Result<NonZero<LinkId>, PeerInsertError> {
         debug_assert_outside_insert_closure();
         let mut peer_slab = self.peer_slab.lock().unwrap();
-        let PeerSlab { slab, generations } = &mut *peer_slab;
+        let PeerSlab { slab, ids } = &mut *peer_slab;
         let entry = slab
             .vacant_entry()
             .map_err(|()| PeerInsertError::TableFull)?;
         let slot = entry.key();
-        let link_id = encode_link_id(generations[slot], slot);
+        let link_id = ids.id(slot);
 
         let peer_state = run_insert_closure(|| make_peer(link_id));
         // Every lookup checks the occupant's stored ID against the
@@ -462,13 +439,8 @@ impl PeerTable {
         );
 
         // `get` found the peer, so the slot is valid.
-        let slot = slot_of(link_id).unwrap();
-        let generation = &mut peer_slab.generations[slot];
-        *generation = if *generation == MAX_GENERATION {
-            0
-        } else {
-            *generation + 1
-        };
+        let slot = PeerSlotIds::slot_of(link_id).unwrap();
+        peer_slab.ids.advance(slot);
         let new_reader = peer_slab.slab.remove(slot);
         // Keep writers serialized through publication so an older reader cannot win.
         self.peer_slab_reader.write(new_reader);
@@ -544,7 +516,7 @@ impl PeerTable {
         inspector: impl FnOnce(&PeerState) -> T,
     ) -> Option<T> {
         debug_assert_outside_insert_closure();
-        let slot = slot_of(link_id)?;
+        let slot = PeerSlotIds::slot_of(link_id)?;
         self.peer_slab_reader.inspect(|r| {
             r.get(slot)
                 .filter(|peer| peer.link_state_machine.id == link_id)
@@ -556,7 +528,9 @@ impl PeerTable {
     /// whose slot now holds a newer peer, finds nothing.
     pub fn get(&self, link_id: LinkId) -> Option<PeerTableEntryGuard<'_>> {
         debug_assert_outside_insert_closure();
-        let guard = self.peer_slab_reader.get_guarded(slot_of(link_id)?)?;
+        let guard = self
+            .peer_slab_reader
+            .get_guarded(PeerSlotIds::slot_of(link_id)?)?;
         (guard.link_state_machine.id == link_id).then_some(guard)
     }
 
@@ -577,13 +551,6 @@ impl PeerTable {
             .peer_slab_reader
             .find_guarded(|(_, peer)| predicate((peer_link_id(peer), peer)))?;
         Some((peer_link_id(&guard), guard))
-    }
-
-    /// Test-only: set `slot`'s generation, to reach the wrap without
-    /// millions of reuses.
-    #[cfg(test)]
-    fn test_set_generation(&self, slot: usize, generation: u32) {
-        self.peer_slab.lock().unwrap().generations[slot] = generation;
     }
 
     /// Gets the number of peers; synchronizes with insert/remove.
@@ -696,7 +663,7 @@ impl PeerTable {
 
 /// The link ID a peer in the table was inserted under.
 fn peer_link_id(peer: &PeerState) -> NonZero<LinkId> {
-    // Every ID handed out is non-zero (see `encode_link_id`).
+    // Every ID handed out is non-zero (see [SlotIds]).
     NonZero::new(peer.link_state_machine.id).unwrap()
 }
 
@@ -739,7 +706,9 @@ pub mod test {
         table.remove(link_id);
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
         while Instant::now() < deadline {
-            if table.peer_slab.lock().unwrap().slab.vacant_key().ok() == slot_of(link_id) {
+            if table.peer_slab.lock().unwrap().slab.vacant_key().ok()
+                == PeerSlotIds::slot_of(link_id)
+            {
                 return;
             }
             crossbeam_epoch::pin().flush();
@@ -851,7 +820,7 @@ pub mod test {
         let finalized_by_drop = dropper.join().unwrap();
 
         assert_eq!(
-            slot_of(link_id.get()),
+            PeerSlotIds::slot_of(link_id.get()),
             Some(2),
             "the peer went into another slot"
         );
@@ -898,7 +867,11 @@ pub mod test {
         remove_and_free_slot(&table, old);
         let new = insert_dummy(&table);
 
-        assert_eq!(slot_of(new), slot_of(old), "test precondition: same slot");
+        assert_eq!(
+            PeerSlotIds::slot_of(new),
+            PeerSlotIds::slot_of(old),
+            "test precondition: same slot"
+        );
         assert_ne!(new, old);
         assert!(table.get(old).is_none());
         assert!(table.inspect(old, |_| ()).is_none());
@@ -926,14 +899,22 @@ pub mod test {
     #[tokio::test]
     async fn generation_wraps_without_overflow_or_zero() {
         // The largest ID, for the last slot, fits in a LinkId.
-        let last = encode_link_id(MAX_GENERATION, PEER_TABLE_SIZE - 1);
-        assert_eq!(slot_of(last.get()), Some(PEER_TABLE_SIZE - 1));
+        let last = PeerSlotIds::encode(PeerSlotIds::MAX_GENERATION, PEER_TABLE_SIZE - 1);
+        assert_eq!(PeerSlotIds::slot_of(last.get()), Some(PEER_TABLE_SIZE - 1));
         assert!(last.get() > LinkId::MAX - PEER_TABLE_SIZE as LinkId);
 
         let table = PeerTable::new();
-        table.test_set_generation(0, MAX_GENERATION);
+        table
+            .peer_slab
+            .lock()
+            .unwrap()
+            .ids
+            .set_generation(0, PeerSlotIds::MAX_GENERATION);
         let at_max = insert_dummy(&table);
-        assert_eq!(at_max, encode_link_id(MAX_GENERATION, 0).get());
+        assert_eq!(
+            at_max,
+            PeerSlotIds::encode(PeerSlotIds::MAX_GENERATION, 0).get()
+        );
         remove_and_free_slot(&table, at_max);
         let wrapped = insert_dummy(&table);
         assert_eq!(wrapped, 1, "generation wrapped to 0");

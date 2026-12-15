@@ -57,6 +57,7 @@ mod prelude;
 mod queues;
 mod sample_ring;
 mod signal_worker;
+mod slot_ids;
 mod sys;
 mod tc;
 mod test_packet;
