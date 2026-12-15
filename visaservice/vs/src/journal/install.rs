@@ -571,13 +571,15 @@ fn plan(
         &actor_at,
     );
 
-    // Neither a removed actor's update nor its revisions are written.
+    // Neither a removed actor's update nor its revisions are written. A
+    // refresh that changed nothing of a kept actor still counts: its
+    // revisions are recorded though there is nothing to write.
     let written: Vec<Actor> = updates
         .into_iter()
         .filter(|(addr, _)| !removed.contains(addr))
         .map(|(_, actor)| actor)
         .collect();
-    revisions.retain(|(addr, ..)| written.iter().any(|a| a.get_zpr_addr() == Some(addr)));
+    revisions.retain(|(addr, ..)| !removed.contains(addr));
     let names: HashSet<String> = policy
         .list_services()
         .iter()
@@ -1551,6 +1553,30 @@ pub(crate) mod tests {
                 "{actor} is refreshed"
             );
         }
+    }
+
+    /// A refresh that changes nothing still counts: the revision it saw is
+    /// recorded for the actor, though there is nothing of it to write, so the
+    /// next visa request does not ask the store again.
+    #[tokio::test]
+    async fn test_an_unchanged_refresh_records_its_revision() {
+        let (asm, node_a) = build_sweep_asm(false).await;
+        install_policy(&asm, make_node_join_policy(None)).await;
+        create_sweep_visa(&asm, &node_a, 0).await;
+        // A store that vends nothing for the adapter, which holds nothing
+        // from it: its refresh leaves the actor as it is.
+        let ts = register_ts(&asm, &[]);
+        let adapter: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
+        let source = ts.get_source_id().to_string();
+        assert_eq!(asm.ts_mgr.recorded_revision(&adapter, &source), None);
+
+        install_refreshing(&asm, make_node_join_policy(None), &[ts.clone()]).await;
+
+        assert_eq!(
+            asm.ts_mgr.recorded_revision(&adapter, &source),
+            Some(ts.current_revision()),
+            "the refresh's revision is recorded"
+        );
     }
 
     /// zipline#53 (PR #24 review, finding 2): installing a policy that

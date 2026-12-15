@@ -102,6 +102,14 @@ impl TrustedServicesMgr {
             .revision = Some(revision);
     }
 
+    /// The source revision recorded for the actor at `zpr_addr`, if any.
+    #[cfg(test)]
+    pub fn recorded_revision(&self, zpr_addr: &IpAddr, source: &str) -> Option<u64> {
+        self.actor_revisions
+            .get(zpr_addr)
+            .and_then(|revisions| revisions.value().get(source).and_then(|r| r.revision))
+    }
+
     /// The current invalidation generation for (actor, source); 0 when there is no
     /// record. A refresh pass captures this BEFORE querying the source and passes it
     /// to [Self::record_revision_at_generation] at commit time.

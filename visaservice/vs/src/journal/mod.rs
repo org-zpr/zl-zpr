@@ -738,20 +738,28 @@ impl Journal {
         if self.halted() {
             return Err(Self::stopped());
         }
-        let pending = self
-            .pending
-            .lock()
-            .expect("journal pending lock poisoned")
-            .get(id)
-            .cloned();
-        if let Some(waiting) = pending {
+        let pending = || {
+            self.pending
+                .lock()
+                .expect("journal pending lock poisoned")
+                .get(id)
+                .cloned()
+        };
+        if let Some(waiting) = pending() {
             return waiting.await.map(Some).map_err(|_| Self::stopped());
         }
         let recorded = self.read_outcome(id).await?;
-        // Checked again: the record may be that of a commit which stopped the
-        // applier while this read waited.
-        if recorded.is_some() && self.halted() {
-            return Err(Self::stopped());
+        if recorded.is_some() {
+            // A submission of the same identity may have been queued and
+            // committed while this read waited: its record is there before its
+            // apply, and it stays pending until then.
+            if let Some(waiting) = pending() {
+                return waiting.await.map(Some).map_err(|_| Self::stopped());
+            }
+            // The record may be that of a commit which stopped the applier.
+            if self.halted() {
+                return Err(Self::stopped());
+            }
         }
         Ok(recorded)
     }
