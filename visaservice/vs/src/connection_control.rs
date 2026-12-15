@@ -38,7 +38,7 @@ use crate::auth;
 use crate::config;
 use crate::error::ServiceError;
 use crate::logging::targets::CC;
-use crate::login_nonce::LoginNonceStore;
+use crate::login_nonce::{LoginNonceStore, Reservation};
 use crate::net_mgr::NetMgr;
 use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
@@ -1320,18 +1320,56 @@ impl ConnectionControl {
     /// calling handle was minted under; a node's renewal of its own actor is
     /// refused unless it is the actor's current one.
     ///
-    /// `claim` is the claim of the operation's identity, taken before this
-    /// preparation ([crate::journal::Journal::claim]): the node names it
-    /// (`opId`), so its retry joins this try, or is answered from the outcome
-    /// record (vsapi_worker's `reauthorize`).
+    /// `id` is the operation's identity: the node names it (`opId`), so its
+    /// retry is answered from the outcome record (vsapi_worker's
+    /// `reauthorize`).
+    ///
+    /// A login's nonce is spent once the request reaches a verdict or is
+    /// handed to the journal, and handed back only if the call is cancelled
+    /// before either ([crate::login_nonce]), so a node whose call timed out
+    /// can retry the same login.
     pub(crate) async fn reauthorize_actor_as(
         &self,
-        claim: crate::journal::Claim<'_>,
+        id: crate::journal::OpId,
         asm: Arc<Assembly>,
         zpr_addr: IpAddr,
         blobs: Vec<AuthBlob>,
         connect_via: &IpAddr,
         caller_session: Option<&str>,
+    ) -> Result<Actor, ServiceError> {
+        let mut nonce = None;
+        let reauthorized = self
+            .reauthorize_reserving(
+                id,
+                asm,
+                zpr_addr,
+                blobs,
+                connect_via,
+                caller_session,
+                &mut nonce,
+            )
+            .await;
+        // Returned, so a verdict was reached: a nonce still reserved (the
+        // request was refused before its handover) is spent. A cancelled
+        // call never gets here, and the reservation's drop hands it back.
+        if let Some(reserved) = nonce {
+            reserved.spend();
+        }
+        reauthorized
+    }
+
+    /// [Self::reauthorize_actor_as], leaving a login's reserved nonce in
+    /// `nonce` until it hands the request to the journal, which spends it.
+    #[allow(clippy::too_many_arguments)]
+    async fn reauthorize_reserving<'a>(
+        &'a self,
+        id: crate::journal::OpId,
+        asm: Arc<Assembly>,
+        zpr_addr: IpAddr,
+        blobs: Vec<AuthBlob>,
+        connect_via: &IpAddr,
+        caller_session: Option<&str>,
+        nonce: &mut Option<Reservation<'a>>,
     ) -> Result<Actor, ServiceError> {
         if blobs.is_empty() {
             return Err(ApiResponseError::new_code_msg(
@@ -1501,13 +1539,14 @@ impl ConnectionControl {
             .into());
         };
 
-        // A login spends its nonce as soon as the request is classified, before
+        // A login takes its nonce as soon as the request is classified, before
         // either credential arm runs (#63 review): a login that then fails on
-        // its device proof or its token cannot retry the same nonce.
+        // its device proof or its token cannot retry the same nonce (the
+        // caller spends it at that verdict).
         if user_change == UserNamespaceChange::Gain
             && let Some(ob) = &oidc_blob
         {
-            self.consume_login_nonce(&actor, &zpr_addr, &ob.nonce)?;
+            *nonce = Some(self.consume_login_nonce(&actor, &zpr_addr, &ob.nonce)?);
         }
 
         let mut outcomes: Vec<BlobOutcome> = Vec::new();
@@ -1700,13 +1739,15 @@ impl ConnectionControl {
             user_change != UserNamespaceChange::Keep,
             self.ident.clone(),
         );
-        let renewed = match crate::journal::reauthorize(&asm, claim, request, *connect_via).await? {
-            Ok(renewed) => renewed,
-            Err(outcome) => {
-                info!(target: CC, "reauthorize of {zpr_addr} refused: {outcome:?}");
-                return Err(reauthorize_refusal(outcome));
-            }
-        };
+        let renewed =
+            match crate::journal::reauthorize(&asm, id, request, *connect_via, nonce.take()).await?
+            {
+                Ok(renewed) => renewed,
+                Err(outcome) => {
+                    info!(target: CC, "reauthorize of {zpr_addr} refused: {outcome:?}");
+                    return Err(reauthorize_refusal(outcome));
+                }
+            };
 
         // Test seam (zl-zipline#289): a gated test parks here, right after the
         // write, and cancels the RPC. Compiled out of release.
@@ -1732,8 +1773,8 @@ impl ConnectionControl {
         caller_session: Option<&str>,
     ) -> Result<Actor, ServiceError> {
         self.reauthorize_actor_as(
-            asm.journal.claim_new().await,
-            asm.clone(),
+            crate::journal::OpId::mint(),
+            asm,
             zpr_addr,
             blobs,
             connect_via,
@@ -1742,18 +1783,19 @@ impl ConnectionControl {
         .await
     }
 
-    /// Spend a node's login nonce for a `user` namespace gain on its own actor
-    /// (zl-zipline#232). The nonce must have been issued by
+    /// Reserve a node's login nonce for a `user` namespace gain on its own
+    /// actor (zl-zipline#232). The nonce must have been issued by
     /// [LoginNonceStore::mint] to exactly this actor in its current VS-API
-    /// session (`zpr.session`) and be unexpired; it is spent whatever the
-    /// outcome. Every failure is the generic `AuthError` -- a probing caller
-    /// learns only "rejected"; the reason goes to the log.
+    /// session (`zpr.session`) and be unexpired. A nonce that fails this is
+    /// spent at once; one that passes is reserved for the caller to spend
+    /// ([Reservation]). Every failure is the generic `AuthError` -- a probing
+    /// caller learns only "rejected"; the reason goes to the log.
     fn consume_login_nonce(
         &self,
         actor: &Actor,
         zpr_addr: &IpAddr,
         nonce: &str,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Reservation<'_>, ServiceError> {
         let reject = || -> ServiceError {
             ApiResponseError::new_code_msg(ErrorCode::AuthError, "authentication rejected").into()
         };
@@ -1764,14 +1806,14 @@ impl ConnectionControl {
             info!(target: CC, "login rejected for {zpr_addr}: actor has no VS-API session generation");
             return Err(reject());
         };
-        if !self
-            .login_nonces
-            .consume(nonce, *zpr_addr, &session, SystemTime::now())
-        {
+        let Some(reserved) =
+            self.login_nonces
+                .consume(nonce, *zpr_addr, &session, SystemTime::now())
+        else {
             info!(target: CC, "login rejected for {zpr_addr}: nonce not issued to this actor session, expired, or already used");
             return Err(reject());
-        }
-        Ok(())
+        };
+        Ok(reserved)
     }
 
     /// Classify an `authorize_connection` failure on the REAUTH path for the
@@ -9521,7 +9563,8 @@ pub(crate) mod tests {
         );
         assert!(
             !cc.login_nonces
-                .consume(&nonce, addr, ZODE_SESSION, SystemTime::now()),
+                .consume(&nonce, addr, ZODE_SESSION, SystemTime::now())
+                .is_some(),
             "the nonce is spent even when the login fails"
         );
     }
@@ -9633,6 +9676,7 @@ pub(crate) mod tests {
         assert!(
             !cc.login_nonces
                 .consume(&nonce, other, ZODE_SESSION, SystemTime::now())
+                .is_some()
         );
     }
 
@@ -9852,7 +9896,8 @@ pub(crate) mod tests {
         ));
         assert!(
             !cc.login_nonces
-                .consume(&nonce, addr, ZODE_SESSION, SystemTime::now()),
+                .consume(&nonce, addr, ZODE_SESSION, SystemTime::now())
+                .is_some(),
             "the nonce must be spent even though the device proof failed"
         );
     }

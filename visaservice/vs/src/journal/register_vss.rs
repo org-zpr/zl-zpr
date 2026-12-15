@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use super::{About, Claim, Committed, OpKind, Operation, Outcome, Reply, Requester};
+use super::{About, Committed, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::assembly::Assembly;
 use crate::config;
 use crate::connection_control::actor_session;
@@ -41,24 +41,23 @@ pub struct RegisterVss {
     pub vss_visa: Option<u64>,
 }
 
-/// Queue `request` under `claim`, the claim of the identity the node named
-/// it by ([super::Journal::claim]), and wait for its outcome. Carried out
-/// once queued, whether or not the caller still waits. The caller must hold
-/// none of the locks the applier takes.
+/// Queue `request` under the identity `id` the node named it by, and wait
+/// for its outcome. Carried out once queued, whether or not the caller still
+/// waits. The caller must hold none of the locks the applier takes.
 ///
 /// ## Errors
 /// See [super::Journal::submit].
 pub async fn register_vss(
     asm: &Arc<Assembly>,
-    claim: Claim<'_>,
+    id: OpId,
     request: RegisterVss,
 ) -> Result<Committed, ServiceError> {
     let op = Operation::named(
-        claim.id(),
+        id,
         OpKind::RegisterVss(request.clone()),
         Requester::Node(request.addr),
     );
-    asm.journal.submit_claimed(asm, claim, op).await
+    asm.journal.submit(asm, op).await
 }
 
 /// Carry out the registration `op` asks for (`request`) on the applier:
@@ -226,22 +225,16 @@ mod tests {
             let (h, zode) = joined(1).await;
             let mut stale = request(&h.asm, zode, 9001);
             stale.session = Some("0".into());
-            let refused = register_vss(&h.asm, h.asm.journal.claim_new().await, stale)
-                .await
-                .unwrap();
+            let refused = register_vss(&h.asm, OpId::mint(), stale).await.unwrap();
             assert_eq!(refused.outcome, Outcome::Superseded(STALE_SESSION.into()));
             assert_ne!(
                 stored_vss(&h.asm, zode).await.map(|vss| vss.port()),
                 Some(9001)
             );
 
-            let applied = register_vss(
-                &h.asm,
-                h.asm.journal.claim_new().await,
-                request(&h.asm, zode, 9002),
-            )
-            .await
-            .unwrap();
+            let applied = register_vss(&h.asm, OpId::mint(), request(&h.asm, zode, 9002))
+                .await
+                .unwrap();
             assert_eq!(applied.outcome, Outcome::Applied);
             assert_eq!(
                 stored_vss(&h.asm, zode).await.map(|vss| vss.port()),
@@ -266,7 +259,7 @@ mod tests {
                 let parked_op = tokio::task::spawn_local({
                     let asm = h.asm.clone();
                     let request = request(&asm, zode, 9003);
-                    async move { register_vss(&asm, asm.journal.claim_new().await, request).await }
+                    async move { register_vss(&asm, OpId::mint(), request).await }
                 });
                 tokio::time::timeout(Duration::from_secs(5), parked.notified())
                     .await
@@ -289,13 +282,9 @@ mod tests {
             let (h, zode) = joined(4).await;
             let position = h.asm.journal.position();
             h.db.set_key_fault("journal:", FaultMode::ApplyThenErrorOnce);
-            let outcome = register_vss(
-                &h.asm,
-                h.asm.journal.claim_new().await,
-                request(&h.asm, zode, 9004),
-            )
-            .await
-            .unwrap();
+            let outcome = register_vss(&h.asm, OpId::mint(), request(&h.asm, zode, 9004))
+                .await
+                .unwrap();
             assert_eq!(outcome.outcome, Outcome::Applied);
             assert_eq!(h.asm.journal.position(), position + 1, "one commit");
             assert_eq!(
@@ -316,7 +305,7 @@ mod tests {
             let caller = tokio::task::spawn_local({
                 let asm = h.asm.clone();
                 let request = request(&asm, zode, 9005);
-                async move { register_vss(&asm, asm.journal.claim_new().await, request).await }
+                async move { register_vss(&asm, OpId::mint(), request).await }
             });
             tokio::time::timeout(Duration::from_secs(5), parked.notified())
                 .await
@@ -342,13 +331,12 @@ mod tests {
         .await;
     }
 
-    /// A `registerVss` retried with the same `opId` while the first try is
-    /// still being prepared (its VSS visa prepared, not yet registered) lands
-    /// once: the retry joins the first try, which claimed the identity before
-    /// its preparation, rather than preparing a second VSS visa. Both get the
-    /// same visa.
+    /// A `registerVss` whose call is cancelled during its preparation (the
+    /// node's timeout: its VSS visa prepared, nothing registered) spends
+    /// nothing single-use, so the node's retry with the same `opId` runs as a
+    /// first try and lands, once.
     #[tokio::test]
-    async fn test_a_register_vss_retried_during_its_preparation_lands_once() {
+    async fn test_a_register_vss_cancelled_in_its_preparation_lands_on_retry() {
         use crate::test_harness::new_op_id;
         local(async {
             let net = Net::new()
@@ -361,29 +349,28 @@ mod tests {
             let zode = nodes[1].addr;
             let op_id = new_op_id();
             let position = h.asm.journal.position();
-            let send = || {
-                let nodes = nodes.clone();
-                tokio::task::spawn_local(async move { nodes[1].register_vss_as(op_id).await })
-            };
 
-            let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeGrant);
-            let first = send();
+            let (parked, _resume) = race_gate::arm(zode, race_gate::Point::BeforeGrant);
+            let first = tokio::task::spawn_local({
+                let nodes = nodes.clone();
+                async move { nodes[1].register_vss_as(op_id).await }
+            });
             tokio::time::timeout(Duration::from_secs(5), parked.notified())
                 .await
                 .expect("the registration must prepare its visa");
             race_gate::disarm(&zode);
-            let retry = send();
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(!retry.is_finished(), "the retry joins the first try");
-            resume.notify_one();
+            first.abort(); // the node times out: its call is cancelled
+            let _ = first.await;
 
-            let visa = |ops: Vec<zpr::vsapi_types::VisaOp>| match &ops[..] {
-                [zpr::vsapi_types::VisaOp::Grant(visa)] => visa.issuer_id,
-                other => panic!("not the VSS visa alone: {other:?}"),
-            };
-            let first = visa(first.await.unwrap().expect("the first try registers"));
-            let retry = visa(retry.await.unwrap().expect("the retry gets its outcome"));
-            assert_eq!(retry, first, "the same visa");
+            let granted =
+                tokio::time::timeout(Duration::from_secs(10), nodes[1].register_vss_as(op_id))
+                    .await
+                    .expect("the retry is answered")
+                    .expect("the retry registers");
+            assert!(
+                matches!(&granted[..], [zpr::vsapi_types::VisaOp::Grant(_)]),
+                "the VSS visa: {granted:?}"
+            );
             assert_eq!(h.asm.journal.position(), position + 1, "one commit");
         })
         .await;
@@ -423,7 +410,7 @@ mod tests {
             let recorded = h
                 .asm
                 .journal
-                .outcome_of(&crate::journal::OpId::of_node(&net.n("zode").cn, &op_id))
+                .outcome_of(&OpId::of_node(&net.n("zode").cn, &op_id))
                 .await
                 .unwrap()
                 .unwrap();

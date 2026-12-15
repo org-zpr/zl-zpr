@@ -382,9 +382,8 @@ pub struct Journal {
     /// (a second signal) returns only once the first has seen it end.
     stopping: tokio::sync::Mutex<()>,
     view: RwLock<View>,
-    /// The operations claimed or submitted and not yet answered, by
-    /// identity: one is pending from its claim ([Journal::claim]; a
-    /// submission claims first) until the applier has applied it. A
+    /// The operations submitted and not yet answered, by identity: one is
+    /// pending from its submission until the applier has applied it. A
     /// duplicate of a pending operation joins it, so an identity is queued at
     /// most once, however long it waits; the outcome record only has to
     /// answer retries that come after the reply.
@@ -434,13 +433,11 @@ impl Journal {
 
     /// Queue `op` and wait for its outcome. If an operation with the same
     /// identity is pending, `op` joins it and gets its outcome; if one already
-    /// committed, its outcome is returned. Either way `op` is not queued
-    /// ([Self::claim]).
+    /// committed, its outcome is returned. Either way `op` is not queued.
     ///
-    /// The submissions of one identity: a node's retried request (whose
-    /// handler claims the identity before its preparation, and submits with
-    /// [Self::submit_claimed]), and the visa service's own operations, which
-    /// mint a new identity each time.
+    /// The submissions of one identity: a node's retried request (a
+    /// `reauthorize` or `registerVss` whose first try got no answer), and the
+    /// visa service's own operations, which mint a new identity each time.
     ///
     /// Once `op` is queued, the applier carries it out whether or not the
     /// caller is still waiting. A caller cancelled before that has not had it
@@ -455,112 +452,61 @@ impl Journal {
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
-        match self.claim(op.id).await? {
-            Claimed::Done(committed) => Ok(committed),
-            Claimed::First(claim) => self.submit_claimed(asm, claim, op).await,
-        }
+        self.submit_handing_over(asm, op, || ()).await
     }
 
-    /// Claim identity `id` for a first try, before the caller prepares its
-    /// operation: from now until the claim is queued with
-    /// [Self::submit_claimed] (and then until the applier has applied it), a
-    /// submission or claim of the same identity joins it and gets its
-    /// outcome. So a node's retry that comes while the first try is still
-    /// being prepared waits for it, instead of preparing again (a login's
-    /// nonce is spent by then).
-    ///
-    /// Returns [Claimed::Done] with the outcome if the identity is pending and
-    /// applies, or already has an outcome record; else [Claimed::First]. A
-    /// claim dropped without being queued (the preparation refused it, or
-    /// its caller was cancelled) wakes the requests that joined it, and each
-    /// then claims again, as a first try. The claim is in memory only: a
-    /// restart forgets it, with the preparation. Waits while the store does
-    /// not answer.
-    ///
-    /// ## Errors
-    /// An internal error if the applier has stopped (a recorded outcome may
-    /// then be of a commit memory never followed), or a store error waiting
-    /// cannot clear ([recoverable]).
-    pub(crate) async fn claim(&self, id: OpId) -> Result<Claimed<'_>, ServiceError> {
-        loop {
-            if self.halted() {
-                return Err(Self::stopped());
-            }
-            let waiting = match self.join_or_begin(id) {
-                Err(waiting) => waiting,
-                Ok((reply, waiting)) => {
-                    let mut claim = Claim {
-                        pending: Some(&self.pending),
-                        id,
-                        reply: Some(reply),
-                        waiting,
-                    };
-                    // Applied already, after a reply: answer from the record,
-                    // to this caller and to any that joined meanwhile.
-                    return match self.read_outcome(&id).await? {
-                        // Checked again: the record may be that of a commit
-                        // which stopped the applier while this read waited.
-                        Some(_) if self.halted() => Err(Self::stopped()),
-                        Some(committed) => {
-                            if let Some(reply) = claim.reply.take() {
-                                let _ = reply.send(committed.clone());
-                            }
-                            Ok(Claimed::Done(committed))
-                        }
-                        None => Ok(Claimed::First(claim)),
-                    };
-                }
-            };
-            match waiting.await {
-                Ok(committed) => return Ok(Claimed::Done(committed)),
-                // Dropped without an outcome: a claim released before it was
-                // queued (claim again, as a first try), or the applier
-                // stopped (checked above). Its pending entry goes when its
-                // claim is dropped, at once; yielding lets that finish.
-                Err(_) => tokio::task::yield_now().await,
-            }
-        }
-    }
-
-    /// The claim of a new identity, for a test that queues an operation
-    /// under a claim and exercises no retry.
-    #[cfg(test)]
-    pub(crate) async fn claim_new(&self) -> Claim<'_> {
-        match self.claim(OpId::mint()).await {
-            Ok(Claimed::First(claim)) => claim,
-            _ => panic!("a new identity is neither pending nor recorded"),
-        }
-    }
-
-    /// Queue `op` under `claim`, the claim of its identity ([Self::claim]),
-    /// and wait for its outcome, which every request that joined the claim
-    /// gets too. As [Self::submit] otherwise.
+    /// [Self::submit], calling `handed_over` once `op` is in the journal's
+    /// hands: queued, or answered by a pending or recorded operation of its
+    /// identity. A login spends its nonce there ([crate::login_nonce]); a
+    /// caller cancelled before that point never calls it.
     ///
     /// ## Errors
     /// As [Self::submit].
-    pub(crate) async fn submit_claimed(
+    pub(crate) async fn submit_handing_over(
         &self,
         asm: &Arc<Assembly>,
-        mut claim: Claim<'_>,
         op: Operation,
+        handed_over: impl FnOnce(),
     ) -> Result<Committed, ServiceError> {
-        assert_eq!(
-            op.id, claim.id,
-            "an operation is queued under its own claim"
-        );
-        let reply = claim
-            .reply
-            .take()
-            .expect("a first try's claim holds its reply");
-        let waiting = claim.waiting.clone();
-        self.start(asm);
-        self.tx
-            .send(Queued { op, reply })
-            .await
-            .map_err(|_| Self::stopped())?;
-        // The applier answers it and ends its pending entry.
-        claim.pending = None;
-        drop(claim);
+        if self.halted() {
+            return Err(Self::stopped());
+        }
+        let joined = self.join_or_begin(op.id);
+        let (reply, waiting) = match joined {
+            Err(waiting) => {
+                handed_over();
+                return waiting.await.map_err(|_| Self::stopped());
+            }
+            Ok(begun) => begun,
+        };
+        // Until it is queued, the operation is this call's: cancelled or
+        // failed before that, it is no longer pending.
+        let mut unqueued = Unqueued {
+            pending: Some(&self.pending),
+            id: op.id,
+        };
+        // Applied already, after a reply: answer from the record. While the
+        // store does not answer, the caller waits, as it would for the applier.
+        match self.read_outcome(&op.id).await? {
+            // Checked again: the record may be that of a commit which stopped
+            // the applier while this read waited.
+            Some(_) if self.halted() => return Err(Self::stopped()),
+            Some(committed) => {
+                handed_over();
+                let _ = reply.send(committed);
+            }
+            None => {
+                self.start(asm);
+                self.tx
+                    .send(Queued { op, reply })
+                    .await
+                    .map_err(|_| Self::stopped())?;
+                // The applier answers it and ends its pending entry.
+                unqueued.disarm();
+                handed_over();
+            }
+        }
+        drop(unqueued);
         waiting.await.map_err(|_| Self::stopped())
     }
 
@@ -1043,40 +989,23 @@ where
     }
 }
 
-/// How [Journal::claim] found an identity.
-pub(crate) enum Claimed<'a> {
-    /// An operation of the identity applied (pending, it was joined) or has
-    /// an outcome record: its outcome.
-    Done(Committed),
-    /// Nothing of the identity is pending or recorded: the caller's request
-    /// is the first try, and holds the claim.
-    First(Claim<'a>),
-}
-
-/// The claim of an identity by its first try ([Journal::claim]), until it is
-/// queued ([Journal::submit_claimed]). Dropped before that, it ends the
-/// identity's pending entry, and the requests that joined it are woken to
-/// claim again (its reply is dropped too).
-pub(crate) struct Claim<'a> {
+/// Ends the pending entry of an operation [Journal::submit] has not queued,
+/// when dropped: its callers, the duplicates that joined it among them, get
+/// an error (its reply is dropped too).
+struct Unqueued<'a> {
     /// The journal's pending operations; `None` once the operation is queued.
     pending: Option<&'a Mutex<HashMap<OpId, Waiting>>>,
     id: OpId,
-    /// The reply the applier sends, until the operation is queued.
-    reply: Option<oneshot::Sender<Committed>>,
-    /// Where the callers wait for the outcome.
-    waiting: Waiting,
 }
 
-impl Claim<'_> {
-    /// The claimed identity.
-    pub(crate) fn id(&self) -> OpId {
-        self.id
+impl Unqueued<'_> {
+    /// The operation is queued: the applier ends its pending entry.
+    fn disarm(&mut self) {
+        self.pending = None;
     }
 }
 
-impl Drop for Claim<'_> {
-    /// End the pending entry of a claim not queued. It goes before the reply
-    /// (a field, dropped after this), so a woken joiner finds it gone.
+impl Drop for Unqueued<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.pending {
             pending

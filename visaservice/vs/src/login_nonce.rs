@@ -13,8 +13,14 @@
 //!   session), so it can never serve another actor, nor the
 //!   same node after it re-authenticates;
 //! - **one-use**: [LoginNonceStore::consume] removes the entry before it checks
-//!   anything, so a nonce is spent even when the check or the later token
-//!   validation fails;
+//!   anything, so a second presentation is refused while the first is under
+//!   way. A nonce that passes the check is only reserved ([Reservation]): it
+//!   is spent once the login reaches a verdict (a failed token validation
+//!   included) or is handed to the journal, and handed back only if the call
+//!   is cancelled before either -- a node whose call timed out can then
+//!   retry the same login. A caller that cancels learns no verdict, so the
+//!   hand-back is no oracle, and the nonce stays bound to its actor and
+//!   session;
 //! - **short-lived**: usable until its expiry ([config::LOGIN_NONCE_TTL_SECS]);
 //! - **bounded**: at most [config::LOGIN_NONCE_MAX_PER_ACTOR] unexpired
 //!   outstanding nonces per actor session; minting past that is refused
@@ -126,27 +132,31 @@ impl LoginNonceStore {
         Ok((nonce, expires))
     }
 
-    /// Spend `nonce` for a login by `actor` in VS-API session `session`.
+    /// Take `nonce` out of the store for a login by `actor` in VS-API
+    /// session `session`.
     ///
-    /// Returns true only when the nonce was issued to exactly this actor and
-    /// session and is not yet expired (`now <= expires`). The entry is removed
-    /// FIRST, whatever the outcome, so a nonce can never be presented twice --
-    /// not even after a failed attempt, and not by a different actor that
-    /// learned it.
+    /// Returns its [Reservation] only when the nonce was issued to exactly
+    /// this actor and session and is not yet expired (`now <= expires`). The
+    /// entry is removed FIRST, whatever the outcome, so a nonce can never be
+    /// presented twice -- not while a login holds it, not after a refused
+    /// presentation, and not by a different actor that learned it.
     pub(crate) fn consume(
         &self,
         nonce: &str,
         actor: IpAddr,
         session: &str,
         now: SystemTime,
-    ) -> bool {
+    ) -> Option<Reservation<'_>> {
         let mut entries = self.lock();
         let entry = entries.remove(nonce);
         Self::sweep(&mut entries, now);
-        match entry {
-            Some(e) => e.actor == actor && e.session == session && now <= e.expires,
-            None => false,
-        }
+        entry
+            .filter(|e| e.actor == actor && e.session == session && now <= e.expires)
+            .map(|entry| Reservation {
+                store: self,
+                nonce: nonce.to_string(),
+                entry: Some(entry),
+            })
     }
 
     /// Drop every entry whose expiry has passed.
@@ -161,6 +171,37 @@ impl LoginNonceStore {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A nonce taken out of the store by a login that passed its check
+/// ([LoginNonceStore::consume]). [Reservation::spend] spends it for good;
+/// dropped unspent -- the login's call was cancelled before a verdict or the
+/// handover to the journal -- it goes back into the store with its original
+/// actor, session and expiry.
+pub(crate) struct Reservation<'a> {
+    store: &'a LoginNonceStore,
+    nonce: String,
+    /// The entry taken out; `None` once spent.
+    entry: Option<Entry>,
+}
+
+impl Reservation<'_> {
+    /// Spend the nonce: the login reached a verdict, or was handed to the
+    /// journal.
+    pub(crate) fn spend(mut self) {
+        self.entry = None;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    /// Hand an unspent nonce back. An expired one is swept as usual.
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.store
+                .lock()
+                .insert(std::mem::take(&mut self.nonce), entry);
+        }
     }
 }
 
@@ -187,12 +228,62 @@ mod tests {
         LoginNonceStore::new(Duration::from_secs(300), 4)
     }
 
+    /// Consume `nonce` and spend it at once, as a login that reaches its
+    /// verdict does: whether it passed the check.
+    fn spend(
+        s: &LoginNonceStore,
+        nonce: &str,
+        actor: IpAddr,
+        session: &str,
+        now: SystemTime,
+    ) -> bool {
+        s.consume(nonce, actor, session, now)
+            .map(Reservation::spend)
+            .is_some()
+    }
+
+    #[test]
+    fn a_reservation_dropped_unspent_hands_the_nonce_back() {
+        let s = store();
+        let (n, _) = s.mint(A, "s1", t0()).unwrap();
+        let reserved = s.consume(&n, A, "s1", t0()).expect("a fresh nonce passes");
+        assert!(
+            s.consume(&n, A, "s1", t0()).is_none(),
+            "a reserved nonce cannot be presented again"
+        );
+        drop(reserved); // the login's call was cancelled
+        assert!(!spend(&s, &n, B, "s1", t0()), "still bound to its actor");
+        let (n, _) = s.mint(A, "s1", t0()).unwrap();
+        drop(s.consume(&n, A, "s1", t0()));
+        assert!(!spend(&s, &n, A, "s2", t0()), "and to its session");
+        let (n, exp) = s.mint(A, "s1", t0()).unwrap();
+        drop(s.consume(&n, A, "s1", t0()));
+        assert!(
+            !spend(&s, &n, A, "s1", exp + Duration::from_secs(1)),
+            "and keeps its expiry"
+        );
+        let (n, _) = s.mint(A, "s1", t0()).unwrap();
+        drop(s.consume(&n, A, "s1", t0()));
+        assert!(spend(&s, &n, A, "s1", t0()), "the retry gets it");
+    }
+
+    #[test]
+    fn a_spent_reservation_is_not_handed_back() {
+        let s = store();
+        let (n, _) = s.mint(A, "s1", t0()).unwrap();
+        s.consume(&n, A, "s1", t0()).unwrap().spend();
+        assert!(
+            !spend(&s, &n, A, "s1", t0()),
+            "spent at a verdict or handover"
+        );
+    }
+
     #[test]
     fn minted_nonce_is_consumed_once() {
         let s = store();
         let (n, _) = s.mint(A, "s1", t0()).unwrap();
-        assert!(s.consume(&n, A, "s1", t0()), "fresh nonce must be accepted");
-        assert!(!s.consume(&n, A, "s1", t0()), "a nonce is one-use");
+        assert!(spend(&s, &n, A, "s1", t0()), "fresh nonce must be accepted");
+        assert!(!spend(&s, &n, A, "s1", t0()), "a nonce is one-use");
     }
 
     #[test]
@@ -211,11 +302,11 @@ mod tests {
         let s = store();
         let (n, _) = s.mint(A, "s1", t0()).unwrap();
         assert!(
-            !s.consume(&n, B, "s1", t0()),
+            !spend(&s, &n, B, "s1", t0()),
             "nonce issued to A must not serve B"
         );
         assert!(
-            !s.consume(&n, A, "s1", t0()),
+            !spend(&s, &n, A, "s1", t0()),
             "a presented nonce is spent even on failure"
         );
     }
@@ -225,7 +316,7 @@ mod tests {
         let s = store();
         let (n, _) = s.mint(A, "s1", t0()).unwrap();
         assert!(
-            !s.consume(&n, A, "s2", t0()),
+            !spend(&s, &n, A, "s2", t0()),
             "nonce is bound to the VS-API session"
         );
     }
@@ -233,7 +324,7 @@ mod tests {
     #[test]
     fn not_issued_rejected() {
         let s = store();
-        assert!(!s.consume("node-minted-nonce", A, "s1", t0()));
+        assert!(!spend(&s, "node-minted-nonce", A, "s1", t0()));
     }
 
     #[test]
@@ -241,10 +332,10 @@ mod tests {
         let s = store();
         let (n1, exp) = s.mint(A, "s1", t0()).unwrap();
         assert_eq!(exp, t0() + Duration::from_secs(300));
-        assert!(s.consume(&n1, A, "s1", exp), "usable at exactly expiresAt");
+        assert!(spend(&s, &n1, A, "s1", exp), "usable at exactly expiresAt");
         let (n2, exp2) = s.mint(A, "s1", t0()).unwrap();
         assert!(
-            !s.consume(&n2, A, "s1", exp2 + Duration::from_secs(1)),
+            !spend(&s, &n2, A, "s1", exp2 + Duration::from_secs(1)),
             "unusable after expiresAt"
         );
     }
@@ -267,7 +358,7 @@ mod tests {
         // Another actor has its own quota.
         assert!(s.mint(B, "s1", t0()).is_ok());
         // Consuming one frees a slot.
-        assert!(s.consume(&minted[0], A, "s1", t0()));
+        assert!(spend(&s, &minted[0], A, "s1", t0()));
         assert!(s.mint(A, "s1", t0()).is_ok());
         // After expiry every slot is free again.
         let later = t0() + Duration::from_secs(301);
@@ -294,7 +385,7 @@ mod tests {
         s.mint(A, "s1", t0()).unwrap();
         s.mint(B, "s1", t0()).unwrap();
         let later = t0() + Duration::from_secs(301);
-        assert!(!s.consume("nothing", A, "s1", later));
+        assert!(!spend(&s, "nothing", A, "s1", later));
         assert!(s.lock().is_empty(), "expired entries are swept on consume");
     }
 }
