@@ -189,9 +189,14 @@ For the J4 and J5 plans to take in before they start:
   On a local store that is part of the measured 100 ms; against a store
   with a long round trip, 100 nodes could approach the relay's 5 s
   bootstrap timeout. Batch the reads if a deployment's store is remote.
+- **A start rechecks every live visa.** Freshness state is held in memory
+  only, so every start records one attribute obligation over every actor
+  before its first pass; J5's housekeeper must keep that rule when the
+  ledger goes, and absorb the apply's re-flush and its retries.
 - **The revocation ledger is down to one writer:** administrative
   trusted-service changes (`admin_service`: a cache flush and a change
-  notice). J5 moves them onto the applier and deletes the ledger, its
+  notice), with the install's re-flush and the start's obligation above
+  written the same way. J5 moves them onto the applier and deletes the ledger, its
   barrier, its passes and `VsEvent::Reconcile`.
 - **The netns scripts that match sweep lines** (`attr-query-test.sh`,
   `oidc-file-interplay-test.sh`) wait for the obligation pass of an

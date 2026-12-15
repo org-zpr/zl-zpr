@@ -252,6 +252,17 @@ the service stopped is lost; its caller never got a reply and retries with
 the same identity. Nodes resend until they get an acknowledgement (see
 "Messages from nodes"), and the housekeeper rediscovers its work from state.
 
+Freshness state is held in memory only, so a start trusts none of it: the
+per-actor trusted-service revisions, the invalidation generations and the
+flush counts of the previous run are gone, and the trusted-service stores
+reload fresh. So every start owes one full refresh-and-sweep pass, recorded
+before it listens: the pass refreshes every actor behind a live visa and
+judges every live visa, and visa requests that overlap it are refused, as
+during any pass. A visa the previous run kept on data it would have
+rechecked, had it not stopped, is judged on the reloaded data. Until J5 the pass is an
+attribute obligation recorded at start, and a start that cannot record it
+fails (see "A start trusts no in-memory freshness").
+
 ### What the journal holds and what it does not
 
 The journal holds the log position and the outcome record of each committed
@@ -1031,7 +1042,7 @@ to the control path keeps them passing:
   lands after the install began preparing reaches only the store published
   then, so the apply flushes the rebuilt store again once it is published,
   under the revocation obligation, and queues the reconcile, retrying until
-  the flush succeeds. A rebuilt OIDC store is not flushed again: it starts at
+  the flush succeeds or a later install has replaced that store. A rebuilt OIDC store is not flushed again: it starts at
   a fresh revision, which invalidates the old claims as a flush would. The flush counts itself
   before it picks its store and the apply reads the counts after it
   publishes, so every flush is either seen by the apply or reaches the new
@@ -1055,7 +1066,29 @@ to the control path keeps them passing:
   visas are decided by their peering, and the node, just authenticated, is
   known. The join records no obligation, and no longer reserves an
   obligation number. After J3 the revocation ledger keeps only the
-  administrative trusted-service changes, until J5.
+  administrative trusted-service changes, the install's re-flush of a
+  rebuilt store and the start's obligation, until J5.
+- **A start trusts no in-memory freshness (J3b, gate answer
+  `startup-recheck`).** The per-actor trusted-service revisions, the
+  invalidation generations and the flush counts live in memory, so every
+  start records one attribute obligation over every actor, after it
+  revokes the visas the previous run never commit-checked and before its
+  first pass and before it listens. Its pass refreshes every actor behind a
+  live visa and judges every live visa; a start that cannot record the
+  obligation fails, as it fails on any other store write it needs. One rule
+  covers every way a run can stop while a follow-up it owed was still in
+  memory: for example, after an install's commit and before its apply's
+  flush of a rebuilt store recorded its obligation. No durable "a start
+  pass is due" record is needed: a start that stops before its pass
+  completes leaves the obligation for the next start. The cost is one full
+  pass per start, during which the in-progress mark refuses overlapping
+  visa requests as any pending obligation does. Rejected: recording an
+  obligation in the install's commit whenever it rebuilds a queryable
+  store. A pass could complete on the rebuilt store's stale data before
+  the apply's flush lands, so closing the gap would need a barrier between
+  that flush and the pass: a new synchronisation edge in code J5 removes.
+  J5's housekeeper keeps the rule: its first round after a start treats
+  every actor's freshness as unknown.
 - **A policy install fits in one operation (J3b measurement).** On the
   10,000-actor network with 9,900 live visas, all judged and revoked, the
   plan takes about 100 ms, the commit 40 ms and the apply 3 ms (local
