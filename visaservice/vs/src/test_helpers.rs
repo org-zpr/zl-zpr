@@ -398,19 +398,47 @@ pub struct TrustedServiceSpec<'a> {
 /// policy providing every `ServiceType::Trusted(api)` service, plus a
 /// `TrustedService` record per spec carrying an `expiration_seconds`.
 pub fn make_trusted_services_policy(specs: &[TrustedServiceSpec]) -> Vec<u8> {
-    let services: Vec<Service> = specs
-        .iter()
-        .map(|spec| Service {
-            id: spec.id.to_string(),
-            endpoints: Vec::new(),
-            kind: ServiceType::Trusted(spec.api.to_string()),
-        })
-        .collect();
+    make_trusted_services_policy_allowing(specs, &[], None)
+}
+
+/// As [make_trusted_services_policy], plus each `(service_id, port)` (TCP):
+/// provided by the join policy, and open to clients under one ALLOW
+/// communication policy, conditioned on the client's `(key, value)` from
+/// `client_cond` if given. With any service, a second join policy admits
+/// every node. A policy whose flows can depend on an attribute a trusted
+/// service vends.
+pub fn make_trusted_services_policy_allowing(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+) -> Vec<u8> {
+    let trusted = specs.iter().map(|spec| Service {
+        id: spec.id.to_string(),
+        endpoints: Vec::new(),
+        kind: ServiceType::Trusted(spec.api.to_string()),
+    });
+    let allowed = services.iter().map(|(service_id, port)| Service {
+        id: service_id.to_string(),
+        endpoints: vec![Scope {
+            protocol: 6, // TCP
+            flag: None,
+            port: Some(*port),
+            port_range: None,
+        }],
+        kind: ServiceType::Regular,
+    });
     let jp = JoinPolicy {
         conditions: Vec::new(),
         flags: PFlags::default(),
-        provides: Some(services),
+        provides: Some(trusted.chain(allowed).collect()),
     };
+    // A node join policy too, once flows are allowed: the flows run between
+    // adapters docked at nodes, which an install of this policy must keep.
+    let node_jp = (!services.is_empty()).then(|| JoinPolicy {
+        conditions: Vec::new(),
+        flags: PFlags::node(false),
+        provides: None,
+    });
 
     let mut msg = capnp::message::Builder::new_default();
     {
@@ -418,7 +446,15 @@ pub fn make_trusted_services_policy(specs: &[TrustedServiceSpec]) -> Vec<u8> {
         policy_bldr.set_created("2024-01-01T00:00:00Z");
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
-        jp.write_to(&mut policy_bldr.reborrow().init_join_policies(1).get(0));
+        let mut jps = policy_bldr
+            .reborrow()
+            .init_join_policies(1 + node_jp.is_some() as u32);
+        jp.write_to(&mut jps.reborrow().get(0));
+        if let Some(node_jp) = &node_jp {
+            node_jp.write_to(&mut jps.reborrow().get(1));
+        }
+        init_allow_tcp_com_policies(&mut policy_bldr, services);
+        set_client_cond(&mut policy_bldr, client_cond);
 
         let records: Vec<TrustedService> = specs
             .iter()
@@ -554,15 +590,7 @@ fn make_allow_tcp_policy(services: &[(&str, u16)], client_cond: Option<(&str, &s
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
         init_allow_tcp_com_policies(&mut policy_bldr, services);
-        if let Some((cond_key, cond_value)) = client_cond {
-            let mut coms = policy_bldr.reborrow().get_com_policies().unwrap();
-            for i in 0..coms.len() {
-                let mut cond = coms.reborrow().get(i).init_client_conds(1).get(0);
-                cond.set_key(cond_key);
-                cond.set_op(capnp_policy::AttrOp::Eq);
-                cond.init_value(1).set(0, cond_value);
-            }
-        }
+        set_client_cond(&mut policy_bldr, client_cond);
     }
     let mut bytes = Vec::new();
     capnp::serialize::write_message(&mut bytes, &msg).unwrap();
@@ -572,6 +600,27 @@ fn make_allow_tcp_policy(services: &[(&str, u16)], client_cond: Option<(&str, &s
         crate::config::POLICY_MIN_COMPILER_PATCH,
         &bytes,
     )
+}
+
+/// Condition the client of every communication policy in `policy_bldr` on its
+/// `(key, value)` attribute from `client_cond`. Does nothing for `None`.
+fn set_client_cond(
+    policy_bldr: &mut capnp_policy::policy::Builder<'_>,
+    client_cond: Option<(&str, &str)>,
+) {
+    let Some((cond_key, cond_value)) = client_cond else {
+        return;
+    };
+    if !policy_bldr.has_com_policies() {
+        return;
+    }
+    let mut coms = policy_bldr.reborrow().get_com_policies().unwrap();
+    for i in 0..coms.len() {
+        let mut cond = coms.reborrow().get(i).init_client_conds(1).get(0);
+        cond.set_key(cond_key);
+        cond.set_op(capnp_policy::AttrOp::Eq);
+        cond.init_value(1).set(0, cond_value);
+    }
 }
 
 /// Write one unconditional ALLOW communication policy per `(service_id, port)` (TCP) into

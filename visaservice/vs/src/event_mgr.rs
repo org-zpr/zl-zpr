@@ -15,7 +15,7 @@ use zpr::vsapi::v1::DisconnectReason;
 use crate::actor_attributes::refresh_actors;
 use crate::assembly::Assembly;
 use crate::db::Obligation;
-use crate::error::ServiceError;
+use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::EVENT;
 use crate::policy_mgr::PolicySnapshot;
 use crate::visa_reconciler::revalidate_visas;
@@ -91,6 +91,32 @@ pub async fn launch(asm: Arc<Assembly>, mut event_rx: mpsc::Receiver<VsEvent>) {
         }
     }
     info!(target: EVENT, "event manager shutting down");
+}
+
+/// Record the attribute obligation every start owes, then queue the start's
+/// first reconciler pass.
+///
+/// Freshness state is held in memory only, so a start trusts none of it: the
+/// per-actor trusted-service revisions, the invalidation generations and the
+/// flush counts of the previous run are gone, and the stores reload fresh. A
+/// visa the previous run kept on data it would have rechecked (a flush whose
+/// follow-up was still in memory when it stopped) has nothing pending to say
+/// so. The obligation names no actor, so the pass refreshes every actor
+/// behind a live visa and judges every live visa. It also satisfies whatever
+/// the previous run left pending. The rule renews itself: a start that stops
+/// before its pass completes leaves the obligation for the next one.
+///
+/// ## Errors
+/// The obligation cannot be recorded. The start must then fail: without it,
+/// such a visa stays live with nothing pending.
+pub(crate) async fn begin_startup_pass(asm: &Assembly) -> Result<(), StoreError> {
+    drop(
+        asm.revocations
+            .begin(Obligation::attributes(Vec::new()))
+            .await?,
+    );
+    asm.event_mgr.kick_reconcile();
+    Ok(())
 }
 
 /// One reconciler pass (zl-zipline#289; see [crate::revocation] for the invariant).
@@ -487,6 +513,47 @@ pub(crate) mod tests {
                 .contains(&id),
             "the restarted visa service must revoke the visa"
         );
+    }
+
+    /// Freshness state is held in memory only, so a start trusts none of it: a
+    /// start with nothing pending still records one attribute obligation, and
+    /// its first pass completes it.
+    #[tokio::test]
+    async fn test_a_clean_start_records_one_obligation_and_completes_one_pass() {
+        let (asm, _addr, _id, db) = zode_with_visa("zode-start-a.zpr").await;
+        drop(asm);
+        let (restarted, _event_rx) = crate::assembly::tests::new_assembly_on_db(db).await;
+        let restarted = Arc::new(restarted);
+        assert!(
+            pending(&restarted).await.is_empty(),
+            "nothing was left pending"
+        );
+
+        begin_startup_pass(&restarted).await.unwrap();
+        assert_eq!(
+            pending(&restarted).await,
+            vec![Obligation::attributes(Vec::new())],
+            "the start records one obligation over every actor"
+        );
+        reconcile_obligations(&restarted).await;
+        assert!(
+            pending(&restarted).await.is_empty(),
+            "its pass completes it"
+        );
+    }
+
+    /// A start whose obligation cannot be recorded does not come up: without
+    /// it, a visa kept on data the previous run never rechecked would stay live
+    /// with nothing pending.
+    #[tokio::test]
+    async fn test_a_start_whose_obligation_write_fails_does_not_come_up() {
+        let (asm, _addr, _id, db) = zode_with_visa("zode-start-b.zpr").await;
+        drop(asm);
+        let (restarted, _event_rx) = crate::assembly::tests::new_assembly_on_db(db.clone()).await;
+        db.set_key_fault("revoke:", crate::db::FaultMode::Reject);
+        let started = begin_startup_pass(&restarted).await;
+        db.set_key_fault("revoke:", crate::db::FaultMode::None);
+        assert!(started.is_err(), "the start must fail");
     }
 
     // ---- zl-zipline#290: durable disconnect revocation (changed by the control

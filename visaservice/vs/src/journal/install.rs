@@ -968,15 +968,19 @@ pub(crate) mod tests {
     use crate::assembly::tests::{
         new_assembly_for_tests, new_assembly_on_db, new_assembly_with_event_rx_and_db,
     };
+    use crate::db::Obligation;
     use crate::db::{FakeDb, FaultMode};
     use crate::event_mgr::tests::make_node_join_policy;
     use crate::journal::join::tests::bootstrap_node;
     use crate::test_helpers::{
-        TS_KEY, build_sweep_asm, create_sweep_visa, make_node_actor_defexp,
-        policy_with_peerings_and_node_cns, register_ts, seed_source_attr, stored_attr,
+        TS_KEY, TrustedServiceSpec, build_sweep_asm, create_sweep_visa,
+        make_actor_with_services_defexp, make_adapter_actor_defexp, make_node_actor_defexp,
+        make_trusted_services_policy_allowing, policy_with_peerings_and_node_cns, register_ts,
+        seed_source_attr, stored_attr,
     };
     use crate::visareq_worker::race_gate;
     use libeval::attribute::{Attribute, key};
+    use std::path::{Path, PathBuf};
     use tokio::sync::mpsc;
     use zpr::policy_types::{Scope as PolicyScope, Service, ServiceType};
 
@@ -1305,69 +1309,143 @@ pub(crate) mod tests {
         );
     }
 
+    /// The trusted service of [attr_policy]: a file store `attrfile` vending
+    /// `color` as `user.color`, its records expiring after `secs`.
+    fn attrfile_spec(secs: u32) -> TrustedServiceSpec<'static> {
+        TrustedServiceSpec {
+            id: "attrfile",
+            api: "file",
+            expiration_seconds: Some(secs),
+            mappings: &["color -> user.color"],
+            identity: &[],
+            oidc: None,
+            attr_query: None,
+        }
+    }
+
+    /// The policy of [attr_visa_fixture]: [attrfile_spec] with `secs`, and
+    /// `svc:web` (TCP 80) open to clients whose `user.color` is red.
+    /// Installing it with another `secs` rebuilds the store.
+    fn attr_policy(secs: u32) -> Vec<u8> {
+        make_trusted_services_policy_allowing(
+            &[attrfile_spec(secs)],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+        )
+    }
+
+    /// A live visa that depends on an attribute a trusted service vends. Over
+    /// `db`, the policy is [attr_policy], and the attribute file in `dir`
+    /// gives the sweep's client adapter (cn `src`) the color red. Both sweep
+    /// adapters dock at one node, the provider offers `svc:web`, and the
+    /// client's visa to it has been through a pass, which kept it.
+    /// Returns the assembly, the attribute file, the visa's requesting node
+    /// and the visa.
+    async fn attr_visa_fixture(
+        db: Arc<FakeDb>,
+        dir: &Path,
+    ) -> (Arc<Assembly>, PathBuf, IpAddr, u64) {
+        let attrs = dir.join("attrfile.json");
+        std::fs::write(
+            &attrs,
+            r#"{"device.zpr.adapter.cn": {"src": {"color": ["red"]}}}"#,
+        )
+        .unwrap();
+        let (asm, event_rx) = crate::assembly::tests::new_assembly_on(
+            db,
+            None,
+            Some(attr_policy(3600)),
+            dir.to_path_buf(),
+        )
+        .await;
+        std::mem::forget(event_rx);
+        let node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp(&node.to_string(), "na", "10.0.0.1:1"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        asm.topo_mgr.add_node(node).unwrap();
+        for adapter in [
+            make_adapter_actor_defexp("fd5a:5052:4000::a", "src"),
+            make_actor_with_services_defexp(
+                libeval::attribute::ROLE_ADAPTER,
+                "fd5a:5052:4000::b",
+                &["svc:web"],
+                "dst",
+            ),
+        ] {
+            asm.actor_mgr
+                .add_adapter_via_node(&adapter, &node, &Default::default())
+                .await
+                .unwrap();
+        }
+        let asm = Arc::new(asm);
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        let visa = create_sweep_visa(&asm, &node, vinst).await;
+        drop(
+            asm.revocations
+                .begin(Obligation::attributes(Vec::new()))
+                .await
+                .unwrap(),
+        );
+        crate::event_mgr::reconcile_obligations(&asm).await;
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("red".to_string()),
+            "the pass gave the client its color"
+        );
+        assert!(!revoked(&asm, node, visa).await, "the pass kept the visa");
+        (asm, attrs, node, visa)
+    }
+
+    /// Whether the visa `visa` held by `node` is revoked.
+    async fn revoked(asm: &Assembly, node: IpAddr, visa: u64) -> bool {
+        asm.visa_mgr
+            .get_pending_revoke_visa_ids_for_node(&node)
+            .await
+            .unwrap()
+            .contains(&visa)
+    }
+
+    /// Whether the published `attrfile` store has withdrawn the client's color.
+    async fn color_withdrawn(asm: &Assembly) -> bool {
+        let src = [("device.zpr.adapter.cn".to_string(), "src".to_string())];
+        asm.ts_mgr
+            .get_attributes_from_source_for_actor("attrfile", &src)
+            .await
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|attrs| attrs.is_empty()))
+    }
+
     /// A cache flush (or an empty change notice) of a trusted service that
     /// lands while an install rebuilds that service is not lost: the flush
     /// reached the store published then, not the install's rebuilt one, but
     /// once the install publishes, the rebuilt store is flushed too. So an
     /// attribute withdrawn before the flush is gone from the published store,
-    /// and the reconcile the flush queues revokes the visas relying on it.
+    /// and the pass the flush queues revokes the visa relying on it.
     /// Checked for a flush while the install prepares and for one between its
     /// plan and its apply.
     #[tokio::test]
     async fn test_a_flush_during_an_install_reaches_the_published_store() {
-        use crate::test_helpers::{TrustedServiceSpec, make_trusted_services_policy};
         for park in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let attrs = dir.path().join("attrfile.json");
-            std::fs::write(
-                &attrs,
-                r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
-            )
-            .unwrap();
-            let file_spec = |secs: u32| TrustedServiceSpec {
-                id: "attrfile",
-                api: "file",
-                expiration_seconds: Some(secs),
-                mappings: &["color -> user.color"],
-                identity: &[],
-                oidc: None,
-                attr_query: None,
-            };
-            let (asm, event_rx) = crate::assembly::tests::new_assembly_on(
-                Arc::new(FakeDb::new()),
-                None,
-                Some(make_trusted_services_policy(&[file_spec(3600)])),
-                dir.path().to_path_buf(),
-            )
-            .await;
-            std::mem::forget(event_rx);
-            let asm = Arc::new(asm);
+            let (asm, attrs, node, visa) =
+                attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
             let before = asm.policy_mgr.get_current_snapshot().vinst();
-            let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
-            let withdrawn = || async {
-                asm.ts_mgr
-                    .get_attributes_from_source_for_actor("attrfile", &alice)
-                    .await
-                    .iter()
-                    .all(|r| r.as_ref().is_ok_and(|attrs| attrs.is_empty()))
-            };
-            assert!(!withdrawn().await, "the store starts with alice's color");
 
-            // The install rebuilds the store, which reads alice's color; then
-            // the color is withdrawn and the service flushed.
+            // The install rebuilds the store, which reads the client's color;
+            // then the color is withdrawn and the service flushed.
             let id = OpId::mint();
             let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
             if !park {
                 race_gate::disarm(&id.gate_addr());
             }
-            let op = prepared_op(
-                &asm,
-                make_trusted_services_policy(&[file_spec(7200)]),
-                None,
-                id,
-            )
-            .await;
-            std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"alice": {}}}"#).unwrap();
+            let op = prepared_op(&asm, attr_policy(7200), None, id).await;
+            std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"src": {}}}"#).unwrap();
             let installing = tokio::spawn({
                 let asm = asm.clone();
                 async move { asm.journal.submit(&asm, op).await }
@@ -1383,9 +1461,13 @@ pub(crate) mod tests {
             let committed = installing.await.unwrap().unwrap();
             assert_eq!(committed.outcome, Outcome::Applied, "park={park}");
             assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), before + 1);
+            assert!(
+                !revoked(&asm, node, visa).await,
+                "the install keeps the visa, park={park}"
+            );
 
             tokio::time::timeout(Duration::from_secs(5), async {
-                while !withdrawn().await {
+                while !color_withdrawn(&asm).await {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -1393,7 +1475,61 @@ pub(crate) mod tests {
             .unwrap_or_else(|_| {
                 panic!("the published store keeps a withdrawn attribute, park={park}")
             });
+            crate::event_mgr::reconcile_obligations(&asm).await;
+            assert!(
+                revoked(&asm, node, visa).await,
+                "the queued pass revokes the visa the withdrawn attribute allowed, park={park}"
+            );
         }
+    }
+
+    /// A start trusts none of the freshness state a previous run held in
+    /// memory. Here an install rebuilds a store, a flush reaches the old
+    /// store meanwhile (its own obligation, if any, already complete), and
+    /// the service stops after the install's commit, before its apply flushes
+    /// the rebuilt store again and records that flush's obligation (the apply
+    /// is memory only, so stopping before it leaves the same store). Nothing
+    /// is pending, yet the visa the install kept relies on an attribute the
+    /// reloaded store no longer vends: the start's own pass revokes it.
+    #[tokio::test]
+    async fn test_a_crash_before_the_reflush_is_recorded_is_rechecked_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(FakeDb::new());
+        let (asm, attrs, node, visa) = attr_visa_fixture(db.clone(), dir.path()).await;
+
+        let id = OpId::mint();
+        let (parked, _resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterCommit);
+        let op = prepared_op(&asm, attr_policy(7200), None, id).await;
+        std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"src": {}}}"#).unwrap();
+        asm.ts_mgr.flush_one("attrfile").await.unwrap();
+        let _parked_install = tokio::spawn({
+            let asm = asm.clone();
+            async move { asm.journal.submit(&asm, op).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the install must reach its commit");
+        race_gate::disarm(&id.gate_addr());
+
+        let (restarted, _event_rx) =
+            crate::assembly::tests::new_assembly_on(db, None, None, dir.path().to_path_buf()).await;
+        let restarted = Arc::new(restarted);
+        assert!(
+            crate::db::RevocationRepo::new(restarted.state_db.clone())
+                .list()
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is left pending"
+        );
+        crate::event_mgr::begin_startup_pass(&restarted)
+            .await
+            .unwrap();
+        crate::event_mgr::reconcile_obligations(&restarted).await;
+        assert!(
+            revoked(&restarted, node, visa).await,
+            "the start's pass revokes the visa the withdrawn attribute allowed"
+        );
     }
 
     /// A flush again of a rebuilt store that fails is retried until it

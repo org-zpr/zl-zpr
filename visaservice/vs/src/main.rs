@@ -538,10 +538,19 @@ async fn main() -> std::process::ExitCode {
     }
     js.spawn_local(signal_worker::launch(asm.clone()));
     js.spawn_local(event_mgr::launch(asm.clone(), event_rx));
-    // Satisfy the revocation obligations a previous run left pending (a crash, or a
-    // sweep that had not completed) (zl-zipline#289). The auth-expiry sweeper re-kicks from
-    // here on.
-    asm.event_mgr.kick_reconcile();
+    // Freshness state is held in memory only, so a start trusts none of it: record
+    // one attribute obligation over every actor and queue its pass, which also
+    // satisfies the obligations a previous run left pending (a crash, or a sweep that
+    // had not completed) (zl-zipline#289). Fail closed if it cannot be recorded. The
+    // auth-expiry sweeper re-kicks from here on.
+    if let Err(e) = event_mgr::begin_startup_pass(&asm).await {
+        return exit_after_startup_error(
+            &format!("failed to record the startup revocation obligation: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
+    }
 
     // zl-zipline#285: hydration is done. Perform the initial
     // self-authorization, with a time limit, and only then start listening
