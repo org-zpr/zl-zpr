@@ -139,6 +139,9 @@ trusted services is named in policy rather than discovered.
 - **Attributes expire.** The system tracks lifetimes and will not grant or
   sustain a visa on expired attributes. Expirations are usually set by the
   source; **policy can shorten them but not extend them**.
+- **Only a declared source vouches.** An attribute from a trusted service
+  the policy does not declare (one a later policy dropped, say) is treated
+  as expired: it grants nothing, and a deny keyed on it still fires.
 - **An identity has a lifetime too** — the minimum across all the
   authentications composing it, again reducible by policy. On expiry the
   endpoint must re-authenticate to keep using the network. Bootstrap (RSA)

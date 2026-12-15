@@ -1022,7 +1022,8 @@ to the control path keeps them passing:
   the commit back.
 - **A policy install reads no attributes (J3b).** An install that changes
   a trusted service's declaration (new, or declared differently, so its
-  store is rebuilt) does not refresh what that service vouches for: to its
+  store is rebuilt; or no longer declared at all) does not refresh what
+  that service vouches for: to its
   plan, those attributes are unknown, and unknown means no. Every stored
   actor behind a live visa, and every connected node, that holds an
   attribute from such a service, or its claims stamp, has its visas revoked
@@ -1032,7 +1033,9 @@ to the control path keeps them passing:
   decision function. No actor's attributes are written. The rebuilt store
   starts at a new revision, so the actor's next visa request refreshes it
   against the new store and is decided on what that store says (from J5,
-  the housekeeper refreshes it). A connected node is judged, and its
+  the housekeeper refreshes it). A removed service has no store: what an
+  actor holds from it stays on its record until it expires, and the
+  evaluator treats it as expired meanwhile, so it grants nothing. A connected node is judged, and its
   services recalculated, on the attributes it holds (interim, until J5
   decides how nodes are refreshed). For any install, a stored actor whose
   record does not decode is unknown too: it is never taken for an absent
