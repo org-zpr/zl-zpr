@@ -1398,7 +1398,8 @@ peer's ZDP-R sender for an old sequence number, and a stale `SaEstablished`
 could install an old session's SA and peer certificate on the new peer.
 
 - **Encoding.** Each peer-table slot has a generation, advanced when its peer
-  is removed: `id = generation * MAX_ACTIVE_LINKS + slot + 1`. Generation 0
+  is removed: `id = generation * MAX_ACTIVE_LINKS + slot + 1` (the shared
+  `SlotIds` helper in `slot_ids.rs`, which the DLT uses too). Generation 0
   gives `slot + 1`, so the internal links stay 1 and 2. The generation wraps
   to 0 before the ID would overflow a `u32`, after about 4.19 million reuses
   of one slot; stale work ends long before that, when the old `PeerState` is
@@ -1420,9 +1421,38 @@ could install an old session's SA and peer certificate on the new peer.
   would change); aborting per-peer tasks on removal (misses queued messages,
   and the next task added is easy to forget); delaying slot reuse (only
   narrows the window).
-- **Not covered:** the tether IDs of the peer forwarding table and the dock
-  lookup table still use `slot + 1`. Sweeping them is a separate issue, and
-  must respect "No DLT ID quarantine", below.
+- **Tether IDs.** DLT IDs use the same encoding through the same helper
+  ("DLT IDs are never reused", below). PFT IDs keep `slot + 1`: they go on
+  the wire on Zode links, and the 60 s `STREAM_ID_REUSE_GRACE` quarantine
+  already keeps a freed PFT ID from being handed out while anything could
+  still act on it
+  ([zl-zipline#367](https://github.com/org-zpr/zl-zipline/issues/367)).
+
+**DLT IDs are never reused** either
+([zl-zipline#367](https://github.com/org-zpr/zl-zipline/issues/367)).
+`DockLookupTable::remove` checked only that a slot was occupied, so a late or
+duplicate Unbind Egress Stream Indication (type 13), arriving after its slot
+was freed and granted again, would remove the new binding, and that flow
+would be dropped until its visa expired. No sender unbinds twice today, but
+nothing enforced it, and the slab's free list hands a freed slot out first.
+
+- **Encoding.** DLT IDs encode a per-slot generation like link IDs
+  (`generation * 2^20 + slot + 1`). Each entry stores the ID it was inserted
+  under; `get`, `inspect` and `remove` act only on an entry whose ID matches,
+  and `remove` advances the slot's generation. `insert` computes the ID and
+  inserts under one writer guard, as the peer table does. DLT IDs travel only
+  between a Zode's node and its own adapter, in the 32-bit stream ID, so
+  nothing on the wire changes.
+- **Wrap.** A slot has 4095 generations before its ID repeats. The wrap is
+  counted in bind/unbind cycles of one slot, while a stale unbind or packet
+  waits only for one internal queue hop, so it is acceptable. Past a wrap,
+  the expand, MICV and classifier checks still stop a stale packet.
+- **No quarantine.** A freed slot is still reused at once; only its ID
+  changes, so "No DLT ID quarantine" (below) holds.
+- **Rejected:** making the three unbind senders send at most once by
+  construction (each sender would need its own guarantee, and the
+  receiver-side check covers all of them); doing nothing (the gap is latent,
+  but a new sender could open it silently).
 
 ### Deferred
 
@@ -2333,7 +2363,11 @@ peer in the same slot.
 
 **No DLT ID quarantine** (operator, gate g214). A packet can reach a reused
 slot: the fast path copies the DLT ID out of the PFT entry, and the slot can
-be unbound and granted to another binding before the DLT lookup.
+be unbound and granted to another binding before the DLT lookup. Since
+zl-zipline#367 the reused slot has a new ID ("DLT IDs are never reused",
+above), so a stale packet misses the table and is dropped as
+`UnknownStreamId`. Only once the slot's ID has wrapped does it reach the new
+binding, and the checks that follow remain the defence for that case.
 `compress::expand` refuses a body too short for the new binding's
 classifier (`BadStructure`), and a body it does expand fails the A2A MICV
 check unless it reconstructs exactly the original packet (and, for a keyed
@@ -2366,7 +2400,7 @@ and an occupancy counter are out of scope (gate g214 q6, q7).
 | The adapter's handler (`handle_unbind_indication`, `adapter::unbind_stream`) | `mgmt/handlers.rs`, `mgmt/adapter.rs` |
 | `expand` returns an error; `actor_input` drops it as `BadStructure`, and a packet its stream's classifier does not admit as `ClassifierMismatch` (`Ip5TupleTc::classify_packet`); the classifier refuses a truncated ICMP, ICMPv6 or IPv6 extension header instead of panicking | `compress.rs`, `fastpath.rs`, `tc.rs`, `counters.rs`, `classifier.rs` |
 | The retry worker holds no RCU guard while it waits, and stops once its peer is gone; a link ID is never reused (`launch`; `PeerTable::get`) | `zdpr_worker.rs`, `peer_table.rs` |
-| Unit tests: `test_revoke_returns_the_removed_bindings_egress`, `test_revocation_unbinds_the_local_egress`, `test_revocation_removes_the_dlt_entry`, `test_expiry_sweep_unbinds_the_local_egress_after_the_grace`, `test_link_loss_unbinds_the_local_egress`, `test_match_eject_unbinds_the_local_egress`, `test_reset_unbinds_the_local_egress`, `test_a_zode_link_egress_is_not_unbound`, `test_a_rebind_unbinds_the_replaced_local_egress`, `test_a_refused_rebind_unbinds_its_grant`, `test_an_abandoned_grant_is_unbound`, `test_a_grant_for_a_refused_bind_is_unbound`, `test_a_used_grant_is_not_unbound`, `test_expand_rejects_truncated_headers`, `test_expand_rejects_a_bad_ipv4_header_length`, `test_actor_input_drops_a_short_body_as_bad_structure`, `test_actor_input_drops_a_packet_on_a_reused_dlt_id_as_micv_failure`, `test_actor_input_drops_an_icmp_packet_the_reused_dlt_id_does_not_admit`, `test_actor_input_drops_a_truncated_icmp_body_with_a_valid_micv`, `test_truncated_l4_and_extension_headers_are_refused`, `test_an_idle_worker_does_not_pin_the_rcu_epoch` | `visa_table.rs`, `assembly.rs`, `mgmt/node.rs`, `compress.rs`, `fastpath.rs`, `zdpr_worker.rs` |
+| Unit tests: `test_revoke_returns_the_removed_bindings_egress`, `test_revocation_unbinds_the_local_egress`, `test_revocation_removes_the_dlt_entry`, `test_expiry_sweep_unbinds_the_local_egress_after_the_grace`, `test_link_loss_unbinds_the_local_egress`, `test_match_eject_unbinds_the_local_egress`, `test_reset_unbinds_the_local_egress`, `test_a_zode_link_egress_is_not_unbound`, `test_a_rebind_unbinds_the_replaced_local_egress`, `test_a_refused_rebind_unbinds_its_grant`, `test_an_abandoned_grant_is_unbound`, `test_a_grant_for_a_refused_bind_is_unbound`, `test_a_used_grant_is_not_unbound`, `test_expand_rejects_truncated_headers`, `test_expand_rejects_a_bad_ipv4_header_length`, `test_actor_input_drops_a_short_body_as_bad_structure`, `test_actor_input_drops_a_packet_on_a_reused_dlt_id_as_micv_failure`, `test_actor_input_drops_an_icmp_packet_the_reused_dlt_id_does_not_admit`, `test_actor_input_drops_a_truncated_icmp_body_with_a_valid_micv`, `test_actor_input_drops_a_packet_on_a_stale_dlt_id_as_unknown`, `test_dlt_reused_slot_gets_a_new_id_and_old_id_is_stale` (zl-zipline#367), `test_truncated_l4_and_extension_headers_are_refused`, `test_an_idle_worker_does_not_pin_the_rcu_epoch` | `visa_table.rs`, `assembly.rs`, `mgmt/node.rs`, `compress.rs`, `fastpath.rs`, `adapter_tables.rs`, `zdpr_worker.rs` |
 
 ### VS-API liveness (#292)
 
