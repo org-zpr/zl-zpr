@@ -513,6 +513,42 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// An ack counts for a link only as it was sent: an install that changes
+    /// the answering end's entry for the link (here its link id), at the
+    /// same peer address, takes the owner's `peer` away until the answering
+    /// end acks the changed link, and that ack bumps the owner with it.
+    #[tokio::test]
+    async fn test_a_changed_link_is_held_back_until_the_answering_end_acks_it() {
+        local(async {
+            let (h, net, nodes) = settled(28).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            let link_of = |node: IpAddr, peer: IpAddr| {
+                let (version, links) = h.asm.node_topologies.desired(&node).unwrap();
+                let link = links.into_iter().find(|link| link.zpr_addr == peer);
+                (version, link.expect("the link is in the topology"))
+            };
+            // Down, so the link's `peer` rests on b's ack alone.
+            ab_down(&nodes).await;
+            assert!(link_of(a, b).1.peer.is_some(), "b acked the link");
+
+            // b holds the changed link unacked; the same pair under a new id.
+            nodes[2].vss.set_reply(Reply::Hang);
+            let changed = net.clone().without_link("a", "b").link("b", "a");
+            assert!(h.install(&changed).await.is_success());
+            assert_eq!(link_of(b, a).1.link_id, "b-a", "b is sent the new link");
+            let (held_at, held) = link_of(a, b);
+            assert!(held.peer.is_none(), "held back until b acks the new link");
+
+            nodes[2].vss.set_reply(Reply::Ack);
+            eventually("b's ack gives a the link's peer", || async {
+                let (version, link) = link_of(a, b);
+                (version > held_at && link.peer.is_some()).then_some(())
+            })
+            .await;
+        })
+        .await;
+    }
+
     /// A ping that finds a node unregistered registers it, unless the
     /// applier registered it meanwhile: that registration survives, and the
     /// worker it started is still served. (The ping looks and registers

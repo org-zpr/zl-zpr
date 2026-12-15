@@ -69,14 +69,15 @@ struct Registered {
     links: Vec<Link>,
     /// The newest version the node acked under this registration (0: none),
     /// and the peers of the links at that version that every desired topology
-    /// since that version holds ([NodeTopologies::refresh] drops a peer when
-    /// it removes the link, and [NodeTopologies::record_ack] leaves out one
-    /// whose link a later version removed).
+    /// since that version holds unchanged ([NodeTopologies::refresh] drops
+    /// a peer when it removes or changes the link, and
+    /// [NodeTopologies::record_ack] leaves out one whose link a later
+    /// version removed or changed).
     acked: u64,
     acked_peers: HashSet<IpAddr>,
     /// Peer to the desired version that last took the link to it out of
-    /// this node's topology: an ack of an older version, though it lists
-    /// the peer, does not count for the link.
+    /// this node's topology, or changed it: an ack of an older version,
+    /// though it lists the peer, does not count for the link.
     removed: HashMap<IpAddr, u64>,
 }
 
@@ -245,49 +246,41 @@ impl NodeTopologies {
     /// dial is recorded as proposed at its new version ([propose_owned]).
     /// Returns the bumped nodes, whose workers the caller nudges.
     ///
+    /// A changed link takes back the answering end's ack of it, and an
+    /// owner's link reads that ack (the delivery condition), so the nodes are
+    /// recomputed until a pass changes none: an owner computed before its
+    /// answering end in one pass is computed again in the next. This ends,
+    /// as a refresh only ever takes acks back, and the answering end's entry
+    /// for a link does not depend on acks. A node changed twice keeps the
+    /// version of its first change.
+    ///
     /// A node whose links cannot be computed (a store record that does not
     /// decode) keeps its previous ones, and the error is logged.
     ///
     /// ponytail: every registered node is recomputed after every operation
-    /// that can change topology, an O(nodes x links) pass on the applier;
-    /// track the nodes an operation touches if the applier's rate needs it.
+    /// that can change topology, an O(nodes x links) pass on the applier
+    /// (two when an ack is taken back); track the nodes an operation touches
+    /// if the applier's rate needs it.
     pub fn refresh(&self, asm: &Assembly, position: u64) -> Vec<IpAddr> {
         let psnap = asm.policy_mgr.get_current_snapshot();
         let mut inner = self.inner.lock().unwrap();
         let mut nodes: Vec<IpAddr> = inner.nodes.keys().copied().collect();
         nodes.sort();
         let mut changed = Vec::new();
-        for node in nodes {
-            let links = match node_links(asm, &psnap, &inner, &node) {
-                Ok(links) => links,
-                Err(e) => {
-                    warn!(target: VSS, "topology of node {node} after position {position}: {e}; keeping its previous links");
-                    continue;
-                }
-            };
-            let state = inner.nodes.get(&node).expect("listed above");
-            if state.links == links {
-                continue;
-            }
-            let version = bumped(state.desired, position);
-            propose_owned(asm, &mut inner.proposed, node, &links, version);
-            let state = inner.nodes.get_mut(&node).expect("listed above");
-            // An ack counts only for the links still held: a peer the node
-            // acked a link to and no longer has one with must ack the link
-            // again, once restored, before its owner may dial it (the
-            // node's ack of the removal may have been lost).
-            let holds = |peer: &IpAddr| links.iter().any(|link| link.zpr_addr == *peer);
-            for gone in state.links.iter().map(|link| link.zpr_addr) {
-                if !holds(&gone) {
-                    state.removed.insert(gone, version);
+        loop {
+            let mut again = false;
+            for node in &nodes {
+                if refresh_node(asm, &psnap, &mut inner, *node, position, &changed) {
+                    again = true;
+                    if !changed.contains(node) {
+                        changed.push(*node);
+                    }
                 }
             }
-            state.acked_peers.retain(|peer| holds(peer));
-            state.links = links;
-            state.desired = version;
-            changed.push(node);
+            if !again {
+                return changed;
+            }
         }
-        changed
     }
 
     /// Register `node` at `registration` as [Self::register] does, and record
@@ -356,6 +349,57 @@ fn register_locked(
             removed: HashMap::new(),
         },
     );
+}
+
+/// Recompute the links of `node` under `psnap` for [NodeTopologies::refresh]
+/// after the operation at log position `position`, and record them if they
+/// changed: the node's desired version is bumped ([bumped]), unless it is in
+/// `changed`, bumped already by this refresh. Returns whether they changed.
+///
+/// An ack counts for a link only as it was sent: a link the node held that
+/// is gone or differs in any field is removed (a changed one is also added),
+/// and its peer must ack the link again before the link's owner may dial it
+/// (the node's ack of the removal may have been lost, and the node refuses a
+/// changed link until it holds it).
+fn refresh_node(
+    asm: &Assembly,
+    psnap: &PolicySnapshot,
+    inner: &mut Inner,
+    node: IpAddr,
+    position: u64,
+    changed: &[IpAddr],
+) -> bool {
+    let links = match node_links(asm, psnap, inner, &node) {
+        Ok(links) => links,
+        Err(e) => {
+            warn!(target: VSS, "topology of node {node} after position {position}: {e}; keeping its previous links");
+            return false;
+        }
+    };
+    let state = inner.nodes.get(&node).expect("a registered node");
+    if state.links == links {
+        return false;
+    }
+    let version = if changed.contains(&node) {
+        state.desired
+    } else {
+        bumped(state.desired, position)
+    };
+    propose_owned(asm, &mut inner.proposed, node, &links, version);
+    let state = inner.nodes.get_mut(&node).expect("a registered node");
+    let gone: HashSet<IpAddr> = state
+        .links
+        .iter()
+        .filter(|old| !links.contains(old))
+        .map(|old| old.zpr_addr)
+        .collect();
+    for peer in &gone {
+        state.removed.insert(*peer, version);
+    }
+    state.acked_peers.retain(|peer| !gone.contains(peer));
+    state.links = links;
+    state.desired = version;
+    true
 }
 
 /// The desired version a bump at log position `position` moves `desired` to:
