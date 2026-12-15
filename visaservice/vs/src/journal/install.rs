@@ -119,6 +119,10 @@ pub async fn install(
 /// ## Errors
 /// See [crate::policy_mgr::PolicyMgr::prepare_install].
 async fn prepare(asm: &Assembly, container: Vec<u8>) -> Result<PreparedPolicy, ServiceError> {
+    // A flush counted here, even one still reloading, was asked for before the
+    // candidate's stores are built below, and a rebuilt store either reads its
+    // data at build or starts at a new revision, so it is already at least as
+    // fresh as that flush would make it: no reflush is owed for it.
     let before = asm.ts_mgr.flush_counts();
     let mut prepared = asm.policy_mgr.prepare_install(container).await?;
     prepared.note_flushes(&before);
