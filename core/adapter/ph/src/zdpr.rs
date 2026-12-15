@@ -247,6 +247,11 @@ pub struct Sender<Pkt> {
 
     /// Sender statistics.
     stats: EnumMap<SenderStat, u64>,
+
+    /// Which ZDP-R session this sender represents. Starts at 0 and
+    /// advances on every [Self::reset], so a waiter can tell that its
+    /// packet belongs to an earlier session.
+    session: u64,
 }
 
 impl<Pkt> std::fmt::Display for Sender<Pkt> {
@@ -411,6 +416,7 @@ impl<Pkt> Sender<Pkt> {
             blocked: VecDeque::new(),
             sent: VecDeque::new(),
             stats: Default::default(),
+            session: 0,
         }
     }
 
@@ -425,11 +431,21 @@ impl<Pkt> Sender<Pkt> {
     ///
     /// Queued and unacknowledged packets belong to the previous session and
     /// are dropped; their waiters are woken and must not go on to poll for a
-    /// packet of the old session (see `PeerState::reset_zdpr_session`).
+    /// packet of the old session. The session number advances, so they can
+    /// tell (see [Self::session]).
     pub fn reset(&mut self) {
+        let session = self.session.wrapping_add(1);
         // Dropping the old sender wakes its waiters and disposes of its
         // packets; see the `Drop` impl.
         *self = Self::new();
+        self.session = session;
+    }
+
+    /// The ZDP-R session this sender represents; changes on every
+    /// [Self::reset]. A packet's sequence number or queued ID means
+    /// something only to the session that issued it.
+    pub fn session(&self) -> u64 {
+        self.session
     }
 
     /// Adjust the window size the sender will use.

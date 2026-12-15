@@ -390,7 +390,7 @@ impl Assembly {
     }
 
     /// [Assembly::add_peer], mapping the peer's substrate address to the new
-    /// link only if `map` (see [peer_table::VacantPeerTableEntry::insert_unmapped]).
+    /// link only if `map` (see [peer_table::PeerTable::map_substrate_addr]).
     fn add_peer_mapped(
         self: &Arc<Self>,
         link_type: LinkType,
@@ -398,22 +398,16 @@ impl Assembly {
         interface_addr: &ScopedIpAddr,
         map: bool,
     ) -> Result<NonZero<LinkId>, PeerInsertError> {
-        let entry = self.peer_table.vacant_entry()?;
-
-        let worker_config = mgmt_processor_worker::Config {
-            link_id: entry.key(),
-        };
-
-        let peer_state =
-            peer_table::PeerState::new(entry.key(), link_type, *peer_addr, *interface_addr, |q| {
+        // The closure runs under the peer table's writer locks (see
+        // `PeerTable::insert_with`). `launch` is an async fn, so calling it
+        // only builds the worker's future, and `spawn_local` only queues it:
+        // the worker first runs after the insert, outside the locks.
+        let link_id = self.peer_table.insert_with(map, |link_id| {
+            let worker_config = mgmt_processor_worker::Config { link_id };
+            peer_table::PeerState::new(link_id, link_type, *peer_addr, *interface_addr, |q| {
                 mgmt_processor_worker::launch(worker_config, self.clone(), q)
-            });
-
-        let link_id = if map {
-            entry.insert(peer_state)
-        } else {
-            entry.insert_unmapped(peer_state)
-        };
+            })
+        })?;
 
         tokio::task::spawn_local(zdpr_worker::launch(self.clone(), link_id.get()));
 
@@ -1426,7 +1420,7 @@ pub mod test {
         use super::*;
         use crate::forwarding_tables::PftPep;
         use crate::packet_queue;
-        use crate::peer_table::test::create_dummy_peer_state;
+        use crate::peer_table::test::insert_dummy_peer;
         use crate::visa_table::VisaTable;
         use crate::visa_table::tests::{
             ALREADY_EXPIRED, before_the_expiry, binding_on, never_expires,
@@ -1482,16 +1476,12 @@ pub mod test {
         /// `octet.2.3.4:443`, and return its link ID. Its ZDP-R window is
         /// widened ([widen_zdpr_window]).
         fn add_dummy_peer(asm: &Assembly, link_type: LinkType, octet: u8) -> LinkId {
-            let entry = asm.peer_table.vacant_entry().unwrap();
-            let key = entry.key();
-            let link = entry
-                .insert(create_dummy_peer_state(
-                    key,
-                    link_type,
-                    SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(octet, 2, 3, 4)), 443),
-                    net_defs::ScopedIpAddr::V4(Ipv4Addr::new(octet, 2, 3, 5)),
-                ))
-                .get();
+            let link = insert_dummy_peer(
+                &asm.peer_table,
+                link_type,
+                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(octet, 2, 3, 4)), 443),
+                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(octet, 2, 3, 5)),
+            );
             widen_zdpr_window(asm, link);
             link
         }
@@ -2016,16 +2006,12 @@ pub mod test {
             builder.mgmt_substrate_egress = Some(MgmtSubstrateEgress::new(egress_tx));
             let asm = Arc::new(create_assembly(builder));
 
-            let entry = asm.peer_table.vacant_entry().unwrap();
-            let key = entry.key();
-            let link_id = entry
-                .insert(create_dummy_peer_state(
-                    key,
-                    LinkType::Internal,
-                    SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                    net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-                ))
-                .get();
+            let link_id = insert_dummy_peer(
+                &asm.peer_table,
+                LinkType::Internal,
+                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+            );
 
             let visa_id = 3000;
             let mut visa_table = asm.visa_table.write().unwrap();

@@ -1518,14 +1518,12 @@ mod test {
         let peer_sa = SubstrateAddr::from(([192, 0, 2, 9], 5000));
         let interface = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
         if let ZboltSender::KeyingLink = sender {
-            let entry = asm.peer_table.vacant_entry().unwrap();
-            let peer = crate::peer_table::test::create_dummy_peer_state(
-                entry.key(),
+            let link_id = crate::peer_table::test::insert_dummy_peer(
+                &asm.peer_table,
                 crate::link_state::LinkType::NodeToNode,
                 peer_sa,
                 interface,
             );
-            let link_id = entry.insert(peer).get();
             asm.peer_table
                 .get(link_id)
                 .unwrap()

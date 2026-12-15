@@ -4,7 +4,6 @@
 //! functions in `requests` instead.
 
 use crate::counters::ManagementCounterType;
-use crate::peer_table;
 use crate::prelude::*;
 use crate::zdp;
 use crate::zdpr;
@@ -155,29 +154,42 @@ pub struct Sent<'a> {
     packet_id: PacketId,
     /// The ZDP-R session this packet was sent on.  A link restart begins a
     /// new session and discards this packet along with the rest of the old
-    /// one; see `Self::peer_state()`.
-    generation: u64,
+    /// one; see [lock_session_sender].
+    session: u64,
     // NOTE: if we add anything without a trivial destructor,
     // modify `enqueue()` appropriately!
 }
 
+/// Run `f` on `link_id`'s ZDP-R sender, under its lock, but only while
+/// `session` is still the sender's live session; otherwise return `None`.
+///
+/// Restarting a link resets its session (`PeerState::reset_zdpr_session`)
+/// and discards every packet of the previous session, so from a packet's
+/// point of view a restart is indistinguishable from the link having gone
+/// away: the packet was not delivered and never will be.  Returning `None`
+/// in both cases keeps callers on the one code path, and -- crucially --
+/// stops them polling the new session's sender for a sequence number it
+/// never issued.  The session is compared under the lock, so a reset cannot
+/// slip in between the check and the use.  A link ID is never reused
+/// (`peer_table`), so a dropped link stays gone.
+///
+/// A free function, not a method of [Sent], so that `f` can update the
+/// caller's `packet_id` while the sender is locked.
+fn lock_session_sender<T>(
+    asm: &Assembly,
+    link_id: LinkId,
+    session: u64,
+    f: impl FnOnce(&mut zdpr::Sender<Packet>) -> T,
+) -> Option<T> {
+    let peer_state = asm.peer_table.get(link_id)?;
+    let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
+    (zdpr_send.session() == session).then(|| f(&mut zdpr_send))
+}
+
 impl<'a> Sent<'a> {
-    /// The peer state for this link, but only while this packet's ZDP-R
-    /// session is still the live one.
-    ///
-    /// Restarting a link resets its session (`PeerState::reset_zdpr_session`)
-    /// and discards every packet of the previous session, so from this
-    /// packet's point of view a restart is indistinguishable from the link
-    /// having gone away: the packet was not delivered and never will be.
-    /// Returning `None` in both cases keeps callers on the one code path,
-    /// and -- crucially -- stops them polling the new session's sender for a
-    /// sequence number it never issued.
-    fn peer_state(&self) -> Option<peer_table::PeerTableEntryGuard<'a>> {
-        // Bind the assembly at its own lifetime so the returned guard does
-        // not borrow `self`: callers mutate `self.packet_id` while holding it.
-        let asm: &'a Assembly = self.asm;
-        let peer_state = asm.peer_table.get(self.link_id)?;
-        (peer_state.zdpr_generation() == self.generation).then_some(peer_state)
+    /// [lock_session_sender] for this packet's link and session.
+    fn with_sender<T>(&self, f: impl FnOnce(&mut zdpr::Sender<Packet>) -> T) -> Option<T> {
+        lock_session_sender(self.asm, self.link_id, self.session, f)
     }
 
     /// If sending would block, queue this packet instead.
@@ -200,13 +212,11 @@ impl<'a> Sent<'a> {
             return true;
         };
 
-        let Some(peer_state) = self.peer_state() else {
-            // We don't know whether the packet got sent before the link was dropped,
-            // but `true` is compatible with the packet having been sent then dropped.
-            return true;
-        };
-        let zdpr_send = peer_state.zdpr_send.lock().unwrap();
-        zdpr_send.is_sent(packet_id)
+        // If the session is gone, we don't know whether the packet got sent
+        // before the link was dropped, but `true` is compatible with the
+        // packet having been sent then dropped.
+        self.with_sender(|zdpr_send| zdpr_send.is_sent(packet_id))
+            .unwrap_or(true)
     }
 
     /// Explicitly try to cancel sending the packet, returning the packet if
@@ -225,17 +235,19 @@ impl<'a> Sent<'a> {
             return Err(());
         };
 
-        let Some(peer_state) = self.peer_state() else {
-            return Err(());
-        };
-
-        let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
-
-        if let Some(pkt) = zdpr_send.cancel_queued_packet(packet_id) {
-            Ok(pkt)
-        } else {
-            self.update_sent_packet_id(zdpr_send.lookup_seq_num(packet_id));
-            Err(())
+        let canceled = self.with_sender(|zdpr_send| {
+            zdpr_send
+                .cancel_queued_packet(packet_id)
+                .ok_or_else(|| zdpr_send.lookup_seq_num(packet_id))
+        });
+        match canceled {
+            Some(Ok(pkt)) => Ok(pkt),
+            Some(Err(seq_num)) => {
+                self.update_sent_packet_id(seq_num);
+                Err(())
+            }
+            // No more link, or no more session.
+            None => Err(()),
         }
     }
 
@@ -270,31 +282,27 @@ impl<'a> Sent<'a> {
             return;
         }
 
-        let Some(peer_state) = self.peer_state() else {
-            // no more link, or no more session
-            return;
-        };
-
         if matches!(self.packet_id, PacketId::Queued(_)) {
             if self.try_cancel_internal().is_ok() {
                 // immediately canceled
                 self.packet_id = PacketId::Canceled;
                 return;
             }
-            // else, packet_id is now mutated to Sent
+            // else, packet_id is now Sent, or Acked, or still Queued
+            // because there is no more link or no more session
         }
 
         let PacketId::Sent(seq_num) = self.packet_id else {
-            // handled above
-            unreachable!();
-        };
-
-        let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
-        let Some(_pkt) = zdpr_send.cancel_sent_packet(seq_num) else {
-            // already acked or cancel-requested
+            // nothing left to cancel
             return;
         };
-        drop(zdpr_send);
+
+        // `None` if there is no more link or session; `Some(None)` if the
+        // packet was already acked or cancel-requested.
+        let Some(Some(_pkt)) = self.with_sender(|zdpr_send| zdpr_send.cancel_sent_packet(seq_num))
+        else {
+            return;
+        };
 
         // note, we drop the user's packet here; we could return it to them
 
@@ -323,18 +331,13 @@ impl<'a> Sent<'a> {
             return;
         }
 
-        let Some(peer_state) = self.peer_state() else {
-            // no more link, or no more session
-            return;
-        };
-
-        let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
-
-        match self.packet_id {
+        let packet_id = self.packet_id;
+        // Nothing to do if there is no more link or no more session.
+        let _ = self.with_sender(|zdpr_send| match packet_id {
             PacketId::Queued(packet_id) => zdpr_send.limit_retries_by_id(packet_id, retry_limit),
             PacketId::Sent(seq_num) => zdpr_send.limit_retries_by_seq_num(seq_num, retry_limit),
             PacketId::Acked | PacketId::Canceled => unreachable!(), // handled above
-        }
+        });
     }
 
     fn update_sent_packet_id(&mut self, seq_num: Option<SeqNum>) {
@@ -357,18 +360,17 @@ impl<'a> std::future::Future for Sent<'a> {
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.packet_id {
             PacketId::Queued(packet_id) => {
-                let Some(peer_state) = self.peer_state() else {
+                let Some(polled) = self.with_sender(|zdpr_send| zdpr_send.poll_send(cx, packet_id))
+                else {
                     return Poll::Ready(Err(MgmtSendError::LinkClosed));
                 };
-
-                let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
-                let seq_num = ready!(zdpr_send.poll_send(cx, packet_id));
+                let seq_num = ready!(polled);
                 self.update_sent_packet_id(seq_num);
                 Poll::Ready(Ok(Acked(Sent {
                     asm: self.asm,
                     link_id: self.link_id,
                     packet_id: self.packet_id,
-                    generation: self.generation,
+                    session: self.session,
                 })))
             }
 
@@ -376,7 +378,7 @@ impl<'a> std::future::Future for Sent<'a> {
                 asm: self.asm,
                 link_id: self.link_id,
                 packet_id,
-                generation: self.generation,
+                session: self.session,
             }))),
         }
     }
@@ -418,32 +420,32 @@ impl<'a> std::future::Future for Acked<'a> {
     type Output = Result<(), MgmtSendError>;
 
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if matches!(self.0.packet_id, PacketId::Acked) {
+        let sent = &mut self.0;
+        if matches!(sent.packet_id, PacketId::Acked) {
             return Poll::Ready(Ok(()));
         }
 
-        let Some(peer_state) = self.0.peer_state() else {
-            return Poll::Ready(Err(MgmtSendError::LinkClosed));
-        };
+        let polled = lock_session_sender(sent.asm, sent.link_id, sent.session, |zdpr_send| {
+            let seq_num = match sent.packet_id {
+                PacketId::Queued(packet_id) => {
+                    let Some(sn) = ready!(zdpr_send.poll_send(cx, packet_id)) else {
+                        return Poll::Ready(());
+                    };
+                    // There may/will be further polls, so update `packet_id` with our new knowledge.
+                    sent.packet_id = PacketId::Sent(sn);
+                    sn
+                }
+                PacketId::Sent(sn) => sn,
+                PacketId::Acked => unreachable!(), // handled above
+                PacketId::Canceled => unreachable!(), // not possible in this state
+            };
+            zdpr_send.poll_ack(cx, seq_num)
+        });
 
-        let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
-
-        let seq_num;
-        match self.0.packet_id {
-            PacketId::Queued(packet_id) => {
-                let Some(sn) = ready!(zdpr_send.poll_send(cx, packet_id)) else {
-                    return Poll::Ready(Ok(()));
-                };
-                // There may/will be further polls, so update `packet_id` with our new knowledge.
-                self.0.packet_id = PacketId::Sent(sn);
-                seq_num = sn;
-            }
-            PacketId::Sent(sn) => seq_num = sn,
-            PacketId::Acked => unreachable!(),    // handled above
-            PacketId::Canceled => unreachable!(), // not possible in this state
+        match polled {
+            Some(polled) => polled.map(Ok),
+            None => Poll::Ready(Err(MgmtSendError::LinkClosed)),
         }
-
-        zdpr_send.poll_ack(cx, seq_num).map(|()| Ok(()))
     }
 }
 
@@ -499,12 +501,10 @@ impl<'a> AckedOrCanceled<'a> {
             return;
         };
 
-        let Some(peer_state) = self.0.peer_state() else {
-            return;
-        };
-
-        let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
-        zdpr_send.forget_canceled_packet(seq_num);
+        // Nothing to forget if there is no more link or no more session.
+        let _ = self
+            .0
+            .with_sender(|zdpr_send| zdpr_send.forget_canceled_packet(seq_num));
     }
 }
 
@@ -522,34 +522,35 @@ impl<'a> std::future::Future for AckedOrCanceled<'a> {
             _ => (),
         }
 
-        let Some(peer_state) = self.0.peer_state() else {
-            return Poll::Ready(Err(MgmtSendError::LinkClosed));
-        };
+        let sent = &mut self.0;
+        let polled = lock_session_sender(sent.asm, sent.link_id, sent.session, |zdpr_send| {
+            let seq_num = match sent.packet_id {
+                PacketId::Queued(packet_id) => {
+                    let Some(sn) = ready!(zdpr_send.poll_send(cx, packet_id)) else {
+                        return Poll::Ready(PacketStatus::Acked);
+                    };
+                    // There may/will be further polls, so update `packet_id` with our new knowledge.
+                    sent.packet_id = PacketId::Sent(sn);
+                    sn
+                }
 
-        let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
+                PacketId::Sent(sn) => sn,
 
-        let seq_num;
-        match self.0.packet_id {
-            PacketId::Queued(packet_id) => {
-                let Some(sn) = ready!(zdpr_send.poll_send(cx, packet_id)) else {
-                    return Poll::Ready(Ok(PacketStatus::Acked));
-                };
-                // There may/will be further polls, so update `packet_id` with our new knowledge.
-                self.0.packet_id = PacketId::Sent(sn);
-                seq_num = sn;
+                PacketId::Acked | PacketId::Canceled => unreachable!(), // handled above
+            };
+
+            ready!(zdpr_send.poll_ack(cx, seq_num));
+
+            if zdpr_send.is_cancel_acked(seq_num) {
+                Poll::Ready(PacketStatus::Canceled)
+            } else {
+                Poll::Ready(PacketStatus::Acked)
             }
+        });
 
-            PacketId::Sent(sn) => seq_num = sn,
-
-            PacketId::Acked | PacketId::Canceled => unreachable!(), // handled above
-        }
-
-        ready!(zdpr_send.poll_ack(cx, seq_num));
-
-        if zdpr_send.is_cancel_acked(seq_num) {
-            Poll::Ready(Ok(PacketStatus::Canceled))
-        } else {
-            Poll::Ready(Ok(PacketStatus::Acked))
+        match polled {
+            Some(polled) => polled.map(Ok),
+            None => Poll::Ready(Err(MgmtSendError::LinkClosed)),
         }
     }
 }
@@ -600,11 +601,13 @@ fn send_mgmt_helper(
             asm,
             link_id: LINK_ID_UNKNOWN,
             packet_id: PacketId::Queued(0), // will not be used due to unknown link ID
-            generation: 0,
+            session: 0,
         };
     };
-    let generation = peer_state.zdpr_generation();
     let mut zdpr_send = peer_state.zdpr_send.lock().unwrap();
+    // Recorded under the lock, together with the packet's place in the
+    // session, so a concurrent reset cannot separate the two.
+    let session = zdpr_send.session();
 
     let old_retry_needed = zdpr_send.retry_needed();
 
@@ -625,7 +628,7 @@ fn send_mgmt_helper(
                 asm,
                 link_id,
                 packet_id: PacketId::Sent(seq_num),
-                generation,
+                session,
             }
         }
 
@@ -633,7 +636,7 @@ fn send_mgmt_helper(
             asm,
             link_id,
             packet_id: PacketId::Queued(packet_id),
-            generation,
+            session,
         },
     }
 }
@@ -691,4 +694,101 @@ pub fn build_and_egress_packets<'a>(
         ManagementCounterType::QueueBackpressure,
         dropped_backpressure,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+    use crate::link_state::LinkState;
+    use crate::peer_table::test::{insert_zode_peer_with_verified_cn, remove_and_free_slot};
+    use std::future::Future;
+
+    /// An assembly whose management egress queue stays open (a closed
+    /// queue is fatal), and the queue's receiver that keeps it open.
+    fn assembly_with_egress() -> (Assembly, crate::zode_links::tests::EgressRx) {
+        let (egress_tx, egress_rx) = crate::packet_queue::packet_queue(16);
+        let mut builder = TestAssemblyBuilder::new();
+        builder.mgmt_substrate_egress = Some(crate::queues::MgmtSubstrateEgress::new(egress_tx));
+        (create_assembly(builder), egress_rx)
+    }
+
+    /// zl-zipline#351: a send future of a link that has since been dropped
+    /// must not poll the sender of a new link in the same peer-table slot.
+    ///
+    /// A closing link's Terminate, or a keep-alive echo, whose
+    /// acknowledgement never comes (the peer has gone silent) leaves an
+    /// `Acked` future parked. Once the slot is reused, the old future must
+    /// see its link as gone, not poll the new, fresh sender for a sequence
+    /// number it never issued.
+    fn assert_old_link_send_does_not_reach_reused_slot(
+        send: for<'a> fn(&'a Assembly, LinkId) -> Sent<'a>,
+    ) {
+        let (asm, _egress_rx) = assembly_with_egress();
+
+        // The old link: started once, then sends a packet the peer never
+        // acknowledges.
+        let old = insert_zode_peer_with_verified_cn(&asm, "zb", LinkState::Active);
+        asm.peer_table.get(old).unwrap().reset_zdpr_session();
+        let mut acked = std::pin::pin!(send(&asm, old).acked());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(acked.as_mut().poll(&mut cx).is_pending());
+
+        // The link is dropped and its slot reused by a new link, which is
+        // started once, as the old one was.
+        remove_and_free_slot(&asm.peer_table, old);
+        let new = insert_zode_peer_with_verified_cn(&asm, "zb", LinkState::Active);
+        assert_eq!(
+            (new as usize - 1) % crate::config::MAX_ACTIVE_LINKS,
+            (old as usize - 1) % crate::config::MAX_ACTIVE_LINKS,
+            "test precondition: the new link takes the old link's slot"
+        );
+        assert_ne!(new, old, "a reused slot must get a new link ID");
+        asm.peer_table.get(new).unwrap().reset_zdpr_session();
+
+        assert!(matches!(
+            acked.as_mut().poll(&mut cx),
+            Poll::Ready(Err(MgmtSendError::LinkClosed))
+        ));
+    }
+
+    /// The Terminate that `continue_close` awaits (zl-zipline#351).
+    #[tokio::test(flavor = "local")]
+    async fn test_old_link_terminate_does_not_reach_reused_slot() {
+        assert_old_link_send_does_not_reach_reused_slot(|asm, link_id| {
+            crate::mgmt::requests::send_terminate_link_or_docking_session(
+                asm,
+                link_id,
+                zdp::TerminateReason::Reset,
+            )
+        });
+    }
+
+    /// The keep-alive echo that an Active link's timeout awaits
+    /// (zl-zipline#351).
+    #[tokio::test(flavor = "local")]
+    async fn test_old_link_echo_does_not_reach_reused_slot() {
+        assert_old_link_send_does_not_reach_reused_slot(crate::mgmt::requests::send_echo_request);
+    }
+
+    /// A restart of the same link begins a new ZDP-R session, which
+    /// discards the previous session's packets: a send future from before
+    /// the restart reports its link as closed.
+    #[tokio::test(flavor = "local")]
+    async fn test_send_from_before_restart_reports_link_closed() {
+        let (asm, _egress_rx) = assembly_with_egress();
+        let link_id = insert_zode_peer_with_verified_cn(&asm, "zb", LinkState::Active);
+        asm.peer_table.get(link_id).unwrap().reset_zdpr_session();
+        let mut acked =
+            std::pin::pin!(crate::mgmt::requests::send_echo_request(&asm, link_id).acked());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(acked.as_mut().poll(&mut cx).is_pending());
+
+        asm.peer_table.get(link_id).unwrap().reset_zdpr_session();
+
+        assert!(matches!(
+            acked.as_mut().poll(&mut cx),
+            Poll::Ready(Err(MgmtSendError::LinkClosed))
+        ));
+    }
 }
