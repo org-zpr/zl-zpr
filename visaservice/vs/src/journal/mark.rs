@@ -36,25 +36,44 @@ use std::sync::Mutex;
 /// closed: it is refused, and the node asks again).
 const ENDED_KEPT: usize = 65_536;
 
-/// The visas an operation can invalidate.
+/// The visas an operation can invalidate. An operation that can invalidate
+/// visas of both kinds (a node's removal: its actors' visas, and those routed
+/// through it) begins one of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    /// Every visa one of whose addresses is one of these: its source or
-    /// destination actor, the node that requested it, or a node on its path.
-    /// A disconnect's scope is the departing actor's address.
+    /// Every visa one of whose endpoints is one of these: its source or
+    /// destination actor, or the node that requested it. A visa that only
+    /// passes through one of them is not covered, so a login on a transit
+    /// Zode refuses no visa routed through it. A disconnect's scope is the
+    /// departing actor's address.
     Actors(HashSet<IpAddr>),
+    /// Every visa whose path has one of these node pairs adjacent, in either
+    /// order ([crate::link_state::pair_key]): the links a link-state report
+    /// takes down, or those of a node that is removed.
+    Links(HashSet<(IpAddr, IpAddr)>),
     /// Every visa: a reconciler pass, which can refresh any actor's
     /// attributes and re-checks every visa against policy.
     All,
 }
 
+/// What the mark knows of a visa: its endpoints (source, destination,
+/// requesting node) and its node path.
+#[derive(Debug, Clone, Copy)]
+pub struct VisaReach<'a> {
+    pub endpoints: &'a [IpAddr],
+    pub path: &'a [IpAddr],
+}
+
 impl Scope {
-    /// Whether this scope covers a visa whose addresses are `visa_addrs`
-    /// (see [Scope::Actors]).
-    fn covers(&self, visa_addrs: &[IpAddr]) -> bool {
+    /// Whether this scope covers the visa `visa` (see [Scope]).
+    fn covers(&self, visa: VisaReach<'_>) -> bool {
         match self {
             Scope::All => true,
-            Scope::Actors(actors) => visa_addrs.iter().any(|addr| actors.contains(addr)),
+            Scope::Actors(actors) => visa.endpoints.iter().any(|addr| actors.contains(addr)),
+            Scope::Links(links) => visa
+                .path
+                .windows(2)
+                .any(|hop| links.contains(&crate::link_state::pair_key(hop[0], hop[1]))),
         }
     }
 }
@@ -171,6 +190,25 @@ impl InvalidationMark {
         InProgress { mark: self, token }
     }
 
+    /// Mark the removal of actors in progress: the visas of `actors`
+    /// ([Scope::Actors]) and, for the nodes among them, the visas routed over
+    /// their `links` ([Scope::Links]). A scope left empty puts up nothing.
+    /// Drop the guards once the operation is applied.
+    pub fn begin_removal(
+        &self,
+        actors: HashSet<IpAddr>,
+        links: HashSet<(IpAddr, IpAddr)>,
+    ) -> Vec<InProgress<'_>> {
+        [
+            (!actors.is_empty()).then(|| Scope::Actors(actors)),
+            (!links.is_empty()).then(|| Scope::Links(links)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|scope| self.begin(scope))
+        .collect()
+    }
+
     /// What a visa request reads before it reads anything its decision rests
     /// on; it passes the value ([Reading::start]) to [Self::overlapped], and
     /// holds the [Reading] until then.
@@ -181,15 +219,15 @@ impl InvalidationMark {
         Reading { mark: self, start }
     }
 
-    /// Whether an operation covering a visa whose addresses are `visa_addrs`
-    /// overlapped a request that read `start` ([Self::read]): it was in
+    /// Whether an operation covering the visa `visa` overlapped a request
+    /// that read `start` ([Self::read]): it was in
     /// progress when the request read `start`, or began since. Called once the
     /// visa is stored. A request older than the remembered history counts as
     /// overlapped.
-    pub fn overlapped(&self, start: u64, visa_addrs: &[IpAddr]) -> bool {
+    pub fn overlapped(&self, start: u64, visa: VisaReach<'_>) -> bool {
         let state = self.lock();
         state.forgotten > start
-            || state.active.values().any(|scope| scope.covers(visa_addrs))
+            || state.active.values().any(|scope| scope.covers(visa))
             // Newest first, stopping at the first that ended before `start`:
             // the ones older than it did too.
             || state
@@ -197,7 +235,20 @@ impl InvalidationMark {
                 .iter()
                 .rev()
                 .take_while(|(end, _)| *end > start)
-                .any(|(_, scope)| scope.covers(visa_addrs))
+                .any(|(_, scope)| scope.covers(visa))
+    }
+
+    /// [Self::overlapped] for a visa known only by its endpoints, with no
+    /// path: for tests of operations that declare actors.
+    #[cfg(test)]
+    pub fn overlapped_endpoints(&self, start: u64, endpoints: &[IpAddr]) -> bool {
+        self.overlapped(
+            start,
+            VisaReach {
+                endpoints,
+                path: &[],
+            },
+        )
     }
 }
 
@@ -225,18 +276,27 @@ mod tests {
         drop(finished);
         let reading = mark.read();
         let start = reading.start();
-        assert!(!mark.overlapped(start, &visa), "ended before the read");
+        assert!(
+            !mark.overlapped_endpoints(start, &visa),
+            "ended before the read"
+        );
 
         let during = mark.begin(actors(&["fd5a::2"]));
-        assert!(mark.overlapped(start, &visa), "begun after the read");
+        assert!(
+            mark.overlapped_endpoints(start, &visa),
+            "begun after the read"
+        );
         let start_during = mark.read().start();
         drop(during);
         assert!(
-            mark.overlapped(start_during, &visa),
+            mark.overlapped_endpoints(start_during, &visa),
             "in progress at the read"
         );
-        assert!(mark.overlapped(start, &visa), "spanned by the request");
-        assert!(!mark.overlapped(mark.read().start(), &visa));
+        assert!(
+            mark.overlapped_endpoints(start, &visa),
+            "spanned by the request"
+        );
+        assert!(!mark.overlapped_endpoints(mark.read().start(), &visa));
     }
 
     /// The check is scoped: an operation whose scope does not cover the visa
@@ -249,10 +309,46 @@ mod tests {
         let start = reading.start();
         drop(mark.begin(actors(&["fd5a::9"])));
         let other = mark.begin(actors(&["fd5a::8"]));
-        assert!(!mark.overlapped(start, &visa), "another actor's operations");
+        assert!(
+            !mark.overlapped_endpoints(start, &visa),
+            "another actor's operations"
+        );
         drop(other);
         drop(mark.begin(Scope::All));
-        assert!(mark.overlapped(start, &visa), "every visa");
+        assert!(mark.overlapped_endpoints(start, &visa), "every visa");
+    }
+
+    /// An actors scope covers a visa by its endpoints only: an operation on a
+    /// node a visa merely passes through does not refuse it. A links scope
+    /// covers a visa whose path has the pair adjacent, in either order.
+    #[test]
+    fn test_actors_cover_endpoints_and_links_cover_paths() {
+        let mark = InvalidationMark::default();
+        let (src, transit, dst) = (ip("fd5a::1"), ip("fd5a::5"), ip("fd5a::2"));
+        let path = [src, transit, dst];
+        let visa = VisaReach {
+            endpoints: &[src, dst],
+            path: &path,
+        };
+        let reading = mark.read();
+        let start = reading.start();
+        drop(mark.begin(actors(&["fd5a::5"])));
+        assert!(!mark.overlapped(start, visa), "a login on the transit node");
+        let links = |pairs: &[(&str, &str)]| {
+            Scope::Links(
+                pairs
+                    .iter()
+                    .map(|(a, b)| crate::link_state::pair_key(ip(a), ip(b)))
+                    .collect(),
+            )
+        };
+        drop(mark.begin(links(&[("fd5a::1", "fd5a::2")])));
+        assert!(
+            !mark.overlapped(start, visa),
+            "a pair not adjacent on the path"
+        );
+        drop(mark.begin(links(&[("fd5a::2", "fd5a::5")])));
+        assert!(mark.overlapped(start, visa), "a link the path crosses");
     }
 
     /// A request still reading keeps the history it needs, however many
@@ -268,12 +364,15 @@ mod tests {
         for _ in 0..2048 {
             drop(mark.begin(actors(&["fd5a::9"])));
         }
-        assert!(mark.overlapped(reading.start(), &visa), "a real overlap");
+        assert!(
+            mark.overlapped_endpoints(reading.start(), &visa),
+            "a real overlap"
+        );
         let later = mark.read();
         for _ in 0..2048 {
             drop(mark.begin(actors(&["fd5a::9"])));
         }
-        assert!(!mark.overlapped(later.start(), &visa), "none");
+        assert!(!mark.overlapped_endpoints(later.start(), &visa), "none");
     }
 
     /// With no request reading, nothing is remembered; with one, only what
@@ -300,7 +399,7 @@ mod tests {
         for _ in 0..=ENDED_KEPT {
             drop(mark.begin(actors(&["fd5a::9"])));
         }
-        assert!(mark.overlapped(reading.start(), &visa));
-        assert!(!mark.overlapped(mark.read().start(), &visa));
+        assert!(mark.overlapped_endpoints(reading.start(), &visa));
+        assert!(!mark.overlapped_endpoints(mark.read().start(), &visa));
     }
 }

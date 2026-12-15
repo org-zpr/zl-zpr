@@ -372,6 +372,64 @@ impl TopologyMgr {
         }
     }
 
+    /// The links incident to `reporter` that are up now and that storing the
+    /// snapshot `entries` would take down, as `(reporter, peer)`: what
+    /// [Self::record_link_states] would return as `went_down`, computed without
+    /// storing anything, so a link-state report's plan can revoke the visas
+    /// crossing them in its commit. Under the caller's guard nothing else
+    /// changes the table or the router between this and the apply.
+    pub fn links_a_report_takes_down(
+        &self,
+        _ops: &TopoOps<'_>,
+        reporter: &IpAddr,
+        entries: &[LinkStateReport],
+        current_policy: &dyn Fn() -> PolicySnapshot,
+    ) -> Vec<(IpAddr, IpAddr)> {
+        let table = self.link_state.lock().unwrap();
+        if !self.router.has_node(reporter) {
+            return Vec::new();
+        }
+        let snapshot = current_policy();
+        let cn_of = Self::policy_cn_lookup(&snapshot);
+        let reported: HashMap<String, LinkState> = entries
+            .iter()
+            .map(|entry| (entry.peer_cn.clone(), entry.state))
+            .collect();
+        let reporter_cn = cn_of(reporter);
+        self.router
+            .get_peers(reporter)
+            .into_iter()
+            .filter(|peer| {
+                self.link_up(reporter, peer)
+                    && !table.edge_usable_with(
+                        &reported,
+                        peer,
+                        reporter_cn.as_deref(),
+                        cn_of(peer).as_deref(),
+                    )
+            })
+            .map(|peer| (*reporter, peer))
+            .collect()
+    }
+
+    /// True if a report numbered `seq` from `node`'s session of epoch `epoch`
+    /// is newer than the last applied ([LinkStateTable::is_new_report]).
+    pub fn is_new_report(&self, node: &IpAddr, epoch: u64, seq: u64) -> bool {
+        self.link_state
+            .lock()
+            .unwrap()
+            .is_new_report(node, epoch, seq)
+    }
+
+    /// Record that `node`'s report numbered `seq` in the session of epoch
+    /// `epoch` was applied ([LinkStateTable::record_report]).
+    pub fn record_report(&self, _ops: &TopoOps<'_>, node: IpAddr, epoch: u64, seq: u64) {
+        self.link_state
+            .lock()
+            .unwrap()
+            .record_report(node, epoch, seq);
+    }
+
     /// The peers among `declared_peers` whose CN (by `cn_of`) is one of `peer_cns`, the
     /// CNs of some entries of a report from `reporter`. A CN that names none of the
     /// reporter's peers resolves to nothing (it may race a policy change) and is logged.
@@ -1181,6 +1239,25 @@ impl TopologyMgr {
 
     pub fn get_peers(&self, zpr_addr: &IpAddr) -> Vec<IpAddr> {
         self.router.get_peers(zpr_addr)
+    }
+
+    /// The router links of `nodes`, each as its unordered pair
+    /// ([crate::link_state::pair_key]): every link a visa routed through one
+    /// of them crosses. What an operation that removes them declares
+    /// ([crate::journal::mark::Scope::Links]).
+    pub fn link_pairs_of<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a IpAddr>,
+    ) -> std::collections::HashSet<(IpAddr, IpAddr)> {
+        nodes
+            .into_iter()
+            .flat_map(|node| {
+                self.router
+                    .get_peers(node)
+                    .into_iter()
+                    .map(|peer| crate::link_state::pair_key(*node, peer))
+            })
+            .collect()
     }
 }
 

@@ -23,8 +23,9 @@ use zpr::write_to::WriteTo;
 use crate::assembly::Assembly;
 use crate::config;
 use crate::counters::CounterType;
-use crate::error::ServiceError;
+use crate::error::{ServiceError, StoreError};
 use crate::event_mgr::VsEvent;
+use crate::journal::Outcome;
 use crate::link_state::validate_snapshot;
 use crate::listeners::{
     ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
@@ -35,7 +36,6 @@ use crate::login_nonce::MintError;
 use crate::net_mgr;
 use crate::packet::describe_five_tuple;
 use crate::topology_mgr::{TopoOps, TopologyMgr};
-use crate::visa_reconciler::revoke_visas_over_link;
 use crate::visareq_worker::{VisaDecision, request_visa_wait_response};
 
 /// Serve the capnp VS-API on `listener`, which `main` has already bound to
@@ -428,7 +428,7 @@ pub(crate) fn session_end_pair_change(asm: &Assembly, ops: &TopoOps<'_>, node: &
 /// A relay link is left alone: its endpoint redials its initial link itself (rule 11),
 /// and losing it ends the endpoint's VS-API session, whose rejoin proposes its links
 /// again.
-fn schedule_link_repropose(asm: &Arc<Assembly>, reporter: IpAddr, peer: IpAddr) {
+pub(crate) fn schedule_link_repropose(asm: &Arc<Assembly>, reporter: IpAddr, peer: IpAddr) {
     if crate::visa_bootstrap::is_relay(asm, &reporter)
         || crate::visa_bootstrap::is_relay(asm, &peer)
     {
@@ -477,13 +477,13 @@ fn schedule_link_repropose(asm: &Arc<Assembly>, reporter: IpAddr, peer: IpAddr) 
 /// ponytail: only link-state reports schedule checks, so the actor of a Zode that departs
 /// while the visa service is down is restored at startup and stays. Add a startup sweep
 /// if that ever matters.
-async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: IpAddr) {
+pub(crate) fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: IpAddr) {
     if crate::visa_bootstrap::is_relay(asm, &node) || asm.topo_mgr.has_a_link_up(&node) {
         return;
     }
-    let actor = match asm.actor_mgr.get_actor_by_zpr_addr(&node).await {
-        Ok(Some(actor)) if actor.is_node() => actor,
-        Ok(_) => return, // already gone (a disconnect), or not a node
+    let actor = match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&node) {
+        Ok(actor) if actor.is_node() => actor,
+        Ok(_) | Err(StoreError::NotFound(_)) => return, // already gone (a disconnect), or not a node
         Err(e) => {
             warn!(target: API, "Zode {node}: cannot read its actor to schedule a departure check: {e}");
             return;
@@ -1758,8 +1758,13 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     /// direct link schedules one delayed re-proposal to its owner
     /// ([schedule_link_repropose], zl-zipline#268), so the owner tries once more.
     ///
+    /// The report is an operation on the journal applier ([crate::journal::link_state]):
+    /// one numbered at or below the session's last applied report is superseded and
+    /// answered `ok`, so the node stops resending it.
+    ///
     /// Errors: `authRequired` on a dead handle; `paramError` for more entries than the
-    /// node's policy-declared links, an empty peerCn, or a peerCn listed twice.
+    /// node's policy-declared links, an empty peerCn, or a peerCn listed twice;
+    /// `internal` if the report could not be recorded.
     async fn report_link_states(
         self: Rc<Self>,
         params: vsapi::v_s_handle::ReportLinkStatesParams,
@@ -1775,22 +1780,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             write_error(&mut err_builder, code, msg);
         }
 
-        // Topology operation lock (see TopoOps), taken before this call's first await
-        // and held through the last revocation. Taking it first keeps reports a node
-        // pipelines on one handle in the order they arrived: the lock is FIFO and the
-        // RPC system starts handlers in arrival order, so a later snapshot can never
-        // apply before an earlier one. Under it, the liveness check, validation and
-        // application cannot interleave with a disconnect, reconnect or policy install.
-        let ops = self.asm.topo_mgr.ops().await;
-        if !self.node_is_live().await {
-            warn!(target: API, "report_link_states from disconnected node {:?}: refused", self.node.get_cn());
-            refuse(
-                &mut results,
-                vsapi::ErrorCode::AuthRequired,
-                "node is no longer connected; re-authenticate",
-            );
-            return Ok(());
-        }
         let Some(reporter) = self.node.get_zpr_addr().cloned() else {
             refuse(
                 &mut results,
@@ -1801,8 +1790,10 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         };
 
         // Decode, then validate at the trust boundary before storing anything.
+        let params = params.get()?;
+        let seq = params.get_seq();
         let mut entries = Vec::new();
-        for reader in params.get()?.get_links()?.iter() {
+        for reader in params.get_links()?.iter() {
             match LinkStateReport::try_from(reader) {
                 Ok(e) => entries.push(e),
                 Err(e) => {
@@ -1839,42 +1830,42 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         }
 
-        // Apply the report with the CNs of the policy current at application time, not
-        // the snapshot captured above: a policy update whose revalidation finishes in
-        // between would otherwise be overwritten with old-policy CNs. record_link_states
-        // loads that snapshot once, inside its table lock (which revalidation also
-        // holds), and evaluates every CN against it. `get_current_snapshot` is a
-        // lock-free load, so there is no lock-order concern.
-        let current_policy = || self.asm.policy_mgr.get_current_snapshot();
-        let changes = self.asm.topo_mgr.record_link_states(
-            &ops,
-            &reporter,
-            self.session.as_deref(),
+        // The report is an operation on the journal applier, which stores it with
+        // the CNs of the policy current then, and revokes the visas over the links
+        // it takes down in its commit (crate::journal::link_state). The applier
+        // orders reports by `seq`: a pipelined older snapshot that arrives after a
+        // newer one is superseded, and acked all the same.
+        let report = crate::journal::LinkStates {
+            reporter,
+            session: self.session.clone(),
+            seq,
             entries,
-            &current_policy,
-        );
-        // zl-zipline#268: propose each newly-down direct link again after a delay. The
-        // mark is set under the guard, so reports from both ends coalesce into one
-        // re-proposal; the delayed task sends outside it.
-        for peer in &changes.newly_down {
-            schedule_link_repropose(&self.asm, reporter, *peer);
+        };
+        match crate::journal::report_link_states(&self.asm, report).await {
+            Ok(Outcome::Superseded(why)) if why == crate::journal::link_state::STALE_SESSION => {
+                warn!(target: API, "report_link_states from disconnected node {:?}: refused", self.node.get_cn());
+                refuse(
+                    &mut results,
+                    vsapi::ErrorCode::AuthRequired,
+                    "node is no longer connected; re-authenticate",
+                );
+            }
+            Ok(Outcome::Applied | Outcome::Superseded(_)) => {
+                results.get().init_res().set_ok(());
+            }
+            Ok(Outcome::Rejected(why)) => {
+                warn!(target: API, "report_link_states from {reporter}: rejected: {why}");
+                refuse(&mut results, vsapi::ErrorCode::Internal, &why);
+            }
+            Err(e) => {
+                warn!(target: API, "report_link_states from {reporter}: {e}");
+                refuse(
+                    &mut results,
+                    vsapi::ErrorCode::Internal,
+                    "internal error recording the report",
+                );
+            }
         }
-        // Revoke the visas crossing every link that just went down. A visa whose
-        // revocation write fails is quarantined and retried per visa (VisaMgr), so the
-        // report itself succeeds either way.
-        for (a, b) in &changes.went_down {
-            let _ = revoke_visas_over_link(&self.asm, a, b).await;
-        }
-        // zl-zipline#284: each end of a link that went down, and each peer newly reported
-        // `down`, may have departed. Its session is read here, under the guard, and
-        // checked again after a grace.
-        let lost = changes.went_down.iter().flat_map(|(a, b)| [*a, *b]);
-        for node in lost.chain(changes.newly_down.iter().copied()) {
-            schedule_departure_check(&self.asm, &ops, node).await;
-        }
-        drop(ops);
-
-        results.get().init_res().set_ok(());
         Ok(())
     }
 
@@ -4505,6 +4496,7 @@ mod tests {
             entries: &[LinkStateReport],
         ) -> Result<(), vsapi::ErrorCode> {
             let mut req = handle.report_link_states_request();
+            req.get().set_seq(crate::test_harness::next_report_seq());
             {
                 let mut list = req.get().init_links(entries.len() as u32);
                 for (i, e) in entries.iter().enumerate() {
@@ -4592,10 +4584,10 @@ mod tests {
                 .await;
         }
 
-        /// Round 15 (Codex P1): reports pipelined on one handle apply in the order
-        /// they were sent. The handler takes the topology lock before its first await
-        /// (the lock is FIFO), so a later "down" snapshot cannot overtake an earlier
-        /// "up" one and leave the stale "up" applied last.
+        /// Round 15 (Codex P1): of reports pipelined on one handle, the latest sent
+        /// wins. Each is numbered (`seq`) and the applier supersedes one at or below
+        /// the last applied, so a later "down" snapshot cannot be undone by an
+        /// earlier "up" one applied after it.
         #[tokio::test]
         async fn pipelined_reports_apply_in_order() {
             tokio::task::LocalSet::new()
@@ -4603,6 +4595,7 @@ mod tests {
                     let (asm, handle) = build_with_cns(true).await;
                     let send = |entries: Vec<LinkStateReport>| {
                         let mut req = handle.report_link_states_request();
+                        req.get().set_seq(crate::test_harness::next_report_seq());
                         {
                             let mut list = req.get().init_links(entries.len() as u32);
                             for (i, e) in entries.iter().enumerate() {
@@ -4795,33 +4788,43 @@ mod tests {
             );
         }
 
-        /// A, the owner, reports its link to B `failed` through its handle.
+        /// A, the owner, reports its link to B `failed` through its handle, for
+        /// the attempt its current topology opened.
         async fn a_reports_b_failed(asm: &Assembly, handle: &vsapi::v_s_handle::Client) {
-            assert_eq!(
-                send_report(handle, &[entry("node-b", LinkState::Failed)]).await,
-                Ok(())
-            );
+            let failed = LinkStateReport {
+                attempt: asm
+                    .node_topologies
+                    .desired_version(&NODE_A.parse().unwrap())
+                    .unwrap_or(0),
+                ..entry("node-b", LinkState::Failed)
+            };
+            assert_eq!(send_report(handle, &[failed]).await, Ok(()));
             assert!(
                 asm.topo_mgr
                     .is_failed_pair(&NODE_A.parse().unwrap(), &NODE_B.parse().unwrap())
             );
         }
 
-        /// A `failed` report marks the pair and never itself sends topology (R13a: the
-        /// owner has already stopped; sending would only loop).
+        /// A `failed` report marks the pair, and the topology either end is given
+        /// next leaves the link out (R13a): the owner has already stopped, and a
+        /// topology without the link opens no attempt, so nothing loops.
         #[tokio::test]
-        async fn failed_report_marks_the_pair_and_sends_no_topology() {
+        async fn failed_report_marks_the_pair_and_leaves_it_out_of_topology() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, handle) = build_with(true, R13A_PORT).await;
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
+                    let _b_vss = capture_vss(&asm, NODE_B);
                     a_reports_b_failed(&asm, &handle).await;
-                    assert!(
-                        gets_nothing(&mut a_vss).await,
-                        "no topology to the reporter"
-                    );
-                    assert!(gets_nothing(&mut b_vss).await, "no topology to the peer");
+                    for (node, peer) in [(NODE_A, NODE_B), (NODE_B, NODE_A)] {
+                        let (_, links) =
+                            asm.node_topologies.desired(&node.parse().unwrap()).unwrap();
+                        let peer: IpAddr = peer.parse().unwrap();
+                        assert!(
+                            links.iter().all(|link| link.zpr_addr != peer),
+                            "{node}'s topology leaves the failed link out"
+                        );
+                    }
                 })
                 .await;
         }

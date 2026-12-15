@@ -1083,13 +1083,25 @@ pub async fn try_create_sweep_visa_on_route(
     route: &Route,
 ) -> Result<u64, crate::error::ServiceError> {
     let pdesc = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
+    try_create_visa_on_route(asm, req, &pdesc, vinst, route).await
+}
+
+/// Create a visa for the flow `pdesc` held by `req` on `route`, seeded at
+/// `vinst`, and return its id, or the issuance error.
+pub async fn try_create_visa_on_route(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    pdesc: &PacketDesc,
+    vinst: u64,
+    route: &Route,
+) -> Result<u64, crate::error::ServiceError> {
     let hit = Hit::new_no_signal(0, Direction::Forward);
     let vwmd = asm
         .visa_mgr
         .create_visa(
             asm,
             req,
-            &pdesc,
+            pdesc,
             &hit,
             route,
             "",

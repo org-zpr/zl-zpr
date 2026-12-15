@@ -958,11 +958,11 @@ pub(crate) mod tests {
             .expect("the join must reach its plan");
         race_gate::disarm(&node);
         assert!(
-            asm.journal.mark.overlapped(start, &[node]),
+            asm.journal.mark.overlapped_endpoints(start, &[node]),
             "a visa of the node overlaps"
         );
         assert!(
-            !asm.journal.mark.overlapped(start, &[other]),
+            !asm.journal.mark.overlapped_endpoints(start, &[other]),
             "a visa of another actor does not"
         );
         resume.notify_one();

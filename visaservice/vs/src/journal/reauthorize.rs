@@ -647,6 +647,33 @@ mod tests {
         .expect("the cancelled logout lands");
     }
 
+    /// A logout on a Zode marks the Zode's own visas only: a visa between two
+    /// other actors routed through the Zode as transit is not overlapped, so
+    /// an actor's login or logout never refuses traffic it merely carries.
+    #[tokio::test]
+    async fn test_a_logout_on_a_transit_zode_refuses_no_visa_through_it() {
+        let z = LoggedIn::new("zode-359t1.zpr").await;
+        let reading = z.asm.journal.mark.read();
+        let (x, y): (IpAddr, IpAddr) = (
+            "fd5a:5052::3591".parse().unwrap(),
+            "fd5a:5052::3592".parse().unwrap(),
+        );
+        let (logout, resume) = z.park_logout_at(race_gate::Point::AfterPlan).await;
+        let path = [x, z.addr, y];
+        let through = crate::journal::mark::VisaReach {
+            endpoints: &[x, y],
+            path: &path,
+        };
+        assert!(!z.asm.journal.mark.overlapped(reading.start(), through));
+        let own = crate::journal::mark::VisaReach {
+            endpoints: &[z.addr, y],
+            path: &path[1..],
+        };
+        assert!(z.asm.journal.mark.overlapped(reading.start(), own));
+        resume.notify_one();
+        logout.await.unwrap();
+    }
+
     /// A visa of the Zode decided before its logout's plan read the visa set,
     /// and stored once the logout has applied, is refused: the mark is up
     /// over the Zode's address from before that read until the apply. (It

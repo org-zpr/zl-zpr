@@ -1688,7 +1688,9 @@ pub(crate) mod tests {
         let refused = asm.journal.submit(&asm, second).await.unwrap();
         assert_eq!(refused.outcome, Outcome::Superseded(SUPERSEDED.into()));
         assert!(
-            !asm.journal.mark.overlapped(reading.start(), &[node]),
+            !asm.journal
+                .mark
+                .overlapped_endpoints(reading.start(), &[node]),
             "a superseded install marks nothing"
         );
     }
@@ -1952,8 +1954,8 @@ pub(crate) mod tests {
             .await
             .expect("the install must reach its plan");
         race_gate::disarm(&id.gate_addr());
-        assert!(asm.journal.mark.overlapped(start, &[node]));
-        assert!(asm.journal.mark.overlapped(start, &[other]));
+        assert!(asm.journal.mark.overlapped_endpoints(start, &[node]));
+        assert!(asm.journal.mark.overlapped_endpoints(start, &[other]));
         resume.notify_one();
         installing.await.unwrap().unwrap();
     }

@@ -959,6 +959,13 @@ fn api_error(reader: vsapi::error::Reader<'_>) -> ApiResponseError {
 
 /// A Zode's VS-API session: the calls a node makes on its `VSHandle`, and the stub
 /// VSS it registers ([NodeConn::register_vss]). Dropping it drops the connection.
+/// The next `seq` for a test's `reportLinkStates`: increasing across the
+/// process, so across every session, as a node numbers its reports within one.
+pub(crate) fn next_report_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct NodeConn {
     pub addr: IpAddr,
     asm: Arc<Assembly>,
@@ -1051,18 +1058,37 @@ impl NodeConn {
         }
     }
 
-    /// `reportLinkStates`: the state of this node's link to each `(peer CN, state)`.
+    /// `reportLinkStates`: the state of this node's link to each `(peer CN, state)`,
+    /// numbered after every report sent so far, for the attempt of its current
+    /// topology.
     pub(crate) async fn report_links(
         &self,
         links: &[(&str, LinkState)],
     ) -> Result<(), ApiResponseError> {
+        self.report_links_numbered(next_report_seq(), links).await
+    }
+
+    /// [Self::report_links], numbered `seq`.
+    pub(crate) async fn report_links_numbered(
+        &self,
+        seq: u64,
+        links: &[(&str, LinkState)],
+    ) -> Result<(), ApiResponseError> {
+        // Each entry reports on the attempt of the node's current topology, as
+        // a Zode's does on the window that topology opened.
+        let attempt = self
+            .asm
+            .node_topologies
+            .desired_version(&self.addr)
+            .unwrap_or(0);
         let mut req = self.handle.report_link_states_request();
+        req.get().set_seq(seq);
         let mut list = req.get().init_links(links.len() as u32);
         for (i, (cn, state)) in links.iter().enumerate() {
             LinkStateReport {
                 peer_cn: cn.to_string(),
                 state: *state,
-                attempt: 0,
+                attempt,
             }
             .write_to(&mut list.reborrow().get(i as u32));
         }

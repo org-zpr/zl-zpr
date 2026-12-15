@@ -52,6 +52,7 @@ pub(crate) mod denylist;
 pub(crate) mod disconnect;
 pub(crate) mod install;
 pub(crate) mod join;
+pub(crate) mod link_state;
 pub mod mark;
 pub(crate) mod open;
 pub(crate) mod reauthorize;
@@ -83,6 +84,7 @@ pub use disconnect::disconnect;
 pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
 pub use install::{Install, install};
 pub use join::{Join, join};
+pub use link_state::{LinkStates, report_link_states};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
 pub use register_vss::{RegisterVss, register_vss};
@@ -203,6 +205,8 @@ pub enum OpKind {
     TopologyAck(TopologyAck),
     /// A link proposed to its owner again after it went down ([topology]).
     Repropose(Repropose),
+    /// A node's link-state report: its `reportLinkStates` ([link_state]).
+    LinkStates(LinkStates),
 }
 
 impl OpKind {
@@ -302,6 +306,9 @@ pub(crate) enum Invalidated {
     Actors(Vec<IpAddr>, u64),
     /// Any visa (a policy install), and how many.
     All(u64),
+    /// The visas whose paths cross these links, each an unordered pair of
+    /// node addresses, and how many.
+    Links(Vec<(IpAddr, IpAddr)>, u64),
 }
 
 /// Where the callers of a pending operation wait for its outcome: shared, so
@@ -840,11 +847,19 @@ fn summary_of(op: &Operation, committed: &Committed, about: &About) -> JournalEn
                 Invalidated::Actors(actors, visas) => JournalInvalidated {
                     scope: "actors".to_string(),
                     actors: addrs(actors),
+                    links: Vec::new(),
                     visas: *visas,
                 },
                 Invalidated::All(visas) => JournalInvalidated {
                     scope: "all".to_string(),
                     actors: Vec::new(),
+                    links: Vec::new(),
+                    visas: *visas,
+                },
+                Invalidated::Links(links, visas) => JournalInvalidated {
+                    scope: "links".to_string(),
+                    actors: Vec::new(),
+                    links: links.iter().map(|(a, b)| format!("{a} <-> {b}")).collect(),
                     visas: *visas,
                 },
             }),
@@ -1022,6 +1037,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Install(request) => install::run(asm, op, request).await,
         OpKind::TopologyAck(ack) => topology::run_ack(asm, op, ack).await,
         OpKind::Repropose(request) => topology::run_repropose(asm, op, request).await,
+        OpKind::LinkStates(report) => link_state::run(asm, op, report).await,
     }
 }
 

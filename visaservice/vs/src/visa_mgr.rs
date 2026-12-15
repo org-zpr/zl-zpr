@@ -752,8 +752,8 @@ impl VisaMgr {
     /// now says -- the state the visa service holds may not show the change yet (a
     /// trusted service's new attributes are refreshed only for actors behind live
     /// visas). The node re-requests. An operation that cannot touch this visa (a
-    /// disconnect of an actor that is not one of its endpoints, its requester or on its
-    /// path) does not refuse it.
+    /// disconnect of an actor that is not one of its endpoints or its requester, and
+    /// declares no link on its path) does not refuse it.
     async fn check_commit_overlap(
         &self,
         asm: &Assembly,
@@ -761,13 +761,17 @@ impl VisaMgr {
         start: u64,
     ) -> Result<(), ServiceError> {
         let metadata = &vwmd.metadata;
-        let mut visa_addrs = vec![
+        let endpoints = [
             metadata.five_tuple.source_addr,
             metadata.five_tuple.dest_addr,
             metadata.requesting_node,
         ];
-        visa_addrs.extend(metadata.path.iter().flatten());
-        if !asm.journal.mark.overlapped(start, &visa_addrs) {
+        let path: Vec<IpAddr> = metadata.path.iter().flatten().copied().collect();
+        let reach = crate::journal::mark::VisaReach {
+            endpoints: &endpoints,
+            path: &path,
+        };
+        if !asm.journal.mark.overlapped(start, reach) {
             return Ok(());
         }
         Err(self

@@ -231,7 +231,7 @@ fn plan_repropose(asm: &Assembly, request: &Repropose) -> Result<(IpAddr, IpAddr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The topology operations on the applier: an idle network commits none;
     //! a join's cleared pairs reach its peers without its caller; a
     //! re-proposal is superseded once the link is up or proposed since; and
@@ -246,10 +246,11 @@ mod tests {
     use zpr::vsapi_types::LinkState;
 
     /// A relay and two Zodes `a` and `b` with a direct link, all joined, under
-    /// `fd5a:5052:b7:<n>::/64`, which no other test uses; `a` has the lower
+    /// `fd5a:5052:b7:<n>::/64`, which no other test uses (`n` names the test:
+    /// 1-10 here, 11-20 in [crate::journal::link_state]); `a` has the lower
     /// address, so it owns the a-b link. Waits until every node holds its
     /// topology. Returns the harness and the joined nodes.
-    async fn settled(n: u8) -> (Harness, Net, Vec<crate::test_harness::NodeConn>) {
+    pub(crate) async fn settled(n: u8) -> (Harness, Net, Vec<crate::test_harness::NodeConn>) {
         let net = Net::new()
             .node("relay", &format!("fd5a:5052:b7:{n}::1"))
             .node("a", &format!("fd5a:5052:b7:{n}::7"))
@@ -280,7 +281,7 @@ mod tests {
     }
 
     /// `a` and `b` report their link down, so it is neither up nor failed.
-    async fn ab_down(nodes: &[crate::test_harness::NodeConn]) {
+    pub(crate) async fn ab_down(nodes: &[crate::test_harness::NodeConn]) {
         nodes[1]
             .report_links(&[("relay", LinkState::Up), ("b", LinkState::Down)])
             .await
@@ -332,11 +333,6 @@ mod tests {
                 .await
                 .unwrap();
             assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
-            // ponytail: the report runs in its handler until it is an
-            // operation of its own; refresh as its apply will.
-            h.asm
-                .node_topologies
-                .refresh(&h.asm, h.asm.journal.position());
             assert!(!names(&h.asm, a, b), "the failed pair leaves a's topology");
             let sent_before = nodes[1].vss.received().len();
 

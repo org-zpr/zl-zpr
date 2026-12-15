@@ -9287,11 +9287,11 @@ pub(crate) mod tests {
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         crate::event_mgr::reconcile_obligations(&asm).await;
         assert!(
-            !asm.journal.mark.overlapped(start, &unrelated),
+            !asm.journal.mark.overlapped_endpoints(start, &unrelated),
             "an unrelated actor's login must not refuse this visa request"
         );
         assert!(
-            asm.journal.mark.overlapped(start, &[addr]),
+            asm.journal.mark.overlapped_endpoints(start, &[addr]),
             "a visa of the actor that logged in is refused"
         );
         drop(reading);

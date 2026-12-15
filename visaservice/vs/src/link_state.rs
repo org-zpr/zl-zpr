@@ -53,6 +53,9 @@ pub struct LinkStateTable {
     /// has carried (see [session_epoch]). A report from a lower generation is from
     /// a session the node has since replaced, and is dropped.
     latest_session: HashMap<IpAddr, u64>,
+    /// Node's ZPR address -> the session epoch and sequence number of the last
+    /// report from it that was applied ([Self::is_new_report]).
+    latest_seq: HashMap<IpAddr, (u64, u64)>,
     /// Unordered node pairs whose link the owner reported `failed` (R13a), each stored
     /// as (lower address, higher address); see [pair_key].
     failed_pairs: HashSet<(IpAddr, IpAddr)>,
@@ -225,6 +228,36 @@ impl LinkStateTable {
     pub fn remove_node(&mut self, node: &IpAddr) {
         self.snapshots.remove(node);
         self.latest_session.remove(node);
+        self.latest_seq.remove(node);
+    }
+
+    /// True if a report numbered `seq` in the session of epoch `epoch` is newer
+    /// than the last one applied for `node`: from a later session, or later in
+    /// the same one. A report at or below it was applied already, or was
+    /// overtaken by a newer snapshot.
+    pub fn is_new_report(&self, node: &IpAddr, epoch: u64, seq: u64) -> bool {
+        self.latest_seq
+            .get(node)
+            .is_none_or(|&(last_epoch, last_seq)| (epoch, seq) > (last_epoch, last_seq))
+    }
+
+    /// Record that the report numbered `seq` in the session of epoch `epoch`
+    /// was applied for `node`.
+    pub fn record_report(&mut self, node: IpAddr, epoch: u64, seq: u64) {
+        self.latest_seq.insert(node, (epoch, seq));
+    }
+
+    /// [Self::edge_usable] between a reporter and `peer` as it would be once
+    /// the reporter's snapshot is `snapshot`, without storing it.
+    pub fn edge_usable_with(
+        &self,
+        snapshot: &HashMap<String, LinkState>,
+        peer: &IpAddr,
+        reporter_cn: Option<&str>,
+        peer_cn: Option<&str>,
+    ) -> bool {
+        let reporter_agrees = peer_cn.is_some_and(|cn| snapshot.get(cn) == Some(&LinkState::Up));
+        reporter_agrees && self.end_agrees(peer, reporter_cn)
     }
 
     /// True if a report from `session` may be stored for `node`: its generation is at

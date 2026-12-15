@@ -80,9 +80,9 @@ pub const ACK_NOT_NEWER: &str = "the node already acked this topology version or
 
 impl NodeTopologies {
     /// Register `node`'s VSS at log position `registration`: its links are
-    /// computed now and sent at that version, and nothing is acked yet. A
-    /// registration replaces the previous one, whose worker's acks are then
-    /// superseded.
+    /// computed now and sent at that version (each one it may dial is proposed
+    /// at it), and nothing is acked yet. A registration replaces the
+    /// previous one, whose worker's acks are then superseded.
     pub fn register(&self, asm: &Assembly, node: IpAddr, registration: u64) {
         let psnap = asm.policy_mgr.get_current_snapshot();
         let mut inner = self.inner.lock().unwrap();
@@ -94,13 +94,20 @@ impl NodeTopologies {
             }
         };
         debug!(target: VSS, "node {node}: VSS registered at position {registration}, {} link(s)", links.len());
+        // Version 0 means "none" to a Zode, so a registration at position 0
+        // (nothing committed yet) still sends version 1.
+        let desired = registration.max(1);
+        // Each link the node may dial is proposed to it at this version.
+        for link in &links {
+            if link.peer.is_some() && owns(asm, &node, &link.zpr_addr) {
+                inner.proposed.insert((node, link.zpr_addr), desired);
+            }
+        }
         inner.nodes.insert(
             node,
             Registered {
                 registration,
-                // Version 0 means "none" to a Zode, so a registration at
-                // position 0 (nothing committed yet) still sends version 1.
-                desired: registration.max(1),
+                desired,
                 links,
                 acked: 0,
                 acked_peers: HashSet::new(),

@@ -25,7 +25,6 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use super::disconnect::{Teardown, apply_teardown, docked_adapters, plan_teardown};
-use super::mark::Scope;
 use super::{About, Committed, Invalidated, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::assembly::Assembly;
 use crate::db::{BootstrapDenylist, DbOp};
@@ -160,7 +159,14 @@ pub(super) async fn run(
         .flat_map(|(addr, docked)| std::iter::once(addr).chain(docked.iter().flatten()))
         .copied()
         .collect();
-    let in_progress = (!scope.is_empty()).then(|| asm.journal.mark.begin(Scope::Actors(scope)));
+    let nodes = reads
+        .iter()
+        .flatten()
+        .flat_map(|reads| &reads.targets)
+        .filter(|(_, docked)| docked.is_some())
+        .map(|(addr, _)| addr);
+    let links = asm.topo_mgr.link_pairs_of(nodes);
+    let in_progress = asm.journal.mark.begin_removal(scope, links);
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
@@ -641,8 +647,8 @@ mod tests {
             .await
             .expect("the add must reach its plan");
         race_gate::disarm(&node);
-        assert!(asm.journal.mark.overlapped(start, &[node]));
-        assert!(!asm.journal.mark.overlapped(start, &[other]));
+        assert!(asm.journal.mark.overlapped_endpoints(start, &[node]));
+        assert!(!asm.journal.mark.overlapped_endpoints(start, &[other]));
         resume.notify_one();
         adding.await.unwrap().unwrap();
 
@@ -663,7 +669,7 @@ mod tests {
                 .unwrap();
             assert_eq!(done.outcome, Outcome::Applied);
         }
-        assert!(!asm.journal.mark.overlapped(start, &[node, other]));
+        assert!(!asm.journal.mark.overlapped_endpoints(start, &[node, other]));
         assert!(asm.denylist.list().is_empty());
         drop(reading);
     }
