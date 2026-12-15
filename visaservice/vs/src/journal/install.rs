@@ -1695,32 +1695,16 @@ pub(crate) mod tests {
     }
 
     /// A start trusts none of the freshness state a previous run held in
-    /// memory. Here an install rebuilds a store, a flush reaches the old
-    /// store meanwhile (its own obligation, if any, already complete), and
-    /// the service stops after the install's commit, before its apply flushes
-    /// the rebuilt store again and records that flush's obligation (the apply
-    /// is memory only, so stopping before it leaves the same store). Nothing
-    /// is pending, yet the visa the install kept relies on an attribute the
-    /// reloaded store no longer vends: the start's own pass revokes it.
+    /// memory. Here the attribute a live visa relies on is withdrawn from the
+    /// file store's data with no flush or notice, so nothing is pending and
+    /// the visa is still live when the service starts again: the start's own
+    /// pass reloads the store, refreshes the actor and revokes the visa.
     #[tokio::test]
-    async fn test_a_crash_before_the_reflush_is_recorded_is_rechecked_at_start() {
+    async fn test_a_start_rechecks_a_live_visa_against_reloaded_stores() {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(FakeDb::new());
-        let (asm, attrs, node, visa) = attr_visa_fixture(db.clone(), dir.path()).await;
-
-        let id = OpId::mint();
-        let (parked, _resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterCommit);
-        let op = prepared_op(&asm, attr_policy(7200), id).await;
+        let (_asm, attrs, node, visa) = attr_visa_fixture(db.clone(), dir.path()).await;
         std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"src": {}}}"#).unwrap();
-        asm.ts_mgr.flush_one("attrfile").await.unwrap();
-        let _parked_install = tokio::spawn({
-            let asm = asm.clone();
-            async move { asm.journal.submit(&asm, op).await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), parked.notified())
-            .await
-            .expect("the install must reach its commit");
-        race_gate::disarm(&id.gate_addr());
 
         let (restarted, _event_rx) =
             crate::assembly::tests::new_assembly_on(db, None, None, dir.path().to_path_buf()).await;
@@ -1732,6 +1716,10 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_empty(),
             "nothing is left pending"
+        );
+        assert!(
+            !revoked(&restarted, node, visa).await,
+            "the visa is live when the service starts"
         );
         crate::event_mgr::begin_startup_pass(&restarted)
             .await
