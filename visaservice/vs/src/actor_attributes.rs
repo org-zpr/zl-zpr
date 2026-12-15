@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 
 use crate::assembly::Assembly;
 use crate::config::ATTRIBUTE_REFRESH_AHEAD;
+use crate::db::Obligation;
 use crate::error::ServiceError;
 use crate::logging::targets::VREQ;
 use crate::trusted_services::{
@@ -132,8 +133,8 @@ pub(crate) enum DuringRenewal {
     /// while the renewal prepares would make the renewal's recheck refuse
     /// the renewal.
     GiveWay,
-    /// Commit as usual. The reconciler's refreshes (the revocation sweep, the
-    /// policy pass) do this, so a node's renewals never defer them: they wait
+    /// Commit as usual. The reconciler's refreshes (the revocation sweep) do
+    /// this, so a node's renewals never defer them: they wait
     /// for the node commit lock like any commit, and a renewal that then
     /// finds its actor changed is refused and retried.
     Commit,
@@ -227,16 +228,17 @@ pub(crate) async fn commit_refresh(
 /// actor of that role count ([Policy::join_services_for_role]): an adapter never picks
 /// up a node-only service here (Codex P1 on PR #50).
 ///
-/// It also runs on every policy pass, for each connected node ([restamp_node_services]):
-/// a policy install that changes no attribute can still change the services a node is
-/// granted, and the pass judges nodes on their stored services (zl-zipline#273).
+/// A policy install runs it too, for each connected node (`journal::install`): an
+/// install that changes no attribute can still change the services a node is
+/// granted, and it judges nodes on their services under the new policy
+/// (zl-zipline#273).
 ///
 /// The policy-stamped keys are left out of the claims matched, as reauthorize does. An
 /// attribute stripped because its source was unreachable grants nothing, so the
 /// services it granted are dropped: fail-closed.
 ///
 /// Returns true if the actor's services changed.
-fn restamp_services(policy: &Policy, actor: &mut Actor) -> bool {
+pub(crate) fn restamp_services(policy: &Policy, actor: &mut Actor) -> bool {
     let claims: Vec<Attribute> = actor
         .attrs_iter()
         .filter(|a| !key::POLICY_STAMPED.contains(&a.get_key()))
@@ -254,38 +256,6 @@ fn restamp_services(policy: &Policy, actor: &mut Actor) -> bool {
     );
     actor.set_services(services);
     true
-}
-
-/// Recalculate the services of the node stored at `zpr_addr` under `policy`
-/// ([restamp_services]) and write the node back only if they changed. The policy pass
-/// runs this for every connected node before it judges them (zl-zipline#273), so a
-/// node hosting a service the new policy deleted loses that service instead of being
-/// disconnected for offering it. The write frees the `service:<name>` entries the node
-/// stopped providing.
-///
-/// The caller holds the topology guard ([crate::topology_mgr::TopoOps]). This takes the
-/// node commit lock inside it (lock order: topology lock, then node commit lock, as
-/// in [commit_refresh]), so a node's re-authorization of its own actor cannot land
-/// between this read and this write and be overwritten.
-///
-/// Returns true if it wrote the node; false if its services were unchanged or no
-/// actor is stored at the address.
-pub(crate) async fn restamp_node_services(
-    asm: &Assembly,
-    policy: &Policy,
-    zpr_addr: &IpAddr,
-) -> Result<bool, ServiceError> {
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    let Some(mut node) = asm.actor_mgr.get_actor_by_zpr_addr(zpr_addr).await? else {
-        return Ok(false);
-    };
-    if !restamp_services(policy, &mut node) {
-        return Ok(false);
-    }
-    asm.actor_mgr
-        .update_actor(&node, &asm.policy_service_names())
-        .await?;
-    Ok(true)
 }
 
 /// Refresh the actor's attributes from the trusted service manager where
@@ -417,39 +387,9 @@ async fn refresh_expired_attributes(
         {
             match ts_result {
                 Ok(ts_attrs) => {
-                    // A source vending `user.*` attributes also installs the derived
-                    // `user.zpr.authority = <source id>` (#324 follow-up), so the
-                    // authority tracks the user record it vouches for: re-derived while
-                    // the record is vended, pruned with the record when it disappears
-                    // (the derived key is stamped with this source and, when absent
-                    // from `returned`, falls to the pruning below like any other
-                    // attribute the source stopped vending).
-                    let ts_attrs = {
-                        let mut ts_attrs = ts_attrs;
-                        // The pass's starting authority (snapshotted above) gates
-                        // derivation (zipline#26): a decorating source never
-                        // displaces the authenticator's stamp, while the
-                        // authenticating source itself re-stamps expiry on its own
-                        // refresh (same-source arm in [derive_user_authority]).
-                        if let Some(authority) =
-                            derive_user_authority(source, &ts_attrs, starting_authority.as_deref())
-                        {
-                            ts_attrs.push(authority);
-                        }
-                        ts_attrs
-                    };
-                    let returned: HashSet<String> =
-                        ts_attrs.iter().map(|a| a.get_key().to_string()).collect();
-                    for attr in ts_attrs {
-                        // Only a different attribute is a change: an identical re-vend
-                        // must not cost a write on every request (zl-zipline#275).
-                        let differs = actor.get_attribute(attr.get_key()) != Some(&attr);
-                        if let Err(e) = actor.add_attribute(attr) {
-                            warn!(target: VREQ, "failed to add attribute for actor {}: {}", zpr_addr, e);
-                        } else {
-                            outcome.changed |= differs;
-                        }
-                    }
+                    let (changed, returned) =
+                        add_vended(actor, source, ts_attrs, starting_authority.as_deref());
+                    outcome.changed |= changed;
                     if let Some(&(rev, generation)) = stale_rev {
                         // Revision refresh: the old snapshot's data is invalid, so drop
                         // everything the service did not just return. Queue the
@@ -492,6 +432,42 @@ async fn refresh_expired_attributes(
     outcome
 }
 
+/// Add to `actor` what `source` just vended for it (`ts_attrs`), with the
+/// `user.zpr.authority` it derives (#324 follow-up): a source vending `user.*`
+/// attributes also installs `user.zpr.authority = <source id>`, so the
+/// authority tracks the user record it vouches for, re-derived while the
+/// record is vended and pruned with it when it disappears (the derived key is
+/// stamped with this source, so the caller's pruning of what the source did not
+/// return takes it like any other attribute). `starting_authority`, the
+/// actor's authority when the refresh began, gates derivation (zipline#26): a
+/// decorating source never displaces the authenticator's stamp, while the
+/// authenticating source re-stamps expiry on its own refresh (same-source arm
+/// in [derive_user_authority]).
+///
+/// Returns whether an attribute changed (an identical re-vend is no change,
+/// so it costs no write: zl-zipline#275) and the keys the source returned.
+fn add_vended(
+    actor: &mut Actor,
+    source: &str,
+    mut ts_attrs: Vec<Attribute>,
+    starting_authority: Option<&str>,
+) -> (bool, HashSet<String>) {
+    if let Some(authority) = derive_user_authority(source, &ts_attrs, starting_authority) {
+        ts_attrs.push(authority);
+    }
+    let returned: HashSet<String> = ts_attrs.iter().map(|a| a.get_key().to_string()).collect();
+    let mut changed = false;
+    for attr in ts_attrs {
+        let differs = actor.get_attribute(attr.get_key()) != Some(&attr);
+        if let Err(e) = actor.add_attribute(attr) {
+            warn!(target: VREQ, "failed to add attribute for actor {:?}: {e}", actor.get_zpr_addr());
+        } else {
+            changed |= differs;
+        }
+    }
+    (changed, returned)
+}
+
 /// Whether `attr` is expired or expires within [ATTRIBUTE_REFRESH_AHEAD] of `now`,
 /// i.e. whether a visa granted on it now could still reach
 /// [crate::config::MIN_VISA_LIFETIME] without a refresh first.
@@ -510,14 +486,20 @@ fn withdraw_unless_stamped(actor: &mut Actor, source: &str, revision: u64) -> bo
     let current = stamp.is_some_and(|stamp| {
         stamp.get_source() == source && stamp.get_value() == [revision.to_string()]
     });
-    let holds = stamp.is_some() || actor.attrs_iter().any(|a| a.get_source() == source);
-    if current || !holds {
+    if current || !holds_attributes_from(actor, source) {
         return false;
     }
     debug!(target: VREQ, "withdrawing the claims of source '{source}': not stamped with its revision {revision}");
     prune_from_source(actor, source, |_| true);
     actor.remove_attribute(&stamp_key);
     true
+}
+
+/// Whether `actor` holds anything `source` vouched for: an attribute from it,
+/// or its claims stamp ([claims_stamp_key]).
+pub(crate) fn holds_attributes_from(actor: &Actor, source: &str) -> bool {
+    actor.get_attribute(&claims_stamp_key(source)).is_some()
+        || actor.attrs_iter().any(|a| a.get_source() == source)
 }
 
 /// Removes every attribute on `actor` from `source` that matches `pred`.
@@ -546,8 +528,8 @@ fn prune_from_source(actor: &mut Actor, source: &str, pred: impl Fn(&Attribute) 
 /// A refresh whose commit found the actor changed meanwhile (a session resume, a
 /// renewal: [commit_refresh] writes only over the actor it read, and fails
 /// `WriteConflict` otherwise) is started over from the actor as stored now, up to
-/// [RECONCILE_REFRESH_ATTEMPTS] times, so the policy pass still judges a node on
-/// services recalculated from fresh claims. No other failure is retried: in
+/// [RECONCILE_REFRESH_ATTEMPTS] times, so the sweep still judges an actor on fresh
+/// claims. No other failure is retried: in
 /// particular a refresh that persisted its own strip of an unreachable source
 /// (`AttributesIndeterminate`) is reported failed, not asked again.
 ///
@@ -601,6 +583,31 @@ pub(crate) async fn refresh_actors(
 /// How many times [refresh_actors] refreshes an actor that keeps changing while it
 /// is refreshed before it reports the refresh failed.
 const RECONCILE_REFRESH_ATTEMPTS: u32 = 3;
+
+/// Run `flush`, a trusted-service flush (a reload of its data) not yet
+/// started, and queue the reconcile that re-checks the live visas against
+/// the reloaded data. The revocation obligation is recorded durably before
+/// the flush and held across it (zl-zipline#289), so a restart mid-way still
+/// re-checks the visas. The reconcile is queued whatever the outcome: a
+/// failed reload may have changed part of the data.
+///
+/// ## Errors
+/// The obligation cannot be recorded (nothing is flushed then), or the flush
+/// fails ([crate::trusted_services::TrustedServicesMgr::flush_one],
+/// [crate::trusted_services::TrustedServicesMgr::flush_store]).
+pub(crate) async fn flush_and_revalidate(
+    asm: &Assembly,
+    flush: impl std::future::Future<Output = Result<(), ServiceError>>,
+) -> Result<(), ServiceError> {
+    let obligation = asm
+        .revocations
+        .begin(Obligation::attributes(Vec::new()))
+        .await?;
+    let flushed = flush.await;
+    drop(obligation);
+    asm.event_mgr.kick_reconcile();
+    flushed
+}
 
 #[cfg(test)]
 mod tests {
@@ -1820,8 +1827,8 @@ mod refresh_commit {
 
     /// zl-zipline#322: a reconciler refresh whose commit finds the actor changed
     /// meanwhile (here a session resume) starts over from the actor as stored now,
-    /// so the policy pass still gets a refreshed actor instead of judging it on
-    /// stale services; the newer write is kept.
+    /// so the sweep still gets a refreshed actor instead of judging it on stale
+    /// claims; the newer write is kept.
     #[tokio::test]
     async fn test_reconciler_refresh_retries_over_a_newer_write() {
         let (asm, _node) = build_sweep_asm(false).await;
@@ -2010,52 +2017,6 @@ mod refresh_commit {
                 .unwrap()
                 .is_none()
         );
-    }
-
-    /// zl-zipline#273: the policy pass's per-node recalculation writes the node back
-    /// only when its services change. Unchanged services write nothing (a store that
-    /// rejects every write would fail the call), and an address with no actor stored
-    /// is skipped.
-    #[tokio::test]
-    async fn test_restamp_node_services_writes_only_a_change() {
-        use crate::db::FaultMode;
-        use crate::test_helpers::build_sweep_asm_with_db;
-        // The default test policy grants nothing, and the sweep nodes provide nothing.
-        let (asm, node_a, db) = build_sweep_asm_with_db(false).await;
-        let policy = asm.policy_mgr.get_current();
-        db.set_key_fault("actor:", FaultMode::Reject);
-
-        assert!(!restamp_node_services(&asm, &policy, &node_a).await.unwrap());
-        let nobody: IpAddr = "fd5a:5052:3000::99".parse().unwrap();
-        assert!(!restamp_node_services(&asm, &policy, &nobody).await.unwrap());
-    }
-
-    /// zl-zipline#273: a node providing a service the policy does not grant has it
-    /// removed, and the call reports the write.
-    #[tokio::test]
-    async fn test_restamp_node_services_writes_a_change() {
-        let (asm, node_a) = build_sweep_asm(false).await;
-        let mut node = asm
-            .actor_mgr
-            .get_actor_by_zpr_addr(&node_a)
-            .await
-            .unwrap()
-            .unwrap();
-        node.set_services(HashSet::from(["svc-x".to_string()]));
-        asm.actor_mgr
-            .update_actor(&node, &Default::default())
-            .await
-            .unwrap();
-
-        let policy = asm.policy_mgr.get_current();
-        assert!(restamp_node_services(&asm, &policy, &node_a).await.unwrap());
-        let stored = asm
-            .actor_mgr
-            .get_actor_by_zpr_addr(&node_a)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!stored.provides("svc-x"));
     }
 }
 

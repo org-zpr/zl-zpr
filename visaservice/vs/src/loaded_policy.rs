@@ -69,9 +69,15 @@ impl LoadedPolicy {
     /// Compute the policy artifact hash: the SHA-256 of the container bytes as-is.
     /// We use this in the database to key policies.
     pub fn hash_container_bytes(&self) -> Result<String, CryptoError> {
-        let mut hasher = Hasher::new(MessageDigest::sha256())?;
-        hasher.update(self.container.as_bytes())?;
-        let dig = hasher.finish()?;
-        Ok(hex::encode(dig))
+        hash_container(self.container.as_bytes())
     }
+}
+
+/// The policy artifact hash of the container `bytes` ([LoadedPolicy::hash_container_bytes]):
+/// the SHA-256 of the bytes as-is, hex-encoded.
+pub fn hash_container(bytes: &[u8]) -> Result<String, CryptoError> {
+    let mut hasher = Hasher::new(MessageDigest::sha256())?;
+    hasher.update(bytes)?;
+    let dig = hasher.finish()?;
+    Ok(hex::encode(dig))
 }

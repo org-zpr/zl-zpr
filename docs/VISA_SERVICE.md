@@ -754,6 +754,18 @@ before the node is judged (zl-zipline#273).
 Matching is required to be **deterministic**: the same policy, actors, and
 packet must always select the same policies in the same order.
 
+### Expired and undeclared attributes
+
+An expired attribute is indeterminate: it cannot satisfy an allow condition
+or a join policy, and a deny keyed on it still fires. It is not treated as
+absent, since absence lets a `never` stop matching. An attribute whose source
+the policy being evaluated does not declare as a trusted service is treated
+the same way (`Policy::vouches_for`; the visa service's own `zpr` source
+always counts as declared): a service the policy no longer declares vouches
+for nothing. So after an install drops a trusted service, what actors still
+hold from it grants nothing, though it stays on their records until it
+expires (zl-zipline#366).
+
 ### Service-centric matching
 
 Actors are clients or servers, and a server must have a service registered

@@ -8,14 +8,18 @@
 //! them:
 //!
 //! - `reauth:pending` is a hash mapping the vinst (decimal string) to the
-//!   deadline as unix seconds (decimal string).
+//!   deadline as unix milliseconds (decimal string). Milliseconds, not
+//!   seconds: a deadline truncated to whole seconds could fire up to a
+//!   second early.
 //!
-//! Entries are pruned when satisfied or enforced (see `auth_sweep`).
+//! An install writes its obligation in its own commit, with the policy
+//! (`journal::install`). Entries are pruned when satisfied or enforced (see
+//! `auth_sweep`).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::db::DbConnection;
+use crate::db::{DbConnection, DbOp};
 use crate::error::StoreError;
 
 const KEY_REAUTH_PENDING: &str = "reauth:pending";
@@ -37,25 +41,26 @@ impl ReauthRepo {
         ReauthRepo { db }
     }
 
-    /// Record the obligation `(vinst, deadline)`. An existing entry for the
-    /// same vinst is kept: the first deadline for a generation wins, so a
-    /// reconciler pass that runs again for the same install (its revocation
-    /// obligation is retried, zl-zipline#289) cannot postpone enforcement. The
-    /// read-then-write is not atomic; it needs no lock because the only writer
-    /// is the policy pass, which runs on the event worker, one pass at a time.
+    /// The store op that records the obligation `(vinst, deadline)`, for the
+    /// commit of the policy install that creates it (`journal::install`): one
+    /// install per vinst, so it is written once, whole or not at all, with
+    /// the policy it belongs to.
+    ///
+    /// ## Errors
+    /// The deadline is before the Unix epoch, or too far beyond it.
+    pub fn obligation_op(ob: &ReauthObligation) -> Result<DbOp, StoreError> {
+        Ok(DbOp::HSet {
+            hash_key: KEY_REAUTH_PENDING.to_string(),
+            field: ob.vinst.to_string(),
+            value: deadline_millis(ob.deadline)?.to_string(),
+        })
+    }
+
+    /// Record the obligation `(vinst, deadline)` outside any install.
+    /// Test-only: sets an obligation up for a test.
+    #[cfg(test)]
     pub async fn add_obligation(&self, ob: &ReauthObligation) -> Result<(), StoreError> {
-        let deadline_secs = ob
-            .deadline
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| StoreError::InvalidData("reauth deadline predates the epoch".into()))?
-            .as_secs();
-        let field = ob.vinst.to_string();
-        if self.db.hget(KEY_REAUTH_PENDING, &field).await?.is_some() {
-            return Ok(());
-        }
-        self.db
-            .hset(KEY_REAUTH_PENDING, &field, &deadline_secs.to_string())
-            .await?;
+        self.db.atomic_pipeline(&[Self::obligation_op(ob)?]).await?;
         Ok(())
     }
 
@@ -65,7 +70,7 @@ impl ReauthRepo {
         let map = self.db.hgetall(KEY_REAUTH_PENDING.to_string()).await?;
         let mut obligations = Vec::with_capacity(map.len());
         for (vinst_str, deadline_str) in map {
-            let (Ok(vinst), Ok(deadline_secs)) =
+            let (Ok(vinst), Ok(deadline_ms)) =
                 (vinst_str.parse::<u64>(), deadline_str.parse::<u64>())
             else {
                 tracing::error!(
@@ -76,7 +81,7 @@ impl ReauthRepo {
             };
             obligations.push(ReauthObligation {
                 vinst,
-                deadline: UNIX_EPOCH + Duration::from_secs(deadline_secs),
+                deadline: UNIX_EPOCH + Duration::from_millis(deadline_ms),
             });
         }
         Ok(obligations)
@@ -90,6 +95,17 @@ impl ReauthRepo {
     }
 }
 
+/// A deadline as whole Unix milliseconds, rounded up so that the stored
+/// deadline is never earlier than the one asked for.
+fn deadline_millis(deadline: SystemTime) -> Result<u64, StoreError> {
+    let since_epoch = deadline
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StoreError::InvalidData("reauth deadline predates the epoch".into()))?;
+    let millis = since_epoch.as_nanos().div_ceil(1_000_000);
+    u64::try_from(millis)
+        .map_err(|_| StoreError::InvalidData("reauth deadline out of range".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,32 +115,25 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(secs_from_epoch)
     }
 
-    /// The first deadline recorded for a generation wins (VS#79 Copilot r2): a
-    /// reconciler pass that runs again for the same install (its revocation
-    /// obligation could not be deleted, or a later step failed) must not push the
-    /// re-authentication deadline out on every retry.
+    /// A deadline is kept to the millisecond (a J0 finding): stored in whole
+    /// seconds it was truncated, so it could fire up to a second early. The
+    /// listed deadline must never be earlier than the one recorded.
     #[tokio::test]
-    async fn test_first_deadline_wins() {
+    async fn test_a_deadline_never_fires_early() {
         let repo = ReauthRepo::new(Arc::new(FakeDb::new()));
-        repo.add_obligation(&ReauthObligation {
-            vinst: 7,
-            deadline: t(1_000),
-        })
-        .await
-        .unwrap();
-        repo.add_obligation(&ReauthObligation {
-            vinst: 7,
-            deadline: t(2_000),
-        })
-        .await
-        .unwrap();
+        let deadline = UNIX_EPOCH + Duration::from_millis(1_000_000_999);
+        repo.add_obligation(&ReauthObligation { vinst: 4, deadline })
+            .await
+            .unwrap();
         let listed = repo.list_obligations().await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(
+        assert!(
+            listed[0].deadline >= deadline,
+            "the stored deadline {:?} is earlier than the recorded {:?}",
             listed[0].deadline,
-            t(1_000),
-            "the retry must keep the first deadline"
+            deadline
         );
+        assert_eq!(listed[0].deadline, deadline, "kept to the millisecond");
     }
 
     /// Obligations round-trip through the store: what was added is listed

@@ -943,7 +943,7 @@ mod tests {
         } else {
             SystemTime::now() - Duration::from_secs((-offset_secs) as u64)
         };
-        // Replace any obligation for `vinst`: add keeps the first deadline.
+        // Replace any obligation for `vinst`.
         let repo = ReauthRepo::new(asm.state_db.clone());
         repo.remove_obligation(vinst).await.unwrap();
         repo.add_obligation(&ReauthObligation { vinst, deadline })

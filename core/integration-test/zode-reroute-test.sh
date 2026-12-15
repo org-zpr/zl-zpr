@@ -90,8 +90,8 @@ REPORT_ZC_FAILED=$(link_report zc Failed)
 # repropose_link_after_down) and its rule-13a mark (topology_mgr.rs).
 VS_REPROPOSED='proposing link .* again after a down report'
 VS_FAILED_PAIR='reported failed; left out of topology'
-# Logged on every policy install (admin_service.rs).
-VS_POLICY_INSTALL='policy updated successfully'
+# Logged on every policy install that lands (journal/install.rs).
+VS_POLICY_INSTALL='policy installed, vinst='
 
 if [[ "$PASS" == 0 ]]; then
   echo "TEST STARTING"

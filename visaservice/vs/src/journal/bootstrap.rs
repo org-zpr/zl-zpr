@@ -23,7 +23,7 @@ use tracing::{debug, info};
 use zpr::vsapi_types::Visa;
 
 use super::mark::Scope;
-use super::{About, Committed, OpKind, Operation, Outcome, Requester};
+use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::ConnectionControl;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaMint, VisaRevocation};
@@ -235,7 +235,7 @@ pub(super) async fn run(
             .visas
             .as_ref()
             .filter(|visas| visas.count() > 0)
-            .map(|visas| (vec![gate], visas.count())),
+            .map(|visas| Invalidated::Actors(vec![gate], visas.count())),
     };
     let ops = std::mem::take(&mut plan.ops);
     let committed = match asm

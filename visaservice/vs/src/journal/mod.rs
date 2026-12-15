@@ -48,6 +48,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod connect;
 pub(crate) mod denylist;
 pub(crate) mod disconnect;
+pub(crate) mod install;
 pub(crate) mod join;
 pub mod mark;
 pub(crate) mod open;
@@ -77,6 +78,7 @@ pub use denylist::{Denylist, change_denylist};
 #[cfg(test)]
 pub use disconnect::disconnect;
 pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
+pub use install::{Install, install};
 pub use join::{Join, join};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
@@ -132,6 +134,16 @@ impl OpId {
     }
 }
 
+impl OpId {
+    /// The address an operation that names no actor is gated at in a race
+    /// test (`visareq_worker::race_gate`): its identity's bytes as an IPv6
+    /// address, which no test actor has.
+    #[cfg(test)]
+    pub fn gate_addr(&self) -> IpAddr {
+        IpAddr::V6(std::net::Ipv6Addr::from(*self.0.as_bytes()))
+    }
+}
+
 impl std::fmt::Display for OpId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -181,6 +193,8 @@ pub enum OpKind {
     Reauthorize(Reauthorize),
     /// An administrator's change to the bootstrap-key denylist ([denylist]).
     Denylist(Denylist),
+    /// An administrator's policy install ([install]).
+    Install(Install),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -248,6 +262,10 @@ pub enum Reply {
     /// A denylist change that was refused: the change it asked for, so a
     /// name reused for another request is told apart from a retry.
     DenylistRefused { change: Denylist },
+    /// A policy install, applied or not: the hash of the policy container it
+    /// was asked to install, so a name reused for another policy is told
+    /// apart from a retry, and the vinst it gave the policy if it applied.
+    PolicyInstall { phash: String, vinst: Option<u64> },
 }
 
 /// The fields of an operation's summary that its kind decides
@@ -257,8 +275,16 @@ pub(crate) struct About {
     pub actors: Vec<IpAddr>,
     pub epoch: Option<u64>,
     pub cause: Option<String>,
-    /// The actors whose visas it revoked, and how many it revoked.
-    pub invalidated: Option<(Vec<IpAddr>, u64)>,
+    /// The visas it revoked, if it could revoke any.
+    pub invalidated: Option<Invalidated>,
+}
+
+/// What an operation's summary says it revoked ([About::invalidated]).
+pub(crate) enum Invalidated {
+    /// The visas of these actors, and how many.
+    Actors(Vec<IpAddr>, u64),
+    /// Any visa (a policy install), and how many.
+    All(u64),
 }
 
 /// Where the callers of a pending operation wait for its outcome: shared, so
@@ -372,13 +398,12 @@ impl Journal {
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
-        let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
         if self.halted() {
-            return Err(stopped());
+            return Err(Self::stopped());
         }
         let joined = self.join_or_begin(op.id);
         let (reply, waiting) = match joined {
-            Err(waiting) => return waiting.await.map_err(|_| stopped()),
+            Err(waiting) => return waiting.await.map_err(|_| Self::stopped()),
             Ok(begun) => begun,
         };
         // Until it is queued, the operation is this call's: cancelled or
@@ -392,7 +417,7 @@ impl Journal {
         match self.read_outcome(&op.id).await? {
             // Checked again: the record may be that of a commit which stopped
             // the applier while this read waited.
-            Some(_) if self.halted() => return Err(stopped()),
+            Some(_) if self.halted() => return Err(Self::stopped()),
             Some(committed) => {
                 let _ = reply.send(committed);
             }
@@ -401,13 +426,18 @@ impl Journal {
                 self.tx
                     .send(Queued { op, reply })
                     .await
-                    .map_err(|_| stopped())?;
+                    .map_err(|_| Self::stopped())?;
                 // The applier answers it and ends its pending entry.
                 unqueued.disarm();
             }
         }
         drop(unqueued);
-        waiting.await.map_err(|_| stopped())
+        waiting.await.map_err(|_| Self::stopped())
+    }
+
+    /// The error a caller gets once the applier has stopped.
+    fn stopped() -> ServiceError {
+        ServiceError::Internal("the journal's applier has stopped".into())
     }
 
     /// Whether the applier has stopped for good: a commit stopped it, or
@@ -527,13 +557,18 @@ impl Journal {
         about: About,
         ops: Vec<DbOp>,
     ) -> Result<Committed, StoreError> {
-        self.commit_with_reply(op, outcome, None, about, ops).await
+        self.commit_with_reply(op, outcome, None, about, ops, None)
+            .await
     }
 
     /// [Self::commit], with the operation's `reply` in its outcome record.
+    /// `stamp`, if given, builds one more op for each attempt, so a value it
+    /// takes from the clock is that of the attempt that lands (a policy
+    /// install's re-authentication deadline); a lost reply keeps the value
+    /// that landed.
     ///
     /// ## Errors
-    /// See [Self::commit].
+    /// See [Self::commit]; or `stamp` fails.
     pub(crate) async fn commit_with_reply(
         &self,
         op: &Operation,
@@ -541,6 +576,7 @@ impl Journal {
         reply: Option<Reply>,
         about: About,
         mut ops: Vec<DbOp>,
+        stamp: Option<&(dyn Fn() -> Result<DbOp, StoreError> + Sync)>,
     ) -> Result<Committed, StoreError> {
         let committed = Committed {
             position: self.position() + 1,
@@ -555,6 +591,9 @@ impl Journal {
             // attempt that lands.
             let summary = summary_of(op, &committed, &about);
             ops.truncate(planned);
+            if let Some(stamp) = stamp {
+                ops.push(stamp()?);
+            }
             // Our own types always serialize.
             ops.extend(
                 crate::db::journal_commit_ops(&op.id, &committed, &summary)
@@ -692,6 +731,48 @@ impl Journal {
         Ok(())
     }
 
+    /// The outcome of operation `id` if it has been submitted, for a caller
+    /// that must not redo the work it does before the queue (a policy
+    /// install's preparation): answered as [Self::submit] answers a
+    /// duplicate. A pending operation is joined, so the outcome comes only
+    /// once it is applied; otherwise its outcome record, if any. `None`: no
+    /// operation of that identity is pending or recorded. Waits while the
+    /// store does not answer.
+    ///
+    /// ## Errors
+    /// An internal error if the applier has stopped (a recorded outcome may
+    /// then be of a commit memory never followed), or a store error waiting
+    /// cannot clear ([recoverable]).
+    pub(crate) async fn outcome_of(&self, id: &OpId) -> Result<Option<Committed>, ServiceError> {
+        if self.halted() {
+            return Err(Self::stopped());
+        }
+        let pending = || {
+            self.pending
+                .lock()
+                .expect("journal pending lock poisoned")
+                .get(id)
+                .cloned()
+        };
+        if let Some(waiting) = pending() {
+            return waiting.await.map(Some).map_err(|_| Self::stopped());
+        }
+        let recorded = self.read_outcome(id).await?;
+        if recorded.is_some() {
+            // A submission of the same identity may have been queued and
+            // committed while this read waited: its record is there before its
+            // apply, and it stays pending until then.
+            if let Some(waiting) = pending() {
+                return waiting.await.map(Some).map_err(|_| Self::stopped());
+            }
+            // The record may be that of a commit which stopped the applier.
+            if self.halted() {
+                return Err(Self::stopped());
+            }
+        }
+        Ok(recorded)
+    }
+
     /// The outcome record of operation `id`, if any. Waits while the store
     /// does not answer ([until_answered]).
     async fn read_outcome(&self, id: &OpId) -> Result<Option<Committed>, StoreError> {
@@ -738,10 +819,17 @@ fn summary_of(op: &Operation, committed: &Committed, about: &About) -> JournalEn
         invalidated: about
             .invalidated
             .as_ref()
-            .map(|(actors, visas)| JournalInvalidated {
-                scope: "actors".to_string(),
-                actors: addrs(actors),
-                visas: *visas,
+            .map(|invalidated| match invalidated {
+                Invalidated::Actors(actors, visas) => JournalInvalidated {
+                    scope: "actors".to_string(),
+                    actors: addrs(actors),
+                    visas: *visas,
+                },
+                Invalidated::All(visas) => JournalInvalidated {
+                    scope: "all".to_string(),
+                    actors: Vec::new(),
+                    visas: *visas,
+                },
             }),
     }
 }
@@ -896,6 +984,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Connect(request) => connect::run(asm, op, request).await,
         OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
         OpKind::Denylist(change) => denylist::run(asm, op, change).await,
+        OpKind::Install(request) => install::run(asm, op, request).await,
     }
 }
 
@@ -1241,33 +1330,6 @@ mod tests {
             page.operations[0].reason.as_deref(),
             Some("its session has ended")
         );
-    }
-
-    /// A disconnect a policy pass decided under one policy is superseded once
-    /// another is installed: the node may be valid under it (local Codex
-    /// review, P1).
-    #[tokio::test]
-    async fn test_a_policy_disconnect_from_an_older_policy_is_superseded() {
-        use crate::assembly::tests::make_policy;
-        let (asm, _db, node, id) = node_with_visa("fd5a:5052::3568").await;
-        let judged_under = asm.policy_mgr.get_current_snapshot().vinst();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(make_policy(
-                "2024-01-02T00:00:00Z",
-                2,
-                Some("meta"),
-            ))
-            .await
-            .unwrap();
-        let request = Disconnect {
-            policy: Some(judged_under),
-            ..Disconnect::of(node, None, DisconnectReason::Admin)
-        };
-        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
-            .await
-            .unwrap();
-        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
-        assert!(held(&asm, node, id).await.actor, "the node is kept");
     }
 
     /// A departure check's disconnect applies only while its check is pending:
@@ -1838,32 +1900,6 @@ mod tests {
         assert_eq!(asm.actor_mgr.get_docking_node_for_adapter(&adapter), None);
     }
 
-    /// A policy pass's disconnect of a node the policy approves again by the
-    /// time the applier reaches it (an attribute refresh between the pass's
-    /// guard and the applier's) is superseded (PR review).
-    #[tokio::test]
-    async fn test_a_policy_disconnect_of_a_node_approved_again_is_superseded() {
-        let (asm, _db, node, id) = node_with_visa("fd5a:5052::357b").await;
-        // The pass judged the node invalid under this policy; it admits any
-        // node, as the node's refreshed attributes would.
-        asm.policy_mgr
-            .update_policy_from_container_bytes(crate::event_mgr::tests::make_node_join_policy(
-                None,
-            ))
-            .await
-            .unwrap();
-        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
-        let request = Disconnect {
-            policy: Some(vinst),
-            ..Disconnect::of(node, None, DisconnectReason::Admin)
-        };
-        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
-            .await
-            .unwrap();
-        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
-        assert!(held(&asm, node, id).await.actor, "the node is kept");
-    }
-
     /// A ValKey server on a free local port, for the throughput measurement,
     /// stopped when dropped.
     struct ValKey {
@@ -2236,14 +2272,15 @@ mod tests {
         assert_eq!(held(&mut conn).await, None);
     }
 
-    /// The network the measurements run on, against a real ValKey (`valkey`):
-    /// 10,000 actors -- 100 nodes with 99 adapters each, one visa per adapter
-    /// -- stored the way the old paths store them. Returns the assembly, the
-    /// nodes and the adapters.
+    /// The network the measurements run on, against a real ValKey (`valkey`),
+    /// under the policy `policy` (a container): 10,000 actors -- 100 nodes
+    /// with 99 adapters each, one visa per adapter -- stored the way the old
+    /// paths store them. Returns the assembly, the nodes and the adapters.
     async fn measurement_network(
         valkey: &ValKey,
+        policy: Vec<u8>,
     ) -> (Arc<Assembly>, Vec<libeval::actor::Actor>, Vec<IpAddr>) {
-        use crate::assembly::tests::{make_policy, new_assembly_on};
+        use crate::assembly::tests::new_assembly_on;
         use crate::test_helpers::make_adapter_actor_defexp;
         use libeval::eval_result::{Direction, Hit};
         use libeval::route::Route;
@@ -2257,7 +2294,6 @@ mod tests {
             .await
             .unwrap();
         let db: Arc<dyn DbConnection> = Arc::new(crate::db::RedisDb::new(client, conn));
-        let policy = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
         let (asm, event_rx) =
             new_assembly_on(db, None, Some(policy), std::path::PathBuf::from(".")).await;
         std::mem::forget(event_rx);
@@ -2314,6 +2350,73 @@ mod tests {
         (asm, nodes, adapters)
     }
 
+    /// The policy the throughput and rejoin measurements run under: empty.
+    fn measurement_policy() -> Vec<u8> {
+        crate::assembly::tests::make_policy("2024-01-01T00:00:00Z", 1, Some("meta"))
+    }
+
+    /// A policy install on the 10,000-actor network ([measurement_network])
+    /// against a real ValKey (zl-zipline#358, plan "Measurements"). The
+    /// network runs under a policy that approves every node and allows no
+    /// flow; the install replaces it with another version of the same rules.
+    /// So the plan judges all 100 nodes and all 9,900 live visas, keeps every
+    /// node and revokes every visa (none is allowed): the commit writes a
+    /// revoke record for each. That is the costliest install that keeps the
+    /// nodes. The install logs its plan, commit and apply times, printed
+    /// here; the scope `All` mark is up from the start of its plan to the
+    /// end of its apply. The target is the tightest node timeout on a call
+    /// the applier carries out: a relay's `requestBootstrapVisas`, 5 s
+    /// (`libnode::vsconn::BOOTSTRAP_VISAS_TIMEOUT`); a join's
+    /// `authenticate` waits 30 s.
+    ///
+    /// Run with `cargo test --release -p vs --bin vs -- --ignored
+    /// journal::tests::measure_policy_install --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: needs valkey-server, run in release"]
+    async fn measure_policy_install() {
+        use crate::event_mgr::tests::make_node_join_policy_version;
+        use std::time::Instant;
+        const TARGET: Duration = Duration::from_secs(5);
+        let valkey = start_valkey();
+        let (asm, nodes, adapters) =
+            measurement_network(&valkey, make_node_join_policy_version(None, 1)).await;
+        // From here on, so the install's own lines are printed: its plan,
+        // commit and apply times among them.
+        let _log = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+        let started = Instant::now();
+        install::tests::install_policy(&asm, make_node_join_policy_version(None, 2)).await;
+        let elapsed = started.elapsed();
+        println!(
+            "policy install: {} nodes, {} adapters, {} live visas judged in {elapsed:?}, prepare and queue included (target {TARGET:?})",
+            nodes.len(),
+            adapters.len(),
+            adapters.len()
+        );
+        assert!(
+            nodes.iter().all(|node| asm
+                .actor_mgr
+                .adapters_docked_at(node.get_zpr_addr().unwrap())
+                .len()
+                == 99),
+            "the install keeps every node and its adapters"
+        );
+        let mut revoked = 0;
+        for node in &nodes {
+            let node = node.get_zpr_addr().unwrap();
+            revoked += asm
+                .visa_mgr
+                .get_pending_revoke_visa_ids_for_node(node)
+                .await
+                .unwrap()
+                .len();
+        }
+        assert_eq!(revoked, adapters.len(), "the install revokes every visa");
+        assert!(elapsed < TARGET, "{elapsed:?} misses the target {TARGET:?}");
+    }
+
     /// The applier's throughput against a real ValKey (zl-zipline#356, plan
     /// "Measurements"). 10,000 actors -- 100 nodes with 99 adapters each, one
     /// visa per adapter -- and 3,000 disconnects queued at once: nine in ten
@@ -2331,7 +2434,7 @@ mod tests {
         const TARGET: f64 = 850.0;
 
         let valkey = start_valkey();
-        let (asm, _nodes, mut adapters) = measurement_network(&valkey).await;
+        let (asm, _nodes, mut adapters) = measurement_network(&valkey, measurement_policy()).await;
 
         // Spread the disconnects over every node.
         adapters.sort_by_key(|addr| match addr {
@@ -2352,7 +2455,6 @@ mod tests {
                         session: (i % 10 == 9).then(|| "1-ended".to_string()),
                         reason: DisconnectReason::Admin,
                         departure: None,
-                        policy: None,
                         asked_by: None,
                     };
                     disconnect_session(&asm, request, Requester::Service("measurement")).await
@@ -2393,7 +2495,7 @@ mod tests {
     async fn measure_rejoin_storm() {
         use std::time::Instant;
         let valkey = start_valkey();
-        let (asm, nodes, _adapters) = measurement_network(&valkey).await;
+        let (asm, nodes, _adapters) = measurement_network(&valkey, measurement_policy()).await;
         let joins = nodes.len();
         let addrs: Vec<IpAddr> = nodes
             .iter()

@@ -121,19 +121,23 @@ impl JPolicy {
     ///    the attribute.  So (cn, has, "") will match if there is a CN attribute regardless of value.
     ///
     /// Duplicates should be dealt with before calling this. For example `(foo, eq, (a,b))` will not match `foo:(a,a,b)`.
-    pub fn matches(&self, attrs: &[Attribute]) -> bool {
+    ///
+    /// An attribute `vouched` rejects (one from a source the policy does not
+    /// declare, [crate::policy::Policy::vouches_for]) is treated as expired.
+    pub fn matches(&self, attrs: &[Attribute], vouched: impl Fn(&Attribute) -> bool) -> bool {
         for jp_exp in &self.matches {
             // continue so long as we keep matching the jp_exp's
             let mut found = false;
 
             for attr in attrs {
                 if attr.get_key() == jp_exp.key {
-                    // An expired attribute is indeterminate -- it cannot satisfy any
-                    // expression, so this policy cannot grant the join. Returning false
-                    // rather than leaving `found` unset matters: the !found branch below
-                    // lets an empty-value EXCLUDES succeed, which would make expiry grant
+                    // An expired attribute, or one from a source the policy does not
+                    // vouch for, is indeterminate -- it cannot satisfy any expression,
+                    // so this policy cannot grant the join. Returning false rather than
+                    // leaving `found` unset matters: the !found branch below lets an
+                    // empty-value EXCLUDES succeed, which would make expiry grant
                     // access.
-                    if attr.is_expired() {
+                    if attr.is_expired() || !vouched(attr) {
                         return false;
                     }
                     // We assume the key appears only once in the incoming list.
@@ -271,10 +275,10 @@ mod tests {
         };
 
         let attrs = vec![attr("k1", vec!["a", "b", "c"])];
-        assert!(!policy.matches(&attrs));
+        assert!(!policy.matches(&attrs, |_| true));
 
         let attrs = vec![attr("k1", vec!["a", "b"])];
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -289,11 +293,11 @@ mod tests {
             services: None,
         };
         let attrs = vec![attr("k1", vec!["a", "b", "c"])];
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
         let attrs = vec![attr("k1", vec!["a", "b"])];
-        assert!(!policy.matches(&attrs));
+        assert!(!policy.matches(&attrs, |_| true));
         let attrs = vec![attr("k1", vec!["c"])];
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -309,7 +313,7 @@ mod tests {
         };
         let attrs = vec![attr("k1", vec!["a", "b"])];
 
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -324,7 +328,7 @@ mod tests {
             services: None,
         };
 
-        assert!(!policy.matches(&[attr("k2", vec!["a"])]));
+        assert!(!policy.matches(&[attr("k2", vec!["a"])], |_| true));
     }
 
     #[test]
@@ -340,7 +344,7 @@ mod tests {
         };
         let attrs = vec![attr("k1", vec!["a", "b"])];
 
-        assert!(!policy.matches(&attrs));
+        assert!(!policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -356,7 +360,7 @@ mod tests {
         };
         let attrs = vec![attr("k1", vec!["a"])];
 
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -372,7 +376,7 @@ mod tests {
         };
         let attrs = vec![attr("k2", vec!["a"])];
 
-        assert!(!policy.matches(&attrs));
+        assert!(!policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -389,7 +393,7 @@ mod tests {
         let attrs = vec![attr("k1", vec!["a", "b", "c"])];
 
         // Should not match since our attr also includes "c"
-        assert!(!policy.matches(&attrs));
+        assert!(!policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -406,11 +410,11 @@ mod tests {
 
         // (a,b) != (a,b,c)
         let attrs = vec![attr("k1", vec!["a", "b", "c"])];
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
 
         // (a,b) == (b,a)
         let attrs = vec![attr("k1", vec!["b", "a"])];
-        assert!(!policy.matches(&attrs));
+        assert!(!policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -426,7 +430,7 @@ mod tests {
         };
 
         let attrs = vec![attr("k1", vec!["b", "a"])];
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -443,7 +447,7 @@ mod tests {
 
         // Duplicates in attributes should cause Eq to fail
         let attrs = vec![attr("k1", vec!["b", "a", "a", "b"])];
-        assert!(!policy.matches(&attrs));
+        assert!(!policy.matches(&attrs, |_| true));
     }
 
     #[test]
@@ -459,8 +463,8 @@ mod tests {
         };
 
         // Duplicates in attributes should not affect Has
-        assert!(policy.matches(&[attr("k1", vec!["a", "b", "a", "b"])]));
-        assert!(!policy.matches(&[attr("k1", vec!["a"])]));
+        assert!(policy.matches(&[attr("k1", vec!["a", "b", "a", "b"])], |_| true));
+        assert!(!policy.matches(&[attr("k1", vec!["a"])], |_| true));
     }
 
     #[test]
@@ -475,8 +479,8 @@ mod tests {
             services: None,
         };
 
-        assert!(policy.matches(&[attr("k1", vec!["a", "b", "c"])]));
-        assert!(!policy.matches(&[attr("k1", vec!["a"])]));
+        assert!(policy.matches(&[attr("k1", vec!["a", "b", "c"])], |_| true));
+        assert!(!policy.matches(&[attr("k1", vec!["a"])], |_| true));
     }
 
     #[test]
@@ -491,7 +495,7 @@ mod tests {
             services: None,
         };
 
-        assert!(!policy.matches(&[attr("k1", vec!["a"])]));
+        assert!(!policy.matches(&[attr("k1", vec!["a"])], |_| true));
     }
 
     #[test]
@@ -506,7 +510,7 @@ mod tests {
             services: None,
         };
 
-        assert!(policy.matches(&[attr("k2", vec!["a"])]));
+        assert!(policy.matches(&[attr("k2", vec!["a"])], |_| true));
     }
 
     #[test]
@@ -522,7 +526,7 @@ mod tests {
         };
         let attrs = vec![attr("k1", vec!["a"])];
 
-        assert!(policy.matches(&attrs));
+        assert!(policy.matches(&attrs, |_| true));
     }
 
     /// Build an already-expired attribute.
@@ -549,8 +553,8 @@ mod tests {
     #[test]
     fn test_jpolicy_expired_attr_fails_eq() {
         let policy = jpolicy(AttrOp::Eq, vec!["a", "b"]);
-        assert!(policy.matches(&[attr("k1", vec!["a", "b"])]));
-        assert!(!policy.matches(&[expired_attr("k1", vec!["a", "b"])]));
+        assert!(policy.matches(&[attr("k1", vec!["a", "b"])], |_| true));
+        assert!(!policy.matches(&[expired_attr("k1", vec!["a", "b"])], |_| true));
     }
 
     // The no-flip case: an expired claim that would *pass* EXCLUDES must not, or
@@ -558,8 +562,8 @@ mod tests {
     #[test]
     fn test_jpolicy_expired_attr_fails_excludes() {
         let policy = jpolicy(AttrOp::Excludes, vec!["b"]);
-        assert!(policy.matches(&[attr("k1", vec!["a"])]));
-        assert!(!policy.matches(&[expired_attr("k1", vec!["a"])]));
+        assert!(policy.matches(&[attr("k1", vec!["a"])], |_| true));
+        assert!(!policy.matches(&[expired_attr("k1", vec!["a"])], |_| true));
     }
 
     // EXCLUDES with an empty value means "must not have this key". An expired
@@ -568,7 +572,7 @@ mod tests {
     #[test]
     fn test_jpolicy_expired_attr_fails_excludes_empty_value() {
         let policy = jpolicy(AttrOp::Excludes, vec![""]);
-        assert!(policy.matches(&[attr("k2", vec!["a"])]));
-        assert!(!policy.matches(&[expired_attr("k1", vec!["a"])]));
+        assert!(policy.matches(&[attr("k2", vec!["a"])], |_| true));
+        assert!(!policy.matches(&[expired_attr("k1", vec!["a"])], |_| true));
     }
 }

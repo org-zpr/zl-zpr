@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use zpr::vsapi::v1 as vsapi;
 
 use super::mark::Scope;
-use super::{About, Committed, OpKind, Operation, Outcome, Requester};
+use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{ConnectionControl, actor_session};
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, VisaRevocation};
@@ -47,12 +47,6 @@ pub struct Disconnect {
     /// (no link of the node came up since it was scheduled) and no router link
     /// of the node is up.
     pub departure: Option<u64>,
-    /// The policy instance (vinst) the actor was judged invalid under, for a
-    /// policy pass: the disconnect is superseded if another is current, as the
-    /// actor may be valid under it. The applier also judges the actor again
-    /// under that policy, and the disconnect is superseded if the policy
-    /// approves it now (its attributes were refreshed meanwhile).
-    pub policy: Option<u64>,
     /// The node that asked (`notifyDisconnect`), as its handler found it
     /// under the topology guard. The applier checks that it still holds under
     /// its own guard before it plans ([AskedBy::still_holds]), and the
@@ -135,14 +129,13 @@ fn authority_over(asm: &Assembly, caller: IpAddr, target: IpAddr) -> Option<Auth
 
 impl Disconnect {
     /// A disconnect of `addr` ending `session` for `reason`, with no departure
-    /// check and no policy to compare.
+    /// check.
     pub fn of(addr: IpAddr, session: Option<String>, reason: vsapi::DisconnectReason) -> Self {
         Disconnect {
             addr,
             session,
             reason,
             departure: None,
-            policy: None,
             asked_by: None,
         }
     }
@@ -236,6 +229,12 @@ pub(super) struct Teardown {
 }
 
 impl Teardown {
+    /// How many hostname claims its actor change refused, for
+    /// `CounterType::HostnameClaimRejected`.
+    pub fn rejected_claims(&self) -> usize {
+        self.actors.as_ref().map_or(0, ActorChange::rejected_claims)
+    }
+
     /// How many visas it revokes.
     pub fn revoked(&self) -> u64 {
         self.visas.count()
@@ -342,9 +341,7 @@ pub(super) async fn run(
             asm.topo_mgr.take_departure(&topo, &request.addr, token);
         }
         apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
-        // The integration tests wait for this line (`disconnected` in
-        // core/integration-test/lib/zode_funcs.sh): keep its wording.
-        info!(target: JOURNAL, "disconnect actor at {} for reason {:?} (journal position {})", request.addr, request.reason, committed.position);
+        log_disconnected(&request.addr, request.reason, committed.position);
     } else {
         debug!(target: JOURNAL, "disconnect of {} at position {}: {:?}", request.addr, committed.position, committed.outcome);
     }
@@ -370,11 +367,8 @@ pub(super) async fn docked_adapters(
     asm: &Assembly,
     addr: &IpAddr,
 ) -> Result<Option<Vec<IpAddr>>, StoreError> {
-    let is_node = asm
-        .actor_mgr
-        .actor_reader()
-        .get_actor_by_zpr_addr(addr)
-        .is_ok_and(|actor| actor.is_node());
+    // By the role it is stored in: known for a record that does not decode.
+    let is_node = asm.actor_mgr.actor_reader().role_of(addr) == Some(crate::db::Role::Node);
     if !is_node {
         return Ok(None);
     }
@@ -433,19 +427,6 @@ fn plan(
             "a link of the node came up since its departure check".into(),
         ));
     }
-    if let Some(vinst) = request.policy {
-        let policy = asm.policy_mgr.get_current_snapshot();
-        if policy.vinst() != vinst {
-            return Plan::none(Outcome::Superseded(
-                "a newer policy is installed than the one it was judged under".into(),
-            ));
-        }
-        if !crate::event_mgr::policy_rejects(&policy, &actor) {
-            return Plan::none(Outcome::Superseded(
-                "the policy approves the actor as it is now".into(),
-            ));
-        }
-    }
 
     if actor.is_node() != docked.is_some() {
         // Not expected under the locks [run] holds; refused rather than
@@ -454,7 +435,14 @@ fn plan(
             "the actor at the address changed while the disconnect was planned".into(),
         ));
     }
-    match plan_teardown(asm, topo, &[(addr, docked)], actor_writes, visa_writes) {
+    match plan_teardown(
+        asm,
+        topo,
+        &[(addr, docked)],
+        actor_writes,
+        visa_writes,
+        Alongside::default(),
+    ) {
         Ok(teardown) => Plan {
             outcome: Outcome::Applied,
             teardown: Some(teardown),
@@ -463,15 +451,33 @@ fn plan(
     }
 }
 
+/// What an operation writes in the commit of a teardown it composes, beside
+/// the teardown ([plan_teardown]): a policy install's actor writes and visa
+/// revocations (`journal::install`). Nothing, for a disconnect or a denylist
+/// add.
+#[derive(Default)]
+pub(super) struct Alongside<'a> {
+    /// Actors written over their stored records, none of them torn down.
+    pub updates: &'a [Actor],
+    /// The policy service names their writes claim under, and whether the
+    /// hostname claim pass runs again over every actor under them; `None`
+    /// for the current policy's, and no pass.
+    pub names: Option<(&'a std::collections::HashSet<String>, bool)>,
+    /// Other live visas it revokes.
+    pub revoke: &'a [u64],
+}
+
 /// Plan the teardown of `targets`, actors memory holds, each with the
 /// adapters docked at it if it is a node ([docked_adapters]), else `None`:
 /// every store key that removes them, the adapters docked at the nodes (never
 /// the visa service's own: it keeps running across its docking node's
 /// departure, zipline#167), the nodes' records and router edges, the
 /// adapters' dockings, and the revocation of every live visa of the removed
-/// actors and of every copy the nodes held. Pure: reads memory only. The
-/// caller holds the locks and the held writes the disconnect's run takes,
-/// and the mark over every actor it can remove.
+/// actors and of every copy the nodes held, with what an operation composing
+/// it writes `alongside` in the same actor change and visa revocation. Pure:
+/// reads memory only. The caller holds the locks and the held writes the
+/// disconnect's run takes, and the mark over every actor it can remove (or
+/// over every visa, for a policy install).
 ///
 /// ## Errors
 /// Why it is refused: a record cannot be written.
@@ -481,6 +487,7 @@ pub(super) fn plan_teardown(
     targets: &[(IpAddr, Option<&[IpAddr]>)],
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
+    alongside: Alongside<'_>,
 ) -> Result<Teardown, String> {
     let vs_addr = asm.config.get_vs_addr();
     let mut removed = Vec::new();
@@ -501,9 +508,14 @@ pub(super) fn plan_teardown(
     }
     removed.sort_unstable();
     removed.dedup();
-    let actors = actor_writes.plan_removal(&removed);
+    let actors = match alongside.names {
+        None => actor_writes.plan_removal(&removed),
+        Some((names, reclaim)) => actor_writes
+            .plan_install(&removed, alongside.updates, names, reclaim)
+            .map_err(|e| format!("{e}"))?,
+    };
     let visas = visa_writes
-        .plan_revocation(&removed, &nodes)
+        .plan_revocation_with(&removed, &nodes, alongside.revoke)
         .map_err(|e| format!("{e}"))?;
     ops.extend(actor_writes.ops(&actors).map_err(|e| format!("{e}"))?);
     ops.extend(visa_writes.ops(&visas));
@@ -561,8 +573,16 @@ fn about(request: &Disconnect, plan: &Plan) -> About {
         invalidated: plan
             .teardown
             .as_ref()
-            .map(|teardown| (teardown.revoked_for.clone(), teardown.revoked())),
+            .map(|teardown| Invalidated::Actors(teardown.revoked_for.clone(), teardown.revoked())),
     }
+}
+
+/// Log that the actor at `addr` was disconnected for `reason` by the
+/// operation at journal `position`. The integration tests wait for this line
+/// (`disconnected` in core/integration-test/lib/zode_funcs.sh): keep its
+/// wording.
+pub(super) fn log_disconnected(addr: &IpAddr, reason: vsapi::DisconnectReason, position: u64) {
+    info!(target: JOURNAL, "disconnect actor at {addr} for reason {reason:?} (journal position {position})");
 }
 
 /// Bring memory in line with a teardown whose commit has landed: the actor

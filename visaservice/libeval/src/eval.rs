@@ -385,7 +385,7 @@ impl EvalContext {
         //
         // Any services offered by the actor must be allowed by policy.
         // The policy may have more services for the actor. For a node the visa
-        // service's policy pass recalculates its services before calling this
+        // service's policy install recalculates its services before calling this
         // (zl-zipline#273); otherwise they are picked up on re-auth. Identity keys are in the same bucket: a policy update does
         // not retroactively re-key a connected actor; new identity attributes are picked
         // up on re-auth via approve_connection.
@@ -417,7 +417,7 @@ impl EvalContext {
 
         // Every service offered by the actor must be allowed by policy. Policy
         // may allow more services than the actor offers; those are picked up by
-        // the visa service's policy pass (for a node) or on re-auth, not here.
+        // the visa service's policy install (for a node) or on re-auth, not here.
         if !connected_actor
             .services_iter()
             .all(|s| services.contains(s))
@@ -564,8 +564,14 @@ impl EvalContext {
         // its value, so it can never satisfy an allow condition. Note this is not the
         // same as treating it as absent -- absent would make NE and EXCLUDES *pass*,
         // which would let expiry grant access. A key that was never set is unaffected.
-        if for_allow && actor.get_attribute(key).is_some_and(|a| a.is_expired()) {
-            debug!(target: EVAL, "-- condition key '{}' is expired, cannot match allow", key);
+        // An attribute from a source the policy does not vouch for
+        // ([Policy::vouches_for]) is treated the same way.
+        if for_allow
+            && actor
+                .get_attribute(key)
+                .is_some_and(|a| a.is_expired() || !self.policy.vouches_for(a))
+        {
+            debug!(target: EVAL, "-- condition key '{}' is expired or unvouched, cannot match allow", key);
             return false;
         }
 
@@ -1801,6 +1807,90 @@ mod test {
             PartialEvalResult::Deny(FinalDeny::NoMatch(_)) => {}
             _ => panic!("expected NoMatch deny, not {:?}", decision),
         }
+    }
+
+    /// The verdict of `basic.bin2` (which declares the trusted service `hr`) on a
+    /// user holding `tag`, from `source`, asking the red-content database.
+    fn eval_tagged_user(tag: &str, source: &str) -> PartialEvalResult {
+        setup();
+        let ctx = EvalContext::new(Arc::new(load_policy("basic.bin2")));
+        let mut user = new_user_actor();
+        user.add_attribute(
+            crate::attribute::AttributeSource::new(source)
+                .builder(tag)
+                .expires_in(Duration::from_secs(60))
+                .value(""),
+        )
+        .unwrap();
+        let mut service = Actor::new();
+        service
+            .add_attr_from_parts(key::SERVICES, "database", Duration::from_secs(60))
+            .unwrap();
+        service
+            .add_attr_from_parts("service.content", "red", Duration::from_secs(60))
+            .unwrap();
+        let packet =
+            PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 12345, 80).unwrap();
+        ctx.eval_request(&user, &service, &packet).unwrap()
+    }
+
+    /// An attribute whose source the policy does not declare is treated as
+    /// expired: it cannot satisfy an allow.
+    #[test]
+    fn test_undeclared_source_attr_cannot_match_allow() {
+        let decision = eval_tagged_user("user.zpr.tag.red", "gone");
+        assert!(
+            matches!(decision, PartialEvalResult::Deny(FinalDeny::NoMatch(_))),
+            "expected NoMatch deny, not {decision:?}"
+        );
+    }
+
+    /// A deny keyed on an attribute from an undeclared source still fires.
+    #[test]
+    fn test_undeclared_source_attr_still_fires_deny() {
+        let decision = eval_tagged_user("user.zpr.tag.green", "gone");
+        assert!(
+            matches!(decision, PartialEvalResult::Deny(FinalDeny::Deny(_))),
+            "expected deny decision, not {decision:?}"
+        );
+    }
+
+    /// The same attribute from a declared trusted service matches as before.
+    #[test]
+    fn test_declared_source_attr_matches_allow() {
+        let decision = eval_tagged_user("user.zpr.tag.red", "hr");
+        assert!(
+            matches!(decision, PartialEvalResult::AllowWithoutRoute(_)),
+            "expected allow, not {decision:?}"
+        );
+    }
+
+    /// An attribute from the visa service's own source is always vouched for.
+    #[test]
+    fn test_internal_source_attr_matches_allow() {
+        let decision = eval_tagged_user("user.zpr.tag.red", crate::attribute::SOURCE_ZPR);
+        assert!(
+            matches!(decision, PartialEvalResult::AllowWithoutRoute(_)),
+            "expected allow, not {decision:?}"
+        );
+    }
+
+    /// A hosting attribute from an undeclared source grants no service, and
+    /// cannot satisfy a join policy, as if it had expired.
+    #[test]
+    fn test_join_services_ignore_undeclared_source_attribute() {
+        let mut pol = Policy::new_empty();
+        pol.push_join_policy(jp_tag_grants_service("server", "ssh"));
+        let tag = |source: &str| {
+            crate::attribute::AttributeSource::new(source)
+                .builder("device.tags")
+                .value("server")
+        };
+        assert!(pol.join_services(&[tag("gone")]).is_empty());
+        assert_eq!(
+            pol.join_services(&[tag(crate::attribute::SOURCE_ZPR)]),
+            HashSet::from(["ssh".to_string()])
+        );
     }
 
     /// A connected node whose join-policy key (CN) has expired matches no join policy

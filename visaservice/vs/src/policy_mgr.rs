@@ -99,7 +99,15 @@ impl Drop for PolicyState {
 /// for the rejected policy. [`Self::commit`] is the infallible ownership
 /// step, run only once every fallible step has succeeded.
 struct CandidateState {
-    state: PolicyState,
+    /// Shared, so a plan can judge against it ([PreparedPolicy::snapshot])
+    /// before it is published; it owns no task until [Self::commit].
+    state: Arc<PolicyState>,
+    /// The ids of the trusted services whose stores were built afresh: a
+    /// declaration that is new or changed against the state it was built on.
+    rebuilt: Vec<String>,
+    /// The ids of the trusted services the state it was built on declares and
+    /// it does not: what they vouched for, no declared service vouches for now.
+    removed: Vec<String>,
     /// Service ids of reused OIDC stores whose running refresher must move
     /// over from the previous state at commit.
     carried_over: Vec<String>,
@@ -115,7 +123,11 @@ impl CandidateState {
     /// refresher — or warns once when the period is disabled. Infallible by
     /// design; callers run it only after construction and persistence have
     /// both succeeded.
-    fn commit(self, previous: Option<&PolicyState>, oidc_refresh: Option<Duration>) -> PolicyState {
+    fn commit(
+        self,
+        previous: Option<&PolicyState>,
+        oidc_refresh: Option<Duration>,
+    ) -> Arc<PolicyState> {
         let mut handles: HashMap<String, JoinHandle<()>> = HashMap::new();
         if let Some(prev) = previous {
             let mut prev_handles = prev
@@ -219,9 +231,10 @@ impl Drop for SelfRenewalMarker<'_> {
 
 pub struct PolicyMgr {
     state: ArcSwap<PolicyState>,
+    /// The policy record, for a test that sets a policy up outside the
+    /// journal (an install writes it in its own commit).
+    #[cfg(test)]
     repo: db::PolicyRepo,
-    /// Serializes concurrent policy updates; reads remain lock-free via ArcSwap.
-    update_lock: tokio::sync::Mutex<()>,
     /// The node commit lock (zl-zipline#232, #63 review): every writer of a
     /// node's own actor -- `reauthorize` of its own actor, the node
     /// `authenticate` persist, `open`, the login-nonce mint, a node's
@@ -237,15 +250,15 @@ pub struct PolicyMgr {
     /// to commit, where the recheck rejects a preparation that went stale
     /// (zl-zipline#247) -- `reauthorize` also takes it briefly to load the
     /// actor, so it never reads a write half done. No holder does network work
-    /// under it. Policy
-    /// publication takes it too, so an install is serialized with that recheck
-    /// and write: it lands either before the recheck (which then sees the new
-    /// generation) or after the write (which the install's own reconciliation
-    /// then sees).
+    /// under it. A policy install
+    /// (`journal::install`) takes it too, on the journal's applier, so an install
+    /// is serialized with that recheck and write: it lands either before the
+    /// recheck (which then sees the new generation) or after the write (which
+    /// the install's plan then sees).
     ///
     /// **Lock order (with #224's topology operation lock, [crate::topology_mgr::TopoOps]):**
-    /// `update_lock` -> topology lock -> `node_commit_lock`. A path that holds
-    /// the topology guard may take this lock (policy publication, the node
+    /// topology lock -> `node_commit_lock`. A path that holds
+    /// the topology guard may take this lock (a policy install, the node
     /// `authenticate` persist, `open`, a disconnect's actor removal, a node's
     /// refresh commit); a path that holds this lock must never wait for the
     /// topology guard -- so `reauthorize`, which holds it from its recheck
@@ -262,13 +275,6 @@ pub struct PolicyMgr {
     /// request's refresh of the node gives way to it (zl-zipline#247). Never
     /// read by policy publication or the reconciler.
     pub(crate) self_renewals: SelfRenewals,
-    /// The topology operation lock ([crate::topology_mgr::TopoOps]), bound once the
-    /// Assembly exists. An install commits under it, so the current policy cannot
-    /// change while a topology operation that read it is still running.
-    topology_lock: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
-    /// The revocation ledger ([crate::revocation]), bound once the Assembly exists. An
-    /// install records a policy obligation before it commits (zl-zipline#289).
-    revocations: std::sync::OnceLock<Arc<crate::revocation::RevocationLedger>>,
     resolver: PolicyResolver,
     ts_mgr: Arc<TrustedServicesMgr>,
     /// Directory holding the `<service-id>.json` files for `api=file` trusted services.
@@ -287,6 +293,104 @@ pub struct PolicyMgr {
     /// Period between JWKS refreshes for OIDC stores; `None` disables the
     /// periodic refresher (config `oidc_refresh_seconds` of 0 or unset).
     oidc_refresh: Option<Duration>,
+}
+
+/// A policy install prepared before the journal's queue
+/// ([PolicyMgr::prepare_install]): the policy, compiled and validated, with
+/// its vinst, and its candidate state, built against the policy current then,
+/// whose vinst it records. It owns no task and has written nothing, so
+/// dropping it has no effect; the install operation publishes it
+/// ([PolicyMgr::publish_prepared]) once its commit has landed.
+pub struct PreparedPolicy {
+    loaded: LoadedPolicy,
+    candidate: CandidateState,
+    /// The vinst of the policy the candidate was built on.
+    base_vinst: u64,
+    /// The hash of the policy's container, which tells two installs apart.
+    phash: String,
+    /// Each queryable store the candidate rebuilds, with how many flushes of
+    /// its trusted service had started before the install began preparing
+    /// ([Self::note_flushes]).
+    flushes: Vec<(Arc<dyn TrustedServiceInterface>, u64)>,
+}
+
+impl PreparedPolicy {
+    /// Record, from `before` (the flush counts taken before the install began
+    /// preparing, [crate::trusted_services::TrustedServicesMgr::flush_counts]),
+    /// those of the queryable trusted services the candidate rebuilds: the
+    /// stores that hold data read before a flush could reach them. A rebuilt
+    /// store whose attributes arrive with a credential (OIDC) is left out: it
+    /// starts at a fresh revision, which invalidates every claim validated
+    /// against the old store just as a flush would.
+    pub fn note_flushes(&mut self, before: &HashMap<String, u64>) {
+        self.flushes = self
+            .changed_stores()
+            .into_iter()
+            .filter(|store| store.lookup().is_some())
+            .map(|store| {
+                let count = before.get(store.get_source_id()).copied().unwrap_or(0);
+                (store, count)
+            })
+            .collect();
+    }
+
+    /// The candidate as a snapshot, for a plan to judge against before it is
+    /// published. Holding it starts nothing.
+    pub fn snapshot(&self) -> PolicySnapshot {
+        PolicySnapshot(self.candidate.state.clone())
+    }
+
+    /// The vinst of the policy the candidate was built on.
+    pub fn base_vinst(&self) -> u64 {
+        self.base_vinst
+    }
+
+    /// The vinst the install gives the policy: one after its base.
+    pub fn vinst(&self) -> u64 {
+        self.loaded.policy().vinst()
+    }
+
+    /// The hash of the policy's container.
+    pub fn phash(&self) -> &str {
+        &self.phash
+    }
+
+    /// The stores of the trusted services whose declaration the candidate
+    /// changes against its base: new, or declared differently. An install
+    /// reads no attributes, so what they vouch for is unknown to its plan.
+    pub fn changed_stores(&self) -> Vec<Arc<dyn TrustedServiceInterface>> {
+        self.candidate
+            .state
+            .trusted_services
+            .iter()
+            .filter(|store| {
+                self.candidate
+                    .rebuilt
+                    .iter()
+                    .any(|id| id == store.get_source_id())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The ids of the trusted services whose declaration the candidate changes
+    /// against its base: rebuilt ([Self::changed_stores]) or no longer
+    /// declared. An install reads no attributes, so what they vouch for is
+    /// unknown to its plan; a removed service vouches for nothing at all.
+    pub fn changed_sources(&self) -> Vec<String> {
+        self.candidate
+            .rebuilt
+            .iter()
+            .chain(&self.candidate.removed)
+            .cloned()
+            .collect()
+    }
+
+    /// The store ops that make the policy the current one, at its vinst, for
+    /// the install's commit.
+    pub fn record_ops(&self) -> Result<Vec<db::DbOp>, StoreError> {
+        db::PolicyRepo::current_policy_ops(&self.loaded)
+    }
 }
 
 /// A consistent, owned snapshot of policy, source container, and resolved topology,
@@ -566,18 +670,99 @@ impl PolicyMgr {
         ))
     }
 
-    /// This is the placeholder "update policy" function. It only replaces the current policy
-    /// with a new current policy. Once the visa service is running this is how policy is
-    /// updated.
+    /// Prepare the install of the policy in `policy_container_bytes`, before
+    /// the journal's queue: compile and validate it, give it the vinst after
+    /// the current policy's, and build its candidate state (DNS, trusted-service
+    /// stores) against the current state. Network-bound, so it never runs on
+    /// the applier; it changes nothing, and a prepared install that is dropped
+    /// leaves nothing behind. The install operation (`journal::install`)
+    /// commits it only if the policy it was built on is still current.
+    ///
+    /// ### Errors
+    /// The container does not decode or validate, a peer hostname does not
+    /// resolve, or a trusted service cannot be configured.
+    pub async fn prepare_install(
+        &self,
+        policy_container_bytes: Vec<u8>,
+    ) -> Result<PreparedPolicy, ServiceError> {
+        let mut loaded = LoadedPolicy::from_container(
+            PolicyContainerBytes::from(policy_container_bytes),
+            &config::POLICY_MIN_VERSION,
+        )?;
+        let previous = self.state.load_full();
+        let base_vinst = previous.policy.vinst();
+        // Assigned while the policy Arc is still uniquely held.
+        loaded.set_vinst(base_vinst + 1);
+        let candidate = Self::build_state(
+            &self.resolver,
+            &loaded,
+            &self.file_ts_dir,
+            &self.ts_secrets_dir,
+            &self.actor_reader,
+            self.vs_addr,
+            Some(&previous),
+        )
+        .await?;
+        let phash = loaded.hash_container_bytes().map_err(|e| {
+            ServiceError::Internal(format!("cannot hash the policy container: {e}"))
+        })?;
+        Ok(PreparedPolicy {
+            loaded,
+            candidate,
+            base_vinst,
+            phash,
+            flushes: Vec::new(),
+        })
+    }
+
+    /// Publish a prepared install whose commit has landed: refresher hand-over
+    /// and spawns ([CandidateState::commit]), then the swap. The caller (the
+    /// install's apply) has checked that the policy it was built on is still
+    /// the current one, so the carried-over refreshers move from that state.
+    ///
+    /// Returns the stores the candidate rebuilt whose trusted services were
+    /// flushed since the install began preparing ([PreparedPolicy::note_flushes]). Such
+    /// a flush reached the store published then, not the rebuilt one, which
+    /// may hold data from before it: the caller flushes these again, now that
+    /// the rebuilt stores are published. The counts are read after the stores
+    /// are published, and a flush counts itself before it picks its store
+    /// ([TrustedServicesMgr::flush_one]), so a flush is either counted here or
+    /// reaches the published store itself.
+    pub(crate) fn publish_prepared(
+        &self,
+        prepared: PreparedPolicy,
+    ) -> Vec<Arc<dyn TrustedServiceInterface>> {
+        let previous = self.state.load_full();
+        let noted = prepared.flushes;
+        self.publish(
+            prepared
+                .candidate
+                .commit(Some(&previous), self.oidc_refresh),
+        );
+        let now = self.ts_mgr.flush_counts();
+        noted
+            .into_iter()
+            .filter(|(store, count)| now.get(store.get_source_id()).copied().unwrap_or(0) != *count)
+            .map(|(store, _)| store)
+            .collect()
+    }
+
+    /// Store and publish the policy in `policy_container_bytes` as the next
+    /// vinst, outside the journal: no node, link or visa is reconciled with
+    /// it. Test-only: sets a policy up for a test. A test of what an install
+    /// does goes through the install operation (`journal::install`).
+    #[cfg(test)]
     pub async fn update_policy_from_container_bytes(
         &self,
         policy_container_bytes: Vec<u8>,
     ) -> Result<u64, ServiceError> {
-        let loaded = LoadedPolicy::from_container(
-            PolicyContainerBytes::from(policy_container_bytes),
-            &config::POLICY_MIN_VERSION,
-        )?;
-        self.update_policy_internal(loaded).await
+        let prepared = self.prepare_install(policy_container_bytes).await?;
+        let vinst = prepared.vinst();
+        self.repo
+            .set_current_policy(&prepared.loaded, false)
+            .await?;
+        self.publish_prepared(prepared);
+        Ok(vinst)
     }
 
     /// Build the atomically-swapped policy state after resolving all policy topology.
@@ -629,6 +814,7 @@ impl PolicyMgr {
         let mut oidc_services = Vec::new();
         let mut carried_over = Vec::new();
         let mut to_spawn = Vec::new();
+        let mut rebuilt = Vec::new();
         for definition in &ts_definitions {
             let reusable = previous.and_then(|prev| {
                 prev.ts_definitions
@@ -662,6 +848,7 @@ impl PolicyMgr {
                     trusted_services.push(store);
                 }
                 None => {
+                    rebuilt.push(definition.id().to_string());
                     let (mut built, built_oidc) = build_services(
                         std::slice::from_ref(definition),
                         file_ts_dir,
@@ -691,8 +878,18 @@ impl PolicyMgr {
                 }
             }
         }
+        let removed = previous
+            .map(|prev| {
+                prev.ts_definitions
+                    .iter()
+                    .map(|prev_def| prev_def.id())
+                    .filter(|id| !ts_definitions.iter().any(|def| def.id() == *id))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(CandidateState {
-            state: PolicyState {
+            state: Arc::new(PolicyState {
                 policy,
                 container: loaded.container().clone(),
                 resolved_peers_by_node,
@@ -700,7 +897,9 @@ impl PolicyMgr {
                 oidc_services,
                 ts_definitions,
                 oidc_refreshers: std::sync::Mutex::new(HashMap::new()),
-            },
+            }),
+            rebuilt,
+            removed,
             carried_over,
             to_spawn,
         })
@@ -709,8 +908,9 @@ impl PolicyMgr {
     /// Assemble a PolicyMgr from already-built state and constructor-owned parts.
     #[allow(clippy::too_many_arguments)]
     fn from_state(
-        state: PolicyState,
-        repo: db::PolicyRepo,
+        state: Arc<PolicyState>,
+        // Kept for the tests only ([Self::update_policy_from_container_bytes]).
+        #[cfg_attr(not(test), allow(unused_variables))] repo: db::PolicyRepo,
         resolver: PolicyResolver,
         ts_mgr: Arc<TrustedServicesMgr>,
         file_ts_dir: PathBuf,
@@ -722,13 +922,11 @@ impl PolicyMgr {
         ts_mgr
             .update_services_with_oidc(state.trusted_services.clone(), state.oidc_services.clone());
         PolicyMgr {
-            state: ArcSwap::from_pointee(state),
+            state: ArcSwap::new(state),
+            #[cfg(test)]
             repo,
-            update_lock: tokio::sync::Mutex::new(()),
             node_commit_lock: tokio::sync::Mutex::new(()),
             self_renewals: SelfRenewals::default(),
-            topology_lock: std::sync::OnceLock::new(),
-            revocations: std::sync::OnceLock::new(),
             resolver,
             ts_mgr,
             file_ts_dir,
@@ -741,140 +939,10 @@ impl PolicyMgr {
 
     /// Swap in `state` and republish its trusted service stores, so the manager's stores
     /// always come from the policy that is currently live.
-    fn publish(&self, state: PolicyState) {
+    fn publish(&self, state: Arc<PolicyState>) {
         self.ts_mgr
             .update_services_with_oidc(state.trusted_services.clone(), state.oidc_services.clone());
-        self.state.store(Arc::new(state));
-    }
-
-    /// Update the current policy in state database and memory.  The new policy
-    /// will be assigned a new version instance number (vinst) that is one
-    /// greater than the current policy's vinst.
-    ///
-    /// TODO: There is a lot of housekeeping that needs to happen around a
-    /// policy update. None of that is implemented here. Right now this is just
-    /// to support unit tests.
-    ///
-    /// Returns the new `vinst` value.
-    ///
-    /// ### Errors
-    /// - `ResolverError` if the new policy's topology contains hostnames that
-    ///   fail to resolve.
-    /// - `StoreError` if there is a problem writing to the database.
-    ///
-    async fn update_policy_internal(&self, mut loaded: LoadedPolicy) -> Result<u64, ServiceError> {
-        let _guard = self.update_lock.lock().await;
-
-        // Assign the new vinst while the policy Arc is still uniquely held.
-        let vinst = self.state.load().policy.vinst() + 1;
-        loaded.set_vinst(vinst);
-        self.commit_policy(&loaded, true).await?;
-        Ok(vinst)
-    }
-
-    /// Bring the published policy up to the stored one, for the reconciler's policy
-    /// step (zl-zipline#290). A policy install's write can land in the store and
-    /// still fail to return (a lost reply, a cancelled admin request), so the
-    /// install never publishes it; its obligation, recorded before the write, names
-    /// its vinst. While the published vinst is below `target`, the highest vinst a
-    /// pending policy obligation names, this re-reads the store under `update_lock`:
-    /// - a stored vinst above the published one is a write that landed unpublished:
-    ///   it is published here, exactly as the install would have;
-    /// - otherwise the writes never landed, and nothing is done: the caller drops
-    ///   the obligations whose vinst is still above the published one.
-    ///
-    /// An error (the store cannot be read, the stored policy cannot be built) leaves
-    /// the published policy as it was; the caller keeps the obligations pending.
-    pub async fn catch_up_with_store(&self, target: u64) -> Result<(), ServiceError> {
-        let _guard = self.update_lock.lock().await;
-        let published = self.state.load().policy.vinst();
-        if published >= target {
-            return Ok(());
-        }
-        let stored = self.repo.get_current_identifier().await?;
-        let Some(stored) = stored.filter(|s| s.vinst > published) else {
-            info!(target: MAIN, "policy vinst={target} was never stored; published vinst={published} stays");
-            return Ok(());
-        };
-        warn!(target: MAIN, "policy vinst={} was stored but not published (published vinst={published}); publishing it", stored.vinst);
-        let mut loaded = self
-            .repo
-            .get_current_loaded_policy(&config::POLICY_MIN_VERSION)
-            .await?;
-        loaded.set_vinst(stored.vinst);
-        self.commit_policy(&loaded, false).await
-    }
-
-    /// Build `loaded`'s state and publish it: the tail an install and a catch-up
-    /// ([Self::catch_up_with_store]) share. The caller holds `update_lock` and has
-    /// set `loaded`'s vinst. An install (`install`) also records the policy
-    /// obligation and writes the policy to the store before it publishes; a
-    /// catch-up publishes what the store already holds.
-    async fn commit_policy(
-        &self,
-        loaded: &LoadedPolicy,
-        install: bool,
-    ) -> Result<(), ServiceError> {
-        // Resolve topology before swapping in the new state so a failed update leaves
-        // the current policy, container, and topology untouched. The new policy,
-        // container, and links swap in together as one PolicyState. The live state is
-        // passed in so trusted-service stores whose declaration did not change are
-        // carried over rather than rebuilt with a fresh revision. build_state never
-        // mutates the live state and never spawns: refresher ownership is transferred
-        // and new refreshers spawned only by commit, after the DB write below has
-        // succeeded, so a failed update leaves the live refresher set exactly as it
-        // was and a rejected policy leaves no task behind (PR #7 review).
-        let previous = self.state.load_full();
-        let candidate = Self::build_state(
-            &self.resolver,
-            loaded,
-            &self.file_ts_dir,
-            &self.ts_secrets_dir,
-            &self.actor_reader,
-            self.vs_addr,
-            Some(&previous),
-        )
-        .await?;
-
-        // Commit under the topology operation lock (taken after the network-bound
-        // build above, and only around local writes): a topology operation reads the
-        // policy under that lock and relies on it staying current until it is done.
-        // Lock order: update_lock, then the topology lock; topology operations never
-        // take update_lock.
-        let _topology = match self.topology_lock.get() {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
-        // Commit under the node commit lock too: an install never lands between a
-        // node commit's recheck and its write (#63 review, zl-zipline#247). Lock
-        // order: update_lock -> topology lock -> node_commit_lock (see the
-        // `node_commit_lock` field) -> the revocation guard.
-        let _commit = self.lock_node_commit().await;
-
-        // The new policy can make live visas unacceptable: an install records the
-        // policy obligation, naming its vinst, durably before anything is written,
-        // and holds its guard until the policy is published, so the reconciler's
-        // pass for it reads the new policy (zl-zipline#289). A failed record fails
-        // the install (fail closed). The write can land and still return an error;
-        // the reconciler then publishes the stored policy before its policy step
-        // ([Self::catch_up_with_store], zl-zipline#290). The caller kicks the
-        // reconciler once this returns, whatever the outcome.
-        let _obligation = if install {
-            let guard = match self.revocations.get() {
-                Some(ledger) => Some(
-                    ledger
-                        .begin(crate::db::Obligation::policy(loaded.policy().vinst()))
-                        .await?,
-                ),
-                None => None,
-            };
-            self.repo.set_current_policy(loaded, false).await?;
-            guard
-        } else {
-            None
-        };
-        self.publish(candidate.commit(Some(&previous), self.oidc_refresh));
-        Ok(())
+        self.state.store(state);
     }
 
     /// Take the node commit lock ([PolicyMgr::node_commit_lock]), then wait
@@ -929,20 +997,6 @@ impl PolicyMgr {
     #[cfg(test)]
     pub(crate) fn set_current_snapshot_for_tests(&self, snapshot: &PolicySnapshot) {
         self.state.store(snapshot.0.clone());
-    }
-
-    /// Bind the topology operation lock ([crate::topology_mgr::TopologyMgr::ops_lock]);
-    /// from then on every install commits under it. Called once, when the Assembly is
-    /// built; a second call is ignored.
-    pub fn bind_topology_lock(&self, lock: Arc<tokio::sync::Mutex<()>>) {
-        let _ = self.topology_lock.set(lock);
-    }
-
-    /// Bind the revocation ledger ([crate::revocation::RevocationLedger]); from then on
-    /// every install records a policy obligation before it commits. Called once, when
-    /// the Assembly is built; a second call is ignored.
-    pub fn bind_revocations(&self, ledger: Arc<crate::revocation::RevocationLedger>) {
-        let _ = self.revocations.set(ledger);
     }
 
     /// Callers should drop the policy as quickly as possible to avoid missing a policy update.
@@ -1274,6 +1328,60 @@ mod tests {
         assert_eq!(ts_mgr.stale_sources_for_actor(&addr).len(), 1);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Publishing an install reports, for a flush again, only the rebuilt
+    /// stores that can hold data from before a flush: a queryable store
+    /// flushed since the install began preparing. A rebuilt OIDC store starts
+    /// at a fresh revision, which already invalidates every claim validated
+    /// against the old one; flushing it again would strip logins made against
+    /// the new store.
+    #[tokio::test]
+    async fn test_publish_reports_only_queryable_rebuilt_stores_flushed_since() {
+        use crate::test_helpers::{
+            TrustedServiceSpec, make_test_oidc_config, make_trusted_services_policy,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("attrfile.json"),
+            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
+        )
+        .unwrap();
+        let oidc_spec = |secs: u32| TrustedServiceSpec {
+            id: "google",
+            api: "oidc",
+            expiration_seconds: Some(secs),
+            mappings: &["sub -> user.oidc-subject"],
+            identity: &["sub"],
+            oidc: Some(make_test_oidc_config()),
+            attr_query: None,
+        };
+        let file_spec = |secs: u32| TrustedServiceSpec {
+            id: "attrfile",
+            api: "file",
+            expiration_seconds: Some(secs),
+            mappings: &[],
+            identity: &[],
+            oidc: None,
+            attr_query: None,
+        };
+        let ts_mgr = Arc::new(TrustedServicesMgr::new());
+        let policy = make_trusted_services_policy(&[oidc_spec(300), file_spec(3600)]);
+        let mgr = make_policy_mgr_with_ts(policy, ts_mgr.clone(), dir.path()).await;
+
+        let before = ts_mgr.flush_counts();
+        let changed = make_trusted_services_policy(&[oidc_spec(600), file_spec(7200)]);
+        let mut prepared = mgr.prepare_install(changed).await.unwrap();
+        prepared.note_flushes(&before);
+        ts_mgr.flush_one("google").await.unwrap();
+        ts_mgr.flush_one("attrfile").await.unwrap();
+
+        let flushed: Vec<String> = mgr
+            .publish_prepared(prepared)
+            .iter()
+            .map(|store| store.get_source_id().to_string())
+            .collect();
+        assert_eq!(flushed, vec!["attrfile".to_string()]);
     }
 
     /// Per-service store reuse (PR #5 review): changing ONE trusted-service

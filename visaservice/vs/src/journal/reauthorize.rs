@@ -21,7 +21,7 @@ use libeval::actor::Actor;
 use tracing::{debug, info, warn};
 
 use super::mark::Scope;
-use super::{About, Committed, OpKind, Operation, Outcome, Requester};
+use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
     IdentIssuer, actor_session, attributes_dropped, logout_without_reauthorization,
@@ -191,23 +191,10 @@ pub(super) async fn run(
     let _topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let may_revoke = request.may_revoke();
-    // The port the node registered its VSS at, which tells its VSS visa
-    // apart from any other flow from the visa service to it. Read here, on
-    // the applier: a `registerVss` is an applier operation too, so none can
-    // land between this read and the commit. Only a reauthorize that may
-    // revoke judges visas, so only it reads. A registration that cannot be
-    // read counts as none, so nothing is kept as the VSS visa; refusing the
-    // operation instead would leave a logout's login in place.
+    // Only a reauthorize that may revoke judges visas, so only it reads the
+    // node's VSS registration.
     let vss_port = if may_revoke {
-        let nodes = NodeRepo::new(asm.state_db.clone());
-        match super::until_answered("the node's registered VSS", || nodes.get_node_vss(&addr)).await
-        {
-            Ok(vss) => vss.map(|vss| vss.port()),
-            Err(e) => {
-                warn!(target: JOURNAL, "the VSS registration of {addr} cannot be read ({e}); counting it as none");
-                None
-            }
-        }
+        registered_vss_port(asm, addr).await
     } else {
         None
     };
@@ -229,7 +216,10 @@ pub(super) async fn run(
         actors: vec![addr],
         epoch: None,
         cause: None,
-        invalidated: plan.visas.as_ref().map(|visas| (vec![addr], visas.count())),
+        invalidated: plan
+            .visas
+            .as_ref()
+            .map(|visas| Invalidated::Actors(vec![addr], visas.count())),
     };
     let ops = std::mem::take(&mut plan.ops);
     let committed = match asm
@@ -271,6 +261,25 @@ pub(super) async fn run(
     )
     .await;
     Ok(committed)
+}
+
+/// The port the node at `addr` registered its VSS at, which tells its VSS
+/// visa apart from any other flow from the visa service to it
+/// ([no_longer_allowed]). Read on the applier, by an operation that judges
+/// the node's visas: a `registerVss` is an applier operation too, so none
+/// can land between this read and that operation's commit. A registration
+/// that cannot be read counts as none, so nothing is kept as the VSS visa;
+/// refusing the operation instead would leave in place what it removes (a
+/// logout's login, a dropped attribute).
+pub(super) async fn registered_vss_port(asm: &Assembly, addr: IpAddr) -> Option<u16> {
+    let nodes = NodeRepo::new(asm.state_db.clone());
+    match super::until_answered("the node's registered VSS", || nodes.get_node_vss(&addr)).await {
+        Ok(vss) => vss.map(|vss| vss.port()),
+        Err(e) => {
+            warn!(target: JOURNAL, "the VSS registration of {addr} cannot be read ({e}); counting it as none");
+            None
+        }
+    }
 }
 
 /// Decide the reauthorize from memory, with no I/O: whether it still applies
@@ -383,7 +392,7 @@ fn plan(
 /// join is over, and nothing renews one revoked. When `actor` was not re-enriched (`enriched`
 /// false), its trusted-service attributes are unknown, so every other visa
 /// is revoked unjudged, except a bootstrap visa, which its peering decides.
-fn no_longer_allowed(
+pub(super) fn no_longer_allowed(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
     actor: &Actor,
@@ -432,7 +441,7 @@ fn no_longer_allowed(
 /// written without re-enrichment (`enriched` false) is revoked unjudged:
 /// unknown means no. The rest are decided by `verdict`, called only then;
 /// `None` (it cannot be judged) revokes.
-fn revokes(
+pub(super) fn revokes(
     bootstrap: bool,
     core: bool,
     enriched: bool,

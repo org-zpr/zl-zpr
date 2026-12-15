@@ -34,6 +34,12 @@ pub struct TrustedServicesMgr {
     /// itself, in a claims stamp ([super::claims_stamp_key]), written in the
     /// same actor write as the claims ([Self::credential_sources]).
     actor_revisions: DashMap<IpAddr, HashMap<String, RevisionRecord>>,
+    /// Per source, how many flushes have started ([Self::flush_one]). A
+    /// policy install that rebuilds a source flushes the rebuilt store again
+    /// once it is published if this moved since the install began preparing:
+    /// the flush reached the store published then, not the rebuilt one
+    /// ([crate::policy_mgr::PolicyMgr::publish_prepared]).
+    flushes: DashMap<String, u64>,
 }
 
 /// Per-source refresh record for one actor: the source revision the actor's
@@ -59,6 +65,7 @@ impl TrustedServicesMgr {
             services: ArcSwap::new(Arc::new(Vec::new())),
             oidc_services: ArcSwap::new(Arc::new(Vec::new())),
             actor_revisions: DashMap::new(),
+            flushes: DashMap::new(),
         }
     }
 
@@ -100,6 +107,14 @@ impl TrustedServicesMgr {
             .entry(source.to_string())
             .or_default()
             .revision = Some(revision);
+    }
+
+    /// The source revision recorded for the actor at `zpr_addr`, if any.
+    #[cfg(test)]
+    pub fn recorded_revision(&self, zpr_addr: &IpAddr, source: &str) -> Option<u64> {
+        self.actor_revisions
+            .get(zpr_addr)
+            .and_then(|revisions| revisions.value().get(source).and_then(|r| r.revision))
     }
 
     /// The current invalidation generation for (actor, source); 0 when there is no
@@ -290,6 +305,14 @@ impl TrustedServicesMgr {
         join_all(futures).await
     }
 
+    /// How many flushes of each source have started ([Self::flush_one]).
+    pub fn flush_counts(&self) -> HashMap<String, u64> {
+        self.flushes
+            .iter()
+            .map(|entry| (entry.key().clone(), *entry.value()))
+            .collect()
+    }
+
     /// Whether a trusted service with this source id is currently configured
     /// (zipline#79): the notification endpoint's existence check for bodies
     /// that do not go through [Self::flush_one].
@@ -332,10 +355,43 @@ impl TrustedServicesMgr {
 
     /// Flush one named trusted service.
     pub async fn flush_one(&self, source_ident: &str) -> Result<(), ServiceError> {
+        self.flush_published(source_ident, |_| true).await
+    }
+
+    /// Flush `store` if it is still the published store of its trusted
+    /// service: a later install may have replaced it, and its replacement
+    /// is not this flush's to make.
+    ///
+    /// ## Errors
+    /// [ServiceError::TrustedServiceNotFound] if `store` is no longer
+    /// published; else the flush's own error.
+    pub async fn flush_store(
+        &self,
+        store: &Arc<dyn TrustedServiceInterface>,
+    ) -> Result<(), ServiceError> {
+        self.flush_published(store.get_source_id(), |published| {
+            Arc::ptr_eq(published, store)
+        })
+        .await
+    }
+
+    /// Flush the published store of the trusted service `source_ident`, if
+    /// `wanted` accepts it, else return [ServiceError::TrustedServiceNotFound].
+    async fn flush_published(
+        &self,
+        source_ident: &str,
+        wanted: impl Fn(&Arc<dyn TrustedServiceInterface>) -> bool,
+    ) -> Result<(), ServiceError> {
+        // Counted before the flush picks its store, so an install that
+        // publishes a rebuilt store meanwhile either sees the count move and
+        // flushes the rebuilt store itself, or published it before this
+        // flush picked it.
+        *self.flushes.entry(source_ident.to_string()).or_default() += 1;
         let snapshot = self.services.load_full();
         if let Some(service) = snapshot
             .iter()
             .find(|service| service.get_source_id() == source_ident)
+            .filter(|service| wanted(service))
         {
             let service = service.clone();
             return service.flush().await;

@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::disconnect::{Teardown, apply_teardown, docked_adapters, plan_teardown};
 use super::mark::Scope;
-use super::{About, Committed, OpId, OpKind, Operation, Outcome, Reply, Requester};
+use super::{About, Committed, Invalidated, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::assembly::Assembly;
 use crate::db::{BootstrapDenylist, DbOp};
 use crate::error::{ServiceError, StoreError};
@@ -171,7 +171,14 @@ pub(super) async fn run(
                 .iter()
                 .map(|(addr, docked)| (*addr, docked.as_deref()))
                 .collect();
-            match plan_teardown(asm, &topo, &targets, &actor_writes, &visa_writes) {
+            match plan_teardown(
+                asm,
+                &topo,
+                &targets,
+                &actor_writes,
+                &visa_writes,
+                Default::default(),
+            ) {
                 Ok(teardown) => plan_add(cn, reads.id, reads.listed, teardown),
                 Err(reason) => Plan::none(Outcome::Rejected(reason)),
             }
@@ -216,7 +223,14 @@ pub(super) async fn run(
     );
     let committed = match asm
         .journal
-        .commit_with_reply(op, plan.outcome.clone(), plan.reply.clone(), about, ops)
+        .commit_with_reply(
+            op,
+            plan.outcome.clone(),
+            plan.reply.clone(),
+            about,
+            ops,
+            None,
+        )
         .await
     {
         Ok(committed) => committed,
@@ -281,10 +295,18 @@ async fn read_add(asm: &Arc<Assembly>, cn: &str) -> Result<AddReads, StoreError>
         if listed_cn.as_deref() != Some(cn) {
             continue;
         }
-        let Ok(actor) = reader.get_actor_by_zpr_addr(&addr) else {
-            continue;
+        // A record that does not decode cannot show that the CN did not
+        // admit it: unknown means no, so it is torn down too. One gone since
+        // the listing was read is not.
+        let admitted = match reader.get_actor_by_zpr_addr(&addr) {
+            Ok(actor) => BootstrapDenylist::admitted_by(&actor, vs_addr) == Some(cn),
+            Err(StoreError::NotFound(_)) => false,
+            Err(e) => {
+                warn!(target: JOURNAL, "the actor at {addr}, listed under {cn}, cannot be read; the denylist add tears it down: {e}");
+                true
+            }
         };
-        if BootstrapDenylist::admitted_by(&actor, vs_addr) == Some(cn) {
+        if admitted {
             targets.push((addr, docked_adapters(asm, &addr).await?));
         }
     }
@@ -367,7 +389,7 @@ fn about(change: &Denylist, plan: &Plan) -> About {
             .teardown
             .as_ref()
             .filter(|teardown| !teardown.targets.is_empty())
-            .map(|teardown| (teardown.revoked_for.clone(), teardown.revoked())),
+            .map(|teardown| Invalidated::Actors(teardown.revoked_for.clone(), teardown.revoked())),
     }
 }
 
@@ -498,6 +520,30 @@ mod tests {
         race_gate::disarm(&node);
         let (restarted, _rx) = new_assembly_on_db(db).await;
         held(&restarted, &cn, node, visa).await
+    }
+
+    /// An actor listed under the CN whose record does not decode cannot be
+    /// shown not to be one the CN admitted: unknown means no, so the add
+    /// tears it down with its visas.
+    #[tokio::test]
+    async fn test_an_add_tears_down_an_unreadable_actor_listed_under_its_cn() {
+        let cn = "cn-unreadable.zpr";
+        let (asm, db, node, visa) = fixture("fd5a:5052:3a::40", cn).await;
+        crate::test_helpers::make_actor_records_undecodable(&asm, &db).await;
+        let committed = asm
+            .journal
+            .submit(&asm, add(cn, OpId::mint()))
+            .await
+            .unwrap();
+        assert_eq!(committed.outcome, Outcome::Applied);
+        let listed = asm
+            .actor_mgr
+            .actor_reader()
+            .list_actors(None)
+            .iter()
+            .any(|(addr, _)| *addr == node);
+        assert!(!listed, "the unreadable actor is torn down");
+        assert!(asm.visa_mgr.get_visa_by_id(visa).await.unwrap().is_none());
     }
 
     /// A crash after the plan leaves nothing of the add.

@@ -7,7 +7,7 @@ use bytes::{Buf, Bytes};
 use openssl::pkey::{PKey, Public};
 use thiserror::Error;
 
-use crate::attribute::{Attribute, key};
+use crate::attribute::{Attribute, SOURCE_ZPR, key};
 use crate::joinpolicy::{JFlag, JPolicy};
 use crate::logging::targets::EVAL;
 use tracing::warn;
@@ -203,7 +203,7 @@ impl Policy {
         let mut matched_policies: Vec<&JPolicy> = Vec::new();
 
         for jp in &self.join_policies {
-            if jp.matches(attrs) {
+            if jp.matches(attrs, |attr| self.vouches_for(attr)) {
                 matched_policies.push(jp);
             }
         }
@@ -314,6 +314,20 @@ impl Policy {
 
     pub fn service_by_id(&self, id: &str) -> Option<&Service> {
         self.services.get(id)
+    }
+
+    /// Whether this policy vouches for `attr`'s source: the visa service's own
+    /// ([SOURCE_ZPR]) or a trusted service the policy declares. An attribute from
+    /// any other source -- a trusted service the policy no longer declares --
+    /// vouches for nothing, and is treated as expired: it cannot satisfy an allow
+    /// or a join policy, while a deny keyed on it still fires.
+    pub fn vouches_for(&self, attr: &Attribute) -> bool {
+        let source = attr.get_source();
+        source == SOURCE_ZPR
+            || self
+                .services
+                .get(source)
+                .is_some_and(|svc| matches!(svc.kind, ServiceType::Trusted(_)))
     }
 
     /// The trusted service record declared for `id`, if this policy has one.

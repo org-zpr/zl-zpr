@@ -496,10 +496,6 @@ async fn main() -> std::process::ExitCode {
         journal,
         denylist,
     });
-    // Policy installs commit under the topology operation lock (TopoOps invariant),
-    // and record their revocation obligation first (zl-zipline#289).
-    asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
-    asm.policy_mgr.bind_revocations(asm.revocations.clone());
 
     // Tear down what the startup cull left for us, now that the Assembly
     // exists: the culled nodes' adapters (records, visas, pool addresses),
@@ -542,11 +538,19 @@ async fn main() -> std::process::ExitCode {
     }
     js.spawn_local(signal_worker::launch(asm.clone()));
     js.spawn_local(event_mgr::launch(asm.clone(), event_rx));
-    // Satisfy the revocation obligations a previous run left pending (a crash, or a
-    // sweep that had not completed), including a policy pass it cut short
-    // (zl-zipline#289). The auth-expiry sweeper re-kicks from
-    // here on.
-    asm.event_mgr.kick_reconcile();
+    // Freshness state is held in memory only, so a start trusts none of it: record
+    // one attribute obligation over every actor and queue its pass, which also
+    // satisfies the obligations a previous run left pending (a crash, or a sweep that
+    // had not completed) (zl-zipline#289). Fail closed if it cannot be recorded. The
+    // auth-expiry sweeper re-kicks from here on.
+    if let Err(e) = event_mgr::begin_startup_pass(&asm).await {
+        return exit_after_startup_error(
+            &format!("failed to record the startup revocation obligation: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
+    }
 
     // zl-zipline#285: hydration is done. Perform the initial
     // self-authorization, with a time limit, and only then start listening
@@ -1148,9 +1152,8 @@ async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::Culle
 ///   until both its ends report it up again. R15: the persisted visas that cross a
 ///   down link are revoked, as a link-state report would.
 /// - zl-zipline#255: the visas whose path passes through a node that is no longer
-///   transit-capable are revoked. This covers a policy pass the service did not finish
-///   before it stopped: the restored router starts with the new transit set, so no
-///   later pass would see the change.
+///   transit-capable are revoked. A policy install revokes them in its own commit;
+///   this check finds any a commit that stopped the applier left behind.
 ///
 /// A revocation write that fails quarantines the visa and is retried per visa
 /// (VisaMgr), so it does not fail startup.

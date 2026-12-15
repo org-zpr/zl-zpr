@@ -204,8 +204,8 @@ impl LinkStateTable {
     }
 
     /// The link between `a` and `b` is up: drop both ends' pending departure checks,
-    /// if any. Called wherever a router link is set up: a report's refresh, an install,
-    /// and the policy pass.
+    /// if any. Called wherever a router link is set up: a report's refresh, a link
+    /// install, and a policy install.
     pub fn link_is_up(&mut self, a: &IpAddr, b: &IpAddr) {
         self.pending_departure.remove(a);
         self.pending_departure.remove(b);

@@ -337,6 +337,13 @@ impl ActorReader {
         }
     }
 
+    /// The role set the actor at `zpra` is stored in, if any. Read from the
+    /// record's place, not its attributes, so it is known for a record that
+    /// does not decode too.
+    pub fn role_of(&self, zpra: &IpAddr) -> Option<Role> {
+        self.image().actors.get(zpra).and_then(|entry| entry.role)
+    }
+
     /// List all connected actors, optionally filtered by role, keyed on the ZPR
     /// address. Each entry carries the actor's CN when it has one -- the CN is a
     /// display label that may be absent (e.g. an OIDC-only connect), never a key.
@@ -755,6 +762,40 @@ impl HeldActorWrites {
             Ok(())
         });
         ActorChange(planned.expect("a removal plan never fails"))
+    }
+
+    /// Plan the removal of every actor in `removed`, then each of `updates`
+    /// written over the record stored at its address, under the policy
+    /// service names `policy_service_names`, then, with `reclaim`, the
+    /// hostname claim pass over every actor left under those names (see
+    /// [ActorRepo::reconcile_hostname_claims]): what a policy install writes
+    /// (`journal::install`). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// As for [Self::plan_update], for any of `updates`.
+    pub fn plan_install(
+        &self,
+        removed: &[IpAddr],
+        updates: &[Actor],
+        policy_service_names: &HashSet<String>,
+        reclaim: bool,
+    ) -> Result<ActorChange, StoreError> {
+        plan_change(&self.inner, |planner| {
+            for addr in removed {
+                planner.remove_actor(addr);
+            }
+            for actor in updates {
+                planner.update_actor(actor, policy_service_names)?;
+            }
+            if reclaim {
+                let addrs: Vec<IpAddr> = planner.image.actors.keys().copied().collect();
+                for addr in addrs {
+                    planner.reclaim_hostnames(&addr, policy_service_names);
+                }
+            }
+            Ok(())
+        })
+        .map(ActorChange)
     }
 
     /// Plan a node's join: the removal of every actor in `removed` (the
@@ -1243,6 +1284,11 @@ impl<'img> Planner<'img> {
         };
         let (hostnames, hostname_conflicts) =
             self.claim_hostnames(addr, actor, policy_service_names, &stored.hostnames);
+        // A record whose claims did not move is not rewritten: a pass over
+        // every actor (a policy install's) then writes only those it changes.
+        if hostnames == stored.hostnames && hostname_conflicts == stored.hostname_conflicts {
+            return;
+        }
         self.change.actors.insert(
             *addr,
             Some(ActorEntry {

@@ -7,8 +7,9 @@
 //! the approval still holds, the node's address (the one it carries, or one
 //! from the pool), its session (the join's log position), and for a fresh
 //! connect (`ctype=Reset`) the teardown of its previous session. One commit
-//! writes the node's actor, its node record, its router edges and that
-//! teardown. Only then is memory brought in line: the actor image and the
+//! writes the node's actor, its node record, its router edges, that
+//! teardown, and the revocation of the node's visas that the attributes it
+//! drops of the stored actor allowed. Only then is memory brought in line: the actor image and the
 //! visa store, the router, the visa service's docking and the pair change.
 //! So a caller that goes away, or a commit whose reply is lost, never leaves
 //! a node half joined, and no peer's topology names a joiner whose join has
@@ -22,19 +23,18 @@ use libeval::attribute::{Attribute, key};
 use tracing::{debug, info, warn};
 
 use super::mark::Scope;
-use super::{About, Committed, OpKind, Operation, Outcome, Requester};
+use super::reauthorize;
+use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
     AddrAssignment, AddrClaim, Approved, assign_address, attributes_dropped,
 };
 use crate::counters::CounterType;
 use crate::db::{
-    ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, LinkRepo, Node, NodeRepo, Obligation,
-    VisaRevocation,
+    ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, LinkRepo, Node, NodeRepo, VisaRevocation,
 };
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
-use crate::revocation::Reservation;
 use crate::topology_mgr::TopoOps;
 use libeval::policy::LinkDescription;
 
@@ -148,9 +148,9 @@ struct Plan {
     undescribed: usize,
     actors: Option<ActorChange>,
     visas: Option<VisaRevocation>,
-    /// Whether its commit writes a revocation obligation: the join drops
-    /// attributes of the stored actor.
-    obligated: bool,
+    /// Whether it revokes visas of the node itself: those the attributes it
+    /// drops of the stored actor allowed.
+    revokes_own: bool,
     /// Every store key it changes.
     ops: Vec<DbOp>,
 }
@@ -168,7 +168,7 @@ impl Plan {
             undescribed: 0,
             actors: None,
             visas: None,
-            obligated: false,
+            revokes_own: false,
             ops: Vec::new(),
         }
     }
@@ -203,38 +203,35 @@ pub(super) async fn run(
         .chain(reads.iter().flat_map(|reads| &reads.docked))
         .copied();
     let in_progress = asm.journal.mark.begin(Scope::Actors(scope.collect()));
-    // A join that drops attributes of the stored actor names it in a
-    // revocation obligation, so the reconciler re-checks the visas that
-    // needed them (zl-zipline#265, #289). Its number is reserved here, inside
-    // the topology guard and the node commit lock as every obligation is,
-    // and held across the commit; the plan alone decides whether the
-    // obligation is written, in the join's own commit, so it exists if and
-    // only if the join landed.
-    let reservation = match preset {
-        Some(_) => Some(asm.revocations.reserve().await),
+    // A join at the address it carries can drop attributes of the actor
+    // stored there, and then judges that actor's visas
+    // ([reauthorize::no_longer_allowed]), which needs the port the node
+    // registered its VSS at.
+    let vss_port = match preset {
+        Some(addr) => reauthorize::registered_vss_port(asm, addr).await,
         None => None,
     };
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let position = asm.journal.position() + 1;
-    let mut plan = match (&reads, &reservation) {
-        (Ok(reads), None | Some(Ok(_))) => plan(
+    let mut plan = match &reads {
+        Ok(reads) => plan(
             asm,
             &topo,
             request,
             reads,
-            reservation.as_ref().and_then(|r| r.as_ref().ok()),
+            vss_port,
             position,
             &actor_writes,
             &visa_writes,
         ),
         // The reason is published (`GET /admin/journal`): the store's error
         // goes to the log only.
-        (Err(e), _) | (_, Some(Err(e))) => {
-            warn!(target: JOURNAL, "cannot read or record the state a join of {:?} needs: {e}", request.approved.actor.get_cn());
+        Err(e) => {
+            warn!(target: JOURNAL, "cannot read the state a join of {:?} needs: {e}", request.approved.actor.get_cn());
             Plan::none(Outcome::Rejected(
-                "the state the join needs cannot be read or recorded".into(),
+                "the state the join needs cannot be read".into(),
             ))
         }
     };
@@ -251,7 +248,6 @@ pub(super) async fn run(
     .await;
 
     let about = about(&plan, position, gate);
-    let plan_obligated = plan.obligated;
     let ops = std::mem::take(&mut plan.ops);
     let committed = match asm
         .journal
@@ -286,10 +282,7 @@ pub(super) async fn run(
         release_drawn(asm, plan.drawn);
         debug!(target: JOURNAL, "join of {:?} at position {}: {:?}", request.approved.actor.get_cn(), committed.position, committed.outcome);
     }
-    drop((actor_writes, visa_writes, reservation));
-    if plan_obligated && committed.outcome == Outcome::Applied {
-        asm.event_mgr.kick_reconcile();
-    }
+    drop((actor_writes, visa_writes));
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &gate,
@@ -449,7 +442,7 @@ fn plan(
     topo: &TopoOps<'_>,
     request: &Join,
     reads: &Reads,
-    reservation: Option<&Reservation<'_>>,
+    vss_port: Option<u16>,
     position: u64,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
@@ -518,13 +511,32 @@ fn plan(
             .filter(|adapter| *adapter != vs_addr)
             .collect()
     };
-    let visas = if request.reconnect {
-        None
+    // A join at the address it carries that drops attributes of the actor
+    // stored there (a fresh, device-only authentication replacing a login,
+    // zl-zipline#265) revokes the visas they allowed in its own commit,
+    // judged as a reauthorize judges them: its core visas are kept, its
+    // bootstrap visas are decided by their peering. The node was just
+    // authenticated, so what it holds is known. A first join, or one at a
+    // pool address, drops nothing.
+    let revokes_own = drawn.is_none()
+        && holder
+            .as_ref()
+            .is_some_and(|stored| attributes_dropped(stored, &actor));
+    let own: Vec<u64> = if revokes_own {
+        reauthorize::no_longer_allowed(asm, visa_writes, &actor, vss_port, true)
     } else {
-        match visa_writes.plan_reset(&removed, addr) {
+        Vec::new()
+    };
+    let visas = match (request.reconnect, own.is_empty()) {
+        (true, true) => None,
+        (true, false) => match visa_writes.plan_revocation_of(&own) {
             Ok(visas) => Some(visas),
             Err(e) => return Plan::rejected(drawn, format!("{e}")),
-        }
+        },
+        (false, _) => match visa_writes.plan_reset(&removed, addr, &own) {
+            Ok(visas) => Some(visas),
+            Err(e) => return Plan::rejected(drawn, format!("{e}")),
+        },
     };
     let actors = match actor_writes.plan_join(
         &removed,
@@ -543,23 +555,6 @@ fn plan(
         Err(e) => return Plan::rejected(drawn, format!("{e}")),
     }
     ops.extend(visas.iter().flat_map(|visas| visa_writes.ops(visas)));
-    // The obligation for the attributes the join drops of the actor stored
-    // at the address it carries, written in this commit ([run] reserved its
-    // number for any join that carries an address). A first join, or one at
-    // a pool address, drops nothing.
-    let obligated = drawn.is_none()
-        && holder
-            .as_ref()
-            .is_some_and(|stored| attributes_dropped(stored, &actor));
-    if obligated {
-        let Some(reservation) = reservation else {
-            return Plan::rejected(drawn, "no revocation obligation was reserved");
-        };
-        match reservation.op(&Obligation::attributes(vec![addr])) {
-            Ok(op) => ops.push(op),
-            Err(e) => return Plan::rejected(drawn, format!("{e}")),
-        }
-    }
     match Node::new_from_node_actor(&actor).and_then(|node| NodeRepo::record_ops(&node)) {
         Ok(node_ops) => ops.extend(node_ops),
         Err(e) => return Plan::rejected(drawn, format!("{e}")),
@@ -599,7 +594,7 @@ fn plan(
         undescribed,
         actors: Some(actors),
         visas,
-        obligated,
+        revokes_own: !own.is_empty(),
         ops,
     }
 }
@@ -616,7 +611,13 @@ fn about(plan: &Plan, position: u64, addr: IpAddr) -> About {
             .visas
             .as_ref()
             .filter(|visas| visas.count() > 0)
-            .map(|visas| (plan.removed.clone(), visas.count())),
+            .map(|visas| {
+                let mut actors = plan.removed.clone();
+                if plan.revokes_own {
+                    actors.push(addr);
+                }
+                Invalidated::Actors(actors, visas.count())
+            }),
     }
 }
 
