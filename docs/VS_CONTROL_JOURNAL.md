@@ -1005,7 +1005,9 @@ to the control path keeps them passing:
   outcome; a retry made while the first attempt is pending waits until it
   is applied. The re-authentication deadline is stored in milliseconds and
   written in the install's commit (`reauth:pending`), so one install has one
-  deadline and it never fires early.
+  deadline and it never fires early. It is stamped for each commit attempt,
+  so the window starts when the install lands, however long the store held
+  the commit back.
 - **A changed trusted service is refreshed before the queue (J3b, gate
   answer `refresh-before`).** For an install that changes a trusted
   service's declaration, the handler refreshes only the attributes from the

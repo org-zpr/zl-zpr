@@ -557,13 +557,18 @@ impl Journal {
         about: About,
         ops: Vec<DbOp>,
     ) -> Result<Committed, StoreError> {
-        self.commit_with_reply(op, outcome, None, about, ops).await
+        self.commit_with_reply(op, outcome, None, about, ops, None)
+            .await
     }
 
     /// [Self::commit], with the operation's `reply` in its outcome record.
+    /// `stamp`, if given, builds one more op for each attempt, so a value it
+    /// takes from the clock is that of the attempt that lands (a policy
+    /// install's re-authentication deadline); a lost reply keeps the value
+    /// that landed.
     ///
     /// ## Errors
-    /// See [Self::commit].
+    /// See [Self::commit]; or `stamp` fails.
     pub(crate) async fn commit_with_reply(
         &self,
         op: &Operation,
@@ -571,6 +576,7 @@ impl Journal {
         reply: Option<Reply>,
         about: About,
         mut ops: Vec<DbOp>,
+        stamp: Option<&(dyn Fn() -> Result<DbOp, StoreError> + Sync)>,
     ) -> Result<Committed, StoreError> {
         let committed = Committed {
             position: self.position() + 1,
@@ -585,6 +591,9 @@ impl Journal {
             // attempt that lands.
             let summary = summary_of(op, &committed, &about);
             ops.truncate(planned);
+            if let Some(stamp) = stamp {
+                ops.push(stamp()?);
+            }
             // Our own types always serialize.
             ops.extend(
                 crate::db::journal_commit_ops(&op.id, &committed, &summary)

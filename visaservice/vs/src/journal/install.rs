@@ -353,6 +353,13 @@ pub(super) async fn run(
             .as_ref()
             .map(|applied| Invalidated::All(applied.revoked)),
     };
+    // The re-authentication deadline, stamped for each commit attempt: only
+    // an install that applies records one.
+    let stamp = plan
+        .applied
+        .as_ref()
+        .and(vinst)
+        .map(|vinst| move || reauth_obligation_op(asm, vinst));
     let ops = plan
         .applied
         .as_mut()
@@ -364,7 +371,14 @@ pub(super) async fn run(
         .unwrap_or_default();
     let committed = match asm
         .journal
-        .commit_with_reply(op, plan.outcome.clone(), Some(reply), about, ops)
+        .commit_with_reply(
+            op,
+            plan.outcome.clone(),
+            Some(reply),
+            about,
+            ops,
+            stamp.as_ref().map(|stamp| stamp as _),
+        )
         .await
     {
         Ok(committed) => committed,
@@ -613,10 +627,6 @@ fn plan(
         Ok(ops) => ops,
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
-    match reauth_obligation_op(asm, prepared.vinst()) {
-        Ok(op) => ops.push(op),
-        Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
-    }
     ops.append(&mut links.ops);
     Plan {
         outcome: Outcome::Applied,
@@ -715,7 +725,9 @@ fn judge_visas(
 
 /// The store op recording the re-authentication obligation of the install
 /// of `vinst` (zipline#123): every connected actor re-authenticates under it
-/// by the configured deadline, or is revoked (`auth_sweep`).
+/// by the configured deadline, or is revoked (`auth_sweep`). Built for each
+/// commit attempt ([super::Journal::commit_with_reply]), so the window starts
+/// when the install lands, however long the store held the commit back.
 ///
 /// ## Errors
 /// The deadline cannot be stored.
@@ -1186,6 +1198,48 @@ pub(crate) mod tests {
             published,
             before + 1,
             "the policy was published before it answered"
+        );
+    }
+
+    /// The re-authentication window starts when the install lands: a commit
+    /// the store holds back is retried with a deadline stamped for each
+    /// attempt, so the nodes still get the whole window.
+    #[tokio::test]
+    async fn test_a_retried_commit_still_gives_the_full_reauth_window() {
+        let (asm, db, _node, _visa) = fixture("fd5a:5052:3b::9").await;
+        let window = Duration::from_secs(
+            asm.config
+                .core
+                .reauth_deadline
+                .unwrap_or(crate::config::DEFAULT_REAUTH_DEADLINE_SECS),
+        );
+        db.set_key_fault("reauth:", FaultMode::Reject); // fails the commit
+        let installing = tokio::spawn({
+            let asm = asm.clone();
+            async move { install_policy(&asm, rejecting_policy()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!installing.is_finished(), "the install waits for the store");
+        let recovered = SystemTime::now();
+        db.set_key_fault("reauth:", FaultMode::None);
+        let committed = tokio::time::timeout(Duration::from_secs(10), installing)
+            .await
+            .expect("the install commits once the store recovers")
+            .unwrap();
+        assert_eq!(committed.outcome, Outcome::Applied);
+
+        let obligations = ReauthRepo::new(asm.state_db.clone())
+            .list_obligations()
+            .await
+            .unwrap();
+        let deadline = obligations
+            .iter()
+            .map(|ob| ob.deadline)
+            .max()
+            .expect("the install records its deadline");
+        assert!(
+            deadline >= recovered + window,
+            "the window starts when the commit lands, not when it was planned"
         );
     }
 

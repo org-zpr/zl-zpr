@@ -184,9 +184,6 @@ For the J4 and J5 plans to take in before they start:
   On a local store that is part of the measured 100 ms; against a store
   with a long round trip, 100 nodes could approach the relay's 5 s
   bootstrap timeout. Batch the reads if a deployment's store is remote.
-- **The re-authentication deadline is computed when the install is
-  planned.** A commit the store holds back for longer than the window
-  lands with the deadline already passed.
 - **The revocation ledger is down to one writer:** administrative
   trusted-service changes (`admin_service`: a cache flush and a change
   notice). J5 moves them onto the applier and deletes the ledger, its

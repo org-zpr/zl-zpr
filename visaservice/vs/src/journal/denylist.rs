@@ -223,7 +223,14 @@ pub(super) async fn run(
     );
     let committed = match asm
         .journal
-        .commit_with_reply(op, plan.outcome.clone(), plan.reply.clone(), about, ops)
+        .commit_with_reply(
+            op,
+            plan.outcome.clone(),
+            plan.reply.clone(),
+            about,
+            ops,
+            None,
+        )
         .await
     {
         Ok(committed) => committed,
