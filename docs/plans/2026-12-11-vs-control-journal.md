@@ -163,6 +163,11 @@ For the J4 and J5 plans to take in before they start:
   spawned tasks, and stops the VSS workers of nodes its links cut off. A
   node that misses a push gets nothing more until its next session start
   or the next install; J4's deliverer should own these as desired state.
+  Each per-node push task skips its sends if a newer install has replaced
+  its policy, but the check and the send are not atomic, so two installs
+  close together can still reach a node out of order. That window, and
+  ordering a node's sends by generation in its VSS worker, are carried over
+  from the shipped design: J4's deliverer owns them.
 - **Nodes are refreshed only at install, and only on changed services.**
   A connected node whose refresh at install fails is judged on its held
   attributes (gate answer). J5's housekeeper refreshes nodes; it should then

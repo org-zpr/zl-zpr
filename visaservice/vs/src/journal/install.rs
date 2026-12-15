@@ -902,8 +902,17 @@ fn push_policy_to_nodes(asm: &Arc<Assembly>, psnap: PolicySnapshot, nodes: Vec<I
             };
             let mut actors = vec![node];
             actors.extend(asm.actor_mgr.adapters_docked_at(&node));
-            let (psnap, services) = (psnap.clone(), services.clone());
+            let (asm, psnap, services) = (asm.clone(), psnap.clone(), services.clone());
             tokio::spawn(async move {
+                // A newer install replaced this policy: its own push carries
+                // the newer one, which this one, sent after it, would roll
+                // back. The check and the send are not atomic; ordering the
+                // sends per node is the deliverer's (zl-zipline#359).
+                let current = asm.policy_mgr.get_current_snapshot().vinst();
+                if current != psnap.vinst() {
+                    debug!(target: JOURNAL, "policy vinst={} replaced by vinst={current}, not pushing it to node {node}", psnap.vinst());
+                    return;
+                }
                 if let Err(e) = vss.set_topology(psnap).await {
                     error!(target: JOURNAL, "failed to set topology for node {node}: {e}");
                 }
@@ -1368,6 +1377,32 @@ pub(crate) mod tests {
                 panic!("the published store keeps a withdrawn attribute, park={park}")
             });
         }
+    }
+
+    /// A node push sends only the policy still published: a push whose
+    /// policy a newer install replaced before the push got to the node sends
+    /// nothing, so it cannot land after the newer install's push and roll the
+    /// node back. A push of the current policy is sent.
+    #[tokio::test]
+    async fn test_a_push_of_a_replaced_policy_sends_nothing() {
+        let (asm, _db, node, _visa) = fixture("fd5a:5052:3b::9").await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        asm.vss_mgr.insert_test_handle(node, tx);
+        let replaced = asm.policy_mgr.get_current_snapshot();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(rejecting_policy())
+            .await
+            .unwrap();
+
+        push_policy_to_nodes(&asm, replaced, vec![node]);
+        let sent = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        assert!(sent.is_err(), "a replaced policy is not pushed");
+
+        push_policy_to_nodes(&asm, asm.policy_mgr.get_current_snapshot(), vec![node]);
+        let sent = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the current policy is pushed");
+        assert!(matches!(sent, Some(crate::vss::VssCmd::SetTopology(..))));
     }
 
     /// Two installs prepared against the same policy: the first lands, and
