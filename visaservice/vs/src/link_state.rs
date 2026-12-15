@@ -59,11 +59,12 @@ pub struct LinkStateTable {
     /// Unordered node pairs whose link the owner reported `failed` (R13a), each stored
     /// as (lower address, higher address); see [pair_key].
     failed_pairs: HashSet<(IpAddr, IpAddr)>,
-    /// (reporter, peer) for every peer the reporter's latest accepted snapshot lists as
-    /// `failed`, so a repeated `failed` does not count as a new failure
-    /// ([Self::record_failures]). Kept across [Self::remove_node]: the first report after
-    /// a reconnect may still list the failure the reconnect has just cleared.
-    listed_failed: HashSet<(IpAddr, IpAddr)>,
+    /// (reporter, peer, attempt) for every peer the reporter's latest accepted snapshot
+    /// lists as `failed`, with the attempt it names, so a repeated `failed` does not count
+    /// as a new failure ([Self::record_failures]). Kept across [Self::remove_node]: the
+    /// first report after a reconnect may still list the failure the reconnect has just
+    /// cleared.
+    listed_failed: HashSet<(IpAddr, IpAddr, u64)>,
     /// Node -> the token and VS-API session of its pending departure check
     /// (zl-zipline#284). A further loss in the same session is covered by the pending
     /// check and does not extend its grace; a link coming up drops the entry
@@ -110,28 +111,30 @@ impl LinkStateTable {
     }
 
     /// Apply the `failed` entries of `reporter`'s latest accepted snapshot (resolved to
-    /// peer addresses) and return the peers whose pair this newly marked (R13a).
+    /// `(peer address, attempt)`) and return the peers whose pair this newly marked
+    /// (R13a).
     ///
     /// Only a **new** failure marks a pair: one the reporter's previous snapshot did not
-    /// already list as failed. A snapshot sends every link again, so a repeated `failed`
-    /// is the failure already accounted for; if the pair has been cleared since (the
-    /// peer reconnected and the link is being proposed again), re-marking it would leave
-    /// the link out of the very topology that asks the owner to retry.
+    /// already list as failed for the same attempt. A snapshot sends every link again, so
+    /// a repeated `failed` is the failure already accounted for; if the pair has been
+    /// cleared since (the peer reconnected and the link is being proposed again),
+    /// re-marking it would leave the link out of the very topology that asks the owner to
+    /// retry.
     ///
-    /// This relies on the reporting contract (vs.capnp `LinkState`, ZODE_LINKS.md R6):
-    /// the owner lists a link as `failed` only once the link-up window has passed
-    /// without it coming up. While a retry is under way the entry is not `failed` (the
-    /// link is simply not listed), so a retry that fails again is a new failure.
-    pub fn record_failures(&mut self, reporter: IpAddr, failed_peers: &[IpAddr]) -> Vec<IpAddr> {
+    /// The attempt (the topology version that opened the link's window, ZODE_LINKS.md
+    /// R6) tells the failures apart: a retry runs under a newer version, so its failure
+    /// is new even when no snapshot without the `failed` came in between (a Zode replaces
+    /// an unacked snapshot with a newer one).
+    pub fn record_failures(&mut self, reporter: IpAddr, failed: &[(IpAddr, u64)]) -> Vec<IpAddr> {
         let mut newly_marked = Vec::new();
-        for peer in failed_peers {
-            if self.listed_failed.insert((reporter, *peer)) {
+        for (peer, attempt) in failed {
+            if self.listed_failed.insert((reporter, *peer, *attempt)) {
                 self.mark_failed(reporter, *peer);
                 newly_marked.push(*peer);
             }
         }
         self.listed_failed
-            .retain(|(r, p)| *r != reporter || failed_peers.contains(p));
+            .retain(|(r, p, a)| *r != reporter || failed.contains(&(*p, *a)));
         newly_marked
     }
 
@@ -553,21 +556,20 @@ mod tests {
         // topology yet). That is the failure already accounted for, not a new one.
         let mut t = LinkStateTable::new();
         assert_eq!(
-            t.record_failures(ip(A), &[ip(B)]),
+            t.record_failures(ip(A), &[(ip(B), 1)]),
             vec![ip(B)],
             "new failure"
         );
         assert!(t.is_failed(&ip(A), &ip(B)));
         t.clear_failed_for(&ip(B));
         assert!(
-            t.record_failures(ip(A), &[ip(B)]).is_empty(),
+            t.record_failures(ip(A), &[(ip(B), 1)]).is_empty(),
             "stale repeat"
         );
         assert!(!t.is_failed(&ip(A), &ip(B)));
-        // A's entry leaves `failed` (its retry is under way), then fails again: a new
-        // failure, marked.
-        assert!(t.record_failures(ip(A), &[]).is_empty());
-        assert_eq!(t.record_failures(ip(A), &[ip(B)]), vec![ip(B)]);
+        // A retries under a newer topology version, and that attempt fails too: a new
+        // failure, marked, with no snapshot without the `failed` in between.
+        assert_eq!(t.record_failures(ip(A), &[(ip(B), 2)]), vec![ip(B)]);
         assert!(t.is_failed(&ip(A), &ip(B)));
     }
 
@@ -576,10 +578,10 @@ mod tests {
         // A disconnects (its reports are forgotten) and reconnects, which clears its
         // pairs; its first report still lists the old failure. Not a new one.
         let mut t = LinkStateTable::new();
-        t.record_failures(ip(A), &[ip(B)]);
+        t.record_failures(ip(A), &[(ip(B), 1)]);
         t.remove_node(&ip(A));
         assert_eq!(t.clear_failed_for(&ip(A)), vec![ip(B)]);
-        assert!(t.record_failures(ip(A), &[ip(B)]).is_empty());
+        assert!(t.record_failures(ip(A), &[(ip(B), 1)]).is_empty());
         assert!(!t.is_failed(&ip(A), &ip(B)));
     }
 

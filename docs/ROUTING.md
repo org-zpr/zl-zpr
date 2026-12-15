@@ -283,8 +283,8 @@ its links up, and what it reports when, is
 - **Failed pairs (rule 13a).** The visa service owns the retry policy for
   direct links. A `failed` entry marks the unordered pair {reporter, the
   reporter's declared peer with that CN}, but only on a **new** failure: one
-  the reporter's previous snapshot did not already list as `failed`
-  (`LinkStateTable::record_failures`). A snapshot that repeats an old `failed`,
+  the reporter's previous snapshot did not already list as `failed` for the
+  same attempt (`LinkStateTable::record_failures`). A snapshot that repeats an old `failed`,
   sent for some other change, marks nothing, so a link proposed again is not
   dropped before it is tried. `topology_links`, which every `setTopology` goes
   through, leaves a marked pair out of **both** ends' topology, and dropping

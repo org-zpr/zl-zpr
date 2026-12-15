@@ -399,9 +399,11 @@ layer from scratch:
 - Every change to the set of listed entries sends a new snapshot. That includes
   `failed` → not listed → `failed`.
 - The visa service marks a pair as failed (rule 13a) only on a **new** failure,
-  meaning an entry that has moved into `failed` since that reporter last listed it.
-  A snapshot that repeats an old `failed`, because it was sent for some other change
-  before the new topology arrived, does not mark the pair again. That prevents a
+  meaning a `failed` entry whose attempt that reporter's previous snapshot did not
+  already list as `failed`. A snapshot that repeats an old `failed`, because it was
+  sent for some other change before the new topology arrived, does not mark the pair
+  again. A retry's failure names a newer attempt, so it is new even when the
+  snapshot between the two failures was replaced before it was sent. That prevents a
   re-proposed link from being dropped before it is ever tried. *(Agreed between core
   and the visa service while implementing #250, from a Copilot review finding on visaservice#66.)*
 

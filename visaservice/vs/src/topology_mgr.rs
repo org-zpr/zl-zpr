@@ -348,13 +348,20 @@ impl TopologyMgr {
         }
         // R13a: remember each pair whose link the owner newly reports `failed`
         // (LinkStateTable::record_failures).
-        let failed_cns: Vec<String> = entries
+        let failed: Vec<(IpAddr, u64)> = entries
             .iter()
             .filter(|e| e.state == LinkState::Failed)
-            .map(|e| e.peer_cn.clone())
+            .filter_map(|e| {
+                let peers = Self::declared_peers_named(
+                    reporter,
+                    std::slice::from_ref(&e.peer_cn),
+                    declared_peers,
+                    cn_of,
+                );
+                peers.first().map(|peer| (*peer, e.attempt))
+            })
             .collect();
-        let failed_peers = Self::declared_peers_named(reporter, &failed_cns, declared_peers, cn_of);
-        for peer in table.record_failures(*reporter, &failed_peers) {
+        for peer in table.record_failures(*reporter, &failed) {
             info!(target: TOPO, "link {reporter} <-> {peer} reported failed; left out of topology until either end reconnects");
         }
         // zl-zipline#268: the links this snapshot newly lists `down`, compared with the

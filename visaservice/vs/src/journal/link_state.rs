@@ -421,6 +421,53 @@ mod tests {
         .await;
     }
 
+    /// A failure is new by its attempt: after the pair's mark is cleared and
+    /// the link proposed again, a snapshot listing `failed` for the new
+    /// attempt marks the pair again, though no snapshot without the `failed`
+    /// came in between (a Zode replaces an unacked snapshot with a newer one).
+    #[tokio::test]
+    async fn test_a_second_failure_marks_the_pair_without_a_report_in_between() {
+        local(async {
+            let (h, _net, nodes) = settled(20).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            let first = h.asm.node_topologies.proposed(&a, &b).unwrap();
+            report(
+                &h.asm,
+                a,
+                next_report_seq(),
+                a_sees_b(LinkState::Failed, first),
+            )
+            .await;
+            assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
+
+            {
+                let topo = h.asm.topo_mgr.ops().await;
+                h.asm.topo_mgr.clear_failed_pairs_for(&topo, &a);
+            }
+            h.asm
+                .node_topologies
+                .refresh(&h.asm, h.asm.journal.position());
+            // Proposed to `a` once `b` acked the restored link.
+            let second = crate::test_harness::eventually("the pair is proposed again", || async {
+                h.asm
+                    .node_topologies
+                    .proposed(&a, &b)
+                    .filter(|proposed| *proposed > first)
+            })
+            .await;
+
+            report(
+                &h.asm,
+                a,
+                next_report_seq(),
+                a_sees_b(LinkState::Failed, second),
+            )
+            .await;
+            assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
+        })
+        .await;
+    }
+
     /// A report numbered at or below the last applied one from the session is
     /// superseded, so it does not undo the newer snapshot, and the node is
     /// answered `ok`, so it stops resending it.
