@@ -816,27 +816,35 @@ fn apply(
     push_policy_to_nodes(asm, psnap, reached);
 }
 
-/// Flush again, now that they are published, the rebuilt stores of the
-/// trusted services `flushed` that were flushed while install `vinst` was
+/// Flush again, now that they are published, the rebuilt stores in
+/// `flushed`, whose trusted services were flushed while install `vinst` was
 /// prepared or queued ([crate::policy_mgr::PolicyMgr::publish_prepared]), and
 /// queue the reconcile, so a flush always reaches the store that is published
 /// after it returns. Detached: a reload may wait on a remote service, and the
 /// applier does not. A failed flush is retried, backing off, until it succeeds
-/// or the service is no longer configured: the flush it carries over has
+/// or the store is no longer published: the flush it carries over has
 /// already returned, so nothing else would reload the store before its data
-/// expires. Each service is flushed on its own task, so one that keeps
-/// failing holds up no other.
-fn reflush(asm: &Arc<Assembly>, vinst: u64, flushed: Vec<String>) {
-    for source in flushed {
+/// expires. A later install that replaced the store (with an OIDC provider
+/// under the same id, say) published data no flush carried over to. Each
+/// store is flushed on its own task, so one that keeps failing holds up no
+/// other.
+fn reflush(asm: &Arc<Assembly>, vinst: u64, flushed: Vec<Arc<dyn TrustedServiceInterface>>) {
+    for store in flushed {
         let asm = asm.clone();
         tokio::spawn(async move {
+            let source = store.get_source_id();
             info!(target: JOURNAL, "policy install vinst={vinst}: trusted service {source} was flushed meanwhile, flushing its new store");
             let mut backoff = REFLUSH_FIRST_BACKOFF;
             loop {
-                match crate::actor_attributes::flush_and_revalidate(&asm, &source).await {
+                match crate::actor_attributes::flush_and_revalidate(
+                    &asm,
+                    asm.ts_mgr.flush_store(&store),
+                )
+                .await
+                {
                     Ok(()) => return,
                     Err(ServiceError::TrustedServiceNotFound(_)) => {
-                        info!(target: JOURNAL, "policy install vinst={vinst}: trusted service {source} is no longer configured, not flushing it again");
+                        info!(target: JOURNAL, "policy install vinst={vinst}: the new store of trusted service {source} is no longer published, not flushing it again");
                         return;
                     }
                     Err(e) => {
@@ -1529,6 +1537,81 @@ pub(crate) mod tests {
         assert!(
             revoked(&restarted, node, visa).await,
             "the start's pass revokes the visa the withdrawn attribute allowed"
+        );
+    }
+
+    /// The retry of a failed flush of a rebuilt store flushes that store
+    /// only: once a later install has replaced it, the retry stops. Here the
+    /// later install declares an OIDC provider under the same id, whose flush
+    /// would strip every login made against it.
+    #[tokio::test]
+    async fn test_a_flush_retry_leaves_a_store_published_after_it_alone() {
+        use crate::test_helpers::make_test_oidc_config;
+        let dir = tempfile::tempdir().unwrap();
+        let attrs = dir.path().join("attrfile.json");
+        std::fs::write(
+            &attrs,
+            r#"{"device.zpr.adapter.cn": {"src": {"color": ["red"]}}}"#,
+        )
+        .unwrap();
+        let (asm, event_rx) = crate::assembly::tests::new_assembly_on(
+            Arc::new(FakeDb::new()),
+            None,
+            Some(make_trusted_services_policy_allowing(
+                &[attrfile_spec(3600)],
+                &[],
+                None,
+            )),
+            dir.path().to_path_buf(),
+        )
+        .await;
+        std::mem::forget(event_rx);
+        let asm = Arc::new(asm);
+
+        // The rebuilt store's flush fails, so its retry backs off.
+        let op = prepared_op(
+            &asm,
+            make_trusted_services_policy_allowing(&[attrfile_spec(7200)], &[], None),
+            None,
+            OpId::mint(),
+        )
+        .await;
+        std::fs::write(&attrs, "not json").unwrap();
+        assert!(asm.ts_mgr.flush_one("attrfile").await.is_err());
+        let committed = asm.journal.submit(&asm, op).await.unwrap();
+        assert_eq!(committed.outcome, Outcome::Applied);
+
+        // A later install declares an OIDC provider under the same id.
+        let oidc = TrustedServiceSpec {
+            id: "attrfile",
+            api: "oidc",
+            expiration_seconds: Some(300),
+            mappings: &["sub -> user.oidc-subject"],
+            identity: &["sub"],
+            oidc: Some(make_test_oidc_config()),
+            attr_query: None,
+        };
+        install_policy(
+            &asm,
+            make_trusted_services_policy_allowing(&[oidc], &[], None),
+        )
+        .await;
+        let revision = || {
+            asm.ts_mgr
+                .credential_sources()
+                .into_iter()
+                .find(|(id, _)| id == "attrfile")
+                .map(|(_, revision)| revision)
+                .expect("the OIDC provider is published")
+        };
+        let published = revision();
+
+        // Past the retry's first backoff.
+        tokio::time::sleep(REFLUSH_FIRST_BACKOFF * 3).await;
+        assert_eq!(
+            revision(),
+            published,
+            "the old retry must not flush the OIDC provider"
         );
     }
 

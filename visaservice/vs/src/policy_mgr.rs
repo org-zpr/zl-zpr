@@ -305,10 +305,10 @@ pub struct PreparedPolicy {
     base_vinst: u64,
     /// The hash of the policy's container, which tells two installs apart.
     phash: String,
-    /// For each trusted service the candidate rebuilds, how many flushes of
-    /// it had started before the install began preparing
+    /// Each queryable store the candidate rebuilds, with how many flushes of
+    /// its trusted service had started before the install began preparing
     /// ([Self::note_flushes]).
-    flushes: Vec<(String, u64)>,
+    flushes: Vec<(Arc<dyn TrustedServiceInterface>, u64)>,
 }
 
 impl PreparedPolicy {
@@ -322,11 +322,11 @@ impl PreparedPolicy {
     pub fn note_flushes(&mut self, before: &HashMap<String, u64>) {
         self.flushes = self
             .changed_stores()
-            .iter()
+            .into_iter()
             .filter(|store| store.lookup().is_some())
             .map(|store| {
-                let id = store.get_source_id();
-                (id.to_string(), before.get(id).copied().unwrap_or(0))
+                let count = before.get(store.get_source_id()).copied().unwrap_or(0);
+                (store, count)
             })
             .collect();
     }
@@ -704,15 +704,18 @@ impl PolicyMgr {
     /// install's apply) has checked that the policy it was built on is still
     /// the current one, so the carried-over refreshers move from that state.
     ///
-    /// Returns the trusted services the candidate rebuilt that were flushed
-    /// since the install began preparing ([PreparedPolicy::note_flushes]). Such
+    /// Returns the stores the candidate rebuilt whose trusted services were
+    /// flushed since the install began preparing ([PreparedPolicy::note_flushes]). Such
     /// a flush reached the store published then, not the rebuilt one, which
     /// may hold data from before it: the caller flushes these again, now that
     /// the rebuilt stores are published. The counts are read after the stores
     /// are published, and a flush counts itself before it picks its store
     /// ([TrustedServicesMgr::flush_one]), so a flush is either counted here or
     /// reaches the published store itself.
-    pub(crate) fn publish_prepared(&self, prepared: PreparedPolicy) -> Vec<String> {
+    pub(crate) fn publish_prepared(
+        &self,
+        prepared: PreparedPolicy,
+    ) -> Vec<Arc<dyn TrustedServiceInterface>> {
         let previous = self.state.load_full();
         let noted = prepared.flushes;
         self.publish(
@@ -723,8 +726,8 @@ impl PolicyMgr {
         let now = self.ts_mgr.flush_counts();
         noted
             .into_iter()
-            .filter(|(id, count)| now.get(id).copied().unwrap_or(0) != *count)
-            .map(|(id, _)| id)
+            .filter(|(store, count)| now.get(store.get_source_id()).copied().unwrap_or(0) != *count)
+            .map(|(store, _)| store)
             .collect()
     }
 
@@ -1346,7 +1349,12 @@ mod tests {
         ts_mgr.flush_one("google").await.unwrap();
         ts_mgr.flush_one("attrfile").await.unwrap();
 
-        assert_eq!(mgr.publish_prepared(prepared), vec!["attrfile".to_string()]);
+        let flushed: Vec<String> = mgr
+            .publish_prepared(prepared)
+            .iter()
+            .map(|store| store.get_source_id().to_string())
+            .collect();
+        assert_eq!(flushed, vec!["attrfile".to_string()]);
     }
 
     /// Per-service store reuse (PR #5 review): changing ONE trusted-service

@@ -355,6 +355,33 @@ impl TrustedServicesMgr {
 
     /// Flush one named trusted service.
     pub async fn flush_one(&self, source_ident: &str) -> Result<(), ServiceError> {
+        self.flush_published(source_ident, |_| true).await
+    }
+
+    /// Flush `store` if it is still the published store of its trusted
+    /// service: a later install may have replaced it, and its replacement
+    /// is not this flush's to make.
+    ///
+    /// ## Errors
+    /// [ServiceError::TrustedServiceNotFound] if `store` is no longer
+    /// published; else the flush's own error.
+    pub async fn flush_store(
+        &self,
+        store: &Arc<dyn TrustedServiceInterface>,
+    ) -> Result<(), ServiceError> {
+        self.flush_published(store.get_source_id(), |published| {
+            Arc::ptr_eq(published, store)
+        })
+        .await
+    }
+
+    /// Flush the published store of the trusted service `source_ident`, if
+    /// `wanted` accepts it, else return [ServiceError::TrustedServiceNotFound].
+    async fn flush_published(
+        &self,
+        source_ident: &str,
+        wanted: impl Fn(&Arc<dyn TrustedServiceInterface>) -> bool,
+    ) -> Result<(), ServiceError> {
         // Counted before the flush picks its store, so an install that
         // publishes a rebuilt store meanwhile either sees the count move and
         // flushes the rebuilt store itself, or published it before this
@@ -364,6 +391,7 @@ impl TrustedServicesMgr {
         if let Some(service) = snapshot
             .iter()
             .find(|service| service.get_source_id() == source_ident)
+            .filter(|service| wanted(service))
         {
             let service = service.clone();
             return service.flush().await;

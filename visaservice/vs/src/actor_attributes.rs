@@ -690,22 +690,26 @@ async fn refresh_one_for_install(
 /// is refreshed before it reports the refresh failed.
 const RECONCILE_REFRESH_ATTEMPTS: u32 = 3;
 
-/// Flush the trusted service `source` (reload its data) and queue the
-/// reconcile that re-checks the live visas against the reloaded data. The
-/// revocation obligation is recorded durably before the flush and held across
-/// it (zl-zipline#289), so a restart mid-way still re-checks the visas. The
-/// reconcile is queued whatever the outcome: a failed reload may have changed
-/// part of the data.
+/// Run `flush`, a trusted-service flush (a reload of its data) not yet
+/// started, and queue the reconcile that re-checks the live visas against
+/// the reloaded data. The revocation obligation is recorded durably before
+/// the flush and held across it (zl-zipline#289), so a restart mid-way still
+/// re-checks the visas. The reconcile is queued whatever the outcome: a
+/// failed reload may have changed part of the data.
 ///
 /// ## Errors
 /// The obligation cannot be recorded (nothing is flushed then), or the flush
-/// fails ([crate::trusted_services::TrustedServicesMgr::flush_one]).
-pub(crate) async fn flush_and_revalidate(asm: &Assembly, source: &str) -> Result<(), ServiceError> {
+/// fails ([crate::trusted_services::TrustedServicesMgr::flush_one],
+/// [crate::trusted_services::TrustedServicesMgr::flush_store]).
+pub(crate) async fn flush_and_revalidate(
+    asm: &Assembly,
+    flush: impl std::future::Future<Output = Result<(), ServiceError>>,
+) -> Result<(), ServiceError> {
     let obligation = asm
         .revocations
         .begin(Obligation::attributes(Vec::new()))
         .await?;
-    let flushed = asm.ts_mgr.flush_one(source).await;
+    let flushed = flush.await;
     drop(obligation);
     asm.event_mgr.kick_reconcile();
     flushed

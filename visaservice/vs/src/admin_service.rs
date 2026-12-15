@@ -1200,7 +1200,8 @@ async fn flush_service_cache(
     // The reloaded data can make live visas unacceptable; a failed record of
     // the revocation obligation fails the request: nothing would re-check the
     // visas.
-    let flushed = crate::actor_attributes::flush_and_revalidate(&asm, &svc_id).await;
+    let flushed =
+        crate::actor_attributes::flush_and_revalidate(&asm, asm.ts_mgr.flush_one(&svc_id)).await;
     match flushed {
         Ok(()) => {
             info!(target: ADMIN, "flushed trusted service {}, revalidation queued", svc_id);
