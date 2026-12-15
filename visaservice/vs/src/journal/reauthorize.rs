@@ -21,7 +21,7 @@ use libeval::actor::Actor;
 use tracing::{debug, info, warn};
 
 use super::mark::Scope;
-use super::{About, Committed, OpKind, Operation, Outcome, Requester};
+use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
     IdentIssuer, actor_session, attributes_dropped, logout_without_reauthorization,
@@ -229,7 +229,10 @@ pub(super) async fn run(
         actors: vec![addr],
         epoch: None,
         cause: None,
-        invalidated: plan.visas.as_ref().map(|visas| (vec![addr], visas.count())),
+        invalidated: plan
+            .visas
+            .as_ref()
+            .map(|visas| Invalidated::Actors(vec![addr], visas.count())),
     };
     let ops = std::mem::take(&mut plan.ops);
     let committed = match asm
@@ -432,7 +435,7 @@ fn no_longer_allowed(
 /// written without re-enrichment (`enriched` false) is revoked unjudged:
 /// unknown means no. The rest are decided by `verdict`, called only then;
 /// `None` (it cannot be judged) revokes.
-fn revokes(
+pub(super) fn revokes(
     bootstrap: bool,
     core: bool,
     enriched: bool,

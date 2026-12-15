@@ -1,8 +1,8 @@
 //! Redis/ValKey operations for pending visa-revocation obligations
 //! (zl-zipline#289).
 //!
-//! A state write that can make live visas unacceptable (a policy install, an
-//! actor losing attributes, a trusted-service change) first records an
+//! A state write that can make live visas unacceptable (an actor losing
+//! attributes, a trusted-service change) first records an
 //! obligation here; the reconciler (`event_mgr::reconcile_obligations`)
 //! deletes it only once a visa sweep under the new state has completed. The
 //! obligations live in the same state DB as the rest of VS state, so a VS
@@ -32,55 +32,30 @@ const KEY_REVOKE_PENDING: &str = "revoke:pending";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ObligationKind {
-    /// A policy install: the policy pass (node revalidation, links,
-    /// re-authentication obligation) runs before the visa sweep.
-    Policy,
-    /// Actor attributes changed: the visa sweep alone.
+    /// Actor attributes changed: the visa sweep.
     Attributes,
 }
 
 /// A pending revocation obligation: sweep the live visas because of `kind`,
 /// and revoke every visa of each actor in `actors` that no longer exists.
-/// Build one with [Obligation::policy] or [Obligation::attributes].
+/// Build one with [Obligation::attributes].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Obligation {
     pub kind: ObligationKind,
     /// ZPR addresses of the actors whose attributes the write changed, or that a
     /// disconnect removed. Empty when the write is not about particular actors (a
-    /// policy install, a trusted-service change).
+    /// trusted-service change).
     pub actors: Vec<IpAddr>,
-    /// The vinst a policy install assigned: `Some` exactly when `kind` is
-    /// [ObligationKind::Policy]. The reconciler completes a policy obligation only
-    /// once that vinst is published, or drops it if the install's write never
-    /// landed (zl-zipline#290).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vinst: Option<u64>,
 }
 
 impl Obligation {
-    /// The obligation of a policy install that assigned `vinst`.
-    pub fn policy(vinst: u64) -> Self {
-        Obligation {
-            kind: ObligationKind::Policy,
-            actors: Vec::new(),
-            vinst: Some(vinst),
-        }
-    }
-
     /// The obligation of a write that changed the attributes of `actors`, or
     /// removed them (empty: of no particular actor).
     pub fn attributes(actors: Vec<IpAddr>) -> Self {
         Obligation {
             kind: ObligationKind::Attributes,
             actors,
-            vinst: None,
         }
-    }
-
-    /// Whether a policy obligation carries its vinst and only a policy obligation
-    /// does. A stored record that is not is treated as unparseable.
-    fn is_well_formed(&self) -> bool {
-        self.vinst.is_some() == (self.kind == ObligationKind::Policy)
     }
 }
 
@@ -152,9 +127,7 @@ impl RevocationRepo {
         for (seq_str, json) in map {
             let (Ok(seq), Some(ob)) = (
                 seq_str.parse::<u64>(),
-                serde_json::from_str::<Obligation>(&json)
-                    .ok()
-                    .filter(Obligation::is_well_formed),
+                serde_json::from_str::<Obligation>(&json).ok(),
             ) else {
                 tracing::error!(
                     "dropping unparseable revocation obligation: seq={seq_str} value={json}"
@@ -213,14 +186,14 @@ mod tests {
         let repo = RevocationRepo::new(Arc::new(FakeDb::new()));
         assert!(repo.list().await.unwrap().is_empty());
 
-        let policy = Obligation::policy(7);
+        let first = Obligation::attributes(vec![]);
         let attrs = Obligation::attributes(vec![addr("fd5a:5052:3000::1")]);
-        let s1 = repo.add(&policy).await.unwrap();
+        let s1 = repo.add(&first).await.unwrap();
         let s2 = repo.add(&attrs).await.unwrap();
         assert!(s2 > s1);
         assert_eq!(
             repo.list().await.unwrap(),
-            vec![(s1, policy.clone()), (s2, attrs.clone())]
+            vec![(s1, first.clone()), (s2, attrs.clone())]
         );
 
         repo.remove(s1).await.unwrap();
@@ -229,13 +202,13 @@ mod tests {
         // Removing an absent entry is a no-op, and a removed number is never
         // handed out again.
         repo.remove(s1).await.unwrap();
-        let s3 = repo.add(&policy).await.unwrap();
+        let s3 = repo.add(&first).await.unwrap();
         assert!(s3 > s2);
     }
 
     /// An unparseable record is dropped from the store, not returned: so is a
-    /// policy record without its vinst and an attribute record with one
-    /// (zl-zipline#290).
+    /// record of a kind there no longer is (a policy install's, which writes
+    /// everything in its own commit now).
     #[tokio::test]
     async fn test_unparseable_obligation_is_dropped() {
         let db = Arc::new(FakeDb::new());
@@ -251,13 +224,6 @@ mod tests {
         db.hset(KEY_REVOKE_PENDING, "8", r#"{"kind":"policy","actors":[]}"#)
             .await
             .unwrap();
-        db.hset(
-            KEY_REVOKE_PENDING,
-            "9",
-            r#"{"kind":"attributes","actors":[],"vinst":3}"#,
-        )
-        .await
-        .unwrap();
         assert!(repo.list().await.unwrap().is_empty());
         assert!(
             db.hgetall(KEY_REVOKE_PENDING.to_string())

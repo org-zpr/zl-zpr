@@ -22,7 +22,7 @@ use libeval::attribute::{Attribute, key};
 use tracing::{debug, info, warn};
 
 use super::mark::Scope;
-use super::{About, Committed, OpKind, Operation, Outcome, Requester};
+use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
     AddrAssignment, AddrClaim, Approved, assign_address, attributes_dropped,
@@ -616,7 +616,7 @@ fn about(plan: &Plan, position: u64, addr: IpAddr) -> About {
             .visas
             .as_ref()
             .filter(|visas| visas.count() > 0)
-            .map(|visas| (plan.removed.clone(), visas.count())),
+            .map(|visas| Invalidated::Actors(plan.removed.clone(), visas.count())),
     }
 }
 

@@ -600,7 +600,7 @@ async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: 
 ///
 /// All three checks are the disconnect's own: it names the session and the check's token,
 /// and the applier judges them under the topology guard it holds for the removal, so they
-/// are atomic against a rejoin, a link coming up, `notify_disconnect` and a policy pass.
+/// are atomic against a rejoin, a link coming up, `notify_disconnect` and a policy install.
 /// The applier takes the check when it removes the node.
 async fn remove_if_departed(
     asm: Arc<Assembly>,
@@ -1866,7 +1866,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // pipelines on one handle in the order they arrived: the lock is FIFO and the
         // RPC system starts handlers in arrival order, so a later snapshot can never
         // apply before an earlier one. Under it, the liveness check, validation and
-        // application cannot interleave with a disconnect, reconnect or policy pass.
+        // application cannot interleave with a disconnect, reconnect or policy install.
         let ops = self.asm.topo_mgr.ops().await;
         if !self.node_is_live().await {
             warn!(target: API, "report_link_states from disconnected node {:?}: refused", self.node.get_cn());
@@ -4613,7 +4613,7 @@ mod tests {
 
         /// The report handler runs under the topology operation lock (TopoOps): while
         /// another operation holds it, the report applies nothing; once released, it
-        /// applies. Guards the round-12 class -- a report interleaving a policy pass,
+        /// applies. Guards the round-12 class -- a report interleaving a policy install,
         /// disconnect or reconnect between that operation's read and its write.
         #[tokio::test]
         async fn report_waits_for_the_topology_operation_lock() {
@@ -5959,7 +5959,6 @@ mod tests {
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|(_, ob)| ob.kind == crate::db::ObligationKind::Attributes)
                 .flat_map(|(_, ob)| ob.actors)
                 .collect()
         }

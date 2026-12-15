@@ -899,7 +899,7 @@ pub async fn build_transit_asm_with_db() -> (
 }
 
 /// Container bytes of the policy for [build_transit_asm]: a node join policy per node
-/// with its CN (so a policy pass keeps all three connected and judges their links with
+/// with its CN (so a policy install keeps all three connected and judges their links with
 /// those CNs), the three links `l`, `ac` and `cb`, and `transitNodes` = `transit`.
 pub fn transit_policy(transit: &[IpAddr]) -> Vec<u8> {
     let (a, b, c) = transit_asm_nodes();

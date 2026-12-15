@@ -48,6 +48,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod connect;
 pub(crate) mod denylist;
 pub(crate) mod disconnect;
+pub(crate) mod install;
 pub(crate) mod join;
 pub mod mark;
 pub(crate) mod open;
@@ -77,6 +78,7 @@ pub use denylist::{Denylist, change_denylist};
 #[cfg(test)]
 pub use disconnect::disconnect;
 pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
+pub use install::{Install, install};
 pub use join::{Join, join};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
@@ -132,6 +134,16 @@ impl OpId {
     }
 }
 
+impl OpId {
+    /// The address an operation that names no actor is gated at in a race
+    /// test (`visareq_worker::race_gate`): its identity's bytes as an IPv6
+    /// address, which no test actor has.
+    #[cfg(test)]
+    pub fn gate_addr(&self) -> IpAddr {
+        IpAddr::V6(std::net::Ipv6Addr::from(*self.0.as_bytes()))
+    }
+}
+
 impl std::fmt::Display for OpId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -181,6 +193,8 @@ pub enum OpKind {
     Reauthorize(Reauthorize),
     /// An administrator's change to the bootstrap-key denylist ([denylist]).
     Denylist(Denylist),
+    /// An administrator's policy install ([install]).
+    Install(Install),
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -248,6 +262,10 @@ pub enum Reply {
     /// A denylist change that was refused: the change it asked for, so a
     /// name reused for another request is told apart from a retry.
     DenylistRefused { change: Denylist },
+    /// A policy install, applied or not: the hash of the policy container it
+    /// was asked to install, so a name reused for another policy is told
+    /// apart from a retry, and the vinst it gave the policy if it applied.
+    PolicyInstall { phash: String, vinst: Option<u64> },
 }
 
 /// The fields of an operation's summary that its kind decides
@@ -257,8 +275,16 @@ pub(crate) struct About {
     pub actors: Vec<IpAddr>,
     pub epoch: Option<u64>,
     pub cause: Option<String>,
-    /// The actors whose visas it revoked, and how many it revoked.
-    pub invalidated: Option<(Vec<IpAddr>, u64)>,
+    /// The visas it revoked, if it could revoke any.
+    pub invalidated: Option<Invalidated>,
+}
+
+/// What an operation's summary says it revoked ([About::invalidated]).
+pub(crate) enum Invalidated {
+    /// The visas of these actors, and how many.
+    Actors(Vec<IpAddr>, u64),
+    /// Any visa (a policy install), and how many.
+    All(u64),
 }
 
 /// Where the callers of a pending operation wait for its outcome: shared, so
@@ -692,6 +718,17 @@ impl Journal {
         Ok(())
     }
 
+    /// The outcome record of operation `id`, if any, for a caller that must
+    /// not redo the work it does before the queue for an operation that has
+    /// committed (a policy install's preparation). Waits while the store does
+    /// not answer.
+    ///
+    /// ## Errors
+    /// A store error waiting cannot clear ([recoverable]).
+    pub(crate) async fn outcome_of(&self, id: &OpId) -> Result<Option<Committed>, StoreError> {
+        self.read_outcome(id).await
+    }
+
     /// The outcome record of operation `id`, if any. Waits while the store
     /// does not answer ([until_answered]).
     async fn read_outcome(&self, id: &OpId) -> Result<Option<Committed>, StoreError> {
@@ -738,10 +775,17 @@ fn summary_of(op: &Operation, committed: &Committed, about: &About) -> JournalEn
         invalidated: about
             .invalidated
             .as_ref()
-            .map(|(actors, visas)| JournalInvalidated {
-                scope: "actors".to_string(),
-                actors: addrs(actors),
-                visas: *visas,
+            .map(|invalidated| match invalidated {
+                Invalidated::Actors(actors, visas) => JournalInvalidated {
+                    scope: "actors".to_string(),
+                    actors: addrs(actors),
+                    visas: *visas,
+                },
+                Invalidated::All(visas) => JournalInvalidated {
+                    scope: "all".to_string(),
+                    actors: Vec::new(),
+                    visas: *visas,
+                },
             }),
     }
 }
@@ -896,6 +940,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Connect(request) => connect::run(asm, op, request).await,
         OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
         OpKind::Denylist(change) => denylist::run(asm, op, change).await,
+        OpKind::Install(request) => install::run(asm, op, request).await,
     }
 }
 
@@ -1241,33 +1286,6 @@ mod tests {
             page.operations[0].reason.as_deref(),
             Some("its session has ended")
         );
-    }
-
-    /// A disconnect a policy pass decided under one policy is superseded once
-    /// another is installed: the node may be valid under it (local Codex
-    /// review, P1).
-    #[tokio::test]
-    async fn test_a_policy_disconnect_from_an_older_policy_is_superseded() {
-        use crate::assembly::tests::make_policy;
-        let (asm, _db, node, id) = node_with_visa("fd5a:5052::3568").await;
-        let judged_under = asm.policy_mgr.get_current_snapshot().vinst();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(make_policy(
-                "2024-01-02T00:00:00Z",
-                2,
-                Some("meta"),
-            ))
-            .await
-            .unwrap();
-        let request = Disconnect {
-            policy: Some(judged_under),
-            ..Disconnect::of(node, None, DisconnectReason::Admin)
-        };
-        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
-            .await
-            .unwrap();
-        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
-        assert!(held(&asm, node, id).await.actor, "the node is kept");
     }
 
     /// A departure check's disconnect applies only while its check is pending:
@@ -1838,32 +1856,6 @@ mod tests {
         assert_eq!(asm.actor_mgr.get_docking_node_for_adapter(&adapter), None);
     }
 
-    /// A policy pass's disconnect of a node the policy approves again by the
-    /// time the applier reaches it (an attribute refresh between the pass's
-    /// guard and the applier's) is superseded (PR review).
-    #[tokio::test]
-    async fn test_a_policy_disconnect_of_a_node_approved_again_is_superseded() {
-        let (asm, _db, node, id) = node_with_visa("fd5a:5052::357b").await;
-        // The pass judged the node invalid under this policy; it admits any
-        // node, as the node's refreshed attributes would.
-        asm.policy_mgr
-            .update_policy_from_container_bytes(crate::event_mgr::tests::make_node_join_policy(
-                None,
-            ))
-            .await
-            .unwrap();
-        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
-        let request = Disconnect {
-            policy: Some(vinst),
-            ..Disconnect::of(node, None, DisconnectReason::Admin)
-        };
-        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
-            .await
-            .unwrap();
-        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
-        assert!(held(&asm, node, id).await.actor, "the node is kept");
-    }
-
     /// A ValKey server on a free local port, for the throughput measurement,
     /// stopped when dropped.
     struct ValKey {
@@ -2352,7 +2344,6 @@ mod tests {
                         session: (i % 10 == 9).then(|| "1-ended".to_string()),
                         reason: DisconnectReason::Admin,
                         departure: None,
-                        policy: None,
                         asked_by: None,
                     };
                     disconnect_session(&asm, request, Requester::Service("measurement")).await

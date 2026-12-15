@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::disconnect::{Teardown, apply_teardown, docked_adapters, plan_teardown};
 use super::mark::Scope;
-use super::{About, Committed, OpId, OpKind, Operation, Outcome, Reply, Requester};
+use super::{About, Committed, Invalidated, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::assembly::Assembly;
 use crate::db::{BootstrapDenylist, DbOp};
 use crate::error::{ServiceError, StoreError};
@@ -171,7 +171,14 @@ pub(super) async fn run(
                 .iter()
                 .map(|(addr, docked)| (*addr, docked.as_deref()))
                 .collect();
-            match plan_teardown(asm, &topo, &targets, &actor_writes, &visa_writes) {
+            match plan_teardown(
+                asm,
+                &topo,
+                &targets,
+                &actor_writes,
+                &visa_writes,
+                Default::default(),
+            ) {
                 Ok(teardown) => plan_add(cn, reads.id, reads.listed, teardown),
                 Err(reason) => Plan::none(Outcome::Rejected(reason)),
             }
@@ -367,7 +374,7 @@ fn about(change: &Denylist, plan: &Plan) -> About {
             .teardown
             .as_ref()
             .filter(|teardown| !teardown.targets.is_empty())
-            .map(|teardown| (teardown.revoked_for.clone(), teardown.revoked())),
+            .map(|teardown| Invalidated::Actors(teardown.revoked_for.clone(), teardown.revoked())),
     }
 }
 

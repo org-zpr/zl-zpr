@@ -312,8 +312,6 @@ pub mod tests {
             journal,
             denylist,
         };
-        asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
-        asm.policy_mgr.bind_revocations(asm.revocations.clone());
         (asm, event_rx)
     }
 }

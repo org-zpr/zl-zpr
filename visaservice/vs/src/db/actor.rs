@@ -757,6 +757,40 @@ impl HeldActorWrites {
         ActorChange(planned.expect("a removal plan never fails"))
     }
 
+    /// Plan the removal of every actor in `removed`, then each of `updates`
+    /// written over the record stored at its address, under the policy
+    /// service names `policy_service_names`, then, with `reclaim`, the
+    /// hostname claim pass over every actor left under those names (see
+    /// [ActorRepo::reconcile_hostname_claims]): what a policy install writes
+    /// (`journal::install`). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// As for [Self::plan_update], for any of `updates`.
+    pub fn plan_install(
+        &self,
+        removed: &[IpAddr],
+        updates: &[Actor],
+        policy_service_names: &HashSet<String>,
+        reclaim: bool,
+    ) -> Result<ActorChange, StoreError> {
+        plan_change(&self.inner, |planner| {
+            for addr in removed {
+                planner.remove_actor(addr);
+            }
+            for actor in updates {
+                planner.update_actor(actor, policy_service_names)?;
+            }
+            if reclaim {
+                let addrs: Vec<IpAddr> = planner.image.actors.keys().copied().collect();
+                for addr in addrs {
+                    planner.reclaim_hostnames(&addr, policy_service_names);
+                }
+            }
+            Ok(())
+        })
+        .map(ActorChange)
+    }
+
     /// Plan a node's join: the removal of every actor in `removed` (the
     /// adapters a fresh connect tears down), then `node` written, replacing
     /// whatever record is at its address (`replace`, a fresh connect) or
@@ -1243,6 +1277,11 @@ impl<'img> Planner<'img> {
         };
         let (hostnames, hostname_conflicts) =
             self.claim_hostnames(addr, actor, policy_service_names, &stored.hostnames);
+        // A record whose claims did not move is not rewritten: a pass over
+        // every actor (a policy install's) then writes only those it changes.
+        if hostnames == stored.hostnames && hostname_conflicts == stored.hostname_conflicts {
+            return;
+        }
         self.change.actors.insert(
             *addr,
             Some(ActorEntry {

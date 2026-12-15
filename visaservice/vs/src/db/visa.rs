@@ -852,7 +852,50 @@ impl HeldVisaWrites<'_> {
         actors: &[IpAddr],
         departed: &[IpAddr],
     ) -> Result<VisaRevocation, StoreError> {
-        self.plan(actors, departed, true)
+        self.plan_revocation_with(actors, departed, &[])
+    }
+
+    /// [Self::plan_revocation], and the revocation of the live visas `ids`
+    /// too, as one revocation: what a policy install revokes beside the
+    /// teardown it composes (`journal::install`). Pure: reads the image only.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn plan_revocation_with(
+        &self,
+        actors: &[IpAddr],
+        departed: &[IpAddr],
+        ids: &[u64],
+    ) -> Result<VisaRevocation, StoreError> {
+        let store = self.inner.store.read().unwrap();
+        let mut all: Vec<u64> = departed
+            .iter()
+            .flat_map(|node| store.by_node.get(node).into_iter().flatten())
+            .chain(
+                actors
+                    .iter()
+                    .flat_map(|addr| store.by_actor.get(addr).into_iter().flatten()),
+            )
+            .copied()
+            .chain(ids.iter().copied())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        plan_rewrites(&store, all, departed.to_vec(), |_| true)
+    }
+
+    /// Every live visa, with its metadata, by id: for a plan that judges
+    /// them all (a policy install's, `journal::install`). A visa past its
+    /// expiry is left out, so no revoke is written for it.
+    pub fn live_visas(&self) -> Vec<(u64, VisaMetadata)> {
+        let store = self.inner.store.read().unwrap();
+        let mut visas: Vec<(u64, VisaMetadata)> = store
+            .visas
+            .keys()
+            .filter_map(|id| live_entry(&store, *id).map(|entry| (*id, entry.metadata.clone())))
+            .collect();
+        visas.sort_unstable_by_key(|(id, _)| *id);
+        visas
     }
 
     /// Plan what a node's fresh (`ctype=Reset`) connect does to the visas: the

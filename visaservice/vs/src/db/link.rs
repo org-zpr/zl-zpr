@@ -34,6 +34,7 @@ impl LinkRepo {
 
     /// Persist an undirected edge between two nodes. Idempotent (set semantics);
     /// `add_edge(a, b)` and `add_edge(b, a)` store the same single member.
+    #[cfg(test)]
     pub async fn add_edge(&self, a: &IpAddr, b: &IpAddr) -> Result<(), StoreError> {
         self.db
             .sadd(KEY_TOPOLOGY_EDGES, &Self::canonical(a, b))
@@ -68,6 +69,17 @@ impl LinkRepo {
             set_key: KEY_TOPOLOGY_EDGES.to_string(),
             member: Self::canonical(a, b),
         }
+    }
+
+    /// Write `ops` (edge ops from [Self::edge_add_op] and
+    /// [Self::edge_removal_op]) in one transaction. Test-only: a policy
+    /// install writes them in its own commit.
+    #[cfg(test)]
+    pub async fn write_ops(&self, ops: &[DbOp]) -> Result<(), StoreError> {
+        if !ops.is_empty() {
+            self.db.atomic_pipeline(ops).await?;
+        }
+        Ok(())
     }
 
     /// List all persisted edges as endpoint pairs. Returns an error if any stored

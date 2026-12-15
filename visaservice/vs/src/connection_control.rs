@@ -3945,7 +3945,7 @@ pub(crate) mod tests {
     }
 
     /// Disconnect removes the node from the router under the topology operation lock
-    /// (TopoOps), so it cannot interleave with a link-state report or policy pass.
+    /// (TopoOps), so it cannot interleave with a link-state report or policy install.
     #[tokio::test]
     async fn disconnect_waits_for_the_topology_operation_lock() {
         use crate::test_helpers::make_node_actor_defexp;
@@ -8646,15 +8646,13 @@ pub(crate) mod tests {
         actor.attrs_iter().any(|a| a.get_key().starts_with("user."))
     }
 
-    /// Whether an attribute revocation obligation is pending (zl-zipline#289); the
-    /// fixture's policy installs record only policy obligations.
+    /// Whether an attribute revocation obligation is pending (zl-zipline#289).
     pub(crate) async fn has_attribute_obligation(asm: &Assembly) -> bool {
-        crate::db::RevocationRepo::new(asm.state_db.clone())
+        !crate::db::RevocationRepo::new(asm.state_db.clone())
             .list()
             .await
             .unwrap()
-            .iter()
-            .any(|(_, ob)| ob.kind == crate::db::ObligationKind::Attributes)
+            .is_empty()
     }
 
     /// zl-zipline#289 (VS#77 declined codex pass-3 P1): a logout RPC cancelled right
@@ -8764,12 +8762,11 @@ pub(crate) mod tests {
                 .unwrap();
             }
             RevocationSource::PolicyInstall => {
-                asm.policy_mgr
-                    .update_policy_from_container_bytes(
-                        crate::test_helpers::make_allow_policy_for_tcp_service("other", 1),
-                    )
-                    .await
-                    .unwrap();
+                crate::journal::install::tests::install_policy(
+                    &asm,
+                    crate::test_helpers::make_allow_policy_for_tcp_service("other", 1),
+                )
+                .await;
             }
         }
         crate::event_mgr::reconcile_obligations(&asm).await;
@@ -10107,12 +10104,11 @@ pub(crate) mod tests {
         ) -> Result<Vec<Attribute>, ServiceError> {
             let asm = self.asm.lock().unwrap().take();
             if let Some(asm) = asm {
-                completes_promptly(
-                    asm.policy_mgr
-                        .update_policy_from_container_bytes(self.next_policy.clone()),
-                )
-                .await
-                .expect("the mid-flight policy installs");
+                completes_promptly(crate::journal::install::tests::install_policy(
+                    &asm,
+                    self.next_policy.clone(),
+                ))
+                .await;
                 if self.then_fail {
                     return Err(ServiceError::Internal("replaced service failed".into()));
                 }
@@ -10877,9 +10873,13 @@ pub(crate) mod tests {
             let asm = asm.clone();
             let bytes = make_zode_oidc_policy(cn, &pubkey_der);
             async move {
-                asm.policy_mgr
-                    .update_policy_from_container_bytes(bytes)
-                    .await
+                crate::journal::install(
+                    &asm,
+                    bytes,
+                    crate::journal::OpId::mint(),
+                    crate::journal::Requester::Service("test"),
+                )
+                .await
             }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -11441,33 +11441,23 @@ pub(crate) mod tests {
     }
 
     /// Behaviour 4: a policy install that changes the OIDC service's
-    /// declaration (a new store) strips a live actor's OIDC claims at its
-    /// next refresh, and its pass revokes the visa the login allowed.
+    /// declaration (a new store) leaves what that service vouched for a live
+    /// actor unknown, so it revokes the visa the login allowed in its own
+    /// commit (unknown means no), and the actor's next refresh strips its
+    /// OIDC claims.
     #[tokio::test]
     async fn test_oidc_declaration_change_strips_claims_and_revokes() {
         let cn = "zode-322d.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         let id = create_zode_files_visa(&asm, addr).await;
-        crate::event_mgr::reconcile_obligations(&asm).await;
 
         let pubkey_der = privkey.public_key_to_der().unwrap();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(make_zode_oidc_policy_with_join(
-                cn,
-                &pubkey_der,
-                None,
-                OIDC_LIFETIME_SECS + 1,
-            ))
-            .await
-            .expect("a policy changing the OIDC declaration installs");
-        crate::event_mgr::reconcile_obligations(&asm).await;
-
-        let stored = stored_actor(&asm, addr).await;
-        assert!(
-            !has_google_claims(&stored),
-            "the new store strips every OIDC claim"
-        );
+        crate::journal::install::tests::install_policy(
+            &asm,
+            make_zode_oidc_policy_with_join(cn, &pubkey_der, None, OIDC_LIFETIME_SECS + 1),
+        )
+        .await;
         assert_eq!(
             asm.visa_mgr
                 .get_pending_revoke_visa_ids_for_node(&addr)
@@ -11475,6 +11465,12 @@ pub(crate) mod tests {
                 .unwrap(),
             vec![id],
             "the visa the login allowed is revoked"
+        );
+
+        let stored = refresh_stored(&asm, addr).await;
+        assert!(
+            !has_google_claims(&stored),
+            "the new store strips every OIDC claim"
         );
     }
 

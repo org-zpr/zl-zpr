@@ -479,9 +479,23 @@ async fn get_policy_by_id(asm: &Assembly, id: u64) -> Result<Json<PolicyBundle>,
     Ok(Json(bundle))
 }
 
+/// POST /admin/policies: install the policy in the bundle. One operation on
+/// the journal (`journal::install`), which may be named by
+/// [OPERATION_ID_HEADER]: it returns once the policy is installed, with every
+/// node, link and visa brought in line with it.
+///
+/// ## Errors
+/// `400` for a bundle that does not decode or an identity header that is not
+/// valid; `409` if another install landed after this one was prepared (it can
+/// be sent again, under a new identity); `422` when the identity was used
+/// before for another policy ([Reply::answers_install]); `500` if the policy
+/// cannot be prepared or the journal cannot take the operation, or it was
+/// refused for another reason.
 async fn install_policy(
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
     State(state): State<SharedState>,
+    headers: axum::http::HeaderMap,
     EJson(body): EJson<PolicyBundle>,
 ) -> Result<Json<ListEntry>, StatusCode> {
     if !perm.can_write() {
@@ -493,40 +507,46 @@ async fn install_policy(
         error!(target: ADMIN, "error decoding policy bundle: {}", e);
         StatusCode::BAD_REQUEST
     })?;
-
-    let rstate = state.read().await;
-    match rstate
-        .asm
-        .policy_mgr
-        .update_policy_from_container_bytes(container_bytes)
+    let phash = crate::loaded_policy::hash_container(&container_bytes).map_err(|e| {
+        error!(target: ADMIN, "cannot hash the policy container: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let id = operation_id(&headers, &owner.0)?;
+    let asm = state.read().await.asm.clone();
+    let committed = crate::journal::install(&asm, container_bytes, id, Requester::Admin(owner.0))
         .await
-    {
-        Ok(vinst) => {
-            info!(target: ADMIN, "policy updated successfully, new vinst={vinst}");
-            // The install recorded its revocation obligation before it committed
-            // (zl-zipline#289); start the reconciler pass that satisfies it.
-            rstate.asm.event_mgr.kick_reconcile();
+        .map_err(|e| {
+            error!(target: ADMIN, "failed to install the policy: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    match (committed.outcome, committed.reply) {
+        (_, reply)
+            if !reply
+                .as_ref()
+                .is_some_and(|reply| reply.answers_install(&phash)) =>
+        {
+            warn!(target: ADMIN, "operation {id} was used before for another request than this policy install");
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
         }
-        Err(e) => {
-            error!(target: ADMIN, "failed to update policy: {}", e);
-            // The policy write may have landed although it returned an error (a lost
-            // reply): the reconciler publishes it then, or drops the obligation of a
-            // write that never landed (zl-zipline#290). Kick it now rather than at
-            // the next sweeper tick.
-            rstate.asm.event_mgr.kick_reconcile();
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        (Outcome::Applied, Some(Reply::PolicyInstall { vinst, .. })) => {
+            info!(target: ADMIN, "policy installed, vinst={vinst:?}");
+            // What do we use as the policy identifier? In the future it may be
+            // possible to add policies without activating them, or, in a
+            // delegating model, to hold several for different domains. For now
+            // it is always identifier 0.
+            Ok(Json(ListEntry {
+                id: DEFAULT_POLICY_ID,
+            }))
         }
-    };
-    drop(rstate);
-
-    // what do we use as the policy identifier?
-    // In the future maybe it will be possible to add policies to system without activating them.
-    // In delegating model we mave have several policies installed for different domains.
-    // For now we punt on this and just use identifier 0.
-    let le = ListEntry {
-        id: DEFAULT_POLICY_ID,
-    };
-    Ok(Json(le))
+        (Outcome::Superseded(why), _) => {
+            warn!(target: ADMIN, "the policy install was superseded: {why}");
+            Err(StatusCode::CONFLICT)
+        }
+        (outcome, _) => {
+            error!(target: ADMIN, "the policy install ended as {outcome:?}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 /// Returns a list of visa IDs in ListEntry structs or empty list.
@@ -3504,7 +3524,6 @@ pub(crate) mod tests {
             "one obligation must be pending: {:?}",
             *pending
         );
-        assert_eq!(pending[0].1.kind, crate::db::ObligationKind::Attributes);
         match event_rx.try_recv() {
             Ok(crate::event_mgr::VsEvent::Reconcile) => {}
             other => panic!("expected a Reconcile kick, got {other:?}"),

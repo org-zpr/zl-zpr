@@ -110,11 +110,10 @@ pub(crate) async fn revoke_visas_over_link(
 ///
 /// A visa that only starts or ends at such a node is kept. The check is against the
 /// transit set as it is now, not against a change, so it finds every visa a lost
-/// transit flag left behind however that loss was missed: the policy pass runs it after
-/// applying the policy's transit set, and startup runs it after the topology restore --
-/// the visas come back from the store, but if the service stopped between a policy
-/// install and its pass, the restored router already has the new transit set and
-/// reports no change. The caller holds [crate::topology_mgr::TopoOps], so the transit
+/// transit flag left behind however that loss was missed: startup runs it after the
+/// topology restore, as the restored router already has the current policy's transit
+/// set and reports no change. (A policy install revokes such visas in its own commit,
+/// `journal::install`.) The caller holds [crate::topology_mgr::TopoOps], so the transit
 /// set cannot change while the paths are checked. See [revoke_visas_on_paths] for how
 /// each visa is revoked and what is returned.
 pub(crate) async fn revoke_visas_through_non_transit(asm: &Arc<Assembly>) -> Result<usize, usize> {
