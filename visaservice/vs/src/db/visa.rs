@@ -867,21 +867,7 @@ impl HeldVisaWrites<'_> {
         departed: &[IpAddr],
         ids: &[u64],
     ) -> Result<VisaRevocation, StoreError> {
-        let store = self.inner.store.read().unwrap();
-        let mut all: Vec<u64> = departed
-            .iter()
-            .flat_map(|node| store.by_node.get(node).into_iter().flatten())
-            .chain(
-                actors
-                    .iter()
-                    .flat_map(|addr| store.by_actor.get(addr).into_iter().flatten()),
-            )
-            .copied()
-            .chain(ids.iter().copied())
-            .collect();
-        all.sort_unstable();
-        all.dedup();
-        plan_rewrites(&store, all, departed.to_vec(), |_| true)
+        self.plan(actors, departed, true, ids)
     }
 
     /// Every live visa, with its metadata, by id: for a plan that judges
@@ -903,6 +889,8 @@ impl HeldVisaWrites<'_> {
     /// as [Self::plan_revocation] does, and `node`'s copy dropped from every
     /// other live visa it holds one of, which stays live for its other nodes:
     /// the node has discarded its copies, and holds none of them any more.
+    /// The live visas `ids` are revoked too, in the same revocation: those
+    /// the join judges no longer allowed (`journal::join`).
     ///
     /// ## Errors
     /// A serialization error.
@@ -910,8 +898,9 @@ impl HeldVisaWrites<'_> {
         &self,
         actors: &[IpAddr],
         node: IpAddr,
+        ids: &[u64],
     ) -> Result<VisaRevocation, StoreError> {
-        self.plan(actors, &[node], false)
+        self.plan(actors, &[node], false, ids)
     }
 
     /// Plan what a relay's bootstrap request does to the visas of the joiner
@@ -1059,31 +1048,34 @@ impl HeldVisaWrites<'_> {
         }
     }
 
-    /// [Self::plan_revocation] and [Self::plan_reset]: with
+    /// [Self::plan_revocation_with] and [Self::plan_reset]: the live visas of
+    /// `actors` and the visas `ids` are revoked. With
     /// `revoke_departed_copies`, a visa one of `departed` holds a copy of is
-    /// revoked like those of `actors`; without, only their copies are dropped.
+    /// revoked like them; without, only their copies are dropped.
     fn plan(
         &self,
         actors: &[IpAddr],
         departed: &[IpAddr],
         revoke_departed_copies: bool,
+        ids: &[u64],
     ) -> Result<VisaRevocation, StoreError> {
         let store = self.inner.store.read().unwrap();
-        let of_actors: HashSet<u64> = actors
+        let revoked: HashSet<u64> = actors
             .iter()
             .flat_map(|addr| store.by_actor.get(addr).into_iter().flatten())
+            .chain(ids)
             .copied()
             .collect();
-        let mut ids: Vec<u64> = departed
+        let mut all: Vec<u64> = departed
             .iter()
             .flat_map(|node| store.by_node.get(node).into_iter().flatten())
-            .chain(of_actors.iter())
+            .chain(revoked.iter())
             .copied()
             .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        plan_rewrites(&store, ids, departed.to_vec(), |id| {
-            revoke_departed_copies || of_actors.contains(&id)
+        all.sort_unstable();
+        all.dedup();
+        plan_rewrites(&store, all, departed.to_vec(), |id| {
+            revoke_departed_copies || revoked.contains(&id)
         })
     }
 

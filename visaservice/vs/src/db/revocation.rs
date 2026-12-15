@@ -1,8 +1,8 @@
 //! Redis/ValKey operations for pending visa-revocation obligations
 //! (zl-zipline#289).
 //!
-//! A state write that can make live visas unacceptable (an actor losing
-//! attributes, a trusted-service change) first records an
+//! A state write off the journal's applier that can make live visas
+//! unacceptable (an administrative trusted-service change) first records an
 //! obligation here; the reconciler (`event_mgr::reconcile_obligations`)
 //! deletes it only once a visa sweep under the new state has completed. The
 //! obligations live in the same state DB as the rest of VS state, so a VS
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::{DbConnection, DbOp};
+use crate::db::DbConnection;
 use crate::error::StoreError;
 
 const KEY_REVOKE_SEQ: &str = "revoke:seq";
@@ -75,13 +75,10 @@ impl RevocationRepo {
     }
 
     /// Record `ob` under a fresh sequence number, which is returned. Sequence
-    /// numbers only go up, so no record is ever overwritten. A number
-    /// reserved ([Self::reserve]) and never written is a gap, which is
-    /// harmless: [Self::list] sorts, and nothing assumes the numbers are
-    /// contiguous.
+    /// numbers only go up, so no record is ever overwritten.
     pub async fn add(&self, ob: &Obligation) -> Result<u64, StoreError> {
         let json = to_json(ob)?;
-        let seq = self.reserve().await?;
+        let seq = self.db.incr(KEY_REVOKE_SEQ, 1).await?;
         // Set-if-absent: a record is never overwritten, and the counter never
         // hands out a number twice, so a taken field means the store is corrupt.
         if !self
@@ -94,28 +91,6 @@ impl RevocationRepo {
             )));
         }
         Ok(seq)
-    }
-
-    /// Reserve a fresh sequence number for an obligation that a control
-    /// operation writes in its own commit ([Self::record_op]). Sent before
-    /// the operation's plan, never inside a commit: INCR can fail on a key
-    /// of the wrong kind, and a commit holds only commands that cannot.
-    pub async fn reserve(&self) -> Result<u64, StoreError> {
-        Ok(self.db.incr(KEY_REVOKE_SEQ, 1).await?)
-    }
-
-    /// The store op that records `ob` under the reserved number `seq`
-    /// ([Self::reserve]), for a control operation's commit: the obligation
-    /// exists if and only if that commit landed.
-    ///
-    /// ## Errors
-    /// A serialization error.
-    pub fn record_op(seq: u64, ob: &Obligation) -> Result<DbOp, StoreError> {
-        Ok(DbOp::HSet {
-            hash_key: KEY_REVOKE_PENDING.to_string(),
-            field: seq.to_string(),
-            value: to_json(ob)?,
-        })
     }
 
     /// All pending obligations with their sequence numbers, in sequence
@@ -156,27 +131,6 @@ mod tests {
 
     fn addr(s: &str) -> IpAddr {
         s.parse().unwrap()
-    }
-
-    /// An obligation written by a commit under a reserved number is listed
-    /// like one [RevocationRepo::add] records; a number reserved and never
-    /// written leaves a gap the list does not mind.
-    #[tokio::test]
-    async fn test_a_reserved_obligation_is_written_by_its_commit() {
-        let db = Arc::new(FakeDb::new());
-        let repo = RevocationRepo::new(db.clone());
-        let unused = repo.reserve().await.unwrap();
-        let seq = repo.reserve().await.unwrap();
-        assert_eq!(seq, unused + 1);
-        let ob = Obligation::attributes(vec![addr("fd5a:5052::1")]);
-        db.atomic_pipeline(&[RevocationRepo::record_op(seq, &ob).unwrap()])
-            .await
-            .unwrap();
-        let after = repo.add(&Obligation::attributes(vec![])).await.unwrap();
-        assert_eq!(
-            repo.list().await.unwrap(),
-            vec![(seq, ob), (after, Obligation::attributes(vec![]))]
-        );
     }
 
     /// Obligations round-trip through the store in sequence order, sequence

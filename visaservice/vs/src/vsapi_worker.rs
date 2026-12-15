@@ -5952,24 +5952,13 @@ mod tests {
             fresh
         }
 
-        /// The actors named by the pending attribute obligations (zl-zipline#289).
-        async fn attribute_obligation_actors(asm: &Assembly) -> Vec<IpAddr> {
-            crate::db::RevocationRepo::new(asm.state_db.clone())
-                .list()
-                .await
-                .unwrap()
-                .into_iter()
-                .flat_map(|(_, ob)| ob.actors)
-                .collect()
-        }
-
         /// zl-zipline#265, gap 1: a logged-in Zode's session is replaced by a fresh,
         /// device-only authentication -- a reconnect (`reconnect`) or a `Reset` (a VS
-        /// restart, a J10 rejoin). The write reports that it dropped attributes, the
-        /// stored actor loses the login, and the sweep `authenticate` then runs
-        /// revokes the visa that needed the login. A `Reset` already tears the Zode's
-        /// own visa state down, so for it the test checks the flag that triggers the
-        /// sweep, which is what revokes such a visa at the other nodes on its route.
+        /// restart, a J10 rejoin). The stored actor loses the login, and the join
+        /// revokes the visa that needed it in its own commit, judged as a
+        /// reauthorize judges (zl-zipline#358): no obligation is left for a
+        /// reconciler. A `Reset` drops the Zode's own copy of every visa, so for it
+        /// the test checks that the visa is no longer live.
         async fn session_replacement_drops_the_login(reconnect: bool) {
             use crate::connection_control::tests::{
                 create_zode_files_visa, has_user_attrs, zode_fixture, zode_login,
@@ -5987,15 +5976,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-            // The write recorded an obligation naming the Zode (zl-zipline#289);
-            // `authenticate` does nothing more, so a cancellation after the write
-            // loses nothing. The reconciler's pass revokes.
-            assert_eq!(
-                attribute_obligation_actors(&asm).await,
-                vec![addr],
-                "replacing the login drops attributes"
-            );
-            crate::event_mgr::reconcile_obligations(&asm).await;
             let stored = asm
                 .actor_mgr
                 .get_actor_by_zpr_addr(&addr)
@@ -6003,8 +5983,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(!has_user_attrs(&stored), "the fresh actor has no login");
-            // A Reset clears the Zode's own refs on the visa, so only a reconnect
-            // leaves it here to observe; the sweep that revokes it is the same call.
             if reconnect {
                 assert_eq!(
                     asm.visa_mgr
@@ -6012,7 +5990,13 @@ mod tests {
                         .await
                         .unwrap(),
                     vec![id],
-                    "the sweep must revoke the visa that needed the login"
+                    "the join must revoke the visa that needed the login"
+                );
+            } else {
+                let live = asm.visa_mgr.hold_visa_writes().await.live_visas_of(&addr);
+                assert!(
+                    live.iter().all(|(live, _)| *live != id),
+                    "the visa that needed the login is no longer live"
                 );
             }
         }
@@ -6027,6 +6011,75 @@ mod tests {
             session_replacement_drops_the_login(false).await;
         }
 
+        /// A reconnect that drops the login judges the Zode's visas as a
+        /// reauthorize does (zl-zipline#358): it revokes the one that needed
+        /// the login, and keeps its core visas -- the VS-API flow, and the VSS
+        /// flow at the port it registered -- whatever policy says of them. A
+        /// VSS-shaped flow at another port is not a core visa.
+        #[tokio::test]
+        async fn test_a_join_that_drops_the_login_keeps_the_core_visas() {
+            use crate::connection_control::tests::{
+                create_zode_files_visa, create_zode_visa_read_at, zode_fixture, zode_login,
+            };
+            let cn = "zode-358j.zpr";
+            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+            zode_login(&asm, &cc, addr, &privkey, cn).await;
+            let files = create_zode_files_visa(&asm, addr).await;
+            let vss_port = 9877;
+            let registered = std::net::SocketAddr::new(addr, vss_port);
+            asm.state_db
+                .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&addr, &registered).unwrap()])
+                .await
+                .unwrap();
+            let vs_addr = asm.config.get_vs_addr();
+            // The visa service's actor is stored, so policy judges the flows
+            // to and from it (none is allowed), rather than skipping them.
+            asm.actor_mgr
+                .add_adapter_via_node(
+                    &crate::test_helpers::make_adapter_actor_defexp(&vs_addr.to_string(), "vs"),
+                    &addr,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            let vsapi_port = asm
+                .config
+                .core
+                .vsapi_port
+                .unwrap_or(crate::config::VSAPI_PORT);
+            let generation = asm.journal.mark.read().start();
+            let mut ids = Vec::new();
+            for (from, to) in [
+                ((addr, 0), (vs_addr, vsapi_port)),
+                ((vs_addr, 0), (addr, vss_port)),
+                ((vs_addr, 0), (addr, vss_port + 1)),
+            ] {
+                let stored = create_zode_visa_read_at(&asm, addr, from, to, "", generation)
+                    .await
+                    .expect("the visa is stored");
+                ids.push(stored.visa.issuer_id);
+            }
+            let [vsapi, vss, not_vss] = ids[..] else {
+                unreachable!()
+            };
+
+            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
+            crate::journal::join::tests::join_actor(&asm, &fresh, true)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let revoked = asm
+                .visa_mgr
+                .get_pending_revoke_visa_ids_for_node(&addr)
+                .await
+                .unwrap();
+            assert!(revoked.contains(&files), "the login's visa is revoked");
+            assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
+            assert!(!revoked.contains(&vss), "the VSS visa is kept");
+            assert!(revoked.contains(&not_vss), "another port is not the VSS");
+        }
+
         /// A fresh actor with `zpr.vinst` set to a policy generation after the
         /// current one, so its join is refused in the plan.
         fn with_stale_vinst(asm: &Assembly, mut actor: Actor) -> Actor {
@@ -6037,69 +6090,10 @@ mod tests {
             actor
         }
 
-        /// The join's revocation obligation is written in its own commit, so
-        /// it exists if and only if the join landed: a join that would drop
-        /// the login but that its plan refuses (here: it joined over a link
-        /// and asked for an address other than the one it carries) records
-        /// none, and starts no reconciler pass.
-        #[tokio::test]
-        async fn test_a_join_its_plan_refuses_records_no_obligation() {
-            use crate::connection_control::tests::{zode_fixture, zode_login};
-            let cn = "zode-265d.zpr";
-            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
-            zode_login(&asm, &cc, addr, &privkey, cn).await;
-            crate::event_mgr::reconcile_obligations(&asm).await;
-
-            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            let mut request = crate::journal::join::tests::approved_join(&asm, &fresh, true);
-            request.over_link = true;
-            request.requested = "fd5a:5052::265d".parse().unwrap();
-            let outcome = crate::journal::join::join(
-                &asm,
-                request,
-                crate::journal::Requester::Service("test"),
-            )
-            .await
-            .unwrap();
-            assert!(
-                matches!(outcome, Err(crate::journal::Outcome::Rejected(_))),
-                "{outcome:?}"
-            );
-            assert!(
-                attribute_obligation_actors(&asm).await.is_empty(),
-                "a join its plan refused records no obligation"
-            );
-        }
-
-        /// A join that would drop the login, whose commit the fence stops
-        /// (another process holds the instance lock), records no obligation
-        /// either: the obligation was to go out in that commit.
-        #[tokio::test]
-        async fn test_a_join_the_fence_stops_records_no_obligation() {
-            use crate::connection_control::tests::{zode_fixture, zode_login};
-            let cn = "zode-265e.zpr";
-            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
-            zode_login(&asm, &cc, addr, &privkey, cn).await;
-            crate::event_mgr::reconcile_obligations(&asm).await;
-
-            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            asm.state_db.del("lock:vsinstance").await.unwrap();
-            asm.state_db
-                .set("lock:vsinstance", "another-instance")
-                .await
-                .unwrap();
-            let result = crate::journal::join::tests::join_actor(&asm, &fresh, true).await;
-            assert!(result.is_err(), "the applier stops: {result:?}");
-            assert!(
-                attribute_obligation_actors(&asm).await.is_empty(),
-                "a join that did not land records no obligation"
-            );
-        }
-
         /// Local review (Codex P1), restated for the join on the applier
         /// (zl-zipline#357): a reconnect that would drop the login but is
-        /// refused commits nothing, so the stored actor keeps its login, and
-        /// records no obligation: a refused join starts no reconciler pass.
+        /// refused commits nothing, so the stored actor keeps its login and its
+        /// visa stands.
         #[tokio::test]
         async fn test_refused_reconnect_keeps_the_login() {
             use crate::connection_control::tests::{
@@ -6125,50 +6119,12 @@ mod tests {
                 .unwrap();
             assert!(has_user_attrs(&stored), "nothing was committed");
             assert!(
-                attribute_obligation_actors(&asm).await.is_empty(),
-                "a refused join records no obligation"
-            );
-
-            crate::event_mgr::reconcile_obligations(&asm).await;
-            assert!(
                 !asm.visa_mgr
                     .get_pending_revoke_visa_ids_for_node(&addr)
                     .await
                     .unwrap()
                     .contains(&id),
                 "the login is still stored, so its visa stands"
-            );
-        }
-
-        /// zl-zipline#289 (VS#79 Copilot r2), restated for the join on the
-        /// applier: a refused Reset leaves the stored actor as it was. A Reset
-        /// that drops no attribute records no obligation: there is no vanished
-        /// actor whose visas need revoking.
-        #[tokio::test]
-        async fn test_refused_reset_without_a_drop_records_no_obligation() {
-            use crate::connection_control::tests::{create_zode_files_visa, zode_fixture};
-            let cn = "zode-289r.zpr";
-            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
-            create_zode_files_visa(&asm, addr).await;
-            crate::event_mgr::reconcile_obligations(&asm).await;
-
-            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            let fresh = with_stale_vinst(&asm, fresh);
-            let result = crate::journal::join::tests::join_actor(&asm, &fresh, false)
-                .await
-                .unwrap();
-            assert!(result.is_err(), "the stale admission is refused");
-            assert!(
-                asm.actor_mgr
-                    .get_actor_by_zpr_addr(&addr)
-                    .await
-                    .unwrap()
-                    .is_some(),
-                "the refused Reset leaves the stored actor as it was"
-            );
-            assert!(
-                attribute_obligation_actors(&asm).await.is_empty(),
-                "a Reset that drops nothing records no obligation"
             );
         }
 
@@ -6188,10 +6144,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
-            assert!(
-                attribute_obligation_actors(&asm).await.is_empty(),
-                "a device-only actor replacing a device-only one records no obligation"
-            );
             assert!(
                 asm.visa_mgr
                     .get_pending_revoke_visa_ids_for_node(&addr)
