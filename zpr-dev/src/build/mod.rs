@@ -3583,8 +3583,6 @@ mod tests {
         })
     }
 
-    /// A report that proves a known-good commit: `--test all`, nothing
-    /// skipped, every tier passed. Two binaries carry a version, two do not.
     /// Records `line` as the version of `tool` that built `repo`.
     fn set_toolchain(report: &mut BuildReport, repo: &str, tool: &str, line: &str) {
         report
@@ -3595,6 +3593,8 @@ mod tests {
             .insert(tool.to_string(), line.to_string());
     }
 
+    /// A report that proves a known-good commit: `--test all`, nothing
+    /// skipped, every tier passed. Two binaries carry a version, two do not.
     fn proven_report() -> BuildReport {
         let resolved = vec![
             Resolved {
