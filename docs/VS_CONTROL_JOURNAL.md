@@ -1002,7 +1002,8 @@ to the control path keeps them passing:
   installs again, under a new identity. The outcome record answers with the
   policy's hash, so a retried request with the same identity and another
   bundle is refused (`422`) rather than answered with the first install's
-  outcome. The re-authentication deadline is stored in milliseconds and
+  outcome; a retry made while the first attempt is pending waits until it
+  is applied. The re-authentication deadline is stored in milliseconds and
   written in the install's commit (`reauth:pending`), so one install has one
   deadline and it never fires early.
 - **A changed trusted service is refreshed before the queue (J3b, gate
@@ -1016,10 +1017,14 @@ to the control path keeps them passing:
   moved, which is stricter than comparing session epochs, because a write
   inside one session can change the identities the refresh looked up. A
   refresh that failed, or whose actor moved, leaves those attributes
-  unknown, and unknown means no: the actor's visas are revoked unjudged,
+  unknown, and so does no refresh at all for a stored actor with a live
+  visa or a connected node (its first visa, or its node's connect, landed
+  while the refresh ran). Unknown means no: the actor's visas are revoked unjudged,
   except its core visas and its bootstrap visas, which its peering decides.
   A connected node whose refresh failed is judged on its held attributes
-  (interim, until J5's housekeeper refreshes nodes).
+  (interim, until J5's housekeeper refreshes nodes). The refresh asks the
+  stores about at most 16 actors at once, so a large network does not send
+  them every lookup together.
 - **An install judges routes as they stand (J3b).** The plan judges each
   live visa with the per-visa verdict against the router as it is before
   the install, and revokes as well every visa whose path crosses a link the

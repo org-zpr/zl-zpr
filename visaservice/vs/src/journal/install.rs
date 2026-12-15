@@ -69,8 +69,9 @@ pub struct Install {
     base_vinst: u64,
     /// The hash of the policy container it installs.
     phash: String,
-    /// What the refresh before the queue found, by actor.
-    refreshed: Arc<HashMap<IpAddr, InstallRefresh>>,
+    /// What the refresh before the queue found, by actor; `None` if the
+    /// candidate changes no trusted service, so nothing was refreshed.
+    refreshed: Option<Arc<HashMap<IpAddr, InstallRefresh>>>,
 }
 
 impl std::fmt::Debug for Install {
@@ -78,7 +79,7 @@ impl std::fmt::Debug for Install {
         f.debug_struct("Install")
             .field("base_vinst", &self.base_vinst)
             .field("phash", &self.phash)
-            .field("refreshed", &self.refreshed.len())
+            .field("refreshed", &self.refreshed.as_ref().map(|r| r.len()))
             .finish()
     }
 }
@@ -95,7 +96,9 @@ impl Reply {
 
 /// Install the policy in `container` under the identity `id`, asked for by
 /// `by`, and wait for its outcome. A retry with the same identity gets the
-/// first attempt's outcome and reply, without preparing the policy again.
+/// first attempt's outcome and reply, without preparing the policy again; one
+/// made while the first attempt is still pending waits until it is applied
+/// ([super::Journal::outcome_of]).
 /// The caller must hold none of the locks the applier takes.
 ///
 /// ## Errors
@@ -126,28 +129,40 @@ pub async fn install(
 async fn submit(
     asm: &Arc<Assembly>,
     prepared: PreparedPolicy,
-    refreshed: HashMap<IpAddr, InstallRefresh>,
+    refreshed: Option<HashMap<IpAddr, InstallRefresh>>,
     id: OpId,
     by: Requester,
 ) -> Result<Committed, ServiceError> {
+    asm.journal
+        .submit(asm, operation(prepared, refreshed, id, by))
+        .await
+}
+
+/// The install of `prepared`, with what the refresh before the queue found
+/// (`refreshed`), as an operation under the identity `id`, asked for by `by`.
+fn operation(
+    prepared: PreparedPolicy,
+    refreshed: Option<HashMap<IpAddr, InstallRefresh>>,
+    id: OpId,
+    by: Requester,
+) -> Operation {
     let request = Install {
         base_vinst: prepared.base_vinst(),
         phash: prepared.phash().to_string(),
         prepared: Arc::new(Mutex::new(Some(prepared))),
-        refreshed: Arc::new(refreshed),
+        refreshed: refreshed.map(Arc::new),
     };
-    let op = Operation {
+    Operation {
         id,
         by,
         kind: OpKind::Install(request),
-    };
-    asm.journal.submit(asm, op).await
+    }
 }
 
 /// The refresh before the queue: the attributes `stores` vouch for (those of
 /// the trusted services whose declaration `prepared` changes), refreshed
 /// against them, for every actor with a live visa and every connected node.
-/// Nothing, if there are no such stores.
+/// `None`, if there are no such stores: nothing needs a refresh.
 ///
 /// ## Errors
 /// The connected nodes cannot be listed.
@@ -155,9 +170,9 @@ async fn refresh_before(
     asm: &Arc<Assembly>,
     prepared: &PreparedPolicy,
     stores: &[Arc<dyn TrustedServiceInterface>],
-) -> Result<HashMap<IpAddr, InstallRefresh>, ServiceError> {
+) -> Result<Option<HashMap<IpAddr, InstallRefresh>>, ServiceError> {
     if stores.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(None);
     }
     let mut addrs: HashSet<IpAddr> = HashSet::new();
     for (_, metadata) in asm.visa_mgr.list_visa_metadata().await {
@@ -172,7 +187,7 @@ async fn refresh_before(
         .filter(|refresh| matches!(refresh.outcome, InstallRefreshOutcome::Unknown))
         .count();
     info!(target: JOURNAL, "policy install vinst={}: refreshed {} actor(s) against {} changed trusted service(s), {unknown} unknown", prepared.vinst(), refreshed.len(), stores.len());
-    Ok(refreshed)
+    Ok(Some(refreshed))
 }
 
 /// What the install reads before its plan, under the applier's locks.
@@ -291,7 +306,7 @@ pub(super) async fn run(
             asm,
             &topo,
             prepared,
-            &request.refreshed,
+            request.refreshed.as_deref(),
             reads,
             &actor_writes,
             &visa_writes,
@@ -405,7 +420,9 @@ pub(super) async fn run(
 /// - Each refresh in `refreshed` is written only over the actor it was
 ///   refreshed from: any write to the actor since, or a refresh that left
 ///   what the changed services vouch for unknown, makes the actor unknown.
-///   An unknown actor is not written.
+///   So does no refresh at all, for a stored actor with a live visa or a
+///   connected node, when the candidate changes a trusted service. An
+///   unknown actor is not written.
 /// - The services of each connected node and each refreshed actor are
 ///   recalculated under the candidate, except an unknown actor's.
 /// - Each node is judged under the candidate, an unknown one on its held
@@ -416,7 +433,7 @@ fn plan(
     asm: &Assembly,
     topo: &TopoOps<'_>,
     prepared: &PreparedPolicy,
-    refreshed: &HashMap<IpAddr, InstallRefresh>,
+    refreshed: Option<&HashMap<IpAddr, InstallRefresh>>,
     reads: &Reads,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
@@ -433,7 +450,7 @@ fn plan(
     let mut updates: HashMap<IpAddr, Actor> = HashMap::new();
     let mut unknown: HashSet<IpAddr> = HashSet::new();
     let mut revisions = Vec::new();
-    for (addr, refresh) in refreshed {
+    for (addr, refresh) in refreshed.into_iter().flatten() {
         let Some(current) = stored(addr) else {
             continue; // gone: nothing to write, and its visas are gone too
         };
@@ -451,6 +468,27 @@ fn plan(
             }
             _ => {
                 unknown.insert(*addr);
+            }
+        }
+    }
+    // An install that changes a trusted service needs a refresh of every
+    // stored actor with a live visa and every connected node. One the
+    // refresh did not cover (its first visa, or its node's connect, landed
+    // while the refresh ran) has those attributes unknown as well.
+    if let Some(refreshed) = refreshed {
+        let live = visa_writes.live_visas();
+        let ends = live
+            .iter()
+            .flat_map(|(_, metadata)| {
+                [
+                    metadata.five_tuple.source_addr,
+                    metadata.five_tuple.dest_addr,
+                ]
+            })
+            .chain(reads.nodes.iter().copied());
+        for addr in ends {
+            if !refreshed.contains_key(&addr) && stored(&addr).is_some() {
+                unknown.insert(addr);
             }
         }
     }
@@ -880,20 +918,11 @@ pub(crate) mod tests {
     async fn prepared_op(
         asm: &Arc<Assembly>,
         container: Vec<u8>,
-        refreshed: HashMap<IpAddr, InstallRefresh>,
+        refreshed: Option<HashMap<IpAddr, InstallRefresh>>,
         id: OpId,
     ) -> Operation {
         let prepared = asm.policy_mgr.prepare_install(container).await.unwrap();
-        Operation {
-            id,
-            by: Requester::Service("test"),
-            kind: OpKind::Install(Install {
-                base_vinst: prepared.base_vinst(),
-                phash: prepared.phash().to_string(),
-                prepared: Arc::new(Mutex::new(Some(prepared))),
-                refreshed: Arc::new(refreshed),
-            }),
-        }
+        operation(prepared, refreshed, id, Requester::Service("test"))
     }
 
     /// A visa service whose policy admits any node, holding a node at `addr`
@@ -960,7 +989,7 @@ pub(crate) mod tests {
         let before = asm.policy_mgr.get_current_snapshot().vinst();
         let id = OpId::mint();
         let (parked, _resume) = race_gate::arm(id.gate_addr(), point);
-        let op = prepared_op(&asm, rejecting_policy(), HashMap::new(), id).await;
+        let op = prepared_op(&asm, rejecting_policy(), None, id).await;
         let _parked_install = tokio::spawn({
             let asm = asm.clone();
             async move { asm.journal.submit(&asm, op).await }
@@ -1077,7 +1106,7 @@ pub(crate) mod tests {
         let before = asm.policy_mgr.get_current_snapshot().vinst();
         let id = OpId::mint();
         let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
-        let op = prepared_op(&asm, rejecting_policy(), HashMap::new(), id).await;
+        let op = prepared_op(&asm, rejecting_policy(), None, id).await;
         let caller = tokio::spawn({
             let asm = asm.clone();
             async move { asm.journal.submit(&asm, op).await }
@@ -1097,20 +1126,53 @@ pub(crate) mod tests {
         .expect("the install lands whole");
     }
 
+    /// A retry of an install whose commit has landed but whose apply has not
+    /// waits for the apply: it never answers that the policy is installed
+    /// while the old one is still published.
+    #[tokio::test]
+    async fn test_a_retry_before_the_apply_waits_for_it() {
+        let (asm, _db, _node, _visa) = fixture("fd5a:5052:3b::8").await;
+        let before = asm.policy_mgr.get_current_snapshot().vinst();
+        let id = OpId::mint();
+        let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterCommit);
+        let first = tokio::spawn({
+            let asm = asm.clone();
+            async move { install(&asm, rejecting_policy(), id, Requester::Service("test")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the install must reach its commit");
+        race_gate::disarm(&id.gate_addr());
+        let retry = tokio::spawn({
+            let asm = asm.clone();
+            async move {
+                let committed = install(&asm, rejecting_policy(), id, Requester::Service("test"))
+                    .await
+                    .unwrap();
+                (committed, asm.policy_mgr.get_current_snapshot().vinst())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!retry.is_finished(), "the retry waits for the apply");
+        resume.notify_one();
+        let first = first.await.unwrap().unwrap();
+        let (again, published) = retry.await.unwrap();
+        assert_eq!(again, first, "the retry gets the first attempt's outcome");
+        assert_eq!(
+            published,
+            before + 1,
+            "the policy was published before it answered"
+        );
+    }
+
     /// Two installs prepared against the same policy: the first lands, and
     /// the second, which would undo it, is superseded and changes nothing.
     #[tokio::test]
     async fn test_an_install_prepared_before_another_landed_is_superseded() {
         let (asm, _db, node, visa) = fixture("fd5a:5052:3b::7").await;
         let before = asm.policy_mgr.get_current_snapshot().vinst();
-        let first = prepared_op(&asm, rejecting_policy(), HashMap::new(), OpId::mint()).await;
-        let second = prepared_op(
-            &asm,
-            make_node_join_policy(None),
-            HashMap::new(),
-            OpId::mint(),
-        )
-        .await;
+        let first = prepared_op(&asm, rejecting_policy(), None, OpId::mint()).await;
+        let second = prepared_op(&asm, make_node_join_policy(None), None, OpId::mint()).await;
         let landed = asm.journal.submit(&asm, first).await.unwrap();
         assert_eq!(landed.outcome, Outcome::Applied);
         let refused = asm.journal.submit(&asm, second).await.unwrap();
@@ -1132,7 +1194,7 @@ pub(crate) mod tests {
         let start = asm.journal.mark.read().start();
         let id = OpId::mint();
         let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
-        let op = prepared_op(&asm, make_node_join_policy(None), HashMap::new(), id).await;
+        let op = prepared_op(&asm, make_node_join_policy(None), None, id).await;
         let installing = tokio::spawn({
             let asm = asm.clone();
             async move { asm.journal.submit(&asm, op).await }
@@ -1885,13 +1947,13 @@ pub(crate) mod tests {
             .actor_reader()
             .get_actor_by_zpr_addr(&addr)
             .unwrap();
-        let refreshed = HashMap::from([(
+        let refreshed = Some(HashMap::from([(
             addr,
             InstallRefresh {
                 read: read.clone(),
                 outcome: InstallRefreshOutcome::Unknown,
             },
-        )]);
+        )]));
         let op = prepared_op(&asm, policy, refreshed, OpId::mint()).await;
         let committed = asm.journal.submit(&asm, op).await.unwrap();
         assert_eq!(committed.outcome, Outcome::Applied);
@@ -1920,7 +1982,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_a_refresh_over_an_actor_written_since_counts_as_unknown() {
         for (cn, moved) in [("zode-358i2.zpr", true), ("zode-358i3.zpr", false)] {
-            let (asm, addr, policy, [files, vsapi, vss, _other]) = zode_with_core_visas(cn).await;
+            let (asm, addr, policy, [files, vsapi, vss, other]) = zode_with_core_visas(cn).await;
             let read = asm
                 .actor_mgr
                 .actor_reader()
@@ -1945,7 +2007,7 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
             }
-            let refreshed = HashMap::from([(
+            let refreshed = Some(HashMap::from([(
                 addr,
                 InstallRefresh {
                     read,
@@ -1954,7 +2016,7 @@ pub(crate) mod tests {
                         revisions: vec![("hr".into(), 1, 0)],
                     },
                 },
-            )]);
+            )]));
             let op = prepared_op(&asm, policy, refreshed, OpId::mint()).await;
             asm.journal.submit(&asm, op).await.unwrap();
 
@@ -1970,13 +2032,69 @@ pub(crate) mod tests {
                 moved,
                 "moved: {moved}: the newer actor kept"
             );
+            // The visa to the visa service's address: its other end is not
+            // stored, so judged it is kept, and revoked only unjudged. The
+            // files visa's other end, which the refresh did not cover, is
+            // unknown either way.
             let revoked = revoked_on(&asm, &addr).await;
-            assert_eq!(revoked.contains(&files), moved, "moved: {moved}: files");
+            assert_eq!(revoked.contains(&other), moved, "moved: {moved}: other");
+            assert!(revoked.contains(&files), "moved: {moved}: files");
             assert!(
                 !revoked.contains(&vsapi) && !revoked.contains(&vss),
                 "moved: {moved}: core"
             );
         }
+    }
+
+    /// An actor that the refresh before the queue did not cover -- it got its
+    /// first live visa, or its node connected, while the refresh ran -- has
+    /// the changed services' attributes unknown too: its visas are revoked
+    /// unjudged, and its core visas kept.
+    #[tokio::test]
+    async fn test_an_actor_the_refresh_missed_counts_as_unknown() {
+        let (asm, addr, policy, [files, vsapi, vss, _other]) =
+            zode_with_core_visas("zode-358i4.zpr").await;
+        let op = prepared_op(&asm, policy, Some(HashMap::new()), OpId::mint()).await;
+        asm.journal.submit(&asm, op).await.unwrap();
+
+        let revoked = revoked_on(&asm, &addr).await;
+        assert!(
+            revoked.contains(&files),
+            "the visa that relied on it is revoked"
+        );
+        assert!(
+            !revoked.contains(&vsapi) && !revoked.contains(&vss),
+            "the core visas are kept"
+        );
+    }
+
+    /// The refresh before the queue asks a store about a bounded number of
+    /// actors at once: an install on a large network does not send every
+    /// lookup to the store together.
+    #[tokio::test]
+    async fn test_the_refresh_before_an_install_bounds_its_lookups() {
+        use crate::actor_attributes::REFRESH_CONCURRENCY;
+        let (asm, node_a) = build_sweep_asm(false).await;
+        let ts = register_ts(&asm, &[(TS_KEY, "engineering")]);
+        let mut addrs = Vec::new();
+        for i in 0..(3 * REFRESH_CONCURRENCY) {
+            let addr = format!("fd5a:5052:4100::{:x}", i + 1);
+            asm.actor_mgr
+                .add_adapter_via_node(
+                    &crate::test_helpers::make_adapter_actor_defexp(&addr, &format!("a-{i}")),
+                    &node_a,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            addrs.push(addr.parse::<IpAddr>().unwrap());
+        }
+        let stores: Vec<Arc<dyn TrustedServiceInterface>> = vec![ts.clone()];
+        let found = refresh_for_install(&asm, &stores, &[key::CN], addrs.clone()).await;
+        assert_eq!(found.len(), addrs.len(), "every actor is refreshed");
+        let max = ts.max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max > 1, "the lookups run concurrently");
+        assert!(max <= REFRESH_CONCURRENCY, "{max} lookups ran at once");
     }
 
     /// The refresh before the queue: an actor every changed store answered

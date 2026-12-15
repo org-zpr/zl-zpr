@@ -1034,6 +1034,7 @@ pub const TS_KEY: &str = "user.dept";
 /// A trusted service whose vended attributes, revision, and failure mode are all
 /// settable, so a test can simulate "the external data changed" and "the service is
 /// down".
+#[derive(Default)]
 pub struct MutableTrustedService {
     /// (key, value) pairs to vend; empty means the actor has no attributes here.
     pub attrs: std::sync::Mutex<Vec<(String, String)>>,
@@ -1041,6 +1042,10 @@ pub struct MutableTrustedService {
     pub revision: std::sync::atomic::AtomicU64,
     /// How many lookups were asked of it, failed ones included.
     pub lookups: std::sync::atomic::AtomicUsize,
+    /// How many lookups are in progress now.
+    pub in_flight: std::sync::atomic::AtomicUsize,
+    /// The most lookups that were ever in progress at once.
+    pub max_in_flight: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -1049,9 +1054,15 @@ impl crate::trusted_services::AttributeLookup for MutableTrustedService {
         &self,
         _identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError> {
-        self.lookups
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.lookups.fetch_add(1, SeqCst);
+        // Each lookup yields once while it counts as in progress, so lookups
+        // run together overlap and [Self::max_in_flight] sees how many.
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.max_in_flight.fetch_max(now, SeqCst);
+        tokio::task::yield_now().await;
+        self.in_flight.fetch_sub(1, SeqCst);
+        if self.fail.load(SeqCst) {
             return Err(ServiceError::TrustedServiceInit("down".into()));
         }
         Ok(self
@@ -1102,7 +1113,7 @@ pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTr
         ),
         fail: std::sync::atomic::AtomicBool::new(false),
         revision: std::sync::atomic::AtomicU64::new(1),
-        lookups: std::sync::atomic::AtomicUsize::new(0),
+        ..Default::default()
     });
     asm.ts_mgr.update_services(vec![svc.clone()]);
     svc

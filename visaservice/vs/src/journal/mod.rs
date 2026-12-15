@@ -398,13 +398,12 @@ impl Journal {
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
-        let stopped = || ServiceError::Internal("the journal's applier has stopped".into());
         if self.halted() {
-            return Err(stopped());
+            return Err(Self::stopped());
         }
         let joined = self.join_or_begin(op.id);
         let (reply, waiting) = match joined {
-            Err(waiting) => return waiting.await.map_err(|_| stopped()),
+            Err(waiting) => return waiting.await.map_err(|_| Self::stopped()),
             Ok(begun) => begun,
         };
         // Until it is queued, the operation is this call's: cancelled or
@@ -418,7 +417,7 @@ impl Journal {
         match self.read_outcome(&op.id).await? {
             // Checked again: the record may be that of a commit which stopped
             // the applier while this read waited.
-            Some(_) if self.halted() => return Err(stopped()),
+            Some(_) if self.halted() => return Err(Self::stopped()),
             Some(committed) => {
                 let _ = reply.send(committed);
             }
@@ -427,13 +426,18 @@ impl Journal {
                 self.tx
                     .send(Queued { op, reply })
                     .await
-                    .map_err(|_| stopped())?;
+                    .map_err(|_| Self::stopped())?;
                 // The applier answers it and ends its pending entry.
                 unqueued.disarm();
             }
         }
         drop(unqueued);
-        waiting.await.map_err(|_| stopped())
+        waiting.await.map_err(|_| Self::stopped())
+    }
+
+    /// The error a caller gets once the applier has stopped.
+    fn stopped() -> ServiceError {
+        ServiceError::Internal("the journal's applier has stopped".into())
     }
 
     /// Whether the applier has stopped for good: a commit stopped it, or
@@ -718,15 +722,38 @@ impl Journal {
         Ok(())
     }
 
-    /// The outcome record of operation `id`, if any, for a caller that must
-    /// not redo the work it does before the queue for an operation that has
-    /// committed (a policy install's preparation). Waits while the store does
-    /// not answer.
+    /// The outcome of operation `id` if it has been submitted, for a caller
+    /// that must not redo the work it does before the queue (a policy
+    /// install's preparation): answered as [Self::submit] answers a
+    /// duplicate. A pending operation is joined, so the outcome comes only
+    /// once it is applied; otherwise its outcome record, if any. `None`: no
+    /// operation of that identity is pending or recorded. Waits while the
+    /// store does not answer.
     ///
     /// ## Errors
-    /// A store error waiting cannot clear ([recoverable]).
-    pub(crate) async fn outcome_of(&self, id: &OpId) -> Result<Option<Committed>, StoreError> {
-        self.read_outcome(id).await
+    /// An internal error if the applier has stopped (a recorded outcome may
+    /// then be of a commit memory never followed), or a store error waiting
+    /// cannot clear ([recoverable]).
+    pub(crate) async fn outcome_of(&self, id: &OpId) -> Result<Option<Committed>, ServiceError> {
+        if self.halted() {
+            return Err(Self::stopped());
+        }
+        let pending = self
+            .pending
+            .lock()
+            .expect("journal pending lock poisoned")
+            .get(id)
+            .cloned();
+        if let Some(waiting) = pending {
+            return waiting.await.map(Some).map_err(|_| Self::stopped());
+        }
+        let recorded = self.read_outcome(id).await?;
+        // Checked again: the record may be that of a commit which stopped the
+        // applier while this read waited.
+        if recorded.is_some() && self.halted() {
+            return Err(Self::stopped());
+        }
+        Ok(recorded)
     }
 
     /// The outcome record of operation `id`, if any. Waits while the store

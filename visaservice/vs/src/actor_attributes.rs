@@ -602,6 +602,10 @@ pub(crate) enum InstallRefreshOutcome {
     Unknown,
 }
 
+/// How many actors the refresh before a policy install asks the stores about
+/// at once ([refresh_for_install]).
+pub(crate) const REFRESH_CONCURRENCY: usize = 16;
+
 /// The refresh before a policy install's queue (refresh-before,
 /// `journal::install`): for each actor at `addrs` that memory holds, ask every
 /// store in `stores` (the trusted services whose declaration the install
@@ -609,8 +613,10 @@ pub(crate) enum InstallRefreshOutcome {
 /// source vouched for before with the answer. Network-bound and outside every
 /// lock: it writes nothing, and the install's plan writes each result only
 /// over the actor it was refreshed from. `lookup_keys` are the candidate
-/// policy's lookup-identity keys. The actors are refreshed concurrently, each
-/// store in turn.
+/// policy's lookup-identity keys. Up to [REFRESH_CONCURRENCY] actors are
+/// refreshed at once, each asking the stores in turn, so a large network does
+/// not send every lookup to a store together: one that throttles or times out
+/// under a burst would leave valid attributes unknown.
 pub(crate) async fn refresh_for_install(
     asm: &Assembly,
     stores: &[std::sync::Arc<dyn TrustedServiceInterface>],
@@ -625,10 +631,11 @@ pub(crate) async fn refresh_for_install(
             (addr, InstallRefresh { read, outcome })
         })
     });
-    futures::future::join_all(refreshes)
-        .await
-        .into_iter()
+    use futures::StreamExt;
+    futures::stream::iter(refreshes)
+        .buffer_unordered(REFRESH_CONCURRENCY)
         .collect()
+        .await
 }
 
 /// One actor's refresh for [refresh_for_install]: ask each of `stores` in
