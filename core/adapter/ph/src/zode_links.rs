@@ -1354,7 +1354,9 @@ fn send_result(result: &Result<(), VSApiError>) -> SendResult {
 /// Each snapshot carries the loss epoch read just before it was taken. Once
 /// its sending ends, the reporter publishes that epoch, which releases the
 /// visa requests waiting in [ZodeLinkTable::wait_for_loss_reports] (F6): the
-/// loss barrier opens on the acknowledgement, or when the session is over.
+/// loss barrier opens on the acknowledgement, when the session is over, or on
+/// a refusal, which waiting would never turn into an acknowledgement
+/// (docs/ZODE_LINKS.md, "The F6 barrier releases when ...").
 pub async fn run_link_state_reporter<F, Fut>(asm: Arc<Assembly>, send: F)
 where
     F: Fn(Vec<zpr::vsapi_types::LinkStateReport>, u64) -> Fut,
@@ -2473,6 +2475,45 @@ pub(crate) mod tests {
                 assert!(asm.zode_links.record("f").is_none());
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 assert!(zode_connections(&asm).is_empty());
+            })
+            .await
+    }
+
+    /// Rule 12 and the reporting summary: forgetting a link that was listed
+    /// in the report (it has an outcome) asks for a report, so the next
+    /// snapshot leaves it out; forgetting one that was never listed does
+    /// not. This is what heals a report the visa service refused because it
+    /// still listed a peer a new policy dropped: the topology push that drops
+    /// the peer sends a fresh snapshot without it.
+    #[tokio::test(start_paused = true)]
+    async fn test_forgetting_a_listed_link_asks_for_a_report() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                let up = peer("up", "fd5a::21", 7109);
+                set_topology(&asm, vec![up.clone(), peer("dialing", "fd5a::22", 7110)]);
+                let link = record_of(&asm, "up").link_id.unwrap();
+                bring_up(&asm, link, "up");
+                let clear = || {
+                    asm.zode_links
+                        .report_pending
+                        .store(false, std::sync::atomic::Ordering::Release)
+                };
+                clear();
+
+                set_topology(&asm, vec![up]);
+                assert!(asm.zode_links.record("dialing").is_none());
+                assert!(
+                    !asm.zode_links.report_pending(),
+                    "a link never listed leaves the report as it is"
+                );
+
+                set_topology(&asm, vec![]);
+                assert!(asm.zode_links.record("up").is_none());
+                assert!(
+                    asm.zode_links.report_pending(),
+                    "a listed link leaving the topology is a change"
+                );
             })
             .await
     }
@@ -4340,6 +4381,46 @@ pub(crate) mod tests {
                 asm.zode_links.request_report();
                 tokio::time::sleep(REPORT_RETRY_MAX * 2).await;
                 assert_eq!(sent.borrow().len(), 2, "no session is not retried");
+            })
+            .await
+    }
+
+    /// A report the visa service refuses (`paramError`) is sent once and
+    /// not again, since a resend would be refused too, and its loss epoch is
+    /// published, so the loss barrier opens rather than hang. The next change
+    /// sends a fresh snapshot (see
+    /// [test_forgetting_a_listed_link_asks_for_a_report]).
+    #[tokio::test(start_paused = true)]
+    async fn test_a_refused_report_ends_the_resend_and_opens_the_barrier() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7168)]);
+                let link = answered_up(&asm, "b", 7268);
+                let refused = Err(VSApiError::CodedError(
+                    zpr::vsapi_types::ApiResponseError::new_code_msg(
+                        zpr::vsapi_types::ErrorCode::ParamError,
+                        "report lists more links than the policy declares",
+                    ),
+                ));
+                let sent = scripted_reporter(&asm, vec![Ok(()), refused]);
+                tokio::time::sleep(REPORT_COALESCE * 3).await;
+                assert_eq!(sent.borrow().len(), 1, "the up report");
+
+                asm.drop_peer(link);
+                let loss = asm
+                    .zode_links
+                    .loss_epoch
+                    .load(std::sync::atomic::Ordering::Acquire);
+                tokio::time::timeout(REPORT_RETRY_MIN, asm.zode_links.wait_for_loss_reports())
+                    .await
+                    .expect("the barrier opens on the refusal");
+                assert_eq!(*asm.zode_links.reported_epoch.borrow(), loss);
+                tokio::time::sleep(REPORT_RETRY_MAX * 2).await;
+
+                let sent = sent.borrow();
+                assert_eq!(sent.len(), 2, "the refused down is sent once: {sent:?}");
+                assert_eq!(sent[1].1[0].state, Reported::Down);
             })
             .await
     }

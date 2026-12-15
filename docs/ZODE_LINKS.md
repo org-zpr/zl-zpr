@@ -1682,18 +1682,30 @@ lives beside the visas in `VisaTable`.
 
 Decided while building it:
 
-- **The F6 barrier releases when the report is acknowledged, or when the
-  VS-API session is over** (zl-zipline#359). A report is resent until then
+- **The F6 barrier releases when the report is acknowledged, when the
+  VS-API session is over, or when the visa service refuses the report**
+  (zl-zipline#359). A report is resent until one of these
   (Reporting contract), so a visa request waits for a report the visa service
   has committed. With no VS-API session the report fails locally at once, so a
-  visa request never hangs on it. Each send is bounded by the RPC timeout, but snapshots go out one
+  visa request never hangs on it. A refusal (`paramError`, `invalidOperation`)
+  says the report itself is wrong, so a resend would be refused again and
+  waiting for it would keep the barrier closed for good; the reporter gives up
+  on that report and the next change sends a fresh one. This matches the
+  behaviour before the journal. Only one refusal happens without a Zode bug:
+  the report lists more links than the policy now declares, because a policy
+  install dropped a peer and the snapshot was taken before the Zode applied the
+  new topology. That topology push heals it: forgetting the dropped peer's
+  listed record asks for a report (rule 12), and the fresh snapshot is within
+  the count. In the window before the push a visa request can pass the barrier
+  without the loss being committed; that costs liveness only, since the Zode
+  revokes visas over a lost link itself (F3). Each send is bounded by the RPC timeout, but snapshots go out one
   at a time, in order, so the loss report can also wait behind earlier sends
   still queued (at most `REPORT_QUEUE_MAX`, each bounded the same way). A
   waiting request rechecks the current loss epoch whenever the reported epoch
   moves, so a second loss registered while it waits holds it until that report
   has returned too (core#110 review). Each snapshot carries
   the loss epoch read just before it was taken; the reporter publishes it once
-  the send returns.
+  sending that snapshot ends, by any of the three.
 - **A loss is registered before any revocation.** `drop_peer` registers it
   first, then revokes and withdraws, so a visa request that a withdrawal
   triggers already waits. Only a connection serving an up link record counts as
