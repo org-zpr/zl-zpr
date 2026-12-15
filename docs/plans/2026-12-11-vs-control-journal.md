@@ -174,8 +174,19 @@ For the J4 and J5 plans to take in before they start:
   rule.
 - **The install judges routes on the router as it stands.** A live visa is
   revoked if its path crosses a link going down or a node losing transit;
-  a whole path whose cost changed keeps its visa. J4's link scopes can
-  narrow the install's scope `All` mark if the 140 ms window ever matters.
+  a whole path whose cost changed keeps its visa, but the next install's
+  verdict compares it with the route the updated router picks and revokes
+  it then. Judging a recorded path on whether it is still usable, not on
+  whether it is the best, would settle it. J4's link scopes can narrow the
+  install's scope `All` mark if the 140 ms window ever matters.
+- **The install reads each connected node's VSS registration and docked
+  adapters one round trip at a time,** before its plan and under the mark.
+  On a local store that is part of the measured 100 ms; against a store
+  with a long round trip, 100 nodes could approach the relay's 5 s
+  bootstrap timeout. Batch the reads if a deployment's store is remote.
+- **The re-authentication deadline is computed when the install is
+  planned.** A commit the store holds back for longer than the window
+  lands with the deadline already passed.
 - **The revocation ledger is down to one writer:** administrative
   trusted-service changes (`admin_service`: a cache flush and a change
   notice). J5 moves them onto the applier and deletes the ledger, its

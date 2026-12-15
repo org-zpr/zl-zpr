@@ -1032,7 +1032,9 @@ to the control path keeps them passing:
   install takes down or removes, or an interior node the candidate does not
   make transit-capable. A visa whose path stays whole is kept even if the
   candidate's link costs would choose another route: re-routing live visas
-  is not an install's to decide.
+  is not an install's to decide. Open: the per-visa verdict compares a
+  visa's path with the route the router picks, so the next install, whose
+  router has the new costs, revokes such a visa.
 - **A join revokes what the attributes it drops allowed, in its commit
   (J3b).** A join at the address it carries that drops attributes of the
   actor stored there (a device-only authentication replacing a login)
