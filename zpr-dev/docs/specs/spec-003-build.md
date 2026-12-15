@@ -137,8 +137,11 @@ repositories:                  # 40-character shas, always
 resolved:                      # diagnostics
   built_at: 2026-12-01T19:24:40Z
   requested_ref: HEAD          # REF as given on the command line
-  host: { os: linux, arch: x86_64, rustc: "rustc 1.9x.y ...", cargo: "cargo 1.9x.y ...",
-          go: "go version go1.2x.y linux/amd64", capnp: "Cap'n Proto version 1.0.2" }
+  host: { os: linux, arch: x86_64 }
+  toolchains:                  # per repository, run where that repository built
+    zl-zpr: { rustc: "rustc 1.1xx.y ...", cargo: "cargo 1.1xx.y ...",
+              capnp: "Cap'n Proto version 1.0.2", go: "go version go1.2x.y linux/amd64" }
+    zl-zpr-coredns: { go: "go version go1.2x.y linux/amd64" }
   binaries:                    # one entry per staged binary
     - { name: ph, sha256: "...", bytes: 18234512, from: zl-zpr,
         version: "ph 0.8.0 (v0.2.0-33-g522971a6)" }   # first --version line, raw
@@ -155,7 +158,8 @@ resolved:                      # diagnostics
     netns: { status: passed, privilege: container, repos: {...} }  # privilege: userns | container (§5)
 ```
 
-`host:` holds the version line of each tool found. Normative behavior:
+`host:` holds the os and arch of the machine that built. `toolchains:` holds,
+per repository, the version line of each tool found. Normative behavior:
 
 - **The `zl-zpr` sha alone reproduces the inputs.** `zpr-dev build <sha>`
   resolves the same two shas, because the CoreDNS sha is read from that
@@ -174,7 +178,17 @@ resolved:                      # diagnostics
 - `sha256` per binary is for *comparison*, not a reproducibility claim.
   Reproducible **inputs** are guaranteed — same sources, same `Cargo.lock`;
   byte-identical binaries are not, because cargo output varies with toolchain
-  and path. The `host:` block records the toolchain that produced them.
+  and path. The `toolchains:` block records the toolchain that produced them.
+- **Each tool is asked where the build ran it** (zl-zipline#346). A
+  toolchain pin is resolved from the working directory
+  (`rust-toolchain.toml`, a `go.mod` `go` or `toolchain` line), so a tool
+  asked in the invoking directory can name a toolchain that built nothing.
+  The recipe table lists each repository's tools and their
+  worktree-relative directories: `rustc`, `cargo` and `capnp` at the
+  `zl-zpr` root, Go in `visaservice/zpr-dashboard` for `zl-zpr` and in
+  `work/coredns` (where its Makefile runs `go build`) for CoreDNS. A tool
+  not installed, or a directory a failed build never made, is absent, not an
+  error.
 - **Coverage is stated, never inferred** (zipline#87). `tests_requested`
   always records the literal `--test` value (`default` when the flag was
   absent). `tests_skipped` names every tier of §5 that did not execute, with
@@ -197,7 +211,9 @@ when the run proves the commit: the build succeeded, no tier was skipped
 tier `passed`. Any other run writes no file and prints one line,
 `no tag message: <the first note>` (or `build failed`). An absent file
 means the commit is not proven. The message holds both shas, the
-`zpr-dev build <sha> --test <value>` command with the time and toolchain,
+`zpr-dev build <sha> --test <value>` command with the time and toolchain
+(one `go` version when both repositories agree, else each named with its
+repository),
 one line per tier, the versions, the binary set and the notes; the title
 line and what changed are the operator's (§9.7).
 
