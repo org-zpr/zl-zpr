@@ -1611,6 +1611,36 @@ pub(crate) mod tests {
         assert!(revoked(&asm, node, visa).await, "the visa is revoked");
     }
 
+    /// After that install, the actor's next visa request is not granted on the
+    /// attribute it still holds from the dropped service, though a declared
+    /// service vends an attribute of the same name: only an attribute that
+    /// service vends itself could grant it (none here).
+    #[tokio::test]
+    async fn test_a_visa_request_after_an_install_dropping_its_service_is_refused() {
+        use crate::visareq_worker::{VisaDecision, process_visa_request_for_test};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        install_policy(&asm, policy_without_attrfile(dir.path())).await;
+
+        let pkt = zpr::vsapi_types::PacketDesc::new_tcp(
+            "fd5a:5052:4000::a",
+            "fd5a:5052:4000::b",
+            1234,
+            80,
+        )
+        .unwrap();
+        let decision = process_visa_request_for_test(asm.clone(), node, pkt)
+            .await
+            .unwrap();
+        assert!(matches!(decision, VisaDecision::Deny(..)), "refused");
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("red".to_string()),
+            "the actor still holds the dropped service's attribute"
+        );
+    }
+
     /// The same install keeps the core visas of a node holding an attribute
     /// from the dropped service, and lets its peering decide its bootstrap
     /// visa (none authorizes it here); its other visas are revoked.
