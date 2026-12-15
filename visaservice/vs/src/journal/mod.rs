@@ -2228,14 +2228,15 @@ mod tests {
         assert_eq!(held(&mut conn).await, None);
     }
 
-    /// The network the measurements run on, against a real ValKey (`valkey`):
-    /// 10,000 actors -- 100 nodes with 99 adapters each, one visa per adapter
-    /// -- stored the way the old paths store them. Returns the assembly, the
-    /// nodes and the adapters.
+    /// The network the measurements run on, against a real ValKey (`valkey`),
+    /// under the policy `policy` (a container): 10,000 actors -- 100 nodes
+    /// with 99 adapters each, one visa per adapter -- stored the way the old
+    /// paths store them. Returns the assembly, the nodes and the adapters.
     async fn measurement_network(
         valkey: &ValKey,
+        policy: Vec<u8>,
     ) -> (Arc<Assembly>, Vec<libeval::actor::Actor>, Vec<IpAddr>) {
-        use crate::assembly::tests::{make_policy, new_assembly_on};
+        use crate::assembly::tests::new_assembly_on;
         use crate::test_helpers::make_adapter_actor_defexp;
         use libeval::eval_result::{Direction, Hit};
         use libeval::route::Route;
@@ -2249,7 +2250,6 @@ mod tests {
             .await
             .unwrap();
         let db: Arc<dyn DbConnection> = Arc::new(crate::db::RedisDb::new(client, conn));
-        let policy = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
         let (asm, event_rx) =
             new_assembly_on(db, None, Some(policy), std::path::PathBuf::from(".")).await;
         std::mem::forget(event_rx);
@@ -2306,6 +2306,73 @@ mod tests {
         (asm, nodes, adapters)
     }
 
+    /// The policy the throughput and rejoin measurements run under: empty.
+    fn measurement_policy() -> Vec<u8> {
+        crate::assembly::tests::make_policy("2024-01-01T00:00:00Z", 1, Some("meta"))
+    }
+
+    /// A policy install on the 10,000-actor network ([measurement_network])
+    /// against a real ValKey (zl-zipline#358, plan "Measurements"). The
+    /// network runs under a policy that approves every node and allows no
+    /// flow; the install replaces it with another version of the same rules.
+    /// So the plan judges all 100 nodes and all 9,900 live visas, keeps every
+    /// node and revokes every visa (none is allowed): the commit writes a
+    /// revoke record for each. That is the costliest install that keeps the
+    /// nodes. The install logs its plan, commit and apply times, printed
+    /// here; the scope `All` mark is up from the start of its plan to the
+    /// end of its apply. The target is the tightest node timeout on a call
+    /// the applier carries out: a relay's `requestBootstrapVisas`, 5 s
+    /// (`libnode::vsconn::BOOTSTRAP_VISAS_TIMEOUT`); a join's
+    /// `authenticate` waits 30 s.
+    ///
+    /// Run with `cargo test --release -p vs --bin vs -- --ignored
+    /// journal::tests::measure_policy_install --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measurement: needs valkey-server, run in release"]
+    async fn measure_policy_install() {
+        use crate::event_mgr::tests::make_node_join_policy_version;
+        use std::time::Instant;
+        const TARGET: Duration = Duration::from_secs(5);
+        let valkey = start_valkey();
+        let (asm, nodes, adapters) =
+            measurement_network(&valkey, make_node_join_policy_version(None, 1)).await;
+        // From here on, so the install's own lines are printed: its plan,
+        // commit and apply times among them.
+        let _log = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+        let started = Instant::now();
+        install::tests::install_policy(&asm, make_node_join_policy_version(None, 2)).await;
+        let elapsed = started.elapsed();
+        println!(
+            "policy install: {} nodes, {} adapters, {} live visas judged in {elapsed:?}, prepare and queue included (target {TARGET:?})",
+            nodes.len(),
+            adapters.len(),
+            adapters.len()
+        );
+        assert!(
+            nodes.iter().all(|node| asm
+                .actor_mgr
+                .adapters_docked_at(node.get_zpr_addr().unwrap())
+                .len()
+                == 99),
+            "the install keeps every node and its adapters"
+        );
+        let mut revoked = 0;
+        for node in &nodes {
+            let node = node.get_zpr_addr().unwrap();
+            revoked += asm
+                .visa_mgr
+                .get_pending_revoke_visa_ids_for_node(node)
+                .await
+                .unwrap()
+                .len();
+        }
+        assert_eq!(revoked, adapters.len(), "the install revokes every visa");
+        assert!(elapsed < TARGET, "{elapsed:?} misses the target {TARGET:?}");
+    }
+
     /// The applier's throughput against a real ValKey (zl-zipline#356, plan
     /// "Measurements"). 10,000 actors -- 100 nodes with 99 adapters each, one
     /// visa per adapter -- and 3,000 disconnects queued at once: nine in ten
@@ -2323,7 +2390,7 @@ mod tests {
         const TARGET: f64 = 850.0;
 
         let valkey = start_valkey();
-        let (asm, _nodes, mut adapters) = measurement_network(&valkey).await;
+        let (asm, _nodes, mut adapters) = measurement_network(&valkey, measurement_policy()).await;
 
         // Spread the disconnects over every node.
         adapters.sort_by_key(|addr| match addr {
@@ -2384,7 +2451,7 @@ mod tests {
     async fn measure_rejoin_storm() {
         use std::time::Instant;
         let valkey = start_valkey();
-        let (asm, nodes, _adapters) = measurement_network(&valkey).await;
+        let (asm, nodes, _adapters) = measurement_network(&valkey, measurement_policy()).await;
         let joins = nodes.len();
         let addrs: Vec<IpAddr> = nodes
             .iter()

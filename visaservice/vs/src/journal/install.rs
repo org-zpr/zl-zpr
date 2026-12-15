@@ -26,7 +26,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use libeval::actor::Actor;
 use libeval::eval::EvalContext;
@@ -272,8 +272,11 @@ pub(super) async fn run(
     let topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
     // An install can revoke any visa: the mark goes up over all of them before
-    // the plan reads the visa set.
+    // the plan reads the visa set. From here until the operation ends, every
+    // visa request that overlaps it is refused; the timings logged when it
+    // is applied measure that window.
     let in_progress = asm.journal.mark.begin(Scope::All);
+    let started = Instant::now();
     let prepared = request
         .prepared
         .lock()
@@ -306,6 +309,7 @@ pub(super) async fn run(
             ))
         }
     };
+    let planned = started.elapsed();
     let vinst = prepared.as_ref().map(PreparedPolicy::vinst);
     let reply = Reply::PolicyInstall {
         phash: request.phash.clone(),
@@ -362,6 +366,7 @@ pub(super) async fn run(
             return Err(e);
         }
     };
+    let commit_done = started.elapsed();
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &gate,
@@ -376,7 +381,8 @@ pub(super) async fn run(
                 log_disconnected(node, DisconnectReason::Admin, committed.position);
             }
             apply(asm, &topo, applied, prepared, &actor_writes, &visa_writes);
-            info!(target: JOURNAL, "policy installed, vinst={vinst} (journal position {})", committed.position);
+            let applied = started.elapsed();
+            info!(target: JOURNAL, "policy installed, vinst={vinst} (journal position {}): plan {planned:?}, commit {:?}, apply {:?}", committed.position, commit_done - planned, applied - commit_done);
         }
         _ => {
             debug!(target: JOURNAL, "policy install at position {}: {:?}", committed.position, committed.outcome);
