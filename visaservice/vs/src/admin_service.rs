@@ -1191,34 +1191,16 @@ async fn flush_service_cache(
     }
     debug!(target: ADMIN, "DELETE /admin/services/{}/cache", svc_id);
 
-    // Clone the Arcs and drop the read guard before awaiting the flush.
-    let (ts_mgr, event_mgr, revocations) = {
-        let rstate = state.read().await;
-        (
-            rstate.asm.ts_mgr.clone(),
-            rstate.asm.event_mgr.clone(),
-            rstate.asm.revocations.clone(),
-        )
-    };
-    if !ts_mgr.has_source(&svc_id) {
+    // Clone the Arc and drop the read guard before awaiting the flush.
+    let asm = state.read().await.asm.clone();
+    if !asm.ts_mgr.has_source(&svc_id) {
         return StatusCode::NOT_FOUND;
     }
 
-    // The reloaded data can make live visas unacceptable: record the obligation
-    // durably before the reload, and hold its guard across it (zl-zipline#289). A
-    // failed record fails the request: nothing would re-check the visas.
-    let obligation = match revocations.begin(Obligation::attributes(Vec::new())).await {
-        Ok(guard) => guard,
-        Err(e) => {
-            error!(target: ADMIN, "could not record the revocation obligation for flushing {}: {}", svc_id, e);
-            return StatusCode::INTERNAL_SERVER_ERROR;
-        }
-    };
-    let flushed = ts_mgr.flush_one(&svc_id).await;
-    drop(obligation);
-    // Kick whatever the outcome: a failed reload may have changed part of the data.
-    event_mgr.kick_reconcile();
-
+    // The reloaded data can make live visas unacceptable; a failed record of
+    // the revocation obligation fails the request: nothing would re-check the
+    // visas.
+    let flushed = crate::actor_attributes::flush_and_revalidate(&asm, &svc_id).await;
     match flushed {
         Ok(()) => {
             info!(target: ADMIN, "flushed trusted service {}, revalidation queued", svc_id);

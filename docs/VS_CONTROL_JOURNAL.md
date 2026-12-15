@@ -1025,7 +1025,15 @@ to the control path keeps them passing:
   while the refresh ran). Unknown means no: the actor's visas are revoked unjudged,
   except its core visas and its bootstrap visas, which its peering decides.
   A connected node whose refresh failed is judged on its held attributes
-  (interim, until J5's housekeeper refreshes nodes). The refresh asks the
+  (interim, until J5's housekeeper refreshes nodes). A flush always reaches
+  the store that is published after it returns: a cache flush, or an empty
+  change notice, of a trusted service the install rebuilds that lands after
+  the install began preparing reaches only the store published then, so the
+  apply flushes the rebuilt store again once it is published, under the
+  revocation obligation, and queues the reconcile. The flush counts itself
+  before it picks its store and the apply reads the counts after it
+  publishes, so every flush is either seen by the apply or reaches the new
+  store itself. The refresh asks the
   stores about at most 16 actors at once, so a large network does not send
   them every lookup together.
 - **An install judges routes as they stand (J3b).** The plan judges each

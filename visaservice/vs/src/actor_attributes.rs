@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 
 use crate::assembly::Assembly;
 use crate::config::ATTRIBUTE_REFRESH_AHEAD;
+use crate::db::Obligation;
 use crate::error::ServiceError;
 use crate::logging::targets::VREQ;
 use crate::trusted_services::{
@@ -688,6 +689,27 @@ async fn refresh_one_for_install(
 /// How many times [refresh_actors] refreshes an actor that keeps changing while it
 /// is refreshed before it reports the refresh failed.
 const RECONCILE_REFRESH_ATTEMPTS: u32 = 3;
+
+/// Flush the trusted service `source` (reload its data) and queue the
+/// reconcile that re-checks the live visas against the reloaded data. The
+/// revocation obligation is recorded durably before the flush and held across
+/// it (zl-zipline#289), so a restart mid-way still re-checks the visas. The
+/// reconcile is queued whatever the outcome: a failed reload may have changed
+/// part of the data.
+///
+/// ## Errors
+/// The obligation cannot be recorded (nothing is flushed then), or the flush
+/// fails ([crate::trusted_services::TrustedServicesMgr::flush_one]).
+pub(crate) async fn flush_and_revalidate(asm: &Assembly, source: &str) -> Result<(), ServiceError> {
+    let obligation = asm
+        .revocations
+        .begin(Obligation::attributes(Vec::new()))
+        .await?;
+    let flushed = asm.ts_mgr.flush_one(source).await;
+    drop(obligation);
+    asm.event_mgr.kick_reconcile();
+    flushed
+}
 
 #[cfg(test)]
 mod tests {

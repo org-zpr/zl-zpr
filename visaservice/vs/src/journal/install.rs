@@ -114,10 +114,24 @@ pub async fn install(
     if let Some(committed) = asm.journal.outcome_of(&id).await? {
         return Ok(committed);
     }
-    let prepared = asm.policy_mgr.prepare_install(container).await?;
+    let prepared = prepare(asm, container).await?;
     let stores = prepared.changed_stores();
     let refreshed = refresh_before(asm, &prepared, &stores).await?;
     submit(asm, prepared, refreshed, id, by).await
+}
+
+/// Prepare the install of `container` before the queue
+/// ([crate::policy_mgr::PolicyMgr::prepare_install]), noting how many flushes
+/// of each trusted service had started before it began, so the apply can
+/// tell which rebuilt stores to flush again once they are published.
+///
+/// ## Errors
+/// See [crate::policy_mgr::PolicyMgr::prepare_install].
+async fn prepare(asm: &Assembly, container: Vec<u8>) -> Result<PreparedPolicy, ServiceError> {
+    let before = asm.ts_mgr.flush_counts();
+    let mut prepared = asm.policy_mgr.prepare_install(container).await?;
+    prepared.note_flushes(&before);
+    Ok(prepared)
 }
 
 /// Queue the install of `prepared`, with what the refresh before the queue
@@ -775,7 +789,8 @@ fn apply(
         asm.counters.incr(CounterType::HostnameClaimRejected);
     }
     apply_teardown(asm, topo, applied.teardown, actor_writes, visa_writes);
-    asm.policy_mgr.publish_prepared(prepared);
+    let flushed = asm.policy_mgr.publish_prepared(prepared);
+    reflush(asm, vinst, flushed);
     let links_down = applied.links.links_down.clone();
     let report = asm.topo_mgr.apply_policy_links(topo, applied.links);
     info!(target: JOURNAL, "policy install vinst={vinst}: links removed={} updated={} repaired={} orphaned={}, {} visa(s) revoked", report.links_removed, report.links_updated, report.links_repaired, report.orphaned_nodes.len(), applied.revoked);
@@ -799,6 +814,27 @@ fn apply(
         false
     });
     push_policy_to_nodes(asm, psnap, reached);
+}
+
+/// Flush again, now that they are published, the rebuilt stores of the
+/// trusted services `flushed` that were flushed while install `vinst` was
+/// prepared or queued ([crate::policy_mgr::PolicyMgr::publish_prepared]), and
+/// queue the reconcile, so a flush always reaches the store that is published
+/// after it returns. Detached: a reload may wait on a remote service, and the
+/// applier does not.
+fn reflush(asm: &Arc<Assembly>, vinst: u64, flushed: Vec<String>) {
+    if flushed.is_empty() {
+        return;
+    }
+    let asm = asm.clone();
+    tokio::spawn(async move {
+        for source in flushed {
+            info!(target: JOURNAL, "policy install vinst={vinst}: trusted service {source} was flushed meanwhile, flushing its new store");
+            if let Err(e) = crate::actor_attributes::flush_and_revalidate(&asm, &source).await {
+                error!(target: JOURNAL, "policy install vinst={vinst}: could not flush the new store of trusted service {source}: {e}");
+            }
+        }
+    });
 }
 
 /// The connected nodes the visa service can no longer reach: those with no
@@ -935,7 +971,7 @@ pub(crate) mod tests {
         container: Vec<u8>,
         stores: &[Arc<dyn TrustedServiceInterface>],
     ) -> Committed {
-        let prepared = asm.policy_mgr.prepare_install(container).await.unwrap();
+        let prepared = prepare(asm, container).await.unwrap();
         let refreshed = refresh_before(asm, &prepared, stores).await.unwrap();
         submit(
             asm,
@@ -957,7 +993,7 @@ pub(crate) mod tests {
         refreshed: Option<HashMap<IpAddr, InstallRefresh>>,
         id: OpId,
     ) -> Operation {
-        let prepared = asm.policy_mgr.prepare_install(container).await.unwrap();
+        let prepared = prepare(asm, container).await.unwrap();
         operation(prepared, refreshed, id, Requester::Service("test"))
     }
 
@@ -1241,6 +1277,97 @@ pub(crate) mod tests {
             deadline >= recovered + window,
             "the window starts when the commit lands, not when it was planned"
         );
+    }
+
+    /// A cache flush (or an empty change notice) of a trusted service that
+    /// lands while an install rebuilds that service is not lost: the flush
+    /// reached the store published then, not the install's rebuilt one, but
+    /// once the install publishes, the rebuilt store is flushed too. So an
+    /// attribute withdrawn before the flush is gone from the published store,
+    /// and the reconcile the flush queues revokes the visas relying on it.
+    /// Checked for a flush while the install prepares and for one between its
+    /// plan and its apply.
+    #[tokio::test]
+    async fn test_a_flush_during_an_install_reaches_the_published_store() {
+        use crate::test_helpers::{TrustedServiceSpec, make_trusted_services_policy};
+        for park in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let attrs = dir.path().join("attrfile.json");
+            std::fs::write(
+                &attrs,
+                r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
+            )
+            .unwrap();
+            let file_spec = |secs: u32| TrustedServiceSpec {
+                id: "attrfile",
+                api: "file",
+                expiration_seconds: Some(secs),
+                mappings: &["color -> user.color"],
+                identity: &[],
+                oidc: None,
+                attr_query: None,
+            };
+            let (asm, event_rx) = crate::assembly::tests::new_assembly_on(
+                Arc::new(FakeDb::new()),
+                None,
+                Some(make_trusted_services_policy(&[file_spec(3600)])),
+                dir.path().to_path_buf(),
+            )
+            .await;
+            std::mem::forget(event_rx);
+            let asm = Arc::new(asm);
+            let before = asm.policy_mgr.get_current_snapshot().vinst();
+            let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
+            let withdrawn = || async {
+                asm.ts_mgr
+                    .get_attributes_from_source_for_actor("attrfile", &alice)
+                    .await
+                    .iter()
+                    .all(|r| r.as_ref().is_ok_and(|attrs| attrs.is_empty()))
+            };
+            assert!(!withdrawn().await, "the store starts with alice's color");
+
+            // The install rebuilds the store, which reads alice's color; then
+            // the color is withdrawn and the service flushed.
+            let id = OpId::mint();
+            let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
+            if !park {
+                race_gate::disarm(&id.gate_addr());
+            }
+            let op = prepared_op(
+                &asm,
+                make_trusted_services_policy(&[file_spec(7200)]),
+                None,
+                id,
+            )
+            .await;
+            std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"alice": {}}}"#).unwrap();
+            let installing = tokio::spawn({
+                let asm = asm.clone();
+                async move { asm.journal.submit(&asm, op).await }
+            });
+            if park {
+                tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                    .await
+                    .expect("the install must reach its plan");
+                race_gate::disarm(&id.gate_addr());
+            }
+            asm.ts_mgr.flush_one("attrfile").await.unwrap();
+            resume.notify_one();
+            let committed = installing.await.unwrap().unwrap();
+            assert_eq!(committed.outcome, Outcome::Applied, "park={park}");
+            assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), before + 1);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !withdrawn().await {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the published store keeps a withdrawn attribute, park={park}")
+            });
+        }
     }
 
     /// Two installs prepared against the same policy: the first lands, and
