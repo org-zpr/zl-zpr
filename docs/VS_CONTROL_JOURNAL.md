@@ -1267,26 +1267,49 @@ to the control path keeps them passing:
   withdrawn if the adapter is admitted again at the same node before it is
   delivered; it then ends the new session, which fails closed. No adapter
   docks on a Zode (org-zpr/zl-zipline#234).
-- **A VSS worker serves one registration (J4b).** A worker carries the VSS
-  registration it was started for, and sends nothing once that is no
-  longer the node's current one: before every command, heartbeat and part
-  of a push it checks, and exits if not. A registration replaces the node's
-  worker in the map in one step; a stop removes the entry at once and tells
-  the worker to stop without waiting. Every caller that stops a worker
-  forgets the node's registration first, so a stop that cannot be queued
-  still ends the worker at its next check. A failed connect is tried again
-  with backoff (1 s doubling to 30 s) while the registration is current.
-  No worker generation is needed: what a worker's acks change is fenced by
-  the registration (the topology-ack's plan).
-- **A ping registers a node only under the session it checked (J4b).** A
-  `ping` that finds a node with a stored VSS but no registration (after a
-  restart) registers it for the worker it starts. The liveness check runs
-  under the topology state's lock, together with the registration, and
-  every session end (a disconnect, a fresh join, a bootstrap request's end
-  of the previous join) applies its actor change before it forgets the
-  registration, so a late ping never undoes a session end. A ping that
-  finds the node registered but its worker gone starts one under the
-  current registration.
+- **One delivery record per node (J4b).** A node's VSS registration, the
+  address of its VSS and the handle of the worker that serves it are one
+  entry in the topology state (`NodeTopologies`), under its one mutex. The
+  entry is created, replaced and removed only in one locked step, and there
+  is no separate worker map: a registration starts its worker in the step
+  that records it, and replacing or forgetting the entry tells the old
+  worker to stop, without waiting. So a registration has exactly one
+  worker, and that worker's endpoint is the registration's. A worker sends
+  nothing once its registration is no longer the node's current one: it
+  checks before every command and heartbeat, and exits if not. Each push
+  reads its right to send and what it sends in the same locked step (the
+  policy its services list is built from, and its topology), then builds
+  and sends outside the lock; the pending authentication requests are read
+  outside it, as their lock comes first, and are acked only under the
+  current registration. An operation that ends a registration forgets it
+  before it publishes anything the node must not get: an install forgets
+  the nodes it cuts off, judged by the candidate policy, before it
+  publishes the candidate. A worker that checked before the forget sends
+  only the old policy, which the node was entitled to; one that checks
+  after finds its registration gone. A failed connect is tried again with
+  backoff (1 s doubling to 30 s) while the registration is current. No
+  worker generation is needed: what a worker's acks change is fenced by the
+  registration (the topology-ack's plan, and the authentication requests'
+  acks).
+- **A registration is set only at apply (J4b).** The journal's applier is
+  the only writer of registrations, and each one is the log position of
+  the operation that set it (a `registerVss`, or a `resumeVss`), written
+  at that operation's apply. So every registration number is distinct, a
+  replacement always changes it, and a replaced worker's sends and acks are
+  told apart from its replacement's by number alone. A `ping` that finds
+  its node with a stored VSS but no registration with a live worker (after
+  a restart, a cut-off, or a worker that gave up on missed VSS pings)
+  queues a `resumeVss` naming the node and the session it came in, and does
+  not wait: a ping has nothing to reply with. The VSS address is read on
+  the applier before its plan, so it is the one the last `registerVss`
+  committed. Its plan supersedes it if that session has ended, which every
+  session end applies in order, or if the node already has a registration
+  with a live worker, which is how a duplicate ends; it costs one commit.
+  Its commit holds the outcome and the summary and no store key; its apply
+  registers the node at its own position and starts the worker at once.
+  Chosen over a ping that registers the node itself: such a ping minted its
+  number from the last committed position, which a `registerVss` between
+  its commit and its apply shares, so two workers could serve one number.
 
 ## Implementation status
 
@@ -1354,7 +1377,9 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   node joins again and that join issues it.
 - The deliverer is the VSS worker (J4b, org-zpr/zl-zipline#359): every push
   to a node is built when it is sent and sent until acked, authentication
-  requests to nodes are desired state, and a worker serves one registration
-  (Design decisions, above). The authentication sweep still sends its own
-  revocations and re-authentication requests once per sweep, until J5.
+  requests to nodes are desired state, a node's registration and its worker
+  are one delivery record, and a ping that finds no live worker queues a
+  `resumeVss` operation (Design decisions, above). The authentication sweep
+  still sends its own revocations and re-authentication requests once per
+  sweep, until J5.
 - Everything else in this document is still to come.

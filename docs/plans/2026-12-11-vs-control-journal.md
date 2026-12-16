@@ -221,12 +221,23 @@ For the J4 and J5 plans to take in before they start:
 - **The sweep and the install both ask for re-authentication.** The
   install's request is pending until the node acks it; the sweep asks
   again every pass while an actor owes it. J5 should keep one of the two.
-- **A worker serves one registration.** It checks, before every send, that
-  its registration is the node's current one, and exits otherwise. Every
-  stop forgets the registration first. A ping registers a node only while
-  the session it checked is live, which relies on every session end
-  applying its actor change before it forgets the registration: a new
-  session-ending path must keep that order.
+- **One delivery record per node; registrations are set only at apply.**
+  A node's registration, its VSS address and its worker are one entry,
+  written only by the applier, at the log position of the operation that
+  sets it. A ping that finds no live worker queues a `resumeVss`; its plan
+  checks the session in order, so it relies on every session end applying
+  its actor change before it forgets the registration: a new session-ending
+  path must keep that order, and must forget the registration before it
+  publishes anything the node must not get. J5's housekeeper and J6 must
+  add no other writer of registrations: anything that starts a worker goes
+  through an operation's apply.
+- **The class that took three passes.** "Who serves a node, and what may it
+  be sent" came back three times in J4b's reviews: a stale VSS address, a
+  second worker under one registration, and a ping minting a registration
+  number a `registerVss` shared. The cause was one: a writer of
+  registration state outside the applier, minting an epoch from a counter
+  it did not own. A J5 or J6 change that reads or sets an epoch outside the
+  applier should be checked against that first.
 - **Left for J6's docs pass.** `docs/VISA_SERVICE.md`, `docs/ROUTING.md`
   and `docs/ZODE_LINKS.md` describe `main`: their code maps still name the
   policy pass's `push_policy_to_nodes` in `event_mgr.rs` and
@@ -234,8 +245,10 @@ For the J4 and J5 plans to take in before they start:
   refused link-state report releases the Zode's loss barrier (J4a, an
   accepted limit); its record goes into the spec's Design decisions. A
   re-proposal bumps both ends at once (J4a, accepted).
-- **Measured.** Nothing new: no push or worker change runs on the
-  applier.
+- **Measured.** No push runs on the applier. One new operation,
+  `resumeVss`, commits only for a ping that finds no live worker (after a
+  restart, a cut-off or a worker exit), and once its worker is live later
+  pings commit nothing; an idle network commits none.
 
 ### Interim rule while paths move
 
@@ -270,14 +283,14 @@ What each step left, so far:
   visa store's writes, for the revocations in its commit. The report handler
   no longer holds the topology operation lock: it decodes and validates the
   snapshot, then queues it, and the applier orders reports by their `seq`.
-  `NodeTopologies` keeps its own mutex; the applier is its only writer
-  except a `ping` after a restart, which registers its node at the current
-  position for the worker it starts.
-- **J4b:** no lock is added. A ping registers a node only after checking,
-  under `NodeTopologies`' mutex, that the session it checked is still live;
-  every session end applies its actor change before it forgets the
-  registration. The pending authentication requests (`node_auth`) keep
-  their own mutex, written by the applier and acked by the VSS workers.
+  `NodeTopologies` keeps its own mutex.
+- **J4b:** no lock is added. `NodeTopologies` holds each node's delivery
+  record (registration, VSS address, worker), and the applier is its only
+  writer: a ping that finds no live worker queues a `resumeVss` operation,
+  which takes the topology operation lock as a `registerVss` does. The
+  pending authentication requests (`node_auth`) keep their own mutex,
+  written by the applier and acked by the VSS workers; it is taken before
+  `NodeTopologies`', never after.
 
 ## Merge gates
 
@@ -322,7 +335,7 @@ that must make it pass in its row; J0 found none.
 | 5. Outbound VSS connections bind `vs_addr` | Kept | none | A socket bind, below the interfaces the harness drives; `vss_worker` test `vss_connect_originates_from_vs_addr` covers it. |
 | 6. Bootstrap visas, on demand | Kept | `e06_only_the_relay_gets_bootstrap_visas`, `e06_a_rejoin_ends_the_previous_session` | J2a: the request is one control operation (`journal::tests` in `journal/bootstrap.rs`: whole or absent across a crash at each step, a lost reply and a cancelled caller; one landing for a retried identity; the mark over the joiner; no core visa for the session it ends; a pair withdrawn before the reply is not handed over). The `e06` tests run unchanged. |
 | 7. The relay hosts the visa service | Kept | `e07_the_first_node_is_the_relay` | J2a: `registerVss` is a control operation (`journal/register_vss.rs` tests); `e07` runs unchanged. |
-| 8. A policy pass never waits on a node's VSS | Kept | `e08_a_hung_node_delays_only_its_own_pushes`, `e08_no_push_to_a_node_the_pass_cut_off` | J4's deliverer takes the pushes over; the promise stays. J3b: the pass is gone; the install's apply pushes without waiting on a node (`journal/install.rs` tests `test_an_install_does_not_wait_on_a_hung_vss`, `test_an_install_sends_nothing_to_a_node_it_cut_off`). J4a: an install no longer sends topology itself (the node's VSS worker sends its new topology version), so `e08_a_hung_node_delays_only_its_own_pushes` waits for any of the install's pushes to the hung node, not for its topology; the promise is unchanged. J4b: the deliverer took the pushes over: an install records a re-authentication request per node and nudges its worker, which builds services and topology when it sends and sends until acked (`vss_worker/delivery_tests.rs`); a cut-off node's registration is forgotten and its worker stopped, so it is sent nothing. Both `e08` tests run unchanged. |
+| 8. A policy pass never waits on a node's VSS | Kept | `e08_a_hung_node_delays_only_its_own_pushes`, `e08_no_push_to_a_node_the_pass_cut_off` | J4's deliverer takes the pushes over; the promise stays. J3b: the pass is gone; the install's apply pushes without waiting on a node (`journal/install.rs` tests `test_an_install_does_not_wait_on_a_hung_vss`, `test_an_install_sends_nothing_to_a_node_it_cut_off`). J4a: an install no longer sends topology itself (the node's VSS worker sends its new topology version), so `e08_a_hung_node_delays_only_its_own_pushes` waits for any of the install's pushes to the hung node, not for its topology; the promise is unchanged. J4b: the deliverer took the pushes over: an install records a re-authentication request per node and nudges its worker, which builds services and topology when it sends and sends until acked (`vss_worker/delivery_tests.rs`); a cut-off node's registration is forgotten, and its worker stopped, before the install publishes the policy, and a worker reads its right to send and the policy in one locked step, so a cut-off node is sent nothing of the new policy even by a worker that checked before the install (`test_a_cut_off_node_gets_nothing_of_the_new_policy`). Both `e08` tests run unchanged. |
 | 9. A by-ID fetch returns the node's pending copy | Kept | `e09_a_by_id_fetch_returns_the_pending_copy` | |
 | 10. A departed Zode is removed after a grace (#284) | Kept | `e10_a_departed_zode_is_removed_after_the_grace`, `e10_a_link_back_up_within_the_grace_keeps_the_zode`, `e10_a_graceful_stop_deregisters_at_once` | |
 | 11. A lost attribute re-checks the live visas (#265) | Kept; change notices changed (J5) | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | |
