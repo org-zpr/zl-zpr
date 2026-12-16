@@ -1354,13 +1354,21 @@ to the control path keeps them passing:
   handler queue and waits until the handler has done it. A call of the old
   session still queued is then handled before the change, or refused, and
   never lands after it. The visa service starts the new session's worker
-  only once `registerVss` applies, so a connect sent before the boundary is
-  judged in the old session even when the handler reads it late. What this
+  only once `registerVss` applies. A connect the handler has received
+  before the boundary is judged in the old session. One still in the
+  node's RPC layer at the boundary is judged in the new session; with
+  registrations in order, that only lets the old worker be heard until the
+  next registration's connect, as "What this leaves" below says. It can
+  lock the new worker out until the node's next session end only if the
+  next registration is lower. That needs a wiped store, and so a new
+  process: the old one stops at its first commit and exits at its next
+  lock renewal. Then either the old process is still alive, or the node
+  held its connect, received but unhandled, through a whole rejoin. What this
   leaves: after the boundary only a worker of a visa service process still
   running can connect; it is heard until the next registration's connect,
-  whose worker then sends the current state over it. A wiped store under
-  two live processes, where the next registration can be lower, is outside
-  this guarantee ("The takeover window is accepted"). One worker per registration (above) becomes
+  whose worker then sends the current state over it. A wiped store, where
+  the next registration can be lower, is outside this guarantee ("The
+  takeover window is accepted"). One worker per registration (above) becomes
   efficiency, not safety. Chosen over versioning each payload, which covers
   two calls of six and puts a version on each, and over aborting the old
   worker's connection at replacement, which cannot recall bytes already
