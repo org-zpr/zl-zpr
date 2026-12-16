@@ -56,6 +56,10 @@ pub struct Assembly {
     /// was last proposed to its owner. In memory only. See
     /// [crate::node_topology].
     pub node_topologies: crate::node_topology::NodeTopologies,
+    /// The authentication revocations and re-authentication requests each
+    /// node is to be sent, until it acks them. In memory only. See
+    /// [crate::node_auth].
+    pub auth_requests: crate::node_auth::AuthRequests,
     /// Durable visa-revocation obligations and the barrier that orders their writers
     /// against the reconciler (zl-zipline#289). See [crate::revocation].
     pub revocations: Arc<RevocationLedger>,
@@ -325,6 +329,7 @@ pub mod tests {
             observed_substrate: Default::default(),
             lan_candidates: Default::default(),
             node_topologies: Default::default(),
+            auth_requests: Default::default(),
             revocations: Arc::new(RevocationLedger::new(
                 db_handle_for_tests.clone(),
                 ledger_actor_reader,

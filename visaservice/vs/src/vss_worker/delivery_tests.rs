@@ -7,9 +7,12 @@
 //! `fd5a:5052:e4::/48`, which no other test uses (race gates are keyed by
 //! address), one subnet per test.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use zpr::vsapi_types::ServiceDescriptor;
+
+use crate::node_auth::AuthRequest;
 
 use crate::test_harness::{Harness, Net, NodeConn, NodeMsg, Reply, StubVss, local};
 
@@ -195,6 +198,111 @@ async fn test_a_refused_services_push_is_sent_again_until_acked() {
         let acked = services_sent(&a.vss.received()).len();
         tokio::time::sleep(HEARTBEATS).await;
         assert_eq!(services_sent(&a.vss.received()).len(), acked);
+    })
+    .await;
+}
+
+/// How many calls of `kind` (`revokeAuthentication` or
+/// `requestAuthentication`) naming `actor` `msgs` holds.
+fn auth_calls(msgs: &[NodeMsg], kind: AuthRequest, actor: IpAddr) -> usize {
+    msgs.iter()
+        .filter(|m| match (kind, m) {
+            (AuthRequest::Revoke, NodeMsg::RevokeAuth(addrs))
+            | (AuthRequest::Reauthenticate, NodeMsg::RequestAuth(addrs)) => addrs.contains(&actor),
+            _ => false,
+        })
+        .count()
+}
+
+/// An authentication revocation is desired state: recorded for `a` (as the
+/// denylist's add records one for an adapter docked at a node that stays),
+/// it is sent while `a` refuses it, again once `a` acks it, and then no more.
+#[tokio::test]
+async fn test_an_auth_revocation_is_sent_until_acked() {
+    local(async {
+        let (h, nodes) = joined(&net(4)).await;
+        let a = &nodes[1];
+        let adapter: IpAddr = "fd5a:5052:e4:4::99".parse().unwrap();
+
+        a.vss.set_reply(Reply::Refuse);
+        h.asm
+            .auth_requests
+            .add(AuthRequest::Revoke, a.addr, &[adapter]);
+        a.vss
+            .wait_for("the revocation, refused", |msgs| {
+                (auth_calls(msgs, AuthRequest::Revoke, adapter) > 0).then_some(())
+            })
+            .await;
+        a.vss.set_reply(Reply::Ack);
+        let refused = auth_calls(&a.vss.received(), AuthRequest::Revoke, adapter);
+        a.vss
+            .wait_for("the revocation sent again", |msgs| {
+                (auth_calls(msgs, AuthRequest::Revoke, adapter) > refused).then_some(())
+            })
+            .await;
+        crate::test_harness::eventually("the revocation acked", || async {
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Revoke, &a.addr)
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+
+        let acked = auth_calls(&a.vss.received(), AuthRequest::Revoke, adapter);
+        tokio::time::sleep(HEARTBEATS).await;
+        assert_eq!(
+            auth_calls(&a.vss.received(), AuthRequest::Revoke, adapter),
+            acked,
+            "an acked revocation was sent again"
+        );
+    })
+    .await;
+}
+
+/// An install's re-authentication request is desired state: each node the
+/// install keeps is to be asked, and stays to be asked while it refuses the
+/// request, until it acks it.
+#[tokio::test]
+async fn test_an_install_asks_each_node_to_reauthenticate_until_acked() {
+    local(async {
+        let base = net(5);
+        let (h, nodes) = joined(&base).await;
+        let (a, b) = (&nodes[1], &nodes[2]);
+
+        a.vss.set_reply(Reply::Refuse);
+        assert!(h.install(&with_oidc(base, "idp")).await.is_success());
+        a.vss
+            .wait_for("a's re-authentication request, refused", |msgs| {
+                (auth_calls(msgs, AuthRequest::Reauthenticate, a.addr) > 0).then_some(())
+            })
+            .await;
+        tokio::time::sleep(HEARTBEATS).await;
+        assert_eq!(
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Reauthenticate, &a.addr)
+                .iter()
+                .map(|(actor, _)| *actor)
+                .collect::<Vec<_>>(),
+            [a.addr],
+            "a refused the request: it is still to be asked"
+        );
+
+        a.vss.set_reply(Reply::Ack);
+        for node in [a, b] {
+            crate::test_harness::eventually(
+                &format!("{} acked the request", node.addr),
+                || async {
+                    h.asm
+                        .auth_requests
+                        .pending(AuthRequest::Reauthenticate, &node.addr)
+                        .is_empty()
+                        .then_some(())
+                },
+            )
+            .await;
+        }
     })
     .await;
 }

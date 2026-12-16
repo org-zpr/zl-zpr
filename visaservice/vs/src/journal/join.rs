@@ -658,9 +658,11 @@ fn apply(
         asm.actor_mgr.forget_reset_node(&addr, &plan.removed);
         asm.topo_mgr.forget_node(topo, &addr);
         // A fresh process holds no topology: until it registers its VSS and
-        // acks one, its peers are not told to dial it. A reconnect keeps its
-        // registration, and its VSS worker keeps serving it.
+        // acks one, its peers are not told to dial it. Nor does it hold the
+        // authentications requests pending for it were about. A reconnect
+        // keeps its registration, and its VSS worker keeps serving it.
         asm.node_topologies.forget(&addr);
+        asm.auth_requests.forget(&addr);
     }
     if plan.docks_vs
         && asm

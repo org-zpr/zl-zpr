@@ -46,6 +46,7 @@ use crate::counters::CounterType;
 use crate::db::{DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, ReauthObligation, ReauthRepo};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
+use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, PreparedPolicy};
 use crate::topology_mgr::{LinkPlan, TopoOps};
 use crate::trusted_services::TrustedServiceInterface;
@@ -810,39 +811,27 @@ fn nodes_cut_off(
 }
 
 /// Have each of `nodes` brought up to the installed policy over its VSS:
-/// its worker is nudged, and builds the node's auth-services list (OIDC
-/// providers are declared in policy) and topology from current state when it
-/// sends ([crate::vss_worker]), so a later install's state is never
-/// overtaken by this one's. Each node is also asked to re-authenticate
-/// itself and the adapters docked at it under the new generation
-/// (zipline#123).
+/// each is to be asked to re-authenticate itself and the adapters docked at
+/// it under the new generation (zipline#123), which is recorded as pending
+/// for it ([crate::node_auth]), and its worker is nudged. The worker builds
+/// the node's auth-services list (OIDC providers are declared in policy) and
+/// topology from current state when it sends, and sends what is pending
+/// until the node acks it ([crate::vss_worker]), so a later install's state
+/// is never overtaken by this one's.
 ///
-/// Detached, one task per node (g101): a node whose VSS is slow or
-/// unreachable delays only its own calls, never the applier. A node without a
-/// worker gets its services and topology when its worker starts. Failures are
-/// logged: the deadline rule in `auth_sweep` asks again whoever still owes the
-/// re-authentication.
-fn push_policy_to_nodes(asm: &Arc<Assembly>, nodes: Vec<IpAddr>) {
+/// Nothing here waits on a node (g101): a node whose VSS is slow or
+/// unreachable delays only its own worker, never the applier. A node without
+/// a worker gets all of this when its worker starts.
+fn push_policy_to_nodes(asm: &Assembly, nodes: Vec<IpAddr>) {
     for node in nodes {
-        let Some(vss) = asm.vss_mgr.get_handle(&node) else {
-            continue;
-        };
-        vss.nudge();
         let mut actors = vec![node];
         actors.extend(asm.actor_mgr.adapters_docked_at(&node));
-        tokio::spawn(async move {
-            let asked = actors.len();
-            debug!(target: JOURNAL, "requesting re-authentication of {asked} actor(s) via node {node}");
-            match vss.request_auths(actors).await {
-                Ok(accepted) if accepted == asked => {}
-                Ok(accepted) => {
-                    warn!(target: JOURNAL, "node {node} accepted re-authentication of {accepted} of {asked} actor(s)");
-                }
-                Err(e) => {
-                    error!(target: JOURNAL, "failed to request_auths on node {node}: {e}")
-                }
-            }
-        });
+        debug!(target: JOURNAL, "node {node} is to ask {} actor(s) to re-authenticate", actors.len());
+        asm.auth_requests
+            .add(AuthRequest::Reauthenticate, node, &actors);
+        if let Some(vss) = asm.vss_mgr.get_handle(&node) {
+            vss.nudge();
+        }
     }
 }
 

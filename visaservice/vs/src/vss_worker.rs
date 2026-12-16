@@ -26,6 +26,7 @@ use crate::counters::CounterType;
 use crate::error::{ServiceError, VssSyncError};
 use crate::logging::targets::VSS;
 use crate::net_mgr;
+use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, ResolvedPeer};
 use crate::vss::VssCmd;
 
@@ -291,9 +292,11 @@ async fn do_housekeeping(
 
 /// Push `node_addr` what it should hold and has not acked, each part built
 /// from current state now: its configuration and its services list, each
-/// sent while it differs from what the node last acked ([Acked]), then its
-/// topology ([send_topology]). Called at every heartbeat and on a
-/// [VssCmd::Push]; a part that fails is sent again the next time.
+/// sent while it differs from what the node last acked ([Acked]), its
+/// topology ([send_topology]), then the authentication revocations and
+/// re-authentication requests pending for it ([send_auth_requests]). Called
+/// at every heartbeat and on a [VssCmd::Push]; a part that fails is sent
+/// again the next time.
 async fn push_desired(
     acked: &mut Acked,
     asm: &Arc<Assembly>,
@@ -304,6 +307,40 @@ async fn push_desired(
     send_configuration(acked, asm, node_addr, vss_handle).await;
     send_services(acked, asm, node_addr, vss_handle).await;
     send_topology(asm, node_addr, registration, vss_handle).await;
+    send_auth_requests(asm, node_addr, AuthRequest::Revoke, vss_handle).await;
+    send_auth_requests(asm, node_addr, AuthRequest::Reauthenticate, vss_handle).await;
+}
+
+/// Send `node_addr` the requests of `kind` pending for it
+/// ([crate::node_auth::AuthRequests]), and remove them once it acks. An
+/// answered request is acked whole: the node skips the addresses it does not
+/// know (contract K1), and would skip them again. A refusal or a failed call
+/// leaves them pending, for the next push.
+async fn send_auth_requests(
+    asm: &Assembly,
+    node_addr: &IpAddr,
+    kind: AuthRequest,
+    vss_handle: &v1::v_s_s_handle::Client,
+) {
+    let sent = asm.auth_requests.pending(kind, node_addr);
+    if sent.is_empty() {
+        return;
+    }
+    let addrs: Vec<IpAddr> = sent.iter().map(|(addr, _)| *addr).collect();
+    let answered = match kind {
+        AuthRequest::Revoke => vss_do_revoke_auths(vss_handle, &addrs).await,
+        AuthRequest::Reauthenticate => vss_do_request_auths(vss_handle, &addrs).await,
+    };
+    match answered {
+        Ok(processed) => {
+            debug!(target: VSS, "node {node_addr} acked {kind:?} of {processed} of {:?}", addrs);
+            asm.auth_requests.acked(kind, node_addr, &sent);
+        }
+        Err(e) => {
+            warn!(target: VSS, "node {node_addr} did not ack {kind:?} of {addrs:?}, sending it again: {e}");
+            asm.counters.incr(CounterType::VssErrors);
+        }
+    }
 }
 
 /// If there are pending visas for this node, use VSS api to send them over.

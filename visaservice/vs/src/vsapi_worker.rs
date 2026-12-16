@@ -508,12 +508,14 @@ pub(crate) fn session_start_pair_change(
 
 /// The steps of a VS-API session end of `node` (a disconnect, or a rejoin that ends the
 /// previous session), run under the caller's topology guard: forget the session's LAN
-/// candidate (its change history stays, H5) and its VSS registration, and drop the pair
-/// keys of `node`'s pairs, so the map holds no key of a session that is gone. The next
-/// session start mints fresh ones ([session_start_pair_change]).
+/// candidate (its change history stays, H5), its VSS registration and the
+/// authentication requests pending for it, and drop the pair keys of `node`'s pairs, so
+/// the map holds no key of a session that is gone. The next session start mints fresh
+/// ones ([session_start_pair_change]).
 pub(crate) fn session_end_pair_change(asm: &Assembly, ops: &TopoOps<'_>, node: &IpAddr) {
     asm.lan_candidates.forget(node);
     asm.node_topologies.forget(node);
+    asm.auth_requests.forget(node);
     asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
 }
 

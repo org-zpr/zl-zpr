@@ -4766,10 +4766,7 @@ pub(crate) mod tests {
     // ---- bootstrap-key revocation endpoints (zipline#136) ----
 
     use crate::test_helpers::make_adapter_actor;
-    use crate::vss::VssCmd;
-    use std::sync::Mutex;
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     /// Add an adapter docked at `node`, admitted by bootstrap under `cn`.
     async fn add_bootstrap_adapter(asm: &Arc<Assembly>, zpr_addr: &str, node: &IpAddr, cn: &str) {
@@ -4785,30 +4782,6 @@ pub(crate) mod tests {
             .add_adapter_via_node(&actor, node, &Default::default())
             .await
             .unwrap();
-    }
-
-    /// Install a fake VSS handle for `node` that acks every revoke, recording
-    /// the address batches it saw.
-    fn install_acking_vss(asm: &Arc<Assembly>, node: IpAddr) -> Arc<Mutex<Vec<Vec<IpAddr>>>> {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node, cmd_tx);
-        let revokes = Arc::new(Mutex::new(Vec::new()));
-        let revokes_task = revokes.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    VssCmd::RevokeAuthsByZprAddr(addrs, resp_tx) => {
-                        revokes_task.lock().unwrap().push(addrs.clone());
-                        let _ = resp_tx.send(Ok(addrs.len()));
-                    }
-                    VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
-                        let _ = resp_tx.send(Ok(addrs.len()));
-                    }
-                    _ => {}
-                }
-            }
-        });
-        revokes
     }
 
     /// One admin request with an optional JSON body; returns the response.
@@ -4853,7 +4826,6 @@ pub(crate) mod tests {
             .unwrap();
         add_bootstrap_adapter(&asm, "fd5a:5052::62", &node, "laptop-7.zpr").await;
         add_bootstrap_adapter(&asm, "fd5a:5052::63", &node, "innocent.zpr").await;
-        let revokes = install_acking_vss(&asm, node);
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);
@@ -4884,17 +4856,16 @@ pub(crate) mod tests {
             "the response lists exactly the actors the CN admitted"
         );
 
-        // The add removed the actor in its commit, and the docking node is
-        // asked, on a task of its own, to drop its authentication; only the
-        // denylisted CN's actor is gone.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while revokes.lock().unwrap().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the docking node is told");
-        assert_eq!(revokes.lock().unwrap().as_slice(), &[vec![bad]]);
+        // The add removed the actor in its commit, and the docking node is to
+        // be asked to drop its authentication: pending for the node, which its
+        // VSS worker sends until it acks; only the denylisted CN's actor is gone.
+        let pending: Vec<IpAddr> = asm
+            .auth_requests
+            .pending(crate::node_auth::AuthRequest::Revoke, &node)
+            .into_iter()
+            .map(|(addr, _)| addr)
+            .collect();
+        assert_eq!(pending, vec![bad]);
         assert!(
             asm.actor_mgr
                 .get_actor_by_zpr_addr(&bad)
