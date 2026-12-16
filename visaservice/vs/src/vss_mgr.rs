@@ -35,6 +35,8 @@ pub struct VssHandle {
     cmd_tx: mpsc::Sender<VssCmd>,
     /// The node's VSS registration the worker serves.
     registration: u64,
+    /// The VSS address the worker connects to.
+    vss_addr: SocketAddr,
 }
 
 enum Job {
@@ -118,6 +120,7 @@ impl VssMgr {
         Ok(VssHandle {
             cmd_tx,
             registration,
+            vss_addr: *vss_addr,
         })
     }
 
@@ -142,7 +145,7 @@ impl VssMgr {
     ) -> Result<(), VssSyncError> {
         let worker = self.queue_worker(asm, node_addr, vss_addr, registration, delay)?;
         if let Some(old) = self.workers.insert(*node_addr, worker) {
-            info!(target: VSS, "VSS worker of node {node_addr} under registration {} replaced by one under registration {registration}", old.registration);
+            info!(target: VSS, "VSS worker of node {node_addr} at {} under registration {} replaced by one at {vss_addr} under registration {registration}", old.vss_addr, old.registration);
             old.tell_stop();
         }
         Ok(())
@@ -175,7 +178,7 @@ impl VssMgr {
     /// Stop `node_addr`'s worker, if it has one: its map entry goes at once,
     /// so nothing reaches it after this, and it is told to stop. Never waits:
     /// a worker whose queue is full is busy with calls over a link that may be
-    /// gone (g101); it sends nothing more once the node's registration is
+    /// gone (zl-zipline#252); it sends nothing more once the node's registration is
     /// forgotten, which every caller does first.
     pub fn stop_worker(&self, node_addr: &IpAddr) {
         if let Some((_, worker)) = self.workers.remove(node_addr) {
@@ -187,6 +190,12 @@ impl VssMgr {
     #[cfg(test)]
     pub fn worker_registration(&self, node_addr: &IpAddr) -> Option<u64> {
         self.workers.get(node_addr).map(|h| h.registration)
+    }
+
+    /// The VSS address the worker in the map for `node_addr` connects to.
+    #[cfg(test)]
+    pub fn worker_vss(&self, node_addr: &IpAddr) -> Option<SocketAddr> {
+        self.workers.get(node_addr).map(|h| h.vss_addr)
     }
 
     /// Obtain a handle to the VSS worker for the given node. Using the handle you can
@@ -220,6 +229,7 @@ impl VssMgr {
             VssHandle {
                 cmd_tx,
                 registration: 0,
+                vss_addr: SocketAddr::new(node_addr, 0),
             },
         );
     }
@@ -378,7 +388,7 @@ mod tests {
         assert!(!mgr.has_live_worker(&node()));
     }
 
-    /// g101: stopping a worker never waits on it, even when its command queue
+    /// zl-zipline#252: stopping a worker never waits on it, even when its command queue
     /// is full behind calls waiting out their timeouts over a dead link, and
     /// its map entry is gone at once.
     #[test]

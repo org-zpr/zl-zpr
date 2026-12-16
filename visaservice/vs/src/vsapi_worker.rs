@@ -2060,13 +2060,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         }
         self.asm.counters.incr(CounterType::VsApiPings);
 
+        // Only a node that registered a VSS gets a worker.
         if let Some(node_addr) = self.node.get_zpr_addr()
-            && let Some(vssaddr) = self
-                .asm
-                .actor_mgr
-                .get_node_vss(node_addr)
-                .await
-                .unwrap_or(None)
+            && let Ok(Some(_)) = self.asm.actor_mgr.get_node_vss(node_addr).await
         {
             #[cfg(test)]
             crate::visareq_worker::race_gate::pause_if_gated(
@@ -2074,9 +2070,8 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 crate::visareq_worker::race_gate::Point::BeforePingRegistration,
             )
             .await;
-            crate::vss_worker::start_worker_for_ping(&self.asm, *node_addr, vssaddr, || {
-                self.node_is_live()
-            });
+            crate::vss_worker::start_worker_for_ping(&self.asm, *node_addr, || self.node_is_live())
+                .await;
         }
 
         let mut res_builder = results.get().init_res();

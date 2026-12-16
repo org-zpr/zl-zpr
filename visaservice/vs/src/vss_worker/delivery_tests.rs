@@ -499,7 +499,11 @@ async fn test_a_ping_racing_a_registration_leaves_one_worker() {
             std::thread::scope(|threads| {
                 threads.spawn(|| {
                     start.wait();
-                    super::start_worker_for_ping(asm, a, vss_of(a), || true);
+                    if let Some(registration) =
+                        asm.node_topologies.ensure_registered(asm, a, || true)
+                    {
+                        super::start_worker_if_none(asm, a, vss_of(a), registration);
+                    }
                 });
                 threads.spawn(|| {
                     start.wait();
@@ -595,6 +599,53 @@ async fn test_services_are_sent_again_after_a_push_without_an_ack() {
                     .then_some(())
             })
             .await;
+    })
+    .await;
+}
+
+/// A ping serves the node's current registration at the address that
+/// registration recorded: `a` registers its VSS at a new port while a ping
+/// is held before it registers, and the worker that registration started
+/// is gone (as when its start could not be queued). The worker the ping
+/// starts connects to the new port, not the one the store held when the
+/// ping began.
+#[tokio::test]
+async fn test_a_ping_starts_its_worker_at_the_current_registrations_address() {
+    use crate::journal::{OpId, RegisterVss, register_vss};
+    use crate::visareq_worker::race_gate::{self, Point};
+    local(async {
+        let (h, nodes) = joined(&net(14)).await;
+        let a = &nodes[1];
+
+        let (parked, resume) = race_gate::arm(a.addr, Point::BeforePingRegistration);
+        let ping = a.ping();
+        let mut ping = std::pin::pin!(ping);
+        tokio::select! {
+            _ = &mut ping => panic!("the ping returned before the gate"),
+            _ = parked.notified() => {}
+        }
+        let moved = SocketAddr::new(a.addr, crate::test_harness::VSS_PORT + 1);
+        let session = h
+            .asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&a.addr)
+            .ok()
+            .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
+        let request = RegisterVss {
+            addr: a.addr,
+            session,
+            vss: moved,
+            vss_visa: None,
+        };
+        register_vss(&h.asm, OpId::mint(), request).await.unwrap();
+        h.asm.vss_mgr.stop_worker(&a.addr);
+        race_gate::disarm(&a.addr);
+        resume.notify_one();
+        ping.await.expect("a's session is live");
+
+        assert_eq!(h.asm.vss_mgr.worker_vss(&a.addr), Some(moved));
+        h.asm.vss_mgr.stop_worker(&a.addr);
     })
     .await;
 }

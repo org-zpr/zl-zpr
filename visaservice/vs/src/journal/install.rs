@@ -818,7 +818,7 @@ fn nodes_cut_off(
 /// until the node acks it ([crate::vss_worker]), so a later install's state
 /// is never overtaken by this one's.
 ///
-/// Nothing here waits on a node (g101): a node whose VSS is slow or
+/// Nothing here waits on a node (zl-zipline#252): a node whose VSS is slow or
 /// unreachable delays only its own worker, never the applier. A node without
 /// a worker gets all of this when its worker starts.
 fn push_policy_to_nodes(asm: &Assembly, nodes: Vec<IpAddr>) {

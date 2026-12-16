@@ -62,21 +62,38 @@ fn is_current(asm: &Assembly, node: &IpAddr, registration: u64) -> bool {
     asm.node_topologies.registration(node) == Some(registration)
 }
 
-/// Start a worker for `node`'s VSS at `vss`, for a `ping` from the node, if
-/// it has none: under its current registration, or one made now if it has
-/// none and `live` says the session the ping checked is still current
+/// Start a worker for `node`'s VSS, for a `ping` from a node that
+/// registered one, if it has none: under its current registration, or one made now if it has none and
+/// `live` says the session the ping checked is still current
 /// ([crate::node_topology::NodeTopologies::ensure_registered]). A node whose
 /// session ended meanwhile gets nothing.
-pub(crate) fn start_worker_for_ping(
+///
+/// The VSS address is read after the registration is chosen: a registration
+/// commits its address before it is applied, so the address read is at
+/// least as new as the registration the worker serves.
+pub(crate) async fn start_worker_for_ping(
     asm: &Arc<Assembly>,
     node: IpAddr,
-    vss: SocketAddr,
     live: impl FnOnce() -> bool,
 ) {
     let Some(registration) = asm.node_topologies.ensure_registered(asm, node, live) else {
         debug!(target: VSS, "ping of node {node}: its session ended; no VSS worker started");
         return;
     };
+    let vss = match asm.actor_mgr.get_node_vss(&node).await {
+        Ok(Some(vss)) => vss,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(target: VSS, "ping of node {node}: failed to read its VSS address: {e}");
+            return;
+        }
+    };
+    start_worker_if_none(asm, node, vss, registration);
+}
+
+/// Start a worker for `node`'s VSS at `vss` under `registration` if the
+/// node has none ([crate::vss_mgr::VssMgr::start_vss_worker_if_none]).
+fn start_worker_if_none(asm: &Arc<Assembly>, node: IpAddr, vss: SocketAddr, registration: u64) {
     match asm.vss_mgr.start_vss_worker_if_none(
         asm.clone(),
         &node,
@@ -318,18 +335,31 @@ async fn open_vss(
 /// Perform TCP connect (from `local`, see [connect_from]), TLS handshake,
 /// Cap'n Proto RPC bootstrap, and the initial connect RPC, returning a
 /// ready-to-use VSS handle client.
+///
+/// Every phase is bounded: the TCP connect and the TLS handshake together by
+/// [DEFAULT_RPC_TIMEOUT], the connect RPC by its own. An attempt that fails
+/// after the RPC system started stops it, which closes the connection, so a
+/// worker that retries leaves nothing behind.
 async fn vss_connect(
     local: IpAddr,
     node_addr: SocketAddr,
 ) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
-    let sock = connect_from(local, node_addr)
+    let transport = async {
+        let sock = connect_from(local, node_addr)
+            .await
+            .map_err(|e| VssSyncError::Internal(format!("TCP connect from {local}: {e}")))?;
+        tls_connect()
+            .connect(node_addr.ip().into(), sock)
+            .await
+            .map_err(|e| VssSyncError::Internal(format!("TLS handshake: {e}")))
+    };
+    let tls = tokio::time::timeout(DEFAULT_RPC_TIMEOUT, transport)
         .await
-        .map_err(|e| VssSyncError::Internal(format!("TCP connect from {local}: {e}")))?;
-
-    let tls = tls_connect()
-        .connect(node_addr.ip().into(), sock)
-        .await
-        .map_err(|e| VssSyncError::Internal(format!("TLS handshake: {e}")))?;
+        .map_err(|_| {
+            VssSyncError::Timeout(format!(
+                "TCP connect and TLS handshake with {node_addr} took over {DEFAULT_RPC_TIMEOUT:?}"
+            ))
+        })??;
 
     let (reader, writer) = tokio::io::split(tls);
     let network = capnp_rpc::twoparty::VatNetwork::new(
@@ -341,9 +371,13 @@ async fn vss_connect(
     let mut rpc_system = capnp_rpc::RpcSystem::new(Box::new(network), None);
     let vss_service: v1::visa_support_service::Client =
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
-    tokio::task::spawn_local(rpc_system);
+    let rpc_task = tokio::task::spawn_local(rpc_system);
 
-    vss_open_handle(vss_service).await
+    let handle = vss_open_handle(vss_service).await;
+    if handle.is_err() {
+        rpc_task.abort();
+    }
+    handle
 }
 
 /// The initial `connect` RPC on a node's `VisaSupportService`, returning its VSS
@@ -1532,6 +1566,31 @@ mod tests {
             peer_ip, vs_addr,
             "VSS connection must originate from vs_addr"
         );
+    }
+
+    /// A VSS that accepts the TCP connection and then never answers the TLS
+    /// handshake does not hold the worker: the attempt fails with a timeout,
+    /// so a worker retrying its connect still gets to check its
+    /// registration and its stop.
+    #[tokio::test(start_paused = true)]
+    async fn vss_connect_times_out_on_a_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let held = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(sock);
+        });
+
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let res = tokio::time::timeout(DEFAULT_RPC_TIMEOUT * 3, vss_connect(local, listen_addr))
+            .await
+            .expect("vss_connect hung on a silent peer");
+        assert!(
+            matches!(res, Err(VssSyncError::Timeout(_))),
+            "the attempt must fail with a timeout"
+        );
+        held.abort();
     }
 
     /// A source address that is not local cannot be bound: the connect must
