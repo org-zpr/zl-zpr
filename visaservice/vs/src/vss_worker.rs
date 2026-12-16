@@ -209,7 +209,7 @@ async fn connect_while_current(
             return None;
         }
         info!(target: VSS, "connecting to VSS at {}", vss_addr);
-        match open_vss(asm, vss_addr).await {
+        match open_vss(asm, vss_addr, registration).await {
             Ok(handle) => return Some(handle),
             Err(e) => {
                 error!(target: VSS, "failed to connect to VSS at {vss_addr}: {e}; trying again in {backoff:?}");
@@ -268,24 +268,27 @@ async fn connect_from(local: IpAddr, remote: SocketAddr) -> std::io::Result<toki
     sock.connect(remote).await
 }
 
-/// Open the VSS connection to the node whose VSS listens on `node_addr`: a
-/// ready-to-use VSS handle client ([vss_connect]). In a test, a stub VSS that the
+/// Open the VSS connection to the node whose VSS listens on `node_addr`, for
+/// the worker serving `registration`: a ready-to-use VSS handle client
+/// ([vss_connect]). In a test, a stub VSS that the
 /// decision-test harness registered for `node_addr` answers instead
 /// ([crate::vss_mgr::VssMgr::stub_vss]); the `connect` RPC still runs.
 async fn open_vss(
     asm: &Assembly,
     node_addr: SocketAddr,
+    registration: u64,
 ) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
     #[cfg(test)]
     if let Some(stub) = asm.vss_mgr.stub_vss(&node_addr) {
-        return vss_open_handle(stub.serve()).await;
+        return vss_open_handle(stub.serve(), registration).await;
     }
-    vss_connect(asm.config.get_vs_addr(), node_addr).await
+    vss_connect(asm.config.get_vs_addr(), node_addr, registration).await
 }
 
 /// Perform TCP connect (from `local`, see [connect_from]), TLS handshake,
-/// Cap'n Proto RPC bootstrap, and the initial connect RPC, returning a
-/// ready-to-use VSS handle client.
+/// Cap'n Proto RPC bootstrap, and the initial connect RPC under
+/// `registration` ([vss_open_handle]), returning a ready-to-use VSS handle
+/// client.
 ///
 /// Every phase is bounded: the TCP connect and the TLS handshake together by
 /// [DEFAULT_RPC_TIMEOUT], the connect RPC by its own. An attempt that fails
@@ -294,6 +297,7 @@ async fn open_vss(
 async fn vss_connect(
     local: IpAddr,
     node_addr: SocketAddr,
+    registration: u64,
 ) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
     let transport = async {
         let sock = connect_from(local, node_addr)
@@ -324,7 +328,7 @@ async fn vss_connect(
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
     let rpc_task = tokio::task::spawn_local(rpc_system);
 
-    let handle = vss_open_handle(vss_service).await;
+    let handle = vss_open_handle(vss_service, registration).await;
     if handle.is_err() {
         rpc_task.abort();
     }
@@ -332,11 +336,15 @@ async fn vss_connect(
 }
 
 /// The initial `connect` RPC on a node's `VisaSupportService`, returning its VSS
-/// handle client.
+/// handle client. It names `registration`, the registration the worker
+/// serves: the node refuses the connect, and every later call on a handle,
+/// once it has accepted a newer registration (vs.capnp `VSSConnectRequest`).
 async fn vss_open_handle(
     vss_service: v1::visa_support_service::Client,
+    registration: u64,
 ) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
-    let req = vss_service.connect_request();
+    let mut req = vss_service.connect_request();
+    req.get().init_req().set_registration(registration);
     let handle_result_rdr =
         rpc_with_timeout("connect", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
 
@@ -1530,9 +1538,10 @@ mod tests {
         });
 
         let vs_addr: IpAddr = "127.0.0.2".parse().unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(5), vss_connect(vs_addr, listen_addr))
-            .await
-            .expect("vss_connect hung");
+        let res =
+            tokio::time::timeout(Duration::from_secs(5), vss_connect(vs_addr, listen_addr, 1))
+                .await
+                .expect("vss_connect hung");
         assert!(
             res.is_err(),
             "the listener does not speak TLS, so connect must fail"
@@ -1560,7 +1569,7 @@ mod tests {
         });
 
         let local: IpAddr = "127.0.0.1".parse().unwrap();
-        let res = tokio::time::timeout(DEFAULT_RPC_TIMEOUT * 3, vss_connect(local, listen_addr))
+        let res = tokio::time::timeout(DEFAULT_RPC_TIMEOUT * 3, vss_connect(local, listen_addr, 1))
             .await
             .expect("vss_connect hung on a silent peer");
         assert!(

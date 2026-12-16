@@ -443,6 +443,7 @@ fn main() -> ExitCode {
         vs_auth_services: std::sync::RwLock::new(AuthServicesList::default()),
         self_reauth_in_flight: std::sync::atomic::AtomicBool::new(false),
         vs_session_up: std::sync::atomic::AtomicBool::new(false),
+        vss_fence: Default::default(),
         bootstrap_handoff: Default::default(),
         relay_named_by_topology: std::sync::atomic::AtomicBool::new(false),
         last_visa_sweep: std::sync::Mutex::new(None),

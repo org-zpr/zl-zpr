@@ -175,6 +175,10 @@ pub async fn launch(
                 // Topology versions are per VS-API session: the new
                 // session's first topology applies, whatever the last one's.
                 asm.zode_links.start_session();
+                // The node hears only VSS workers connected in this session
+                // (vss_worker::VssFence): an older session's worker may
+                // still have calls in flight to the same listener.
+                asm.vss_fence.lock().unwrap().start_session();
                 // A fresh VS-API session gets a fresh link-state snapshot
                 // (zl-zipline#250), sent before registerVss: the visa service
                 // routes a joiner's VSS only over a link both ends report up

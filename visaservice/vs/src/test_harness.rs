@@ -1374,6 +1374,8 @@ struct StubState {
     received: Mutex<Vec<(tokio::time::Instant, NodeMsg)>>,
     /// The connections [StubVss::serve] opened.
     conns: Mutex<StubConns>,
+    /// The registration each `connect` named, in order.
+    connect_registrations: Mutex<Vec<u64>>,
     /// How to answer; a held call waits on it (see [Reply::Hang]).
     reply: tokio::sync::watch::Sender<Reply>,
 }
@@ -1384,6 +1386,7 @@ impl Default for StubState {
         StubState {
             received: Mutex::default(),
             conns: Mutex::default(),
+            connect_registrations: Mutex::default(),
             reply: tokio::sync::watch::Sender::new(Reply::Ack),
         }
     }
@@ -1428,6 +1431,11 @@ impl StubVss {
     /// one per worker that connected.
     pub(crate) fn connections(&self) -> usize {
         self.state.conns.lock().unwrap().opened
+    }
+
+    /// The registration each `connect` named, in order.
+    pub(crate) fn connect_registrations(&self) -> Vec<u64> {
+        self.state.connect_registrations.lock().unwrap().clone()
     }
 
     /// Close every connection [StubVss::serve] opened: abort their RPC tasks,
@@ -1511,12 +1519,19 @@ struct StubVssService {
 }
 
 impl vsapi::visa_support_service::Server for StubVssService {
-    /// Accept the service's VSS connection.
+    /// Accept the service's VSS connection, recording the registration it
+    /// names.
     async fn connect(
         self: Rc<Self>,
-        _params: vsapi::visa_support_service::ConnectParams,
+        params: vsapi::visa_support_service::ConnectParams,
         mut results: vsapi::visa_support_service::ConnectResults,
     ) -> Result<(), capnp::Error> {
+        let registration = params.get()?.get_req()?.get_registration();
+        self.state
+            .connect_registrations
+            .lock()
+            .unwrap()
+            .push(registration);
         let handle: vsapi::v_s_s_handle::Client = capnp_rpc::new_client(StubVssHandle {
             state: self.state.clone(),
         });

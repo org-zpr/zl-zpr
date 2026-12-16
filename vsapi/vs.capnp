@@ -880,8 +880,15 @@ interface VSSHandle {
   requestAuthentication @6 (addrs :List(IpAddr)) -> (ack: Ack);
 }
 
-struct VSSConnectRequest { # reserved for future
-  hello @0 :Void;
+struct VSSConnectRequest {
+  hello @0 :Void; # unused
+  # registration: the VSS registration the connecting worker serves, the
+  # visa service's log position of the operation that set it. Within one
+  # VS-API session the node refuses a connect below the highest
+  # registration it has accepted, and refuses every call on a handle whose
+  # registration is below it or that was connected in an earlier session:
+  # only the newest registration's worker is heard.
+  registration @1 :UInt64;
 }
 
 

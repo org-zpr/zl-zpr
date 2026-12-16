@@ -171,6 +171,62 @@ async fn test_unchanged_services_and_configuration_are_not_sent_again() {
     .await;
 }
 
+/// A node hears only the worker of its newest registration (vs.capnp
+/// `VSSConnectRequest`): the worker names the registration it serves when
+/// it connects.
+#[tokio::test]
+async fn test_the_worker_connects_with_its_registration() {
+    local(async {
+        let (h, nodes) = joined(&net(20)).await;
+        let a = &nodes[1];
+        let registration = h
+            .asm
+            .node_topologies
+            .registration(&a.addr)
+            .expect("a is registered");
+        assert_eq!(a.vss.connect_registrations(), [registration]);
+    })
+    .await;
+}
+
+/// Regression guard for the node's fence: a call the node refuses (as it
+/// refuses one on a superseded handle) is never an ack. While `a` refuses
+/// everything, its pending authentication revocation stays pending, and its
+/// new services list is not taken as held: it is sent again at each
+/// heartbeat.
+#[tokio::test]
+async fn test_a_refused_call_acks_nothing() {
+    local(async {
+        let base = net(21);
+        let (h, nodes) = joined(&base).await;
+        let a = &nodes[1];
+        let adapter: IpAddr = "fd5a:5052:e4:15::99".parse().unwrap();
+
+        a.vss.set_reply(Reply::Refuse);
+        h.asm
+            .auth_requests
+            .add(AuthRequest::Revoke, a.addr, &[adapter]);
+        assert!(h.install(&with_oidc(base, "idp")).await.is_success());
+        a.vss
+            .wait_for("the services sent twice while refused", |msgs| {
+                let idp = vec!["idp".to_string()];
+                (services_sent(msgs).iter().filter(|s| **s == idp).count() >= 2).then_some(())
+            })
+            .await;
+        assert_eq!(
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Revoke, &a.addr)
+                .iter()
+                .map(|(actor, _)| *actor)
+                .collect::<Vec<_>>(),
+            [adapter],
+            "a refused revocation is still pending"
+        );
+    })
+    .await;
+}
+
 /// A node that missed a push gets it at a later heartbeat: `a` refuses the
 /// services an install changed, and is sent them again until it acks them.
 #[tokio::test]
@@ -377,7 +433,7 @@ async fn test_a_replaced_worker_sends_nothing() {
         assert_ne!(h.asm.node_topologies.registration(&a.addr), Some(old));
 
         let stub = StubVss::default();
-        let handle = super::vss_open_handle(stub.serve()).await.unwrap();
+        let handle = super::vss_open_handle(stub.serve(), old).await.unwrap();
         let mut acked = super::Acked::default();
         super::do_housekeeping(&mut acked, &h.asm, &vss_of(a.addr), old, &handle).await;
         assert!(
