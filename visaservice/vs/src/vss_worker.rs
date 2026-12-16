@@ -450,8 +450,9 @@ async fn push_desired(
 /// worker's `registration`, if that is still current: an ack from a VSS a
 /// later registration replaced counts for nothing, as a topology ack does. An
 /// answered request is acked whole: the node skips the addresses it does not
-/// know (contract K1), and would skip them again. A refusal or a failed call
-/// leaves them pending, for the next push.
+/// know (contract K1), and would skip them again. A reply that carries an
+/// error, even one that processed some ([auth_ack]), a refusal or a failed call
+/// leaves them all pending, for the next push.
 async fn send_auth_requests(
     asm: &Assembly,
     node_addr: &IpAddr,
@@ -868,9 +869,8 @@ async fn vss_do_revoke_visas(
 }
 
 /// Revoke authentications on the node for the given ZPR addresses via the
-/// `revokeAuthentication` RPC, returning the number positively ack'd. The ack
-/// handling mirrors [vss_do_visa_ops]: ok with a short count logs the partial
-/// success, `ok = false` maps the carried error.
+/// `revokeAuthentication` RPC, returning the number processed, or the error
+/// the reply carries ([auth_ack]).
 async fn vss_do_revoke_auths(
     vss_handle: &v1::v_s_s_handle::Client,
     addrs: &[IpAddr],
@@ -885,30 +885,40 @@ async fn vss_do_revoke_auths(
 
     let revoke_response_rdr =
         rpc_with_timeout("revoke-auths", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
+    auth_ack(
+        revoke_response_rdr.get()?.get_ack()?,
+        "revoke-auths",
+        addrs.len(),
+    )
+}
 
-    let ack_response = revoke_response_rdr.get()?.get_ack()?;
-    if ack_response.get_ok() {
-        // At least one revocation was processed. Return the number processed and
-        // log the error (if any) for a partial success.
-        let processed = ack_response.get_processed() as usize;
-        if processed < addrs.len() {
-            let err_rdr = ack_response.get_error()?;
-            let err_obj = ApiResponseError::try_from(err_rdr)?;
-            error!(target: VSS, "revoke-auths partially succeeded: {} of {} processed, error code={:?} msg={}",
-            processed, addrs.len(), err_obj.code, err_obj.message);
+/// Read the `Ack` of an authentication request (`label`) that named `sent`
+/// addresses: the number processed, or the error it carries. A reply with an
+/// error acks nothing, even one that is `ok` with some addresses processed: the
+/// caller sends them all again, which the node's handling makes safe (contract
+/// K1). A reply with fewer processed and no error is a whole ack: the node
+/// skipped the addresses it does not know, and would skip them again.
+fn auth_ack(ack: v1::ack::Reader<'_>, label: &str, sent: usize) -> Result<usize, VssSyncError> {
+    let processed = ack.get_processed() as usize;
+    if ack.has_error() {
+        let err_obj = ApiResponseError::try_from(ack.get_error()?)?;
+        if ack.get_ok() {
+            error!(target: VSS, "{label} failed in part: {processed} of {sent} processed, error code={:?} msg={}; none counts as acked",
+                err_obj.code, err_obj.message);
         }
-        Ok(processed)
-    } else {
-        // No revocations were processed.
-        let err_rdr = ack_response.get_error()?;
-        let err_obj = ApiResponseError::try_from(err_rdr)?;
-        Err(err_obj.into())
+        return Err(err_obj.into());
     }
+    if !ack.get_ok() {
+        return Err(VssSyncError::Internal(format!(
+            "{label} answered not ok with no error"
+        )));
+    }
+    Ok(processed)
 }
 
 /// Ask the node to start re-authentication for the given ZPR addresses via
 /// the `requestAuthentication` RPC, returning the number positively ack'd
-/// (contract K1, zipline#123). Ack handling mirrors [vss_do_revoke_auths]:
+/// (contract K1, zipline#123), read by [auth_ack] as for [vss_do_revoke_auths]:
 /// the ack means the node *started* re-auth for `processed` addresses —
 /// unknown addresses are skipped and not counted; outcomes are judged later
 /// by `zpr.vinst`, never by this ack.
@@ -926,25 +936,11 @@ async fn vss_do_request_auths(
 
     let request_response_rdr =
         rpc_with_timeout("request-auths", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
-
-    let ack_response = request_response_rdr.get()?.get_ack()?;
-    if ack_response.get_ok() {
-        // At least one request was accepted. Return the number accepted and
-        // log the error (if any) for a partial acceptance.
-        let processed = ack_response.get_processed() as usize;
-        if processed < addrs.len() {
-            let err_rdr = ack_response.get_error()?;
-            let err_obj = ApiResponseError::try_from(err_rdr)?;
-            error!(target: VSS, "request-auths partially accepted: {} of {} processed, error code={:?} msg={}",
-            processed, addrs.len(), err_obj.code, err_obj.message);
-        }
-        Ok(processed)
-    } else {
-        // No requests were accepted.
-        let err_rdr = ack_response.get_error()?;
-        let err_obj = ApiResponseError::try_from(err_rdr)?;
-        Err(err_obj.into())
-    }
+    auth_ack(
+        request_response_rdr.get()?.get_ack()?,
+        "request-auths",
+        addrs.len(),
+    )
 }
 
 /// Send the node `services` via the `setServices` RPC.
@@ -1462,6 +1458,30 @@ mod tests {
                     addrs,
                     "node must see exactly the sent addrs"
                 );
+            })
+            .await;
+    }
+
+    /// An ok ack with a short count and no error is a whole ack (the node
+    /// skipped addresses it does not know, contract K1): `Ok(processed)`.
+    #[tokio::test]
+    async fn test_revoke_auths_short_count_without_error_is_an_ack() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let handle = start_stub(StubVss {
+                    ack_ok: true,
+                    processed: 1,
+                    ..Default::default()
+                });
+                let addrs: Vec<IpAddr> = vec![
+                    "fd5a:5052:4000::a".parse().unwrap(),
+                    "fd5a:5052:4000::b".parse().unwrap(),
+                ];
+                let n = vss_do_revoke_auths(&handle, &addrs)
+                    .await
+                    .expect("a short count without an error is an ack");
+                assert_eq!(n, 1);
             })
             .await;
     }

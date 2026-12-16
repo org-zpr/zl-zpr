@@ -1360,6 +1360,9 @@ pub(crate) enum Reply {
     Ack,
     /// Answer with an error.
     Refuse,
+    /// Answer an `Ack` call with a partial failure: `ok`, all but its last
+    /// item processed, and an error. An `OkOrError` call is acknowledged.
+    Partial,
     /// Hold every call, answering none until the reply is changed: then each
     /// held call is answered as the new reply says.
     Hang,
@@ -1529,8 +1532,8 @@ struct StubVssHandle {
 
 impl StubVssHandle {
     /// Record `msgs`, then, while the stub hangs, wait for its reply to change.
-    /// Returns whether to acknowledge (`false`: refuse).
-    async fn receive(&self, msgs: Vec<NodeMsg>) -> bool {
+    /// Returns how to answer: never [Reply::Hang].
+    async fn receive(&self, msgs: Vec<NodeMsg>) -> Reply {
         let now = tokio::time::Instant::now();
         self.state
             .received
@@ -1538,29 +1541,35 @@ impl StubVssHandle {
             .unwrap()
             .extend(msgs.into_iter().map(|msg| (now, msg)));
         let mut reply = self.state.reply.subscribe();
-        let answer = match reply.wait_for(|r| *r != Reply::Hang).await {
+        match reply.wait_for(|r| *r != Reply::Hang).await {
             Ok(answer) => *answer,
             // The stub is gone: never answer.
             Err(_) => std::future::pending().await,
-        };
-        answer == Reply::Ack
-    }
-
-    /// Fill an `Ack` for `count` items: all processed, or an error.
-    fn ack(mut ack: vsapi::ack::Builder<'_>, ok: bool, count: u32) {
-        ack.set_ok(ok);
-        if ok {
-            ack.set_processed(count);
-        } else {
-            let mut err = ack.init_error();
-            err.set_code(vsapi::ErrorCode::Internal);
-            err.set_message("stub refuses");
         }
     }
 
-    /// Fill an `OkOrError`.
-    fn ok_or_error(mut res: vsapi::ok_or_error::Builder<'_>, ok: bool) {
-        if ok {
+    /// Fill an `Ack` for `count` items as `reply` says: all processed, all
+    /// but the last with an error ([Reply::Partial]), or an error.
+    fn ack(mut ack: vsapi::ack::Builder<'_>, reply: Reply, count: u32) {
+        let processed = match reply {
+            Reply::Ack => {
+                ack.set_ok(true);
+                ack.set_processed(count);
+                return;
+            }
+            Reply::Partial => count.saturating_sub(1),
+            Reply::Refuse | Reply::Hang => 0,
+        };
+        ack.set_ok(processed > 0);
+        ack.set_processed(processed);
+        let mut err = ack.init_error();
+        err.set_code(vsapi::ErrorCode::Internal);
+        err.set_message("stub refuses");
+    }
+
+    /// Fill an `OkOrError` as `reply` says: only [Reply::Refuse] is an error.
+    fn ok_or_error(mut res: vsapi::ok_or_error::Builder<'_>, reply: Reply) {
+        if reply != Reply::Refuse {
             res.set_ok(());
         } else {
             let mut err = res.init_error();
@@ -1594,8 +1603,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
             }
         }
         let count = msgs.len() as u32;
-        let ok = self.receive(msgs).await;
-        Self::ack(results.get().init_ack(), ok, count);
+        let reply = self.receive(msgs).await;
+        Self::ack(results.get().init_ack(), reply, count);
         Ok(())
     }
 
@@ -1607,8 +1616,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
     ) -> Result<(), capnp::Error> {
         let addrs = decode_addrs(params.get()?.get_addrs()?)?;
         let count = addrs.len() as u32;
-        let ok = self.receive(vec![NodeMsg::RevokeAuth(addrs)]).await;
-        Self::ack(results.get().init_ack(), ok, count);
+        let reply = self.receive(vec![NodeMsg::RevokeAuth(addrs)]).await;
+        Self::ack(results.get().init_ack(), reply, count);
         Ok(())
     }
 
@@ -1626,8 +1635,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
                 ServiceDescriptor::try_from(s).map_err(|e| capnp::Error::failed(e.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ok = self.receive(vec![NodeMsg::Services(svcs)]).await;
-        Self::ok_or_error(results.get().init_res(), ok);
+        let reply = self.receive(vec![NodeMsg::Services(svcs)]).await;
+        Self::ok_or_error(results.get().init_res(), reply);
         Ok(())
     }
 
@@ -1647,8 +1656,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
         _params: vsapi::v_s_s_handle::ConfigureParams,
         mut results: vsapi::v_s_s_handle::ConfigureResults,
     ) -> Result<(), capnp::Error> {
-        let ok = self.receive(vec![NodeMsg::Configure]).await;
-        Self::ok_or_error(results.get().init_res(), ok);
+        let reply = self.receive(vec![NodeMsg::Configure]).await;
+        Self::ok_or_error(results.get().init_res(), reply);
         Ok(())
     }
 
@@ -1665,8 +1674,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
             .map(|l| Link::try_from(l).map_err(|e| capnp::Error::failed(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
         let version = params.get()?.get_version();
-        let ok = self.receive(vec![NodeMsg::Topology(links)]).await;
-        Self::ok_or_error(results.get().init_res(), ok);
+        let reply = self.receive(vec![NodeMsg::Topology(links)]).await;
+        Self::ok_or_error(results.get().init_res(), reply);
         results.get().set_version(version);
         Ok(())
     }
@@ -1679,8 +1688,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
     ) -> Result<(), capnp::Error> {
         let addrs = decode_addrs(params.get()?.get_addrs()?)?;
         let count = addrs.len() as u32;
-        let ok = self.receive(vec![NodeMsg::RequestAuth(addrs)]).await;
-        Self::ack(results.get().init_ack(), ok, count);
+        let reply = self.receive(vec![NodeMsg::RequestAuth(addrs)]).await;
+        Self::ack(results.get().init_ack(), reply, count);
         Ok(())
     }
 }

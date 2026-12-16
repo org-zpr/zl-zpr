@@ -307,6 +307,58 @@ async fn test_an_install_asks_each_node_to_reauthenticate_until_acked() {
     .await;
 }
 
+/// A reply that carries an error acks nothing (contract K1 makes a resend
+/// safe): for each kind of authentication request, `a` answers a call
+/// naming two actors with `ok`, one of two processed, and an error. Both
+/// stay pending, and once `a` acks they are sent again and removed.
+#[tokio::test]
+async fn test_a_partial_auth_reply_with_an_error_acks_nothing() {
+    local(async {
+        let (h, nodes) = joined(&net(19)).await;
+        let a = &nodes[1];
+        let actors: [IpAddr; 2] = [
+            "fd5a:5052:e4:13::98".parse().unwrap(),
+            "fd5a:5052:e4:13::99".parse().unwrap(),
+        ];
+        let pending = |kind| -> Vec<IpAddr> {
+            let mut addrs: Vec<IpAddr> = h
+                .asm
+                .auth_requests
+                .pending(kind, &a.addr)
+                .iter()
+                .map(|(actor, _)| *actor)
+                .collect();
+            addrs.sort();
+            addrs
+        };
+
+        for kind in [AuthRequest::Revoke, AuthRequest::Reauthenticate] {
+            a.vss.set_reply(Reply::Partial);
+            h.asm.auth_requests.add(kind, a.addr, &actors);
+            a.vss
+                .wait_for(&format!("{kind:?}, answered in part"), |msgs| {
+                    (auth_calls(msgs, kind, actors[0]) > 0).then_some(())
+                })
+                .await;
+            tokio::time::sleep(HEARTBEATS).await;
+            assert_eq!(pending(kind), actors, "{kind:?}: a partial reply acked");
+
+            let partial = auth_calls(&a.vss.received(), kind, actors[0]);
+            a.vss.set_reply(Reply::Ack);
+            a.vss
+                .wait_for(&format!("{kind:?} sent again"), |msgs| {
+                    (auth_calls(msgs, kind, actors[0]) > partial).then_some(())
+                })
+                .await;
+            crate::test_harness::eventually(&format!("{kind:?} acked"), || async {
+                pending(kind).is_empty().then_some(())
+            })
+            .await;
+        }
+    })
+    .await;
+}
+
 /// Where `node`'s VSS listens in the harness.
 fn vss_of(node: IpAddr) -> SocketAddr {
     SocketAddr::new(node, crate::test_harness::VSS_PORT)
