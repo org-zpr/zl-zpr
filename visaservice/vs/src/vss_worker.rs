@@ -115,12 +115,6 @@ pub async fn vss_worker_loop(
                             asm.counters.incr(CounterType::VssErrors);
                         }
                     }
-                    VssCmd::RevokeAuthsByZprAddr(zpr_addrs, resp_tx) => {
-                        if let Err(e) = resp_tx.send(vss_do_revoke_auths(&vss_handle, &zpr_addrs).await) {
-                            error!(target: VSS, "failed to send response for revoke-auths command: {:?}", e);
-                            asm.counters.incr(CounterType::VssErrors);
-                        }
-                    }
                     VssCmd::RequestAuthsByZprAddr(zpr_addrs, resp_tx) => {
                         if let Err(e) = resp_tx.send(vss_do_request_auths(&vss_handle, &zpr_addrs).await) {
                             error!(target: VSS, "failed to send response for request-auths command: {:?}", e);
@@ -237,9 +231,6 @@ async fn connect_while_current(
 fn refuse_command(cmd: VssCmd) {
     match cmd {
         VssCmd::PushVisas(_, resp_tx) => {
-            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
-        }
-        VssCmd::RevokeAuthsByZprAddr(_, resp_tx) => {
             let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
         }
         VssCmd::RequestAuthsByZprAddr(_, resp_tx) => {

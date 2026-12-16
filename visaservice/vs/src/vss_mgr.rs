@@ -167,14 +167,6 @@ impl VssHandle {
         resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
     }
 
-    /// Revoke authorizations present on the node for the given zpr addresses.
-    pub async fn revoke_auths(&self, addrs: Vec<IpAddr>) -> Result<usize, VssSyncError> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        let cmd = VssCmd::RevokeAuthsByZprAddr(addrs, resp_tx);
-        self.send_command(cmd).await?;
-        resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
-    }
-
     /// Ask the node to start re-authentication for the given zpr addresses
     /// (contract K1, zipline#123). The node's own address means
     /// "re-authenticate yourself to the VS". Returns the number of addresses

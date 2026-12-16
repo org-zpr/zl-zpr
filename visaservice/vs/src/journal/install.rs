@@ -732,6 +732,9 @@ fn apply(
     let flushed = asm.policy_mgr.publish_prepared(prepared);
     reflush(asm, vinst, flushed);
     push_policy_to_nodes(asm, reached);
+    // The housekeeper keeps the install's re-authentication deadline
+    // ([crate::auth_sweep]).
+    asm.housekeeper.wake();
 }
 
 /// Flush again, now that they are published, the rebuilt stores in

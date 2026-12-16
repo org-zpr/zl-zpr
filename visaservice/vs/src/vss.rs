@@ -8,7 +8,6 @@ use zpr::vsapi_types::Visa;
 use crate::error::VssSyncError;
 
 pub type VssPushResponse = Result<usize, VssSyncError>; // usize is number items pushed.
-pub type VssRevokeAuthResponse = Result<usize, VssSyncError>; // usize is number of items revoked.
 pub type VssRequestAuthResponse = Result<usize, VssSyncError>; // usize is number of re-auth requests accepted.
 
 /// A command to a node's VSS worker ([crate::vss_worker]).
@@ -25,8 +24,6 @@ pub enum VssCmd {
     /// Push these visa copies now: the copies the visa path hands out of
     /// band (`distribute_visa_on_path`, a core visa's first push).
     PushVisas(Vec<Visa>, oneshot::Sender<VssPushResponse>),
-    /// Revoke the listed actors' authentication on the node.
-    RevokeAuthsByZprAddr(Vec<IpAddr>, oneshot::Sender<VssRevokeAuthResponse>),
     /// Ask the node to start re-authentication for the listed actors (its own
     /// address means "re-authenticate yourself to the VS"). Contract K1
     /// (zipline#123): the ack reports that re-auth was *started* for each

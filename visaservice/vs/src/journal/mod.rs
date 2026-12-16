@@ -81,7 +81,7 @@ pub use connect::{Connect, connect};
 pub use denylist::{Denylist, change_denylist};
 #[cfg(test)]
 pub use disconnect::disconnect;
-pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
+pub use disconnect::{Disconnect, Due, disconnect_session};
 pub use install::{Install, install};
 pub use join::{Join, join};
 pub use link_state::{LinkStates, report_link_states};
@@ -2564,6 +2564,7 @@ mod tests {
                         reason: DisconnectReason::Admin,
                         departure: None,
                         asked_by: None,
+                        due: None,
                     };
                     disconnect_session(&asm, request, Requester::Service("measurement")).await
                 })

@@ -677,7 +677,7 @@ impl Harness {
                 config::MAX_VISA_REQUEST_WORKERS,
             ),
         ));
-        tasks.push(crate::auth_sweep::spawn_auth_expiry_sweeper(
+        tasks.push(crate::auth_sweep::spawn_housekeeper(
             asm.clone(),
             SWEEP_PERIOD,
         ));
