@@ -2102,7 +2102,7 @@ pub(crate) mod tests {
 
     /// A topology link to `cn` at ZPR address `addr`, dialed at
     /// 127.0.0.1:`port`.
-    fn peer(cn: &str, addr: &str, port: u16) -> zpr::vsapi_types::Link {
+    pub(crate) fn peer(cn: &str, addr: &str, port: u16) -> zpr::vsapi_types::Link {
         let mut link = topology_link_at(cn, ip(addr));
         link.peer = Some(zpr::vsapi_types::SockAddr {
             addr: ip("127.0.0.1"),

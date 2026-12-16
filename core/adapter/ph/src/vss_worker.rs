@@ -22,7 +22,8 @@ pub async fn launch(asm: Arc<Assembly>, mut queue: mpsc::Receiver<VSSMessage>) {
 
 /// Handle one VSS message: a connect is accepted or refused by the fence; a
 /// call is refused, with no effect, unless the fence admits its handle; a
-/// session start advances the fence's session.
+/// session start advances the fence's session and resets the topology
+/// version.
 fn handle_message(asm: &Arc<Assembly>, fence: &mut VssFence, msg: VSSMessage) {
     match msg {
         VSSMessage::Connect(registration, resp_tx) => {
@@ -39,7 +40,14 @@ fn handle_message(asm: &Arc<Assembly>, fence: &mut VssFence, msg: VSSMessage) {
                 refuse_call(call, e);
             }
         },
-        VSSMessage::StartSession => fence.start_session(),
+        // Every reset of state a VSS call reads or writes happens here, at
+        // the session boundary in the queue order: a call of the old
+        // session read before it is judged against the old state, and
+        // cannot carry it into the new session.
+        VSSMessage::StartSession => {
+            fence.start_session();
+            asm.zode_links.start_session();
+        }
     }
 }
 
@@ -668,6 +676,53 @@ mod tests {
         set_services(&asm, &mut fence, new, "new").unwrap();
         assert_refused(set_services(&asm, &mut fence, old, "old"));
         assert_eq!(held_services(&asm), ["new"]);
+    }
+
+    /// Send `setTopology(links)` at `version` on `handle`, and return the
+    /// node's answer.
+    fn set_topology(
+        asm: &Arc<Assembly>,
+        fence: &mut VssFence,
+        handle: HandleFence,
+        links: Vec<Link>,
+        version: u64,
+    ) -> Result<(), ApiResponseError> {
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        handle_message(
+            asm,
+            fence,
+            VSSMessage::Call(handle, VSSCall::SetTopology(links, version, resp_tx)),
+        );
+        resp_rx.try_recv().expect("a call is answered at once")
+    }
+
+    /// Topology versions are reset at the session boundary in the queue
+    /// order: an old session's `setTopology` read before the session start
+    /// does not raise the version the new session is judged against. So
+    /// after a visa service whose store was wiped, the new session's first
+    /// topology is applied, whatever its version.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_old_sessions_topology_does_not_outrank_the_new_sessions() {
+        use crate::zode_links::tests::{driven_zode, peer};
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                let mut fence = VssFence::default();
+                start_session(&asm, &mut fence);
+                let old = connect(&asm, &mut fence, 20).unwrap();
+                set_topology(&asm, &mut fence, old, vec![], 50).unwrap();
+
+                start_session(&asm, &mut fence);
+                let new = connect(&asm, &mut fence, 1).unwrap();
+                let links = vec![peer("b", "fd5a::20", 7170)];
+                set_topology(&asm, &mut fence, new, links.clone(), 3).unwrap();
+                assert_eq!(
+                    *asm.topology.read().unwrap(),
+                    links,
+                    "the new session's topology 3 is applied"
+                );
+            })
+            .await
     }
 
     /// An `AAA_PREFIX` configuration parameter.

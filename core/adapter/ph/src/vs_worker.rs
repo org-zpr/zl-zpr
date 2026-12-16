@@ -174,15 +174,15 @@ pub async fn launch(
                 // visa service, so a Zode's own login is gone
                 // (zl-zipline#233).
                 crate::zode_login::session_replaced(&asm);
-                // Topology versions are per VS-API session: the new
-                // session's first topology applies, whatever the last one's.
-                asm.zode_links.start_session();
                 // The node hears only VSS workers connected in this session
                 // (vss_worker::VssFence): an older session's worker may
                 // still have calls in flight to the same listener. The
                 // session start goes through the VSS queue, and is queued
                 // before registerVss, so every connect of this session's
                 // worker is read after it and every older one before it.
+                // The handler also resets the topology version there, so
+                // the new session's first topology applies, whatever the
+                // last one's.
                 if vss_tx.send(VSSMessage::StartSession).await.is_err() {
                     error!(target: STARTUP, "VSS handler queue closed unexpectedly");
                     return; // ABORT entire worker
