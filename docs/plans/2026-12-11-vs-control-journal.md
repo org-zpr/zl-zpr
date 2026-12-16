@@ -296,7 +296,8 @@ What each step left, so far:
   written by the applier and acked by the VSS workers; it is taken before
   `NodeTopologies`', never after. The node's VSS fence takes no visa service lock:
   `ph` judges it in its one serial VSS handler, which alone holds it; the
-  VS-API session start reaches it as a message in that handler's queue.
+  node closes each VS-API session with a message in that handler's queue,
+  and waits for the handler's answer before any session transition.
 
 ## Merge gates
 

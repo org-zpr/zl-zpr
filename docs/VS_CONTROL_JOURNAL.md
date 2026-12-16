@@ -1330,7 +1330,7 @@ to the control path keeps them passing:
   and every call is read in order, the node keeps the highest registration
   connected in the current VS-API session: a connect below it is refused,
   and a call on a handle whose registration is below it is refused with
-  `outOfSync` and has no effect. Each VS-API session start advances a
+  `outOfSync` and has no effect. Each VS-API session end advances a
   node-local session counter and resets the highest; every handle records
   the counter at its connect, and a call on a handle from an earlier
   session is refused. The reset alone would reopen the fence for every
@@ -1340,10 +1340,13 @@ to the control path keeps them passing:
   the handle itself and changes nothing on the node, so it is not fenced.
   The visa service takes a refused call as no ack: nothing leaves pending
   and nothing is recorded as held, and the worker stops at its next
-  currency check. The session boundary is in the queue order: the node
-  queues each session start in that same handler queue before it sends
-  `registerVss`, and the visa service starts the new session's worker only
-  once `registerVss` applies, so a connect sent before the boundary is
+  currency check. The session boundary is in the queue order: on every
+  session transition, before it changes any node state (and so before it
+  sends `registerVss`), the node closes the old session in that same
+  handler queue and waits until the handler has done it. A call of the old
+  session still queued is then handled before the change, or refused, and
+  never lands after it. The visa service starts the new session's worker
+  only once `registerVss` applies, so a connect sent before the boundary is
   judged in the old session even when the handler reads it late. What this
   leaves: after the boundary only a worker of a visa service process still
   running can connect; it is heard until the next registration's connect,
