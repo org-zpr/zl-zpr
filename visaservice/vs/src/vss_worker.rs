@@ -6,7 +6,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tokio_rustls::TlsConnector;
@@ -35,59 +35,15 @@ const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Minimum (and initial) timeout for a ping RPC call.
 const PING_MIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// What the node acked of the state that is acked by content: its
+/// configuration (the AAA network, the one parameter it carries) and the
+/// services list, as last sent and acked under this worker. `None` until
+/// the first ack, so a new worker sends both once. The topology is acked by
+/// version instead ([crate::node_topology]).
 #[derive(Debug, Default)]
-struct VssState {
-    last_configure: Option<Instant>,
-    services_state: AgedState,
-}
-
-impl VssState {
-    fn needs_configure(&self) -> bool {
-        self.last_configure.is_none()
-    }
-
-    /// Indicates that the initial configuration call was performed.
-    fn mark_configured(&mut self) {
-        self.last_configure = Some(Instant::now());
-    }
-
-    fn needs_set_services(&self) -> bool {
-        self.services_state.needs_sync()
-    }
-
-    fn mark_services_updated(&mut self) {
-        self.services_state.last_update = Instant::now();
-    }
-
-    /// Indicates we have sent the services list across.
-    fn mark_services_synced(&mut self) {
-        self.services_state.mark_synced();
-    }
-}
-
-#[derive(Debug)]
-struct AgedState {
-    last_update: Instant,
-    last_sync: Option<Instant>,
-}
-
-impl AgedState {
-    fn needs_sync(&self) -> bool {
-        self.last_sync.is_none() || self.last_sync.as_ref().unwrap() < &self.last_update
-    }
-
-    fn mark_synced(&mut self) {
-        self.last_sync = Some(Instant::now());
-    }
-}
-
-impl Default for AgedState {
-    fn default() -> Self {
-        Self {
-            last_update: Instant::now(),
-            last_sync: None,
-        }
-    }
+struct Acked {
+    aaa_net: Option<String>,
+    services: Option<Vec<ServiceDescriptor>>,
 }
 
 /// Run-loop for a thread that manages a VSS connection to a node.
@@ -114,8 +70,8 @@ pub async fn vss_worker_loop(
     };
 
     info!(target: VSS, "now connected to VSS at {}", node_addr);
-    let mut state = VssState::default();
-    do_housekeeping(&mut state, &asm, &node_addr, registration, &vss_handle).await;
+    let mut acked = Acked::default();
+    do_housekeeping(&mut acked, &asm, &node_addr, registration, &vss_handle).await;
 
     let ping_timeout = tokio::time::sleep(config::VSS_PING_INTERVAL);
     tokio::pin!(ping_timeout);
@@ -139,12 +95,6 @@ pub async fn vss_worker_loop(
                                 asm.counters.incr(CounterType::VssErrors);
                             }
                         }
-                        VssCmd::RevokeVisasById(visa_ids, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_revoke_visas(&vss_handle, &visa_ids).await) {
-                                error!(target: VSS, "failed to send response for revoke-visas command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
                         VssCmd::RevokeAuthsByZprAddr(zpr_addrs, resp_tx) => {
                             if let Err(e) = resp_tx.send(vss_do_revoke_auths(&vss_handle, &zpr_addrs).await) {
                                 error!(target: VSS, "failed to send response for revoke-auths command: {:?}", e);
@@ -157,21 +107,8 @@ pub async fn vss_worker_loop(
                                 asm.counters.incr(CounterType::VssErrors);
                             }
                         }
-                        VssCmd::SetServices(services, resp_tx) => {
-                            state.mark_services_updated();
-                            if let Err(e) = resp_tx.send(vss_do_set_services(&vss_handle, services).await) {
-                                error!(target: VSS, "failed to send response for set-services command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::Configure(params, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_configure(&vss_handle, params).await) {
-                                error!(target: VSS, "failed to send response for configure command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::SetTopology => {
-                            send_topology(&asm, &node_addr.ip(), registration, &vss_handle).await;
+                        VssCmd::Push => {
+                            push_desired(&mut acked, &asm, &node_addr.ip(), registration, &vss_handle).await;
                         }
                     }
                     None => {
@@ -183,7 +120,7 @@ pub async fn vss_worker_loop(
             }
 
             _ = heartbeat.tick() => {
-                do_housekeeping(&mut state, &asm, &node_addr, registration, &vss_handle).await;
+                do_housekeeping(&mut acked, &asm, &node_addr, registration, &vss_handle).await;
             }
 
             () = &mut ping_timeout => {
@@ -317,25 +254,18 @@ async fn vss_open_handle(
     }
 }
 
-/// One heartbeat of the worker for the node whose VSS listens on `vss_addr`: the initial
-/// configuration sends, J9 core-visa renewal, then the pending visa and revoke queues.
+/// One heartbeat of the worker for the node whose VSS listens on `vss_addr`: push
+/// what the node should hold ([push_desired]), J9 core-visa renewal, then the
+/// pending visa and revoke queues.
 async fn do_housekeeping(
-    state: &mut VssState,
+    acked: &mut Acked,
     asm: &Arc<Assembly>,
     vss_addr: &SocketAddr,
     registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
     let node_addr = &vss_addr.ip();
-    // Currently these three items are all onoly part of intiial VSS connection.
-    // Once they are sent, they are not sent again.
-    if state.needs_configure() {
-        send_configure(state, asm, node_addr, vss_handle).await;
-    }
-    if state.needs_set_services() {
-        send_auth_services(state, asm, node_addr, vss_handle).await;
-    }
-    send_topology(asm, node_addr, registration, vss_handle).await;
+    push_desired(acked, asm, node_addr, registration, vss_handle).await;
 
     // Drop any expired visas from the in-memory store before working the queues.
     if let Err(e) = asm.visa_mgr.purge_expired_visas() {
@@ -357,8 +287,23 @@ async fn do_housekeeping(
 
     send_pending_visas(asm, node_addr, vss_handle).await;
     send_pending_revokes(asm, node_addr, vss_handle).await;
+}
 
-    // TODO: Check for pending authentication revocations.
+/// Push `node_addr` what it should hold and has not acked, each part built
+/// from current state now: its configuration and its services list, each
+/// sent while it differs from what the node last acked ([Acked]), then its
+/// topology ([send_topology]). Called at every heartbeat and on a
+/// [VssCmd::Push]; a part that fails is sent again the next time.
+async fn push_desired(
+    acked: &mut Acked,
+    asm: &Arc<Assembly>,
+    node_addr: &IpAddr,
+    registration: u64,
+    vss_handle: &v1::v_s_s_handle::Client,
+) {
+    send_configuration(acked, asm, node_addr, vss_handle).await;
+    send_services(acked, asm, node_addr, vss_handle).await;
+    send_topology(asm, node_addr, registration, vss_handle).await;
 }
 
 /// If there are pending visas for this node, use VSS api to send them over.
@@ -462,24 +407,25 @@ async fn send_pending_revokes(
     }
 }
 
-async fn send_configure(
-    state: &mut VssState,
+/// Send `node_addr` its configuration, its AAA network, if it has not acked
+/// it ([Acked]). The AAA network is stored in the actor properties, but it is
+/// statically tied to the node's ZPR address, so it is recomputed here.
+async fn send_configuration(
+    acked: &mut Acked,
     asm: &Arc<Assembly>,
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    // The AAA net is stored in the actor properties, but it is statically tied to
-    // the node ZPR address so we just recompute it here.
-    let aaa_net = net_mgr::aaa_network_for_node(node_addr);
-    let params = vec![Param::new_str(
-        pname::AAA_PREFIX.into(),
-        aaa_net.to_string(),
-    )];
+    let aaa_net = net_mgr::aaa_network_for_node(node_addr).to_string();
+    if acked.aaa_net.as_ref() == Some(&aaa_net) {
+        return;
+    }
+    let params = vec![Param::new_str(pname::AAA_PREFIX.into(), aaa_net.clone())];
     debug!(target: VSS, "sending configure to VSS at {node_addr}");
-    match vss_do_configure(vss_handle, params).await {
+    match vss_do_configure(vss_handle, &params).await {
         Ok(_) => {
             debug!(target: VSS, "{node_addr} configured successfully");
-            state.mark_configured();
+            acked.aaa_net = Some(aaa_net);
         }
         Err(e) => {
             warn!(target: VSS, "failed to configure VSS at {node_addr}: {e}");
@@ -488,25 +434,33 @@ async fn send_configure(
     }
 }
 
-async fn send_auth_services(
-    state: &mut VssState,
+/// Send `node_addr` the authentication services list of the current policy
+/// if it differs from the one the node last acked ([Acked]).
+async fn send_services(
+    acked: &mut Acked,
     asm: &Arc<Assembly>,
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
-        Ok(services) => {
-            debug!(target: VSS, "sending initial auth services list to VSS at {}", node_addr);
-            if let Err(e) = vss_do_set_services(&vss_handle, services).await {
-                error!(target: VSS, "failed to send initial auth services list to VSS at {}: {}", node_addr, e);
-                asm.counters.incr(CounterType::VssErrors);
-            } else {
-                debug!(target: VSS, "initial auth services list sent to VSS at {}", node_addr);
-                state.mark_services_synced();
-            }
-        }
+    let services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
+        Ok(services) => services,
         Err(e) => {
             warn!(target: VSS, "failed to get auth services list for VSS at {}: {}", node_addr, e);
+            return;
+        }
+    };
+    if acked.services.as_ref() == Some(&services) {
+        return;
+    }
+    debug!(target: VSS, "sending auth services list ({} entries) to VSS at {}", services.len(), node_addr);
+    match vss_do_set_services(vss_handle, &services).await {
+        Ok(()) => {
+            debug!(target: VSS, "auth services list sent to VSS at {}", node_addr);
+            acked.services = Some(services);
+        }
+        Err(e) => {
+            error!(target: VSS, "failed to send auth services list to VSS at {}: {}", node_addr, e);
+            asm.counters.incr(CounterType::VssErrors);
         }
     }
 }
@@ -515,7 +469,7 @@ async fn send_auth_services(
 /// node's current one and the node has not acked that version
 /// ([crate::node_topology::NodeTopologies::to_send]); then, once the node echoes
 /// the version, queue the ack ([crate::journal::TopologyAck]) and wait for it.
-/// Called at every heartbeat and on a [VssCmd::SetTopology] nudge.
+/// Called by [push_desired].
 ///
 /// A send that fails, or an echo of another version, is retried at the next
 /// heartbeat. Nothing is sent, and no ack is queued, while the acked version
@@ -817,9 +771,10 @@ async fn vss_do_request_auths(
     }
 }
 
+/// Send the node `services` via the `setServices` RPC.
 async fn vss_do_set_services(
     vss_handle: &v1::v_s_s_handle::Client,
-    services: Vec<ServiceDescriptor>,
+    services: &[ServiceDescriptor],
 ) -> Result<(), VssSyncError> {
     let mut req = vss_handle.set_services_request();
     let req_builder = req.get();
@@ -834,9 +789,10 @@ async fn vss_do_set_services(
     check_ok_or_error(set_response_ok_or_err.get_res().unwrap())
 }
 
+/// Configure the node with `params` via the `configure` RPC.
 async fn vss_do_configure(
     vss_handle: &v1::v_s_s_handle::Client,
-    params: Vec<Param>,
+    params: &[Param],
 ) -> Result<(), VssSyncError> {
     let mut req = vss_handle.configure_request();
     let req_builder = req.get();
@@ -1105,6 +1061,9 @@ pub(crate) fn topology_links(
     }
     links
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1690,18 +1649,18 @@ mod tests {
         }
 
         /// `node`'s VSS command queue, captured: the receiver gets every command the visa
-        /// service sends `node`'s worker, such as a `SetTopology` nudge.
+        /// service sends `node`'s worker, such as a `Push` nudge.
         fn capture_vss(asm: &Assembly, node: &str) -> mpsc::Receiver<VssCmd> {
             let (tx, rx) = mpsc::channel(8);
             asm.vss_mgr.insert_test_handle(ip(node), tx);
             rx
         }
 
-        /// Whether a `SetTopology` nudge reaches `rx` within a second.
+        /// Whether a `Push` nudge reaches `rx` within a second.
         async fn nudged(rx: &mut mpsc::Receiver<VssCmd>) -> bool {
             matches!(
                 tokio::time::timeout(Duration::from_secs(1), rx.recv()).await,
-                Ok(Some(VssCmd::SetTopology))
+                Ok(Some(VssCmd::Push))
             )
         }
 

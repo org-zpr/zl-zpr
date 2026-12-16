@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use tokio::task::LocalSet;
 use tracing::{debug, info};
 
-use zpr::vsapi_types::{ServiceDescriptor, Visa};
+use zpr::vsapi_types::Visa;
 
 use crate::assembly::Assembly;
 use crate::error::VssSyncError;
@@ -281,15 +281,6 @@ impl VssHandle {
         resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
     }
 
-    /// Revoke visas installed on the node by their IDs.
-    #[allow(dead_code)]
-    pub async fn revoke_visas(&self, ids: Vec<u64>) -> Result<usize, VssSyncError> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        let cmd = VssCmd::RevokeVisasById(ids, resp_tx);
-        self.send_command(cmd).await?;
-        resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
-    }
-
     /// Revoke authorizations present on the node for the given zpr addresses.
     pub async fn revoke_auths(&self, addrs: Vec<IpAddr>) -> Result<usize, VssSyncError> {
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -309,20 +300,12 @@ impl VssHandle {
         resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
     }
 
-    /// Tell the node about authentication services connected to the ZPRnet.
-    pub async fn set_services(&self, services: Vec<ServiceDescriptor>) -> Result<(), VssSyncError> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        let cmd = VssCmd::SetServices(services, resp_tx);
-        self.send_command(cmd).await?;
-        resp_rx.await.map_err(|_| VssSyncError::ConnClosed)?
-    }
-
-    /// Nudge the worker to send the node its desired topology
-    /// ([crate::node_topology]) now rather than at its next heartbeat. Never
-    /// waits: a full queue already holds work that the worker answers by
-    /// sending the newest topology anyway.
-    pub fn nudge_topology(&self) {
-        let _ = self.cmd_tx.try_send(VssCmd::SetTopology);
+    /// Nudge the worker to push the node what it should hold now
+    /// ([VssCmd::Push]) rather than at its next heartbeat. Never waits: a full
+    /// queue already holds work that the worker follows with a push of the
+    /// newest state anyway.
+    pub fn nudge(&self) {
+        let _ = self.cmd_tx.try_send(VssCmd::Push);
     }
 }
 

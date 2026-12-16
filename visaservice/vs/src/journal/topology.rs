@@ -185,7 +185,7 @@ pub(super) async fn run_repropose(
         info!(target: JOURNAL, "proposing link {owner} -> {peer} again after a down report (position {})", committed.position);
         for node in &bumped {
             if let Some(handle) = asm.vss_mgr.get_handle(node) {
-                handle.nudge_topology();
+                handle.nudge();
             }
         }
     } else {

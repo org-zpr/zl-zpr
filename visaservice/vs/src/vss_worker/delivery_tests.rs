@@ -1,0 +1,200 @@
+//! The deliverer (`docs/VS_CONTROL_JOURNAL.md`, "Messages to nodes: desired
+//! state and delivery"; org-zpr/zl-zipline#359): what a node's VSS worker
+//! sends it, built from current state when sent and sent again until acked.
+//!
+//! Driven through the [crate::test_harness]: nodes join over the VS-API and
+//! their VSS is a stub that records what it is sent. Every node lives under
+//! `fd5a:5052:e4::/48`, which no other test uses (race gates are keyed by
+//! address), one subnet per test.
+
+use std::time::Duration;
+
+use zpr::vsapi_types::ServiceDescriptor;
+
+use crate::test_harness::{Harness, Net, NodeConn, NodeMsg, Reply, StubVss, local};
+
+/// A relay and two Zodes, `a` and `b`, each linked to the relay only, in
+/// subnet `n` of this module's prefix.
+fn net(n: u16) -> Net {
+    Net::new()
+        .node("relay", &format!("fd5a:5052:e4:{n:x}::1"))
+        .node("a", &format!("fd5a:5052:e4:{n:x}::a"))
+        .node("b", &format!("fd5a:5052:e4:{n:x}::b"))
+        .link("relay", "a")
+        .link("relay", "b")
+        .transit("relay")
+}
+
+/// `net` with the fixture OIDC provider declared as trusted service `id`,
+/// so every node's services list names it.
+fn with_oidc(net: Net, id: &str) -> Net {
+    net.oidc(id, &["sub -> user.sub"], &["sub"])
+}
+
+/// The service ids of every `setServices` in `msgs`, in order.
+fn services_sent(msgs: &[NodeMsg]) -> Vec<Vec<String>> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            NodeMsg::Services(svcs) => Some(ids(svcs)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The service ids of a services list.
+fn ids(svcs: &[ServiceDescriptor]) -> Vec<String> {
+    svcs.iter().map(|s| s.service_id.clone()).collect()
+}
+
+/// How many `configure` calls `msgs` holds.
+fn configures(msgs: &[NodeMsg]) -> usize {
+    msgs.iter()
+        .filter(|m| matches!(m, NodeMsg::Configure))
+        .count()
+}
+
+/// Start a visa service for `net` and join the relay, `a` and `b`; wait
+/// until `a` and `b` hold their first configuration, services and topology.
+async fn joined(net: &Net) -> (Harness, Vec<NodeConn>) {
+    let h = Harness::start(net).await;
+    let nodes = h.join_all(net, &["relay", "a", "b"]).await;
+    for conn in &nodes[1..] {
+        wait_delivered(&conn.vss).await;
+    }
+    (h, nodes)
+}
+
+/// Wait until `vss` was configured and sent services and a topology.
+async fn wait_delivered(vss: &StubVss) {
+    vss.wait_for("first configure, services and topology", |msgs| {
+        let has = |f: fn(&NodeMsg) -> bool| msgs.iter().any(f);
+        (has(|m| matches!(m, NodeMsg::Configure))
+            && has(|m| matches!(m, NodeMsg::Services(_)))
+            && has(|m| matches!(m, NodeMsg::Topology(_))))
+        .then_some(())
+    })
+    .await;
+}
+
+/// Wait until the last services list `vss` was sent names exactly `want`.
+async fn wait_services(vss: &StubVss, want: &[&str]) {
+    let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+    vss.wait_for(&format!("services {want:?}"), |msgs| {
+        (services_sent(msgs).last() == Some(&want)).then_some(())
+    })
+    .await;
+}
+
+/// Wait until `vss` was sent a topology with link `link_id`.
+async fn wait_topology_with(vss: &StubVss, link_id: &str) {
+    vss.wait_for(&format!("a topology with {link_id}"), |msgs| {
+        msgs.iter()
+            .any(|m| matches!(m, NodeMsg::Topology(links) if links.iter().any(|l| l.link_id == link_id)))
+            .then_some(())
+    })
+    .await;
+}
+
+/// Long enough for several heartbeats
+/// ([crate::config::VSS_HEARTBEAT_INTERVAL]).
+const HEARTBEATS: Duration = Duration::from_secs(3);
+
+/// Two installs close together reach a node in order, and only the state
+/// current when the worker sends is ever sent: while `a`'s worker is held
+/// in a call, two installs change its services; once the call returns, `a`
+/// gets the second install's services and never the first's.
+#[tokio::test]
+async fn test_only_the_latest_services_are_sent_after_installs_close_together() {
+    local(async {
+        let base = net(1);
+        let (h, nodes) = joined(&base).await;
+        let a = &nodes[1];
+
+        // Hold a's worker in the push of an install's services.
+        a.vss.set_reply(Reply::Hang);
+        assert!(
+            h.install(&with_oidc(base.clone(), "held"))
+                .await
+                .is_success()
+        );
+        wait_services(&a.vss, &["held"]).await;
+        let before = a.vss.received().len();
+
+        assert!(
+            h.install(&with_oidc(base.clone(), "first"))
+                .await
+                .is_success()
+        );
+        assert!(h.install(&with_oidc(base, "second")).await.is_success());
+        a.vss.set_reply(Reply::Ack);
+        wait_services(&a.vss, &["second"]).await;
+
+        let after: Vec<NodeMsg> = a.vss.received().split_off(before);
+        assert!(
+            !services_sent(&after).contains(&vec!["first".to_string()]),
+            "a was sent a services list an install had already replaced: {:?}",
+            services_sent(&after)
+        );
+    })
+    .await;
+}
+
+/// Services and configuration are acked by content: an install that leaves
+/// a node's services as they were sends it none, and a node is configured
+/// once.
+#[tokio::test]
+async fn test_unchanged_services_and_configuration_are_not_sent_again() {
+    local(async {
+        let base = net(2);
+        let (h, nodes) = joined(&base).await;
+        let (a, b) = (&nodes[1], &nodes[2]);
+        tokio::time::sleep(HEARTBEATS).await;
+        let services_before = services_sent(&a.vss.received()).len();
+
+        // A new link of b's: an install that changes no node's services.
+        let next = base.node("c", "fd5a:5052:e4:2::c").link("b", "c");
+        assert!(h.install(&next).await.is_success());
+        wait_topology_with(&b.vss, "b-c").await;
+        tokio::time::sleep(HEARTBEATS).await;
+
+        let msgs = a.vss.received();
+        assert_eq!(
+            services_sent(&msgs).len(),
+            services_before,
+            "a was sent its unchanged services again"
+        );
+        assert_eq!(configures(&msgs), 1, "a was configured more than once");
+    })
+    .await;
+}
+
+/// A node that missed a push gets it at a later heartbeat: `a` refuses the
+/// services an install changed, and is sent them again until it acks them.
+#[tokio::test]
+async fn test_a_refused_services_push_is_sent_again_until_acked() {
+    local(async {
+        let base = net(3);
+        let (h, nodes) = joined(&base).await;
+        let a = &nodes[1];
+
+        a.vss.set_reply(Reply::Refuse);
+        assert!(h.install(&with_oidc(base, "idp")).await.is_success());
+        wait_services(&a.vss, &["idp"]).await;
+        let refused = a.vss.received().len();
+
+        a.vss.set_reply(Reply::Ack);
+        a.vss
+            .wait_for("the refused services sent again", |msgs| {
+                services_sent(&msgs[refused..])
+                    .contains(&vec!["idp".to_string()])
+                    .then_some(())
+            })
+            .await;
+        // Acked: not sent again.
+        tokio::time::sleep(HEARTBEATS).await;
+        let acked = services_sent(&a.vss.received()).len();
+        tokio::time::sleep(HEARTBEATS).await;
+        assert_eq!(services_sent(&a.vss.received()).len(), acked);
+    })
+    .await;
+}

@@ -4830,11 +4830,11 @@ mod tests {
             }
         }
 
-        /// True if `rx` receives a `SetTopology` within a second.
+        /// True if `rx` receives a `Push` within a second.
         async fn gets_topology(rx: &mut tokio::sync::mpsc::Receiver<crate::vss::VssCmd>) -> bool {
             matches!(
                 tokio::time::timeout(Duration::from_secs(1), recv_skipping_stops(rx)).await,
-                Ok(Some(crate::vss::VssCmd::SetTopology))
+                Ok(Some(crate::vss::VssCmd::Push))
             )
         }
 
@@ -5026,7 +5026,7 @@ mod tests {
         }
 
         /// True if `rx` receives nothing for just under [config::LINK_REPROPOSE_DELAY],
-        /// then a `SetTopology` within a second after it.
+        /// then a `Push` within a second after it.
         async fn gets_topology_after_the_delay(
             rx: &mut tokio::sync::mpsc::Receiver<crate::vss::VssCmd>,
         ) -> bool {
@@ -5117,7 +5117,7 @@ mod tests {
                                 recv_skipping_stops(&mut a_vss)
                             )
                             .await,
-                            Ok(Some(crate::vss::VssCmd::SetTopology))
+                            Ok(Some(crate::vss::VssCmd::Push))
                         ),
                         "A is told"
                     );
@@ -5851,7 +5851,7 @@ mod tests {
             let nudged = tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
                     match relay_vss.recv().await {
-                        Some(crate::vss::VssCmd::SetTopology) => return,
+                        Some(crate::vss::VssCmd::Push) => return,
                         Some(_) => continue,
                         None => std::future::pending().await,
                     }

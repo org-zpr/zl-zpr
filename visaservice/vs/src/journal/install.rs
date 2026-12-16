@@ -724,7 +724,7 @@ fn apply(
         ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(node), node);
         false
     });
-    push_policy_to_nodes(asm, psnap, reached);
+    push_policy_to_nodes(asm, reached);
 }
 
 /// Flush again, now that they are published, the rebuilt stores in
@@ -809,66 +809,41 @@ fn nodes_cut_off(
         .collect()
 }
 
-/// Send each of `nodes` the installed policy over its VSS: the auth-services
-/// list (OIDC providers are declared in policy), and the request to
-/// re-authenticate the node and the adapters docked at it under the new
-/// generation (zipline#123). Its topology goes by the refresh that follows the
-/// install on the applier ([crate::node_topology]).
+/// Have each of `nodes` brought up to the installed policy over its VSS:
+/// its worker is nudged, and builds the node's auth-services list (OIDC
+/// providers are declared in policy) and topology from current state when it
+/// sends ([crate::vss_worker]), so a later install's state is never
+/// overtaken by this one's. Each node is also asked to re-authenticate
+/// itself and the adapters docked at it under the new generation
+/// (zipline#123).
 ///
 /// Detached, one task per node (g101): a node whose VSS is slow or
 /// unreachable delays only its own calls, never the applier. A node without a
-/// worker gets all of this when its worker starts. Failures are logged: the
-/// deadline rule in `auth_sweep` asks again whoever still owes the
+/// worker gets its services and topology when its worker starts. Failures are
+/// logged: the deadline rule in `auth_sweep` asks again whoever still owes the
 /// re-authentication.
-fn push_policy_to_nodes(asm: &Arc<Assembly>, psnap: PolicySnapshot, nodes: Vec<IpAddr>) {
-    if nodes.is_empty() {
-        return;
-    }
-    let asm = asm.clone();
-    tokio::spawn(async move {
-        let services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
-            Ok(services) => Some(services),
-            Err(e) => {
-                error!(target: JOURNAL, "failed to list the auth services after a policy install: {e}");
-                None
-            }
+fn push_policy_to_nodes(asm: &Arc<Assembly>, nodes: Vec<IpAddr>) {
+    for node in nodes {
+        let Some(vss) = asm.vss_mgr.get_handle(&node) else {
+            continue;
         };
-        for node in nodes {
-            let Some(vss) = asm.vss_mgr.get_handle(&node) else {
-                continue;
-            };
-            let mut actors = vec![node];
-            actors.extend(asm.actor_mgr.adapters_docked_at(&node));
-            let (asm, psnap, services) = (asm.clone(), psnap.clone(), services.clone());
-            tokio::spawn(async move {
-                // A newer install replaced this policy: its own push carries
-                // the newer one, which this one, sent after it, would roll
-                // back. The check and the send are not atomic; ordering the
-                // sends per node is the deliverer's (zl-zipline#359).
-                let current = asm.policy_mgr.get_current_snapshot().vinst();
-                if current != psnap.vinst() {
-                    debug!(target: JOURNAL, "policy vinst={} replaced by vinst={current}, not pushing it to node {node}", psnap.vinst());
-                    return;
+        vss.nudge();
+        let mut actors = vec![node];
+        actors.extend(asm.actor_mgr.adapters_docked_at(&node));
+        tokio::spawn(async move {
+            let asked = actors.len();
+            debug!(target: JOURNAL, "requesting re-authentication of {asked} actor(s) via node {node}");
+            match vss.request_auths(actors).await {
+                Ok(accepted) if accepted == asked => {}
+                Ok(accepted) => {
+                    warn!(target: JOURNAL, "node {node} accepted re-authentication of {accepted} of {asked} actor(s)");
                 }
-                if let Some(services) = services
-                    && let Err(e) = vss.set_services(services).await
-                {
-                    error!(target: JOURNAL, "failed to set_services on node {node}: {e}");
+                Err(e) => {
+                    error!(target: JOURNAL, "failed to request_auths on node {node}: {e}")
                 }
-                let asked = actors.len();
-                debug!(target: JOURNAL, "requesting re-authentication of {asked} actor(s) via node {node}");
-                match vss.request_auths(actors).await {
-                    Ok(accepted) if accepted == asked => {}
-                    Ok(accepted) => {
-                        warn!(target: JOURNAL, "node {node} accepted re-authentication of {accepted} of {asked} actor(s)");
-                    }
-                    Err(e) => {
-                        error!(target: JOURNAL, "failed to request_auths on node {node}: {e}")
-                    }
-                }
-            });
-        }
-    });
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1890,32 +1865,6 @@ pub(crate) mod tests {
         .expect("the failed flush of the rebuilt store is retried");
     }
 
-    /// A node push sends only the policy still published: a push whose
-    /// policy a newer install replaced before the push got to the node sends
-    /// nothing, so it cannot land after the newer install's push and roll the
-    /// node back. A push of the current policy is sent.
-    #[tokio::test]
-    async fn test_a_push_of_a_replaced_policy_sends_nothing() {
-        let (asm, _db, node, _visa) = fixture("fd5a:5052:3b::9").await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        asm.vss_mgr.insert_test_handle(node, tx);
-        let replaced = asm.policy_mgr.get_current_snapshot();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(rejecting_policy())
-            .await
-            .unwrap();
-
-        push_policy_to_nodes(&asm, replaced, vec![node]);
-        let sent = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
-        assert!(sent.is_err(), "a replaced policy is not pushed");
-
-        push_policy_to_nodes(&asm, asm.policy_mgr.get_current_snapshot(), vec![node]);
-        let sent = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("the current policy is pushed");
-        assert!(is_policy_push(&sent));
-    }
-
     /// Two installs prepared against the same policy: the first lands, and
     /// the second, which would undo it, is superseded and changes nothing.
     #[tokio::test]
@@ -2311,14 +2260,9 @@ pub(crate) mod tests {
     }
 
     /// Whether `cmd` is the first push of an install to a node
-    /// ([push_policy_to_nodes]): its services list, or, if the list could
-    /// not be read, its re-authentication request.
+    /// ([push_policy_to_nodes]): the nudge to push what the node should hold.
     fn is_policy_push(cmd: &Option<crate::vss::VssCmd>) -> bool {
-        matches!(
-            cmd,
-            Some(crate::vss::VssCmd::SetServices(..))
-                | Some(crate::vss::VssCmd::RequestAuthsByZprAddr(..))
-        )
+        matches!(cmd, Some(crate::vss::VssCmd::Push))
     }
 
     /// The next command a test VSS handle receives, or `None` if none arrives

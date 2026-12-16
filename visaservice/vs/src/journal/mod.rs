@@ -1066,7 +1066,7 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
 fn refresh_topologies(asm: &Assembly, position: u64) {
     for node in asm.node_topologies.refresh(asm, position) {
         if let Some(handle) = asm.vss_mgr.get_handle(&node) {
-            handle.nudge_topology();
+            handle.nudge();
         }
     }
 }
