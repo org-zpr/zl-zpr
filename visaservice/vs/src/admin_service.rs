@@ -891,14 +891,15 @@ async fn build_node_record_brief(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // vss_port comes from the node DB VSS record, which outlives the worker
-    // (ping uses it to start a new one). in_sync comes from the live worker
-    // map, so an exited worker reads false (zipline#187).
+    // (a ping's resumption uses it to start a new one). in_sync comes from the
+    // node's registration and its worker, so an exited worker reads false
+    // (zipline#187).
     let vss_port = actor_mgr
         .get_node_vss(zpr_addr)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map(|socket_addr| socket_addr.port());
-    let in_sync = asm.vss_mgr.has_live_worker(zpr_addr);
+    let in_sync = asm.node_topologies.has_live_worker(zpr_addr);
 
     Ok(NodeRecordBrief {
         pending_install,
@@ -4027,8 +4028,8 @@ pub(crate) mod tests {
     }
 
     /// zipline#187: a node that has gone silent -- its VSS worker exited after
-    /// its ping failures and the handle was cleared, and no vsapi `ping` from
-    /// the node follows to start a new worker -- must report `in_sync: false`.
+    /// its ping failures, and no vsapi `ping` from the node follows to start a
+    /// new worker -- must report `in_sync: false`.
     /// The node DB VSS record is kept (Q1), so `vss_port` still reports the
     /// port, and `last_contact` does not advance across the exit.
     #[tokio::test]
@@ -4049,14 +4050,13 @@ pub(crate) mod tests {
 
         // A live worker: the handle's command channel is open.
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<crate::vss::VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node_addr, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node_addr, cmd_tx);
         let before = get_node_brief(&asm, &api_key, "fd5a:5052::46").await;
         assert!(before.in_sync, "a live worker reports in_sync");
 
-        // The worker exits (its receiver drops) and run_vss_job clears the
-        // handle. The node is silent: no ping follows, nothing restarts it.
+        // The worker exits: its receiver drops. The node is silent: no ping
+        // follows, nothing restarts it.
         drop(cmd_rx);
-        asm.vss_mgr.clear_handle_for_test(&node_addr);
 
         let after = get_node_brief(&asm, &api_key, "fd5a:5052::46").await;
         assert!(
@@ -4075,9 +4075,9 @@ pub(crate) mod tests {
     }
 
     /// zipline#187: a live worker reports `in_sync: true`, and a worker restart
-    /// (`restart_vss_worker`) does not cause a false `false`: the old worker
-    /// exits and runs `clear_handle` after the replacement is installed. The
-    /// replacement sits in its start delay, which counts as running (Q2).
+    /// (a new registration) does not cause a false `false`: the old worker
+    /// exits after the replacement is installed. The replacement sits in its
+    /// start delay, which counts as running (Q2).
     #[tokio::test]
     async fn test_node_brief_in_sync_true_live_and_across_restart() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
@@ -4095,21 +4095,19 @@ pub(crate) mod tests {
             .unwrap();
 
         let (old_tx, old_rx) = tokio::sync::mpsc::channel::<crate::vss::VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node_addr, old_tx);
+        asm.node_topologies.serve_for_test(&asm, node_addr, old_tx);
         let live = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(live.in_sync, "a live worker reports in_sync");
 
         // Restart: the replacement waits an hour before it connects, so it
         // never touches the network in this test.
-        asm.vss_mgr
-            .restart_vss_worker(
-                asm.clone(),
-                &node_addr,
-                &vss_addr,
-                1,
-                std::time::Duration::from_secs(3600),
-            )
-            .unwrap();
+        asm.node_topologies.register(
+            &asm,
+            node_addr,
+            asm.journal.position() + 2,
+            vss_addr,
+            std::time::Duration::from_secs(3600),
+        );
         let mid = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(
             mid.in_sync,
@@ -4118,7 +4116,6 @@ pub(crate) mod tests {
 
         // The old worker exits after the replacement is installed.
         drop(old_rx);
-        asm.vss_mgr.clear_handle_for_test(&node_addr);
         let after = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(
             after.in_sync,
@@ -4766,10 +4763,7 @@ pub(crate) mod tests {
     // ---- bootstrap-key revocation endpoints (zipline#136) ----
 
     use crate::test_helpers::make_adapter_actor;
-    use crate::vss::VssCmd;
-    use std::sync::Mutex;
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     /// Add an adapter docked at `node`, admitted by bootstrap under `cn`.
     async fn add_bootstrap_adapter(asm: &Arc<Assembly>, zpr_addr: &str, node: &IpAddr, cn: &str) {
@@ -4785,30 +4779,6 @@ pub(crate) mod tests {
             .add_adapter_via_node(&actor, node, &Default::default())
             .await
             .unwrap();
-    }
-
-    /// Install a fake VSS handle for `node` that acks every revoke, recording
-    /// the address batches it saw.
-    fn install_acking_vss(asm: &Arc<Assembly>, node: IpAddr) -> Arc<Mutex<Vec<Vec<IpAddr>>>> {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node, cmd_tx);
-        let revokes = Arc::new(Mutex::new(Vec::new()));
-        let revokes_task = revokes.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    VssCmd::RevokeAuthsByZprAddr(addrs, resp_tx) => {
-                        revokes_task.lock().unwrap().push(addrs.clone());
-                        let _ = resp_tx.send(Ok(addrs.len()));
-                    }
-                    VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
-                        let _ = resp_tx.send(Ok(addrs.len()));
-                    }
-                    _ => {}
-                }
-            }
-        });
-        revokes
     }
 
     /// One admin request with an optional JSON body; returns the response.
@@ -4853,7 +4823,6 @@ pub(crate) mod tests {
             .unwrap();
         add_bootstrap_adapter(&asm, "fd5a:5052::62", &node, "laptop-7.zpr").await;
         add_bootstrap_adapter(&asm, "fd5a:5052::63", &node, "innocent.zpr").await;
-        let revokes = install_acking_vss(&asm, node);
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);
@@ -4884,17 +4853,16 @@ pub(crate) mod tests {
             "the response lists exactly the actors the CN admitted"
         );
 
-        // The add removed the actor in its commit, and the docking node is
-        // asked, on a task of its own, to drop its authentication; only the
-        // denylisted CN's actor is gone.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while revokes.lock().unwrap().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the docking node is told");
-        assert_eq!(revokes.lock().unwrap().as_slice(), &[vec![bad]]);
+        // The add removed the actor in its commit, and the docking node is to
+        // be asked to drop its authentication: pending for the node, which its
+        // VSS worker sends until it acks; only the denylisted CN's actor is gone.
+        let pending: Vec<IpAddr> = asm
+            .auth_requests
+            .pending(crate::node_auth::AuthRequest::Revoke, &node)
+            .into_iter()
+            .map(|(addr, _)| addr)
+            .collect();
+        assert_eq!(pending, vec![bad]);
         assert!(
             asm.actor_mgr
                 .get_actor_by_zpr_addr(&bad)

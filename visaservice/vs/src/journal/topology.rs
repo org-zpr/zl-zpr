@@ -184,8 +184,8 @@ pub(super) async fn run_repropose(
     {
         info!(target: JOURNAL, "proposing link {owner} -> {peer} again after a down report (position {})", committed.position);
         for node in &bumped {
-            if let Some(handle) = asm.vss_mgr.get_handle(node) {
-                handle.nudge_topology();
+            if let Some(handle) = asm.node_topologies.worker(node) {
+                handle.nudge();
             }
         }
     } else {
@@ -300,7 +300,8 @@ pub(crate) mod tests {
     /// test at the next position, which the node's own worker does not serve.
     fn fresh_ack(asm: &Assembly, node: IpAddr) -> TopologyAck {
         let registration = asm.journal.position() + 1;
-        asm.node_topologies.register(asm, node, registration);
+        asm.node_topologies
+            .register_for_test(asm, node, registration, None);
         let (version, _) = asm.node_topologies.desired(&node).unwrap();
         TopologyAck {
             node,
@@ -543,41 +544,6 @@ pub(crate) mod tests {
                 (version > held_at && link.peer.is_some()).then_some(())
             })
             .await;
-        })
-        .await;
-    }
-
-    /// A ping that finds a node unregistered registers it, unless the
-    /// applier registered it meanwhile: that registration survives, and the
-    /// worker it started is still served. (The ping looks and registers
-    /// under one lock; run concurrently here, round after round.)
-    #[tokio::test]
-    async fn test_a_ping_keeps_a_registration_the_applier_installs_meanwhile() {
-        local(async {
-            let (h, _net, nodes) = settled(24).await;
-            let (asm, a) = (&*h.asm, nodes[1].addr);
-            let topologies = &asm.node_topologies;
-            for round in 0..500 {
-                topologies.forget(&a);
-                let registration = 1_000_000 + round;
-                let start = std::sync::Barrier::new(2);
-                std::thread::scope(|threads| {
-                    threads.spawn(|| {
-                        start.wait();
-                        topologies.ensure_registered(asm, a);
-                    });
-                    threads.spawn(|| {
-                        start.wait();
-                        topologies.register(asm, a, registration);
-                    });
-                });
-                assert_eq!(
-                    topologies.registration(&a),
-                    Some(registration),
-                    "round {round}"
-                );
-                assert!(topologies.to_send(&a, registration).is_some());
-            }
         })
         .await;
     }

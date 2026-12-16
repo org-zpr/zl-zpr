@@ -24,7 +24,6 @@ use zpr::vsapi_types::Visa;
 
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
-use crate::connection_control::ConnectionControl;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaMint, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
@@ -389,12 +388,14 @@ fn apply(
 ) -> Minted {
     let (_, observed) = plan.peer.expect("an applied bootstrap has its joiner");
     if let Some((_, change)) = plan.session {
-        // The old session's LAN candidate and pair keys go before the new
-        // observation is recorded: a topology built meanwhile (builds take no
-        // guard) must never pair the old site's candidate with the new
-        // address (ZBOLT v1.1).
-        crate::vsapi_worker::session_end_pair_change(asm, topo, &peer);
+        // The old session ends in memory before its registration is
+        // forgotten, so a late ping of that session resumes nothing
+        // (`journal::ResumeVss`). Its LAN candidate and pair
+        // keys go before the new observation is recorded: a topology built
+        // meanwhile (builds take no guard) must never pair the old site's
+        // candidate with the new address (ZBOLT v1.1).
         actor_writes.apply(change);
+        crate::vsapi_worker::session_end_pair_change(asm, topo, &peer);
         // Its link reports go, so its links are down until it reports again;
         // the plan revoked the visas crossing those that were up.
         asm.topo_mgr
@@ -407,8 +408,9 @@ fn apply(
     let mint = plan.mint.expect("an applied bootstrap has its pair");
     let visas = mint.visas().cloned().collect();
     visa_writes.apply_mint(mint);
-    // Any VSS worker the joiner has belongs to its previous join.
-    ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(&peer), &peer);
+    // Any VSS registration and worker the joiner has belong to its previous
+    // join.
+    asm.node_topologies.forget(&peer);
     Minted { peer, visas }
 }
 

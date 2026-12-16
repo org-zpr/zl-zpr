@@ -40,12 +40,12 @@ use super::reauthorize::revokes;
 use super::{About, Committed, Invalidated, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::actor_attributes::{holds_attributes_from, restamp_services};
 use crate::assembly::Assembly;
-use crate::connection_control::ConnectionControl;
 use crate::core_visas::is_core_flow;
 use crate::counters::CounterType;
 use crate::db::{DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, ReauthObligation, ReauthRepo};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
+use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, PreparedPolicy};
 use crate::topology_mgr::{LinkPlan, TopoOps};
 use crate::trusted_services::TrustedServiceInterface;
@@ -685,10 +685,15 @@ fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
 }
 
 /// Bring memory in line with an install whose commit has landed: the
-/// teardown (actor writes and visa revocations included), the candidate
-/// published, and the router links and transit set. Then the VSS workers of the nodes the
-/// new links cut off from the visa service are stopped, and the others are
-/// sent the new policy ([push_policy_to_nodes]), neither waiting on a node.
+/// teardown (actor writes and visa revocations included), the router links
+/// and transit set, then the candidate published. The registrations of the
+/// nodes the new links cut off from the visa service are forgotten, and
+/// their workers stopped, before the candidate is published: a worker that
+/// checked its registration before that reads the old policy, and one that
+/// checks after finds it gone ([crate::node_topology::NodeTopologies::deliverable]),
+/// so the install sends a cut-off node nothing of the new policy. The
+/// others are sent the new policy ([push_policy_to_nodes]), neither waiting
+/// on a node.
 fn apply(
     asm: &Arc<Assembly>,
     topo: &TopoOps<'_>,
@@ -703,17 +708,18 @@ fn apply(
         asm.counters.incr(CounterType::HostnameClaimRejected);
     }
     apply_teardown(asm, topo, applied.teardown, actor_writes, visa_writes);
-    let flushed = asm.policy_mgr.publish_prepared(prepared);
-    reflush(asm, vinst, flushed);
     let links_down = applied.links.links_down.clone();
     let report = asm.topo_mgr.apply_policy_links(topo, applied.links);
     info!(target: JOURNAL, "policy install vinst={vinst}: links removed={} updated={} repaired={} orphaned={}, {} visa(s) revoked", report.links_removed, report.links_updated, report.links_repaired, report.orphaned_nodes.len(), applied.revoked);
-    let psnap = asm.policy_mgr.get_current_snapshot();
     // A node the new links cut off from the visa service gets nothing more
-    // over them (g101): every call would wait out its RPC timeout. Its VSS
-    // worker is stopped instead; its VS-API session ran over the same links,
-    // so it rejoins, and the rejoin starts a new worker.
-    let cut_off = nodes_cut_off(asm, &psnap, &links_down, &applied.kept);
+    // over them (zl-zipline#252): every call would wait out its RPC timeout. Its
+    // registration is forgotten and its VSS worker stopped instead. Its
+    // VS-API session ran over the same links, so it usually breaks and the
+    // node rejoins, and the rejoin registers again. A ping that still
+    // reaches the service before then resumes the VSS (`resumeVss`), and
+    // that worker sends the current state, whose topology drops the links.
+    // Judged by the candidate, before it is published.
+    let cut_off = nodes_cut_off(asm, &prepared.snapshot(), &links_down, &applied.kept);
     let mut reached = applied.kept;
     reached.retain(|node| {
         if !cut_off.contains(node) {
@@ -721,10 +727,11 @@ fn apply(
         }
         info!(target: JOURNAL, "policy install vinst={vinst}: node {node} is cut off from the visa service, stopping its VSS worker");
         asm.node_topologies.forget(node);
-        ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(node), node);
         false
     });
-    push_policy_to_nodes(asm, psnap, reached);
+    let flushed = asm.policy_mgr.publish_prepared(prepared);
+    reflush(asm, vinst, flushed);
+    push_policy_to_nodes(asm, reached);
 }
 
 /// Flush again, now that they are published, the rebuilt stores in
@@ -809,66 +816,29 @@ fn nodes_cut_off(
         .collect()
 }
 
-/// Send each of `nodes` the installed policy over its VSS: the auth-services
-/// list (OIDC providers are declared in policy), and the request to
-/// re-authenticate the node and the adapters docked at it under the new
-/// generation (zipline#123). Its topology goes by the refresh that follows the
-/// install on the applier ([crate::node_topology]).
+/// Have each of `nodes` brought up to the installed policy over its VSS:
+/// each is to be asked to re-authenticate itself and the adapters docked at
+/// it under the new generation (zipline#123), which is recorded as pending
+/// for it ([crate::node_auth]), and its worker is nudged. The worker builds
+/// the node's auth-services list (OIDC providers are declared in policy) and
+/// topology from current state when it sends, and sends what is pending
+/// until the node acks it ([crate::vss_worker]), so a later install's state
+/// is never overtaken by this one's.
 ///
-/// Detached, one task per node (g101): a node whose VSS is slow or
-/// unreachable delays only its own calls, never the applier. A node without a
-/// worker gets all of this when its worker starts. Failures are logged: the
-/// deadline rule in `auth_sweep` asks again whoever still owes the
-/// re-authentication.
-fn push_policy_to_nodes(asm: &Arc<Assembly>, psnap: PolicySnapshot, nodes: Vec<IpAddr>) {
-    if nodes.is_empty() {
-        return;
-    }
-    let asm = asm.clone();
-    tokio::spawn(async move {
-        let services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
-            Ok(services) => Some(services),
-            Err(e) => {
-                error!(target: JOURNAL, "failed to list the auth services after a policy install: {e}");
-                None
-            }
-        };
-        for node in nodes {
-            let Some(vss) = asm.vss_mgr.get_handle(&node) else {
-                continue;
-            };
-            let mut actors = vec![node];
-            actors.extend(asm.actor_mgr.adapters_docked_at(&node));
-            let (asm, psnap, services) = (asm.clone(), psnap.clone(), services.clone());
-            tokio::spawn(async move {
-                // A newer install replaced this policy: its own push carries
-                // the newer one, which this one, sent after it, would roll
-                // back. The check and the send are not atomic; ordering the
-                // sends per node is the deliverer's (zl-zipline#359).
-                let current = asm.policy_mgr.get_current_snapshot().vinst();
-                if current != psnap.vinst() {
-                    debug!(target: JOURNAL, "policy vinst={} replaced by vinst={current}, not pushing it to node {node}", psnap.vinst());
-                    return;
-                }
-                if let Some(services) = services
-                    && let Err(e) = vss.set_services(services).await
-                {
-                    error!(target: JOURNAL, "failed to set_services on node {node}: {e}");
-                }
-                let asked = actors.len();
-                debug!(target: JOURNAL, "requesting re-authentication of {asked} actor(s) via node {node}");
-                match vss.request_auths(actors).await {
-                    Ok(accepted) if accepted == asked => {}
-                    Ok(accepted) => {
-                        warn!(target: JOURNAL, "node {node} accepted re-authentication of {accepted} of {asked} actor(s)");
-                    }
-                    Err(e) => {
-                        error!(target: JOURNAL, "failed to request_auths on node {node}: {e}")
-                    }
-                }
-            });
+/// Nothing here waits on a node (zl-zipline#252): a node whose VSS is slow or
+/// unreachable delays only its own worker, never the applier. A node without
+/// a worker gets all of this when its worker starts.
+fn push_policy_to_nodes(asm: &Assembly, nodes: Vec<IpAddr>) {
+    for node in nodes {
+        let mut actors = vec![node];
+        actors.extend(asm.actor_mgr.adapters_docked_at(&node));
+        debug!(target: JOURNAL, "node {node} is to ask {} actor(s) to re-authenticate", actors.len());
+        asm.auth_requests
+            .add(AuthRequest::Reauthenticate, node, &actors);
+        if let Some(vss) = asm.node_topologies.worker(&node) {
+            vss.nudge();
         }
-    });
+    }
 }
 
 #[cfg(test)]
@@ -1890,32 +1860,6 @@ pub(crate) mod tests {
         .expect("the failed flush of the rebuilt store is retried");
     }
 
-    /// A node push sends only the policy still published: a push whose
-    /// policy a newer install replaced before the push got to the node sends
-    /// nothing, so it cannot land after the newer install's push and roll the
-    /// node back. A push of the current policy is sent.
-    #[tokio::test]
-    async fn test_a_push_of_a_replaced_policy_sends_nothing() {
-        let (asm, _db, node, _visa) = fixture("fd5a:5052:3b::9").await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        asm.vss_mgr.insert_test_handle(node, tx);
-        let replaced = asm.policy_mgr.get_current_snapshot();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(rejecting_policy())
-            .await
-            .unwrap();
-
-        push_policy_to_nodes(&asm, replaced, vec![node]);
-        let sent = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
-        assert!(sent.is_err(), "a replaced policy is not pushed");
-
-        push_policy_to_nodes(&asm, asm.policy_mgr.get_current_snapshot(), vec![node]);
-        let sent = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("the current policy is pushed");
-        assert!(is_policy_push(&sent));
-    }
-
     /// Two installs prepared against the same policy: the first lands, and
     /// the second, which would undo it, is superseded and changes nothing.
     #[tokio::test]
@@ -2311,14 +2255,9 @@ pub(crate) mod tests {
     }
 
     /// Whether `cmd` is the first push of an install to a node
-    /// ([push_policy_to_nodes]): its services list, or, if the list could
-    /// not be read, its re-authentication request.
+    /// ([push_policy_to_nodes]): the nudge to push what the node should hold.
     fn is_policy_push(cmd: &Option<crate::vss::VssCmd>) -> bool {
-        matches!(
-            cmd,
-            Some(crate::vss::VssCmd::SetServices(..))
-                | Some(crate::vss::VssCmd::RequestAuthsByZprAddr(..))
-        )
+        matches!(cmd, Some(crate::vss::VssCmd::Push))
     }
 
     /// The next command a test VSS handle receives, or `None` if none arrives
@@ -2339,7 +2278,7 @@ pub(crate) mod tests {
     async fn test_an_install_does_not_wait_on_a_hung_vss() {
         let (asm, node_a) = build_sweep_asm(false).await;
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(node_a, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node_a, cmd_tx);
 
         let mut applied = Vec::new();
         for _ in 0..2 {
@@ -2400,9 +2339,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         let (relay_tx, mut relay_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(relay, relay_tx);
+        asm.node_topologies.serve_for_test(&asm, relay, relay_tx);
         let (zode_tx, mut zode_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(zode, zode_tx);
+        asm.node_topologies.serve_for_test(&asm, zode, zode_tx);
 
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -2497,7 +2436,7 @@ pub(crate) mod tests {
             );
         }
         let (zode_tx, zode_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(nodes[1], zode_tx);
+        asm.node_topologies.serve_for_test(&asm, nodes[1], zode_tx);
         (asm, nodes, zode_rx)
     }
 

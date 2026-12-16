@@ -14,7 +14,7 @@ use zpr::vsapi_types::{
 };
 
 use crate::vsconn::{NodeConnect, StateFlag, VSConnHandle, VSConnLifecycleEvent};
-use crate::vss::{ListProcessingResponse, VSSMessage};
+use crate::vss::{ListProcessingResponse, VSSCall, VSSMessage};
 
 use super::cmd::Cmd;
 use super::crypto::{build_self_signed_blob, load_private_key};
@@ -205,49 +205,65 @@ pub async fn run_handler(
 
                 Some(vss_msg) = vss_rx.recv() => {
                     match vss_msg {
-                        VSSMessage::PushVisaOp(visa_ops, resp_tx) => {
+                        // The CLI is a bare test client with no VS-API
+                        // session state: it accepts every connect and
+                        // ignores the fence (only a node judges it).
+                        VSSMessage::Connect(registration, resp_tx) => {
                             let _ = output_tx.send(format!(
-                                "[VSS incoming] PushVisaOp with {} ops", visa_ops.len()
+                                "[VSS incoming] Connect under registration {registration}"
                             ));
-                            let _ = resp_tx.send(ListProcessingResponse::Ack { processed: visa_ops.len() as u32 });
+                            let _ = resp_tx.send(Ok(0));
                         }
-                        VSSMessage::RevokeAuth(ip_addrs, resp_tx) => {
-                            let _ = output_tx.send(format!(
-                                "[VSS incoming] RevokeAuth for {} addresses", ip_addrs.len()
-                            ));
-                            let _ = resp_tx.send(ListProcessingResponse::Ack { processed: ip_addrs.len() as u32 });
+                        // Only a node sends itself a session end; the
+                        // CLI has no session to close.
+                        VSSMessage::EndSession(reply) => {
+                            let _ = reply.send(());
                         }
-                        VSSMessage::RequestAuthentication(ip_addrs, resp_tx) => {
-                            // The CLI is a bare VS-API test client with no
-                            // actors and no self re-auth machinery, so it
-                            // only reports the request. Nothing is started,
-                            // so nothing is counted (contract K1).
-                            let _ = output_tx.send(format!(
-                                "[VSS incoming] RequestAuthentication for {} addresses (not supported by the CLI)", ip_addrs.len()
-                            ));
-                            let _ = resp_tx.send(ListProcessingResponse::Ack { processed: 0 });
-                        }
-                        VSSMessage::SetServices(services, resp_tx) => {
-                            let _ = output_tx.send(format!(
-                                "[VSS incoming] SetServices with {} services", services.len()
-                            ));
-                            let _ = resp_tx.send(Ok(()));
-                        }
-                        VSSMessage::SetTopology(links, version, resp_tx) => {
-                            let _ = output_tx.send(format!(
-                                "[VSS incoming] SetTopology version {version} with {} links", links.len()
-                            ));
-                            let _ = resp_tx.send(Ok(()));
-                        }
-                        VSSMessage::Configure(params, resp_tx) => {
-                            let _ = output_tx.send(format!(
-                                "[VSS incoming] Configure with {} params:", params.len())
-                            );
-                            for p in &params {
-                                let _ = output_tx.send(format!("[VSS incoming] param >>  {}: {:?}", p.name, p.value));
+                        VSSMessage::Call(_, call) => match call {
+                            VSSCall::PushVisaOp(visa_ops, resp_tx) => {
+                                let _ = output_tx.send(format!(
+                                    "[VSS incoming] PushVisaOp with {} ops", visa_ops.len()
+                                ));
+                                let _ = resp_tx.send(ListProcessingResponse::Ack { processed: visa_ops.len() as u32 });
                             }
-                            let _ = resp_tx.send(Ok(()));
-                        }
+                            VSSCall::RevokeAuth(ip_addrs, resp_tx) => {
+                                let _ = output_tx.send(format!(
+                                    "[VSS incoming] RevokeAuth for {} addresses", ip_addrs.len()
+                                ));
+                                let _ = resp_tx.send(ListProcessingResponse::Ack { processed: ip_addrs.len() as u32 });
+                            }
+                            VSSCall::RequestAuthentication(ip_addrs, resp_tx) => {
+                                // The CLI is a bare VS-API test client with no
+                                // actors and no self re-auth machinery, so it
+                                // only reports the request. Nothing is started,
+                                // so nothing is counted (contract K1).
+                                let _ = output_tx.send(format!(
+                                    "[VSS incoming] RequestAuthentication for {} addresses (not supported by the CLI)", ip_addrs.len()
+                                ));
+                                let _ = resp_tx.send(ListProcessingResponse::Ack { processed: 0 });
+                            }
+                            VSSCall::SetServices(services, resp_tx) => {
+                                let _ = output_tx.send(format!(
+                                    "[VSS incoming] SetServices with {} services", services.len()
+                                ));
+                                let _ = resp_tx.send(Ok(()));
+                            }
+                            VSSCall::SetTopology(links, version, resp_tx) => {
+                                let _ = output_tx.send(format!(
+                                    "[VSS incoming] SetTopology version {version} with {} links", links.len()
+                                ));
+                                let _ = resp_tx.send(Ok(()));
+                            }
+                            VSSCall::Configure(params, resp_tx) => {
+                                let _ = output_tx.send(format!(
+                                    "[VSS incoming] Configure with {} params:", params.len())
+                                );
+                                for p in &params {
+                                    let _ = output_tx.send(format!("[VSS incoming] param >>  {}: {:?}", p.name, p.value));
+                                }
+                                let _ = resp_tx.send(Ok(()));
+                            }
+                        },
                     }
                 }
             }

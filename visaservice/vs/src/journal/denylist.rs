@@ -411,10 +411,10 @@ fn about_change(change: &Denylist) -> String {
 /// Bring memory in line with a denylist change whose commit has landed:
 /// the list, and the actors an add removed. Synchronous: nothing can come
 /// between the store and memory. Then, for each adapter an add removed whose
-/// node stays, the node is asked to drop the adapter's authentication, on a
-/// task of its own: the applier never waits on a node. A node that misses it
-/// keeps a session for an adapter the visa service no longer knows, which
-/// gets no visa and no renewal.
+/// node stays, the node is to be asked to drop the adapter's authentication:
+/// that is recorded as pending for the node ([crate::node_auth]), and its
+/// VSS worker, nudged, sends it until the node acks it. The applier never
+/// waits on a node.
 fn apply(
     asm: &Assembly,
     topo: &crate::topology_mgr::TopoOps<'_>,
@@ -446,14 +446,11 @@ fn apply(
     }
     apply_teardown(asm, topo, teardown, actor_writes, visa_writes);
     for (node, adapters) in by_node {
-        let Some(handle) = asm.vss_mgr.get_handle(&node) else {
-            continue;
-        };
-        tokio::spawn(async move {
-            if let Err(e) = handle.revoke_auths(adapters.clone()).await {
-                warn!(target: JOURNAL, "node {node} was not told to drop the authentication of denylisted adapters {adapters:?}: {e}");
-            }
-        });
+        asm.auth_requests
+            .add(crate::node_auth::AuthRequest::Revoke, node, &adapters);
+        if let Some(handle) = asm.node_topologies.worker(&node) {
+            handle.nudge();
+        }
     }
 }
 

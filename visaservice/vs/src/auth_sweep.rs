@@ -234,7 +234,7 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
             by_node.entry(dock).or_default().push(entry.addr);
         }
         for (node_addr, addrs) in by_node {
-            let Some(vss_handle) = asm.vss_mgr.get_handle(&node_addr) else {
+            let Some(vss_handle) = asm.node_topologies.worker(&node_addr) else {
                 warn!(
                     target: ACTOR,
                     "reauth sweep: no VSS handle for node {node_addr} ({} stale adapter(s)); deferring",
@@ -317,7 +317,7 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
             by_node.entry(dock).or_default().push(entry.addr);
         }
         for (node_addr, addrs) in by_node {
-            let Some(vss_handle) = asm.vss_mgr.get_handle(&node_addr) else {
+            let Some(vss_handle) = asm.node_topologies.worker(&node_addr) else {
                 debug!(target: ACTOR, "reauth sweep: no VSS handle for node {node_addr}; re-send skipped this pass");
                 continue;
             };
@@ -419,7 +419,7 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
     // only on a positive ack, so a VSS outage leaves them for the next pass
     // rather than half-removing them.
     for (node_addr, expired) in by_node {
-        let Some(vss_handle) = asm.vss_mgr.get_handle(&node_addr) else {
+        let Some(vss_handle) = asm.node_topologies.worker(&node_addr) else {
             warn!(
                 target: ACTOR,
                 "auth sweep: no VSS handle for node {node_addr} ({} expired actor(s)); deferring to next pass",
@@ -571,7 +571,7 @@ mod tests {
         ok: bool,
     ) -> (Arc<Mutex<Vec<Vec<IpAddr>>>>, Arc<Mutex<Vec<Vec<IpAddr>>>>) {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node, cmd_tx);
         let revokes = Arc::new(Mutex::new(Vec::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let revokes_task = revokes.clone();
@@ -823,7 +823,7 @@ mod tests {
         // Fake VSS that renews the actor's device authority *while the sweep
         // awaits the revoke ack*, then acks OK — the reauthorize race.
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node, cmd_tx);
         let asm_task = asm.clone();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
@@ -1227,7 +1227,7 @@ mod tests {
 
         // A VSS that acks only ONE item of whatever batch it receives.
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node, cmd_tx);
         let batches = Arc::new(Mutex::new(Vec::new()));
         let batches_task = batches.clone();
         tokio::spawn(async move {

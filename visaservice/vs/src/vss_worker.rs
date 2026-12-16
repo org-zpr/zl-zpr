@@ -6,7 +6,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tokio_rustls::TlsConnector;
@@ -26,6 +26,7 @@ use crate::counters::CounterType;
 use crate::error::{ServiceError, VssSyncError};
 use crate::logging::targets::VSS;
 use crate::net_mgr;
+use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, ResolvedPeer};
 use crate::vss::VssCmd;
 
@@ -35,87 +36,53 @@ const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Minimum (and initial) timeout for a ping RPC call.
 const PING_MIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// What the node acked of the state that is acked by content: its
+/// configuration (the AAA network, the one parameter it carries) and the
+/// services list, as last sent and acked under this worker. `None` until
+/// the first ack, so a new worker sends both once, and again after a send
+/// that got no ack, which may have reached the node. The topology is acked
+/// by version instead ([crate::node_topology]).
 #[derive(Debug, Default)]
-struct VssState {
-    last_configure: Option<Instant>,
-    services_state: AgedState,
+struct Acked {
+    aaa_net: Option<String>,
+    services: Option<Vec<ServiceDescriptor>>,
 }
 
-impl VssState {
-    fn needs_configure(&self) -> bool {
-        self.last_configure.is_none()
-    }
+/// The first wait before a worker tries a failed connect again, and the
+/// longest: each failure doubles it up to the longest.
+const CONNECT_RETRY_FIRST: Duration = Duration::from_secs(1);
+const CONNECT_RETRY_MAX: Duration = Duration::from_secs(30);
 
-    /// Indicates that the initial configuration call was performed.
-    fn mark_configured(&mut self) {
-        self.last_configure = Some(Instant::now());
-    }
-
-    fn needs_set_services(&self) -> bool {
-        self.services_state.needs_sync()
-    }
-
-    fn mark_services_updated(&mut self) {
-        self.services_state.last_update = Instant::now();
-    }
-
-    /// Indicates we have sent the services list across.
-    fn mark_services_synced(&mut self) {
-        self.services_state.mark_synced();
-    }
-}
-
-#[derive(Debug)]
-struct AgedState {
-    last_update: Instant,
-    last_sync: Option<Instant>,
-}
-
-impl AgedState {
-    fn needs_sync(&self) -> bool {
-        self.last_sync.is_none() || self.last_sync.as_ref().unwrap() < &self.last_update
-    }
-
-    fn mark_synced(&mut self) {
-        self.last_sync = Some(Instant::now());
-    }
-}
-
-impl Default for AgedState {
-    fn default() -> Self {
-        Self {
-            last_update: Instant::now(),
-            last_sync: None,
-        }
-    }
+/// Whether a worker of `node`'s VSS under `registration` is still the
+/// node's: the registration is the node's current one
+/// ([crate::node_topology::NodeTopologies::registration]). A worker that is
+/// not sends nothing more, and stops: a later registration started the
+/// worker that serves the node now, or its session ended.
+fn is_current(asm: &Assembly, node: &IpAddr, registration: u64) -> bool {
+    asm.node_topologies.registration(node) == Some(registration)
 }
 
 /// Run-loop for a thread that manages a VSS connection to a node.
 ///
 /// `node_addr` is the nodes ZPR address and the socket that its VSS is listening on.
 /// `registration` is the node's VSS registration this worker serves
-/// ([crate::node_topology]).
+/// ([crate::node_topology]): the worker runs, and sends, only while it is
+/// current ([is_current]).
 pub async fn vss_worker_loop(
     asm: Arc<Assembly>,
     node_addr: SocketAddr,
     registration: u64,
     mut cmd_rx: mpsc::Receiver<VssCmd>,
 ) {
-    // Open connect to VSS.
-    info!(target: VSS, "connecting to VSS at {}", node_addr);
-
-    let vss_handle = match open_vss(&asm, node_addr).await {
-        Ok(h) => h,
-        Err(e) => {
-            error!(target: VSS, "failed to connect to VSS at {}: {}", node_addr, e);
-            asm.counters.incr(CounterType::VssErrors);
-            return;
-        }
+    let node = node_addr.ip();
+    let Some(vss_handle) = connect_while_current(&asm, node_addr, registration, &mut cmd_rx).await
+    else {
+        return;
     };
 
     info!(target: VSS, "now connected to VSS at {}", node_addr);
-    let mut state = VssState::default();
-    do_housekeeping(&mut state, &asm, &node_addr, registration, &vss_handle).await;
+    let mut acked = Acked::default();
+    do_housekeeping(&mut acked, &asm, &node_addr, registration, &vss_handle).await;
 
     let ping_timeout = tokio::time::sleep(config::VSS_PING_INTERVAL);
     tokio::pin!(ping_timeout);
@@ -127,73 +94,68 @@ pub async fn vss_worker_loop(
     loop {
         tokio::select! {
             cmd_opt = cmd_rx.recv() => {
-                match cmd_opt {
-                    Some(cmd) => match cmd {
-                        VssCmd::Stop() => {
-                            info!(target: VSS, "stop called on VSS worker for {}", node_addr);
-                            break;
-                        }
-                        VssCmd::PushVisas(visas, resp_tx) => {
-                            if let Err(e) = resp_tx.send(push_queued_visas(&asm, &node_addr.ip(), &vss_handle, visas).await) {
-                                error!(target: VSS, "failed to send response for push-visas command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::RevokeVisasById(visa_ids, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_revoke_visas(&vss_handle, &visa_ids).await) {
-                                error!(target: VSS, "failed to send response for revoke-visas command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::RevokeAuthsByZprAddr(zpr_addrs, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_revoke_auths(&vss_handle, &zpr_addrs).await) {
-                                error!(target: VSS, "failed to send response for revoke-auths command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::RequestAuthsByZprAddr(zpr_addrs, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_request_auths(&vss_handle, &zpr_addrs).await) {
-                                error!(target: VSS, "failed to send response for request-auths command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::SetServices(services, resp_tx) => {
-                            state.mark_services_updated();
-                            if let Err(e) = resp_tx.send(vss_do_set_services(&vss_handle, services).await) {
-                                error!(target: VSS, "failed to send response for set-services command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::Configure(params, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_configure(&vss_handle, params).await) {
-                                error!(target: VSS, "failed to send response for configure command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::SetTopology => {
-                            send_topology(&asm, &node_addr.ip(), registration, &vss_handle).await;
+                let Some(cmd) = cmd_opt else {
+                    // Uh oh - channel closed.
+                    warn!(target: VSS, "command channel closed for VSS worker for {}", node_addr);
+                    break;
+                };
+                if !is_current(&asm, &node, registration) {
+                    info!(target: VSS, "VSS worker for {node_addr} under registration {registration} is no longer the node's; exiting");
+                    refuse_command(cmd);
+                    break;
+                }
+                match cmd {
+                    VssCmd::Stop() => {
+                        info!(target: VSS, "stop called on VSS worker for {}", node_addr);
+                        break;
+                    }
+                    VssCmd::PushVisas(visas, resp_tx) => {
+                        if let Err(e) = resp_tx.send(push_queued_visas(&asm, &node, &vss_handle, visas).await) {
+                            error!(target: VSS, "failed to send response for push-visas command: {:?}", e);
+                            asm.counters.incr(CounterType::VssErrors);
                         }
                     }
-                    None => {
-                        // Uh oh - channel closed.
-                        warn!(target: VSS, "command channel closed for VSS worker for {}", node_addr);
-                        break;
+                    VssCmd::RevokeAuthsByZprAddr(zpr_addrs, resp_tx) => {
+                        if let Err(e) = resp_tx.send(vss_do_revoke_auths(&vss_handle, &zpr_addrs).await) {
+                            error!(target: VSS, "failed to send response for revoke-auths command: {:?}", e);
+                            asm.counters.incr(CounterType::VssErrors);
+                        }
+                    }
+                    VssCmd::RequestAuthsByZprAddr(zpr_addrs, resp_tx) => {
+                        if let Err(e) = resp_tx.send(vss_do_request_auths(&vss_handle, &zpr_addrs).await) {
+                            error!(target: VSS, "failed to send response for request-auths command: {:?}", e);
+                            asm.counters.incr(CounterType::VssErrors);
+                        }
+                    }
+                    VssCmd::Push => {
+                        push_desired(&mut acked, &asm, &node, registration, &vss_handle).await;
                     }
                 }
             }
 
             _ = heartbeat.tick() => {
-                do_housekeeping(&mut state, &asm, &node_addr, registration, &vss_handle).await;
+                if !is_current(&asm, &node, registration) {
+                    info!(target: VSS, "VSS worker for {node_addr} under registration {registration} is no longer the node's; exiting");
+                    break;
+                }
+                do_housekeeping(&mut acked, &asm, &node_addr, registration, &vss_handle).await;
             }
 
             () = &mut ping_timeout => {
+                if !is_current(&asm, &node, registration) {
+                    info!(target: VSS, "VSS worker for {node_addr} under registration {registration} is no longer the node's; exiting");
+                    break;
+                }
                 let ping_dur = PING_MIN_TIMEOUT + Duration::from_secs(ping_failures);
                 match rpc_with_timeout("ping", ping_dur, vss_handle.ping_request().send().promise).await {
                     Ok(ping_response_rdr) => {
                         match ping_response_rdr.get().unwrap().get_res().unwrap().which().unwrap() {
                             v1::ok_or_error::Which::Ok(_) => {
                                 trace!(target: VSS, "ping to VSS at {} succeeded", node_addr);
-                                asm.actor_mgr.update_node_last_seen(&node_addr.ip()).await.ok(); // Ignore errors.
+                                // Liveness counts only from the VSS that serves the node now.
+                                if is_current(&asm, &node, registration) {
+                                    asm.actor_mgr.update_node_last_seen(&node).await.ok(); // Ignore errors.
+                                }
                                 ping_failures = 0;
                             }
                             v1::ok_or_error::Which::Error(err_rdr) => {
@@ -229,6 +191,64 @@ pub async fn vss_worker_loop(
     }
 }
 
+/// Connect to the VSS at `vss_addr` ([open_vss]), trying again with backoff
+/// after a failure while `registration` is the node's current one
+/// ([is_current]). Commands that arrive meanwhile are answered as if the
+/// connection were down ([refuse_command]), except a stop, which ends the
+/// attempt. `None` once the worker is to stop.
+async fn connect_while_current(
+    asm: &Assembly,
+    vss_addr: SocketAddr,
+    registration: u64,
+    cmd_rx: &mut mpsc::Receiver<VssCmd>,
+) -> Option<v1::v_s_s_handle::Client> {
+    let mut backoff = CONNECT_RETRY_FIRST;
+    loop {
+        if !is_current(asm, &vss_addr.ip(), registration) {
+            info!(target: VSS, "VSS worker for {vss_addr} under registration {registration} is no longer the node's; not connecting");
+            return None;
+        }
+        info!(target: VSS, "connecting to VSS at {}", vss_addr);
+        match open_vss(asm, vss_addr, registration).await {
+            Ok(handle) => return Some(handle),
+            Err(e) => {
+                error!(target: VSS, "failed to connect to VSS at {vss_addr}: {e}; trying again in {backoff:?}");
+                asm.counters.incr(CounterType::VssErrors);
+            }
+        }
+        let retry_at = tokio::time::Instant::now() + backoff;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(retry_at) => break,
+                cmd = cmd_rx.recv() => match cmd {
+                    None | Some(VssCmd::Stop()) => return None,
+                    Some(cmd) => refuse_command(cmd),
+                },
+            }
+        }
+        backoff = (backoff * 2).min(CONNECT_RETRY_MAX);
+    }
+}
+
+/// Answer `cmd` as a worker with no connection to its VSS does: a caller
+/// waiting for a reply gets [VssSyncError::ConnClosed]. What a push would
+/// have sent is sent by the worker that serves the node once it is
+/// connected.
+fn refuse_command(cmd: VssCmd) {
+    match cmd {
+        VssCmd::PushVisas(_, resp_tx) => {
+            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
+        }
+        VssCmd::RevokeAuthsByZprAddr(_, resp_tx) => {
+            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
+        }
+        VssCmd::RequestAuthsByZprAddr(_, resp_tx) => {
+            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
+        }
+        VssCmd::Stop() | VssCmd::Push => {}
+    }
+}
+
 /// Open a TCP connection to `remote` from the local address `local`.
 ///
 /// The visa service must originate VSS traffic from its own ZPR address
@@ -248,36 +268,53 @@ async fn connect_from(local: IpAddr, remote: SocketAddr) -> std::io::Result<toki
     sock.connect(remote).await
 }
 
-/// Open the VSS connection to the node whose VSS listens on `node_addr`: a
-/// ready-to-use VSS handle client ([vss_connect]). In a test, a stub VSS that the
+/// Open the VSS connection to the node whose VSS listens on `node_addr`, for
+/// the worker serving `registration`: a ready-to-use VSS handle client
+/// ([vss_connect]). In a test, a stub VSS that the
 /// decision-test harness registered for `node_addr` answers instead
 /// ([crate::vss_mgr::VssMgr::stub_vss]); the `connect` RPC still runs.
 async fn open_vss(
     asm: &Assembly,
     node_addr: SocketAddr,
+    registration: u64,
 ) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
     #[cfg(test)]
     if let Some(stub) = asm.vss_mgr.stub_vss(&node_addr) {
-        return vss_open_handle(stub.serve()).await;
+        return vss_open_handle(stub.serve(), registration).await;
     }
-    vss_connect(asm.config.get_vs_addr(), node_addr).await
+    vss_connect(asm.config.get_vs_addr(), node_addr, registration).await
 }
 
 /// Perform TCP connect (from `local`, see [connect_from]), TLS handshake,
-/// Cap'n Proto RPC bootstrap, and the initial connect RPC, returning a
-/// ready-to-use VSS handle client.
+/// Cap'n Proto RPC bootstrap, and the initial connect RPC under
+/// `registration` ([vss_open_handle]), returning a ready-to-use VSS handle
+/// client.
+///
+/// Every phase is bounded: the TCP connect and the TLS handshake together by
+/// [DEFAULT_RPC_TIMEOUT], the connect RPC by its own. An attempt that fails
+/// after the RPC system started stops it, which closes the connection, so a
+/// worker that retries leaves nothing behind.
 async fn vss_connect(
     local: IpAddr,
     node_addr: SocketAddr,
+    registration: u64,
 ) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
-    let sock = connect_from(local, node_addr)
+    let transport = async {
+        let sock = connect_from(local, node_addr)
+            .await
+            .map_err(|e| VssSyncError::Internal(format!("TCP connect from {local}: {e}")))?;
+        tls_connect()
+            .connect(node_addr.ip().into(), sock)
+            .await
+            .map_err(|e| VssSyncError::Internal(format!("TLS handshake: {e}")))
+    };
+    let tls = tokio::time::timeout(DEFAULT_RPC_TIMEOUT, transport)
         .await
-        .map_err(|e| VssSyncError::Internal(format!("TCP connect from {local}: {e}")))?;
-
-    let tls = tls_connect()
-        .connect(node_addr.ip().into(), sock)
-        .await
-        .map_err(|e| VssSyncError::Internal(format!("TLS handshake: {e}")))?;
+        .map_err(|_| {
+            VssSyncError::Timeout(format!(
+                "TCP connect and TLS handshake with {node_addr} took over {DEFAULT_RPC_TIMEOUT:?}"
+            ))
+        })??;
 
     let (reader, writer) = tokio::io::split(tls);
     let network = capnp_rpc::twoparty::VatNetwork::new(
@@ -289,17 +326,25 @@ async fn vss_connect(
     let mut rpc_system = capnp_rpc::RpcSystem::new(Box::new(network), None);
     let vss_service: v1::visa_support_service::Client =
         rpc_system.bootstrap(capnp_rpc::rpc_twoparty_capnp::Side::Server);
-    tokio::task::spawn_local(rpc_system);
+    let rpc_task = tokio::task::spawn_local(rpc_system);
 
-    vss_open_handle(vss_service).await
+    let handle = vss_open_handle(vss_service, registration).await;
+    if handle.is_err() {
+        rpc_task.abort();
+    }
+    handle
 }
 
 /// The initial `connect` RPC on a node's `VisaSupportService`, returning its VSS
-/// handle client.
+/// handle client. It names `registration`, the registration the worker
+/// serves: the node refuses the connect, and every later call on a handle,
+/// once it has accepted a newer registration (vs.capnp `VSSConnectRequest`).
 async fn vss_open_handle(
     vss_service: v1::visa_support_service::Client,
+    registration: u64,
 ) -> Result<v1::v_s_s_handle::Client, VssSyncError> {
-    let req = vss_service.connect_request();
+    let mut req = vss_service.connect_request();
+    req.get().init_req().set_registration(registration);
     let handle_result_rdr =
         rpc_with_timeout("connect", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
 
@@ -317,25 +362,21 @@ async fn vss_open_handle(
     }
 }
 
-/// One heartbeat of the worker for the node whose VSS listens on `vss_addr`: the initial
-/// configuration sends, J9 core-visa renewal, then the pending visa and revoke queues.
+/// One heartbeat of the worker for the node whose VSS listens on `vss_addr`: push
+/// what the node should hold ([push_desired]), J9 core-visa renewal, then the
+/// pending visa and revoke queues.
 async fn do_housekeeping(
-    state: &mut VssState,
+    acked: &mut Acked,
     asm: &Arc<Assembly>,
     vss_addr: &SocketAddr,
     registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
     let node_addr = &vss_addr.ip();
-    // Currently these three items are all onoly part of intiial VSS connection.
-    // Once they are sent, they are not sent again.
-    if state.needs_configure() {
-        send_configure(state, asm, node_addr, vss_handle).await;
+    push_desired(acked, asm, node_addr, registration, vss_handle).await;
+    if !is_current(asm, node_addr, registration) {
+        return;
     }
-    if state.needs_set_services() {
-        send_auth_services(state, asm, node_addr, vss_handle).await;
-    }
-    send_topology(asm, node_addr, registration, vss_handle).await;
 
     // Drop any expired visas from the in-memory store before working the queues.
     if let Err(e) = asm.visa_mgr.purge_expired_visas() {
@@ -355,10 +396,115 @@ async fn do_housekeeping(
         warn!(target: VSS, "core visa renewal for node {node_addr} failed, retrying next heartbeat: {e}");
     }
 
+    if !is_current(asm, node_addr, registration) {
+        return;
+    }
     send_pending_visas(asm, node_addr, vss_handle).await;
+    if !is_current(asm, node_addr, registration) {
+        return;
+    }
     send_pending_revokes(asm, node_addr, vss_handle).await;
+}
 
-    // TODO: Check for pending authentication revocations.
+/// Push `node_addr` what it should hold and has not acked, each part built
+/// from current state now: its configuration and its services list, each
+/// sent while it differs from what the node last acked ([Acked]), its
+/// topology ([send_topology]), then the authentication revocations and
+/// re-authentication requests pending for it ([send_auth_requests]). Called
+/// at every heartbeat and on a [VssCmd::Push]; a part that fails is sent
+/// again the next time.
+///
+/// The policy and the topology are read in one locked step with the check
+/// that this worker's registration is current
+/// ([crate::node_topology::NodeTopologies::deliverable]), so the node is sent
+/// nothing an install that cut it off published: that install forgot the
+/// registration first.
+///
+/// The pending authentication requests are read before that step (their
+/// lock comes first), and the re-authentication requests are sent only once
+/// the node holds the services list built from that step's policy. An
+/// install publishes its policy before it records its requests, so a request
+/// read first was recorded under the policy read after it or an older one:
+/// the node is never asked to re-authenticate ahead of its install's
+/// services list. A node that has not acked the list keeps the requests
+/// pending for the next push. Revocations do not depend on the list.
+async fn push_desired(
+    acked: &mut Acked,
+    asm: &Arc<Assembly>,
+    node_addr: &IpAddr,
+    registration: u64,
+    vss_handle: &v1::v_s_s_handle::Client,
+) {
+    let revokes = asm.auth_requests.pending(AuthRequest::Revoke, node_addr);
+    let reauths = asm
+        .auth_requests
+        .pending(AuthRequest::Reauthenticate, node_addr);
+    let Some(deliverable) = asm
+        .node_topologies
+        .deliverable(asm, node_addr, registration)
+    else {
+        return;
+    };
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        node_addr,
+        crate::visareq_worker::race_gate::Point::AfterSendCheck,
+    )
+    .await;
+    send_configuration(acked, asm, node_addr, vss_handle).await;
+    let holds_services =
+        send_services(acked, asm, &deliverable.policy, node_addr, vss_handle).await;
+    if let Some((version, links)) = deliverable.topology {
+        send_topology(asm, node_addr, registration, version, &links, vss_handle).await;
+    }
+    let mut batches = vec![(AuthRequest::Revoke, revokes)];
+    if holds_services {
+        batches.push((AuthRequest::Reauthenticate, reauths));
+    }
+    for (kind, sent) in batches {
+        if !is_current(asm, node_addr, registration) {
+            return;
+        }
+        send_auth_requests(asm, node_addr, registration, kind, &sent, vss_handle).await;
+    }
+}
+
+/// Send `node_addr` the batch `sent` of requests of `kind` pending for it
+/// ([crate::node_auth::AuthRequests::pending]), and remove them once it acks under the
+/// worker's `registration`, if that is still current: an ack from a VSS a
+/// later registration replaced counts for nothing, as a topology ack does. An
+/// answered request is acked whole: the node skips the addresses it does not
+/// know (contract K1), and would skip them again. A reply that carries an
+/// error, even one that processed some ([auth_ack]), a refusal or a failed call
+/// leaves them all pending, for the next push.
+async fn send_auth_requests(
+    asm: &Assembly,
+    node_addr: &IpAddr,
+    registration: u64,
+    kind: AuthRequest,
+    sent: &crate::node_auth::Pending,
+    vss_handle: &v1::v_s_s_handle::Client,
+) {
+    if sent.is_empty() {
+        return;
+    }
+    let addrs: Vec<IpAddr> = sent.iter().map(|(addr, _)| *addr).collect();
+    let answered = match kind {
+        AuthRequest::Revoke => vss_do_revoke_auths(vss_handle, &addrs).await,
+        AuthRequest::Reauthenticate => vss_do_request_auths(vss_handle, &addrs).await,
+    };
+    match answered {
+        Ok(processed) => {
+            debug!(target: VSS, "node {node_addr} acked {kind:?} of {processed} of {:?}", addrs);
+            asm.auth_requests.acked(kind, node_addr, sent, || {
+                is_current(asm, node_addr, registration)
+            });
+        }
+        Err(e) => {
+            warn!(target: VSS, "node {node_addr} did not ack {kind:?} of {addrs:?}, sending it again: {e}");
+            asm.counters.incr(CounterType::VssErrors);
+        }
+    }
 }
 
 /// If there are pending visas for this node, use VSS api to send them over.
@@ -462,60 +608,73 @@ async fn send_pending_revokes(
     }
 }
 
-async fn send_configure(
-    state: &mut VssState,
+/// Send `node_addr` its configuration, its AAA network, if it has not acked
+/// it ([Acked]). The AAA network is stored in the actor properties, but it is
+/// statically tied to the node's ZPR address, so it is recomputed here.
+async fn send_configuration(
+    acked: &mut Acked,
     asm: &Arc<Assembly>,
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    // The AAA net is stored in the actor properties, but it is statically tied to
-    // the node ZPR address so we just recompute it here.
-    let aaa_net = net_mgr::aaa_network_for_node(node_addr);
-    let params = vec![Param::new_str(
-        pname::AAA_PREFIX.into(),
-        aaa_net.to_string(),
-    )];
+    let aaa_net = net_mgr::aaa_network_for_node(node_addr).to_string();
+    if acked.aaa_net.as_ref() == Some(&aaa_net) {
+        return;
+    }
+    let params = vec![Param::new_str(pname::AAA_PREFIX.into(), aaa_net.clone())];
     debug!(target: VSS, "sending configure to VSS at {node_addr}");
-    match vss_do_configure(vss_handle, params).await {
+    match vss_do_configure(vss_handle, &params).await {
         Ok(_) => {
             debug!(target: VSS, "{node_addr} configured successfully");
-            state.mark_configured();
+            acked.aaa_net = Some(aaa_net);
         }
         Err(e) => {
+            // It may have reached the node: what the node holds is unknown.
+            acked.aaa_net = None;
             warn!(target: VSS, "failed to configure VSS at {node_addr}: {e}");
             asm.counters.incr(CounterType::VssErrors);
         }
     }
 }
 
-async fn send_auth_services(
-    state: &mut VssState,
-    asm: &Arc<Assembly>,
+/// Send `node_addr` the authentication services list of `policy` if it
+/// differs from the one the node last acked ([Acked]). Returns whether the
+/// node holds that list now: it acked it in this call or earlier.
+async fn send_services(
+    acked: &mut Acked,
+    asm: &Assembly,
+    policy: &PolicySnapshot,
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
-) {
-    match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
-        Ok(services) => {
-            debug!(target: VSS, "sending initial auth services list to VSS at {}", node_addr);
-            if let Err(e) = vss_do_set_services(&vss_handle, services).await {
-                error!(target: VSS, "failed to send initial auth services list to VSS at {}: {}", node_addr, e);
-                asm.counters.incr(CounterType::VssErrors);
-            } else {
-                debug!(target: VSS, "initial auth services list sent to VSS at {}", node_addr);
-                state.mark_services_synced();
-            }
+) -> bool {
+    let mut services = crate::actor_mgr::auth_services_list(policy.policy());
+    // Policy lists them in no fixed order: compare and send them in one.
+    services.sort_by(|x, y| x.service_id.cmp(&y.service_id));
+    if acked.services.as_ref() == Some(&services) {
+        return true;
+    }
+    debug!(target: VSS, "sending auth services list ({} entries) to VSS at {}", services.len(), node_addr);
+    match vss_do_set_services(vss_handle, &services).await {
+        Ok(()) => {
+            debug!(target: VSS, "auth services list sent to VSS at {}", node_addr);
+            acked.services = Some(services);
+            true
         }
         Err(e) => {
-            warn!(target: VSS, "failed to get auth services list for VSS at {}: {}", node_addr, e);
+            // It may have reached the node: what the node holds is unknown.
+            acked.services = None;
+            error!(target: VSS, "failed to send auth services list to VSS at {}: {}", node_addr, e);
+            asm.counters.incr(CounterType::VssErrors);
+            false
         }
     }
 }
 
-/// Send `node_addr` its desired topology, if the worker's `registration` is the
-/// node's current one and the node has not acked that version
-/// ([crate::node_topology::NodeTopologies::to_send]); then, once the node echoes
-/// the version, queue the ack ([crate::journal::TopologyAck]) and wait for it.
-/// Called at every heartbeat and on a [VssCmd::SetTopology] nudge.
+/// Send `node_addr` its desired topology `links` at `version`, which its
+/// worker under `registration` read as not acked
+/// ([crate::node_topology::NodeTopologies::deliverable]); then, once the node
+/// echoes the version, queue the ack ([crate::journal::TopologyAck]) and wait
+/// for it. Called by [push_desired].
 ///
 /// A send that fails, or an echo of another version, is retried at the next
 /// heartbeat. Nothing is sent, and no ack is queued, while the acked version
@@ -524,13 +683,12 @@ async fn send_topology(
     asm: &Arc<Assembly>,
     node_addr: &IpAddr,
     registration: u64,
+    version: u64,
+    links: &[Link],
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    let Some((version, links)) = asm.node_topologies.to_send(node_addr, registration) else {
-        return;
-    };
     debug!(target: VSS, "sending topology version {version} ({} links) to node {node_addr}", links.len());
-    match vss_do_set_topology(vss_handle, version, &links).await {
+    match vss_do_set_topology(vss_handle, version, links).await {
         Ok(echoed) if echoed == version => {}
         Ok(echoed) => {
             warn!(target: VSS, "node {node_addr} answered topology version {version} with version {echoed}; sending it again");
@@ -738,9 +896,8 @@ async fn vss_do_revoke_visas(
 }
 
 /// Revoke authentications on the node for the given ZPR addresses via the
-/// `revokeAuthentication` RPC, returning the number positively ack'd. The ack
-/// handling mirrors [vss_do_visa_ops]: ok with a short count logs the partial
-/// success, `ok = false` maps the carried error.
+/// `revokeAuthentication` RPC, returning the number processed, or the error
+/// the reply carries ([auth_ack]).
 async fn vss_do_revoke_auths(
     vss_handle: &v1::v_s_s_handle::Client,
     addrs: &[IpAddr],
@@ -755,30 +912,40 @@ async fn vss_do_revoke_auths(
 
     let revoke_response_rdr =
         rpc_with_timeout("revoke-auths", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
+    auth_ack(
+        revoke_response_rdr.get()?.get_ack()?,
+        "revoke-auths",
+        addrs.len(),
+    )
+}
 
-    let ack_response = revoke_response_rdr.get()?.get_ack()?;
-    if ack_response.get_ok() {
-        // At least one revocation was processed. Return the number processed and
-        // log the error (if any) for a partial success.
-        let processed = ack_response.get_processed() as usize;
-        if processed < addrs.len() {
-            let err_rdr = ack_response.get_error()?;
-            let err_obj = ApiResponseError::try_from(err_rdr)?;
-            error!(target: VSS, "revoke-auths partially succeeded: {} of {} processed, error code={:?} msg={}",
-            processed, addrs.len(), err_obj.code, err_obj.message);
+/// Read the `Ack` of an authentication request (`label`) that named `sent`
+/// addresses: the number processed, or the error it carries. A reply with an
+/// error acks nothing, even one that is `ok` with some addresses processed: the
+/// caller sends them all again, which the node's handling makes safe (contract
+/// K1). A reply with fewer processed and no error is a whole ack: the node
+/// skipped the addresses it does not know, and would skip them again.
+fn auth_ack(ack: v1::ack::Reader<'_>, label: &str, sent: usize) -> Result<usize, VssSyncError> {
+    let processed = ack.get_processed() as usize;
+    if ack.has_error() {
+        let err_obj = ApiResponseError::try_from(ack.get_error()?)?;
+        if ack.get_ok() {
+            error!(target: VSS, "{label} failed in part: {processed} of {sent} processed, error code={:?} msg={}; none counts as acked",
+                err_obj.code, err_obj.message);
         }
-        Ok(processed)
-    } else {
-        // No revocations were processed.
-        let err_rdr = ack_response.get_error()?;
-        let err_obj = ApiResponseError::try_from(err_rdr)?;
-        Err(err_obj.into())
+        return Err(err_obj.into());
     }
+    if !ack.get_ok() {
+        return Err(VssSyncError::Internal(format!(
+            "{label} answered not ok with no error"
+        )));
+    }
+    Ok(processed)
 }
 
 /// Ask the node to start re-authentication for the given ZPR addresses via
 /// the `requestAuthentication` RPC, returning the number positively ack'd
-/// (contract K1, zipline#123). Ack handling mirrors [vss_do_revoke_auths]:
+/// (contract K1, zipline#123), read by [auth_ack] as for [vss_do_revoke_auths]:
 /// the ack means the node *started* re-auth for `processed` addresses —
 /// unknown addresses are skipped and not counted; outcomes are judged later
 /// by `zpr.vinst`, never by this ack.
@@ -796,30 +963,17 @@ async fn vss_do_request_auths(
 
     let request_response_rdr =
         rpc_with_timeout("request-auths", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
-
-    let ack_response = request_response_rdr.get()?.get_ack()?;
-    if ack_response.get_ok() {
-        // At least one request was accepted. Return the number accepted and
-        // log the error (if any) for a partial acceptance.
-        let processed = ack_response.get_processed() as usize;
-        if processed < addrs.len() {
-            let err_rdr = ack_response.get_error()?;
-            let err_obj = ApiResponseError::try_from(err_rdr)?;
-            error!(target: VSS, "request-auths partially accepted: {} of {} processed, error code={:?} msg={}",
-            processed, addrs.len(), err_obj.code, err_obj.message);
-        }
-        Ok(processed)
-    } else {
-        // No requests were accepted.
-        let err_rdr = ack_response.get_error()?;
-        let err_obj = ApiResponseError::try_from(err_rdr)?;
-        Err(err_obj.into())
-    }
+    auth_ack(
+        request_response_rdr.get()?.get_ack()?,
+        "request-auths",
+        addrs.len(),
+    )
 }
 
+/// Send the node `services` via the `setServices` RPC.
 async fn vss_do_set_services(
     vss_handle: &v1::v_s_s_handle::Client,
-    services: Vec<ServiceDescriptor>,
+    services: &[ServiceDescriptor],
 ) -> Result<(), VssSyncError> {
     let mut req = vss_handle.set_services_request();
     let req_builder = req.get();
@@ -834,9 +988,10 @@ async fn vss_do_set_services(
     check_ok_or_error(set_response_ok_or_err.get_res().unwrap())
 }
 
+/// Configure the node with `params` via the `configure` RPC.
 async fn vss_do_configure(
     vss_handle: &v1::v_s_s_handle::Client,
-    params: Vec<Param>,
+    params: &[Param],
 ) -> Result<(), VssSyncError> {
     let mut req = vss_handle.configure_request();
     let req_builder = req.get();
@@ -1107,6 +1262,9 @@ pub(crate) fn topology_links(
 }
 
 #[cfg(test)]
+mod delivery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
@@ -1331,6 +1489,30 @@ mod tests {
             .await;
     }
 
+    /// An ok ack with a short count and no error is a whole ack (the node
+    /// skipped addresses it does not know, contract K1): `Ok(processed)`.
+    #[tokio::test]
+    async fn test_revoke_auths_short_count_without_error_is_an_ack() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let handle = start_stub(StubVss {
+                    ack_ok: true,
+                    processed: 1,
+                    ..Default::default()
+                });
+                let addrs: Vec<IpAddr> = vec![
+                    "fd5a:5052:4000::a".parse().unwrap(),
+                    "fd5a:5052:4000::b".parse().unwrap(),
+                ];
+                let n = vss_do_revoke_auths(&handle, &addrs)
+                    .await
+                    .expect("a short count without an error is an ack");
+                assert_eq!(n, 1);
+            })
+            .await;
+    }
+
     /// An `ok = false` ack with an error maps to `Err(VssSyncError)`.
     #[tokio::test]
     async fn test_revoke_auths_error_ack_maps_to_err() {
@@ -1375,9 +1557,10 @@ mod tests {
         });
 
         let vs_addr: IpAddr = "127.0.0.2".parse().unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(5), vss_connect(vs_addr, listen_addr))
-            .await
-            .expect("vss_connect hung");
+        let res =
+            tokio::time::timeout(Duration::from_secs(5), vss_connect(vs_addr, listen_addr, 1))
+                .await
+                .expect("vss_connect hung");
         assert!(
             res.is_err(),
             "the listener does not speak TLS, so connect must fail"
@@ -1388,6 +1571,31 @@ mod tests {
             peer_ip, vs_addr,
             "VSS connection must originate from vs_addr"
         );
+    }
+
+    /// A VSS that accepts the TCP connection and then never answers the TLS
+    /// handshake does not hold the worker: the attempt fails with a timeout,
+    /// so a worker retrying its connect still gets to check its
+    /// registration and its stop.
+    #[tokio::test(start_paused = true)]
+    async fn vss_connect_times_out_on_a_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let held = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+            drop(sock);
+        });
+
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let res = tokio::time::timeout(DEFAULT_RPC_TIMEOUT * 3, vss_connect(local, listen_addr, 1))
+            .await
+            .expect("vss_connect hung on a silent peer");
+        assert!(
+            matches!(res, Err(VssSyncError::Timeout(_))),
+            "the attempt must fail with a timeout"
+        );
+        held.abort();
     }
 
     /// A source address that is not local cannot be bound: the connect must
@@ -1491,7 +1699,7 @@ mod tests {
         }
 
         /// `node` starts a VS-API session whose stored substrate address claim is
-        /// `substrate`, with a live VSS worker.
+        /// `substrate`, and registers a VSS served by a live worker.
         pub(super) async fn connect(asm: &Assembly, node: &str, substrate: &str) {
             asm.actor_mgr
                 .add_node(
@@ -1502,15 +1710,22 @@ mod tests {
                 .await
                 .unwrap();
             let (tx, rx) = tokio::sync::mpsc::channel(1);
-            asm.vss_mgr.insert_test_handle(ip(node), tx);
+            asm.node_topologies.serve_for_test(asm, ip(node), tx);
             std::mem::forget(rx);
         }
 
         /// `node`'s VSS worker exits on its own (its command channel closes), as after
-        /// missed VSS pings; its VS-API session and its node actor stay.
+        /// missed VSS pings; its VS-API session, its node actor and its
+        /// registration stay.
         fn stop_vss_worker(asm: &Assembly, node: &str) {
+            let registration = asm.node_topologies.registration(&ip(node));
             let (tx, _closed) = tokio::sync::mpsc::channel(1);
-            asm.vss_mgr.insert_test_handle(ip(node), tx);
+            asm.node_topologies.register_for_test(
+                asm,
+                ip(node),
+                registration.unwrap_or(asm.journal.position() + 1),
+                Some(tx),
+            );
         }
 
         /// `node`'s VS-API session ends without a rejoin: its VSS worker exits and its
@@ -1676,7 +1891,7 @@ mod tests {
             connect(&asm, A, "192.0.2.10:7000").await;
             connect(&asm, B, "198.51.100.20:7001").await;
             stop_vss_worker(&asm, A);
-            assert!(!asm.vss_mgr.has_live_worker(&ip(A)));
+            assert!(!asm.node_topologies.has_live_worker(&ip(A)));
             assert_eq!(
                 links_of(&asm, B).await.get(&ip(A)),
                 Some(&Some(sa("192.0.2.10:7000"))),
@@ -1690,18 +1905,18 @@ mod tests {
         }
 
         /// `node`'s VSS command queue, captured: the receiver gets every command the visa
-        /// service sends `node`'s worker, such as a `SetTopology` nudge.
+        /// service sends `node`'s worker, such as a `Push` nudge.
         fn capture_vss(asm: &Assembly, node: &str) -> mpsc::Receiver<VssCmd> {
             let (tx, rx) = mpsc::channel(8);
-            asm.vss_mgr.insert_test_handle(ip(node), tx);
+            asm.node_topologies.serve_for_test(asm, ip(node), tx);
             rx
         }
 
-        /// Whether a `SetTopology` nudge reaches `rx` within a second.
+        /// Whether a `Push` nudge reaches `rx` within a second.
         async fn nudged(rx: &mut mpsc::Receiver<VssCmd>) -> bool {
             matches!(
                 tokio::time::timeout(Duration::from_secs(1), rx.recv()).await,
-                Ok(Some(VssCmd::SetTopology))
+                Ok(Some(VssCmd::Push))
             )
         }
 
@@ -1717,11 +1932,13 @@ mod tests {
                 .collect()
         }
 
-        /// Register `node`'s VSS at the current log position, as its `registerVss`
-        /// would, and return the registration.
+        /// Register `node`'s VSS at the next log position, as its `registerVss`
+        /// would, keeping the worker a test gave it, and return the
+        /// registration.
         fn register(asm: &Assembly, node: &str) -> u64 {
             let registration = asm.journal.position() + 1;
-            asm.node_topologies.register(asm, ip(node), registration);
+            asm.node_topologies
+                .register_for_test(asm, ip(node), registration, None);
             registration
         }
 
@@ -1749,6 +1966,24 @@ mod tests {
             assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
         }
 
+        /// The topology step of a push by `node`'s worker under `registration`
+        /// ([push_desired]): what it may send is read with its registration check,
+        /// then sent.
+        async fn send_topology_now(
+            asm: &Arc<Assembly>,
+            node: &IpAddr,
+            registration: u64,
+            stub: &v1::v_s_s_handle::Client,
+        ) {
+            let topology = asm
+                .node_topologies
+                .deliverable(asm, node, registration)
+                .and_then(|deliverable| deliverable.topology);
+            if let Some((version, links)) = topology {
+                send_topology(asm, node, registration, version, &links, stub).await;
+            }
+        }
+
         /// A worker sends its node the desired topology until the node acks it, and
         /// then nothing: a second heartbeat neither sends nor commits anything.
         #[tokio::test]
@@ -1765,16 +2000,16 @@ mod tests {
                         ..Default::default()
                     });
 
-                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), registration, &stub).await;
                     assert!(topologies.borrow().is_empty(), "the first send fails");
                     assert!(asm.node_topologies.to_send(&ip(A), registration).is_some());
 
-                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), registration, &stub).await;
                     assert_eq!(topologies.borrow().len(), 1);
                     assert!(asm.node_topologies.to_send(&ip(A), registration).is_none());
                     let position = asm.journal.position();
 
-                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), registration, &stub).await;
                     assert_eq!(topologies.borrow().len(), 1, "nothing is sent again");
                     assert_eq!(asm.journal.position(), position, "nothing is committed");
                 })
@@ -1793,7 +2028,8 @@ mod tests {
                     connect(&asm, B, "198.51.100.20:7001").await;
                     let old = register(&asm, A);
                     let version = asm.node_topologies.to_send(&ip(A), old).unwrap().0;
-                    asm.node_topologies.register(&asm, ip(A), old + 1);
+                    asm.node_topologies
+                        .register_for_test(&asm, ip(A), old + 1, None);
                     a_reports_b_failed(&asm).await;
                     let topologies = Rc::new(RefCell::new(Vec::new()));
                     let stub = start_stub(StubVss {
@@ -1801,7 +2037,7 @@ mod tests {
                         ..Default::default()
                     });
 
-                    send_topology(&asm, &ip(A), old, &stub).await;
+                    send_topology_now(&asm, &ip(A), old, &stub).await;
                     assert!(
                         topologies.borrow().is_empty(),
                         "the old worker sends nothing"
@@ -1845,7 +2081,7 @@ mod tests {
                     let mut b_vss = capture_vss(&asm, B);
 
                     let stub = start_stub(StubVss::default());
-                    send_topology(&asm, &ip(A), a_registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), a_registration, &stub).await;
 
                     assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
                     assert!(desired_links_of(&asm, A).contains_key(&ip(B)));
@@ -1885,7 +2121,7 @@ mod tests {
                     let mut a_vss = capture_vss(&asm, A);
 
                     let stub = start_stub(StubVss::default());
-                    send_topology(&asm, &ip(B), b_registration, &stub).await;
+                    send_topology_now(&asm, &ip(B), b_registration, &stub).await;
 
                     assert_eq!(
                         desired_links_of(&asm, A).get(&ip(B)),
@@ -2170,7 +2406,7 @@ mod tests {
             connect_with_lan(&asm, A, SITE_A).await;
             connect_with_lan(&asm, B, SITE_B).await;
             let k1 = pair_key_of(&asm, A, B).await;
-            asm.node_topologies.register(&asm, ip(B), 1);
+            asm.node_topologies.register_for_test(&asm, ip(B), 1, None);
             let ack = crate::journal::TopologyAck {
                 node: ip(B),
                 registration: 1,

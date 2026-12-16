@@ -556,7 +556,7 @@ impl Drop for Harness {
         for task in &self.tasks {
             task.abort();
         }
-        self.asm.vss_mgr.stop_all_for_test();
+        self.asm.node_topologies.stop_all_for_test();
     }
 }
 
@@ -586,12 +586,60 @@ impl Harness {
             std::fs::write(ts_dir.path().join(format!("{id}.json")), json).unwrap();
         }
         let db = Arc::new(FakeDb::new());
+        Self::launch_on(db, ts_dir, Some(net.policy()), reauth_deadline).await
+    }
+
+    /// The kept journal summaries of kind `kind` naming `node`, oldest first.
+    pub(crate) fn operations_about(
+        &self,
+        kind: &str,
+        node: IpAddr,
+    ) -> Vec<admin_api_types::JournalEntry> {
+        let mut entries: Vec<_> = self
+            .asm
+            .journal
+            .page(crate::journal::PAGE_MAX, None)
+            .operations
+            .into_iter()
+            .filter(|entry| entry.kind == kind && entry.actors.contains(&node.to_string()))
+            .collect();
+        entries.reverse();
+        entries
+    }
+
+    /// Restart the visa service on its store, as after a crash: every worker
+    /// stops and memory is lost; the new service loads its policy, actors and
+    /// links from the store, as `main` does. The nodes' VS-API connections
+    /// and VSS stubs belong to the old service: a node resumes its session
+    /// with [Harness::open].
+    pub(crate) async fn restart(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        self.asm.node_topologies.stop_all_for_test();
+        let ts_dir = std::mem::replace(&mut self.ts_dir, tempfile::tempdir().expect("temp dir"));
+        let restarted = Self::launch_on(self.db.clone(), ts_dir, None, None).await;
+        // The old service's harness is dropped after it gives up its state.
+        let old = std::mem::replace(self, restarted);
+        drop(old);
+    }
+
+    /// Start a visa service on `db`, reading trusted-service files from
+    /// `ts_dir`: with `policy` installed, or the stored one if `None`, and
+    /// `reauth_deadline` if given. Its state is restored from `db` as `main`
+    /// restores it.
+    async fn launch_on(
+        db: Arc<FakeDb>,
+        ts_dir: tempfile::TempDir,
+        policy: Option<Vec<u8>>,
+        reauth_deadline: Option<u64>,
+    ) -> Self {
         let (vreq_tx, vreq_rx) = mpsc::channel(config::VISA_REQUEST_QUEUE_DEPTH);
-        let (mut asm, event_rx) = crate::assembly::tests::new_assembly_with_policy(
+        let (mut asm, event_rx) = crate::assembly::tests::new_assembly_on(
             db.clone(),
-            vreq_tx,
-            net.policy(),
-            ts_dir.path(),
+            Some(vreq_tx),
+            policy,
+            ts_dir.path().to_path_buf(),
         )
         .await;
         if reauth_deadline.is_some() {
@@ -599,11 +647,17 @@ impl Harness {
         }
         let asm = Arc::new(asm);
 
-        // The order `main` starts them in. The store is empty, so of the startup
-        // state restore only the router's is left: it takes the policy's transit set.
-        crate::restore_topology(&asm, &[])
+        // The order `main` starts them in: the router's state is restored from
+        // the stored nodes and links (none on a first start, when it only takes
+        // the policy's transit set).
+        let nodes = asm
+            .actor_mgr
+            .list_node_addrs()
             .await
-            .expect("the router starts from the policy");
+            .expect("the stored nodes are listed");
+        crate::restore_topology(&asm, &nodes)
+            .await
+            .expect("the router starts from the store and the policy");
         let mut tasks = vec![tokio::task::spawn_local(crate::event_mgr::launch(
             asm.clone(),
             event_rx,
@@ -996,6 +1050,15 @@ impl Drop for NodeConn {
 }
 
 impl NodeConn {
+    /// Have the service's VSS worker for this node reach [NodeConn::vss], as
+    /// [NodeConn::register_vss] does, without registering: for a node whose
+    /// VSS the service already has in its store.
+    pub(crate) fn attach_vss(&self) {
+        self.asm
+            .vss_mgr
+            .register_stub_vss(SocketAddr::new(self.addr, VSS_PORT), self.vss.clone());
+    }
+
     /// `registerVss` at this node's address, [VSS_PORT]: the service's VSS worker
     /// for the node reaches [NodeConn::vss]. Returns the visas in the reply.
     pub(crate) async fn register_vss(&self) -> Result<Vec<VisaOp>, ApiResponseError> {
@@ -1007,10 +1070,7 @@ impl NodeConn {
         &self,
         op_id: [u8; 16],
     ) -> Result<Vec<VisaOp>, ApiResponseError> {
-        let vss_addr = SocketAddr::new(self.addr, VSS_PORT);
-        self.asm
-            .vss_mgr
-            .register_stub_vss(vss_addr, self.vss.clone());
+        self.attach_vss();
         let mut req = self.handle.register_vss_request();
         req.get().set_op_id(&op_id);
         SockAddr {
@@ -1300,6 +1360,9 @@ pub(crate) enum Reply {
     Ack,
     /// Answer with an error.
     Refuse,
+    /// Answer an `Ack` call with a partial failure: `ok`, all but its last
+    /// item processed, and an error. An `OkOrError` call is acknowledged.
+    Partial,
     /// Hold every call, answering none until the reply is changed: then each
     /// held call is answered as the new reply says.
     Hang,
@@ -1311,6 +1374,8 @@ struct StubState {
     received: Mutex<Vec<(tokio::time::Instant, NodeMsg)>>,
     /// The connections [StubVss::serve] opened.
     conns: Mutex<StubConns>,
+    /// The registration each `connect` named, in order.
+    connect_registrations: Mutex<Vec<u64>>,
     /// How to answer; a held call waits on it (see [Reply::Hang]).
     reply: tokio::sync::watch::Sender<Reply>,
 }
@@ -1321,6 +1386,7 @@ impl Default for StubState {
         StubState {
             received: Mutex::default(),
             conns: Mutex::default(),
+            connect_registrations: Mutex::default(),
             reply: tokio::sync::watch::Sender::new(Reply::Ack),
         }
     }
@@ -1333,6 +1399,8 @@ impl Default for StubState {
 struct StubConns {
     closed: bool,
     tasks: Vec<tokio::task::AbortHandle>,
+    /// How many connections [StubVss::serve] opened, closed or not.
+    opened: usize,
 }
 
 /// A node's VSS as the service sees it: it records every call ([StubVss::received])
@@ -1357,6 +1425,17 @@ impl StubVss {
     /// Every call received so far, in order, with when it arrived.
     pub(crate) fn received_at(&self) -> Vec<(tokio::time::Instant, NodeMsg)> {
         self.state.received.lock().unwrap().clone()
+    }
+
+    /// How many connections the service's VSS workers opened to this stub:
+    /// one per worker that connected.
+    pub(crate) fn connections(&self) -> usize {
+        self.state.conns.lock().unwrap().opened
+    }
+
+    /// The registration each `connect` named, in order.
+    pub(crate) fn connect_registrations(&self) -> Vec<u64> {
+        self.state.connect_registrations.lock().unwrap().clone()
     }
 
     /// Close every connection [StubVss::serve] opened: abort their RPC tasks,
@@ -1423,6 +1502,7 @@ impl StubVss {
         let (client, client_task) = rpc_client(client_side);
         let tasks = [server.abort_handle(), client_task.abort_handle()];
         let mut conns = self.state.conns.lock().unwrap();
+        conns.opened += 1;
         if conns.closed {
             // The node's session is gone: the worker finds this connection dead.
             tasks.iter().for_each(|task| task.abort());
@@ -1439,12 +1519,19 @@ struct StubVssService {
 }
 
 impl vsapi::visa_support_service::Server for StubVssService {
-    /// Accept the service's VSS connection.
+    /// Accept the service's VSS connection, recording the registration it
+    /// names.
     async fn connect(
         self: Rc<Self>,
-        _params: vsapi::visa_support_service::ConnectParams,
+        params: vsapi::visa_support_service::ConnectParams,
         mut results: vsapi::visa_support_service::ConnectResults,
     ) -> Result<(), capnp::Error> {
+        let registration = params.get()?.get_req()?.get_registration();
+        self.state
+            .connect_registrations
+            .lock()
+            .unwrap()
+            .push(registration);
         let handle: vsapi::v_s_s_handle::Client = capnp_rpc::new_client(StubVssHandle {
             state: self.state.clone(),
         });
@@ -1460,8 +1547,8 @@ struct StubVssHandle {
 
 impl StubVssHandle {
     /// Record `msgs`, then, while the stub hangs, wait for its reply to change.
-    /// Returns whether to acknowledge (`false`: refuse).
-    async fn receive(&self, msgs: Vec<NodeMsg>) -> bool {
+    /// Returns how to answer: never [Reply::Hang].
+    async fn receive(&self, msgs: Vec<NodeMsg>) -> Reply {
         let now = tokio::time::Instant::now();
         self.state
             .received
@@ -1469,29 +1556,35 @@ impl StubVssHandle {
             .unwrap()
             .extend(msgs.into_iter().map(|msg| (now, msg)));
         let mut reply = self.state.reply.subscribe();
-        let answer = match reply.wait_for(|r| *r != Reply::Hang).await {
+        match reply.wait_for(|r| *r != Reply::Hang).await {
             Ok(answer) => *answer,
             // The stub is gone: never answer.
             Err(_) => std::future::pending().await,
-        };
-        answer == Reply::Ack
-    }
-
-    /// Fill an `Ack` for `count` items: all processed, or an error.
-    fn ack(mut ack: vsapi::ack::Builder<'_>, ok: bool, count: u32) {
-        ack.set_ok(ok);
-        if ok {
-            ack.set_processed(count);
-        } else {
-            let mut err = ack.init_error();
-            err.set_code(vsapi::ErrorCode::Internal);
-            err.set_message("stub refuses");
         }
     }
 
-    /// Fill an `OkOrError`.
-    fn ok_or_error(mut res: vsapi::ok_or_error::Builder<'_>, ok: bool) {
-        if ok {
+    /// Fill an `Ack` for `count` items as `reply` says: all processed, all
+    /// but the last with an error ([Reply::Partial]), or an error.
+    fn ack(mut ack: vsapi::ack::Builder<'_>, reply: Reply, count: u32) {
+        let processed = match reply {
+            Reply::Ack => {
+                ack.set_ok(true);
+                ack.set_processed(count);
+                return;
+            }
+            Reply::Partial => count.saturating_sub(1),
+            Reply::Refuse | Reply::Hang => 0,
+        };
+        ack.set_ok(processed > 0);
+        ack.set_processed(processed);
+        let mut err = ack.init_error();
+        err.set_code(vsapi::ErrorCode::Internal);
+        err.set_message("stub refuses");
+    }
+
+    /// Fill an `OkOrError` as `reply` says: only [Reply::Refuse] is an error.
+    fn ok_or_error(mut res: vsapi::ok_or_error::Builder<'_>, reply: Reply) {
+        if reply != Reply::Refuse {
             res.set_ok(());
         } else {
             let mut err = res.init_error();
@@ -1525,8 +1618,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
             }
         }
         let count = msgs.len() as u32;
-        let ok = self.receive(msgs).await;
-        Self::ack(results.get().init_ack(), ok, count);
+        let reply = self.receive(msgs).await;
+        Self::ack(results.get().init_ack(), reply, count);
         Ok(())
     }
 
@@ -1538,8 +1631,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
     ) -> Result<(), capnp::Error> {
         let addrs = decode_addrs(params.get()?.get_addrs()?)?;
         let count = addrs.len() as u32;
-        let ok = self.receive(vec![NodeMsg::RevokeAuth(addrs)]).await;
-        Self::ack(results.get().init_ack(), ok, count);
+        let reply = self.receive(vec![NodeMsg::RevokeAuth(addrs)]).await;
+        Self::ack(results.get().init_ack(), reply, count);
         Ok(())
     }
 
@@ -1557,8 +1650,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
                 ServiceDescriptor::try_from(s).map_err(|e| capnp::Error::failed(e.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ok = self.receive(vec![NodeMsg::Services(svcs)]).await;
-        Self::ok_or_error(results.get().init_res(), ok);
+        let reply = self.receive(vec![NodeMsg::Services(svcs)]).await;
+        Self::ok_or_error(results.get().init_res(), reply);
         Ok(())
     }
 
@@ -1578,8 +1671,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
         _params: vsapi::v_s_s_handle::ConfigureParams,
         mut results: vsapi::v_s_s_handle::ConfigureResults,
     ) -> Result<(), capnp::Error> {
-        let ok = self.receive(vec![NodeMsg::Configure]).await;
-        Self::ok_or_error(results.get().init_res(), ok);
+        let reply = self.receive(vec![NodeMsg::Configure]).await;
+        Self::ok_or_error(results.get().init_res(), reply);
         Ok(())
     }
 
@@ -1596,8 +1689,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
             .map(|l| Link::try_from(l).map_err(|e| capnp::Error::failed(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
         let version = params.get()?.get_version();
-        let ok = self.receive(vec![NodeMsg::Topology(links)]).await;
-        Self::ok_or_error(results.get().init_res(), ok);
+        let reply = self.receive(vec![NodeMsg::Topology(links)]).await;
+        Self::ok_or_error(results.get().init_res(), reply);
         results.get().set_version(version);
         Ok(())
     }
@@ -1610,8 +1703,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
     ) -> Result<(), capnp::Error> {
         let addrs = decode_addrs(params.get()?.get_addrs()?)?;
         let count = addrs.len() as u32;
-        let ok = self.receive(vec![NodeMsg::RequestAuth(addrs)]).await;
-        Self::ack(results.get().init_ack(), ok, count);
+        let reply = self.receive(vec![NodeMsg::RequestAuth(addrs)]).await;
+        Self::ack(results.get().init_ack(), reply, count);
         Ok(())
     }
 }

@@ -2,76 +2,208 @@ use crate::address_pool::AddressPool;
 use crate::prelude::*;
 use crate::{visa_mgmt, visa_table};
 
-use libnode::vss::{ConfigureResponse, ListProcessingResponse, SetTopologyResponse, VSSMessage};
+use libnode::vss::{
+    ConfigureResponse, ConnectResponse, HandleFence, ListProcessingResponse, SetTopologyResponse,
+    VSSCall, VSSMessage,
+};
 use tokio::sync::mpsc;
 use zpr::vsapi_types::{ApiResponseError, ErrorCode, Link, Param, ParamValue, VisaOp, pname};
 
+/// The node's one serial VSS handler: every connect and every call, from
+/// every VSS connection, and every VS-API session end, is judged by the
+/// fence ([VssFence]) and handled in the order it is read from `queue`. The
+/// fence is this handler's alone: nothing else reads or changes it.
 pub async fn launch(asm: Arc<Assembly>, mut queue: mpsc::Receiver<VSSMessage>) {
+    let mut fence = VssFence::default();
     while let Some(msg) = queue.recv().await {
-        match msg {
-            VSSMessage::PushVisaOp(ops, resp_tx) => {
-                let mut processed = 0u32;
-                let mut failed = false;
-                for op in ops {
-                    match process_visaop(&asm, op) {
-                        Ok(()) => processed += 1,
-                        Err(e) => {
-                            error!(target: VISA_MGMT, "error processing pushed visa op: {e}");
-                            failed = true;
-                            break;
-                        }
+        handle_message(&asm, &mut fence, msg);
+    }
+}
+
+/// Handle one VSS message: a connect is accepted or refused by the fence; a
+/// call is refused, with no effect, unless the fence admits its handle; a
+/// session end closes the fence's session, resets the topology version,
+/// and is answered.
+fn handle_message(asm: &Arc<Assembly>, fence: &mut VssFence, msg: VSSMessage) {
+    match msg {
+        VSSMessage::Connect(registration, resp_tx) => {
+            let resp = fence.connect(registration);
+            if let Err(e) = &resp {
+                info!(target: VSS_RPC, "refused a VSS connect under registration {registration}: {}", e.message);
+            }
+            let _ = resp_tx.send(resp);
+        }
+        VSSMessage::Call(handle, call) => match fence.admit(handle) {
+            Ok(()) => handle_call(asm, call),
+            Err(e) => {
+                info!(target: VSS_RPC, "refused a VSS call on a handle under registration {} (session {}): {}", handle.registration, handle.session, e.message);
+                refuse_call(call, e);
+            }
+        },
+        // The session boundary in the queue order. Every call of the old
+        // session read before it was handled against the old state; every
+        // one read after it is refused. The VS-API worker waits for the
+        // answer before it changes any node state for the transition.
+        VSSMessage::EndSession(reply) => {
+            fence.end_session();
+            asm.zode_links.end_session();
+            let _ = reply.send(());
+        }
+    }
+}
+
+/// Which visa service worker this node hears (vs.capnp `VSSConnectRequest`):
+/// only the one of the newest registration connected in the current VS-API
+/// session. A worker a newer registration replaced, or one connected in an
+/// earlier session, may still have calls in flight; the visa service cannot
+/// recall them, so the node refuses them here, in its one serial handler.
+#[derive(Debug, Default)]
+struct VssFence {
+    /// Advanced at each VS-API session end. A handle connected under an
+    /// earlier value is refused, whatever its registration.
+    session: u64,
+    /// The highest registration connected in this session.
+    highest: u64,
+}
+
+impl VssFence {
+    /// The VS-API session has ended: every handle connected before now is
+    /// refused, and the next session judges registrations afresh, since a
+    /// visa service whose store was wiped numbers them from the start again.
+    fn end_session(&mut self) {
+        self.session += 1;
+        self.highest = 0;
+    }
+
+    /// Judge a connect under `registration`: refused if below the highest
+    /// registration of this session, otherwise accepted, raising the
+    /// highest. An accepted connect is answered with the session its handle
+    /// belongs to.
+    fn connect(&mut self, registration: u64) -> ConnectResponse {
+        if registration < self.highest {
+            return Err(superseded(format!(
+                "registration {registration} is below {}, the newest connected in this session",
+                self.highest
+            )));
+        }
+        self.highest = registration;
+        Ok(self.session)
+    }
+
+    /// Whether a call on `handle` is heard: only if the handle was connected
+    /// in this session and its registration is not below the highest.
+    fn admit(&self, handle: HandleFence) -> Result<(), ApiResponseError> {
+        if handle.session != self.session {
+            return Err(superseded(format!(
+                "the handle was connected in an earlier VS-API session ({}, now {})",
+                handle.session, self.session
+            )));
+        }
+        if handle.registration < self.highest {
+            return Err(superseded(format!(
+                "registration {} is below {}, the newest connected in this session",
+                handle.registration, self.highest
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// The error the fence answers a refused connect or call with.
+fn superseded(message: String) -> ApiResponseError {
+    ApiResponseError {
+        code: ErrorCode::OutOfSync,
+        message,
+        retry_in: 0,
+    }
+}
+
+/// Answer a call the fence refused with `err`, and do nothing else: a list
+/// call reports none processed, every other call the error. The visa
+/// service takes neither as an ack.
+fn refuse_call(call: VSSCall, err: ApiResponseError) {
+    match call {
+        VSSCall::PushVisaOp(_, resp_tx)
+        | VSSCall::RevokeAuth(_, resp_tx)
+        | VSSCall::RequestAuthentication(_, resp_tx) => {
+            let _ = resp_tx.send(ListProcessingResponse::Failed {
+                processed: 0,
+                e: err.code,
+            });
+        }
+        VSSCall::SetServices(_, resp_tx)
+        | VSSCall::Configure(_, resp_tx)
+        | VSSCall::SetTopology(_, _, resp_tx) => {
+            let _ = resp_tx.send(Err(err));
+        }
+    }
+}
+
+/// Act on a call the fence admitted.
+fn handle_call(asm: &Arc<Assembly>, call: VSSCall) {
+    match call {
+        VSSCall::PushVisaOp(ops, resp_tx) => {
+            let mut processed = 0u32;
+            let mut failed = false;
+            for op in ops {
+                match process_visaop(asm, op) {
+                    Ok(()) => processed += 1,
+                    Err(e) => {
+                        error!(target: VISA_MGMT, "error processing pushed visa op: {e}");
+                        failed = true;
+                        break;
                     }
                 }
-                let resp = if failed {
-                    ListProcessingResponse::Failed {
-                        processed,
-                        e: ErrorCode::Internal,
-                    }
-                } else {
-                    ListProcessingResponse::Ack { processed }
-                };
-                let _ = resp_tx.send(resp);
             }
-
-            VSSMessage::RevokeAuth(addrs, resp_tx) => {
-                // zipline#45 C5: no actor docks on a Zode, so every revoked
-                // address is acked as a no-op (zl-zipline#234).
-                let processed = process_revoke_auth(&asm, &addrs);
-                let _ = resp_tx.send(ListProcessingResponse::Ack { processed });
-            }
-
-            VSSMessage::RequestAuthentication(addrs, resp_tx) => {
-                // zipline#121 K1: classify each address and start re-auth
-                // where we can; the ack reports what was accepted, never the
-                // outcome — outcomes reach the VS as authenticate/reauthorize
-                // calls in their own time.
-                let outcome = process_request_authentication(&asm, &addrs);
-                if outcome.start_self_reauth {
-                    spawn_self_reauth(&asm);
+            let resp = if failed {
+                ListProcessingResponse::Failed {
+                    processed,
+                    e: ErrorCode::Internal,
                 }
-                let _ = resp_tx.send(ListProcessingResponse::Ack {
-                    processed: outcome.processed,
-                });
-            }
+            } else {
+                ListProcessingResponse::Ack { processed }
+            };
+            let _ = resp_tx.send(resp);
+        }
 
-            VSSMessage::SetServices(services, resp_tx) => {
-                debug!(target: VSS_RPC, "received services update with {} entries", services.len());
-                let mut svcs = asm.vs_auth_services.write().unwrap();
-                svcs.update(None, services);
-                let _ = resp_tx.send(Ok(()));
-            }
+        VSSCall::RevokeAuth(addrs, resp_tx) => {
+            // zipline#45 C5: no actor docks on a Zode, so every revoked
+            // address is acked as a no-op (zl-zipline#234).
+            let processed = process_revoke_auth(asm, &addrs);
+            let _ = resp_tx.send(ListProcessingResponse::Ack { processed });
+        }
 
-            VSSMessage::Configure(params, resp_tx) => {
-                debug!(target: VSS_RPC, "received VSS configuration update with {} entries", params.len());
-                let resp = process_configuration(&asm, params);
-                let _ = resp_tx.send(resp);
+        VSSCall::RequestAuthentication(addrs, resp_tx) => {
+            // zipline#121 K1: classify each address and start re-auth
+            // where we can; the ack reports what was accepted, never the
+            // outcome — outcomes reach the VS as authenticate/reauthorize
+            // calls in their own time.
+            let outcome = process_request_authentication(asm, &addrs);
+            if outcome.start_self_reauth {
+                spawn_self_reauth(asm);
             }
+            let _ = resp_tx.send(ListProcessingResponse::Ack {
+                processed: outcome.processed,
+            });
+        }
 
-            VSSMessage::SetTopology(links, version, resp_tx) => {
-                debug!(target: VSS_RPC, "setTopology version {version} with {} links", links.len());
-                let resp = process_topology(&asm, links, version);
-                let _ = resp_tx.send(resp);
-            }
+        VSSCall::SetServices(services, resp_tx) => {
+            debug!(target: VSS_RPC, "received services update with {} entries", services.len());
+            let mut svcs = asm.vs_auth_services.write().unwrap();
+            svcs.update(None, services);
+            let _ = resp_tx.send(Ok(()));
+        }
+
+        VSSCall::Configure(params, resp_tx) => {
+            debug!(target: VSS_RPC, "received VSS configuration update with {} entries", params.len());
+            let resp = process_configuration(asm, params);
+            let _ = resp_tx.send(resp);
+        }
+
+        VSSCall::SetTopology(links, version, resp_tx) => {
+            debug!(target: VSS_RPC, "setTopology version {version} with {} links", links.len());
+            let resp = process_topology(asm, links, version);
+            let _ = resp_tx.send(resp);
         }
     }
 }
@@ -349,6 +481,270 @@ mod tests {
     use std::time::SystemTime;
     use tokio::task::LocalSet;
     use zpr_utils::net_defs::IpAddress;
+
+    /// Connect a VSS handle under `registration`, as the visa service's
+    /// worker does: the handle's fence, or why the node refused it.
+    fn connect(
+        asm: &Arc<Assembly>,
+        fence: &mut VssFence,
+        registration: u64,
+    ) -> Result<HandleFence, ApiResponseError> {
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        handle_message(asm, fence, VSSMessage::Connect(registration, resp_tx));
+        resp_rx
+            .try_recv()
+            .expect("a connect is answered at once")
+            .map(|session| HandleFence {
+                registration,
+                session,
+            })
+    }
+
+    /// A services list naming one actor-authentication service, `id`.
+    fn services(id: &str) -> Vec<zpr::vsapi_types::ServiceDescriptor> {
+        vec![zpr::vsapi_types::ServiceDescriptor {
+            stype: zpr::vsapi_types::ServiceT::ActorAuthentication,
+            service_id: id.to_string(),
+            service_uri: String::new(),
+            zpr_addr: std::net::Ipv6Addr::UNSPECIFIED.into(),
+            oidc: None,
+        }]
+    }
+
+    /// Send `setServices([id])` on `handle`, and return the node's answer.
+    fn set_services(
+        asm: &Arc<Assembly>,
+        fence: &mut VssFence,
+        handle: HandleFence,
+        id: &str,
+    ) -> Result<(), ApiResponseError> {
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        handle_message(
+            asm,
+            fence,
+            VSSMessage::Call(handle, VSSCall::SetServices(services(id), resp_tx)),
+        );
+        resp_rx.try_recv().expect("a call is answered at once")
+    }
+
+    /// End the VS-API session, as the node's VS-API worker does before a
+    /// new one: through the handler, which answers once it is done.
+    fn end_session(asm: &Arc<Assembly>, fence: &mut VssFence) {
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        handle_message(asm, fence, VSSMessage::EndSession(reply_tx));
+        reply_rx.try_recv().expect("the end is answered at once");
+    }
+
+    /// The service ids of the services list the node holds.
+    fn held_services(asm: &Assembly) -> Vec<String> {
+        asm.vs_auth_services
+            .read()
+            .unwrap()
+            .services
+            .iter()
+            .map(|s| s.service_id.clone())
+            .collect()
+    }
+
+    /// A refused call's answer: an `outOfSync` error.
+    fn assert_refused(res: Result<(), ApiResponseError>) {
+        assert_eq!(
+            res.expect_err("the call is refused").code,
+            ErrorCode::OutOfSync
+        );
+    }
+
+    /// Once a worker connected under registration R2, a `setServices` still
+    /// in flight from the worker of R1, which R2 replaced, is refused and
+    /// changes nothing: the node keeps R2's list.
+    #[test]
+    fn test_a_replaced_registrations_set_services_is_refused() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        end_session(&asm, &mut fence);
+        let r1 = connect(&asm, &mut fence, 10).unwrap();
+        let r2 = connect(&asm, &mut fence, 20).unwrap();
+        set_services(&asm, &mut fence, r2, "r2").unwrap();
+
+        assert_refused(set_services(&asm, &mut fence, r1, "r1"));
+        assert_eq!(held_services(&asm), ["r2"]);
+    }
+
+    /// Once a worker connected under R2, a `pushVisaOp` from R1's worker is
+    /// refused: none processed, the visa not installed.
+    #[test]
+    fn test_a_replaced_registrations_push_visa_op_is_refused() {
+        use crate::visa_table::tests::{never_expires, new_vsapi_visa_tcp_default};
+        let mut builder = node_builder("10.1.1.1".parse().unwrap());
+        builder.visa_table = Some(visa_table::VisaTable::new());
+        let asm = Arc::new(create_assembly(builder));
+        let mut fence = VssFence::default();
+        end_session(&asm, &mut fence);
+        let r1 = connect(&asm, &mut fence, 10).unwrap();
+        connect(&asm, &mut fence, 20).unwrap();
+
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        let grant = VisaOp::Grant(new_vsapi_visa_tcp_default(8201, never_expires()));
+        handle_message(
+            &asm,
+            &mut fence,
+            VSSMessage::Call(r1, VSSCall::PushVisaOp(vec![grant], resp_tx)),
+        );
+        match resp_rx.try_recv().expect("a call is answered at once") {
+            ListProcessingResponse::Failed { processed: 0, e } => {
+                assert_eq!(e, ErrorCode::OutOfSync)
+            }
+            other => panic!("the push is refused, got {other:?}"),
+        }
+        assert!(!asm.visa_table.read().unwrap().contains(8201));
+    }
+
+    /// A connect below the highest registration connected in this session
+    /// is refused; one at the highest is accepted.
+    #[test]
+    fn test_a_connect_below_the_highest_registration_is_refused() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        end_session(&asm, &mut fence);
+        connect(&asm, &mut fence, 20).unwrap();
+
+        let refused = connect(&asm, &mut fence, 10).expect_err("the connect is refused");
+        assert_eq!(refused.code, ErrorCode::OutOfSync);
+        connect(&asm, &mut fence, 20).expect("a connect at the highest is accepted");
+    }
+
+    /// A new VS-API session judges registrations afresh: a connect under a
+    /// registration below the last session's highest is accepted, as after
+    /// a visa service whose store was wiped.
+    #[test]
+    fn test_after_a_session_end_a_lower_registration_connects() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        end_session(&asm, &mut fence);
+        connect(&asm, &mut fence, 20).unwrap();
+
+        end_session(&asm, &mut fence);
+        let handle =
+            connect(&asm, &mut fence, 5).expect("a lower registration connects in a new session");
+        set_services(&asm, &mut fence, handle, "new").unwrap();
+        assert_eq!(held_services(&asm), ["new"]);
+    }
+
+    /// A new VS-API session ends every handle connected before it: a call
+    /// on one is refused, even though its registration is above the new
+    /// session's (reset) highest.
+    #[test]
+    fn test_after_a_session_end_an_older_handle_is_refused() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        end_session(&asm, &mut fence);
+        let old = connect(&asm, &mut fence, 20).unwrap();
+        set_services(&asm, &mut fence, old, "old").unwrap();
+
+        end_session(&asm, &mut fence);
+        assert_refused(set_services(&asm, &mut fence, old, "stale"));
+        assert_eq!(held_services(&asm), ["old"]);
+    }
+
+    /// A second session end in a row is harmless: after two, a connect
+    /// under a registration below the last session's highest is accepted,
+    /// and a call on its handle is admitted.
+    #[test]
+    fn test_a_double_session_end_is_harmless() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        end_session(&asm, &mut fence);
+        connect(&asm, &mut fence, 20).unwrap();
+
+        end_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
+        let handle = connect(&asm, &mut fence, 5).expect("the connect is accepted");
+        set_services(&asm, &mut fence, handle, "new").expect("the call is admitted");
+        assert_eq!(held_services(&asm), ["new"]);
+    }
+
+    /// The session boundary is in the queue order: a connect queued before
+    /// the session end is judged in the old session, even when the
+    /// handler reads it after the end. So an old worker's connect under a
+    /// high registration, read late, does not lock out the new session's
+    /// worker under a low one (a visa service whose store was wiped).
+    #[test]
+    fn test_a_connect_queued_before_the_session_end_is_judged_in_the_old_session() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let (old_tx, mut old_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(VSSMessage::Connect(1000, old_tx)).unwrap();
+        let (end_tx, _end_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(VSSMessage::EndSession(end_tx)).unwrap();
+        let (new_tx, mut new_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(VSSMessage::Connect(5, new_tx)).unwrap();
+        while let Ok(msg) = rx.try_recv() {
+            handle_message(&asm, &mut fence, msg);
+        }
+
+        let old = HandleFence {
+            registration: 1000,
+            session: old_rx.try_recv().unwrap().expect("accepted in its session"),
+        };
+        let new = HandleFence {
+            registration: 5,
+            session: new_rx
+                .try_recv()
+                .unwrap()
+                .expect("the new session's connect is accepted"),
+        };
+        set_services(&asm, &mut fence, new, "new").unwrap();
+        assert_refused(set_services(&asm, &mut fence, old, "old"));
+        assert_eq!(held_services(&asm), ["new"]);
+    }
+
+    /// Send `setTopology(links)` at `version` on `handle`, and return the
+    /// node's answer.
+    fn set_topology(
+        asm: &Arc<Assembly>,
+        fence: &mut VssFence,
+        handle: HandleFence,
+        links: Vec<Link>,
+        version: u64,
+    ) -> Result<(), ApiResponseError> {
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        handle_message(
+            asm,
+            fence,
+            VSSMessage::Call(handle, VSSCall::SetTopology(links, version, resp_tx)),
+        );
+        resp_rx.try_recv().expect("a call is answered at once")
+    }
+
+    /// Topology versions are reset at the session boundary in the queue
+    /// order: an old session's `setTopology` read before the session end
+    /// does not raise the version the new session is judged against. So
+    /// after a visa service whose store was wiped, the new session's first
+    /// topology is applied, whatever its version.
+    #[tokio::test(start_paused = true)]
+    async fn test_an_old_sessions_topology_does_not_outrank_the_new_sessions() {
+        use crate::zode_links::tests::{driven_zode, peer};
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                let mut fence = VssFence::default();
+                end_session(&asm, &mut fence);
+                let old = connect(&asm, &mut fence, 20).unwrap();
+                set_topology(&asm, &mut fence, old, vec![], 50).unwrap();
+
+                end_session(&asm, &mut fence);
+                let new = connect(&asm, &mut fence, 1).unwrap();
+                let links = vec![peer("b", "fd5a::20", 7170)];
+                set_topology(&asm, &mut fence, new, links.clone(), 3).unwrap();
+                assert_eq!(
+                    *asm.topology.read().unwrap(),
+                    links,
+                    "the new session's topology 3 is applied"
+                );
+            })
+            .await
+    }
 
     /// An `AAA_PREFIX` configuration parameter.
     fn aaa_prefix(value: &str) -> Param {

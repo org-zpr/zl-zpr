@@ -295,9 +295,16 @@ pub(super) async fn run(
 /// refusing the operation instead would leave in place what it removes (a
 /// logout's login, a dropped attribute).
 pub(super) async fn registered_vss_port(asm: &Assembly, addr: IpAddr) -> Option<u16> {
+    registered_vss(asm, addr).await.map(|vss| vss.port())
+}
+
+/// The address the node at `addr` registered its VSS at, read on the
+/// applier, so no `registerVss` lands between this read and the commit of the
+/// operation that reads it. One that cannot be read counts as none.
+pub(super) async fn registered_vss(asm: &Assembly, addr: IpAddr) -> Option<std::net::SocketAddr> {
     let nodes = NodeRepo::new(asm.state_db.clone());
     match super::until_answered("the node's registered VSS", || nodes.get_node_vss(&addr)).await {
-        Ok(vss) => vss.map(|vss| vss.port()),
+        Ok(vss) => vss,
         Err(e) => {
             warn!(target: JOURNAL, "the VSS registration of {addr} cannot be read ({e}); counting it as none");
             None

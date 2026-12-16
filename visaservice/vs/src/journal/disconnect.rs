@@ -25,7 +25,7 @@ use zpr::vsapi::v1 as vsapi;
 
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
-use crate::connection_control::{ConnectionControl, actor_session};
+use crate::connection_control::actor_session;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
@@ -621,7 +621,7 @@ pub(super) fn apply_teardown(
     for node in &teardown.nodes {
         asm.topo_mgr.forget_node(topo, node);
         asm.actor_mgr.forget_node(node);
-        ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(node), node);
+        asm.node_topologies.forget(node);
     }
     for adapter in &teardown.undocked {
         asm.actor_mgr.forget_docking(adapter);

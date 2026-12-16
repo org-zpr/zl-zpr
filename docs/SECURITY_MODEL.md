@@ -755,6 +755,11 @@ a connection from the node's own host is not visa-enforced. This holds on the
 relay too: the visa service's VSS dial binds `vs.zpr` (#228, below). A failed
 TLS handshake is logged and the listener keeps accepting
 (`core/libnode2/src/vss.rs`, `serve_vss`).
+Of the visa service's own VSS connections, the node hears only the worker of
+the newest registration in its VS-API session (`docs/VS_CONTROL_JOURNAL.md`,
+"The node fences VSS calls by registration"). That orders the visa service's
+workers; it is not a credential, since anything that can connect from
+`vs.zpr` can name any registration.
 Rejected: letting the rebind cross a key change for node-to-VS flows only (a
 special case in J11's guard).
 ([#252](https://github.com/org-zpr/zl-zipline/issues/252))
