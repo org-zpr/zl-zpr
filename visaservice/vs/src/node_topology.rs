@@ -35,20 +35,33 @@
 //! every new version, and forgets the record of one held back, so a `failed`
 //! naming an older attempt is stale.
 //!
+//! **One delivery record per node.** A node's registration, the address of its
+//! VSS and the handle of the VSS worker that serves it are one entry, created,
+//! replaced and removed in one locked step: a registration has exactly one
+//! worker, whose endpoint is the registration's. Only the journal's applier
+//! writes registrations ([NodeTopologies::register], [NodeTopologies::forget]),
+//! each at the log position of the operation that sets it, so a later
+//! registration always has another number, and a replaced worker's sends and
+//! acks are told apart from its replacement's by number alone. A worker reads
+//! its right to send and what it sends in one locked step
+//! ([NodeTopologies::deliverable]).
+//!
 //! In memory only. A restart starts empty, at the current position: a node is
-//! registered again by its next `registerVss`, or by the `ping` that starts its
-//! VSS worker.
+//! registered again by its next `registerVss`, or by the operation a `ping`
+//! queues for a node with no live worker ([crate::journal::ResumeVss]).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::Mutex;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use zpr::vsapi_types::Link;
 
 use crate::assembly::Assembly;
 use crate::logging::targets::VSS;
 use crate::policy_mgr::PolicySnapshot;
+use crate::vss_mgr::VssHandle;
 
 /// The topology state of every node with a registered VSS, and the version at
 /// which each pair was last proposed to its owner. One per visa service, in
@@ -68,12 +81,16 @@ struct Inner {
     proposed: HashMap<(IpAddr, IpAddr), u64>,
 }
 
-/// One node's topology under one VSS registration.
+/// One node's delivery record: its VSS registration, the worker that serves
+/// it, and its topology under it.
 struct Registered {
-    /// The log position of the registration ([crate::journal::RegisterVss]),
-    /// or of the `ping` that started a worker for a node not registered since
-    /// the visa service started.
+    /// The log position of the operation that registered the node
+    /// ([crate::journal::RegisterVss], [crate::journal::ResumeVss]).
     registration: u64,
+    /// Where the node's VSS listens, as the registration recorded it.
+    vss: SocketAddr,
+    /// The worker that serves this registration, and no other.
+    worker: VssHandle,
     /// The desired version, and the links at it.
     desired: u64,
     links: Vec<Link>,
@@ -93,44 +110,48 @@ pub const ACK_OF_OLD_REGISTRATION: &str =
 pub const ACK_NOT_NEWER: &str = "the node already acked this topology version or a newer one";
 
 impl NodeTopologies {
-    /// Register `node`'s VSS at log position `registration`: its links are
-    /// computed now and sent at that version (each one it owns is proposed
-    /// at it), and nothing is acked yet. A registration replaces the
-    /// previous one, whose worker's acks are then superseded.
-    pub fn register(&self, asm: &Assembly, node: IpAddr, registration: u64) {
-        let psnap = asm.policy_mgr.get_current_snapshot();
-        let mut inner = self.inner.lock().unwrap();
-        register_locked(asm, &psnap, &mut inner, node, registration);
+    /// Register `node`'s VSS at `vss` at log position `registration`, the
+    /// position of the operation whose apply calls this, and start the worker
+    /// that serves it after `delay`, in one locked step. Its links are
+    /// computed now and sent at that version (each one it owns is proposed at
+    /// it), and nothing is acked yet. The entry replaces the node's previous
+    /// one whole: that registration's worker is told to stop, and in any case
+    /// sends nothing more and has its acks superseded, as its registration is
+    /// no longer current. Called only by the journal's applier.
+    pub fn register(
+        &self,
+        asm: &Arc<Assembly>,
+        node: IpAddr,
+        registration: u64,
+        vss: SocketAddr,
+        delay: Duration,
+    ) {
+        let replaced = self.register_served_by(asm, node, registration, vss, || {
+            asm.vss_mgr
+                .queue_worker(asm.clone(), &node, &vss, registration, delay)
+        });
+        if let Some(old) = replaced {
+            old.tell_stop();
+        }
     }
 
-    /// The registration of `node`, registering it at the current log position
-    /// if it has none and `live` says its VS-API session is still the one the
-    /// caller checked: for a VSS worker started by a `ping` after a restart,
-    /// which no registration preceded. `None` if it has none and is not live.
-    ///
-    /// Looked up, checked and registered under one lock, so a registration
-    /// the applier installs meanwhile is never overwritten (it is returned
-    /// instead), and a session end the applier applies meanwhile is never
-    /// undone: every session end applies its actor change before it forgets
-    /// the node here ([Self::forget]), so `live` sees the session gone once
-    /// the registration is forgotten.
-    pub fn ensure_registered(
+    /// [Self::register], with the worker `start` returns, started under the
+    /// lock: queuing a worker never waits. Returns the worker of the entry it
+    /// replaced, for the caller to stop.
+    fn register_served_by(
         &self,
         asm: &Assembly,
         node: IpAddr,
-        live: impl FnOnce() -> bool,
-    ) -> Option<u64> {
+        registration: u64,
+        vss: SocketAddr,
+        start: impl FnOnce() -> VssHandle,
+    ) -> Option<VssHandle> {
         let psnap = asm.policy_mgr.get_current_snapshot();
         let mut inner = self.inner.lock().unwrap();
-        if let Some(state) = inner.nodes.get(&node) {
-            return Some(state.registration);
-        }
-        if !live() {
-            return None;
-        }
-        let registration = asm.journal.position();
-        register_locked(asm, &psnap, &mut inner, node, registration);
-        Some(registration)
+        let worker = start();
+        let old = register_locked(asm, &psnap, &mut inner, node, registration, vss, worker)?;
+        info!(target: VSS, "VSS worker of node {node} at {} under registration {} replaced by one at {vss} under registration {registration}", old.vss, old.registration);
+        Some(old.worker)
     }
 
     /// The current registration of `node`, if it has one.
@@ -139,27 +160,76 @@ impl NodeTopologies {
         inner.nodes.get(node).map(|node| node.registration)
     }
 
-    /// Forget `node`: its VS-API session started or ended, so whatever its
-    /// previous VSS acked may be gone with it. Its pairs' proposals go too.
-    /// Its worker, if still running, sends nothing more and its acks are
-    /// superseded; its next registration starts afresh. A session end calls
-    /// this after it applies its actor change ([Self::ensure_registered]).
+    /// The worker that serves `node`'s current registration, if it has one:
+    /// to nudge it or hand it visas. It may have exited
+    /// ([Self::has_live_worker]); a command to it then fails.
+    pub fn worker(&self, node: &IpAddr) -> Option<VssHandle> {
+        let inner = self.inner.lock().unwrap();
+        inner.nodes.get(node).map(|state| state.worker.clone())
+    }
+
+    /// Whether `node` has a registration whose worker has not exited. A
+    /// worker still in its start delay, or still connecting, is live.
+    pub fn has_live_worker(&self, node: &IpAddr) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .nodes
+            .get(node)
+            .is_some_and(|state| state.worker.is_live())
+    }
+
+    /// Forget `node`: its VS-API session started or ended, or it is cut off
+    /// from the visa service, so whatever its previous VSS acked may be gone
+    /// with it. Its entry goes in one step, its worker is told to stop, and its
+    /// pairs' proposals go too. The worker, if still running, sends nothing
+    /// more and its acks are superseded; the node's next registration starts
+    /// afresh. Never waits on the worker (zl-zipline#252). Called only by the
+    /// journal's applier, after the actor change of the operation it applies,
+    /// and before anything it publishes that the node must not be sent.
     pub fn forget(&self, node: &IpAddr) {
         let mut inner = self.inner.lock().unwrap();
-        inner.nodes.remove(node);
+        if let Some(old) = inner.nodes.remove(node) {
+            old.worker.tell_stop();
+        }
         inner
             .proposed
             .retain(|(owner, peer), _| owner != node && peer != node);
     }
 
+    /// What the worker of `node` under `registration` may send, read in one
+    /// locked step with the check that the registration is the node's current
+    /// one: `None` if it is not. A worker that builds and sends from it,
+    /// outside the lock, sends only what its node was entitled to when it
+    /// checked: an operation that ends a registration forgets it before it
+    /// publishes anything the node must not get ([Self::forget]). The pending
+    /// authentication requests are not read here: their lock is taken before
+    /// this one ([crate::node_auth::AuthRequests::acked]).
+    pub fn deliverable(
+        &self,
+        asm: &Assembly,
+        node: &IpAddr,
+        registration: u64,
+    ) -> Option<Deliverable> {
+        let inner = self.inner.lock().unwrap();
+        let state = inner
+            .nodes
+            .get(node)
+            .filter(|state| state.registration == registration)?;
+        Some(Deliverable {
+            policy: asm.policy_mgr.get_current_snapshot(),
+            topology: topology_to_send(state),
+        })
+    }
+
     /// The version and links the worker of `node` under `registration` should
-    /// send: the desired ones while they are above the acked version, and
-    /// nothing for a registration that is not the current one.
+    /// send ([Self::deliverable]).
+    #[cfg(test)]
     pub fn to_send(&self, node: &IpAddr, registration: u64) -> Option<(u64, Vec<Link>)> {
         let inner = self.inner.lock().unwrap();
         let state = inner.nodes.get(node)?;
-        (state.registration == registration && state.desired > state.acked)
-            .then(|| (state.desired, state.links.clone()))
+        (state.registration == registration)
+            .then(|| topology_to_send(state))
+            .flatten()
     }
 
     /// Judge an ack of `version` by `node` under `registration`: `Ok` if it
@@ -317,14 +387,71 @@ impl NodeTopologies {
         changed
     }
 
-    /// Register `node` at `registration` as [Self::register] does, and record
-    /// that it acked the topology it was given: a node whose worker has
-    /// delivered everything.
+    /// Register `node` at `registration` as [Self::register] does, served by
+    /// a worker whose commands go to `cmd_tx` instead of a VSS: a test answers
+    /// them itself. With no `cmd_tx`, the node keeps the commands channel of
+    /// the worker it has, if any, or gets one that is closed, as a worker
+    /// that exited.
+    #[cfg(test)]
+    pub fn register_for_test(
+        &self,
+        asm: &Assembly,
+        node: IpAddr,
+        registration: u64,
+        cmd_tx: Option<tokio::sync::mpsc::Sender<crate::vss::VssCmd>>,
+    ) {
+        let worker = match cmd_tx {
+            Some(cmd_tx) => VssHandle::for_test(cmd_tx),
+            None => self
+                .worker(&node)
+                .unwrap_or_else(|| VssHandle::for_test(tokio::sync::mpsc::channel(1).0)),
+        };
+        let vss = SocketAddr::new(node, crate::test_harness::VSS_PORT);
+        let kept = worker.clone();
+        let replaced = self.register_served_by(asm, node, registration, vss, || worker);
+        if let Some(old) = replaced.filter(|old| !old.same_worker(&kept)) {
+            old.tell_stop();
+        }
+    }
+
+    /// Register `node` as [Self::register_for_test] does, at the position
+    /// after the journal's last, served by a worker whose commands go to
+    /// `cmd_tx`.
+    #[cfg(test)]
+    pub fn serve_for_test(
+        &self,
+        asm: &Assembly,
+        node: IpAddr,
+        cmd_tx: tokio::sync::mpsc::Sender<crate::vss::VssCmd>,
+    ) {
+        self.register_for_test(asm, node, asm.journal.position() + 1, Some(cmd_tx));
+    }
+
+    /// Register `node` at `registration` as [Self::register_for_test] does,
+    /// and record that it acked the topology it was given: a node whose
+    /// worker has delivered everything.
     #[cfg(test)]
     pub fn register_acked(&self, asm: &Assembly, node: IpAddr, registration: u64) {
-        self.register(asm, node, registration);
+        self.register_for_test(asm, node, registration, None);
         let (version, _) = self.desired(&node).expect("just registered");
         self.record_ack(&node, registration, version);
+    }
+
+    /// Tell every node's worker to stop, without waiting: a worker holds the
+    /// [Assembly], so the decision-test harness stops them when it is dropped.
+    #[cfg(test)]
+    pub fn stop_all_for_test(&self) {
+        let inner = self.inner.lock().unwrap();
+        for state in inner.nodes.values() {
+            state.worker.tell_stop();
+        }
+    }
+
+    /// The VSS address the worker of `node` connects to, if it is registered.
+    #[cfg(test)]
+    pub fn vss(&self, node: &IpAddr) -> Option<SocketAddr> {
+        let inner = self.inner.lock().unwrap();
+        inner.nodes.get(node).map(|state| state.vss)
     }
 
     /// Whether every registered node has acked its desired version: nothing
@@ -349,17 +476,36 @@ impl NodeTopologies {
     }
 }
 
-/// Register `node`'s VSS at log position `registration` in `inner`, as
-/// [NodeTopologies::register] describes, with its links computed under
-/// `psnap`. Its entry for every link it does not own takes its value at the
-/// registration's version (its `since`).
+/// What a worker may send its node, read in one locked step with its
+/// registration check ([NodeTopologies::deliverable]).
+pub struct Deliverable {
+    /// The policy the node's services list is built from.
+    pub policy: PolicySnapshot,
+    /// The topology version and links to send, while the version is above
+    /// the acked one.
+    pub topology: Option<(u64, Vec<Link>)>,
+}
+
+/// The desired version and links of the node whose entry is `state`, while
+/// they are above the version it acked.
+fn topology_to_send(state: &Registered) -> Option<(u64, Vec<Link>)> {
+    (state.desired > state.acked).then(|| (state.desired, state.links.clone()))
+}
+
+/// Register `node`'s VSS at `vss` at log position `registration` in `inner`,
+/// served by `worker`, as [NodeTopologies::register] describes, with its
+/// links computed under `psnap`. Its entry for every link it does not own
+/// takes its value at the registration's version (its `since`). Returns the
+/// entry it replaced, if any.
 fn register_locked(
     asm: &Assembly,
     psnap: &PolicySnapshot,
     inner: &mut Inner,
     node: IpAddr,
     registration: u64,
-) {
+    vss: SocketAddr,
+    worker: VssHandle,
+) -> Option<Registered> {
     let mut links = match crate::vss_worker::proposed_links(asm, psnap, &node) {
         Ok(links) => links,
         Err(e) => {
@@ -382,12 +528,14 @@ fn register_locked(
         node,
         Registered {
             registration,
+            vss,
+            worker,
             desired,
             links,
             acked: 0,
             since,
         },
-    );
+    )
 }
 
 /// Pass 1 of [NodeTopologies::refresh] for `node`, whose links computed after

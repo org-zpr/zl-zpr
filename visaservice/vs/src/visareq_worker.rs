@@ -609,7 +609,7 @@ async fn distribute_visa_on_path(
                     .await
                 {
                     Ok(onpath_visa) => {
-                        if let Some(vss_handle) = asm.vss_mgr.get_handle(&node_addr) {
+                        if let Some(vss_handle) = asm.node_topologies.worker(&node_addr) {
                             match vss_handle.push_visas(vec![onpath_visa]).await {
                                 Ok(1) => {
                                     if let Err(e) =
@@ -872,8 +872,11 @@ pub(crate) mod race_gate {
         /// `VisaMgr::get_pending_visas_for_node`, after the pending rows are read.
         AfterPendingSnapshot,
         /// The `ping` handler, after it found the node's VSS and before it
-        /// registers the node for the worker it may start.
+        /// checks whether the node has a live worker.
         BeforePingRegistration,
+        /// The VSS worker's push, after it checked its registration and read
+        /// what it sends, in one locked step.
+        AfterSendCheck,
     }
 
     struct Gate {

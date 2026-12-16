@@ -2060,7 +2060,11 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         }
         self.asm.counters.incr(CounterType::VsApiPings);
 
-        // Only a node that registered a VSS gets a worker.
+        // A node that registered a VSS and has no live worker for it, as
+        // after a restart, a cut-off or a worker that gave up, asks for one:
+        // an operation, so only the applier registers the node, and the
+        // applier checks this session and re-reads the VSS address in order.
+        // Not waited for: the ping has nothing to reply with.
         if let Some(node_addr) = self.node.get_zpr_addr()
             && let Ok(Some(_)) = self.asm.actor_mgr.get_node_vss(node_addr).await
         {
@@ -2070,8 +2074,15 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 crate::visareq_worker::race_gate::Point::BeforePingRegistration,
             )
             .await;
-            crate::vss_worker::start_worker_for_ping(&self.asm, *node_addr, || self.node_is_live())
-                .await;
+            if !self.asm.node_topologies.has_live_worker(node_addr) {
+                crate::journal::resume_vss(
+                    &self.asm,
+                    crate::journal::ResumeVss {
+                        addr: *node_addr,
+                        session: self.session.clone(),
+                    },
+                );
+            }
         }
 
         let mut res_builder = results.get().init_res();
@@ -4791,7 +4802,8 @@ mod tests {
             node: &str,
         ) -> tokio::sync::mpsc::Receiver<crate::vss::VssCmd> {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
-            asm.vss_mgr.insert_test_handle(node.parse().unwrap(), tx);
+            asm.node_topologies
+                .serve_for_test(&asm, node.parse().unwrap(), tx);
             asm.node_topologies.register_acked(
                 asm,
                 node.parse().unwrap(),
@@ -7353,7 +7365,7 @@ mod tests {
                         asm.visa_mgr.visa_installed(id, &zode).await.unwrap();
                     }
                     let (vss_tx, mut vss_rx) = tokio::sync::mpsc::channel(8);
-                    asm.vss_mgr.insert_test_handle(zode, vss_tx);
+                    asm.node_topologies.serve_for_test(&asm, zode, vss_tx);
                     // Both ends have reported their link up.
                     for (node, peer_cn) in [(relay, "zode.zpr"), (zode, "relay.zpr")] {
                         asm.topo_mgr.record_link_states(

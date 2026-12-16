@@ -62,55 +62,6 @@ fn is_current(asm: &Assembly, node: &IpAddr, registration: u64) -> bool {
     asm.node_topologies.registration(node) == Some(registration)
 }
 
-/// Start a worker for `node`'s VSS, for a `ping` from a node that
-/// registered one, if it has none: under its current registration, or one made now if it has none and
-/// `live` says the session the ping checked is still current
-/// ([crate::node_topology::NodeTopologies::ensure_registered]). A node whose
-/// session ended meanwhile gets nothing.
-///
-/// The VSS address is read after the registration is chosen: a registration
-/// commits its address before it is applied, so the address read is at
-/// least as new as the registration the worker serves.
-pub(crate) async fn start_worker_for_ping(
-    asm: &Arc<Assembly>,
-    node: IpAddr,
-    live: impl FnOnce() -> bool,
-) {
-    let Some(registration) = asm.node_topologies.ensure_registered(asm, node, live) else {
-        debug!(target: VSS, "ping of node {node}: its session ended; no VSS worker started");
-        return;
-    };
-    let vss = match asm.actor_mgr.get_node_vss(&node).await {
-        Ok(Some(vss)) => vss,
-        Ok(None) => return,
-        Err(e) => {
-            warn!(target: VSS, "ping of node {node}: failed to read its VSS address: {e}");
-            return;
-        }
-    };
-    start_worker_if_none(asm, node, vss, registration);
-}
-
-/// Start a worker for `node`'s VSS at `vss` under `registration` if the
-/// node has none ([crate::vss_mgr::VssMgr::start_vss_worker_if_none]).
-fn start_worker_if_none(asm: &Arc<Assembly>, node: IpAddr, vss: SocketAddr, registration: u64) {
-    match asm.vss_mgr.start_vss_worker_if_none(
-        asm.clone(),
-        &node,
-        &vss,
-        registration,
-        Duration::ZERO,
-    ) {
-        Ok(true) => {
-            info!(target: VSS, "found no VSS worker running for node {node} - started one");
-        }
-        Ok(false) => {}
-        Err(e) => {
-            warn!(target: VSS, "failed to start VSS worker for node {node}: {e}");
-        }
-    }
-}
-
 /// Run-loop for a thread that manages a VSS connection to a node.
 ///
 /// `node_addr` is the nodes ZPR address and the socket that its VSS is listening on.
@@ -454,6 +405,12 @@ async fn do_housekeeping(
 /// re-authentication requests pending for it ([send_auth_requests]). Called
 /// at every heartbeat and on a [VssCmd::Push]; a part that fails is sent
 /// again the next time.
+///
+/// The policy and the topology are read in one locked step with the check
+/// that this worker's registration is current
+/// ([crate::node_topology::NodeTopologies::deliverable]), so the node is sent
+/// nothing an install that cut it off published: that install forgot the
+/// registration first.
 async fn push_desired(
     acked: &mut Acked,
     asm: &Arc<Assembly>,
@@ -461,21 +418,27 @@ async fn push_desired(
     registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    // Each part is sent only while this worker's registration is current: a
-    // registration or a session end may come while an earlier part is in
-    // flight.
-    let current = || is_current(asm, node_addr, registration);
-    if !current() {
+    let Some(deliverable) = asm
+        .node_topologies
+        .deliverable(asm, node_addr, registration)
+    else {
         return;
-    }
+    };
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        node_addr,
+        crate::visareq_worker::race_gate::Point::AfterSendCheck,
+    )
+    .await;
     send_configuration(acked, asm, node_addr, vss_handle).await;
-    if !current() {
-        return;
+    send_services(acked, asm, &deliverable.policy, node_addr, vss_handle).await;
+    if let Some((version, links)) = deliverable.topology {
+        send_topology(asm, node_addr, registration, version, &links, vss_handle).await;
     }
-    send_services(acked, asm, node_addr, vss_handle).await;
-    send_topology(asm, node_addr, registration, vss_handle).await;
+    // The pending requests are read outside that step (their lock comes
+    // first), and are acked only under the current registration.
     for kind in [AuthRequest::Revoke, AuthRequest::Reauthenticate] {
-        if !current() {
+        if !is_current(asm, node_addr, registration) {
             return;
         }
         send_auth_requests(asm, node_addr, registration, kind, vss_handle).await;
@@ -649,21 +612,16 @@ async fn send_configuration(
     }
 }
 
-/// Send `node_addr` the authentication services list of the current policy
-/// if it differs from the one the node last acked ([Acked]).
+/// Send `node_addr` the authentication services list of `policy` if it
+/// differs from the one the node last acked ([Acked]).
 async fn send_services(
     acked: &mut Acked,
-    asm: &Arc<Assembly>,
+    asm: &Assembly,
+    policy: &PolicySnapshot,
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    let mut services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
-        Ok(services) => services,
-        Err(e) => {
-            warn!(target: VSS, "failed to get auth services list for VSS at {}: {}", node_addr, e);
-            return;
-        }
-    };
+    let mut services = crate::actor_mgr::auth_services_list(policy.policy());
     // Policy lists them in no fixed order: compare and send them in one.
     services.sort_by(|x, y| x.service_id.cmp(&y.service_id));
     if acked.services.as_ref() == Some(&services) {
@@ -684,11 +642,11 @@ async fn send_services(
     }
 }
 
-/// Send `node_addr` its desired topology, if the worker's `registration` is the
-/// node's current one and the node has not acked that version
-/// ([crate::node_topology::NodeTopologies::to_send]); then, once the node echoes
-/// the version, queue the ack ([crate::journal::TopologyAck]) and wait for it.
-/// Called by [push_desired].
+/// Send `node_addr` its desired topology `links` at `version`, which its
+/// worker under `registration` read as not acked
+/// ([crate::node_topology::NodeTopologies::deliverable]); then, once the node
+/// echoes the version, queue the ack ([crate::journal::TopologyAck]) and wait
+/// for it. Called by [push_desired].
 ///
 /// A send that fails, or an echo of another version, is retried at the next
 /// heartbeat. Nothing is sent, and no ack is queued, while the acked version
@@ -697,13 +655,12 @@ async fn send_topology(
     asm: &Arc<Assembly>,
     node_addr: &IpAddr,
     registration: u64,
+    version: u64,
+    links: &[Link],
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    let Some((version, links)) = asm.node_topologies.to_send(node_addr, registration) else {
-        return;
-    };
     debug!(target: VSS, "sending topology version {version} ({} links) to node {node_addr}", links.len());
-    match vss_do_set_topology(vss_handle, version, &links).await {
+    match vss_do_set_topology(vss_handle, version, links).await {
         Ok(echoed) if echoed == version => {}
         Ok(echoed) => {
             warn!(target: VSS, "node {node_addr} answered topology version {version} with version {echoed}; sending it again");
@@ -1694,7 +1651,7 @@ mod tests {
         }
 
         /// `node` starts a VS-API session whose stored substrate address claim is
-        /// `substrate`, with a live VSS worker.
+        /// `substrate`, and registers a VSS served by a live worker.
         pub(super) async fn connect(asm: &Assembly, node: &str, substrate: &str) {
             asm.actor_mgr
                 .add_node(
@@ -1705,15 +1662,22 @@ mod tests {
                 .await
                 .unwrap();
             let (tx, rx) = tokio::sync::mpsc::channel(1);
-            asm.vss_mgr.insert_test_handle(ip(node), tx);
+            asm.node_topologies.serve_for_test(asm, ip(node), tx);
             std::mem::forget(rx);
         }
 
         /// `node`'s VSS worker exits on its own (its command channel closes), as after
-        /// missed VSS pings; its VS-API session and its node actor stay.
+        /// missed VSS pings; its VS-API session, its node actor and its
+        /// registration stay.
         fn stop_vss_worker(asm: &Assembly, node: &str) {
+            let registration = asm.node_topologies.registration(&ip(node));
             let (tx, _closed) = tokio::sync::mpsc::channel(1);
-            asm.vss_mgr.insert_test_handle(ip(node), tx);
+            asm.node_topologies.register_for_test(
+                asm,
+                ip(node),
+                registration.unwrap_or(asm.journal.position() + 1),
+                Some(tx),
+            );
         }
 
         /// `node`'s VS-API session ends without a rejoin: its VSS worker exits and its
@@ -1879,7 +1843,7 @@ mod tests {
             connect(&asm, A, "192.0.2.10:7000").await;
             connect(&asm, B, "198.51.100.20:7001").await;
             stop_vss_worker(&asm, A);
-            assert!(!asm.vss_mgr.has_live_worker(&ip(A)));
+            assert!(!asm.node_topologies.has_live_worker(&ip(A)));
             assert_eq!(
                 links_of(&asm, B).await.get(&ip(A)),
                 Some(&Some(sa("192.0.2.10:7000"))),
@@ -1896,7 +1860,7 @@ mod tests {
         /// service sends `node`'s worker, such as a `Push` nudge.
         fn capture_vss(asm: &Assembly, node: &str) -> mpsc::Receiver<VssCmd> {
             let (tx, rx) = mpsc::channel(8);
-            asm.vss_mgr.insert_test_handle(ip(node), tx);
+            asm.node_topologies.serve_for_test(asm, ip(node), tx);
             rx
         }
 
@@ -1920,11 +1884,13 @@ mod tests {
                 .collect()
         }
 
-        /// Register `node`'s VSS at the current log position, as its `registerVss`
-        /// would, and return the registration.
+        /// Register `node`'s VSS at the next log position, as its `registerVss`
+        /// would, keeping the worker a test gave it, and return the
+        /// registration.
         fn register(asm: &Assembly, node: &str) -> u64 {
             let registration = asm.journal.position() + 1;
-            asm.node_topologies.register(asm, ip(node), registration);
+            asm.node_topologies
+                .register_for_test(asm, ip(node), registration, None);
             registration
         }
 
@@ -1952,6 +1918,24 @@ mod tests {
             assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
         }
 
+        /// The topology step of a push by `node`'s worker under `registration`
+        /// ([push_desired]): what it may send is read with its registration check,
+        /// then sent.
+        async fn send_topology_now(
+            asm: &Arc<Assembly>,
+            node: &IpAddr,
+            registration: u64,
+            stub: &v1::v_s_s_handle::Client,
+        ) {
+            let topology = asm
+                .node_topologies
+                .deliverable(asm, node, registration)
+                .and_then(|deliverable| deliverable.topology);
+            if let Some((version, links)) = topology {
+                send_topology(asm, node, registration, version, &links, stub).await;
+            }
+        }
+
         /// A worker sends its node the desired topology until the node acks it, and
         /// then nothing: a second heartbeat neither sends nor commits anything.
         #[tokio::test]
@@ -1968,16 +1952,16 @@ mod tests {
                         ..Default::default()
                     });
 
-                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), registration, &stub).await;
                     assert!(topologies.borrow().is_empty(), "the first send fails");
                     assert!(asm.node_topologies.to_send(&ip(A), registration).is_some());
 
-                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), registration, &stub).await;
                     assert_eq!(topologies.borrow().len(), 1);
                     assert!(asm.node_topologies.to_send(&ip(A), registration).is_none());
                     let position = asm.journal.position();
 
-                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), registration, &stub).await;
                     assert_eq!(topologies.borrow().len(), 1, "nothing is sent again");
                     assert_eq!(asm.journal.position(), position, "nothing is committed");
                 })
@@ -1996,7 +1980,8 @@ mod tests {
                     connect(&asm, B, "198.51.100.20:7001").await;
                     let old = register(&asm, A);
                     let version = asm.node_topologies.to_send(&ip(A), old).unwrap().0;
-                    asm.node_topologies.register(&asm, ip(A), old + 1);
+                    asm.node_topologies
+                        .register_for_test(&asm, ip(A), old + 1, None);
                     a_reports_b_failed(&asm).await;
                     let topologies = Rc::new(RefCell::new(Vec::new()));
                     let stub = start_stub(StubVss {
@@ -2004,7 +1989,7 @@ mod tests {
                         ..Default::default()
                     });
 
-                    send_topology(&asm, &ip(A), old, &stub).await;
+                    send_topology_now(&asm, &ip(A), old, &stub).await;
                     assert!(
                         topologies.borrow().is_empty(),
                         "the old worker sends nothing"
@@ -2048,7 +2033,7 @@ mod tests {
                     let mut b_vss = capture_vss(&asm, B);
 
                     let stub = start_stub(StubVss::default());
-                    send_topology(&asm, &ip(A), a_registration, &stub).await;
+                    send_topology_now(&asm, &ip(A), a_registration, &stub).await;
 
                     assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
                     assert!(desired_links_of(&asm, A).contains_key(&ip(B)));
@@ -2088,7 +2073,7 @@ mod tests {
                     let mut a_vss = capture_vss(&asm, A);
 
                     let stub = start_stub(StubVss::default());
-                    send_topology(&asm, &ip(B), b_registration, &stub).await;
+                    send_topology_now(&asm, &ip(B), b_registration, &stub).await;
 
                     assert_eq!(
                         desired_links_of(&asm, A).get(&ip(B)),
@@ -2373,7 +2358,7 @@ mod tests {
             connect_with_lan(&asm, A, SITE_A).await;
             connect_with_lan(&asm, B, SITE_B).await;
             let k1 = pair_key_of(&asm, A, B).await;
-            asm.node_topologies.register(&asm, ip(B), 1);
+            asm.node_topologies.register_for_test(&asm, ip(B), 1, None);
             let ack = crate::journal::TopologyAck {
                 node: ip(B),
                 registration: 1,

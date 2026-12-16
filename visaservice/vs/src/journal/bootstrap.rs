@@ -389,8 +389,8 @@ fn apply(
     let (_, observed) = plan.peer.expect("an applied bootstrap has its joiner");
     if let Some((_, change)) = plan.session {
         // The old session ends in memory before its registration is
-        // forgotten, so a late ping of that session registers nothing again
-        // (`NodeTopologies::ensure_registered`). Its LAN candidate and pair
+        // forgotten, so a late ping of that session resumes nothing
+        // (`journal::ResumeVss`). Its LAN candidate and pair
         // keys go before the new observation is recorded: a topology built
         // meanwhile (builds take no guard) must never pair the old site's
         // candidate with the new address (ZBOLT v1.1).
@@ -408,8 +408,9 @@ fn apply(
     let mint = plan.mint.expect("an applied bootstrap has its pair");
     let visas = mint.visas().cloned().collect();
     visa_writes.apply_mint(mint);
-    // Any VSS worker the joiner has belongs to its previous join.
-    asm.vss_mgr.stop_worker(&peer);
+    // Any VSS registration and worker the joiner has belong to its previous
+    // join.
+    asm.node_topologies.forget(&peer);
     Minted { peer, visas }
 }
 

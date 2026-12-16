@@ -4,6 +4,7 @@
 use dashmap::DashMap;
 use libeval::actor::Actor;
 use libeval::attribute::key;
+use libeval::policy::Policy;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -627,45 +628,6 @@ impl ActorMgr {
         }
     }
 
-    /// Get the list of authentication services to advertise to nodes: the
-    /// policy-declared off-net OIDC identity providers. They never appear in the
-    /// actor DB — they are not on the ZPR network — so the list comes from policy
-    /// alone.
-    pub async fn get_auth_services_list(
-        &self,
-        asm: Arc<Assembly>,
-    ) -> Result<Vec<ServiceDescriptor>, ServiceError> {
-        let mut services = Vec::new();
-        let pol = asm.policy_mgr.get_current();
-
-        for svc in pol.list_services_by_kind(ServiceType::Trusted(TS_API_OIDC.to_string())) {
-            let Some(record) = pol.trusted_service_by_id(&svc.id) else {
-                // trusted_service_definitions validated this at policy install.
-                continue;
-            };
-            let Some(cfg) = &record.oidc else {
-                continue; // same: rejected at install, fail soft here
-            };
-            services.push(ServiceDescriptor {
-                stype: zpr::vsapi_types::ServiceT::OidcAuthentication,
-                service_id: svc.id.clone(),
-                // An off-net identity provider is addressed by its issuer URL.
-                service_uri: cfg.issuer.clone(),
-                // Off-net services carry the unspecified address.
-                zpr_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                oidc: Some(OidcClientConfig {
-                    issuer: cfg.issuer.clone(),
-                    client_id: cfg.client_id.clone(),
-                    client_secret: cfg.client_secret.clone(),
-                    scopes: cfg.scopes.clone(),
-                    allow_offline_access: cfg.allow_offline_access,
-                }),
-            });
-        }
-
-        Ok(services)
-    }
-
     pub async fn get_services_list(&self) -> Result<Vec<ServiceEntry>, ServiceError> {
         Ok(self.actor_db.list_services())
     }
@@ -803,6 +765,40 @@ impl ActorMgr {
 
         Ok(false)
     }
+}
+
+/// The authentication services to advertise to nodes under `pol`: the
+/// policy-declared off-net OIDC identity providers. They never appear in the
+/// actor DB (they are not on the ZPR network), so the list comes from policy
+/// alone.
+pub fn auth_services_list(pol: &Policy) -> Vec<ServiceDescriptor> {
+    let mut services = Vec::new();
+    for svc in pol.list_services_by_kind(ServiceType::Trusted(TS_API_OIDC.to_string())) {
+        let Some(record) = pol.trusted_service_by_id(&svc.id) else {
+            // trusted_service_definitions validated this at policy install.
+            continue;
+        };
+        let Some(cfg) = &record.oidc else {
+            continue; // same: rejected at install, fail soft here
+        };
+        services.push(ServiceDescriptor {
+            stype: zpr::vsapi_types::ServiceT::OidcAuthentication,
+            service_id: svc.id.clone(),
+            // An off-net identity provider is addressed by its issuer URL.
+            service_uri: cfg.issuer.clone(),
+            // Off-net services carry the unspecified address.
+            zpr_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            oidc: Some(OidcClientConfig {
+                issuer: cfg.issuer.clone(),
+                client_id: cfg.client_id.clone(),
+                client_secret: cfg.client_secret.clone(),
+                scopes: cfg.scopes.clone(),
+                allow_offline_access: cfg.allow_offline_access,
+            }),
+        });
+    }
+
+    services
 }
 
 #[cfg(test)]
@@ -998,8 +994,6 @@ mod test {
     /// `OidcClientConfig` carrying issuer/client_id/scopes.
     #[tokio::test]
     async fn test_auth_services_list_includes_oidc_descriptor() {
-        let mgr = make_mgr().await;
-
         let oidc_cfg = crate::test_helpers::make_test_oidc_config();
         let container_bytes = crate::test_helpers::make_oidc_policy(
             "google",
@@ -1014,9 +1008,8 @@ mod test {
             .update_policy_from_container_bytes(container_bytes)
             .await
             .unwrap();
-        let asm = Arc::new(asm);
 
-        let services = mgr.get_auth_services_list(asm).await.unwrap();
+        let services = auth_services_list(&asm.policy_mgr.get_current());
         assert_eq!(services.len(), 1);
         let sdesc = &services[0];
         assert_eq!(sdesc.stype, zpr::vsapi_types::ServiceT::OidcAuthentication);

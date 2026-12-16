@@ -621,7 +621,7 @@ pub(super) fn apply_teardown(
     for node in &teardown.nodes {
         asm.topo_mgr.forget_node(topo, node);
         asm.actor_mgr.forget_node(node);
-        asm.vss_mgr.stop_worker(node);
+        asm.node_topologies.forget(node);
     }
     for adapter in &teardown.undocked {
         asm.actor_mgr.forget_docking(adapter);

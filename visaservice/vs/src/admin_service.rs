@@ -891,14 +891,15 @@ async fn build_node_record_brief(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // vss_port comes from the node DB VSS record, which outlives the worker
-    // (ping uses it to start a new one). in_sync comes from the live worker
-    // map, so an exited worker reads false (zipline#187).
+    // (a ping's resumption uses it to start a new one). in_sync comes from the
+    // node's registration and its worker, so an exited worker reads false
+    // (zipline#187).
     let vss_port = actor_mgr
         .get_node_vss(zpr_addr)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map(|socket_addr| socket_addr.port());
-    let in_sync = asm.vss_mgr.has_live_worker(zpr_addr);
+    let in_sync = asm.node_topologies.has_live_worker(zpr_addr);
 
     Ok(NodeRecordBrief {
         pending_install,
@@ -4027,8 +4028,8 @@ pub(crate) mod tests {
     }
 
     /// zipline#187: a node that has gone silent -- its VSS worker exited after
-    /// its ping failures and the handle was cleared, and no vsapi `ping` from
-    /// the node follows to start a new worker -- must report `in_sync: false`.
+    /// its ping failures, and no vsapi `ping` from the node follows to start a
+    /// new worker -- must report `in_sync: false`.
     /// The node DB VSS record is kept (Q1), so `vss_port` still reports the
     /// port, and `last_contact` does not advance across the exit.
     #[tokio::test]
@@ -4049,14 +4050,13 @@ pub(crate) mod tests {
 
         // A live worker: the handle's command channel is open.
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<crate::vss::VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node_addr, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node_addr, cmd_tx);
         let before = get_node_brief(&asm, &api_key, "fd5a:5052::46").await;
         assert!(before.in_sync, "a live worker reports in_sync");
 
-        // The worker exits (its receiver drops) and run_vss_job clears the
-        // handle. The node is silent: no ping follows, nothing restarts it.
+        // The worker exits: its receiver drops. The node is silent: no ping
+        // follows, nothing restarts it.
         drop(cmd_rx);
-        asm.vss_mgr.clear_handle_for_test(&node_addr);
 
         let after = get_node_brief(&asm, &api_key, "fd5a:5052::46").await;
         assert!(
@@ -4075,9 +4075,9 @@ pub(crate) mod tests {
     }
 
     /// zipline#187: a live worker reports `in_sync: true`, and a worker restart
-    /// (`replace_worker`) does not cause a false `false`: the old worker
-    /// exits and runs `clear_handle` after the replacement is installed. The
-    /// replacement sits in its start delay, which counts as running (Q2).
+    /// (a new registration) does not cause a false `false`: the old worker
+    /// exits after the replacement is installed. The replacement sits in its
+    /// start delay, which counts as running (Q2).
     #[tokio::test]
     async fn test_node_brief_in_sync_true_live_and_across_restart() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
@@ -4095,21 +4095,19 @@ pub(crate) mod tests {
             .unwrap();
 
         let (old_tx, old_rx) = tokio::sync::mpsc::channel::<crate::vss::VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node_addr, old_tx);
+        asm.node_topologies.serve_for_test(&asm, node_addr, old_tx);
         let live = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(live.in_sync, "a live worker reports in_sync");
 
         // Restart: the replacement waits an hour before it connects, so it
         // never touches the network in this test.
-        asm.vss_mgr
-            .replace_worker(
-                asm.clone(),
-                &node_addr,
-                &vss_addr,
-                1,
-                std::time::Duration::from_secs(3600),
-            )
-            .unwrap();
+        asm.node_topologies.register(
+            &asm,
+            node_addr,
+            asm.journal.position() + 2,
+            vss_addr,
+            std::time::Duration::from_secs(3600),
+        );
         let mid = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(
             mid.in_sync,
@@ -4118,7 +4116,6 @@ pub(crate) mod tests {
 
         // The old worker exits after the replacement is installed.
         drop(old_rx);
-        asm.vss_mgr.clear_handle_for_test(&node_addr);
         let after = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(
             after.in_sync,

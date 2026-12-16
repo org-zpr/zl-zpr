@@ -87,7 +87,7 @@ pub use join::{Join, join};
 pub use link_state::{LinkStates, report_link_states};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
-pub use register_vss::{RegisterVss, register_vss};
+pub use register_vss::{RegisterVss, ResumeVss, register_vss, resume_vss};
 pub use topology::{Repropose, TopologyAck, repropose, topology_acked};
 
 /// How many operations may wait in the queue. A caller that finds it full
@@ -213,6 +213,9 @@ pub enum OpKind {
     Bootstrap(Bootstrap),
     /// A node registering its VSS: its `registerVss` ([register_vss]).
     RegisterVss(RegisterVss),
+    /// A node's VSS registered again for its `ping`, which found no live VSS
+    /// worker for it ([register_vss]).
+    ResumeVss(ResumeVss),
     /// An actor connecting through a node: its `authorizeConnect`
     /// ([connect]).
     Connect(Connect),
@@ -1065,7 +1068,7 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
 /// the operation's apply: it runs before the next operation is taken.
 fn refresh_topologies(asm: &Assembly, position: u64) {
     for node in asm.node_topologies.refresh(asm, position) {
-        if let Some(handle) = asm.vss_mgr.get_handle(&node) {
+        if let Some(handle) = asm.node_topologies.worker(&node) {
             handle.nudge();
         }
     }
@@ -1082,6 +1085,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Open(request) => open::run(asm, op, request).await,
         OpKind::Bootstrap(request) => bootstrap::run(asm, op, request).await,
         OpKind::RegisterVss(request) => register_vss::run(asm, op, request).await,
+        OpKind::ResumeVss(request) => register_vss::run_resume(asm, op, request).await,
         OpKind::Connect(request) => connect::run(asm, op, request).await,
         OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
         OpKind::Denylist(change) => denylist::run(asm, op, change).await,

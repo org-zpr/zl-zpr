@@ -921,7 +921,7 @@ pub(crate) mod tests {
     async fn ingress_copy_is_delivered_only_after_the_relay_acks() {
         let (asm, relay, zode) = build_net().await;
         let (tx, mut relay_vss) = mpsc::channel(8);
-        asm.vss_mgr.insert_test_handle(relay, tx);
+        asm.node_topologies.serve_for_test(&asm, relay, tx);
 
         let [fwd, _rev] = issue_vsapi_visas(&asm, &zode, None).await.unwrap();
 

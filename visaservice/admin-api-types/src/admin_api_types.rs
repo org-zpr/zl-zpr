@@ -203,7 +203,7 @@ pub struct NodeRecordBrief {
     // Number of calls to authorize_connect by the node
     pub connect_requests: u64,
     // True if a live VSS worker exists for the node in the visa service
-    // (`VssMgr::has_live_worker`); false once the worker has exited. A worker
+    // (`NodeTopologies::has_live_worker`); false once the worker has exited. A worker
     // still in its start delay (3 s) or still connecting counts as running.
     // A node with a live vsapi session gets a new worker on its next ping
     // (~5 s), so a `false` that lasts longer than that means the VS has no

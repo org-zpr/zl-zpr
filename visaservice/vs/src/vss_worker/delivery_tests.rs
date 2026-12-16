@@ -10,7 +10,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use zpr::vsapi_types::ServiceDescriptor;
+use zpr::vsapi_types::{LinkState, ServiceDescriptor};
 
 use crate::node_auth::AuthRequest;
 
@@ -337,15 +337,15 @@ async fn test_a_replaced_worker_sends_nothing() {
     .await;
 }
 
-/// A disconnect removes the node's worker from the map at once: nothing can
-/// reach the worker of a session that is gone, and a ping of a later session
-/// starts a new one.
+/// A disconnect removes the node's registration, and its worker with it, at
+/// once: nothing can reach the worker of a session that is gone, and a ping
+/// of a later session starts a new one.
 #[tokio::test]
 async fn test_a_disconnected_nodes_worker_is_gone_at_once() {
     local(async {
         let (h, nodes) = joined(&net(7)).await;
         let a = nodes[1].addr;
-        assert!(h.asm.vss_mgr.get_handle(&a).is_some());
+        assert!(h.asm.node_topologies.worker(&a).is_some());
 
         let outcome = crate::journal::disconnect(
             &h.asm,
@@ -357,8 +357,8 @@ async fn test_a_disconnected_nodes_worker_is_gone_at_once() {
         .unwrap();
         assert_eq!(outcome, crate::journal::Outcome::Applied);
         assert!(
-            h.asm.vss_mgr.get_handle(&a).is_none(),
-            "the disconnected node's worker is still in the map"
+            h.asm.node_topologies.worker(&a).is_none(),
+            "the disconnected node's worker is still registered"
         );
     })
     .await;
@@ -377,10 +377,8 @@ async fn test_a_failed_connect_is_retried_while_the_registration_is_current() {
 
         // b's VSS cannot be reached yet: there is no stub for it.
         let registration = asm.journal.position() + 1;
-        asm.node_topologies.register(asm, b, registration);
-        asm.vss_mgr
-            .replace_worker(asm.clone(), &b, &vss_of(b), registration, Duration::ZERO)
-            .unwrap();
+        asm.node_topologies
+            .register(asm, b, registration, vss_of(b), Duration::ZERO);
         tokio::time::sleep(Duration::from_millis(300)).await;
         let stub = StubVss::default();
         asm.vss_mgr.register_stub_vss(vss_of(b), stub.clone());
@@ -388,19 +386,12 @@ async fn test_a_failed_connect_is_retried_while_the_registration_is_current() {
 
         // The relay's never can, and its registration is forgotten.
         let registration = asm.journal.position() + 1;
-        asm.node_topologies.register(asm, relay, registration);
-        asm.vss_mgr
-            .replace_worker(
-                asm.clone(),
-                &relay,
-                &vss_of(relay),
-                registration,
-                Duration::ZERO,
-            )
-            .unwrap();
+        asm.node_topologies
+            .register(asm, relay, registration, vss_of(relay), Duration::ZERO);
+        let worker = asm.node_topologies.worker(&relay).unwrap();
         asm.node_topologies.forget(&relay);
         crate::test_harness::eventually("the relay's worker gives up", || async {
-            (!asm.vss_mgr.has_live_worker(&relay)).then_some(())
+            (!worker.is_live()).then_some(())
         })
         .await;
     })
@@ -430,9 +421,10 @@ async fn wait_converged(h: &Harness, node: IpAddr) {
 }
 
 /// A worker stopped in the middle of a push converges: `a`'s worker is held
-/// in the push of an install's services, and stopped; the worker `a`'s next
-/// ping starts sends it the install's services, topology and re-authentication
-/// request, and `a` acks them all.
+/// in the push of an install's services, and `a`'s registration is forgotten,
+/// which stops it (as an install that cuts `a` off does); the worker `a`'s
+/// next ping has started sends it the install's services, topology and
+/// re-authentication request, and `a` acks them all.
 #[tokio::test]
 async fn test_a_worker_stopped_mid_push_converges() {
     local(async {
@@ -443,7 +435,7 @@ async fn test_a_worker_stopped_mid_push_converges() {
         a.vss.set_reply(Reply::Hang);
         assert!(h.install(&with_oidc(base, "idp")).await.is_success());
         wait_services(&a.vss, &["idp"]).await;
-        h.asm.vss_mgr.stop_worker(&a.addr);
+        forget_registration(&h, a.addr);
 
         a.vss.set_reply(Reply::Ack);
         a.ping().await.expect("a's session is live");
@@ -455,8 +447,10 @@ async fn test_a_worker_stopped_mid_push_converges() {
 
 /// A visa service restarted in the middle of a push converges: `a` resumes
 /// its session on the restarted service, whose memory holds no topology or
-/// worker for it; its next ping registers it, and its new worker sends it
-/// the installed policy's services and its topology, which it acks.
+/// worker for it and whose startup cleared the VSS addresses it stored, as
+/// `main` does; once `a` and the relay report their link, `a` registers its
+/// VSS again, and its new worker sends it the installed policy's services
+/// and its topology, which it acks.
 #[tokio::test]
 async fn test_a_service_restarted_mid_push_converges() {
     local(async {
@@ -473,75 +467,40 @@ async fn test_a_service_restarted_mid_push_converges() {
         wait_services(&a.vss, &["idp"]).await;
         drop(nodes);
         h.restart().await;
+        let policy_services = std::collections::HashSet::new();
+        crate::synchronize_state(&h.asm.actor_mgr, &h.asm.net_mgr, &policy_services)
+            .await
+            .expect("the startup cleanup runs");
 
+        // The relay and `a` resume their sessions and report their link, as
+        // after any restart, so the visa service can reach `a` again.
+        let relay = h.open(base.n("relay")).await.expect("the relay resumes");
         let a = h.open(base.n("a")).await.expect("a resumes its session");
-        a.attach_vss();
-        a.ping().await.expect("a's session is live");
+        relay
+            .report_links(&[("a", LinkState::Up)])
+            .await
+            .expect("link report accepted");
+        a.report_links(&[("relay", LinkState::Up)])
+            .await
+            .expect("link report accepted");
+        a.register_vss().await.expect("a registers its VSS again");
         wait_services(&a.vss, &["idp"]).await;
         wait_converged(&h, a.addr).await;
     })
     .await;
 }
 
-/// A ping that starts a worker racing a registration's apply leaves exactly
-/// one worker in the map, under the node's current registration. (A ping
-/// starts one only if none is running; the apply replaces whatever is.)
-#[tokio::test]
-async fn test_a_ping_racing_a_registration_leaves_one_worker() {
-    local(async {
-        let (h, nodes) = joined(&net(11)).await;
-        let (asm, a) = (&h.asm, nodes[1].addr);
-        for round in 0..200 {
-            asm.vss_mgr.stop_worker(&a);
-            asm.node_topologies.forget(&a);
-            let registration = 1_000_000 + round;
-            let start = std::sync::Barrier::new(2);
-            std::thread::scope(|threads| {
-                threads.spawn(|| {
-                    start.wait();
-                    if let Some(registration) =
-                        asm.node_topologies.ensure_registered(asm, a, || true)
-                    {
-                        super::start_worker_if_none(asm, a, vss_of(a), registration);
-                    }
-                });
-                threads.spawn(|| {
-                    start.wait();
-                    asm.node_topologies.register(asm, a, registration);
-                    asm.vss_mgr
-                        .replace_worker(
-                            asm.clone(),
-                            &a,
-                            &vss_of(a),
-                            registration,
-                            Duration::from_secs(60),
-                        )
-                        .unwrap();
-                });
-            });
-            assert_eq!(
-                asm.vss_mgr.worker_registration(&a),
-                Some(registration),
-                "round {round}"
-            );
-        }
-        asm.vss_mgr.stop_worker(&a);
-    })
-    .await;
-}
-
 /// A late ping never undoes a disconnect: a ping that found `a` live, and
-/// is held before it registers `a`'s VSS (as after a restart, when nothing
+/// is held before it looks for `a`'s worker (as after a restart, when nothing
 /// is registered), registers nothing and starts no worker once a disconnect
-/// applied meanwhile.
+/// applied meanwhile: the resumption it queues names the session that ended.
 #[tokio::test]
 async fn test_a_late_ping_registers_nothing_after_a_disconnect() {
     use crate::visareq_worker::race_gate::{self, Point};
     local(async {
         let (h, nodes) = joined(&net(12)).await;
         let a = &nodes[1];
-        h.asm.vss_mgr.stop_worker(&a.addr);
-        h.asm.node_topologies.forget(&a.addr);
+        forget_registration(&h, a.addr);
 
         let (parked, resume) = race_gate::arm(a.addr, Point::BeforePingRegistration);
         let ping = a.ping();
@@ -563,8 +522,10 @@ async fn test_a_late_ping_registers_nothing_after_a_disconnect() {
         resume.notify_one();
         let _ = ping.await;
 
+        let resumed = wait_resumption(&h, a.addr).await;
+        assert_eq!(resumed.outcome, "superseded");
         assert_eq!(h.asm.node_topologies.registration(&a.addr), None);
-        assert!(h.asm.vss_mgr.get_handle(&a.addr).is_none());
+        assert!(h.asm.node_topologies.worker(&a.addr).is_none());
     })
     .await;
 }
@@ -603,12 +564,12 @@ async fn test_services_are_sent_again_after_a_push_without_an_ack() {
     .await;
 }
 
-/// A ping serves the node's current registration at the address that
-/// registration recorded: `a` registers its VSS at a new port while a ping
-/// is held before it registers, and the worker that registration started
-/// is gone (as when its start could not be queued). The worker the ping
-/// starts connects to the new port, not the one the store held when the
-/// ping began.
+/// A ping resumes the node's VSS at the address its last registration
+/// recorded: `a` registers its VSS at a new port while a ping is held before
+/// it looks for `a`'s worker, and the worker that registration started exits
+/// (as one whose start could not be queued). The worker the ping's
+/// resumption starts connects to the new port, not the one the store held
+/// when the ping began.
 #[tokio::test]
 async fn test_a_ping_starts_its_worker_at_the_current_registrations_address() {
     use crate::journal::{OpId, RegisterVss, register_vss};
@@ -638,14 +599,240 @@ async fn test_a_ping_starts_its_worker_at_the_current_registrations_address() {
             vss: moved,
             vss_visa: None,
         };
-        register_vss(&h.asm, OpId::mint(), request).await.unwrap();
-        h.asm.vss_mgr.stop_worker(&a.addr);
+        let registered = register_vss(&h.asm, OpId::mint(), request).await.unwrap();
+        stop_worker(&h, a.addr).await;
         race_gate::disarm(&a.addr);
         resume.notify_one();
         ping.await.expect("a's session is live");
 
-        assert_eq!(h.asm.vss_mgr.worker_vss(&a.addr), Some(moved));
-        h.asm.vss_mgr.stop_worker(&a.addr);
+        let resumed = wait_resumption(&h, a.addr).await;
+        assert_eq!(resumed.outcome, "applied");
+        assert!(resumed.position > registered.position);
+        assert_eq!(h.asm.node_topologies.vss(&a.addr), Some(moved));
+        h.asm.node_topologies.forget(&a.addr);
+    })
+    .await;
+}
+
+/// The VS-API session `node` is in now, as a `registerVss` names it.
+fn session_of(h: &Harness, node: IpAddr) -> Option<String> {
+    h.asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(&node)
+        .ok()
+        .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string))
+}
+
+/// `node` registers its VSS again, at the harness's address, under its
+/// current session: the request its next `registerVss` makes.
+fn registration_of(h: &Harness, node: IpAddr) -> crate::journal::RegisterVss {
+    crate::journal::RegisterVss {
+        addr: node,
+        session: session_of(h, node),
+        vss: vss_of(node),
+        vss_visa: None,
+    }
+}
+
+/// Long enough for a worker started by a registration to connect
+/// ([crate::config::VSS_START_DELAY]), and for one started by a ping to have
+/// connected well before.
+const WORKERS_CONNECTED: Duration = Duration::from_secs(5);
+
+/// Queue `node`'s registration `request` and hold it on the applier after its
+/// commit, before its apply; returns the operation and the gate's resume.
+async fn hold_registration_after_commit(
+    h: &Harness,
+    node: IpAddr,
+    request: crate::journal::RegisterVss,
+) -> (
+    tokio::task::JoinHandle<Result<crate::journal::Committed, crate::error::ServiceError>>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    use crate::visareq_worker::race_gate::{self, Point};
+    let (parked, resume) = race_gate::arm(node, Point::AfterCommit);
+    let op = tokio::task::spawn_local({
+        let asm = h.asm.clone();
+        async move { crate::journal::register_vss(&asm, crate::journal::OpId::mint(), request).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), parked.notified())
+        .await
+        .expect("the registration must reach the gate");
+    race_gate::disarm(&node);
+    (op, resume)
+}
+
+/// A ping in a registration's window between its commit and its apply takes
+/// no registration of its own: `a` is not registered (as after a cut-off),
+/// its `registerVss` has committed at position p and is not yet applied, and
+/// `a` pings. Every registration is the log position of the operation that
+/// set it, so the ping's is never p, and exactly one worker connects to `a`.
+#[tokio::test]
+async fn test_a_ping_in_a_registrations_commit_apply_window_takes_no_registration() {
+    local(async {
+        let (h, nodes) = joined(&net(15)).await;
+        let a = &nodes[1];
+        forget_registration(&h, a.addr);
+        let before = a.vss.connections();
+
+        let (op, resume) =
+            hold_registration_after_commit(&h, a.addr, registration_of(&h, a.addr)).await;
+        a.ping().await.expect("a's session is live");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let by_ping = h.asm.node_topologies.registration(&a.addr);
+        resume.notify_one();
+        let committed = op.await.unwrap().unwrap();
+
+        assert_ne!(
+            by_ping,
+            Some(committed.position),
+            "the ping took the registration's own position"
+        );
+        tokio::time::sleep(WORKERS_CONNECTED).await;
+        assert_eq!(
+            h.asm.node_topologies.registration(&a.addr),
+            Some(committed.position)
+        );
+        assert_eq!(
+            a.vss.connections() - before,
+            1,
+            "workers that connected to a"
+        );
+    })
+    .await;
+}
+
+/// A ping that finds its node's worker exited, while a registration of the
+/// node has committed and is not yet applied, leaves one worker: the one the
+/// registration starts. (A ping used to start a worker under the old
+/// registration, and the apply a second.)
+#[tokio::test]
+async fn test_a_ping_and_a_registration_start_one_worker() {
+    local(async {
+        let (h, nodes) = joined(&net(16)).await;
+        let a = &nodes[1];
+        stop_worker(&h, a.addr).await;
+        let before = a.vss.connections();
+
+        let (op, resume) =
+            hold_registration_after_commit(&h, a.addr, registration_of(&h, a.addr)).await;
+        a.ping().await.expect("a's session is live");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        resume.notify_one();
+        let committed = op.await.unwrap().unwrap();
+
+        tokio::time::sleep(WORKERS_CONNECTED).await;
+        assert_eq!(
+            h.asm.node_topologies.registration(&a.addr),
+            Some(committed.position)
+        );
+        assert_eq!(
+            a.vss.connections() - before,
+            1,
+            "workers that connected to a"
+        );
+    })
+    .await;
+}
+
+/// A node an install cuts off gets nothing of the new policy (inventory row
+/// 8), even from a worker that checked its registration before the install
+/// applied: `a`'s worker is held in a push after its check, an install drops
+/// `a`'s only link and declares an identity provider, and once released the
+/// worker sends `a` no services list naming it.
+#[tokio::test]
+async fn test_a_cut_off_node_gets_nothing_of_the_new_policy() {
+    use crate::visareq_worker::race_gate::{self, Point};
+    local(async {
+        let base = net(17);
+        let (h, nodes) = joined(&base).await;
+        let a = &nodes[1];
+
+        let (parked, resume) = race_gate::arm(a.addr, Point::AfterSendCheck);
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("a's worker must reach the gate");
+        race_gate::disarm(&a.addr);
+        assert!(
+            h.install(&with_oidc(base.without_link("relay", "a"), "idp"))
+                .await
+                .is_success()
+        );
+        resume.notify_one();
+        tokio::time::sleep(HEARTBEATS).await;
+
+        assert!(
+            !services_sent(&a.vss.received()).contains(&vec!["idp".to_string()]),
+            "cut-off a was sent the new policy's services: {:?}",
+            services_sent(&a.vss.received())
+        );
+    })
+    .await;
+}
+
+/// Forget `node`'s registration, which stops its worker, as an install that
+/// cuts it off does.
+fn forget_registration(h: &Harness, node: IpAddr) {
+    h.asm.node_topologies.forget(&node);
+}
+
+/// Stop `node`'s worker and wait until it has exited, keeping its
+/// registration: as a worker that gave up on missed VSS pings.
+async fn stop_worker(h: &Harness, node: IpAddr) {
+    let worker = h
+        .asm
+        .node_topologies
+        .worker(&node)
+        .expect("a registered node");
+    worker.tell_stop();
+    crate::test_harness::eventually(&format!("the worker of {node} exits"), || async {
+        (!worker.is_live()).then_some(())
+    })
+    .await;
+}
+
+/// Wait until a resumption of `node`'s VSS a ping queued has committed, and
+/// return its summary: the newest.
+async fn wait_resumption(h: &Harness, node: IpAddr) -> admin_api_types::JournalEntry {
+    crate::test_harness::eventually(&format!("a resumption of {node}'s VSS"), || async {
+        h.operations_about("resumeVss", node).pop()
+    })
+    .await
+}
+
+/// A ping after a restart registers its node once: the restarted service
+/// holds no registration for `a`, whose VSS address is still in the store
+/// (as when the startup could not clear it); `a` pings twice, and one
+/// resumption applies, at whose position `a` is registered, with one worker
+/// connecting to `a`.
+#[tokio::test]
+async fn test_a_ping_after_a_restart_registers_once() {
+    local(async {
+        let base = net(18);
+        let (mut h, nodes) = joined(&base).await;
+        drop(nodes);
+        h.restart().await;
+
+        let a = h.open(base.n("a")).await.expect("a resumes its session");
+        a.attach_vss();
+        a.ping().await.expect("a's session is live");
+        a.ping().await.expect("a's session is live");
+        wait_resumption(&h, a.addr).await;
+        tokio::time::sleep(WORKERS_CONNECTED).await;
+
+        let applied: Vec<_> = h
+            .operations_about("resumeVss", a.addr)
+            .into_iter()
+            .filter(|entry| entry.outcome == "applied")
+            .collect();
+        assert_eq!(applied.len(), 1, "resumptions applied: {applied:?}");
+        assert_eq!(
+            h.asm.node_topologies.registration(&a.addr),
+            Some(applied[0].position)
+        );
+        assert_eq!(a.vss.connections(), 1, "workers that connected to a");
+        wait_converged(&h, a.addr).await;
     })
     .await;
 }

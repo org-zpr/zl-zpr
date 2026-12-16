@@ -556,7 +556,7 @@ impl Drop for Harness {
         for task in &self.tasks {
             task.abort();
         }
-        self.asm.vss_mgr.stop_all_for_test();
+        self.asm.node_topologies.stop_all_for_test();
     }
 }
 
@@ -589,6 +589,24 @@ impl Harness {
         Self::launch_on(db, ts_dir, Some(net.policy()), reauth_deadline).await
     }
 
+    /// The kept journal summaries of kind `kind` naming `node`, oldest first.
+    pub(crate) fn operations_about(
+        &self,
+        kind: &str,
+        node: IpAddr,
+    ) -> Vec<admin_api_types::JournalEntry> {
+        let mut entries: Vec<_> = self
+            .asm
+            .journal
+            .page(crate::journal::PAGE_MAX, None)
+            .operations
+            .into_iter()
+            .filter(|entry| entry.kind == kind && entry.actors.contains(&node.to_string()))
+            .collect();
+        entries.reverse();
+        entries
+    }
+
     /// Restart the visa service on its store, as after a crash: every worker
     /// stops and memory is lost; the new service loads its policy, actors and
     /// links from the store, as `main` does. The nodes' VS-API connections
@@ -598,7 +616,7 @@ impl Harness {
         for task in self.tasks.drain(..) {
             task.abort();
         }
-        self.asm.vss_mgr.stop_all_for_test();
+        self.asm.node_topologies.stop_all_for_test();
         let ts_dir = std::mem::replace(&mut self.ts_dir, tempfile::tempdir().expect("temp dir"));
         let restarted = Self::launch_on(self.db.clone(), ts_dir, None, None).await;
         // The old service's harness is dropped after it gives up its state.
@@ -1375,6 +1393,8 @@ impl Default for StubState {
 struct StubConns {
     closed: bool,
     tasks: Vec<tokio::task::AbortHandle>,
+    /// How many connections [StubVss::serve] opened, closed or not.
+    opened: usize,
 }
 
 /// A node's VSS as the service sees it: it records every call ([StubVss::received])
@@ -1399,6 +1419,12 @@ impl StubVss {
     /// Every call received so far, in order, with when it arrived.
     pub(crate) fn received_at(&self) -> Vec<(tokio::time::Instant, NodeMsg)> {
         self.state.received.lock().unwrap().clone()
+    }
+
+    /// How many connections the service's VSS workers opened to this stub:
+    /// one per worker that connected.
+    pub(crate) fn connections(&self) -> usize {
+        self.state.conns.lock().unwrap().opened
     }
 
     /// Close every connection [StubVss::serve] opened: abort their RPC tasks,
@@ -1465,6 +1491,7 @@ impl StubVss {
         let (client, client_task) = rpc_client(client_side);
         let tasks = [server.abort_handle(), client_task.abort_handle()];
         let mut conns = self.state.conns.lock().unwrap();
+        conns.opened += 1;
         if conns.closed {
             // The node's session is gone: the worker finds this connection dead.
             tasks.iter().for_each(|task| task.abort());

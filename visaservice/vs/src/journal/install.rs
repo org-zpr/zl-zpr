@@ -685,10 +685,14 @@ fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
 }
 
 /// Bring memory in line with an install whose commit has landed: the
-/// teardown (actor writes and visa revocations included), the candidate
-/// published, and the router links and transit set. Then the VSS workers of the nodes the
-/// new links cut off from the visa service are stopped, and the others are
-/// sent the new policy ([push_policy_to_nodes]), neither waiting on a node.
+/// teardown (actor writes and visa revocations included), the router links
+/// and transit set, then the candidate published. The registrations of the
+/// nodes the new links cut off from the visa service are forgotten, and
+/// their workers stopped, before the candidate is published: a worker that
+/// checked its registration before that reads the old policy, and one that
+/// checks after finds it gone ([crate::node_topology::NodeTopologies::deliverable]),
+/// so a cut-off node is sent nothing of the new policy. The others are sent
+/// the new policy ([push_policy_to_nodes]), neither waiting on a node.
 fn apply(
     asm: &Arc<Assembly>,
     topo: &TopoOps<'_>,
@@ -703,17 +707,15 @@ fn apply(
         asm.counters.incr(CounterType::HostnameClaimRejected);
     }
     apply_teardown(asm, topo, applied.teardown, actor_writes, visa_writes);
-    let flushed = asm.policy_mgr.publish_prepared(prepared);
-    reflush(asm, vinst, flushed);
     let links_down = applied.links.links_down.clone();
     let report = asm.topo_mgr.apply_policy_links(topo, applied.links);
     info!(target: JOURNAL, "policy install vinst={vinst}: links removed={} updated={} repaired={} orphaned={}, {} visa(s) revoked", report.links_removed, report.links_updated, report.links_repaired, report.orphaned_nodes.len(), applied.revoked);
-    let psnap = asm.policy_mgr.get_current_snapshot();
     // A node the new links cut off from the visa service gets nothing more
-    // over them (g101): every call would wait out its RPC timeout. Its VSS
-    // worker is stopped instead; its VS-API session ran over the same links,
-    // so it rejoins, and the rejoin starts a new worker.
-    let cut_off = nodes_cut_off(asm, &psnap, &links_down, &applied.kept);
+    // over them (zl-zipline#252): every call would wait out its RPC timeout. Its
+    // registration is forgotten and its VSS worker stopped instead; its
+    // VS-API session ran over the same links, so it rejoins, and the rejoin
+    // starts a new worker. Judged by the candidate, before it is published.
+    let cut_off = nodes_cut_off(asm, &prepared.snapshot(), &links_down, &applied.kept);
     let mut reached = applied.kept;
     reached.retain(|node| {
         if !cut_off.contains(node) {
@@ -721,9 +723,10 @@ fn apply(
         }
         info!(target: JOURNAL, "policy install vinst={vinst}: node {node} is cut off from the visa service, stopping its VSS worker");
         asm.node_topologies.forget(node);
-        asm.vss_mgr.stop_worker(node);
         false
     });
+    let flushed = asm.policy_mgr.publish_prepared(prepared);
+    reflush(asm, vinst, flushed);
     push_policy_to_nodes(asm, reached);
 }
 
@@ -828,7 +831,7 @@ fn push_policy_to_nodes(asm: &Assembly, nodes: Vec<IpAddr>) {
         debug!(target: JOURNAL, "node {node} is to ask {} actor(s) to re-authenticate", actors.len());
         asm.auth_requests
             .add(AuthRequest::Reauthenticate, node, &actors);
-        if let Some(vss) = asm.vss_mgr.get_handle(&node) {
+        if let Some(vss) = asm.node_topologies.worker(&node) {
             vss.nudge();
         }
     }
@@ -2271,7 +2274,7 @@ pub(crate) mod tests {
     async fn test_an_install_does_not_wait_on_a_hung_vss() {
         let (asm, node_a) = build_sweep_asm(false).await;
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(node_a, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node_a, cmd_tx);
 
         let mut applied = Vec::new();
         for _ in 0..2 {
@@ -2332,9 +2335,9 @@ pub(crate) mod tests {
             )
             .unwrap();
         let (relay_tx, mut relay_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(relay, relay_tx);
+        asm.node_topologies.serve_for_test(&asm, relay, relay_tx);
         let (zode_tx, mut zode_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(zode, zode_tx);
+        asm.node_topologies.serve_for_test(&asm, zode, zode_tx);
 
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -2429,7 +2432,7 @@ pub(crate) mod tests {
             );
         }
         let (zode_tx, zode_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
-        asm.vss_mgr.insert_test_handle(nodes[1], zode_tx);
+        asm.node_topologies.serve_for_test(&asm, nodes[1], zode_tx);
         (asm, nodes, zode_rx)
     }
 

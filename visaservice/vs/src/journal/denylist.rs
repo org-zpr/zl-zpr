@@ -448,7 +448,7 @@ fn apply(
     for (node, adapters) in by_node {
         asm.auth_requests
             .add(crate::node_auth::AuthRequest::Revoke, node, &adapters);
-        if let Some(handle) = asm.vss_mgr.get_handle(&node) {
+        if let Some(handle) = asm.node_topologies.worker(&node) {
             handle.nudge();
         }
     }

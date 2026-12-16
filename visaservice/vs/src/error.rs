@@ -162,9 +162,6 @@ pub enum VssSyncError {
     #[error("internal error: {0}")]
     Internal(String),
 
-    #[error("queue full: {0}")]
-    QueueFull(String),
-
     #[error("vss connection closed")]
     ConnClosed,
 

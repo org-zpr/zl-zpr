@@ -1,15 +1,31 @@
-//! The registerVss operation: a node naming the socket its VSS listens on
-//! (`docs/VS_CONTROL_JOURNAL.md`; zl-zipline#357).
+//! The two operations that register a node's VSS (`docs/VS_CONTROL_JOURNAL.md`;
+//! zl-zipline#357, zl-zipline#359): the node's `registerVss`, naming the
+//! socket its VSS listens on, and the resumption a `ping` asks for when the
+//! node has no live VSS worker.
 //!
-//! The plan checks that the node is still in the session it registers under,
-//! and one commit records its VSS address (`node:<z>:vss`). Once it has
-//! landed, the node's VSS worker is started, or restarted for a node that
-//! registers again. The node's VSS visa is not minted here: it is a policy
-//! visa, issued on the visa path after the operation applies and checked
-//! against the session it is asked for (`core_visas::issue_vss_visa`).
+//! **registerVss.** The plan checks that the node is still in the session it
+//! registers under, and one commit records its VSS address (`node:<z>:vss`).
+//! The node's VSS visa is not minted here: it is a policy visa, issued on the
+//! visa path after the operation applies and checked against the session it
+//! is asked for (`core_visas::issue_vss_visa`).
+//!
+//! **resumeVss.** A node whose worker exited, or that is not registered (a
+//! restarted visa service, a node an install cut off), still pings. Its ping
+//! queues this operation without waiting for it. The VSS address is read on
+//! the applier, before the plan, so it is the one the last `registerVss`
+//! committed. The plan supersedes it if the node's session is not the one the
+//! ping checked, or the node has a registration whose worker is live, which a
+//! duplicate finds once the first has applied. Its commit holds the outcome
+//! and the summary and no store key.
+//!
+//! Either one's apply registers the node at the operation's own log position
+//! and starts the worker that serves that registration, in one locked step
+//! ([crate::node_topology::NodeTopologies::register]). The applier is the only
+//! writer of registrations, so each is a distinct log position.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
@@ -24,6 +40,21 @@ use crate::logging::targets::JOURNAL;
 /// The refusal of a registration from a session that is no longer the
 /// node's current one: it re-authenticates (`authRequired`).
 pub const STALE_SESSION: &str = "the node's session has ended";
+
+/// Why a resumption changes nothing, for the operation's outcome.
+pub const ALREADY_SERVED: &str = "the node has a registration whose VSS worker is live";
+pub const NO_VSS: &str = "the node has no registered VSS";
+
+/// A `ping` from `addr`, in its VS-API session `session`, that found the node
+/// with no live VSS worker: register its VSS again, at the address its last
+/// `registerVss` recorded, and start the worker that serves it.
+#[derive(Debug, Clone)]
+pub struct ResumeVss {
+    /// The node's ZPR address: the source of its VS-API connection.
+    pub addr: IpAddr,
+    /// The VS-API session the ping came in.
+    pub session: Option<String>,
+}
 
 /// A node's request to register its VSS at `vss`, under its session
 /// `session`.
@@ -58,6 +89,35 @@ pub async fn register_vss(
         Requester::Node(request.addr),
     );
     asm.journal.submit(asm, op).await
+}
+
+/// Queue `request` for the node's `ping`, under a new identity, and return
+/// without waiting: a ping has nothing to reply with. Not deduplicated: a
+/// duplicate is superseded in its plan once the first has applied.
+pub fn resume_vss(asm: &Arc<Assembly>, request: ResumeVss) {
+    let asm = asm.clone();
+    tokio::spawn(async move {
+        let addr = request.addr;
+        if let Err(e) = submit_resume_vss(&asm, request).await {
+            warn!(target: JOURNAL, "the resumption of the VSS of node {addr} failed: {e}");
+        }
+    });
+}
+
+/// Queue `request` under a new identity and wait for its outcome
+/// ([resume_vss] does not wait). The caller must hold none of the locks the
+/// applier takes.
+///
+/// ## Errors
+/// See [super::Journal::submit].
+pub(crate) async fn submit_resume_vss(
+    asm: &Arc<Assembly>,
+    request: ResumeVss,
+) -> Result<Committed, ServiceError> {
+    let by = Requester::Node(request.addr);
+    asm.journal
+        .submit(asm, Operation::new(OpKind::ResumeVss(request), by))
+        .await
 }
 
 /// Carry out the registration `op` asks for (`request`) on the applier:
@@ -118,42 +178,123 @@ pub(super) async fn run(
 /// in the session the request names. A joined node has its node record: a
 /// join writes it in the same commit as the node actor.
 fn plan(asm: &Assembly, request: &RegisterVss) -> Result<Vec<crate::db::DbOp>, Outcome> {
-    let current = asm
-        .actor_mgr
-        .actor_reader()
-        .get_actor_by_zpr_addr(&request.addr)
-        .ok()
-        .filter(|actor| actor.is_node());
-    if current
-        .as_ref()
-        .is_none_or(|actor| actor_session(actor) != request.session.as_deref())
-    {
-        return Err(Outcome::Superseded(STALE_SESSION.into()));
-    }
+    check_session(asm, &request.addr, request.session.as_deref())?;
     NodeRepo::vss_op(&request.addr, &request.vss)
         .map(|op| vec![op])
         .map_err(|e| Outcome::Rejected(format!("{e}")))
 }
 
-/// Register the node's VSS at `position`, the registration's log position
-/// ([crate::node_topology::NodeTopologies::register]), and start its VSS
-/// worker for that registration, for a registration whose commit has landed.
-/// A worker the node already has is replaced ([crate::vss_mgr::VssMgr::replace_worker]):
-/// a reconnecting node registers its VSS again while the previous session's
-/// worker is still around (zipline#123, K2), and the node just restarted its
-/// listener, so that worker's connection is dead. The worker starts after a
-/// short delay, so the node's VSS visa can reach the node first.
-fn apply(asm: &Arc<Assembly>, request: &RegisterVss, position: u64) {
-    asm.node_topologies.register(asm, request.addr, position);
-    if let Err(e) = asm.vss_mgr.replace_worker(
-        asm.clone(),
-        &request.addr,
-        &request.vss,
-        position,
-        config::VSS_START_DELAY,
-    ) {
-        warn!(target: JOURNAL, "failed to start VSS worker for node {}: {e}", request.addr);
+/// [STALE_SESSION] unless the actor at `addr` is a node in VS-API session
+/// `session`. Read from memory, which the applier writes: a session that a
+/// join or disconnect applied before this operation ended is seen as ended.
+fn check_session(asm: &Assembly, addr: &IpAddr, session: Option<&str>) -> Result<(), Outcome> {
+    let current = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .ok()
+        .filter(|actor| actor.is_node());
+    if current
+        .as_ref()
+        .is_none_or(|actor| actor_session(actor) != session)
+    {
+        return Err(Outcome::Superseded(STALE_SESSION.into()));
     }
+    Ok(())
+}
+
+/// Register the node's VSS at `position`, the registration's log position,
+/// and start its VSS worker for that registration, for a registration whose
+/// commit has landed ([crate::node_topology::NodeTopologies::register]). The
+/// worker the node already has is replaced: a reconnecting node registers
+/// its VSS again while the previous session's worker is still around
+/// (zipline#123, K2), and the node just restarted its listener, so that
+/// worker's connection is dead. The worker starts after a short delay, so
+/// the node's VSS visa can reach the node first.
+fn apply(asm: &Arc<Assembly>, request: &RegisterVss, position: u64) {
+    asm.node_topologies.register(
+        asm,
+        request.addr,
+        position,
+        request.vss,
+        config::VSS_START_DELAY,
+    );
+}
+
+/// Carry out the resumption `op` asks for (`request`) on the applier: read
+/// the node's registered VSS address, plan, commit, apply. Under the topology
+/// operation lock, as a `registerVss` is. It revokes no visa and ends no
+/// session, so it sets no mark.
+///
+/// ## Errors
+/// A store error the commit cannot wait out ([super::Journal::commit]).
+pub(super) async fn run_resume(
+    asm: &Arc<Assembly>,
+    op: &Operation,
+    request: &ResumeVss,
+) -> Result<Committed, StoreError> {
+    let _topo = asm.topo_mgr.ops().await;
+    // Read on the applier: every registerVss that committed before this
+    // operation was queued, or after, is ordered before it or after it whole.
+    let vss = super::reauthorize::registered_vss(asm, request.addr).await;
+    let (outcome, vss) = match plan_resume(asm, request, vss) {
+        Ok(vss) => (Outcome::Applied, Some(vss)),
+        Err(outcome) => (outcome, None),
+    };
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &request.addr,
+        crate::visareq_worker::race_gate::Point::AfterPlan,
+    )
+    .await;
+    let about = About {
+        kind: "resumeVss",
+        actors: vec![request.addr],
+        epoch: Some(crate::link_state::session_epoch(request.session.as_deref())),
+        cause: None,
+        invalidated: None,
+    };
+    let committed = asm.journal.commit(op, outcome, about, Vec::new()).await?;
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &request.addr,
+        crate::visareq_worker::race_gate::Point::AfterCommit,
+    )
+    .await;
+    match vss {
+        Some(vss) if committed.outcome == Outcome::Applied => {
+            // The ping found no live worker: start this one at once.
+            asm.node_topologies.register(
+                asm,
+                request.addr,
+                committed.position,
+                vss,
+                Duration::ZERO,
+            );
+            info!(target: JOURNAL, "node {} resumed its VSS at {vss} (journal position {})", request.addr, committed.position);
+        }
+        _ => {
+            debug!(target: JOURNAL, "resumeVss of {} at position {}: {:?}", request.addr, committed.position, committed.outcome);
+        }
+    }
+    Ok(committed)
+}
+
+/// Decide a resumption from memory and the VSS address `vss` read on the
+/// applier: the address to register the node's VSS at, or why it is
+/// superseded: the session the ping came in has ended ([STALE_SESSION]), the
+/// node has a registration whose worker is live ([ALREADY_SERVED]), or it
+/// has no VSS address ([NO_VSS]).
+fn plan_resume(
+    asm: &Assembly,
+    request: &ResumeVss,
+    vss: Option<SocketAddr>,
+) -> Result<SocketAddr, Outcome> {
+    check_session(asm, &request.addr, request.session.as_deref())?;
+    if asm.node_topologies.has_live_worker(&request.addr) {
+        return Err(Outcome::Superseded(ALREADY_SERVED.into()));
+    }
+    vss.ok_or_else(|| Outcome::Superseded(NO_VSS.into()))
 }
 
 #[cfg(test)]
@@ -228,7 +369,10 @@ mod tests {
                 stored_vss(&h.asm, zode).await.map(|vss| vss.port()),
                 Some(9002)
             );
-            assert!(h.asm.vss_mgr.get_handle(&zode).is_some(), "the worker runs");
+            assert!(
+                h.asm.node_topologies.has_live_worker(&zode),
+                "the worker runs"
+            );
         })
         .await;
     }
@@ -412,6 +556,182 @@ mod tests {
             let other = granted(nodes[1].register_vss_as(new_op_id()).await.unwrap());
             assert_ne!(other, first, "another opId registers again");
             assert_eq!(h.asm.journal.position(), position + 1);
+        })
+        .await;
+    }
+
+    /// The Zode's resumption, for a ping in its current session.
+    fn resumption(asm: &Assembly, zode: IpAddr) -> ResumeVss {
+        ResumeVss {
+            addr: zode,
+            session: request(asm, zode, 0).session,
+        }
+    }
+
+    /// The summaries of the kept resumptions of `zode`'s VSS in `asm`'s
+    /// journal, oldest first.
+    fn resumptions(asm: &Assembly, zode: IpAddr) -> Vec<admin_api_types::JournalEntry> {
+        let mut entries: Vec<_> = asm
+            .journal
+            .page(super::super::PAGE_MAX, None)
+            .operations
+            .into_iter()
+            .filter(|entry| entry.kind == "resumeVss" && entry.actors == [zode.to_string()])
+            .collect();
+        entries.reverse();
+        entries
+    }
+
+    /// A resumption of a node with no registration (as after a cut-off)
+    /// registers it at the operation's own log position, at the VSS address
+    /// it last registered, with a live worker, in one commit.
+    #[tokio::test]
+    async fn test_a_resumption_registers_at_its_own_position() {
+        local(async {
+            let (h, zode) = joined(20).await;
+            h.asm.node_topologies.forget(&zode);
+            let position = h.asm.journal.position();
+
+            let committed = submit_resume_vss(&h.asm, resumption(&h.asm, zode))
+                .await
+                .unwrap();
+            assert_eq!(committed.outcome, Outcome::Applied);
+            assert_eq!(
+                h.asm.node_topologies.registration(&zode),
+                Some(committed.position)
+            );
+            assert!(h.asm.node_topologies.has_live_worker(&zode));
+            assert_eq!(
+                h.asm.node_topologies.vss(&zode),
+                stored_vss(&h.asm, zode).await
+            );
+            let summary = resumptions(&h.asm, zode).pop().expect("its summary");
+            assert_eq!(summary.position, committed.position);
+            assert_eq!(committed.position, position + 1, "one commit");
+        })
+        .await;
+    }
+
+    /// A resumption is superseded, changing nothing, if the node has a
+    /// registration whose worker is live (a duplicate), if the session the
+    /// ping came in has ended, or if the node has no VSS address.
+    #[tokio::test]
+    async fn test_a_resumption_that_answers_moved_on_state_is_superseded() {
+        local(async {
+            let (h, zode) = joined(21).await;
+            let registered = h.asm.node_topologies.registration(&zode);
+            let served = submit_resume_vss(&h.asm, resumption(&h.asm, zode))
+                .await
+                .unwrap();
+            assert_eq!(served.outcome, Outcome::Superseded(ALREADY_SERVED.into()));
+            assert_eq!(h.asm.node_topologies.registration(&zode), registered);
+
+            h.asm.node_topologies.forget(&zode);
+            let mut stale = resumption(&h.asm, zode);
+            stale.session = Some("0".into());
+            let ended = submit_resume_vss(&h.asm, stale).await.unwrap();
+            assert_eq!(ended.outcome, Outcome::Superseded(STALE_SESSION.into()));
+            assert_eq!(h.asm.node_topologies.registration(&zode), None);
+
+            NodeRepo::new(h.asm.state_db.clone())
+                .clear_node_vss(&zode)
+                .await
+                .unwrap();
+            let none = submit_resume_vss(&h.asm, resumption(&h.asm, zode))
+                .await
+                .unwrap();
+            assert_eq!(none.outcome, Outcome::Superseded(NO_VSS.into()));
+            assert_eq!(h.asm.node_topologies.registration(&zode), None);
+        })
+        .await;
+    }
+
+    /// A crash after a resumption's plan leaves no record of it; one after
+    /// its commit leaves its summary. Its effect is memory only, which a
+    /// restart rebuilds empty.
+    #[tokio::test]
+    async fn test_a_crash_leaves_a_resumption_whole_or_absent() {
+        local(async {
+            for (n, point, whole) in [
+                (22, race_gate::Point::AfterPlan, false),
+                (23, race_gate::Point::AfterCommit, true),
+            ] {
+                let (h, zode) = joined(n).await;
+                h.asm.node_topologies.forget(&zode);
+                let (parked, resume) = race_gate::arm(zode, point);
+                let parked_op = tokio::task::spawn_local({
+                    let asm = h.asm.clone();
+                    let request = resumption(&asm, zode);
+                    async move { submit_resume_vss(&asm, request).await }
+                });
+                tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                    .await
+                    .expect("the resumption must reach the gate");
+                race_gate::disarm(&zode);
+                let (restarted, _rx) = new_assembly_on_db(h.db.clone()).await;
+                assert_eq!(
+                    resumptions(&restarted, zode).len(),
+                    usize::from(whole),
+                    "{point:?}"
+                );
+                assert_eq!(restarted.node_topologies.registration(&zode), None);
+                resume.notify_one();
+                let _ = parked_op.await;
+            }
+        })
+        .await;
+    }
+
+    /// A resumption whose commit reply is lost lands once.
+    #[tokio::test]
+    async fn test_a_resumption_with_a_lost_reply_lands_once() {
+        local(async {
+            let (h, zode) = joined(24).await;
+            h.asm.node_topologies.forget(&zode);
+            let position = h.asm.journal.position();
+            h.db.set_key_fault("journal:", FaultMode::ApplyThenErrorOnce);
+            let committed = submit_resume_vss(&h.asm, resumption(&h.asm, zode))
+                .await
+                .unwrap();
+            assert_eq!(committed.outcome, Outcome::Applied);
+            assert_eq!(h.asm.journal.position(), position + 1, "one commit");
+            assert_eq!(
+                h.asm.node_topologies.registration(&zode),
+                Some(committed.position)
+            );
+        })
+        .await;
+    }
+
+    /// A ping does not wait for its resumption, and a caller that goes away
+    /// once it is queued does not stop it: it lands once.
+    #[tokio::test]
+    async fn test_a_cancelled_resumption_lands_once() {
+        local(async {
+            let (h, zode) = joined(25).await;
+            h.asm.node_topologies.forget(&zode);
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::AfterPlan);
+            let caller = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                let request = resumption(&asm, zode);
+                async move { submit_resume_vss(&asm, request).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the resumption must reach its plan");
+            race_gate::disarm(&zode);
+            caller.abort();
+            resume.notify_one();
+            let landed = crate::test_harness::eventually("the resumption lands", || async {
+                resumptions(&h.asm, zode).pop()
+            })
+            .await;
+            assert_eq!(landed.outcome, "applied");
+            assert_eq!(
+                h.asm.node_topologies.registration(&zode),
+                Some(landed.position)
+            );
+            assert_eq!(resumptions(&h.asm, zode).len(), 1);
         })
         .await;
     }
