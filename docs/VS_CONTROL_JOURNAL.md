@@ -384,11 +384,13 @@ operation, which records what the node now holds.
 **The deliverer also pushes visa installs**, which the visa path hands it,
 in the order and with the hop gating it uses today (the other hops first,
 the ingress last). So one task per node pushes both installs and
-revocations, and a revocation can never overtake the install it revokes; a
-revocation of a visa whose install has not been pushed yet cancels the
-install. Install acknowledgements are visa state: the deliverer records them
-on the visa path, not through the journal, so visa traffic never loads the
-applier.
+revocations, and a revocation can never overtake an install the deliverer
+pushes; a revocation of a visa whose install has not been pushed yet
+cancels the install. Grants that leave outside the deliverer (in a VS-API
+reply or a by-id fetch) are covered by the grant horizon's resend instead
+(Design decisions, "Delivery corrections"). Install acknowledgements are
+visa state: the deliverer records them on the visa path, not through the
+journal, so visa traffic never loads the applier.
 
 - **Only the latest state counts.** A burst of changes to one node becomes
   one push of its latest desired state. A repeated push is harmless, because
@@ -398,8 +400,10 @@ applier.
   that contains it. The deliverer waits for that acknowledgement rather than
   racing it.
 - **The deliverer owns no state.** It reads desired and acknowledged state
-  and pushes. A deliverer replaced by a new one cannot undo the new one's
-  work, so worker generations are not needed.
+  and pushes; the only thing it keeps is what its node acked by content
+  under it (configuration and services), which a new deliverer sends once
+  again. A deliverer replaced by a new one sends nothing more, so it cannot
+  undo the new one's work, and worker generations are not needed.
 - **Desired state that cannot be derived is stored; the rest is rebuilt.**
   Revoke records are stored, as they are today. A node's desired topology,
   services and configuration are rebuilt from state at startup, and nodes
@@ -981,7 +985,8 @@ to the control path keeps them passing:
   adapter's docking node is asked to drop its authentication on a task of
   its own after apply; one that misses it keeps a session for an adapter
   the visa service no longer knows, which gets no visa and no renewal
-  (J4's deliverer takes this over). Before, an adapter was removed only on
+  (J4b's deliverer took this over: the request is desired state, sent until
+  the node acks it). Before, an adapter was removed only on
   the node's acknowledgement; now the visa service removes it at once. A
   store loaded from before this change could hold an actor its CN's entry
   should have removed; its admissions are refused, and the next add of that
@@ -1230,6 +1235,58 @@ to the control path keeps them passing:
   visa routed through it. A reconnect declares only actors.
   The install keeps the `All` scope. The journal summary of an operation
   scoped to links names them by address pair (`a <-> b`).
+- **Delivery corrections (J4).** The grant horizon's
+  resend stays: grants also leave in VS-API replies and by-id fetches,
+  which no deliverer can order against a revocation, so "a revocation never
+  overtakes an install" holds only for the installs the deliverer pushes.
+  Revocation acknowledgements stay visa state, like install
+  acknowledgements, and are not journal operations.
+- **A push is built when it is sent (J4b).** A VSS worker command carries
+  no state: `Push` asks the worker to push what the node should hold now.
+  The worker builds the configuration, the services list and the topology
+  from current state when it sends, and sends each again at every
+  heartbeat until the node acks it: the topology by version, the
+  configuration and the services by content, kept by the worker (a new
+  worker sends both once). So an install's pushes are nudges, two installs
+  close together can never reach a node out of order, and an unchanged
+  services list is not sent again. The authentication sweep's two commands
+  (`RevokeAuthsByZprAddr`, `RequestAuthsByZprAddr`) still carry their
+  addresses and are sent once per sweep, until the housekeeper (J5).
+- **Authentication requests to nodes are desired state, in memory (J4b).**
+  The denylist add's request that a staying node drop a removed adapter's
+  authentication, and the install's request that each node it keeps
+  re-authenticate itself and its adapters, are recorded per node and sent
+  by the node's worker until the node acks them. The node answers for each
+  address it knows and skips the others (contract K1), so an answered
+  request is acked whole; an entry asked for again while a request was in
+  flight carries a new stamp and stays. A node's entries go when its
+  session ends or it starts afresh. A restart loses them: a lost revocation
+  leaves the node a session the service does not know, which gets no visa
+  and no renewal; a lost re-authentication request is asked again by the
+  authentication sweep while the actor owes it. A revocation is not
+  withdrawn if the adapter is admitted again at the same node before it is
+  delivered; it then ends the new session, which fails closed. No adapter
+  docks on a Zode (org-zpr/zl-zipline#234).
+- **A VSS worker serves one registration (J4b).** A worker carries the VSS
+  registration it was started for, and sends nothing once that is no
+  longer the node's current one: before every command, heartbeat and part
+  of a push it checks, and exits if not. A registration replaces the node's
+  worker in the map in one step; a stop removes the entry at once and tells
+  the worker to stop without waiting. Every caller that stops a worker
+  forgets the node's registration first, so a stop that cannot be queued
+  still ends the worker at its next check. A failed connect is tried again
+  with backoff (1 s doubling to 30 s) while the registration is current.
+  No worker generation is needed: what a worker's acks change is fenced by
+  the registration (the topology-ack's plan).
+- **A ping registers a node only under the session it checked (J4b).** A
+  `ping` that finds a node with a stored VSS but no registration (after a
+  restart) registers it for the worker it starts. The liveness check runs
+  under the topology state's lock, together with the registration, and
+  every session end (a disconnect, a fresh join, a bootstrap request's end
+  of the previous join) applies its actor change before it forgets the
+  registration, so a late ping never undoes a session end. A ping that
+  finds the node registered but its worker gone starts one under the
+  current registration.
 
 ## Implementation status
 
@@ -1294,6 +1351,10 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   attempts, and `registerVss` and `reauthorize` an `opId` (Design decisions,
   above). The VS-API pair is still issued in the join's handler after the
   join applies: a caller that goes away never got the join's reply, so the
-  node joins again and that join issues it. Pushes other than topology are
-  still built from the snapshot a command carries (J4b).
+  node joins again and that join issues it.
+- The deliverer is the VSS worker (J4b, org-zpr/zl-zipline#359): every push
+  to a node is built when it is sent and sent until acked, authentication
+  requests to nodes are desired state, and a worker serves one registration
+  (Design decisions, above). The authentication sweep still sends its own
+  revocations and re-authentication requests once per sweep, until J5.
 - Everything else in this document is still to come.

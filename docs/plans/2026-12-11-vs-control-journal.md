@@ -206,6 +206,37 @@ For the J4 and J5 plans to take in before they start:
   with the disconnect's line (`disconnect actor at <addr> for reason
   Admin`), and the applied install logs its plan, commit and apply times.
 
+#### What J4 found (checkpoint note for J5 and J6)
+
+- **The deliverer is the VSS worker, and it owns no queue.** Every push to
+  a node is built from current state when it is sent, and sent until
+  acked: the topology by version, the configuration and services by
+  content, the authentication requests by a stamp per entry
+  (`node_auth`). An operation records what a node should hold and nudges
+  the worker (`VssCmd::Push`). J5's housekeeper should do the same for the
+  authentication sweep's revocations and re-authentication requests,
+  which are still sent once per sweep with their addresses
+  (`RevokeAuthsByZprAddr`, `RequestAuthsByZprAddr`), and then those two
+  commands go.
+- **The sweep and the install both ask for re-authentication.** The
+  install's request is pending until the node acks it; the sweep asks
+  again every pass while an actor owes it. J5 should keep one of the two.
+- **A worker serves one registration.** It checks, before every send, that
+  its registration is the node's current one, and exits otherwise. Every
+  stop forgets the registration first. A ping registers a node only while
+  the session it checked is live, which relies on every session end
+  applying its actor change before it forgets the registration: a new
+  session-ending path must keep that order.
+- **Left for J6's docs pass.** `docs/VISA_SERVICE.md`, `docs/ROUTING.md`
+  and `docs/ZODE_LINKS.md` describe `main`: their code maps still name the
+  policy pass's `push_policy_to_nodes` in `event_mgr.rs` and
+  `ConnectionControl::stop_vss_worker`, which are gone on the branch. A
+  refused link-state report releases the Zode's loss barrier (J4a, an
+  accepted limit); its record goes into the spec's Design decisions. A
+  re-proposal bumps both ends at once (J4a, accepted).
+- **Measured.** Nothing new: no push or worker change runs on the
+  applier.
+
 ### Interim rule while paths move
 
 Between J1 and J6, some control paths run on the applier and others still
@@ -240,8 +271,13 @@ What each step left, so far:
   no longer holds the topology operation lock: it decodes and validates the
   snapshot, then queues it, and the applier orders reports by their `seq`.
   `NodeTopologies` keeps its own mutex; the applier is its only writer
-  except a VSS worker started by a `ping` after a restart, which registers
-  its node at the current position.
+  except a `ping` after a restart, which registers its node at the current
+  position for the worker it starts.
+- **J4b:** no lock is added. A ping registers a node only after checking,
+  under `NodeTopologies`' mutex, that the session it checked is still live;
+  every session end applies its actor change before it forgets the
+  registration. The pending authentication requests (`node_auth`) keep
+  their own mutex, written by the applier and acked by the VSS workers.
 
 ## Merge gates
 
@@ -286,14 +322,14 @@ that must make it pass in its row; J0 found none.
 | 5. Outbound VSS connections bind `vs_addr` | Kept | none | A socket bind, below the interfaces the harness drives; `vss_worker` test `vss_connect_originates_from_vs_addr` covers it. |
 | 6. Bootstrap visas, on demand | Kept | `e06_only_the_relay_gets_bootstrap_visas`, `e06_a_rejoin_ends_the_previous_session` | J2a: the request is one control operation (`journal::tests` in `journal/bootstrap.rs`: whole or absent across a crash at each step, a lost reply and a cancelled caller; one landing for a retried identity; the mark over the joiner; no core visa for the session it ends; a pair withdrawn before the reply is not handed over). The `e06` tests run unchanged. |
 | 7. The relay hosts the visa service | Kept | `e07_the_first_node_is_the_relay` | J2a: `registerVss` is a control operation (`journal/register_vss.rs` tests); `e07` runs unchanged. |
-| 8. A policy pass never waits on a node's VSS | Kept | `e08_a_hung_node_delays_only_its_own_pushes`, `e08_no_push_to_a_node_the_pass_cut_off` | J4's deliverer takes the pushes over; the promise stays. J3b: the pass is gone; the install's apply pushes without waiting on a node (`journal/install.rs` tests `test_an_install_does_not_wait_on_a_hung_vss`, `test_an_install_sends_nothing_to_a_node_it_cut_off`). J4a: an install no longer sends topology itself (the node's VSS worker sends its new topology version), so `e08_a_hung_node_delays_only_its_own_pushes` waits for any of the install's pushes to the hung node, not for its topology; the promise is unchanged. |
+| 8. A policy pass never waits on a node's VSS | Kept | `e08_a_hung_node_delays_only_its_own_pushes`, `e08_no_push_to_a_node_the_pass_cut_off` | J4's deliverer takes the pushes over; the promise stays. J3b: the pass is gone; the install's apply pushes without waiting on a node (`journal/install.rs` tests `test_an_install_does_not_wait_on_a_hung_vss`, `test_an_install_sends_nothing_to_a_node_it_cut_off`). J4a: an install no longer sends topology itself (the node's VSS worker sends its new topology version), so `e08_a_hung_node_delays_only_its_own_pushes` waits for any of the install's pushes to the hung node, not for its topology; the promise is unchanged. J4b: the deliverer took the pushes over: an install records a re-authentication request per node and nudges its worker, which builds services and topology when it sends and sends until acked (`vss_worker/delivery_tests.rs`); a cut-off node's registration is forgotten and its worker stopped, so it is sent nothing. Both `e08` tests run unchanged. |
 | 9. A by-ID fetch returns the node's pending copy | Kept | `e09_a_by_id_fetch_returns_the_pending_copy` | |
 | 10. A departed Zode is removed after a grace (#284) | Kept | `e10_a_departed_zode_is_removed_after_the_grace`, `e10_a_link_back_up_within_the_grace_keeps_the_zode`, `e10_a_graceful_stop_deregisters_at_once` | |
 | 11. A lost attribute re-checks the live visas (#265) | Kept; change notices changed (J5) | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | |
 | 12. A policy install recalculates a node's services (#273) | Kept | `e12_an_install_recalculates_a_nodes_services` | J3b: the install's commit writes each node's services under the candidate (`journal/install.rs` tests); `e12` runs unchanged. |
 | 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). J2a: a join's obligation is written in the join's own commit, so it exists if and only if the join landed (`vsapi_worker` tests `test_a_join_its_plan_refuses_records_no_obligation`, `test_a_join_the_fence_stops_records_no_obligation`). J2b: a login, renewal or logout records no obligation and revokes in its own commit (`journal/reauthorize.rs` tests); `e13_a_logout_revokes_after_it_returns` runs unchanged. J3b: a policy install records no obligation: its commit holds the revocations and the deadline, and the visas of an actor holding attributes from a trusted service it changes are revoked unjudged (`journal/install.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, a superseded install, the mark, unknown attributes and the re-grant). A join that drops attributes revokes in its own commit and records no obligation (`vsapi_worker` tests `test_session_replacement_revokes_user_visas_on_{reconnect,reset}`, `test_a_join_that_drops_the_login_keeps_the_core_visas`); the two J2a obligation tests went with it. Only administrative trusted-service changes still record one, until J5; `e13_a_store_flush_that_drops_an_attribute_revokes` covers them. |
 | 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas`; J1: `event_mgr` tests `test_disconnect_with_a_failing_store_waits_then_commits_whole`, `test_policy_pass_disconnect_revokes_in_its_commit` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. J1 puts the disconnect's revocation in its commit: no obligation is recorded, and a store failure makes the disconnect wait and then commit whole. J2a: a fresh connect's teardown and a bootstrap's revoke in their own commits too. J3a: `/admin/authrevoke` is an operation; the add tears down every actor its CN admitted in its own commit, composed from the disconnect's teardown (`journal/denylist.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, one landing for a retried identity, the mark over what it removes; the race tests on the join, connect and renewal paths in `journal/join.rs`, `connect.rs`, `reauthorize.rs`). J3b: a policy install tears down every node it no longer approves in its own commit, composed from the disconnect's teardown (`journal/install.rs` tests); the policy pass's separate disconnects are gone. Both `e14` tests run unchanged. |
-| 15. A grant is atomic against revocation (#248) | Kept | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4 keeps the resend (approval gate, question 6): grants also leave in VS-API replies and by-id fetches, which no deliverer can order, and revocation acknowledgements stay visa state. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
+| 15. A grant is atomic against revocation (#248) | Kept | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4 keeps the resend (approval gate, question 6): grants also leave in VS-API replies and by-id fetches, which no deliverer can order, and revocation acknowledgements stay visa state. J4b: unchanged; the pushed installs and the revocations stay on one worker per node, which now sends only under the node's current registration. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
 | 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. The refresh moves off the visa path to the housekeeper; J5 writes its test. |
 | 17. Admin listener deadlines and connection cap (#267) | Kept | none | The listener's TLS and HTTP deadlines and its cap are below the admin router the harness drives; tests in `listeners.rs` and `admin_service.rs` cover them. The journal does not touch the listener. |
 | 18. OIDC claims live on the actor (#322) | Kept | `e18_claims_live_on_the_actor`, `e18_a_renewal_needs_a_newer_token`, `e18_a_provider_flush_strips_the_claims`, `e18_a_targeted_change_notice_on_oidc_is_refused` | That a restart strips claims needs a restart; `actor_attributes` test `test_claims_stamp_from_another_seed_is_stale` covers it. |
