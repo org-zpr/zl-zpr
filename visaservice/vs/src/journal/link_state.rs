@@ -470,6 +470,52 @@ mod tests {
         .await;
     }
 
+    /// Holding a link back changes the owner's entry for it, and the Zode
+    /// forgets the link's record when it applies that (ZODE_LINKS.md rule
+    /// 13b): once a link is withdrawn and restored, and held back until the
+    /// answering end acks it, a `failed` naming an attempt from before is
+    /// stale, and the answering end's ack gives the owner the link again at
+    /// a newer version, a new attempt.
+    #[tokio::test]
+    async fn test_a_failed_from_before_a_hold_back_changes_nothing() {
+        local(async {
+            let (h, net, nodes) = settled(29).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            let link_of = |node: IpAddr, peer: IpAddr| {
+                let (version, links) = h.asm.node_topologies.desired(&node).unwrap();
+                let link = links.into_iter().find(|link| link.zpr_addr == peer);
+                (version, link.expect("the link is in the topology"))
+            };
+            // Down, so the link's `peer` rests on b's ack alone.
+            crate::journal::topology::tests::ab_down(&nodes).await;
+            let (before, link) = link_of(a, b);
+            assert!(link.peer.is_some(), "b acked the link");
+
+            // b acks nothing more; the link is withdrawn, then restored.
+            nodes[2].vss.set_reply(crate::test_harness::Reply::Hang);
+            let withdrawn = net.clone().without_link("a", "b");
+            assert!(h.install(&withdrawn).await.is_success());
+            assert!(h.install(&net).await.is_success());
+            let (held_at, held) = link_of(a, b);
+            assert!(
+                held.peer.is_none(),
+                "held back until b acks the restored link"
+            );
+
+            let stale = a_sees_b(LinkState::Failed, before);
+            report(&h.asm, a, next_report_seq(), stale).await;
+            assert!(!h.asm.topo_mgr.is_failed_pair(&a, &b));
+
+            nodes[2].vss.set_reply(crate::test_harness::Reply::Ack);
+            crate::test_harness::eventually("b's ack gives a the link's peer", || async {
+                let (version, link) = link_of(a, b);
+                (version > held_at && link.peer.is_some()).then_some(())
+            })
+            .await;
+        })
+        .await;
+    }
+
     /// A report numbered at or below the last applied one from the session is
     /// superseded, so it does not undo the newer snapshot, and the node is
     /// answered `ok`, so it stops resending it.

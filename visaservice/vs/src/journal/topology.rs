@@ -252,7 +252,7 @@ pub(crate) mod tests {
 
     /// A relay and two Zodes `a` and `b` with a direct link, all joined, under
     /// `fd5a:5052:b7:<n>::/64`, which no other test uses (`n` names the test:
-    /// 1-10 and 21-30 here, 11-20 in [crate::journal::link_state]); `a` has the lower
+    /// 1-10 and 21-30 here, 11-20, 26 and 29 in [crate::journal::link_state]); `a` has the lower
     /// address, so it owns the a-b link. Waits until every node holds its
     /// topology. Returns the harness and the joined nodes.
     pub(crate) async fn settled(n: u8) -> (Harness, Net, Vec<crate::test_harness::NodeConn>) {

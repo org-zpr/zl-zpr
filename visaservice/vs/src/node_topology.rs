@@ -423,10 +423,11 @@ pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
         && !crate::visa_bootstrap::is_relay(asm, peer)
 }
 
-/// Record every link in `links` that `node` owns and may dial (it has a
-/// `peer`) as proposed to it at `version`: a Zode restarts each such link
+/// Record every link in `links` that `node` owns as proposed to it at
+/// `version`, with or without its `peer`: a Zode restarts each owned link
 /// that is `failed` or `down` on every new topology version (ZODE_LINKS.md
-/// rule 13), so a `failed` from an attempt before `version` is stale.
+/// rule 13), and forgets the record of one held back (rule 13b), so a
+/// `failed` from an attempt before `version` is stale.
 fn propose_owned(
     asm: &Assembly,
     proposed: &mut HashMap<(IpAddr, IpAddr), u64>,
@@ -435,7 +436,7 @@ fn propose_owned(
     version: u64,
 ) {
     for link in links {
-        if link.peer.is_some() && owns(asm, &node, &link.zpr_addr) {
+        if owns(asm, &node, &link.zpr_addr) {
             proposed.insert((node, link.zpr_addr), version);
         }
     }
