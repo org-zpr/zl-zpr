@@ -402,8 +402,11 @@ journal, so visa traffic never loads the applier.
 - **The deliverer owns no state.** It reads desired and acknowledged state
   and pushes; the only thing it keeps is what its node acked by content
   under it (configuration and services), which a new deliverer sends once
-  again. A deliverer replaced by a new one sends nothing more, so it cannot
-  undo the new one's work, and worker generations are not needed.
+  again. A deliverer replaced by a new one cannot undo the new one's work,
+  because the node fences it: each deliverer names its registration when it
+  connects, and the node hears only the newest registration connected in
+  its current VS-API session, refusing a call already in flight from an
+  older one. So worker generations are not needed.
 - **Desired state that cannot be derived is stored; the rest is rebuilt.**
   Revoke records are stored, as they are today. A node's desired topology,
   services and configuration are rebuilt from state at startup, and nodes
@@ -568,6 +571,9 @@ What the wire must carry is what the service cannot infer:
 - A link-state report's acknowledgement means the report has committed; the
   Zode resends until it gets one.
 - Requests a caller can retry carry an operation identity.
+- A VSS `connect` names the registration the connecting worker serves, so
+  a node can refuse the calls of a worker a newer registration replaced
+  (Design decisions, "The node fences VSS calls by registration").
 
 The session epoch is inferred from the connection and need not be on the
 wire. The exact fields are left to the builder.
@@ -1290,7 +1296,8 @@ to the control path keeps them passing:
   backoff (1 s doubling to 30 s) while the registration is current. No
   worker generation is needed: what a worker's acks change is fenced by the
   registration (the topology-ack's plan, and the authentication requests'
-  acks).
+  acks), and what it sends by the node ("The node fences VSS calls by
+  registration", below).
 - **A registration is set only at apply (J4b).** The journal's applier is
   the only writer of registrations, and each one is the log position of
   the operation that set it (a `registerVss`, or a `resumeVss`), written
@@ -1310,6 +1317,38 @@ to the control path keeps them passing:
   Chosen over a ping that registers the node itself: such a ping minted its
   number from the last committed position, which a `registerVss` between
   its commit and its apply shares, so two workers could serve one number.
+- **The node fences VSS calls by registration (J4b).** The visa service
+  can make a node's sender unique when it sends, but not when the node
+  receives: a call already written by a worker that has since been
+  replaced is still read by the node, from another TCP connection, in an
+  order nothing fixes. Only `setTopology` carried a version, so a stale
+  `setServices`, configuration, authentication request or visa operation
+  could land after its replacement's, and a stale visa install after a
+  revocation the replacement had acked. So the node judges who it hears.
+  The worker names its registration in `VSSConnectRequest.registration`.
+  In its one serial VSS handler (`ph` `vss_worker.rs`), where every connect
+  and every call is read in order, the node keeps the highest registration
+  connected in the current VS-API session: a connect below it is refused,
+  and a call on a handle whose registration is below it is refused with
+  `outOfSync` and has no effect. Each VS-API session start advances a
+  node-local session counter and resets the highest; every handle records
+  the counter at its connect, and a call on a handle from an earlier
+  session is refused. The reset alone would reopen the fence for every
+  older handle still open to the same listener, which lives as long as the
+  process; the counter keeps them shut, and the reset keeps a wiped store,
+  whose positions start again, from being refused. `ping` is answered by
+  the handle itself and changes nothing on the node, so it is not fenced.
+  The visa service takes a refused call as no ack: nothing leaves pending
+  and nothing is recorded as held, and the worker stops at its next
+  currency check. What this leaves: a worker that connects after the
+  session started but before the next registration's connect is heard
+  until that connect, and that registration's worker then sends the
+  current state over it. One worker per registration (above) becomes
+  efficiency, not safety. Chosen over versioning each payload, which covers
+  two calls of six and puts a version on each, and over aborting the old
+  worker's connection at replacement, which cannot recall bytes already
+  written. This is a wire change; nodes and the visa service change
+  together.
 
 ## Implementation status
 
@@ -1379,7 +1418,11 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   to a node is built when it is sent and sent until acked, authentication
   requests to nodes are desired state, a node's registration and its worker
   are one delivery record, and a ping that finds no live worker queues a
-  `resumeVss` operation (Design decisions, above). The authentication sweep
+  `resumeVss` operation (Design decisions, above). A node hears only the
+  VSS worker of the newest registration connected in its VS-API session:
+  `VSSConnectRequest` carries the registration, and `ph`'s VSS handler
+  refuses the rest (Design decisions, "The node fences VSS calls by
+  registration"). The authentication sweep
   still sends its own revocations and re-authentication requests once per
   sweep, until J5.
 - Everything else in this document is still to come.

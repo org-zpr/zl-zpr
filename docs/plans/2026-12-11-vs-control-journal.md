@@ -231,13 +231,17 @@ For the J4 and J5 plans to take in before they start:
   publishes anything the node must not get. J5's housekeeper and J6 must
   add no other writer of registrations: anything that starts a worker goes
   through an operation's apply.
-- **The class that took three passes.** "Who serves a node, and what may it
-  be sent" came back three times in J4b's reviews: a stale VSS address, a
-  second worker under one registration, and a ping minting a registration
-  number a `registerVss` shared. The cause was one: a writer of
-  registration state outside the applier, minting an epoch from a counter
-  it did not own. A J5 or J6 change that reads or sets an epoch outside the
-  applier should be checked against that first.
+- **The class that took four passes.** "Who serves a node, and what may it
+  be sent" came back four times in J4b's reviews: a stale VSS address, a
+  second worker under one registration, a ping minting a registration
+  number a `registerVss` shared, and a `setServices` still in flight from a
+  replaced worker. The first three had one cause: a writer of registration
+  state outside the applier, minting an epoch from a counter it did not
+  own. The fourth showed that no check on the service's side covers bytes
+  already in flight, so the node now fences VSS calls by registration and
+  VS-API session (the spec's Design decisions). A later finding in this
+  class is liveness at most; a J5 or J6 change that reads or sets an epoch
+  outside the applier should still be checked against the first cause.
 - **Left for J6's docs pass.** `docs/VISA_SERVICE.md`, `docs/ROUTING.md`
   and `docs/ZODE_LINKS.md` describe `main`: their code maps still name the
   policy pass's `push_policy_to_nodes` in `event_mgr.rs` and
@@ -290,7 +294,9 @@ What each step left, so far:
   which takes the topology operation lock as a `registerVss` does. The
   pending authentication requests (`node_auth`) keep their own mutex,
   written by the applier and acked by the VSS workers; it is taken before
-  `NodeTopologies`', never after.
+  `NodeTopologies`', never after. The node's VSS fence takes no visa service lock:
+  `ph` judges it in its one serial VSS handler, behind a mutex that only
+  that handler and the VS-API session start take.
 
 ## Merge gates
 
