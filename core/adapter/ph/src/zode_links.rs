@@ -501,10 +501,10 @@ impl ZodeLinkTable {
             .await;
     }
 
-    /// A new VS-API session has started: topology versions start afresh
-    /// (vs.capnp `setTopology`), so its first topology is applied whatever
-    /// the last session's was.
-    pub fn start_session(&self) {
+    /// The VS-API session has ended: topology versions start afresh
+    /// (vs.capnp `setTopology`), so the next session's first topology is
+    /// applied whatever the last session's was.
+    pub fn end_session(&self) {
         self.applied_version
             .store(0, std::sync::atomic::Ordering::Release);
     }
@@ -4143,7 +4143,7 @@ pub(crate) mod tests {
                     RecordState::Dialing { .. }
                 ));
 
-                asm.zode_links.start_session();
+                asm.zode_links.end_session();
                 assert!(
                     set_topology_at(&asm, links, 1),
                     "a new session applies its first topology"

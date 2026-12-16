@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use zpr::vsapi_types::{ApiResponseError, ErrorCode, Link, Param, ParamValue, VisaOp, pname};
 
 /// The node's one serial VSS handler: every connect and every call, from
-/// every VSS connection, and every VS-API session start, is judged by the
+/// every VSS connection, and every VS-API session end, is judged by the
 /// fence ([VssFence]) and handled in the order it is read from `queue`. The
 /// fence is this handler's alone: nothing else reads or changes it.
 pub async fn launch(asm: Arc<Assembly>, mut queue: mpsc::Receiver<VSSMessage>) {
@@ -22,8 +22,8 @@ pub async fn launch(asm: Arc<Assembly>, mut queue: mpsc::Receiver<VSSMessage>) {
 
 /// Handle one VSS message: a connect is accepted or refused by the fence; a
 /// call is refused, with no effect, unless the fence admits its handle; a
-/// session start advances the fence's session and resets the topology
-/// version.
+/// session end closes the fence's session, resets the topology version,
+/// and is answered.
 fn handle_message(asm: &Arc<Assembly>, fence: &mut VssFence, msg: VSSMessage) {
     match msg {
         VSSMessage::Connect(registration, resp_tx) => {
@@ -40,13 +40,14 @@ fn handle_message(asm: &Arc<Assembly>, fence: &mut VssFence, msg: VSSMessage) {
                 refuse_call(call, e);
             }
         },
-        // Every reset of state a VSS call reads or writes happens here, at
-        // the session boundary in the queue order: a call of the old
-        // session read before it is judged against the old state, and
-        // cannot carry it into the new session.
-        VSSMessage::StartSession => {
-            fence.start_session();
-            asm.zode_links.start_session();
+        // The session boundary in the queue order. Every call of the old
+        // session read before it was handled against the old state; every
+        // one read after it is refused. The VS-API worker waits for the
+        // answer before it changes any node state for the transition.
+        VSSMessage::EndSession(reply) => {
+            fence.end_session();
+            asm.zode_links.end_session();
+            let _ = reply.send(());
         }
     }
 }
@@ -58,7 +59,7 @@ fn handle_message(asm: &Arc<Assembly>, fence: &mut VssFence, msg: VSSMessage) {
 /// recall them, so the node refuses them here, in its one serial handler.
 #[derive(Debug, Default)]
 struct VssFence {
-    /// Advanced at each VS-API session start. A handle connected under an
+    /// Advanced at each VS-API session end. A handle connected under an
     /// earlier value is refused, whatever its registration.
     session: u64,
     /// The highest registration connected in this session.
@@ -66,10 +67,10 @@ struct VssFence {
 }
 
 impl VssFence {
-    /// A new VS-API session has started: every handle connected before it
-    /// is ended, and registrations are judged afresh, since a visa service
-    /// whose store was wiped numbers them from the start again.
-    fn start_session(&mut self) {
+    /// The VS-API session has ended: every handle connected before now is
+    /// refused, and the next session judges registrations afresh, since a
+    /// visa service whose store was wiped numbers them from the start again.
+    fn end_session(&mut self) {
         self.session += 1;
         self.highest = 0;
     }
@@ -526,10 +527,12 @@ mod tests {
         resp_rx.try_recv().expect("a call is answered at once")
     }
 
-    /// Start a VS-API session, as the node's VS-API worker does: through
-    /// the handler.
-    fn start_session(asm: &Arc<Assembly>, fence: &mut VssFence) {
-        handle_message(asm, fence, VSSMessage::StartSession);
+    /// End the VS-API session, as the node's VS-API worker does before a
+    /// new one: through the handler, which answers once it is done.
+    fn end_session(asm: &Arc<Assembly>, fence: &mut VssFence) {
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        handle_message(asm, fence, VSSMessage::EndSession(reply_tx));
+        reply_rx.try_recv().expect("the end is answered at once");
     }
 
     /// The service ids of the services list the node holds.
@@ -558,7 +561,7 @@ mod tests {
     fn test_a_replaced_registrations_set_services_is_refused() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
         let mut fence = VssFence::default();
-        start_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
         let r1 = connect(&asm, &mut fence, 10).unwrap();
         let r2 = connect(&asm, &mut fence, 20).unwrap();
         set_services(&asm, &mut fence, r2, "r2").unwrap();
@@ -576,7 +579,7 @@ mod tests {
         builder.visa_table = Some(visa_table::VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
         let mut fence = VssFence::default();
-        start_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
         let r1 = connect(&asm, &mut fence, 10).unwrap();
         connect(&asm, &mut fence, 20).unwrap();
 
@@ -602,7 +605,7 @@ mod tests {
     fn test_a_connect_below_the_highest_registration_is_refused() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
         let mut fence = VssFence::default();
-        start_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
         connect(&asm, &mut fence, 20).unwrap();
 
         let refused = connect(&asm, &mut fence, 10).expect_err("the connect is refused");
@@ -614,13 +617,13 @@ mod tests {
     /// registration below the last session's highest is accepted, as after
     /// a visa service whose store was wiped.
     #[test]
-    fn test_after_a_session_start_a_lower_registration_connects() {
+    fn test_after_a_session_end_a_lower_registration_connects() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
         let mut fence = VssFence::default();
-        start_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
         connect(&asm, &mut fence, 20).unwrap();
 
-        start_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
         let handle =
             connect(&asm, &mut fence, 5).expect("a lower registration connects in a new session");
         set_services(&asm, &mut fence, handle, "new").unwrap();
@@ -631,31 +634,49 @@ mod tests {
     /// on one is refused, even though its registration is above the new
     /// session's (reset) highest.
     #[test]
-    fn test_after_a_session_start_an_older_handle_is_refused() {
+    fn test_after_a_session_end_an_older_handle_is_refused() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
         let mut fence = VssFence::default();
-        start_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
         let old = connect(&asm, &mut fence, 20).unwrap();
         set_services(&asm, &mut fence, old, "old").unwrap();
 
-        start_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
         assert_refused(set_services(&asm, &mut fence, old, "stale"));
         assert_eq!(held_services(&asm), ["old"]);
     }
 
+    /// A second session end in a row is harmless: after two, a connect
+    /// under a registration below the last session's highest is accepted,
+    /// and a call on its handle is admitted.
+    #[test]
+    fn test_a_double_session_end_is_harmless() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        end_session(&asm, &mut fence);
+        connect(&asm, &mut fence, 20).unwrap();
+
+        end_session(&asm, &mut fence);
+        end_session(&asm, &mut fence);
+        let handle = connect(&asm, &mut fence, 5).expect("the connect is accepted");
+        set_services(&asm, &mut fence, handle, "new").expect("the call is admitted");
+        assert_eq!(held_services(&asm), ["new"]);
+    }
+
     /// The session boundary is in the queue order: a connect queued before
-    /// the session start is judged in the old session, even when the
-    /// handler reads it after the start. So an old worker's connect under a
+    /// the session end is judged in the old session, even when the
+    /// handler reads it after the end. So an old worker's connect under a
     /// high registration, read late, does not lock out the new session's
     /// worker under a low one (a visa service whose store was wiped).
     #[test]
-    fn test_a_connect_queued_before_the_session_start_is_judged_in_the_old_session() {
+    fn test_a_connect_queued_before_the_session_end_is_judged_in_the_old_session() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
         let mut fence = VssFence::default();
         let (tx, mut rx) = mpsc::channel(8);
         let (old_tx, mut old_rx) = tokio::sync::oneshot::channel();
         tx.try_send(VSSMessage::Connect(1000, old_tx)).unwrap();
-        tx.try_send(VSSMessage::StartSession).unwrap();
+        let (end_tx, _end_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(VSSMessage::EndSession(end_tx)).unwrap();
         let (new_tx, mut new_rx) = tokio::sync::oneshot::channel();
         tx.try_send(VSSMessage::Connect(5, new_tx)).unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -697,7 +718,7 @@ mod tests {
     }
 
     /// Topology versions are reset at the session boundary in the queue
-    /// order: an old session's `setTopology` read before the session start
+    /// order: an old session's `setTopology` read before the session end
     /// does not raise the version the new session is judged against. So
     /// after a visa service whose store was wiped, the new session's first
     /// topology is applied, whatever its version.
@@ -708,11 +729,11 @@ mod tests {
             .run_until(async {
                 let (asm, _egress) = driven_zode("fd5a::10", "a", None);
                 let mut fence = VssFence::default();
-                start_session(&asm, &mut fence);
+                end_session(&asm, &mut fence);
                 let old = connect(&asm, &mut fence, 20).unwrap();
                 set_topology(&asm, &mut fence, old, vec![], 50).unwrap();
 
-                start_session(&asm, &mut fence);
+                end_session(&asm, &mut fence);
                 let new = connect(&asm, &mut fence, 1).unwrap();
                 let links = vec![peer("b", "fd5a::20", 7170)];
                 set_topology(&asm, &mut fence, new, links.clone(), 3).unwrap();
