@@ -104,19 +104,33 @@ impl NodeTopologies {
     }
 
     /// The registration of `node`, registering it at the current log position
-    /// if it has none: for a VSS worker started by a `ping` after a restart,
-    /// which no registration preceded. Looked up and registered under one
-    /// lock, so a registration the applier installs meanwhile is never
-    /// overwritten: it is returned instead.
-    pub fn ensure_registered(&self, asm: &Assembly, node: IpAddr) -> u64 {
+    /// if it has none and `live` says its VS-API session is still the one the
+    /// caller checked: for a VSS worker started by a `ping` after a restart,
+    /// which no registration preceded. `None` if it has none and is not live.
+    ///
+    /// Looked up, checked and registered under one lock, so a registration
+    /// the applier installs meanwhile is never overwritten (it is returned
+    /// instead), and a session end the applier applies meanwhile is never
+    /// undone: every session end applies its actor change before it forgets
+    /// the node here ([Self::forget]), so `live` sees the session gone once
+    /// the registration is forgotten.
+    pub fn ensure_registered(
+        &self,
+        asm: &Assembly,
+        node: IpAddr,
+        live: impl FnOnce() -> bool,
+    ) -> Option<u64> {
         let psnap = asm.policy_mgr.get_current_snapshot();
         let mut inner = self.inner.lock().unwrap();
         if let Some(state) = inner.nodes.get(&node) {
-            return state.registration;
+            return Some(state.registration);
+        }
+        if !live() {
+            return None;
         }
         let registration = asm.journal.position();
         register_locked(asm, &psnap, &mut inner, node, registration);
-        registration
+        Some(registration)
     }
 
     /// The current registration of `node`, if it has one.
@@ -128,7 +142,8 @@ impl NodeTopologies {
     /// Forget `node`: its VS-API session started or ended, so whatever its
     /// previous VSS acked may be gone with it. Its pairs' proposals go too.
     /// Its worker, if still running, sends nothing more and its acks are
-    /// superseded; its next registration starts afresh.
+    /// superseded; its next registration starts afresh. A session end calls
+    /// this after it applies its actor change ([Self::ensure_registered]).
     pub fn forget(&self, node: &IpAddr) {
         let mut inner = self.inner.lock().unwrap();
         inner.nodes.remove(node);

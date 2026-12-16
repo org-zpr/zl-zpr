@@ -564,7 +564,7 @@ pub(crate) mod tests {
                 std::thread::scope(|threads| {
                     threads.spawn(|| {
                         start.wait();
-                        topologies.ensure_registered(asm, a);
+                        topologies.ensure_registered(asm, a, || true);
                     });
                     threads.spawn(|| {
                         start.wait();

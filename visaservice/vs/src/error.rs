@@ -1,6 +1,5 @@
 use libeval::actor;
 use libeval::error::EvalError;
-use std::net::SocketAddr;
 use thiserror::Error;
 
 use zpr::vsapi_types::{ApiResponseError, ErrorCode, VsapiTypeError};
@@ -177,9 +176,6 @@ pub enum VssSyncError {
 
     #[error("api response error: {0:?} ({1}, retry {2})")]
     ApiResponse(ErrorCode, String, u32),
-
-    #[error("duplicate vss worker for {0}")]
-    DuplicateWorker(SocketAddr),
 
     #[error("timeout: {0}")]
     Timeout(String),

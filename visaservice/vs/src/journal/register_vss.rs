@@ -138,32 +138,20 @@ fn plan(asm: &Assembly, request: &RegisterVss) -> Result<Vec<crate::db::DbOp>, O
 /// Register the node's VSS at `position`, the registration's log position
 /// ([crate::node_topology::NodeTopologies::register]), and start its VSS
 /// worker for that registration, for a registration whose commit has landed.
-/// A worker may already be running for the node: a reconnecting node
-/// registers its VSS again while the previous session's worker is still
-/// around (zipline#123, K2). The node just restarted its listener, so that
-/// worker's connection is dead: it is replaced. The worker starts after a
+/// A worker the node already has is replaced ([crate::vss_mgr::VssMgr::replace_worker]):
+/// a reconnecting node registers its VSS again while the previous session's
+/// worker is still around (zipline#123, K2), and the node just restarted its
+/// listener, so that worker's connection is dead. The worker starts after a
 /// short delay, so the node's VSS visa can reach the node first.
 fn apply(asm: &Arc<Assembly>, request: &RegisterVss, position: u64) {
     asm.node_topologies.register(asm, request.addr, position);
-    let started = if asm.vss_mgr.get_handle(&request.addr).is_some() {
-        info!(target: JOURNAL, "VSS worker already running for node {}; restarting it for the re-registered VSS", request.addr);
-        asm.vss_mgr.restart_vss_worker(
-            asm.clone(),
-            &request.addr,
-            &request.vss,
-            position,
-            config::VSS_START_DELAY,
-        )
-    } else {
-        asm.vss_mgr.start_vss_worker(
-            asm.clone(),
-            &request.addr,
-            &request.vss,
-            position,
-            config::VSS_START_DELAY,
-        )
-    };
-    if let Err(e) = started {
+    if let Err(e) = asm.vss_mgr.replace_worker(
+        asm.clone(),
+        &request.addr,
+        &request.vss,
+        position,
+        config::VSS_START_DELAY,
+    ) {
         warn!(target: JOURNAL, "failed to start VSS worker for node {}: {e}", request.addr);
     }
 }

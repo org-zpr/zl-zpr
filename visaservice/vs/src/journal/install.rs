@@ -40,7 +40,6 @@ use super::reauthorize::revokes;
 use super::{About, Committed, Invalidated, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::actor_attributes::{holds_attributes_from, restamp_services};
 use crate::assembly::Assembly;
-use crate::connection_control::ConnectionControl;
 use crate::core_visas::is_core_flow;
 use crate::counters::CounterType;
 use crate::db::{DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, ReauthObligation, ReauthRepo};
@@ -722,7 +721,7 @@ fn apply(
         }
         info!(target: JOURNAL, "policy install vinst={vinst}: node {node} is cut off from the visa service, stopping its VSS worker");
         asm.node_topologies.forget(node);
-        ConnectionControl::stop_vss_worker(asm.vss_mgr.get_handle(node), node);
+        asm.vss_mgr.stop_worker(node);
         false
     });
     push_policy_to_nodes(asm, reached);

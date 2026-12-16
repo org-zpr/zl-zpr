@@ -33,6 +33,8 @@ pub struct VssMgr {
 pub struct VssHandle {
     // For sending requests to a VSS handler thread (all the API calls)
     cmd_tx: mpsc::Sender<VssCmd>,
+    /// The node's VSS registration the worker serves.
+    registration: u64,
 }
 
 enum Job {
@@ -86,20 +88,51 @@ impl VssMgr {
         self.stubs.get(vss_addr).map(|stub| stub.clone())
     }
 
-    /// Start a task to manage the VSS connection to a node.  Waits for `delay` before starting.
-    /// Once this starts, the first thing it does is send the services list across and if there
-    /// is peer information from topology that is sent too.
+    /// Queue the start of a worker for `node_addr`'s VSS at `vss_addr`, under
+    /// its VSS registration `registration`, after `delay`; returns its handle.
+    /// The worker connects, then pushes what the node should hold and keeps
+    /// the connection alive ([vss_worker::vss_worker_loop]).
+    fn queue_worker(
+        &self,
+        asm: Arc<Assembly>,
+        node_addr: &IpAddr,
+        vss_addr: &SocketAddr,
+        registration: u64,
+        delay: std::time::Duration,
+    ) -> Result<VssHandle, VssSyncError> {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<VssCmd>(16);
+        let job = Job::StartVssWorker {
+            asm,
+            node_addr: *node_addr,
+            vss_addr: *vss_addr,
+            registration,
+            delay,
+            cmd_rx,
+        };
+        self.jobs_tx.try_send(job).map_err(|e| {
+            VssSyncError::QueueFull(format!(
+                "failed to queue VSS worker start job for {}: {}",
+                vss_addr, e
+            ))
+        })?;
+        Ok(VssHandle {
+            cmd_tx,
+            registration,
+        })
+    }
+
+    /// Start a worker for `node_addr`'s VSS at `vss_addr` under its VSS
+    /// registration `registration`, replacing any worker the node has: a
+    /// registration starts the worker that serves it (zipline#123, K2). The
+    /// map entry is replaced at once, so nothing reaches the old worker after
+    /// this; it is told to stop, and in any case sends nothing more once its
+    /// registration is no longer the node's current one
+    /// ([crate::node_topology]).
     ///
-    /// It them will periodically ping the vss API.
-    ///
-    /// `registration` is the node's VSS registration the worker serves
-    /// ([crate::node_topology::NodeTopologies::registration]): the worker sends
-    /// topology only while it is current, and its acks are judged against it.
-    ///
-    /// Error is returned if a worker is already running for the node. If that happens caller
-    /// should use [VssMgr::get_handle] to obtain the existing handle and then call [VssHandle::stop].
-    /// Note that it takes time for handle to respond to stop and clear out state in this manager.
-    pub fn start_vss_worker(
+    /// `registration` is the node's VSS registration
+    /// ([crate::node_topology::NodeTopologies::registration]): the worker
+    /// sends only while it is current, and its acks are judged against it.
+    pub fn replace_worker(
         &self,
         asm: Arc<Assembly>,
         node_addr: &IpAddr,
@@ -107,35 +140,18 @@ impl VssMgr {
         registration: u64,
         delay: std::time::Duration,
     ) -> Result<(), VssSyncError> {
-        // Return error if we already have a worker for this node.
-        if self.workers.contains_key(node_addr) {
-            return Err(VssSyncError::DuplicateWorker(*vss_addr));
+        let worker = self.queue_worker(asm, node_addr, vss_addr, registration, delay)?;
+        if let Some(old) = self.workers.insert(*node_addr, worker) {
+            info!(target: VSS, "VSS worker of node {node_addr} under registration {} replaced by one under registration {registration}", old.registration);
+            old.tell_stop();
         }
-
-        let (cmd_tx, cmd_rx) = mpsc::channel::<VssCmd>(16);
-
-        let job = Job::StartVssWorker {
-            asm,
-            node_addr: node_addr.clone(),
-            vss_addr: *vss_addr,
-            registration,
-            delay,
-            cmd_rx,
-        };
-        let send_result = self.jobs_tx.try_send(job);
-        if let Err(e) = send_result {
-            return Err(VssSyncError::QueueFull(format!(
-                "failed to queue VSS worker start job for {}: {}",
-                vss_addr, e
-            )));
-        }
-        let worker = VssHandle { cmd_tx };
-        self.workers.insert(node_addr.clone(), worker);
         Ok(())
     }
 
-    /// Start a VSS worker only if none is already running for this node.
-    /// Uses DashMap entry to make this thread safe.
+    /// Start a worker for `node_addr` as [VssMgr::replace_worker] does, but
+    /// only if none is in the map. The check and the insert are one step
+    /// (the map's entry lock), so a worker a registration installs meanwhile
+    /// is kept.
     ///
     /// Returns `true` if a new worker was started, `false` if one was already running.
     pub fn start_vss_worker_if_none(
@@ -146,55 +162,31 @@ impl VssMgr {
         registration: u64,
         delay: std::time::Duration,
     ) -> Result<bool, VssSyncError> {
-        // entry() holds the DashMap shard lock for the duration of the match, making the
-        // check-and-insert atomic and preventing concurrent callers from both starting a worker.
         match self.workers.entry(*node_addr) {
             dashmap::Entry::Occupied(_) => Ok(false),
             dashmap::Entry::Vacant(slot) => {
-                let (cmd_tx, cmd_rx) = mpsc::channel::<VssCmd>(16);
-                let job = Job::StartVssWorker {
-                    asm,
-                    node_addr: *node_addr,
-                    vss_addr: *vss_addr,
-                    registration,
-                    delay,
-                    cmd_rx,
-                };
-                self.jobs_tx.try_send(job).map_err(|e| {
-                    VssSyncError::QueueFull(format!(
-                        "failed to queue VSS worker start job for {}: {}",
-                        vss_addr, e
-                    ))
-                })?;
-                slot.insert(VssHandle { cmd_tx });
+                let worker = self.queue_worker(asm, node_addr, vss_addr, registration, delay)?;
+                slot.insert(worker);
                 Ok(true)
             }
         }
     }
 
-    /// Start a fresh VSS worker for the node, replacing any existing one
-    /// (zipline#123, K2): the running worker (if any) is told to stop and its
-    /// handle is overwritten immediately, so callers holding the old handle
-    /// fail fast with `ConnClosed` once the worker exits. Used by
-    /// `register_vss` when a reconnecting node re-registers its VSS while the
-    /// previous session's worker is still around — the node restarted its VSS
-    /// listener, so the old worker's connection is dead weight.
-    pub fn restart_vss_worker(
-        &self,
-        asm: Arc<Assembly>,
-        node_addr: &IpAddr,
-        vss_addr: &SocketAddr,
-        registration: u64,
-        delay: std::time::Duration,
-    ) -> Result<(), VssSyncError> {
-        if let Some(old) = self.get_handle(node_addr) {
-            // Best-effort: a full channel or an already-dead worker both mean
-            // the worker is on its way out; the map overwrite below is what
-            // actually decommissions it.
-            let _ = old.cmd_tx.try_send(VssCmd::Stop());
-            self.workers.remove(node_addr);
+    /// Stop `node_addr`'s worker, if it has one: its map entry goes at once,
+    /// so nothing reaches it after this, and it is told to stop. Never waits:
+    /// a worker whose queue is full is busy with calls over a link that may be
+    /// gone (g101); it sends nothing more once the node's registration is
+    /// forgotten, which every caller does first.
+    pub fn stop_worker(&self, node_addr: &IpAddr) {
+        if let Some((_, worker)) = self.workers.remove(node_addr) {
+            worker.tell_stop();
         }
-        self.start_vss_worker(asm, node_addr, vss_addr, registration, delay)
+    }
+
+    /// The VSS registration the worker in the map for `node_addr` serves.
+    #[cfg(test)]
+    pub fn worker_registration(&self, node_addr: &IpAddr) -> Option<u64> {
+        self.workers.get(node_addr).map(|h| h.registration)
     }
 
     /// Obtain a handle to the VSS worker for the given node. Using the handle you can
@@ -210,7 +202,7 @@ impl VssMgr {
     /// its start delay or still connecting counts as live. An exited worker
     /// closes its receiver before [VssMgr::clear_handle] removes the entry, so
     /// the closed-channel check also covers that short window. A replacement
-    /// installed by [VssMgr::restart_vss_worker] is live as soon as it is in
+    /// installed by [VssMgr::replace_worker] is live as soon as it is in
     /// the map (zipline#187).
     pub fn has_live_worker(&self, naddr: &IpAddr) -> bool {
         self.workers
@@ -223,7 +215,13 @@ impl VssMgr {
     /// [VssHandle] is just an mpsc sender). Overwrites any existing handle.
     #[cfg(test)]
     pub fn insert_test_handle(&self, node_addr: IpAddr, cmd_tx: mpsc::Sender<VssCmd>) {
-        self.workers.insert(node_addr, VssHandle { cmd_tx });
+        self.workers.insert(
+            node_addr,
+            VssHandle {
+                cmd_tx,
+                registration: 0,
+            },
+        );
     }
 
     /// Ask every VSS worker to stop, without waiting. A worker holds the
@@ -247,7 +245,7 @@ impl VssMgr {
     /// Called when the worker run loop exits.
     ///
     /// Removes the entry only when its command channel is closed — i.e. it
-    /// still belongs to the exited worker. If [VssMgr::restart_vss_worker]
+    /// still belongs to the exited worker. If [VssMgr::replace_worker]
     /// already replaced the entry with a live worker's handle, that handle is
     /// left alone (zipline#123): the exiting worker must not tear down its
     /// replacement.
@@ -267,10 +265,10 @@ impl VssHandle {
             .map_err(|_| VssSyncError::ConnClosed)
     }
 
-    /// Stop the worker.
-    pub async fn stop(&self) -> Result<(), VssSyncError> {
-        let cmd = VssCmd::Stop();
-        self.send_command(cmd).await
+    /// Tell the worker to stop, without waiting: a full queue is dropped,
+    /// and the worker then stops at its next look at its registration.
+    fn tell_stop(&self) {
+        let _ = self.cmd_tx.try_send(VssCmd::Stop());
     }
 
     /// Send visas to the node.
@@ -380,7 +378,24 @@ mod tests {
         assert!(!mgr.has_live_worker(&node()));
     }
 
-    /// The `restart_vss_worker` map effect: the old handle is overwritten by
+    /// g101: stopping a worker never waits on it, even when its command queue
+    /// is full behind calls waiting out their timeouts over a dead link, and
+    /// its map entry is gone at once.
+    #[test]
+    fn stop_worker_removes_the_entry_without_waiting() {
+        let mgr = VssMgr::new();
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<VssCmd>(1);
+        mgr.insert_test_handle(node(), cmd_tx.clone());
+        // The queue is full: the worker is busy with an earlier command.
+        cmd_tx.try_send(VssCmd::Push).unwrap();
+
+        // Returns at once: it is not async, so it cannot wait for room.
+        mgr.stop_worker(&node());
+        assert!(mgr.get_handle(&node()).is_none());
+        assert!(!mgr.has_live_worker(&node()));
+    }
+
+    /// The `replace_worker` map effect: the old handle is overwritten by
     /// the new one, then the old worker exits and runs `clear_handle`. The
     /// replacement stays live (no false `false` across a restart).
     #[test]

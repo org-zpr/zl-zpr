@@ -4075,7 +4075,7 @@ pub(crate) mod tests {
     }
 
     /// zipline#187: a live worker reports `in_sync: true`, and a worker restart
-    /// (`restart_vss_worker`) does not cause a false `false`: the old worker
+    /// (`replace_worker`) does not cause a false `false`: the old worker
     /// exits and runs `clear_handle` after the replacement is installed. The
     /// replacement sits in its start delay, which counts as running (Q2).
     #[tokio::test]
@@ -4102,7 +4102,7 @@ pub(crate) mod tests {
         // Restart: the replacement waits an hour before it connects, so it
         // never touches the network in this test.
         asm.vss_mgr
-            .restart_vss_worker(
+            .replace_worker(
                 asm.clone(),
                 &node_addr,
                 &vss_addr,

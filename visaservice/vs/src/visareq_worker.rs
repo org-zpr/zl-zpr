@@ -871,6 +871,9 @@ pub(crate) mod race_gate {
         AfterApply,
         /// `VisaMgr::get_pending_visas_for_node`, after the pending rows are read.
         AfterPendingSnapshot,
+        /// The `ping` handler, after it found the node's VSS and before it
+        /// registers the node for the worker it may start.
+        BeforePingRegistration,
     }
 
     struct Gate {

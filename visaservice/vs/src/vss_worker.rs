@@ -47,27 +47,68 @@ struct Acked {
     services: Option<Vec<ServiceDescriptor>>,
 }
 
+/// The first wait before a worker tries a failed connect again, and the
+/// longest: each failure doubles it up to the longest.
+const CONNECT_RETRY_FIRST: Duration = Duration::from_secs(1);
+const CONNECT_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Whether a worker of `node`'s VSS under `registration` is still the
+/// node's: the registration is the node's current one
+/// ([crate::node_topology::NodeTopologies::registration]). A worker that is
+/// not sends nothing more, and stops: a later registration started the
+/// worker that serves the node now, or its session ended.
+fn is_current(asm: &Assembly, node: &IpAddr, registration: u64) -> bool {
+    asm.node_topologies.registration(node) == Some(registration)
+}
+
+/// Start a worker for `node`'s VSS at `vss`, for a `ping` from the node, if
+/// it has none: under its current registration, or one made now if it has
+/// none and `live` says the session the ping checked is still current
+/// ([crate::node_topology::NodeTopologies::ensure_registered]). A node whose
+/// session ended meanwhile gets nothing.
+pub(crate) fn start_worker_for_ping(
+    asm: &Arc<Assembly>,
+    node: IpAddr,
+    vss: SocketAddr,
+    live: impl FnOnce() -> bool,
+) {
+    let Some(registration) = asm.node_topologies.ensure_registered(asm, node, live) else {
+        debug!(target: VSS, "ping of node {node}: its session ended; no VSS worker started");
+        return;
+    };
+    match asm.vss_mgr.start_vss_worker_if_none(
+        asm.clone(),
+        &node,
+        &vss,
+        registration,
+        Duration::ZERO,
+    ) {
+        Ok(true) => {
+            info!(target: VSS, "found no VSS worker running for node {node} - started one");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            warn!(target: VSS, "failed to start VSS worker for node {node}: {e}");
+        }
+    }
+}
+
 /// Run-loop for a thread that manages a VSS connection to a node.
 ///
 /// `node_addr` is the nodes ZPR address and the socket that its VSS is listening on.
 /// `registration` is the node's VSS registration this worker serves
-/// ([crate::node_topology]).
+/// ([crate::node_topology]): the worker runs, and sends, only while it is
+/// current ([is_current]).
 pub async fn vss_worker_loop(
     asm: Arc<Assembly>,
     node_addr: SocketAddr,
     registration: u64,
     mut cmd_rx: mpsc::Receiver<VssCmd>,
 ) {
-    // Open connect to VSS.
-    info!(target: VSS, "connecting to VSS at {}", node_addr);
-
-    let vss_handle = match open_vss(&asm, node_addr).await {
-        Ok(h) => h,
-        Err(e) => {
-            error!(target: VSS, "failed to connect to VSS at {}: {}", node_addr, e);
-            asm.counters.incr(CounterType::VssErrors);
-            return;
-        }
+    let node = node_addr.ip();
+    let Some(vss_handle) = connect_while_current(&asm, node_addr, registration, &mut cmd_rx).await
+    else {
+        return;
     };
 
     info!(target: VSS, "now connected to VSS at {}", node_addr);
@@ -84,43 +125,50 @@ pub async fn vss_worker_loop(
     loop {
         tokio::select! {
             cmd_opt = cmd_rx.recv() => {
-                match cmd_opt {
-                    Some(cmd) => match cmd {
-                        VssCmd::Stop() => {
-                            info!(target: VSS, "stop called on VSS worker for {}", node_addr);
-                            break;
-                        }
-                        VssCmd::PushVisas(visas, resp_tx) => {
-                            if let Err(e) = resp_tx.send(push_queued_visas(&asm, &node_addr.ip(), &vss_handle, visas).await) {
-                                error!(target: VSS, "failed to send response for push-visas command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::RevokeAuthsByZprAddr(zpr_addrs, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_revoke_auths(&vss_handle, &zpr_addrs).await) {
-                                error!(target: VSS, "failed to send response for revoke-auths command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::RequestAuthsByZprAddr(zpr_addrs, resp_tx) => {
-                            if let Err(e) = resp_tx.send(vss_do_request_auths(&vss_handle, &zpr_addrs).await) {
-                                error!(target: VSS, "failed to send response for request-auths command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
-                        }
-                        VssCmd::Push => {
-                            push_desired(&mut acked, &asm, &node_addr.ip(), registration, &vss_handle).await;
+                let Some(cmd) = cmd_opt else {
+                    // Uh oh - channel closed.
+                    warn!(target: VSS, "command channel closed for VSS worker for {}", node_addr);
+                    break;
+                };
+                if !is_current(&asm, &node, registration) {
+                    info!(target: VSS, "VSS worker for {node_addr} under registration {registration} is no longer the node's; exiting");
+                    refuse_command(cmd);
+                    break;
+                }
+                match cmd {
+                    VssCmd::Stop() => {
+                        info!(target: VSS, "stop called on VSS worker for {}", node_addr);
+                        break;
+                    }
+                    VssCmd::PushVisas(visas, resp_tx) => {
+                        if let Err(e) = resp_tx.send(push_queued_visas(&asm, &node, &vss_handle, visas).await) {
+                            error!(target: VSS, "failed to send response for push-visas command: {:?}", e);
+                            asm.counters.incr(CounterType::VssErrors);
                         }
                     }
-                    None => {
-                        // Uh oh - channel closed.
-                        warn!(target: VSS, "command channel closed for VSS worker for {}", node_addr);
-                        break;
+                    VssCmd::RevokeAuthsByZprAddr(zpr_addrs, resp_tx) => {
+                        if let Err(e) = resp_tx.send(vss_do_revoke_auths(&vss_handle, &zpr_addrs).await) {
+                            error!(target: VSS, "failed to send response for revoke-auths command: {:?}", e);
+                            asm.counters.incr(CounterType::VssErrors);
+                        }
+                    }
+                    VssCmd::RequestAuthsByZprAddr(zpr_addrs, resp_tx) => {
+                        if let Err(e) = resp_tx.send(vss_do_request_auths(&vss_handle, &zpr_addrs).await) {
+                            error!(target: VSS, "failed to send response for request-auths command: {:?}", e);
+                            asm.counters.incr(CounterType::VssErrors);
+                        }
+                    }
+                    VssCmd::Push => {
+                        push_desired(&mut acked, &asm, &node, registration, &vss_handle).await;
                     }
                 }
             }
 
             _ = heartbeat.tick() => {
+                if !is_current(&asm, &node, registration) {
+                    info!(target: VSS, "VSS worker for {node_addr} under registration {registration} is no longer the node's; exiting");
+                    break;
+                }
                 do_housekeeping(&mut acked, &asm, &node_addr, registration, &vss_handle).await;
             }
 
@@ -131,7 +179,7 @@ pub async fn vss_worker_loop(
                         match ping_response_rdr.get().unwrap().get_res().unwrap().which().unwrap() {
                             v1::ok_or_error::Which::Ok(_) => {
                                 trace!(target: VSS, "ping to VSS at {} succeeded", node_addr);
-                                asm.actor_mgr.update_node_last_seen(&node_addr.ip()).await.ok(); // Ignore errors.
+                                asm.actor_mgr.update_node_last_seen(&node).await.ok(); // Ignore errors.
                                 ping_failures = 0;
                             }
                             v1::ok_or_error::Which::Error(err_rdr) => {
@@ -164,6 +212,64 @@ pub async fn vss_worker_loop(
                 }
             }
         }
+    }
+}
+
+/// Connect to the VSS at `vss_addr` ([open_vss]), trying again with backoff
+/// after a failure while `registration` is the node's current one
+/// ([is_current]). Commands that arrive meanwhile are answered as if the
+/// connection were down ([refuse_command]), except a stop, which ends the
+/// attempt. `None` once the worker is to stop.
+async fn connect_while_current(
+    asm: &Assembly,
+    vss_addr: SocketAddr,
+    registration: u64,
+    cmd_rx: &mut mpsc::Receiver<VssCmd>,
+) -> Option<v1::v_s_s_handle::Client> {
+    let mut backoff = CONNECT_RETRY_FIRST;
+    loop {
+        if !is_current(asm, &vss_addr.ip(), registration) {
+            info!(target: VSS, "VSS worker for {vss_addr} under registration {registration} is no longer the node's; not connecting");
+            return None;
+        }
+        info!(target: VSS, "connecting to VSS at {}", vss_addr);
+        match open_vss(asm, vss_addr).await {
+            Ok(handle) => return Some(handle),
+            Err(e) => {
+                error!(target: VSS, "failed to connect to VSS at {vss_addr}: {e}; trying again in {backoff:?}");
+                asm.counters.incr(CounterType::VssErrors);
+            }
+        }
+        let retry_at = tokio::time::Instant::now() + backoff;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(retry_at) => break,
+                cmd = cmd_rx.recv() => match cmd {
+                    None | Some(VssCmd::Stop()) => return None,
+                    Some(cmd) => refuse_command(cmd),
+                },
+            }
+        }
+        backoff = (backoff * 2).min(CONNECT_RETRY_MAX);
+    }
+}
+
+/// Answer `cmd` as a worker with no connection to its VSS does: a caller
+/// waiting for a reply gets [VssSyncError::ConnClosed]. What a push would
+/// have sent is sent by the worker that serves the node once it is
+/// connected.
+fn refuse_command(cmd: VssCmd) {
+    match cmd {
+        VssCmd::PushVisas(_, resp_tx) => {
+            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
+        }
+        VssCmd::RevokeAuthsByZprAddr(_, resp_tx) => {
+            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
+        }
+        VssCmd::RequestAuthsByZprAddr(_, resp_tx) => {
+            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
+        }
+        VssCmd::Stop() | VssCmd::Push => {}
     }
 }
 
@@ -267,6 +373,9 @@ async fn do_housekeeping(
 ) {
     let node_addr = &vss_addr.ip();
     push_desired(acked, asm, node_addr, registration, vss_handle).await;
+    if !is_current(asm, node_addr, registration) {
+        return;
+    }
 
     // Drop any expired visas from the in-memory store before working the queues.
     if let Err(e) = asm.visa_mgr.purge_expired_visas() {
@@ -287,6 +396,9 @@ async fn do_housekeeping(
     }
 
     send_pending_visas(asm, node_addr, vss_handle).await;
+    if !is_current(asm, node_addr, registration) {
+        return;
+    }
     send_pending_revokes(asm, node_addr, vss_handle).await;
 }
 
@@ -304,11 +416,25 @@ async fn push_desired(
     registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
+    // Each part is sent only while this worker's registration is current: a
+    // registration or a session end may come while an earlier part is in
+    // flight.
+    let current = || is_current(asm, node_addr, registration);
+    if !current() {
+        return;
+    }
     send_configuration(acked, asm, node_addr, vss_handle).await;
+    if !current() {
+        return;
+    }
     send_services(acked, asm, node_addr, vss_handle).await;
     send_topology(asm, node_addr, registration, vss_handle).await;
-    send_auth_requests(asm, node_addr, AuthRequest::Revoke, vss_handle).await;
-    send_auth_requests(asm, node_addr, AuthRequest::Reauthenticate, vss_handle).await;
+    for kind in [AuthRequest::Revoke, AuthRequest::Reauthenticate] {
+        if !current() {
+            return;
+        }
+        send_auth_requests(asm, node_addr, kind, vss_handle).await;
+    }
 }
 
 /// Send `node_addr` the requests of `kind` pending for it

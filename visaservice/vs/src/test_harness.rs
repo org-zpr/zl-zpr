@@ -586,12 +586,42 @@ impl Harness {
             std::fs::write(ts_dir.path().join(format!("{id}.json")), json).unwrap();
         }
         let db = Arc::new(FakeDb::new());
+        Self::launch_on(db, ts_dir, Some(net.policy()), reauth_deadline).await
+    }
+
+    /// Restart the visa service on its store, as after a crash: every worker
+    /// stops and memory is lost; the new service loads its policy, actors and
+    /// links from the store, as `main` does. The nodes' VS-API connections
+    /// and VSS stubs belong to the old service: a node resumes its session
+    /// with [Harness::open].
+    pub(crate) async fn restart(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        self.asm.vss_mgr.stop_all_for_test();
+        let ts_dir = std::mem::replace(&mut self.ts_dir, tempfile::tempdir().expect("temp dir"));
+        let restarted = Self::launch_on(self.db.clone(), ts_dir, None, None).await;
+        // The old service's harness is dropped after it gives up its state.
+        let old = std::mem::replace(self, restarted);
+        drop(old);
+    }
+
+    /// Start a visa service on `db`, reading trusted-service files from
+    /// `ts_dir`: with `policy` installed, or the stored one if `None`, and
+    /// `reauth_deadline` if given. Its state is restored from `db` as `main`
+    /// restores it.
+    async fn launch_on(
+        db: Arc<FakeDb>,
+        ts_dir: tempfile::TempDir,
+        policy: Option<Vec<u8>>,
+        reauth_deadline: Option<u64>,
+    ) -> Self {
         let (vreq_tx, vreq_rx) = mpsc::channel(config::VISA_REQUEST_QUEUE_DEPTH);
-        let (mut asm, event_rx) = crate::assembly::tests::new_assembly_with_policy(
+        let (mut asm, event_rx) = crate::assembly::tests::new_assembly_on(
             db.clone(),
-            vreq_tx,
-            net.policy(),
-            ts_dir.path(),
+            Some(vreq_tx),
+            policy,
+            ts_dir.path().to_path_buf(),
         )
         .await;
         if reauth_deadline.is_some() {
@@ -599,11 +629,17 @@ impl Harness {
         }
         let asm = Arc::new(asm);
 
-        // The order `main` starts them in. The store is empty, so of the startup
-        // state restore only the router's is left: it takes the policy's transit set.
-        crate::restore_topology(&asm, &[])
+        // The order `main` starts them in: the router's state is restored from
+        // the stored nodes and links (none on a first start, when it only takes
+        // the policy's transit set).
+        let nodes = asm
+            .actor_mgr
+            .list_node_addrs()
             .await
-            .expect("the router starts from the policy");
+            .expect("the stored nodes are listed");
+        crate::restore_topology(&asm, &nodes)
+            .await
+            .expect("the router starts from the store and the policy");
         let mut tasks = vec![tokio::task::spawn_local(crate::event_mgr::launch(
             asm.clone(),
             event_rx,
@@ -996,6 +1032,15 @@ impl Drop for NodeConn {
 }
 
 impl NodeConn {
+    /// Have the service's VSS worker for this node reach [NodeConn::vss], as
+    /// [NodeConn::register_vss] does, without registering: for a node whose
+    /// VSS the service already has in its store.
+    pub(crate) fn attach_vss(&self) {
+        self.asm
+            .vss_mgr
+            .register_stub_vss(SocketAddr::new(self.addr, VSS_PORT), self.vss.clone());
+    }
+
     /// `registerVss` at this node's address, [VSS_PORT]: the service's VSS worker
     /// for the node reaches [NodeConn::vss]. Returns the visas in the reply.
     pub(crate) async fn register_vss(&self) -> Result<Vec<VisaOp>, ApiResponseError> {
@@ -1007,10 +1052,7 @@ impl NodeConn {
         &self,
         op_id: [u8; 16],
     ) -> Result<Vec<VisaOp>, ApiResponseError> {
-        let vss_addr = SocketAddr::new(self.addr, VSS_PORT);
-        self.asm
-            .vss_mgr
-            .register_stub_vss(vss_addr, self.vss.clone());
+        self.attach_vss();
         let mut req = self.handle.register_vss_request();
         req.get().set_op_id(&op_id);
         SockAddr {

@@ -253,12 +253,17 @@ impl VSHandleImpl {
     /// at (PR #41 review, Codex P1) — carry the SAME session generation this
     /// handle was minted under. A dropped node gets `authRequired` and must
     /// re-authenticate through `connect`.
-    async fn node_is_live(&self) -> bool {
+    fn node_is_live(&self) -> bool {
         let Some(addr) = self.node.get_zpr_addr() else {
             return false;
         };
-        let stored = match self.asm.actor_mgr.get_actor_by_zpr_addr(addr).await {
-            Ok(Some(actor)) if actor.is_node() => actor,
+        let stored = match self
+            .asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(addr)
+        {
+            Ok(actor) if actor.is_node() => actor,
             _ => return false,
         };
         // Session binding: the stored actor's generation must match the one
@@ -312,7 +317,7 @@ impl VSHandleImpl {
         // handle is told to re-authenticate rather than hear about the failure.
         let initial_visas = match prepared {
             Ok(visas) => visas,
-            Err(e) if self.node_is_live().await => {
+            Err(e) if self.node_is_live() => {
                 error!(target: API, "failed to initialize node VSS for {:?}: {}", self.node.get_cn(), e);
                 return Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"));
             }
@@ -1284,7 +1289,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut res: vsapi::v_s_handle::RegisterVssResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "register_vss from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "register_vss from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = res.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -1398,7 +1403,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // An `open` or a join may have replaced the session since the registration
         // applied: the superseded handle is told to re-authenticate. Checked last,
         // with nothing awaited between the check and the reply.
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "register_vss from superseded handle {:?}: refused at its grant", self.node.get_cn());
             let res_builder = res.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -1433,7 +1438,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut results: vsapi::v_s_handle::AuthorizeConnectResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "authorize_connect from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "authorize_connect from disconnected node {:?}: refused", self.node.get_cn());
             let mut err_builder = results.get().init_resp().init_error();
             write_error(
@@ -1574,7 +1579,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut results: vsapi::v_s_handle::ReauthorizeResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "reauthorize from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "reauthorize from disconnected node {:?}: refused", self.node.get_cn());
             let mut err_builder = results.get().init_resp().init_error();
             write_error(
@@ -1681,7 +1686,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // Codex P1): a node dropped by a disconnect retains its capnp
         // capability, and without this gate that dead handle could still
         // drive a disconnect for any address and remove live actor state.
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "notify_disconnect from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = resp.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -1731,7 +1736,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // disconnect names that session, so a handle whose node reconnected meanwhile
         // cannot tear down the new session's state.
         let ops = self.asm.topo_mgr.ops().await;
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "notify_disconnect from superseded handle {:?}: refused", self.node.get_cn());
             let res_builder = resp.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -1945,7 +1950,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut response: vsapi::v_s_handle::VisaRequestResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "visa_request from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "visa_request from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = response.get().init_resp();
             let mut err_builder = res_builder.init_error();
@@ -2039,7 +2044,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // Our clock, on every reply, so the node can keep its offset from it
         // current (zl-zipline#281).
         results.get().set_vs_now_ms(vs_now_ms());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "ping from disconnected node {node_cn}: refused");
             let res_builder = results.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -2055,38 +2060,23 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         }
         self.asm.counters.incr(CounterType::VsApiPings);
 
-        if let Some(node_addr) = self.node.get_zpr_addr() {
-            if let Some(vssaddr) = self
+        if let Some(node_addr) = self.node.get_zpr_addr()
+            && let Some(vssaddr) = self
                 .asm
                 .actor_mgr
-                .get_node_vss(&node_addr)
+                .get_node_vss(node_addr)
                 .await
                 .unwrap_or(None)
-            {
-                // A node not registered since the visa service started is
-                // registered now, for the worker this may start.
-                let registration = self
-                    .asm
-                    .node_topologies
-                    .ensure_registered(&self.asm, *node_addr);
-                match self.asm.vss_mgr.start_vss_worker_if_none(
-                    self.asm.clone(),
-                    &node_addr,
-                    &vssaddr,
-                    registration,
-                    Duration::from_secs(0),
-                ) {
-                    Ok(true) => {
-                        info!(
-                            "found no VSS worker running for node {node_cn} @ {node_addr} - started one"
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(target: API, "failed to start VSS worker for node {node_cn}: {}", e);
-                    }
-                }
-            }
+        {
+            #[cfg(test)]
+            crate::visareq_worker::race_gate::pause_if_gated(
+                node_addr,
+                crate::visareq_worker::race_gate::Point::BeforePingRegistration,
+            )
+            .await;
+            crate::vss_worker::start_worker_for_ping(&self.asm, *node_addr, vssaddr, || {
+                self.node_is_live()
+            });
         }
 
         let mut res_builder = results.get().init_res();
@@ -2109,8 +2099,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "get_login_nonce from {:?}", self.node.get_cn());
         let addr_and_session = self.node.get_zpr_addr().copied().zip(self.session.clone());
-        let (true, Some((node_addr, session))) = (self.node_is_live().await, addr_and_session)
-        else {
+        let (true, Some((node_addr, session))) = (self.node_is_live(), addr_and_session) else {
             warn!(target: API, "get_login_nonce from disconnected node {:?}: refused", self.node.get_cn());
             write_error(
                 &mut results.get().init_res().init_error(),
@@ -2181,8 +2170,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                       message: &str| {
             write_error(&mut results.get().init_res().init_error(), code, message);
         };
-        let (true, Some(relay)) = (self.node_is_live().await, self.node.get_zpr_addr().copied())
-        else {
+        let (true, Some(relay)) = (self.node_is_live(), self.node.get_zpr_addr().copied()) else {
             warn!(target: API, "request_bootstrap_visas from disconnected node {:?}: refused", self.node.get_cn());
             refuse(
                 &mut results,
@@ -2257,7 +2245,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut res: vsapi::v_s_handle::VisaIdsRequestResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "visa_ids_request from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "visa_ids_request from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = res.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -2317,7 +2305,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut res: vsapi::v_s_handle::VisaRequestByIdResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "visa_request_by_id from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "visa_request_by_id from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = res.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -3681,7 +3669,7 @@ mod tests {
             // The handle the node held from its authenticate call.
             let handle = VSHandleImpl::new(asm.clone(), node);
             assert!(
-                handle.node_is_live().await,
+                handle.node_is_live(),
                 "a connected node's handle must be live"
             );
 
@@ -3695,7 +3683,7 @@ mod tests {
             .unwrap();
 
             assert!(
-                !handle.node_is_live().await,
+                !handle.node_is_live(),
                 "a disconnected node's handle must be refused"
             );
         }
@@ -3799,7 +3787,7 @@ mod tests {
                 .await
                 .unwrap();
             let handle_a = VSHandleImpl::new(asm.clone(), node_a);
-            assert!(handle_a.node_is_live().await, "precondition: A is live");
+            assert!(handle_a.node_is_live(), "precondition: A is live");
 
             // A is revoked; its address goes back to the pool.
             crate::journal::disconnect(
@@ -3810,7 +3798,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(!handle_a.node_is_live().await);
+            assert!(!handle_a.node_is_live());
 
             // A different node authenticates at the reused address (fresh
             // session stamped, as the authenticate path does).
@@ -3822,12 +3810,12 @@ mod tests {
                 .unwrap();
 
             assert!(
-                !handle_a.node_is_live().await,
+                !handle_a.node_is_live(),
                 "address reuse must not revive a revoked handle"
             );
             let handle_b = VSHandleImpl::new(asm.clone(), node_b);
             assert!(
-                handle_b.node_is_live().await,
+                handle_b.node_is_live(),
                 "the current occupant's own handle must be live"
             );
         }
@@ -3847,7 +3835,7 @@ mod tests {
                 .await
                 .unwrap();
             let old_handle = VSHandleImpl::new(asm.clone(), node);
-            assert!(old_handle.node_is_live().await, "precondition: live");
+            assert!(old_handle.node_is_live(), "precondition: live");
 
             // The node reconnects at its pinned address: same CN, fresh
             // session stamped and persisted (what authenticate/open do).
@@ -3859,12 +3847,12 @@ mod tests {
                 .unwrap();
 
             assert!(
-                !old_handle.node_is_live().await,
+                !old_handle.node_is_live(),
                 "a reconnect must invalidate every pre-reconnect handle"
             );
             let new_handle = VSHandleImpl::new(asm.clone(), renewed);
             assert!(
-                new_handle.node_is_live().await,
+                new_handle.node_is_live(),
                 "the reconnect's own handle must be live"
             );
         }
@@ -7393,7 +7381,7 @@ mod tests {
                         .expect("a live peer's rejoin is granted");
 
                     assert!(
-                        !old_handle.node_is_live().await,
+                        !old_handle.node_is_live(),
                         "the old session's handle is dead"
                     );
                     assert!(
