@@ -214,6 +214,8 @@ pub async fn run_handler(
                             ));
                             let _ = resp_tx.send(Ok(0));
                         }
+                        // Only a node sends itself a session start.
+                        VSSMessage::StartSession => {}
                         VSSMessage::Call(_, call) => match call {
                             VSSCall::PushVisaOp(visa_ops, resp_tx) => {
                                 let _ = output_tx.send(format!(

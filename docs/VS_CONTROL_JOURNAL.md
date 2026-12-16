@@ -1340,10 +1340,16 @@ to the control path keeps them passing:
   the handle itself and changes nothing on the node, so it is not fenced.
   The visa service takes a refused call as no ack: nothing leaves pending
   and nothing is recorded as held, and the worker stops at its next
-  currency check. What this leaves: a worker that connects after the
-  session started but before the next registration's connect is heard
-  until that connect, and that registration's worker then sends the
-  current state over it. One worker per registration (above) becomes
+  currency check. The session boundary is in the queue order: the node
+  queues each session start in that same handler queue before it sends
+  `registerVss`, and the visa service starts the new session's worker only
+  once `registerVss` applies, so a connect sent before the boundary is
+  judged in the old session even when the handler reads it late. What this
+  leaves: after the boundary only a worker of a visa service process still
+  running can connect; it is heard until the next registration's connect,
+  whose worker then sends the current state over it. A wiped store under
+  two live processes, where the next registration can be lower, is outside
+  this guarantee ("The takeover window is accepted"). One worker per registration (above) becomes
   efficiency, not safety. Chosen over versioning each payload, which covers
   two calls of six and puts a version on each, and over aborting the old
   worker's connection at replacement, which cannot recall bytes already

@@ -295,8 +295,8 @@ What each step left, so far:
   pending authentication requests (`node_auth`) keep their own mutex,
   written by the applier and acked by the VSS workers; it is taken before
   `NodeTopologies`', never after. The node's VSS fence takes no visa service lock:
-  `ph` judges it in its one serial VSS handler, behind a mutex that only
-  that handler and the VS-API session start take.
+  `ph` judges it in its one serial VSS handler, which alone holds it; the
+  VS-API session start reaches it as a message in that handler's queue.
 
 ## Merge gates
 

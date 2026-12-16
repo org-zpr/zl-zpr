@@ -16,13 +16,14 @@
 //! again.
 
 use std::net::{IpAddr, SocketAddr};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::prelude::*;
 use crate::vss_worker;
 
 use libnode::error::VSApiError;
 use libnode::vsconn::{NodeConnect, StateFlag, VSConnHandle, VSConnLifecycleEvent};
+use libnode::vss::VSSMessage;
 use zpr::vsapi_types::{DisconnectNotice, DisconnectReason, ErrorCode, VisaOp};
 
 /// How many times a joiner sends `registerVss` while the visa service
@@ -39,6 +40,7 @@ pub async fn launch(
     vss_addr: SocketAddr,
     vs_handle: VSConnHandle,
     mut lifecycle_rx: broadcast::Receiver<VSConnLifecycleEvent>,
+    vss_tx: mpsc::Sender<VSSMessage>,
 ) {
     // When launched, we have no state with the VS.
     let mut state = StateFlag::NoState;
@@ -177,8 +179,14 @@ pub async fn launch(
                 asm.zode_links.start_session();
                 // The node hears only VSS workers connected in this session
                 // (vss_worker::VssFence): an older session's worker may
-                // still have calls in flight to the same listener.
-                asm.vss_fence.lock().unwrap().start_session();
+                // still have calls in flight to the same listener. The
+                // session start goes through the VSS queue, and is queued
+                // before registerVss, so every connect of this session's
+                // worker is read after it and every older one before it.
+                if vss_tx.send(VSSMessage::StartSession).await.is_err() {
+                    error!(target: STARTUP, "VSS handler queue closed unexpectedly");
+                    return; // ABORT entire worker
+                }
                 // A fresh VS-API session gets a fresh link-state snapshot
                 // (zl-zipline#250), sent before registerVss: the visa service
                 // routes a joiner's VSS only over a link both ends report up
@@ -515,6 +523,9 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let (state, vs_handle, lifecycle_rx) = start_vsconn(state).await;
+        // The node's VSS handler, which hears the worker's session starts.
+        let (vss_tx, vss_rx) = mpsc::channel(8);
+        tokio::task::spawn_local(vss_worker::launch(asm.clone(), vss_rx));
 
         let node_zpr_addr: IpAddr = NODE_ADDR.parse().unwrap();
         let vss_addr: SocketAddr = SocketAddr::new(node_zpr_addr, 8183);
@@ -524,6 +535,7 @@ mod tests {
             vss_addr,
             vs_handle.clone(),
             lifecycle_rx,
+            vss_tx,
         ));
         (state, vs_handle, worker)
     }

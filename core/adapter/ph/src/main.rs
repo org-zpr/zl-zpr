@@ -443,7 +443,6 @@ fn main() -> ExitCode {
         vs_auth_services: std::sync::RwLock::new(AuthServicesList::default()),
         self_reauth_in_flight: std::sync::atomic::AtomicBool::new(false),
         vs_session_up: std::sync::atomic::AtomicBool::new(false),
-        vss_fence: Default::default(),
         bootstrap_handoff: Default::default(),
         relay_named_by_topology: std::sync::atomic::AtomicBool::new(false),
         last_visa_sweep: std::sync::Mutex::new(None),
@@ -649,6 +648,9 @@ fn main() -> ExitCode {
     //
 
     let (vss_inq, vss_outq) = mpsc::channel(asm.topology_config.vss_queue_size);
+    // The VS-API worker puts each session start in the same queue as the
+    // visa service's VSS messages (vss_worker::VssFence).
+    let vss_session_tx = vss_inq.clone();
 
     let vss_addr = std::net::SocketAddr::new(asm.get_local_dock_addr(), config::DEFAULT_VSS_PORT);
 
@@ -680,6 +682,7 @@ fn main() -> ExitCode {
         vss_addr,
         vs_handle,
         vsconn_lifecycle_rx,
+        vss_session_tx,
     ));
 
     js.spawn_local(vss_worker::launch(asm.clone(), vss_outq));

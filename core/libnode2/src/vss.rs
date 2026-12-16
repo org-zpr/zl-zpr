@@ -50,14 +50,19 @@ pub struct HandleFence {
 }
 
 /// VSS messages arrive from the visa service, each from one handle: a
-/// `connect`, which creates a handle, or a call on a handle. Both go through
-/// the one queue, so the handler judges them in the order it reads them.
+/// `connect`, which creates a handle, or a call on a handle. The node's own
+/// VS-API worker adds the start of each VS-API session. All go through the
+/// one queue, so the handler judges them in the order it reads them.
 #[derive(Debug)]
 pub enum VSSMessage {
     /// A `connect` naming the registration the visa service's worker serves.
     Connect(u64, oneshot::Sender<ConnectResponse>),
     /// A call on the handle `HandleFence` describes.
     Call(HandleFence, VSSCall),
+    /// A new VS-API session has started (sent by the node itself, before
+    /// its `registerVss`): every connect queued before it is judged in the
+    /// old session, every one after it in the new.
+    StartSession,
 }
 
 /// The calls on a VSS handle that reach the handler (`ping` is answered

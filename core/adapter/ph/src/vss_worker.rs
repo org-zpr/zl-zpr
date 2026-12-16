@@ -10,35 +10,36 @@ use tokio::sync::mpsc;
 use zpr::vsapi_types::{ApiResponseError, ErrorCode, Link, Param, ParamValue, VisaOp, pname};
 
 /// The node's one serial VSS handler: every connect and every call, from
-/// every VSS connection, is judged by the fence ([VssFence]) and handled in
-/// the order it is read from `queue`.
+/// every VSS connection, and every VS-API session start, is judged by the
+/// fence ([VssFence]) and handled in the order it is read from `queue`. The
+/// fence is this handler's alone: nothing else reads or changes it.
 pub async fn launch(asm: Arc<Assembly>, mut queue: mpsc::Receiver<VSSMessage>) {
+    let mut fence = VssFence::default();
     while let Some(msg) = queue.recv().await {
-        handle_message(&asm, msg);
+        handle_message(&asm, &mut fence, msg);
     }
 }
 
 /// Handle one VSS message: a connect is accepted or refused by the fence; a
-/// call is refused, with no effect, unless the fence admits its handle.
-fn handle_message(asm: &Arc<Assembly>, msg: VSSMessage) {
+/// call is refused, with no effect, unless the fence admits its handle; a
+/// session start advances the fence's session.
+fn handle_message(asm: &Arc<Assembly>, fence: &mut VssFence, msg: VSSMessage) {
     match msg {
         VSSMessage::Connect(registration, resp_tx) => {
-            let resp = asm.vss_fence.lock().unwrap().connect(registration);
+            let resp = fence.connect(registration);
             if let Err(e) = &resp {
                 info!(target: VSS_RPC, "refused a VSS connect under registration {registration}: {}", e.message);
             }
             let _ = resp_tx.send(resp);
         }
-        VSSMessage::Call(handle, call) => {
-            let admitted = asm.vss_fence.lock().unwrap().admit(handle);
-            match admitted {
-                Ok(()) => handle_call(asm, call),
-                Err(e) => {
-                    info!(target: VSS_RPC, "refused a VSS call on a handle under registration {} (session {}): {}", handle.registration, handle.session, e.message);
-                    refuse_call(call, e);
-                }
+        VSSMessage::Call(handle, call) => match fence.admit(handle) {
+            Ok(()) => handle_call(asm, call),
+            Err(e) => {
+                info!(target: VSS_RPC, "refused a VSS call on a handle under registration {} (session {}): {}", handle.registration, handle.session, e.message);
+                refuse_call(call, e);
             }
-        }
+        },
+        VSSMessage::StartSession => fence.start_session(),
     }
 }
 
@@ -48,7 +49,7 @@ fn handle_message(asm: &Arc<Assembly>, msg: VSSMessage) {
 /// earlier session, may still have calls in flight; the visa service cannot
 /// recall them, so the node refuses them here, in its one serial handler.
 #[derive(Debug, Default)]
-pub struct VssFence {
+struct VssFence {
     /// Advanced at each VS-API session start. A handle connected under an
     /// earlier value is refused, whatever its registration.
     session: u64,
@@ -60,7 +61,7 @@ impl VssFence {
     /// A new VS-API session has started: every handle connected before it
     /// is ended, and registrations are judged afresh, since a visa service
     /// whose store was wiped numbers them from the start again.
-    pub fn start_session(&mut self) {
+    fn start_session(&mut self) {
         self.session += 1;
         self.highest = 0;
     }
@@ -474,9 +475,13 @@ mod tests {
 
     /// Connect a VSS handle under `registration`, as the visa service's
     /// worker does: the handle's fence, or why the node refused it.
-    fn connect(asm: &Arc<Assembly>, registration: u64) -> Result<HandleFence, ApiResponseError> {
+    fn connect(
+        asm: &Arc<Assembly>,
+        fence: &mut VssFence,
+        registration: u64,
+    ) -> Result<HandleFence, ApiResponseError> {
         let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
-        handle_message(asm, VSSMessage::Connect(registration, resp_tx));
+        handle_message(asm, fence, VSSMessage::Connect(registration, resp_tx));
         resp_rx
             .try_recv()
             .expect("a connect is answered at once")
@@ -500,15 +505,23 @@ mod tests {
     /// Send `setServices([id])` on `handle`, and return the node's answer.
     fn set_services(
         asm: &Arc<Assembly>,
+        fence: &mut VssFence,
         handle: HandleFence,
         id: &str,
     ) -> Result<(), ApiResponseError> {
         let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
         handle_message(
             asm,
+            fence,
             VSSMessage::Call(handle, VSSCall::SetServices(services(id), resp_tx)),
         );
         resp_rx.try_recv().expect("a call is answered at once")
+    }
+
+    /// Start a VS-API session, as the node's VS-API worker does: through
+    /// the handler.
+    fn start_session(asm: &Arc<Assembly>, fence: &mut VssFence) {
+        handle_message(asm, fence, VSSMessage::StartSession);
     }
 
     /// The service ids of the services list the node holds.
@@ -536,12 +549,13 @@ mod tests {
     #[test]
     fn test_a_replaced_registrations_set_services_is_refused() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
-        asm.vss_fence.lock().unwrap().start_session();
-        let r1 = connect(&asm, 10).unwrap();
-        let r2 = connect(&asm, 20).unwrap();
-        set_services(&asm, r2, "r2").unwrap();
+        let mut fence = VssFence::default();
+        start_session(&asm, &mut fence);
+        let r1 = connect(&asm, &mut fence, 10).unwrap();
+        let r2 = connect(&asm, &mut fence, 20).unwrap();
+        set_services(&asm, &mut fence, r2, "r2").unwrap();
 
-        assert_refused(set_services(&asm, r1, "r1"));
+        assert_refused(set_services(&asm, &mut fence, r1, "r1"));
         assert_eq!(held_services(&asm), ["r2"]);
     }
 
@@ -553,14 +567,16 @@ mod tests {
         let mut builder = node_builder("10.1.1.1".parse().unwrap());
         builder.visa_table = Some(visa_table::VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
-        asm.vss_fence.lock().unwrap().start_session();
-        let r1 = connect(&asm, 10).unwrap();
-        connect(&asm, 20).unwrap();
+        let mut fence = VssFence::default();
+        start_session(&asm, &mut fence);
+        let r1 = connect(&asm, &mut fence, 10).unwrap();
+        connect(&asm, &mut fence, 20).unwrap();
 
         let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
         let grant = VisaOp::Grant(new_vsapi_visa_tcp_default(8201, never_expires()));
         handle_message(
             &asm,
+            &mut fence,
             VSSMessage::Call(r1, VSSCall::PushVisaOp(vec![grant], resp_tx)),
         );
         match resp_rx.try_recv().expect("a call is answered at once") {
@@ -577,12 +593,13 @@ mod tests {
     #[test]
     fn test_a_connect_below_the_highest_registration_is_refused() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
-        asm.vss_fence.lock().unwrap().start_session();
-        connect(&asm, 20).unwrap();
+        let mut fence = VssFence::default();
+        start_session(&asm, &mut fence);
+        connect(&asm, &mut fence, 20).unwrap();
 
-        let refused = connect(&asm, 10).expect_err("the connect is refused");
+        let refused = connect(&asm, &mut fence, 10).expect_err("the connect is refused");
         assert_eq!(refused.code, ErrorCode::OutOfSync);
-        connect(&asm, 20).expect("a connect at the highest is accepted");
+        connect(&asm, &mut fence, 20).expect("a connect at the highest is accepted");
     }
 
     /// A new VS-API session judges registrations afresh: a connect under a
@@ -591,12 +608,14 @@ mod tests {
     #[test]
     fn test_after_a_session_start_a_lower_registration_connects() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
-        asm.vss_fence.lock().unwrap().start_session();
-        connect(&asm, 20).unwrap();
+        let mut fence = VssFence::default();
+        start_session(&asm, &mut fence);
+        connect(&asm, &mut fence, 20).unwrap();
 
-        asm.vss_fence.lock().unwrap().start_session();
-        let handle = connect(&asm, 5).expect("a lower registration connects in a new session");
-        set_services(&asm, handle, "new").unwrap();
+        start_session(&asm, &mut fence);
+        let handle =
+            connect(&asm, &mut fence, 5).expect("a lower registration connects in a new session");
+        set_services(&asm, &mut fence, handle, "new").unwrap();
         assert_eq!(held_services(&asm), ["new"]);
     }
 
@@ -606,13 +625,49 @@ mod tests {
     #[test]
     fn test_after_a_session_start_an_older_handle_is_refused() {
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
-        asm.vss_fence.lock().unwrap().start_session();
-        let old = connect(&asm, 20).unwrap();
-        set_services(&asm, old, "old").unwrap();
+        let mut fence = VssFence::default();
+        start_session(&asm, &mut fence);
+        let old = connect(&asm, &mut fence, 20).unwrap();
+        set_services(&asm, &mut fence, old, "old").unwrap();
 
-        asm.vss_fence.lock().unwrap().start_session();
-        assert_refused(set_services(&asm, old, "stale"));
+        start_session(&asm, &mut fence);
+        assert_refused(set_services(&asm, &mut fence, old, "stale"));
         assert_eq!(held_services(&asm), ["old"]);
+    }
+
+    /// The session boundary is in the queue order: a connect queued before
+    /// the session start is judged in the old session, even when the
+    /// handler reads it after the start. So an old worker's connect under a
+    /// high registration, read late, does not lock out the new session's
+    /// worker under a low one (a visa service whose store was wiped).
+    #[test]
+    fn test_a_connect_queued_before_the_session_start_is_judged_in_the_old_session() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let mut fence = VssFence::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let (old_tx, mut old_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(VSSMessage::Connect(1000, old_tx)).unwrap();
+        tx.try_send(VSSMessage::StartSession).unwrap();
+        let (new_tx, mut new_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(VSSMessage::Connect(5, new_tx)).unwrap();
+        while let Ok(msg) = rx.try_recv() {
+            handle_message(&asm, &mut fence, msg);
+        }
+
+        let old = HandleFence {
+            registration: 1000,
+            session: old_rx.try_recv().unwrap().expect("accepted in its session"),
+        };
+        let new = HandleFence {
+            registration: 5,
+            session: new_rx
+                .try_recv()
+                .unwrap()
+                .expect("the new session's connect is accepted"),
+        };
+        set_services(&asm, &mut fence, new, "new").unwrap();
+        assert_refused(set_services(&asm, &mut fence, old, "old"));
+        assert_eq!(held_services(&asm), ["new"]);
     }
 
     /// An `AAA_PREFIX` configuration parameter.

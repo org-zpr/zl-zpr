@@ -76,10 +76,6 @@ pub struct Assembly {
     /// (`vs_worker`). A joining Zode refuses a bootstrap-visa hand-off while
     /// it is set (ZODE_LINKS.md J4).
     pub vs_session_up: std::sync::atomic::AtomicBool,
-    /// Node only: which visa service worker this node hears on its VSS,
-    /// judged in the one VSS handler ([crate::vss_worker::VssFence]). Its
-    /// session advances at each VS-API session start (`vs_worker`).
-    pub vss_fence: Mutex<crate::vss_worker::VssFence>,
     /// Node only (zl-zipline#252): the Zode link whose bootstrap-visa
     /// hand-off this joiner installed, or `None`. Set when a hand-off is
     /// installed and cleared when that link is lost (rule 9), so the VS-API
@@ -1391,7 +1387,6 @@ pub mod test {
             vs_auth_services: std::sync::RwLock::new(AuthServicesList::default()),
             self_reauth_in_flight: std::sync::atomic::AtomicBool::new(false),
             vs_session_up: std::sync::atomic::AtomicBool::new(false),
-            vss_fence: Default::default(),
             bootstrap_handoff: Default::default(),
             relay_named_by_topology: std::sync::atomic::AtomicBool::new(false),
             capture_queue,
