@@ -564,3 +564,37 @@ async fn test_a_late_ping_registers_nothing_after_a_disconnect() {
     })
     .await;
 }
+
+/// A services list whose push got no ack may have reached the node, so the
+/// worker no longer knows what the node holds: `a` acked "first", was sent
+/// "second" with no ack, and when an install brings back "first", `a` is
+/// sent it again.
+#[tokio::test]
+async fn test_services_are_sent_again_after_a_push_without_an_ack() {
+    local(async {
+        let base = net(13);
+        let (h, nodes) = joined(&with_oidc(base.clone(), "first")).await;
+        let a = &nodes[1];
+        wait_services(&a.vss, &["first"]).await;
+
+        a.vss.set_reply(Reply::Refuse);
+        assert!(
+            h.install(&with_oidc(base.clone(), "second"))
+                .await
+                .is_success()
+        );
+        wait_services(&a.vss, &["second"]).await;
+        let before = a.vss.received().len();
+
+        a.vss.set_reply(Reply::Ack);
+        assert!(h.install(&with_oidc(base, "first")).await.is_success());
+        a.vss
+            .wait_for("\"first\" sent again", |msgs| {
+                services_sent(&msgs[before..])
+                    .contains(&vec!["first".to_string()])
+                    .then_some(())
+            })
+            .await;
+    })
+    .await;
+}

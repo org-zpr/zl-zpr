@@ -82,9 +82,20 @@ impl AuthRequests {
     }
 
     /// `node` acked `sent`, a batch [Self::pending] returned: remove each of
-    /// its entries that was not recorded again since.
-    pub fn acked(&self, kind: AuthRequest, node: &IpAddr, sent: &Pending) {
+    /// its entries that was not recorded again since, if `counts` (asked
+    /// under this store's lock) says the ack still counts: it came from the
+    /// VSS that serves the node now.
+    pub fn acked(
+        &self,
+        kind: AuthRequest,
+        node: &IpAddr,
+        sent: &Pending,
+        counts: impl FnOnce() -> bool,
+    ) {
         let mut inner = self.inner.lock().unwrap();
+        if !counts() {
+            return;
+        }
         let Some(pending) = inner.pending.get_mut(&(*node, kind)) else {
             return;
         };
@@ -127,12 +138,24 @@ mod tests {
         assert_eq!(sent.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [x, y]);
 
         requests.add(AuthRequest::Revoke, node, &[y]);
-        requests.acked(AuthRequest::Revoke, &node, &sent);
+        requests.acked(AuthRequest::Revoke, &node, &sent, || true);
         let left = requests.pending(AuthRequest::Revoke, &node);
         assert_eq!(left.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [y]);
 
-        requests.acked(AuthRequest::Revoke, &node, &left);
+        requests.acked(AuthRequest::Revoke, &node, &left, || true);
         assert!(requests.pending(AuthRequest::Revoke, &node).is_empty());
+    }
+
+    /// An ack that does not count (from a VSS a later registration
+    /// replaced) removes nothing.
+    #[test]
+    fn test_an_ack_that_does_not_count_removes_nothing() {
+        let requests = AuthRequests::default();
+        let (node, x) = (ip("fd5a::1"), ip("fd5a::2"));
+        requests.add(AuthRequest::Reauthenticate, node, &[x]);
+        let sent = requests.pending(AuthRequest::Reauthenticate, &node);
+        requests.acked(AuthRequest::Reauthenticate, &node, &sent, || false);
+        assert_eq!(requests.pending(AuthRequest::Reauthenticate, &node), sent);
     }
 
     /// The kinds and the nodes are kept apart, and forgetting a node drops

@@ -39,8 +39,9 @@ const PING_MIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// What the node acked of the state that is acked by content: its
 /// configuration (the AAA network, the one parameter it carries) and the
 /// services list, as last sent and acked under this worker. `None` until
-/// the first ack, so a new worker sends both once. The topology is acked by
-/// version instead ([crate::node_topology]).
+/// the first ack, so a new worker sends both once, and again after a send
+/// that got no ack, which may have reached the node. The topology is acked
+/// by version instead ([crate::node_topology]).
 #[derive(Debug, Default)]
 struct Acked {
     aaa_net: Option<String>,
@@ -173,13 +174,20 @@ pub async fn vss_worker_loop(
             }
 
             () = &mut ping_timeout => {
+                if !is_current(&asm, &node, registration) {
+                    info!(target: VSS, "VSS worker for {node_addr} under registration {registration} is no longer the node's; exiting");
+                    break;
+                }
                 let ping_dur = PING_MIN_TIMEOUT + Duration::from_secs(ping_failures);
                 match rpc_with_timeout("ping", ping_dur, vss_handle.ping_request().send().promise).await {
                     Ok(ping_response_rdr) => {
                         match ping_response_rdr.get().unwrap().get_res().unwrap().which().unwrap() {
                             v1::ok_or_error::Which::Ok(_) => {
                                 trace!(target: VSS, "ping to VSS at {} succeeded", node_addr);
-                                asm.actor_mgr.update_node_last_seen(&node).await.ok(); // Ignore errors.
+                                // Liveness counts only from the VSS that serves the node now.
+                                if is_current(&asm, &node, registration) {
+                                    asm.actor_mgr.update_node_last_seen(&node).await.ok(); // Ignore errors.
+                                }
                                 ping_failures = 0;
                             }
                             v1::ok_or_error::Which::Error(err_rdr) => {
@@ -395,6 +403,9 @@ async fn do_housekeeping(
         warn!(target: VSS, "core visa renewal for node {node_addr} failed, retrying next heartbeat: {e}");
     }
 
+    if !is_current(asm, node_addr, registration) {
+        return;
+    }
     send_pending_visas(asm, node_addr, vss_handle).await;
     if !is_current(asm, node_addr, registration) {
         return;
@@ -433,18 +444,21 @@ async fn push_desired(
         if !current() {
             return;
         }
-        send_auth_requests(asm, node_addr, kind, vss_handle).await;
+        send_auth_requests(asm, node_addr, registration, kind, vss_handle).await;
     }
 }
 
 /// Send `node_addr` the requests of `kind` pending for it
-/// ([crate::node_auth::AuthRequests]), and remove them once it acks. An
+/// ([crate::node_auth::AuthRequests]), and remove them once it acks under the
+/// worker's `registration`, if that is still current: an ack from a VSS a
+/// later registration replaced counts for nothing, as a topology ack does. An
 /// answered request is acked whole: the node skips the addresses it does not
 /// know (contract K1), and would skip them again. A refusal or a failed call
 /// leaves them pending, for the next push.
 async fn send_auth_requests(
     asm: &Assembly,
     node_addr: &IpAddr,
+    registration: u64,
     kind: AuthRequest,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
@@ -460,7 +474,9 @@ async fn send_auth_requests(
     match answered {
         Ok(processed) => {
             debug!(target: VSS, "node {node_addr} acked {kind:?} of {processed} of {:?}", addrs);
-            asm.auth_requests.acked(kind, node_addr, &sent);
+            asm.auth_requests.acked(kind, node_addr, &sent, || {
+                is_current(asm, node_addr, registration)
+            });
         }
         Err(e) => {
             warn!(target: VSS, "node {node_addr} did not ack {kind:?} of {addrs:?}, sending it again: {e}");
@@ -591,6 +607,8 @@ async fn send_configuration(
             acked.aaa_net = Some(aaa_net);
         }
         Err(e) => {
+            // It may have reached the node: what the node holds is unknown.
+            acked.aaa_net = None;
             warn!(target: VSS, "failed to configure VSS at {node_addr}: {e}");
             asm.counters.incr(CounterType::VssErrors);
         }
@@ -605,13 +623,15 @@ async fn send_services(
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    let services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
+    let mut services = match asm.actor_mgr.get_auth_services_list(asm.clone()).await {
         Ok(services) => services,
         Err(e) => {
             warn!(target: VSS, "failed to get auth services list for VSS at {}: {}", node_addr, e);
             return;
         }
     };
+    // Policy lists them in no fixed order: compare and send them in one.
+    services.sort_by(|x, y| x.service_id.cmp(&y.service_id));
     if acked.services.as_ref() == Some(&services) {
         return;
     }
@@ -622,6 +642,8 @@ async fn send_services(
             acked.services = Some(services);
         }
         Err(e) => {
+            // It may have reached the node: what the node holds is unknown.
+            acked.services = None;
             error!(target: VSS, "failed to send auth services list to VSS at {}: {}", node_addr, e);
             asm.counters.incr(CounterType::VssErrors);
         }
