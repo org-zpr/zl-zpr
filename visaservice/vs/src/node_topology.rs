@@ -203,7 +203,9 @@ impl NodeTopologies {
     /// checked: an operation that ends a registration forgets it before it
     /// publishes anything the node must not get ([Self::forget]). The pending
     /// authentication requests are not read here: their lock is taken before
-    /// this one ([crate::node_auth::AuthRequests::acked]).
+    /// this one ([crate::node_auth::AuthRequests::acked]), and the worker
+    /// reads them before calling this, so the policy it gets is never older
+    /// than the install that recorded them ([crate::vss_worker]).
     pub fn deliverable(
         &self,
         asm: &Assembly,

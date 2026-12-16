@@ -318,7 +318,8 @@ async fn test_an_auth_revocation_is_sent_until_acked() {
 
 /// An install's re-authentication request is desired state: each node the
 /// install keeps is to be asked, and stays to be asked while it refuses the
-/// request, until it acks it.
+/// request, until it acks it. The install leaves the services list as it
+/// was, so the node holds it while refusing.
 #[tokio::test]
 async fn test_an_install_asks_each_node_to_reauthenticate_until_acked() {
     local(async {
@@ -327,7 +328,7 @@ async fn test_an_install_asks_each_node_to_reauthenticate_until_acked() {
         let (a, b) = (&nodes[1], &nodes[2]);
 
         a.vss.set_reply(Reply::Refuse);
-        assert!(h.install(&with_oidc(base, "idp")).await.is_success());
+        assert!(h.install(&base).await.is_success());
         a.vss
             .wait_for("a's re-authentication request, refused", |msgs| {
                 (auth_calls(msgs, AuthRequest::Reauthenticate, a.addr) > 0).then_some(())
@@ -941,6 +942,61 @@ async fn test_a_ping_after_a_restart_registers_once() {
         );
         assert_eq!(a.vss.connections(), 1, "workers that connected to a");
         wait_converged(&h, a.addr).await;
+    })
+    .await;
+}
+
+/// Assert that each `requestAuthentication` naming `actor` in `msgs` was
+/// preceded by a `setServices` and that the last one before it named
+/// exactly `want`: the node held `want` when it was asked to re-authenticate.
+fn assert_reauth_follows_services(msgs: &[NodeMsg], actor: IpAddr, want: &[&str]) {
+    let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+    let mut held: Option<Vec<String>> = None;
+    for msg in msgs {
+        match msg {
+            NodeMsg::Services(svcs) => held = Some(ids(svcs)),
+            NodeMsg::RequestAuth(addrs) if addrs.contains(&actor) => assert_eq!(
+                held.as_ref(),
+                Some(&want),
+                "{actor} was asked to re-authenticate while holding services {held:?}: {msgs:?}"
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// A re-authentication request never reaches a node ahead of its install's
+/// services list: `a`'s worker is held in a push after it read the policy,
+/// an install declares an identity provider, and once released, `a` is
+/// asked to re-authenticate only after it was sent the list naming it.
+#[tokio::test]
+async fn test_a_reauth_request_never_rides_with_an_older_services_list() {
+    use crate::visareq_worker::race_gate::{self, Point};
+    local(async {
+        let base = net(22);
+        let (h, nodes) = joined(&base).await;
+        let a = &nodes[1];
+        let before = a.vss.received().len();
+
+        let (parked, resume) = race_gate::arm(a.addr, Point::AfterSendCheck);
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("a's worker must reach the gate");
+        race_gate::disarm(&a.addr);
+        assert!(h.install(&with_oidc(base, "idp")).await.is_success());
+        resume.notify_one();
+
+        crate::test_harness::eventually("a acked the request", || async {
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Reauthenticate, &a.addr)
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+        let after = a.vss.received().split_off(before);
+        assert!(auth_calls(&after, AuthRequest::Reauthenticate, a.addr) > 0);
+        assert_reauth_follows_services(&after, a.addr, &["idp"]);
     })
     .await;
 }

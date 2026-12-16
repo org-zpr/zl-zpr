@@ -419,6 +419,15 @@ async fn do_housekeeping(
 /// ([crate::node_topology::NodeTopologies::deliverable]), so the node is sent
 /// nothing an install that cut it off published: that install forgot the
 /// registration first.
+///
+/// The pending authentication requests are read before that step (their
+/// lock comes first), and the re-authentication requests are sent only once
+/// the node holds the services list built from that step's policy. An
+/// install publishes its policy before it records its requests, so a request
+/// read first was recorded under the policy read after it or an older one:
+/// the node is never asked to re-authenticate ahead of its install's
+/// services list. A node that has not acked the list keeps the requests
+/// pending for the next push. Revocations do not depend on the list.
 async fn push_desired(
     acked: &mut Acked,
     asm: &Arc<Assembly>,
@@ -426,6 +435,10 @@ async fn push_desired(
     registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
+    let revokes = asm.auth_requests.pending(AuthRequest::Revoke, node_addr);
+    let reauths = asm
+        .auth_requests
+        .pending(AuthRequest::Reauthenticate, node_addr);
     let Some(deliverable) = asm
         .node_topologies
         .deliverable(asm, node_addr, registration)
@@ -439,22 +452,25 @@ async fn push_desired(
     )
     .await;
     send_configuration(acked, asm, node_addr, vss_handle).await;
-    send_services(acked, asm, &deliverable.policy, node_addr, vss_handle).await;
+    let holds_services =
+        send_services(acked, asm, &deliverable.policy, node_addr, vss_handle).await;
     if let Some((version, links)) = deliverable.topology {
         send_topology(asm, node_addr, registration, version, &links, vss_handle).await;
     }
-    // The pending requests are read outside that step (their lock comes
-    // first), and are acked only under the current registration.
-    for kind in [AuthRequest::Revoke, AuthRequest::Reauthenticate] {
+    let mut batches = vec![(AuthRequest::Revoke, revokes)];
+    if holds_services {
+        batches.push((AuthRequest::Reauthenticate, reauths));
+    }
+    for (kind, sent) in batches {
         if !is_current(asm, node_addr, registration) {
             return;
         }
-        send_auth_requests(asm, node_addr, registration, kind, vss_handle).await;
+        send_auth_requests(asm, node_addr, registration, kind, &sent, vss_handle).await;
     }
 }
 
-/// Send `node_addr` the requests of `kind` pending for it
-/// ([crate::node_auth::AuthRequests]), and remove them once it acks under the
+/// Send `node_addr` the batch `sent` of requests of `kind` pending for it
+/// ([crate::node_auth::AuthRequests::pending]), and remove them once it acks under the
 /// worker's `registration`, if that is still current: an ack from a VSS a
 /// later registration replaced counts for nothing, as a topology ack does. An
 /// answered request is acked whole: the node skips the addresses it does not
@@ -466,9 +482,9 @@ async fn send_auth_requests(
     node_addr: &IpAddr,
     registration: u64,
     kind: AuthRequest,
+    sent: &crate::node_auth::Pending,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    let sent = asm.auth_requests.pending(kind, node_addr);
     if sent.is_empty() {
         return;
     }
@@ -480,7 +496,7 @@ async fn send_auth_requests(
     match answered {
         Ok(processed) => {
             debug!(target: VSS, "node {node_addr} acked {kind:?} of {processed} of {:?}", addrs);
-            asm.auth_requests.acked(kind, node_addr, &sent, || {
+            asm.auth_requests.acked(kind, node_addr, sent, || {
                 is_current(asm, node_addr, registration)
             });
         }
@@ -622,31 +638,34 @@ async fn send_configuration(
 }
 
 /// Send `node_addr` the authentication services list of `policy` if it
-/// differs from the one the node last acked ([Acked]).
+/// differs from the one the node last acked ([Acked]). Returns whether the
+/// node holds that list now: it acked it in this call or earlier.
 async fn send_services(
     acked: &mut Acked,
     asm: &Assembly,
     policy: &PolicySnapshot,
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
-) {
+) -> bool {
     let mut services = crate::actor_mgr::auth_services_list(policy.policy());
     // Policy lists them in no fixed order: compare and send them in one.
     services.sort_by(|x, y| x.service_id.cmp(&y.service_id));
     if acked.services.as_ref() == Some(&services) {
-        return;
+        return true;
     }
     debug!(target: VSS, "sending auth services list ({} entries) to VSS at {}", services.len(), node_addr);
     match vss_do_set_services(vss_handle, &services).await {
         Ok(()) => {
             debug!(target: VSS, "auth services list sent to VSS at {}", node_addr);
             acked.services = Some(services);
+            true
         }
         Err(e) => {
             // It may have reached the node: what the node holds is unknown.
             acked.services = None;
             error!(target: VSS, "failed to send auth services list to VSS at {}: {}", node_addr, e);
             asm.counters.incr(CounterType::VssErrors);
+            false
         }
     }
 }
