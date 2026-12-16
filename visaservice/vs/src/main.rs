@@ -41,6 +41,7 @@ mod loaded_policy;
 mod logging;
 mod login_nonce;
 mod net_mgr;
+mod node_topology;
 /// Offline OIDC id_token validation (consumed by the connect path in
 /// OIDC-C4/C5; until then only its own tests exercise it).
 #[allow(dead_code)]
@@ -492,6 +493,7 @@ async fn main() -> std::process::ExitCode {
         deny_log: Default::default(),
         observed_substrate: Default::default(),
         lan_candidates: Default::default(),
+        node_topologies: Default::default(),
         revocations,
         journal,
         denylist,

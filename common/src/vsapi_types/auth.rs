@@ -3,14 +3,14 @@ use std::net::IpAddr;
 use crate::vsapi::v1;
 
 /// Blob passed with a ConnectRequest
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AuthBlob {
     SS(SelfSignedBlob),
     AC(AuthCodeBlob),
     Oidc(OidcBlob),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SelfSignedBlob {
     pub alg: ChallengeAlg,
     pub challenge: Vec<u8>,
@@ -19,7 +19,7 @@ pub struct SelfSignedBlob {
     pub signature: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AuthCodeBlob {
     pub asa_addr: IpAddr,
     pub code: String,
@@ -39,7 +39,7 @@ pub struct OidcBlob {
     pub nonce: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub enum ChallengeAlg {
     #[default]
     RsaSha256Pkcs1v15,

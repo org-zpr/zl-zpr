@@ -22,7 +22,6 @@ use libeval::actor::Actor;
 use libeval::attribute::{Attribute, key};
 use tracing::{debug, info, warn};
 
-use super::mark::Scope;
 use super::reauthorize;
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
@@ -60,13 +59,12 @@ pub struct Join {
     joined: Arc<OnceLock<Joined>>,
 }
 
-/// A join that applied: the node as it joined, and the peers whose failed
-/// pairs it cleared, for the caller to tell
-/// ([crate::vsapi_worker::repropose_links_to_peers]).
+/// A join that applied: the node as it joined. Its peers learn of it from the
+/// topology refresh that follows the join on the applier
+/// ([crate::node_topology]), whether or not the caller is still there.
 #[derive(Debug, Clone)]
 pub struct Joined {
     pub actor: Actor,
-    pub cleared_pairs: Vec<IpAddr>,
 }
 
 impl Join {
@@ -202,7 +200,14 @@ pub(super) async fn run(
         .iter()
         .chain(reads.iter().flat_map(|reads| &reads.docked))
         .copied();
-    let in_progress = asm.journal.mark.begin(Scope::Actors(scope.collect()));
+    // A fresh join drops the node's copy of every visa routed through it
+    // (`plan_reset`), so it declares the node's links as well; a reconnect
+    // drops no copy.
+    let links = match preset {
+        Some(addr) if !request.reconnect => asm.topo_mgr.link_pairs_of([&addr]),
+        _ => Default::default(),
+    };
+    let in_progress = asm.journal.mark.begin_removal(scope.collect(), links);
     // A join at the address it carries can drop attributes of the actor
     // stored there, and then judges that actor's visas
     // ([reauthorize::no_longer_allowed]), which needs the port the node
@@ -652,6 +657,10 @@ fn apply(
         }
         asm.actor_mgr.forget_reset_node(&addr, &plan.removed);
         asm.topo_mgr.forget_node(topo, &addr);
+        // A fresh process holds no topology: until it registers its VSS and
+        // acks one, its peers are not told to dial it. A reconnect keeps its
+        // registration, and its VSS worker keeps serving it.
+        asm.node_topologies.forget(&addr);
     }
     if plan.docks_vs
         && asm
@@ -669,13 +678,9 @@ fn apply(
     }
     // A new connect, reconnect or reset is a pair change (failed pairs
     // cleared, R13a; pair keys rotated; the LAN candidate recorded). The
-    // caller tells the peers.
-    let cleared_pairs =
-        crate::vsapi_worker::session_start_pair_change(asm, topo, &addr, request.lan_addr);
-    Joined {
-        actor,
-        cleared_pairs,
-    }
+    // refresh after the join tells the peers.
+    crate::vsapi_worker::session_start_pair_change(asm, topo, &addr, request.lan_addr);
+    Joined { actor }
 }
 
 #[cfg(test)]
@@ -897,18 +902,14 @@ pub(crate) mod tests {
             .expect("the join must reach its plan");
         race_gate::disarm(&node);
         assert_eq!(
-            crate::vss_worker::known_substrate_addr(&asm, None, &node)
-                .await
-                .unwrap(),
+            crate::vss_worker::known_substrate_addr(&asm, None, &node).unwrap(),
             None,
             "a peer's topology built now does not name the joiner"
         );
         resume.notify_one();
         assert!(joining.await.unwrap().unwrap().is_ok(), "the join applies");
         assert_eq!(
-            crate::vss_worker::known_substrate_addr(&asm, None, &node)
-                .await
-                .unwrap(),
+            crate::vss_worker::known_substrate_addr(&asm, None, &node).unwrap(),
             Some(observed),
             "once joined, it is named at its observed address"
         );
@@ -967,15 +968,57 @@ pub(crate) mod tests {
             .expect("the join must reach its plan");
         race_gate::disarm(&node);
         assert!(
-            asm.journal.mark.overlapped(start, &[node]),
+            asm.journal.mark.overlapped_endpoints(start, &[node]),
             "a visa of the node overlaps"
         );
         assert!(
-            !asm.journal.mark.overlapped(start, &[other]),
+            !asm.journal.mark.overlapped_endpoints(start, &[other]),
             "a visa of another actor does not"
         );
         resume.notify_one();
         assert!(rejoin.await.unwrap().unwrap().is_ok());
+    }
+
+    /// A fresh rejoin drops the node's copy of every visa routed through it,
+    /// so it declares the node's links: from its plan on, a visa routed
+    /// through the node is overlapped, though neither end is it. A reconnect
+    /// drops no copy and declares only actors.
+    #[tokio::test]
+    async fn test_a_fresh_rejoin_marks_the_links_of_the_node() {
+        local(async {
+            let (h, _net, nodes) = crate::journal::topology::tests::settled(27).await;
+            let (relay, a, b) = (nodes[0].addr, nodes[1].addr, nodes[2].addr);
+            let actor = h
+                .asm
+                .actor_mgr
+                .actor_reader()
+                .get_actor_by_zpr_addr(&a)
+                .unwrap();
+            let through_a = crate::journal::mark::VisaReach {
+                endpoints: &[relay, b],
+                path: &[relay, a, b],
+            };
+            for (reconnect, overlaps) in [(true, false), (false, true)] {
+                let reading = h.asm.journal.mark.read();
+                let (parked, resume) = race_gate::arm(a, race_gate::Point::AfterPlan);
+                let rejoin = tokio::task::spawn_local({
+                    let (asm, actor) = (h.asm.clone(), actor.clone());
+                    async move { join_actor(&asm, &actor, reconnect).await }
+                });
+                tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                    .await
+                    .expect("the join must reach its plan");
+                race_gate::disarm(&a);
+                assert_eq!(
+                    h.asm.journal.mark.overlapped(reading.start(), through_a),
+                    overlaps,
+                    "reconnect {reconnect}: a visa routed through the node"
+                );
+                resume.notify_one();
+                assert!(rejoin.await.unwrap().unwrap().is_ok());
+            }
+        })
+        .await;
     }
 
     /// Codex review: a fresh rejoin of a node whose actor is gone but whose

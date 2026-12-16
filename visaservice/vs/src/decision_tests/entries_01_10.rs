@@ -389,7 +389,7 @@ async fn e08_a_hung_node_delays_only_its_own_pushes() {
         wait_configured(&a.vss).await;
         wait_configured(&b.vss).await;
         a.vss.set_reply(Reply::Hang);
-        let a_baseline = topologies(&a.vss.received());
+        let a_baseline = a.vss.received().len();
 
         let mut next = net.clone();
         for round in 1..=2 {
@@ -403,8 +403,8 @@ async fn e08_a_hung_node_delays_only_its_own_pushes() {
             if round == 1 {
                 // The install's push reached `a`, which never answers it.
                 a.vss
-                    .wait_for("an install's topology push to a", |msgs| {
-                        (topologies(msgs) > a_baseline).then_some(())
+                    .wait_for("an install's push to a", |msgs| {
+                        (msgs.len() > a_baseline).then_some(())
                     })
                     .await;
             }

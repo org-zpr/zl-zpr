@@ -4106,6 +4106,7 @@ pub(crate) mod tests {
                 asm.clone(),
                 &node_addr,
                 &vss_addr,
+                1,
                 std::time::Duration::from_secs(3600),
             )
             .unwrap();

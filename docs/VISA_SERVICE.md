@@ -513,12 +513,12 @@ ZBOLT.md's.
   pair needs one, under the map's own lock, so both ends' topologies carry
   the same key. It is rotated at a session start of either end
   (`session_start_pair_change` in `vs/src/vsapi_worker.rs`, under the topology
-  guard and before any topology is built for the session). The re-proposal to
-  the peers that every session start already sends hands them the new key, and
-  the node's own topology follows at its VSS worker's first sync. That first
-  sync clears failed pairs but does **not** rotate: it sends the node its
-  topology before re-proposing to the peers, so a rotation there would split
-  the keys. A node's keys are also dropped when its session ends (a
+  guard and before any topology is built for the session). The topology
+  refresh after the session's operation gives the peers a new version with the
+  new key, and the node's own topology follows once its VSS registers. The
+  node's first topology acknowledgement clears failed pairs but does **not**
+  rotate: the node already holds its topology then, so a rotation there would
+  split the keys. A node's keys are also dropped when its session ends (a
   disconnect, or a rejoin that ends the previous session:
   `session_end_pair_change`), and a pair's key when a topology build no longer
   gives the pair the LAN fields (the pair left the topology, or failed the

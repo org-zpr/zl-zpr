@@ -558,7 +558,9 @@ What the wire must carry is what the service cannot infer:
 - `setTopology` carries the topology version, and its acknowledgement echoes
   it.
 - A link-state report, including a dial's `failed`, names the link attempt
-  (the topology version that proposed the link) it reports on.
+  (the topology version that proposed the link) it reports on, and each
+  link's last loss (the Zode's loss epoch at it), so a `down` replaced by a
+  newer snapshot before it was sent is not lost.
 - A link-state report's acknowledgement means the report has committed; the
   Zode resends until it gets one.
 - Requests a caller can retry carry an operation identity.
@@ -1114,6 +1116,121 @@ to the control path keeps them passing:
   `reauth:pending`, the router edges and the actor and visa families. No new
   `DbOp`.
 
+- **A node's topology version is a log position, kept in memory (J4a).**
+  A node's desired version is the position of the operation whose apply
+  last changed the links the service computes for it, or that re-proposed
+  a pair to it; a registration (`registerVss`) starts it at the
+  registration's position. After every applied operation that can change
+  topology (every kind but a connect and a reauthorize), the applier
+  recomputes every registered node's links and bumps only those that
+  changed, to the operation's position, or one above the node's current
+  version if that is higher (a registration made at a later position
+  must not be overtaken). `setTopology` carries the version and its reply
+  echoes it; the echo is the **topology-ack** operation, superseded if it
+  comes under a registration that is not the node's current one (a
+  replaced VSS worker) or names a version at or below the acked one. A
+  worker sends only while the desired version is above the acked one, so
+  the 800 ms heartbeat commits nothing on an idle network. A fresh
+  connect (`Reset`) and a disconnect forget the node's registration; a
+  reconnect keeps it, since the Zode keeps its state and VSS worker (an
+  in-place self re-authentication registers nothing again). The state is
+  rebuilt empty at a start: nodes register again. The cost: every
+  registered node is recomputed after each such operation, an
+  O(nodes x links) pass on the applier. Tracking the nodes an operation
+  touches would narrow it, if the applier's rate ever needs it.
+- **A link is given to its owner only once the other end holds it (J4a).**
+  The owner's computed topology gives a link's `peer` only while the link
+  is up, or once the answering end has acked, under its current
+  registration, a version at or above the one at which its entry for the
+  link last changed (rule 13b keeps the owner off it until then). The
+  service keeps that version per answering end and peer (`since`): a node
+  has at most one link to a peer, so `since` is kept per peer. It depends
+  on no ack, as the delivery condition never touches the answering
+  end's entry. Every change bumps, a version names one link list, and acks
+  only rise, so an ack counts if the answerer acked at or above the
+  version at which its entry last changed: it then holds its current
+  entry, whether the link was removed and re-added, changed in place, or
+  an ack was lost or came late. The refresh runs in two passes: the first
+  computes every node's links and moves `since` (bumping the node) for
+  each entry it does not own that is new or changed; the second applies
+  the condition to every owner's links, reading only the acks and `since`
+  the first left, and bumps an owner whose links differ. A re-proposal
+  bumps the answering end without changing its entry, so it does not hold
+  the owner back. The answerer's ack bumps the owner through the refresh
+  above. This closes org-zpr/zl-zipline#323's "re-proposal before the
+  corrected topology".
+- **A link attempt is named by the owner's topology version (J4a, gate
+  answer `owner-window`).** The service records, per pair, the owner's
+  version at which it last proposed the pair (`proposed[pair]`): at every
+  bump of the owner, for every link it owns, with or without its `peer`.
+  Holding a link back changes the owner's entry, and the Zode forgets the
+  link's record when it applies that (rule 13b), so an attempt from before
+  is over. Each `failed` entry carries the
+  attempt it reports on: the version that opened the owner's window, or
+  the newest version applied while it was open (a re-proposal in the middle
+  of a window must not leave the attempt older than the proposal). A
+  `failed` whose attempt is below `proposed[pair]` is stale and ignored
+  (#323's "late `failed`").
+- **A link-state report is an operation, ordered by a sequence number
+  (J4a, gate answer `retried-only`).** `reportLinkStates` carries `seq`,
+  increasing within a VS-API session. The plan supersedes a report from a
+  session that is not the node's current one (`authRequired`) and one at or
+  below the session's last applied `seq` (answered `ok`, so the node stops
+  resending it). The links the report takes down are worked out in the
+  plan; the revoke records of every visa whose path crosses one of them are
+  in the report's commit, under a mark scoped to those links. The apply
+  stores the snapshot, which takes the links down in the router, and
+  schedules the re-proposal and departure timers, which queue operations of
+  their own. A Zode resends a report until it is acknowledged; the newest
+  snapshot replaces an unacknowledged older one (`docs/ZODE_LINKS.md`,
+  "Reporting contract"). That replacement, and the merge at the queue's
+  cap, lose no transition: each entry carries `lost`, the Zode's loss epoch
+  at its last loss of the link, and the plan counts an entry whose `lost` is
+  above the stored one as a link that went down, whatever its state now. The
+  service infers no event from two snapshots in a row. A `failed` report now gives both ends a topology
+  without the failed link, through the refresh after its apply: it opens no
+  attempt, so the two cannot loop.
+- **A re-proposal is an operation (J4a).** A newly listed `down` of a direct
+  link queues, after `LINK_REPROPOSE_DELAY`, the re-proposal of the pair at
+  the owner's version at report time. It is superseded if the pair left
+  policy, an end is the relay, the pair was reported failed or is up again,
+  the owner has no registered VSS, or the pair was proposed above that
+  version since. Its apply moves the owner's desired version to its
+  position and records the proposal. It bumps both ends: the answering
+  end's links do not change, but it applies the new version, which re-arms
+  its side of the link (a ZBOLT punch run and answering window restart on
+  every topology a Zode applies).
+- **Identities only where a node retries without an answer (J4a, gate
+  answer `retried-only`).** `registerVss` and `reauthorize` carry `opId`, 16
+  bytes, and the service makes the operation's identity a version 8 UUID
+  over a fixed label, the node's CN and the `opId` (as admin identities, under
+  another label), so one node cannot name another's operation. The node
+  uses a new `opId` for every request and sends the same one again only
+  after a try that timed out on the same session; any answer, an error
+  included, ends the request. A handler first looks for the identity's
+  outcome (a pending operation is joined), so a retry is answered with the
+  first try's outcome without its blobs being checked again (a login's
+  nonce is spent once the request is handed to the journal). A node's
+  timeout cancels its call: a first try cancelled before that handover has
+  committed nothing, and hands a login's nonce back, so the retry runs as a
+  first try (`registerVss` spends nothing single-use in its preparation).
+  The outcome record of a reauthorize keeps the
+  authentication expiry it granted; that of a `registerVss` keeps the id of
+  the VSS visa it prepared, and a retry reads that visa from the store.
+  Neither holds key material. A retried join, connect or bootstrap request
+  is a new operation that supersedes the first, as before.
+- **Narrow mark scopes (J4a, gate answer `narrow`).** The actor scope covers
+  a visa by its endpoints only: its source, its destination and the node
+  that requested it, so a login on a transit Zode refuses nothing it merely
+  carries. A links scope covers a visa whose recorded path has the pair
+  adjacent, in either order. An operation that removes a node (a
+  disconnect, a denylist add's teardown, a bootstrap request's end of the
+  previous join) declares the node's router links as well as its actors,
+  and so does a fresh (`reset`) join, which drops the node's copy of every
+  visa routed through it. A reconnect declares only actors.
+  The install keeps the `All` scope. The journal summary of an operation
+  scoped to links names them by address pair (`a <-> b`).
+
 ## Implementation status
 
 Nothing in this document is implemented on `main` yet; the work is tracked in
@@ -1139,8 +1256,8 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   docking carries its epoch, and `notifyDisconnect` compares epochs.
 - The bootstrap pair is minted in its plan; the VS-API pair and the VSS visa
   are issued on the visa path after their operation applies.
-- The in-progress mark replaces the revocation generation, scoped to actors
-  or to every visa; link scopes come with link-state reports. Its writers
+- The in-progress mark replaces the revocation generation, scoped to
+  actors (endpoints only), to links or to every visa. Its writers
   are the applier and, until obligations go, the revocation ledger's
   passes, which set it for every visa. The commit check refuses an overlapped
   visa request (Design decisions, above). Only administrative
@@ -1152,10 +1269,7 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   a bootstrap request. A caller never waits for the applier while it holds
   one of them: the departure check, `notifyDisconnect`, the VS-API
   handlers and the admin handlers release their guards before they queue.
-- Known gaps, left to later steps: the work a join or `open` does after its
-  operation applies (telling peers about cleared pairs, issuing the VS-API
-  pair) runs in the request, so a caller that goes away skips it until the
-  node's next session start; a re-registration that fails to get its VSS
+- Known gaps, left to later steps: a re-registration that fails to get its VSS
   visa has already replaced the node's VSS worker, and the node registers
   again; a join reads its peers' node records one round trip each.
 - The denylist is on the applier (J3a, org-zpr/zl-zipline#358): held in
@@ -1173,6 +1287,13 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
 - Left to J3 to J5 (the plan's J2 checkpoint note): every operation that
   writes an actor with unknown trusted-service attributes revokes its visas
   unjudged, except those that follow the join; an operation that can revoke
-  nothing puts up no mark; the actor scope also matches path nodes, and an
-  endpoint-only scope would narrow it.
+  nothing puts up no mark.
+- Node messages are on the applier (J4a, org-zpr/zl-zipline#359):
+  link-state reports, topology acks and link re-proposals are operations;
+  `setTopology` carries a version, reports a sequence number and per-entry
+  attempts, and `registerVss` and `reauthorize` an `opId` (Design decisions,
+  above). The VS-API pair is still issued in the join's handler after the
+  join applies: a caller that goes away never got the join's reply, so the
+  node joins again and that join issues it. Pushes other than topology are
+  still built from the snapshot a command carries (J4b).
 - Everything else in this document is still to come.

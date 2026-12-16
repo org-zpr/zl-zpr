@@ -23,7 +23,6 @@ use libeval::actor::Actor;
 use tracing::{debug, info, warn};
 use zpr::vsapi::v1 as vsapi;
 
-use super::mark::Scope;
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{ConnectionControl, actor_session};
@@ -272,10 +271,13 @@ pub(super) async fn run(
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let docked = docked_adapters(asm, &request.addr).await;
     // The mark goes up before the plan reads the visa set, for every actor the
-    // disconnect can remove (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths
-    // consistent").
+    // disconnect can remove and, for a node, the links visas through it cross
+    // (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths consistent").
     let scope = std::iter::once(request.addr).chain(docked.iter().flatten().flatten().copied());
-    let in_progress = asm.journal.mark.begin(Scope::Actors(scope.collect()));
+    let in_progress = asm
+        .journal
+        .mark
+        .begin_removal(scope.collect(), asm.topo_mgr.link_pairs_of([&request.addr]));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 

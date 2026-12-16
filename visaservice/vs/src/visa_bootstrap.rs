@@ -513,6 +513,8 @@ mod tests {
             vec![LinkStateReport {
                 peer_cn: "a.zpr".to_string(),
                 state: LinkState::Failed,
+                attempt: 0,
+                lost: 0,
             }],
             &|| asm.policy_mgr.get_current_snapshot(),
         );

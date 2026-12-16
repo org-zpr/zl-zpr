@@ -521,8 +521,8 @@ mod tests {
             .await
             .expect("the connect must reach its plan");
         race_gate::disarm(&via);
-        assert!(asm.journal.mark.overlapped(start, &[adapter]));
-        assert!(!asm.journal.mark.overlapped(start, &[via]));
+        assert!(asm.journal.mark.overlapped_endpoints(start, &[adapter]));
+        assert!(!asm.journal.mark.overlapped_endpoints(start, &[via]));
         resume.notify_one();
         assert!(connecting.await.unwrap().unwrap().is_ok());
     }

@@ -172,6 +172,9 @@ pub async fn launch(
                 // visa service, so a Zode's own login is gone
                 // (zl-zipline#233).
                 crate::zode_login::session_replaced(&asm);
+                // Topology versions are per VS-API session: the new
+                // session's first topology applies, whatever the last one's.
+                asm.zode_links.start_session();
                 // A fresh VS-API session gets a fresh link-state snapshot
                 // (zl-zipline#250), sent before registerVss: the visa service
                 // routes a joiner's VSS only over a link both ends report up

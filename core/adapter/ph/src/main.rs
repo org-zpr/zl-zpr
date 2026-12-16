@@ -687,9 +687,9 @@ fn main() -> ExitCode {
     let report_handle = asm.vsconn.as_ref().unwrap().clone();
     js.spawn_local(crate::zode_links::run_link_state_reporter(
         asm.clone(),
-        move |reports| {
+        move |reports, seq| {
             let handle = report_handle.clone();
-            async move { handle.report_link_states(reports).await }
+            async move { handle.report_link_states(reports, seq).await }
         },
     ));
 

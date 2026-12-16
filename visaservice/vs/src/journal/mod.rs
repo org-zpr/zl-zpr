@@ -27,7 +27,9 @@
 //!    synchronously.
 //!
 //! Each kind of operation has its own module that plans, commits and applies
-//! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist]).
+//! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist],
+//! [install], [register_vss], [topology]). After an operation that can change
+//! a node's links, the applier recomputes them ([refresh_topologies]).
 //!
 //! # The interim rule
 //!
@@ -50,10 +52,12 @@ pub(crate) mod denylist;
 pub(crate) mod disconnect;
 pub(crate) mod install;
 pub(crate) mod join;
+pub(crate) mod link_state;
 pub mod mark;
 pub(crate) mod open;
 pub(crate) mod reauthorize;
 pub(crate) mod register_vss;
+pub(crate) mod topology;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -80,9 +84,11 @@ pub use disconnect::disconnect;
 pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
 pub use install::{Install, install};
 pub use join::{Join, join};
+pub use link_state::{LinkStates, report_link_states};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
 pub use register_vss::{RegisterVss, register_vss};
+pub use topology::{Repropose, TopologyAck, repropose, topology_acked};
 
 /// How many operations may wait in the queue. A caller that finds it full
 /// waits to enqueue. At the applier's measured rate this is about a second of
@@ -121,11 +127,33 @@ impl OpId {
     /// (`journal:outcome:<identity>`), and no admin identity is a minted one
     /// (their versions differ). The caller's name never reaches the store.
     pub fn of_admin(owner: &str, name: &str) -> Self {
+        Self::derived(
+            b"zpr visa service admin operation\0",
+            [owner.as_bytes(), name.as_bytes()],
+        )
+    }
+
+    /// The identity of a node's request (`registerVss`, `reauthorize`) that
+    /// the node named `wire_id`, from the node whose CN is `cn`: so the
+    /// node's retry is recognised, and another node sending the same bytes
+    /// names another operation. Made as [Self::of_admin] makes an admin
+    /// identity, under a label of its own, so no node identity is an admin
+    /// one.
+    pub fn of_node(cn: &str, wire_id: &[u8; 16]) -> Self {
+        Self::derived(
+            b"zpr visa service node operation\0",
+            [cn.as_bytes(), wire_id.as_slice()],
+        )
+    }
+
+    /// A version 8 UUID of the first 16 bytes of a SHA-256 over `label`, then
+    /// each of `parts` preceded by its length.
+    fn derived(label: &[u8], parts: [&[u8]; 2]) -> Self {
         let mut digest = openssl::sha::Sha256::new();
-        digest.update(b"zpr visa service admin operation\0");
-        for part in [owner, name] {
+        digest.update(label);
+        for part in parts {
             digest.update(&(part.len() as u64).to_be_bytes());
-            digest.update(part.as_bytes());
+            digest.update(part);
         }
         let digest = digest.finish();
         let mut bytes = [0u8; 16];
@@ -195,6 +223,21 @@ pub enum OpKind {
     Denylist(Denylist),
     /// An administrator's policy install ([install]).
     Install(Install),
+    /// A node's ack of a topology version, from its VSS worker ([topology]).
+    TopologyAck(TopologyAck),
+    /// A link proposed to its owner again after it went down ([topology]).
+    Repropose(Repropose),
+    /// A node's link-state report: its `reportLinkStates` ([link_state]).
+    LinkStates(LinkStates),
+}
+
+impl OpKind {
+    /// Whether applying an operation of this kind can change the links the
+    /// visa service gives a node ([crate::node_topology]): every kind but
+    /// those that only concern adapters.
+    fn can_change_topology(&self) -> bool {
+        !matches!(self, OpKind::Connect(_) | OpKind::Reauthorize(_))
+    }
 }
 
 /// A control operation: what it asks for, who asked, and its identity.
@@ -208,11 +251,13 @@ pub struct Operation {
 impl Operation {
     /// A new operation of `kind` asked for by `by`, with a new identity.
     pub fn new(kind: OpKind, by: Requester) -> Self {
-        Operation {
-            id: OpId::mint(),
-            by,
-            kind,
-        }
+        Self::named(OpId::mint(), kind, by)
+    }
+
+    /// An operation of `kind` asked for by `by`, with the identity `id` its
+    /// caller named.
+    pub fn named(id: OpId, kind: OpKind, by: Requester) -> Self {
+        Operation { id, by, kind }
     }
 }
 
@@ -266,6 +311,13 @@ pub enum Reply {
     /// was asked to install, so a name reused for another policy is told
     /// apart from a retry, and the vinst it gave the policy if it applied.
     PolicyInstall { phash: String, vinst: Option<u64> },
+    /// A reauthorize that applied: the actor's authentication expiry, in Unix
+    /// seconds, as the `Connection` reply carries it.
+    Reauthorized { auth_expires: u64 },
+    /// A VSS registration: the id of the VSS visa prepared for it, if the node
+    /// gets one (the relay does not), so a retry is answered with the same
+    /// visa, read from the store. Never the visa's key material.
+    VssRegistered { visa: Option<u64> },
 }
 
 /// The fields of an operation's summary that its kind decides
@@ -285,6 +337,9 @@ pub(crate) enum Invalidated {
     Actors(Vec<IpAddr>, u64),
     /// Any visa (a policy install), and how many.
     All(u64),
+    /// The visas whose paths cross these links, each an unordered pair of
+    /// node addresses, and how many.
+    Links(Vec<(IpAddr, IpAddr)>, u64),
 }
 
 /// Where the callers of a pending operation wait for its outcome: shared, so
@@ -380,10 +435,9 @@ impl Journal {
     /// identity is pending, `op` joins it and gets its outcome; if one already
     /// committed, its outcome is returned. Either way `op` is not queued.
     ///
-    /// The submissions of one identity: a node's retried request (none on
-    /// the branch yet; identities are minted per request), and the visa
-    /// service's own operations, which mint a new identity each time. A
-    /// duplicate is so far possible only by resubmitting an [Operation].
+    /// The submissions of one identity: a node's retried request (a
+    /// `reauthorize` or `registerVss` whose first try got no answer), and the
+    /// visa service's own operations, which mint a new identity each time.
     ///
     /// Once `op` is queued, the applier carries it out whether or not the
     /// caller is still waiting. A caller cancelled before that has not had it
@@ -398,12 +452,31 @@ impl Journal {
         asm: &Arc<Assembly>,
         op: Operation,
     ) -> Result<Committed, ServiceError> {
+        self.submit_handing_over(asm, op, || ()).await
+    }
+
+    /// [Self::submit], calling `handed_over` once `op` is in the journal's
+    /// hands: queued, or answered by a pending or recorded operation of its
+    /// identity. A login spends its nonce there ([crate::login_nonce]); a
+    /// caller cancelled before that point never calls it.
+    ///
+    /// ## Errors
+    /// As [Self::submit].
+    pub(crate) async fn submit_handing_over(
+        &self,
+        asm: &Arc<Assembly>,
+        op: Operation,
+        handed_over: impl FnOnce(),
+    ) -> Result<Committed, ServiceError> {
         if self.halted() {
             return Err(Self::stopped());
         }
         let joined = self.join_or_begin(op.id);
         let (reply, waiting) = match joined {
-            Err(waiting) => return waiting.await.map_err(|_| Self::stopped()),
+            Err(waiting) => {
+                handed_over();
+                return waiting.await.map_err(|_| Self::stopped());
+            }
             Ok(begun) => begun,
         };
         // Until it is queued, the operation is this call's: cancelled or
@@ -419,6 +492,7 @@ impl Journal {
             // the applier while this read waited.
             Some(_) if self.halted() => return Err(Self::stopped()),
             Some(committed) => {
+                handed_over();
                 let _ = reply.send(committed);
             }
             None => {
@@ -429,6 +503,7 @@ impl Journal {
                     .map_err(|_| Self::stopped())?;
                 // The applier answers it and ends its pending entry.
                 unqueued.disarm();
+                handed_over();
             }
         }
         drop(unqueued);
@@ -823,11 +898,19 @@ fn summary_of(op: &Operation, committed: &Committed, about: &About) -> JournalEn
                 Invalidated::Actors(actors, visas) => JournalInvalidated {
                     scope: "actors".to_string(),
                     actors: addrs(actors),
+                    links: Vec::new(),
                     visas: *visas,
                 },
                 Invalidated::All(visas) => JournalInvalidated {
                     scope: "all".to_string(),
                     actors: Vec::new(),
+                    links: Vec::new(),
+                    visas: *visas,
+                },
+                Invalidated::Links(links, visas) => JournalInvalidated {
+                    scope: "links".to_string(),
+                    actors: Vec::new(),
+                    links: links.iter().map(|(a, b)| format!("{a} <-> {b}")).collect(),
                     visas: *visas,
                 },
             }),
@@ -944,6 +1027,12 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
             return;
         };
         let carried_out = apply(&asm, &op).await;
+        if let Ok(committed) = &carried_out
+            && committed.outcome == Outcome::Applied
+            && op.kind.can_change_topology()
+        {
+            refresh_topologies(&asm, committed.position);
+        }
         // Latched before the pending entry ends, so a retry never reads the
         // outcome record of an operation that was not applied.
         if carried_out.is_err() {
@@ -970,6 +1059,18 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
     }
 }
 
+/// Recompute every registered node's links after the operation at log
+/// position `position` applied, and nudge the VSS worker of each node whose
+/// links changed ([crate::node_topology::NodeTopologies::refresh]). Part of
+/// the operation's apply: it runs before the next operation is taken.
+fn refresh_topologies(asm: &Assembly, position: u64) {
+    for node in asm.node_topologies.refresh(asm, position) {
+        if let Some(handle) = asm.vss_mgr.get_handle(&node) {
+            handle.nudge_topology();
+        }
+    }
+}
+
 /// Plan, commit and apply `op` with the module of its kind.
 ///
 /// ## Errors
@@ -985,6 +1086,9 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Reauthorize(request) => reauthorize::run(asm, op, request).await,
         OpKind::Denylist(change) => denylist::run(asm, op, change).await,
         OpKind::Install(request) => install::run(asm, op, request).await,
+        OpKind::TopologyAck(ack) => topology::run_ack(asm, op, ack).await,
+        OpKind::Repropose(request) => topology::run_repropose(asm, op, request).await,
+        OpKind::LinkStates(report) => link_state::run(asm, op, report).await,
     }
 }
 
@@ -2543,6 +2647,20 @@ mod tests {
             "the owner and the name do not run together"
         );
         assert_ne!(ours.0.get_version_num(), OpId::mint().0.get_version_num());
+    }
+
+    /// A node's request identity is scoped to its CN: the same bytes from
+    /// another node name another operation, and no node identity is an
+    /// admin one with the same parts.
+    #[test]
+    fn test_a_node_identity_is_scoped_to_its_cn() {
+        let wire = [7u8; 16];
+        let ours = OpId::of_node("zode-a.zpr", &wire);
+        assert_eq!(ours, OpId::of_node("zode-a.zpr", &wire));
+        assert_ne!(ours, OpId::of_node("zode-b.zpr", &wire));
+        assert_ne!(ours, OpId::of_node("zode-a.zpr", &[8u8; 16]));
+        let wire_text = std::str::from_utf8(&wire).unwrap();
+        assert_ne!(ours, OpId::of_admin("zode-a.zpr", wire_text));
     }
 
     /// An administrative request retried with the same identity gets the

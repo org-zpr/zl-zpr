@@ -274,10 +274,10 @@ issued through `getLoginNonce`:
 |---|---|
 | the calling node's actor address | a nonce issued to one node never serves another |
 | its VS-API session generation (`zpr.session`) | a re-authenticated node starts with no usable nonces |
-| one use, spent as soon as the request is classified as a login — before its own binding and expiry checks, the device proof and the token | a login that fails on any of them cannot be retried with it |
+| one use, taken as soon as the request is classified as a login — before its own binding and expiry checks, the device proof and the token — and spent once the login reaches a verdict or is handed to the journal; handed back only if the call is cancelled before either | a login that fails on any of them cannot be retried with it; a login whose call timed out can (the caller learned no verdict, so the hand-back is no oracle) |
 | a short lifetime (300 s) and at most 4 outstanding per node session | bounds what the visa service holds; `quotaExceeded` past it |
 
-Only the namespace-set check runs before the nonce is spent; a request with
+Only the namespace-set check runs before the nonce is taken; a request with
 the wrong blob set leaves it unspent. After the nonce, the device proof and
 the token are checked, the token exactly as on the connect path. Only the
 node renewing its own actor may gain or drop the namespace; an adapter keeps

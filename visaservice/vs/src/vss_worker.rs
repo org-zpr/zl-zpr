@@ -39,24 +39,6 @@ const PING_MIN_TIMEOUT: Duration = Duration::from_secs(1);
 struct VssState {
     last_configure: Option<Instant>,
     services_state: AgedState,
-    topology_state: AgedState,
-    /// Where this worker's first topology sync stands ([send_topology]). Tracked on its
-    /// own: `topology_state` goes back to "needs sync" after every `SetTopology` command.
-    first_sync: FirstSync,
-}
-
-/// The progress of a VSS worker's first topology sync, a pair change (R13a; see
-/// [send_topology]).
-#[derive(Debug, Default)]
-enum FirstSync {
-    /// Not attempted yet: the node's failed pairs are still to be cleared.
-    #[default]
-    Due,
-    /// Cleared, but no topology has reached the node yet. Holds the other ends of the
-    /// cleared pairs, owed a re-proposal once a send succeeds.
-    Pending(Vec<IpAddr>),
-    /// Delivered, and the node's links re-proposed to its peers.
-    Done,
 }
 
 impl VssState {
@@ -80,27 +62,6 @@ impl VssState {
     /// Indicates we have sent the services list across.
     fn mark_services_synced(&mut self) {
         self.services_state.mark_synced();
-    }
-
-    fn needs_set_topology(&self) -> bool {
-        self.topology_state.needs_sync()
-    }
-
-    /// If topology effecting this node has been updated, indicate that here.
-    /// Marking it updated makes housekeeping re-send topology if the inline
-    /// set-topology RPC fails, so the node never sticks with stale topology.
-    fn mark_topology_updated(&mut self) {
-        self.topology_state.last_update = Instant::now();
-    }
-
-    /// Indicates we have sent the topology information across.
-    fn mark_topology_synced(&mut self) {
-        self.topology_state.mark_synced();
-    }
-
-    /// The topology last sent may be out of date: housekeeping sends it again.
-    fn mark_topology_stale(&mut self) {
-        self.topology_state.last_sync = None;
     }
 }
 
@@ -132,9 +93,12 @@ impl Default for AgedState {
 /// Run-loop for a thread that manages a VSS connection to a node.
 ///
 /// `node_addr` is the nodes ZPR address and the socket that its VSS is listening on.
+/// `registration` is the node's VSS registration this worker serves
+/// ([crate::node_topology]).
 pub async fn vss_worker_loop(
     asm: Arc<Assembly>,
     node_addr: SocketAddr,
+    registration: u64,
     mut cmd_rx: mpsc::Receiver<VssCmd>,
 ) {
     // Open connect to VSS.
@@ -151,7 +115,7 @@ pub async fn vss_worker_loop(
 
     info!(target: VSS, "now connected to VSS at {}", node_addr);
     let mut state = VssState::default();
-    do_housekeeping(&mut state, &asm, &node_addr, &vss_handle).await;
+    do_housekeeping(&mut state, &asm, &node_addr, registration, &vss_handle).await;
 
     let ping_timeout = tokio::time::sleep(config::VSS_PING_INTERVAL);
     tokio::pin!(ping_timeout);
@@ -206,12 +170,8 @@ pub async fn vss_worker_loop(
                                 asm.counters.incr(CounterType::VssErrors);
                             }
                         }
-                        VssCmd::SetTopology(psnap, resp_tx) => {
-                            state.mark_topology_updated();
-                            if let Err(e) = resp_tx.send(set_topology_on_command(&mut state, &asm, &node_addr.ip(), &vss_handle, psnap).await) {
-                                error!(target: VSS, "failed to send response for set-topology command: {:?}", e);
-                                asm.counters.incr(CounterType::VssErrors);
-                            }
+                        VssCmd::SetTopology => {
+                            send_topology(&asm, &node_addr.ip(), registration, &vss_handle).await;
                         }
                     }
                     None => {
@@ -223,7 +183,7 @@ pub async fn vss_worker_loop(
             }
 
             _ = heartbeat.tick() => {
-                do_housekeeping(&mut state, &asm, &node_addr, &vss_handle).await;
+                do_housekeeping(&mut state, &asm, &node_addr, registration, &vss_handle).await;
             }
 
             () = &mut ping_timeout => {
@@ -363,6 +323,7 @@ async fn do_housekeeping(
     state: &mut VssState,
     asm: &Arc<Assembly>,
     vss_addr: &SocketAddr,
+    registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
     let node_addr = &vss_addr.ip();
@@ -374,9 +335,7 @@ async fn do_housekeeping(
     if state.needs_set_services() {
         send_auth_services(state, asm, node_addr, vss_handle).await;
     }
-    if state.needs_set_topology() {
-        send_topology(state, asm, node_addr, vss_handle).await;
-    }
+    send_topology(asm, node_addr, registration, vss_handle).await;
 
     // Drop any expired visas from the in-memory store before working the queues.
     if let Err(e) = asm.visa_mgr.purge_expired_visas() {
@@ -552,103 +511,50 @@ async fn send_auth_services(
     }
 }
 
-/// Send `node_addr` its topology from housekeeping, and handle the worker's first sync.
+/// Send `node_addr` its desired topology, if the worker's `registration` is the
+/// node's current one and the node has not acked that version
+/// ([crate::node_topology::NodeTopologies::to_send]); then, once the node echoes
+/// the version, queue the ack ([crate::journal::TopologyAck]) and wait for it.
+/// Called at every heartbeat and on a [VssCmd::SetTopology] nudge.
 ///
-/// The first topology sync a VSS worker delivers to its node is a pair change (R13a,
-/// ZODE_LINKS.md rule 13a; zl-zipline#287, pd plan p89). Its first attempt clears the
-/// node's failed pairs, so the topology it sends already holds those links. A failed
-/// attempt is retried at the next heartbeat without clearing again. Once a send
-/// succeeds, here or for a `SetTopology` command, [complete_first_sync] clears the
-/// node's failed pairs once more (a peer whose dial window ended while the node could
-/// not yet accept it may have reported `failed` meanwhile) and re-proposes the node's
-/// links to its peers (`vsapi_worker::repropose_links_to_peers`). This covers two windows the session
-/// start cannot:
-/// - a joiner known only by its observation is named to its peers at its session
-///   start, before its own topology arrives over VSS. An owner whose rule-6 window
-///   ends first reports the pair `failed`; the joiner's first sync clears it and the
-///   owner tries once more;
-/// - a direct link that goes `down` while one end has no live worker is not proposed
-///   again (`repropose_link_after_down` skips it); that end's next worker's first sync
-///   tells its peers.
-///
-/// The bound: a failed pair gets one more try per VSS worker start (two clears, and one
-/// re-proposal, per worker, however often the first send fails). A link's outcome
-/// never starts a worker (workers start only on `registerVss` and on a VS-API `ping`
-/// that finds none), so link outcomes and retries cannot loop.
-///
-/// Known races, accepted (operator, 2026-12-03; tracked in org-zpr/zl-zipline#323).
-/// Each can leave a direct link on the relay until the next pair change, never a wrong
-/// link:
-/// - re-proposal before the corrected topology: when the clear after the send finds a
-///   pair, the peers are re-proposed at once, while the node gets its corrected
-///   topology only at the next heartbeat; an owner whose rule-6 window ends first is
-///   refused and may report `failed` again;
-/// - a late `failed` from a dial before the sync: an owner's report from its earlier
-///   window can land after [complete_first_sync] clears the pair, so the re-proposal
-///   leaves the link out;
-/// - a superseded worker: a worker replaced by `VssMgr::restart_vss_worker` can still
-///   clear its node's failed pairs, for its replacement, before it reads its `Stop`.
+/// A send that fails, or an echo of another version, is retried at the next
+/// heartbeat. Nothing is sent, and no ack is queued, while the acked version
+/// is the desired one, so an idle network commits no topology operation.
 async fn send_topology(
-    state: &mut VssState,
     asm: &Arc<Assembly>,
     node_addr: &IpAddr,
+    registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    if let FirstSync::Due = state.first_sync {
-        state.first_sync = FirstSync::Pending(clear_failed_pairs(asm, node_addr).await);
-    }
-    let psnap = asm.policy_mgr.get_current_snapshot();
-    debug!(target: VSS, "sending initial topology to VSS at {}", node_addr);
-    if let Err(e) = vss_do_set_topology(vss_handle, asm.clone(), node_addr, psnap).await {
-        error!(target: VSS, "failed to send initial topology to VSS at {}: {}", node_addr, e);
-        asm.counters.incr(CounterType::VssErrors);
-        return;
-    }
-    debug!(target: VSS, "initial topology sent to VSS at {}", node_addr);
-    state.mark_topology_synced();
-    complete_first_sync(state, asm, node_addr).await;
-}
-
-/// A `SetTopology` command: send `node_addr` the topology of `psnap` at once. A send
-/// that succeeds while the first sync is pending completes it ([complete_first_sync]),
-/// as a housekeeping send would.
-async fn set_topology_on_command(
-    state: &mut VssState,
-    asm: &Arc<Assembly>,
-    node_addr: &IpAddr,
-    vss_handle: &v1::v_s_s_handle::Client,
-    psnap: PolicySnapshot,
-) -> Result<(), VssSyncError> {
-    vss_do_set_topology(vss_handle, asm.clone(), node_addr, psnap).await?;
-    complete_first_sync(state, asm, node_addr).await;
-    Ok(())
-}
-
-/// Called after a topology reached `node_addr`. If the first sync is pending, clear the
-/// node's failed pairs once more, re-propose its links to its peers, and mark the first
-/// sync done. A pair that clear found was marked while the delivered topology was
-/// built, so that topology lacks its link: housekeeping sends the node its topology
-/// again at the next heartbeat.
-async fn complete_first_sync(state: &mut VssState, asm: &Arc<Assembly>, node_addr: &IpAddr) {
-    let FirstSync::Pending(mut cleared) = std::mem::replace(&mut state.first_sync, FirstSync::Done)
-    else {
+    let Some((version, links)) = asm.node_topologies.to_send(node_addr, registration) else {
         return;
     };
-    let cleared_again = clear_failed_pairs(asm, node_addr).await;
-    if !cleared_again.is_empty() {
-        state.mark_topology_stale();
+    debug!(target: VSS, "sending topology version {version} ({} links) to node {node_addr}", links.len());
+    match vss_do_set_topology(vss_handle, version, &links).await {
+        Ok(echoed) if echoed == version => {}
+        Ok(echoed) => {
+            warn!(target: VSS, "node {node_addr} answered topology version {version} with version {echoed}; sending it again");
+            return;
+        }
+        Err(e) => {
+            error!(target: VSS, "failed to send topology version {version} to node {node_addr}: {e}");
+            asm.counters.incr(CounterType::VssErrors);
+            return;
+        }
     }
-    cleared.extend(cleared_again);
-    crate::vsapi_worker::repropose_links_to_peers(asm, node_addr, cleared);
-}
-
-/// Clear `node_addr`'s failed pairs (R13a) under the topology guard, and drop it before
-/// returning, so the caller's next RPC runs without it: no guard holder awaits a node RPC
-/// (TopoOps rules), so taking it from a worker cannot deadlock. Returns the other ends of
-/// the cleared pairs.
-async fn clear_failed_pairs(asm: &Assembly, node_addr: &IpAddr) -> Vec<IpAddr> {
-    let ops = asm.topo_mgr.ops().await;
-    asm.topo_mgr.clear_failed_pairs_for(&ops, node_addr)
+    let ack = crate::journal::TopologyAck {
+        node: *node_addr,
+        registration,
+        version,
+    };
+    match crate::journal::topology_acked(asm, ack).await {
+        Ok(outcome) => {
+            debug!(target: VSS, "node {node_addr} acked topology version {version}: {outcome:?}");
+        }
+        Err(e) => {
+            warn!(target: VSS, "node {node_addr} acked topology version {version}, but the ack did not commit: {e}");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -945,40 +851,30 @@ async fn vss_do_configure(
     check_ok_or_error(configure_response_ok_or_err.get_res().unwrap())
 }
 
-/// Send the node's links via the `setTopology` RPC, built from `psnap`
-/// ([proposed_links]). No links means no peers.
-///
-/// This is the one place the wire-level vsapi `Link` structs are built and sent.
-/// `node_addr` is the ZPR address of the node on the other end of `vss_handle`; the
-/// links are that node's view of the topology.
-///
-/// A failed address lookup fails the send, so the caller leaves the topology unsynced
-/// and the worker's heartbeat sends it again: no link goes out with a guessed address.
+/// Send a node `links` at topology `version` via the `setTopology` RPC, and
+/// return the version its reply echoes. The links are built at apply
+/// ([crate::node_topology]); each names its peer's ZPR address and CN and
+/// carries no visas (J8): a relay asks for a joining peer's bootstrap visas when
+/// that peer's link comes up (`requestBootstrapVisas`, see
+/// [crate::visa_bootstrap]).
 async fn vss_do_set_topology(
     vss_handle: &v1::v_s_s_handle::Client,
-    asm: Arc<Assembly>,
-    node_addr: &IpAddr,
-    psnap: PolicySnapshot,
-) -> Result<(), VssSyncError> {
-    // Each link names its peer's ZPR address and CN. It carries no visas (J8): a relay asks
-    // for a joining peer's bootstrap visas when that peer's link comes up
-    // (`requestBootstrapVisas`, see [crate::visa_bootstrap]).
-    let links = proposed_links(&asm, &psnap, node_addr)
-        .await
-        .map_err(|e| VssSyncError::Internal(format!("building the topology: {e}")))?;
-
+    version: u64,
+    links: &[Link],
+) -> Result<u64, VssSyncError> {
     let mut req = vss_handle.set_topology_request();
-    let req_builder = req.get();
+    let mut req_builder = req.get();
+    req_builder.set_version(version);
     let mut peer_list_builder = req_builder.init_links(links.len() as u32);
-
     for (i, link) in links.iter().enumerate() {
         let mut peer_builder = peer_list_builder.reborrow().get(i as u32);
         link.write_to(&mut peer_builder);
     }
-    let set_response_rdr =
+    let response_rdr =
         rpc_with_timeout("set-topology", DEFAULT_RPC_TIMEOUT, req.send().promise).await?;
-    let set_response_ok_or_err = set_response_rdr.get()?;
-    check_ok_or_error(set_response_ok_or_err.get_res().unwrap())
+    let response = response_rdr.get()?;
+    check_ok_or_error(response.get_res()?)?;
+    Ok(response.get_version())
 }
 
 /// The `Link`s the visa service proposes to `node_addr`, all read from `psnap`
@@ -1003,9 +899,9 @@ async fn vss_do_set_topology(
 ///   ([crate::topology_mgr::TopologyMgr::retain_zbolt_keys_for]).
 ///
 /// A known address is [known_substrate_addr]. A lookup that fails, or a key that cannot
-/// be minted, is an error: the caller leaves the topology unsynced and it is sent again,
-/// never with a guess.
-pub(crate) async fn proposed_links(
+/// be minted, is an error: the caller ([crate::node_topology]) keeps the node's previous
+/// links, never a guess.
+pub(crate) fn proposed_links(
     asm: &Assembly,
     psnap: &PolicySnapshot,
     node_addr: &IpAddr,
@@ -1021,7 +917,7 @@ pub(crate) async fn proposed_links(
     );
     let node_is_relay = crate::visa_bootstrap::is_relay(asm, node_addr);
     let own_policy_addr = crate::connection_control::substrate_addr_from_topology(psnap, node_addr);
-    let own_addr = known_substrate_addr(asm, own_policy_addr, node_addr).await?;
+    let own_addr = known_substrate_addr(asm, own_policy_addr, node_addr)?;
     let own_lan = asm.lan_candidates.get(node_addr);
     let own_has_policy_addr = has_policy_addr(psnap, node_addr);
     let mut links = Vec::with_capacity(candidates.len());
@@ -1030,7 +926,7 @@ pub(crate) async fn proposed_links(
     for mut link in candidates {
         // `link.peer` holds the peer's policy address, if policy declares one.
         let peer_policy_addr = link.peer.clone().map(SocketAddr::from);
-        let peer_addr = known_substrate_addr(asm, peer_policy_addr, &link.zpr_addr).await?;
+        let peer_addr = known_substrate_addr(asm, peer_policy_addr, &link.zpr_addr)?;
         let is_relay_link = node_is_relay || crate::visa_bootstrap::is_relay(asm, &link.zpr_addr);
         if !is_relay_link && (own_addr.is_none() || peer_addr.is_none()) {
             let missing = if own_addr.is_none() {
@@ -1138,7 +1034,7 @@ fn has_policy_addr(psnap: &PolicySnapshot, node: &IpAddr) -> bool {
 /// the core's `zode_links`): a peer is never linked to the wrong Zode. Upgrade path, if
 /// the window ever matters: gate on VS-API liveness instead (for example the node's
 /// last-seen time from its VS-API pings, every 5 s).
-pub(crate) async fn known_substrate_addr(
+pub(crate) fn known_substrate_addr(
     asm: &Assembly,
     policy_addr: Option<SocketAddr>,
     node: &IpAddr,
@@ -1146,10 +1042,11 @@ pub(crate) async fn known_substrate_addr(
     if policy_addr.is_some() {
         return Ok(policy_addr);
     }
-    Ok(match asm.actor_mgr.get_actor_by_zpr_addr(node).await? {
-        Some(actor) if actor.is_node() => crate::connection_control::substrate_claim(&actor),
-        _ => None,
-    })
+    match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(node) {
+        Ok(actor) if actor.is_node() => Ok(crate::connection_control::substrate_claim(&actor)),
+        Ok(_) | Err(crate::error::StoreError::NotFound(_)) => Ok(None),
+        Err(e) => Err(ServiceError::from(e)),
+    }
 }
 
 /// The candidate `Link`s of `node_addr`'s topology message: one per resolved peer, each
@@ -1294,6 +1191,7 @@ mod tests {
             }
             self.topologies.borrow_mut().push(peers);
             results.get().init_res().set_ok(());
+            results.get().set_version(params.get()?.get_version());
             Ok(())
         }
     }
@@ -1630,7 +1528,6 @@ mod tests {
         async fn links_of(asm: &Assembly, node: &str) -> HashMap<IpAddr, Option<SocketAddr>> {
             let psnap = asm.policy_mgr.get_current_snapshot();
             proposed_links(asm, &psnap, &ip(node))
-                .await
                 .expect("no lookup fails")
                 .into_iter()
                 .map(|link| (link.zpr_addr, link.peer.map(SocketAddr::from)))
@@ -1793,32 +1690,39 @@ mod tests {
         }
 
         /// `node`'s VSS command queue, captured: the receiver gets every command the visa
-        /// service sends `node`'s worker, such as a `SetTopology` re-proposal.
+        /// service sends `node`'s worker, such as a `SetTopology` nudge.
         fn capture_vss(asm: &Assembly, node: &str) -> mpsc::Receiver<VssCmd> {
             let (tx, rx) = mpsc::channel(8);
             asm.vss_mgr.insert_test_handle(ip(node), tx);
             rx
         }
 
-        /// The links proposed to `node` by the next `SetTopology` on `rx` within a
-        /// second, by peer ZPR address; `None` if none arrives.
-        async fn next_topology_of(
-            asm: &Assembly,
-            node: &str,
-            rx: &mut mpsc::Receiver<VssCmd>,
-        ) -> Option<HashMap<IpAddr, Option<SocketAddr>>> {
-            let Ok(Some(VssCmd::SetTopology(psnap, _))) =
-                tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
-            else {
-                return None;
-            };
-            let links = proposed_links(asm, &psnap, &ip(node)).await.unwrap();
-            Some(
-                links
-                    .into_iter()
-                    .map(|link| (link.zpr_addr, link.peer.map(SocketAddr::from)))
-                    .collect(),
+        /// Whether a `SetTopology` nudge reaches `rx` within a second.
+        async fn nudged(rx: &mut mpsc::Receiver<VssCmd>) -> bool {
+            matches!(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv()).await,
+                Ok(Some(VssCmd::SetTopology))
             )
+        }
+
+        /// `node`'s desired links, by peer ZPR address: `peer -> Link.peer`.
+        fn desired_links_of(asm: &Assembly, node: &str) -> HashMap<IpAddr, Option<SocketAddr>> {
+            let (_, links) = asm
+                .node_topologies
+                .desired(&ip(node))
+                .expect("the node is registered");
+            links
+                .into_iter()
+                .map(|link| (link.zpr_addr, link.peer.map(SocketAddr::from)))
+                .collect()
+        }
+
+        /// Register `node`'s VSS at the current log position, as its `registerVss`
+        /// would, and return the registration.
+        fn register(asm: &Assembly, node: &str) -> u64 {
+            let registration = asm.journal.position() + 1;
+            asm.node_topologies.register(asm, ip(node), registration);
+            registration
         }
 
         /// A, the owner of the A-B link, sends a link-state snapshot listing B as `state`.
@@ -1830,6 +1734,8 @@ mod tests {
                 vec![zpr::vsapi_types::LinkStateReport {
                     peer_cn: B.to_string(),
                     state,
+                    attempt: 0,
+                    lost: 0,
                 }],
                 &|| asm.policy_mgr.get_current_snapshot(),
             );
@@ -1843,216 +1749,149 @@ mod tests {
             assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
         }
 
-        /// A reports the A-B link `failed` again after the mark was cleared. Its snapshot
-        /// first stops listing it `failed`, as a retried link does, so the next `failed`
-        /// counts as new (`LinkStateTable::record_failures`).
-        async fn a_reports_b_failed_again(asm: &Assembly) {
-            a_reports_b(asm, zpr::vsapi_types::LinkState::Down).await;
-            a_reports_b(asm, zpr::vsapi_types::LinkState::Failed).await;
-            assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
-        }
-
-        /// p89 finding (b): a VSS worker's first topology sync re-proposes its Zode's
-        /// links to its peers, so a peer that missed a re-proposal while the worker was
-        /// gone is told again. Only the first sync does: a later one sends B nothing.
+        /// A worker sends its node the desired topology until the node acks it, and
+        /// then nothing: a second heartbeat neither sends nor commits anything.
         #[tokio::test]
-        async fn a_workers_first_topology_sync_re_proposes_the_zodes_links() {
+        async fn a_worker_sends_the_desired_topology_until_it_is_acked() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, _db) = build().await;
                     connect(&asm, A, "192.0.2.10:7000").await;
-                    connect(&asm, B, "198.51.100.20:7001").await;
-                    let mut b_vss = capture_vss(&asm, B);
-                    let stub = start_stub(StubVss::default());
-                    let mut state = VssState::default();
-
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    let b = next_topology_of(&asm, B, &mut b_vss)
-                        .await
-                        .expect("A's first sync re-proposes the A-B link to B");
-                    assert_eq!(b.get(&ip(A)), Some(&Some(sa("192.0.2.10:7000"))));
-
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(
-                        next_topology_of(&asm, B, &mut b_vss).await.is_none(),
-                        "a later sync re-proposes nothing"
-                    );
-                })
-                .await;
-        }
-
-        /// p89 finding (a): a VSS worker's first topology sync is a pair change (R13a).
-        /// It clears the Zode's failed pairs before it builds the Zode's topology, so
-        /// the topology delivered to A names B, and B is proposed the link again.
-        #[tokio::test]
-        async fn a_workers_first_topology_sync_clears_its_failed_pairs() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, _db) = build().await;
-                    connect(&asm, A, "192.0.2.10:7000").await;
-                    connect(&asm, B, "198.51.100.20:7001").await;
-                    a_reports_b_failed(&asm).await;
-                    let mut b_vss = capture_vss(&asm, B);
+                    let registration = register(&asm, A);
                     let topologies = Rc::new(RefCell::new(Vec::new()));
                     let stub = start_stub(StubVss {
                         topologies: topologies.clone(),
+                        topology_failures: std::cell::Cell::new(1),
                         ..Default::default()
                     });
 
-                    send_topology(&mut VssState::default(), &asm, &ip(A), &stub).await;
+                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    assert!(topologies.borrow().is_empty(), "the first send fails");
+                    assert!(asm.node_topologies.to_send(&ip(A), registration).is_some());
 
+                    send_topology(&asm, &ip(A), registration, &stub).await;
                     assert_eq!(topologies.borrow().len(), 1);
-                    assert!(
-                        topologies.borrow()[0].contains(&ip(B)),
-                        "A's topology names B: {:?}",
-                        topologies.borrow()
-                    );
-                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
-                    let b = next_topology_of(&asm, B, &mut b_vss)
-                        .await
-                        .expect("B is proposed the link again");
-                    assert!(b.contains_key(&ip(A)), "{b:?}");
+                    assert!(asm.node_topologies.to_send(&ip(A), registration).is_none());
+                    let position = asm.journal.position();
+
+                    send_topology(&asm, &ip(A), registration, &stub).await;
+                    assert_eq!(topologies.borrow().len(), 1, "nothing is sent again");
+                    assert_eq!(asm.journal.position(), position, "nothing is committed");
                 })
                 .await;
         }
 
-        /// A first sync whose send fails re-proposes nothing yet: it keeps what it owes
-        /// and re-proposes once, after the send that succeeds.
+        /// #323 race 3, a superseded worker: a worker of a registration that a later
+        /// one replaced sends nothing, and its ack is superseded and clears none of
+        /// the node's failed pairs.
         #[tokio::test]
-        async fn a_failed_first_send_keeps_the_re_proposal_for_the_retry() {
+        async fn an_ack_from_a_replaced_worker_changes_nothing() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, _db) = build().await;
                     connect(&asm, A, "192.0.2.10:7000").await;
                     connect(&asm, B, "198.51.100.20:7001").await;
-                    a_reports_b_failed(&asm).await;
-                    let mut b_vss = capture_vss(&asm, B);
-                    let stub = start_stub(StubVss {
-                        topology_failures: std::cell::Cell::new(1),
-                        ..Default::default()
-                    });
-                    let mut state = VssState::default();
-
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(
-                        next_topology_of(&asm, B, &mut b_vss).await.is_none(),
-                        "nothing is re-proposed before A has its topology"
-                    );
-
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(
-                        next_topology_of(&asm, B, &mut b_vss).await.is_some(),
-                        "B is re-proposed after the send that succeeds"
-                    );
-
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(
-                        next_topology_of(&asm, B, &mut b_vss).await.is_none(),
-                        "B is re-proposed exactly once"
-                    );
-                })
-                .await;
-        }
-
-        /// Codex review: a failed first send clears the node's failed pairs only once, so
-        /// a pair marked failed again while the send keeps failing stays marked (one more
-        /// try per worker start). The send that succeeds clears it again.
-        #[tokio::test]
-        async fn a_failing_first_sync_clears_the_failed_pairs_only_once() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, _db) = build().await;
-                    connect(&asm, A, "192.0.2.10:7000").await;
-                    connect(&asm, B, "198.51.100.20:7001").await;
+                    let old = register(&asm, A);
+                    let version = asm.node_topologies.to_send(&ip(A), old).unwrap().0;
+                    asm.node_topologies.register(&asm, ip(A), old + 1);
                     a_reports_b_failed(&asm).await;
                     let topologies = Rc::new(RefCell::new(Vec::new()));
                     let stub = start_stub(StubVss {
                         topologies: topologies.clone(),
-                        topology_failures: std::cell::Cell::new(2),
                         ..Default::default()
                     });
-                    let mut state = VssState::default();
 
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
-                    a_reports_b_failed_again(&asm).await;
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
+                    send_topology(&asm, &ip(A), old, &stub).await;
                     assert!(
-                        asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)),
-                        "a second failing attempt clears nothing"
+                        topologies.borrow().is_empty(),
+                        "the old worker sends nothing"
                     );
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
 
-                    // The retry was built while the pair was marked, so A's delivered
-                    // topology lacks B; the success's clear makes the next heartbeat send
-                    // A its topology again, now with B (Codex pass 4).
-                    assert!(!topologies.borrow().last().unwrap().contains(&ip(B)));
-                    assert!(state.needs_set_topology(), "A's topology is sent again");
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(topologies.borrow().last().unwrap().contains(&ip(B)));
+                    let ack = crate::journal::TopologyAck {
+                        node: ip(A),
+                        registration: old,
+                        version,
+                    };
+                    let outcome = crate::journal::topology_acked(&asm, ack).await.unwrap();
+                    assert_eq!(
+                        outcome,
+                        crate::journal::Outcome::Superseded(
+                            crate::node_topology::ACK_OF_OLD_REGISTRATION.into()
+                        )
+                    );
+                    assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
                 })
                 .await;
         }
 
-        /// Codex pass 4: a `SetTopology` command whose send succeeds while the first sync
-        /// is pending completes it, so the node's peers are told even if no later
-        /// housekeeping send succeeds.
+        /// The first topology a node acks under a registration is a
+        /// pair change (R13a): it clears the node's failed pairs, and the refresh that
+        /// follows gives both ends the link again.
         #[tokio::test]
-        async fn a_topology_command_completes_a_pending_first_sync() {
+        async fn the_first_ack_clears_the_failed_pairs() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, _db) = build().await;
                     connect(&asm, A, "192.0.2.10:7000").await;
                     connect(&asm, B, "198.51.100.20:7001").await;
+                    a_reports_b_failed(&asm).await;
+                    let b_registration = register(&asm, B);
+                    let (version, _) = asm.node_topologies.desired(&ip(B)).unwrap();
+                    asm.node_topologies
+                        .record_ack(&ip(B), b_registration, version);
+                    let a_registration = register(&asm, A);
+                    assert!(!desired_links_of(&asm, A).contains_key(&ip(B)));
+                    assert!(!desired_links_of(&asm, B).contains_key(&ip(A)));
                     let mut b_vss = capture_vss(&asm, B);
-                    let stub = start_stub(StubVss {
-                        topology_failures: std::cell::Cell::new(1),
-                        ..Default::default()
-                    });
-                    let mut state = VssState::default();
-                    send_topology(&mut state, &asm, &ip(A), &stub).await;
-                    assert!(next_topology_of(&asm, B, &mut b_vss).await.is_none());
 
-                    let psnap = asm.policy_mgr.get_current_snapshot();
-                    set_topology_on_command(&mut state, &asm, &ip(A), &stub, psnap)
-                        .await
-                        .unwrap();
+                    let stub = start_stub(StubVss::default());
+                    send_topology(&asm, &ip(A), a_registration, &stub).await;
+
+                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
+                    assert!(desired_links_of(&asm, A).contains_key(&ip(B)));
+                    assert!(desired_links_of(&asm, B).contains_key(&ip(A)));
+                    assert!(nudged(&mut b_vss).await, "B is sent the link again");
                     assert!(
-                        next_topology_of(&asm, B, &mut b_vss).await.is_some(),
-                        "B is re-proposed after the command's send"
+                        asm.node_topologies
+                            .to_send(&ip(B), b_registration)
+                            .is_some()
                     );
                 })
                 .await;
         }
 
-        /// Codex review: B's first sync is in flight when A, the owner, reports the link
-        /// `failed` (its dial window ended before B had its topology). Once B has its
-        /// topology, A is still proposed the link: the failure belongs to the dial that
-        /// B could not yet accept.
+        /// #323 race 1, a re-proposal before the corrected topology: A, the owner of
+        /// the A-B link, is given B's address only once B, the answering end, acked a
+        /// topology holding the link. B's ack nudges A.
         #[tokio::test]
-        async fn a_failure_reported_during_the_first_sync_is_cleared_too() {
+        async fn the_owner_dials_only_once_the_answering_end_holds_the_link() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, _db) = build().await;
                     connect(&asm, A, "192.0.2.10:7000").await;
                     connect(&asm, B, "198.51.100.20:7001").await;
+                    register(&asm, A);
+                    let b_registration = register(&asm, B);
+                    assert_eq!(
+                        desired_links_of(&asm, A).get(&ip(B)),
+                        Some(&None),
+                        "held back until B holds the link"
+                    );
+                    assert_eq!(
+                        desired_links_of(&asm, B).get(&ip(A)),
+                        Some(&Some(sa("192.0.2.10:7000"))),
+                        "the answering end knows the owner's address"
+                    );
                     let mut a_vss = capture_vss(&asm, A);
-                    let reporter = asm.clone();
-                    let stub = start_stub(StubVss {
-                        during_topology: RefCell::new(Some(Box::pin(async move {
-                            a_reports_b_failed(&reporter).await;
-                        }))),
-                        ..Default::default()
-                    });
 
-                    send_topology(&mut VssState::default(), &asm, &ip(B), &stub).await;
+                    let stub = start_stub(StubVss::default());
+                    send_topology(&asm, &ip(B), b_registration, &stub).await;
 
-                    assert!(!asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
-                    let a = next_topology_of(&asm, A, &mut a_vss)
-                        .await
-                        .expect("A is proposed its links again");
-                    assert!(a.contains_key(&ip(B)), "{a:?}");
+                    assert_eq!(
+                        desired_links_of(&asm, A).get(&ip(B)),
+                        Some(&Some(sa("198.51.100.20:7001")))
+                    );
+                    assert!(nudged(&mut a_vss).await, "A is sent the link");
                 })
                 .await;
         }
@@ -2067,7 +1906,7 @@ mod tests {
             connect(&asm, A, "192.0.2.10:7000").await;
             crate::test_helpers::make_actor_records_undecodable(&asm, &db).await;
             let psnap = asm.policy_mgr.get_current_snapshot();
-            assert!(proposed_links(&asm, &psnap, &ip(R)).await.is_err());
+            assert!(proposed_links(&asm, &psnap, &ip(R)).is_err());
         }
     }
 
@@ -2145,7 +1984,6 @@ mod tests {
         async fn link_to(asm: &Assembly, node: &str, peer: &str) -> Option<Link> {
             let psnap = asm.policy_mgr.get_current_snapshot();
             proposed_links(asm, &psnap, &ip(node))
-                .await
                 .expect("no lookup fails")
                 .into_iter()
                 .find(|link| link.zpr_addr == ip(peer))
@@ -2290,7 +2128,7 @@ mod tests {
             connect_with_lan(&asm, A, SITE_A).await;
             connect_with_lan(&asm, B, SITE_B).await;
             let key = pair_key_of(&asm, A, B).await;
-            let stale = proposed_links(&asm, &old_psnap, &ip(A)).await.unwrap();
+            let stale = proposed_links(&asm, &old_psnap, &ip(A)).unwrap();
             assert!(stale.iter().all(|link| link.zpr_addr != ip(B)));
             assert_eq!(pair_key_of(&asm, A, B).await, key);
         }
@@ -2324,17 +2162,22 @@ mod tests {
             assert_eq!(asm.lan_candidates.get(&ip(B)), Some(lan_of(B)));
         }
 
+        /// The first topology a node acks clears its failed pairs but never rotates
+        /// its pair keys: the topology it acked holds the key its peers are given.
         #[tokio::test]
-        async fn a_first_sync_keeps_the_key() {
+        async fn a_first_ack_keeps_the_key() {
             let asm = build_same_site().await;
             connect_with_lan(&asm, A, SITE_A).await;
             connect_with_lan(&asm, B, SITE_B).await;
             let k1 = pair_key_of(&asm, A, B).await;
-            let mut state = VssState {
-                first_sync: FirstSync::Pending(clear_failed_pairs(&asm, &ip(B)).await),
-                ..Default::default()
+            asm.node_topologies.register(&asm, ip(B), 1);
+            let ack = crate::journal::TopologyAck {
+                node: ip(B),
+                registration: 1,
+                version: 1,
             };
-            complete_first_sync(&mut state, &asm, &ip(B)).await;
+            let outcome = crate::journal::topology_acked(&asm, ack).await.unwrap();
+            assert_eq!(outcome, crate::journal::Outcome::Applied);
             assert_eq!(pair_key_of(&asm, A, B).await, k1);
         }
 

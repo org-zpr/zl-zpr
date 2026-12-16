@@ -54,9 +54,9 @@ use zpr::vsapi_types::{LinkState, LinkStateReport, ZBOLT_KEY_LEN, ZboltKey};
 /// trusted service, an event-queue send or a node RPC. Those can be slow, and can wait on a task that wants the guard (a visa
 /// request refreshes actor attributes, whose commit takes it). So `authenticate` drops
 /// it before recording `ActorJoins`, the departure check and `notify_disconnect`
-/// before queueing a disconnect, `register_vss` prepares its visas before taking it, and a policy install
-/// sends `setTopology` from a task of its own (as does a re-proposal after a `down`
-/// report, `vsapi_worker::repropose_link_after_down`).
+/// before queueing a disconnect, and `register_vss` prepares its visas before taking it.
+/// No guard holder sends `setTopology`: a VSS worker sends it, nudged by the applier
+/// ([crate::node_topology]).
 ///
 /// Actor attribute refreshes query trusted services outside the guard and commit
 /// under it, applying only the attributes they changed onto the actor as stored then
@@ -348,13 +348,20 @@ impl TopologyMgr {
         }
         // R13a: remember each pair whose link the owner newly reports `failed`
         // (LinkStateTable::record_failures).
-        let failed_cns: Vec<String> = entries
+        let failed: Vec<(IpAddr, u64)> = entries
             .iter()
             .filter(|e| e.state == LinkState::Failed)
-            .map(|e| e.peer_cn.clone())
+            .filter_map(|e| {
+                let peers = Self::declared_peers_named(
+                    reporter,
+                    std::slice::from_ref(&e.peer_cn),
+                    declared_peers,
+                    cn_of,
+                );
+                peers.first().map(|peer| (*peer, e.attempt))
+            })
             .collect();
-        let failed_peers = Self::declared_peers_named(reporter, &failed_cns, declared_peers, cn_of);
-        for peer in table.record_failures(*reporter, &failed_peers) {
+        for peer in table.record_failures(*reporter, &failed) {
             info!(target: TOPO, "link {reporter} <-> {peer} reported failed; left out of topology until either end reconnects");
         }
         // zl-zipline#268: the links this snapshot newly lists `down`, compared with the
@@ -370,6 +377,72 @@ impl TopologyMgr {
             went_down: self.refresh_links_locked(table, reporter, cn_of),
             newly_down,
         }
+    }
+
+    /// The links incident to `reporter` that went down by the snapshot
+    /// `entries`, as `(reporter, peer)`, computed without storing anything, so
+    /// a link-state report's plan can revoke the visas crossing them in its
+    /// commit. Under the caller's guard nothing else changes the table or the
+    /// router between this and the apply.
+    ///
+    /// A link went down if it is up now and storing `entries` would take it
+    /// down (what [Self::record_link_states] would return as `went_down`), or
+    /// if its entry names a newer loss than the stored one
+    /// (`LinkStateTable::lost_since`), whatever its state now: the reporter
+    /// lost it, and the visas bound over the lost link are gone on that node.
+    pub fn links_a_report_takes_down(
+        &self,
+        _ops: &TopoOps<'_>,
+        reporter: &IpAddr,
+        entries: &[LinkStateReport],
+        current_policy: &dyn Fn() -> PolicySnapshot,
+    ) -> Vec<(IpAddr, IpAddr)> {
+        let table = self.link_state.lock().unwrap();
+        if !self.router.has_node(reporter) {
+            return Vec::new();
+        }
+        let snapshot = current_policy();
+        let cn_of = Self::policy_cn_lookup(&snapshot);
+        let reported: HashMap<String, LinkState> = entries
+            .iter()
+            .map(|entry| (entry.peer_cn.clone(), entry.state))
+            .collect();
+        let reporter_cn = cn_of(reporter);
+        let lost = table.lost_since(reporter, entries);
+        self.router
+            .get_peers(reporter)
+            .into_iter()
+            .filter(|peer| {
+                let peer_cn = cn_of(peer);
+                let taken_down = self.link_up(reporter, peer)
+                    && !table.edge_usable_with(
+                        &reported,
+                        peer,
+                        reporter_cn.as_deref(),
+                        peer_cn.as_deref(),
+                    );
+                taken_down || peer_cn.is_some_and(|cn| lost.contains(&cn))
+            })
+            .map(|peer| (*reporter, peer))
+            .collect()
+    }
+
+    /// True if a report numbered `seq` from `node`'s session of epoch `epoch`
+    /// is newer than the last applied ([LinkStateTable::is_new_report]).
+    pub fn is_new_report(&self, node: &IpAddr, epoch: u64, seq: u64) -> bool {
+        self.link_state
+            .lock()
+            .unwrap()
+            .is_new_report(node, epoch, seq)
+    }
+
+    /// Record that `node`'s report numbered `seq` in the session of epoch
+    /// `epoch` was applied ([LinkStateTable::record_report]).
+    pub fn record_report(&self, _ops: &TopoOps<'_>, node: IpAddr, epoch: u64, seq: u64) {
+        self.link_state
+            .lock()
+            .unwrap()
+            .record_report(node, epoch, seq);
     }
 
     /// The peers among `declared_peers` whose CN (by `cn_of`) is one of `peer_cns`, the
@@ -465,12 +538,12 @@ impl TopologyMgr {
 
     /// Clear every failed pair `node` is part of (R13a): something about those pairs
     /// changed, so the visa service proposes their links again. Returns the other end
-    /// of each cleared pair; the caller sends those nodes `setTopology` once it has
-    /// dropped the guard (see `vsapi_worker::repropose_links_to_peers`).
+    /// of each cleared pair. The topology refresh after the operation that clears them
+    /// sends the changed links ([crate::node_topology]).
     ///
     /// This is the one entry point for "the pair changed". Today there are two such
-    /// events: a (re)connect of the node's VS-API session, and the first topology sync of
-    /// the node's VSS worker (`vss_worker::send_topology`, zl-zipline#287). v2's
+    /// events: a (re)connect of the node's VS-API session, and the first topology a
+    /// node acks under a VSS registration (`journal::topology`, zl-zipline#287). v2's
     /// ZBOLT/rendezvous step is meant to call it too.
     pub fn clear_failed_pairs_for(&self, _ops: &TopoOps<'_>, node: &IpAddr) -> Vec<IpAddr> {
         self.link_state.lock().unwrap().clear_failed_for(node)
@@ -530,20 +603,6 @@ impl TopologyMgr {
                 };
                 *seq >= epoch || keep.contains(other)
             });
-    }
-
-    /// Mark the link between `a` and `b` as waiting to be proposed again after a `down`
-    /// report (zl-zipline#268). Returns false if a re-proposal is already pending, in
-    /// which case the caller schedules nothing: the pending one covers this report too.
-    pub fn mark_repropose(&self, _ops: &TopoOps<'_>, a: &IpAddr, b: &IpAddr) -> bool {
-        self.link_state.lock().unwrap().mark_repropose(*a, *b)
-    }
-
-    /// Take the pending re-proposal mark of the link between `a` and `b`
-    /// ([Self::mark_repropose]), so the next `down` schedules a new one. Returns false if
-    /// there was none.
-    pub fn take_repropose(&self, _ops: &TopoOps<'_>, a: &IpAddr, b: &IpAddr) -> bool {
-        self.link_state.lock().unwrap().take_repropose(*a, *b)
     }
 
     /// Record that `node`, in VS-API session `session`, has no up link left
@@ -1195,6 +1254,25 @@ impl TopologyMgr {
 
     pub fn get_peers(&self, zpr_addr: &IpAddr) -> Vec<IpAddr> {
         self.router.get_peers(zpr_addr)
+    }
+
+    /// The router links of `nodes`, each as its unordered pair
+    /// ([crate::link_state::pair_key]): every link a visa routed through one
+    /// of them crosses. What an operation that removes them declares
+    /// ([crate::journal::mark::Scope::Links]).
+    pub fn link_pairs_of<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a IpAddr>,
+    ) -> std::collections::HashSet<(IpAddr, IpAddr)> {
+        nodes
+            .into_iter()
+            .flat_map(|node| {
+                self.router
+                    .get_peers(node)
+                    .into_iter()
+                    .map(|peer| crate::link_state::pair_key(*node, peer))
+            })
+            .collect()
     }
 }
 
@@ -1866,6 +1944,8 @@ mod tests {
         LinkStateReport {
             peer_cn: cn.to_string(),
             state,
+            attempt: 0,
+            lost: 0,
         }
     }
 

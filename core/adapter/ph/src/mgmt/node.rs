@@ -2239,7 +2239,7 @@ mod tests {
                 let (log, gate) = (sent.clone(), release.clone());
                 tokio::task::spawn_local(crate::zode_links::run_link_state_reporter(
                     asm.clone(),
-                    move |reports| {
+                    move |reports, _seq| {
                         log.borrow_mut().push(reports);
                         let gate = gate.clone();
                         async move {

@@ -175,7 +175,7 @@ mod tests {
         let guard = ledger.begin(Obligation::attributes(vec![])).await.unwrap();
         let reading = mark.read();
         let before = reading.start();
-        assert!(!mark.overlapped(before, &visa));
+        assert!(!mark.overlapped_endpoints(before, &visa));
 
         let pass = tokio::spawn({
             let (ledger, mark) = (ledger.clone(), mark.clone());
@@ -196,12 +196,15 @@ mod tests {
         let (listed, during) = pass.await.unwrap();
         assert_eq!(listed.len(), 1);
         assert!(
-            mark.overlapped(during, &visa),
+            mark.overlapped_endpoints(during, &visa),
             "a request starting meanwhile"
         );
-        assert!(mark.overlapped(before, &visa), "a request spanning it");
         assert!(
-            !mark.overlapped(mark.read().start(), &visa),
+            mark.overlapped_endpoints(before, &visa),
+            "a request spanning it"
+        );
+        assert!(
+            !mark.overlapped_endpoints(mark.read().start(), &visa),
             "cleared once it ended"
         );
 

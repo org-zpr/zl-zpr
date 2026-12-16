@@ -130,19 +130,11 @@ pub(super) async fn run(
     if let Some((actor, change)) = planned {
         actor_writes.apply(change);
         // A session reconnect is a pair change (failed pairs cleared, R13a;
-        // pair keys rotated; the LAN candidate recorded). The caller tells
-        // the peers.
-        let cleared_pairs = crate::vsapi_worker::session_start_pair_change(
-            asm,
-            &topo,
-            &request.addr,
-            request.lan_addr,
-        );
+        // pair keys rotated; the LAN candidate recorded). The refresh after
+        // the open tells the peers.
+        crate::vsapi_worker::session_start_pair_change(asm, &topo, &request.addr, request.lan_addr);
         info!(target: JOURNAL, "node {} resumed its session (journal position {})", request.addr, committed.position);
-        let _ = request.opened.set(Joined {
-            actor,
-            cleared_pairs,
-        });
+        let _ = request.opened.set(Joined { actor });
     } else {
         debug!(target: JOURNAL, "open of {} at position {}: {:?}", request.addr, committed.position, committed.outcome);
     }

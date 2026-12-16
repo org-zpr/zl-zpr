@@ -42,7 +42,9 @@ pub enum VSSMessage {
     RevokeAuth(Vec<IpAddr>, oneshot::Sender<ListProcessingResponse>),
     SetServices(Vec<ServiceDescriptor>, oneshot::Sender<SetServicesResponse>),
     Configure(Vec<Param>, oneshot::Sender<ConfigureResponse>),
-    SetTopology(Vec<Link>, oneshot::Sender<SetTopologyResponse>),
+    /// The links of a `setTopology`, and its topology version (vs.capnp
+    /// `VSSHandle.setTopology`). The answer echoes the version.
+    SetTopology(Vec<Link>, u64, oneshot::Sender<SetTopologyResponse>),
     /// The visa service asks the node to re-authenticate the listed actors
     /// (zipline#121, contract K1): the node's own address means "re-prove
     /// yourself to the VS over the existing session"; a docked adapter's
@@ -648,15 +650,19 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
 
         let params_rdr = params.get()?;
         let links = decode_topology_links(params_rdr.get_links()?);
+        let version = params_rdr.get_version();
 
         let (resp_tx, resp_rx) = oneshot::channel();
         let result = self
             .dispatch_and_recv_result(
-                VSSMessage::SetTopology(links, resp_tx),
+                VSSMessage::SetTopology(links, version, resp_tx),
                 resp_rx,
                 "SetTopology",
             )
             .await;
+        // The answer names the version it acknowledges, so the visa service
+        // records exactly what this node now holds.
+        results.get().set_version(version);
         write_api_result(result, results.get().init_res());
         Ok(())
     }

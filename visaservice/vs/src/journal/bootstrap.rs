@@ -22,7 +22,6 @@ use libeval::eval_result::Direction;
 use tracing::{debug, info};
 use zpr::vsapi_types::Visa;
 
-use super::mark::Scope;
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::ConnectionControl;
@@ -197,9 +196,11 @@ pub(super) async fn run(
         Err(refusal) => Err(refusal),
     };
     // The mark goes up before the plan reads the visa set, over the joiner,
-    // whose visas it revokes and whose session it ends.
-    let scope = reserved.iter().map(|((peer, _), _)| *peer).collect();
-    let in_progress = asm.journal.mark.begin(Scope::Actors(scope));
+    // whose visas it revokes and whose session it ends, and its links.
+    let scope: std::collections::HashSet<IpAddr> =
+        reserved.iter().map(|((peer, _), _)| *peer).collect();
+    let links = asm.topo_mgr.link_pairs_of(&scope);
+    let in_progress = asm.journal.mark.begin_removal(scope, links);
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
@@ -626,8 +627,8 @@ mod tests {
                 .await
                 .expect("the bootstrap must reach its plan");
             race_gate::disarm(&zode);
-            assert!(h.asm.journal.mark.overlapped(start, &[zode]));
-            assert!(!h.asm.journal.mark.overlapped(start, &[relay]));
+            assert!(h.asm.journal.mark.overlapped_endpoints(start, &[zode]));
+            assert!(!h.asm.journal.mark.overlapped_endpoints(start, &[relay]));
             resume.notify_one();
             assert!(bootstrapping.await.unwrap().unwrap().is_ok());
         })

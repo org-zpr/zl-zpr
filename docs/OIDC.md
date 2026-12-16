@@ -833,7 +833,9 @@ Non-negotiable, in addition to the above:
   option A adds in exchange for keeping the visa service off the internet.
 - A Zode's login `nonce` is one the visa service issued through
   `getLoginNonce`, bound to that node's actor and VS-API session, single-use
-  and expiring (see *Design decisions*). An ordinary renewal carries no fresh
+  and expiring (see *Design decisions*). It is spent once the login reaches
+  a verdict or is handed to the journal, and handed back only if the call is
+  cancelled before either, so a login whose call timed out can be retried. An ordinary renewal carries no fresh
   nonce.
 - PKCE S256 mandatory. The verifier never leaves `ph-cli`.
 - Loopback redirect only, on `127.0.0.1`, single use, `state` verified.

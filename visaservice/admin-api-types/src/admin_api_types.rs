@@ -443,10 +443,15 @@ pub struct JournalEntry {
 /// The visas a committed control operation revoked ([JournalEntry]).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct JournalInvalidated {
-    /// `actors` (the visas of the listed actors) or `all` (every visa).
+    /// `actors` (the visas of the listed actors), `links` (the visas whose
+    /// paths cross the listed links) or `all` (every visa).
     pub scope: String,
     /// The actors whose visas it covered, for the `actors` scope.
     pub actors: Vec<String>,
+    /// The links whose visas it covered, each `a <-> b` by node address, for
+    /// the `links` scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
     /// How many visas it revoked.
     pub visas: u64,
 }

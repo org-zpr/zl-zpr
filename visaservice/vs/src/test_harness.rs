@@ -959,6 +959,20 @@ fn api_error(reader: vsapi::error::Reader<'_>) -> ApiResponseError {
 
 /// A Zode's VS-API session: the calls a node makes on its `VSHandle`, and the stub
 /// VSS it registers ([NodeConn::register_vss]). Dropping it drops the connection.
+/// A new `opId` for a node's request: random, as a node names one.
+pub(crate) fn new_op_id() -> [u8; 16] {
+    let mut op_id = [0u8; 16];
+    openssl::rand::rand_bytes(&mut op_id).expect("random bytes");
+    op_id
+}
+
+/// The next `seq` for a test's `reportLinkStates`: increasing across the
+/// process, so across every session, as a node numbers its reports within one.
+pub(crate) fn next_report_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct NodeConn {
     pub addr: IpAddr,
     asm: Arc<Assembly>,
@@ -985,11 +999,20 @@ impl NodeConn {
     /// `registerVss` at this node's address, [VSS_PORT]: the service's VSS worker
     /// for the node reaches [NodeConn::vss]. Returns the visas in the reply.
     pub(crate) async fn register_vss(&self) -> Result<Vec<VisaOp>, ApiResponseError> {
+        self.register_vss_as(new_op_id()).await
+    }
+
+    /// [Self::register_vss], naming the request `op_id`.
+    pub(crate) async fn register_vss_as(
+        &self,
+        op_id: [u8; 16],
+    ) -> Result<Vec<VisaOp>, ApiResponseError> {
         let vss_addr = SocketAddr::new(self.addr, VSS_PORT);
         self.asm
             .vss_mgr
             .register_stub_vss(vss_addr, self.vss.clone());
         let mut req = self.handle.register_vss_request();
+        req.get().set_op_id(&op_id);
         SockAddr {
             addr: self.addr,
             port: VSS_PORT,
@@ -1051,17 +1074,38 @@ impl NodeConn {
         }
     }
 
-    /// `reportLinkStates`: the state of this node's link to each `(peer CN, state)`.
+    /// `reportLinkStates`: the state of this node's link to each `(peer CN, state)`,
+    /// numbered after every report sent so far, for the attempt of its current
+    /// topology.
     pub(crate) async fn report_links(
         &self,
         links: &[(&str, LinkState)],
     ) -> Result<(), ApiResponseError> {
+        self.report_links_numbered(next_report_seq(), links).await
+    }
+
+    /// [Self::report_links], numbered `seq`.
+    pub(crate) async fn report_links_numbered(
+        &self,
+        seq: u64,
+        links: &[(&str, LinkState)],
+    ) -> Result<(), ApiResponseError> {
+        // Each entry reports on the attempt of the node's current topology, as
+        // a Zode's does on the window that topology opened.
+        let attempt = self
+            .asm
+            .node_topologies
+            .desired_version(&self.addr)
+            .unwrap_or(0);
         let mut req = self.handle.report_link_states_request();
+        req.get().set_seq(seq);
         let mut list = req.get().init_links(links.len() as u32);
         for (i, (cn, state)) in links.iter().enumerate() {
             LinkStateReport {
                 peer_cn: cn.to_string(),
                 state: *state,
+                attempt,
+                lost: 0,
             }
             .write_to(&mut list.reborrow().get(i as u32));
         }
@@ -1138,7 +1182,17 @@ impl NodeConn {
         &self,
         blobs: Vec<AuthBlob>,
     ) -> Result<Connection, ApiResponseError> {
+        self.reauthorize_as(new_op_id(), blobs).await
+    }
+
+    /// [Self::reauthorize], naming the request `op_id`.
+    pub(crate) async fn reauthorize_as(
+        &self,
+        op_id: [u8; 16],
+        blobs: Vec<AuthBlob>,
+    ) -> Result<Connection, ApiResponseError> {
         let mut req = self.handle.reauthorize_request();
+        req.get().set_op_id(&op_id);
         ReauthRequest {
             zpr_addr: self.addr,
             blobs,
@@ -1529,7 +1583,7 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
         Ok(())
     }
 
-    /// Record the topology.
+    /// Record the topology, and echo its version.
     async fn set_topology(
         self: Rc<Self>,
         params: vsapi::v_s_s_handle::SetTopologyParams,
@@ -1541,8 +1595,10 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
             .iter()
             .map(|l| Link::try_from(l).map_err(|e| capnp::Error::failed(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
+        let version = params.get()?.get_version();
         let ok = self.receive(vec![NodeMsg::Topology(links)]).await;
         Self::ok_or_error(results.get().init_res(), ok);
+        results.get().set_version(version);
         Ok(())
     }
 

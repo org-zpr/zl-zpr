@@ -21,7 +21,7 @@ use libeval::actor::Actor;
 use tracing::{debug, info, warn};
 
 use super::mark::Scope;
-use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
+use super::{About, Committed, Invalidated, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::assembly::Assembly;
 use crate::connection_control::{
     IdentIssuer, actor_session, attributes_dropped, logout_without_reauthorization,
@@ -31,6 +31,7 @@ use crate::counters::CounterType;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
+use crate::login_nonce::Reservation;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::{VisaRecheck, visa_verdict};
 
@@ -69,9 +70,9 @@ pub struct Reauthorize {
     pub namespace_changed: bool,
     /// What the plan signs the actor's new identity token with.
     pub issuer: IdentIssuer,
-    /// Where the applier leaves the written actor for the caller. A
-    /// reauthorize's identity is never retried (a retried `reauthorize` is a
-    /// new one), so only the call that queued it reads this.
+    /// Where the applier leaves the written actor for the caller: the call
+    /// that queued it. A node's retry of the same identity is answered from
+    /// the outcome record instead ([super::Reply::Reauthorized]).
     written: Arc<OnceLock<Actor>>,
 }
 
@@ -126,16 +127,29 @@ impl Reauthorize {
 /// queued, whether or not the caller still waits. The caller must hold none
 /// of the locks the applier takes.
 ///
+/// `nonce` is a login's reserved nonce: spent once the request is in the
+/// journal's hands, handed back if this is cancelled before that
+/// ([crate::login_nonce]).
+///
 /// ## Errors
 /// See [super::Journal::submit].
 pub async fn reauthorize(
     asm: &Arc<Assembly>,
+    id: OpId,
     request: Reauthorize,
     by: IpAddr,
+    nonce: Option<Reservation<'_>>,
 ) -> Result<Result<Actor, Outcome>, ServiceError> {
     let written = request.written.clone();
-    let op = Operation::new(OpKind::Reauthorize(request), Requester::Node(by));
-    let committed = asm.journal.submit(asm, op).await?;
+    let op = Operation::named(id, OpKind::Reauthorize(request), Requester::Node(by));
+    let committed = asm
+        .journal
+        .submit_handing_over(asm, op, move || {
+            if let Some(reserved) = nonce {
+                reserved.spend();
+            }
+        })
+        .await?;
     match (committed.outcome, written.get()) {
         (Outcome::Applied, Some(actor)) => Ok(Ok(actor.clone())),
         (Outcome::Applied, None) => Err(ServiceError::Internal(
@@ -222,9 +236,18 @@ pub(super) async fn run(
             .map(|visas| Invalidated::Actors(vec![addr], visas.count())),
     };
     let ops = std::mem::take(&mut plan.ops);
+    // A retry of the same identity is answered with the expiry this one
+    // grants (vsapi_worker's `reauthorize`).
+    let reply = plan
+        .actor
+        .as_ref()
+        .filter(|_| plan.outcome == Outcome::Applied)
+        .map(|actor| Reply::Reauthorized {
+            auth_expires: crate::vsapi_worker::connect_auth_expires_secs(actor),
+        });
     let committed = match asm
         .journal
-        .commit(op, plan.outcome.clone(), about, ops)
+        .commit_with_reply(op, plan.outcome.clone(), reply, about, ops, None)
         .await
     {
         Ok(committed) => committed,
@@ -647,6 +670,33 @@ mod tests {
         .expect("the cancelled logout lands");
     }
 
+    /// A logout on a Zode marks the Zode's own visas only: a visa between two
+    /// other actors routed through the Zode as transit is not overlapped, so
+    /// an actor's login or logout never refuses traffic it merely carries.
+    #[tokio::test]
+    async fn test_a_logout_on_a_transit_zode_refuses_no_visa_through_it() {
+        let z = LoggedIn::new("zode-359t1.zpr").await;
+        let reading = z.asm.journal.mark.read();
+        let (x, y): (IpAddr, IpAddr) = (
+            "fd5a:5052::3591".parse().unwrap(),
+            "fd5a:5052::3592".parse().unwrap(),
+        );
+        let (logout, resume) = z.park_logout_at(race_gate::Point::AfterPlan).await;
+        let path = [x, z.addr, y];
+        let through = crate::journal::mark::VisaReach {
+            endpoints: &[x, y],
+            path: &path,
+        };
+        assert!(!z.asm.journal.mark.overlapped(reading.start(), through));
+        let own = crate::journal::mark::VisaReach {
+            endpoints: &[z.addr, y],
+            path: &path[1..],
+        };
+        assert!(z.asm.journal.mark.overlapped(reading.start(), own));
+        resume.notify_one();
+        logout.await.unwrap();
+    }
+
     /// A visa of the Zode decided before its logout's plan read the visa set,
     /// and stored once the logout has applied, is refused: the mark is up
     /// over the Zode's address from before that read until the apply. (It
@@ -721,7 +771,9 @@ mod tests {
             )
             .unwrap();
         let before = z.db.dump(&["actor:"]);
-        let outcome = reauthorize(&z.asm, request, z.addr).await.unwrap();
+        let outcome = reauthorize(&z.asm, OpId::mint(), request, z.addr, None)
+            .await
+            .unwrap();
         assert_eq!(
             outcome.unwrap_err(),
             Outcome::Superseded(SESSION_ENDED.into())
@@ -746,7 +798,9 @@ mod tests {
         moved.prepared_vinst = Some(z.asm.policy_mgr.get_current_snapshot().vinst() + 1);
         let before = z.db.dump(&["actor:"]);
         for request in [changed, moved] {
-            let outcome = reauthorize(&z.asm, request, z.addr).await.unwrap();
+            let outcome = reauthorize(&z.asm, OpId::mint(), request, z.addr, None)
+                .await
+                .unwrap();
             assert_eq!(
                 outcome.unwrap_err(),
                 Outcome::Superseded(STATE_MOVED.into())
@@ -770,7 +824,10 @@ mod tests {
             .unwrap();
         request.logout = true;
         request.namespace_changed = true;
-        reauthorize(&z.asm, request, z.addr).await.unwrap().unwrap();
+        reauthorize(&z.asm, OpId::mint(), request, z.addr, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(held(&z.asm, z.addr, z.visa).await, (false, true));
     }
 
@@ -874,7 +931,10 @@ mod tests {
                 );
                 request.without_enrichment = true;
             }
-            reauthorize(&asm, request, addr).await.unwrap().unwrap();
+            reauthorize(&asm, OpId::mint(), request, addr, None)
+                .await
+                .unwrap()
+                .unwrap();
             let revoked = asm
                 .visa_mgr
                 .get_pending_revoke_visa_ids_for_node(&addr)
@@ -906,7 +966,10 @@ mod tests {
         let reading = z.asm.journal.mark.read();
         let start = reading.start();
         let renewal = renewal_of(&z.asm, z.addr);
-        reauthorize(&z.asm, renewal, z.addr).await.unwrap().unwrap();
+        reauthorize(&z.asm, OpId::mint(), renewal, z.addr, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             create_zode_files_visa_read_at(&z.asm, z.addr, start)
                 .await
@@ -1010,7 +1073,9 @@ mod tests {
         let z = LoggedIn::new("zode-358d1.zpr").await;
         let request = renewal_of(&z.asm, z.addr);
         crate::test_helpers::denylist(&z.asm, &z.cn).await;
-        let outcome = reauthorize(&z.asm, request, z.addr).await.unwrap();
+        let outcome = reauthorize(&z.asm, OpId::mint(), request, z.addr, None)
+            .await
+            .unwrap();
         assert!(outcome.is_err(), "{outcome:?}");
         assert!(
             z.asm
@@ -1023,9 +1088,15 @@ mod tests {
 
         let z = LoggedIn::new("zode-358d2.zpr").await;
         z.asm.denylist.apply_add(&z.cn, 7);
-        let outcome = reauthorize(&z.asm, renewal_of(&z.asm, z.addr), z.addr)
-            .await
-            .unwrap();
+        let outcome = reauthorize(
+            &z.asm,
+            OpId::mint(),
+            renewal_of(&z.asm, z.addr),
+            z.addr,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             outcome.unwrap_err(),
             Outcome::Rejected("not authorized".into())
@@ -1037,10 +1108,16 @@ mod tests {
     #[tokio::test]
     async fn test_a_denylist_add_after_a_renewal_removes_the_actor_in_its_commit() {
         let z = LoggedIn::new("zode-358d3.zpr").await;
-        reauthorize(&z.asm, renewal_of(&z.asm, z.addr), z.addr)
-            .await
-            .unwrap()
-            .unwrap();
+        reauthorize(
+            &z.asm,
+            OpId::mint(),
+            renewal_of(&z.asm, z.addr),
+            z.addr,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let before = z.asm.journal.position();
         let added = crate::test_helpers::denylist(&z.asm, &z.cn).await;
         assert_eq!(added.position, before + 1, "one commit");
@@ -1071,7 +1148,7 @@ mod tests {
         let caller = tokio::spawn({
             let (asm, addr) = (z.asm.clone(), z.addr);
             let request = renewal_of(&asm, addr);
-            async move { reauthorize(&asm, request, addr).await }
+            async move { reauthorize(&asm, OpId::mint(), request, addr, None).await }
         });
         tokio::time::timeout(Duration::from_secs(5), parked.notified())
             .await
@@ -1089,5 +1166,169 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A Zode under `fd5a:5052:b8:<n>::/64`, which no other test uses (race
+    /// gates are keyed by address), joined with its relay and holding a
+    /// login nonce: the harness, the nodes, and the nonce.
+    async fn oidc_zode(
+        n: u8,
+    ) -> (
+        crate::test_harness::Harness,
+        crate::test_harness::Net,
+        std::rc::Rc<Vec<crate::test_harness::NodeConn>>,
+        String,
+    ) {
+        use crate::test_harness::{Harness, Net};
+        let net = Net::new()
+            .node("relay", &format!("fd5a:5052:b8:{n}::1"))
+            .node("zode", &format!("fd5a:5052:b8:{n}::7"))
+            .link("relay", "zode")
+            .transit("relay")
+            .oidc("google", &["hd -> user.domain"], &["sub"]);
+        let h = Harness::start(&net).await;
+        let nodes = std::rc::Rc::new(h.join_all(&net, &["relay", "zode"]).await);
+        let nonce = nodes[1].login_nonce().await.unwrap().nonce;
+        (h, net, nodes, nonce)
+    }
+
+    /// A login whose call is cancelled during its preparation (the node's
+    /// timeout: its nonce reserved, its token not yet validated) hands the
+    /// nonce back, so the node's retry with the same `opId` and the same
+    /// blobs runs as a first try and lands, once.
+    #[tokio::test]
+    async fn test_a_login_cancelled_in_its_preparation_lands_on_retry() {
+        use crate::test_harness::{local, new_op_id, oidc_claims, oidc_login_blob};
+        local(async {
+            let (h, net, nodes, nonce) = oidc_zode(1).await;
+            let zode = nodes[1].addr;
+            let blobs = || {
+                vec![
+                    net.n("zode").ss_blob(),
+                    oidc_login_blob(oidc_claims("alice"), &nonce),
+                ]
+            };
+            let op_id = new_op_id();
+            let position = h.asm.journal.position();
+
+            let (parked, _resume) = race_gate::arm(zode, race_gate::Point::BeforeReauthValidation);
+            let first = tokio::task::spawn_local({
+                let (nodes, blobs) = (nodes.clone(), blobs());
+                async move { nodes[1].reauthorize_as(op_id, blobs).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the login must reach its validation");
+            race_gate::disarm(&zode);
+            first.abort(); // the node times out: its call is cancelled
+            let _ = first.await;
+
+            let answer = tokio::time::timeout(
+                Duration::from_secs(10),
+                nodes[1].reauthorize_as(op_id, blobs()),
+            )
+            .await
+            .expect("the retry is answered")
+            .expect("the retry logs in");
+            assert_eq!(answer.zpr_addr, zode);
+            assert_eq!(h.asm.journal.position(), position + 1, "one commit");
+            assert_eq!(h.attr(zode, "user.domain").await, vec!["example.com"]);
+        })
+        .await;
+    }
+
+    /// A login refused in its preparation (a token that does not validate)
+    /// spends its nonce: a retry with the same nonce, under the same `opId`
+    /// or a new one, is refused, and neither commits.
+    #[tokio::test]
+    async fn test_a_login_refused_in_its_preparation_spends_its_nonce() {
+        use crate::test_harness::{local, new_op_id, oidc_claims, oidc_login_blob};
+        local(async {
+            let (h, net, nodes, nonce) = oidc_zode(2).await;
+            let mut expired = oidc_claims("alice");
+            expired["exp"] = serde_json::json!(1);
+            let position = h.asm.journal.position();
+            let op_id = new_op_id();
+            let refused = nodes[1]
+                .reauthorize_as(
+                    op_id,
+                    vec![net.n("zode").ss_blob(), oidc_login_blob(expired, &nonce)],
+                )
+                .await;
+            assert!(
+                refused.is_err(),
+                "the expired token is refused: {refused:?}"
+            );
+
+            for id in [op_id, new_op_id()] {
+                let good = vec![
+                    net.n("zode").ss_blob(),
+                    oidc_login_blob(oidc_claims("alice"), &nonce),
+                ];
+                let retry = nodes[1].reauthorize_as(id, good).await;
+                assert!(retry.is_err(), "the spent nonce is refused: {retry:?}");
+            }
+            assert_eq!(h.asm.journal.position(), position, "no commit");
+        })
+        .await;
+    }
+
+    /// A login whose call is cancelled after it was handed to the journal
+    /// (its nonce spent, its operation parked after the plan), and which the
+    /// node retries with the same `opId` and blobs, lands once: the retry
+    /// joins the pending operation rather than checking its spent nonce
+    /// again, and is answered with its outcome.
+    #[tokio::test]
+    async fn test_a_login_retried_with_the_same_op_id_lands_once() {
+        use crate::test_harness::{local, new_op_id, oidc_claims, oidc_login_blob};
+        local(async {
+            let (h, net, nodes, nonce) = oidc_zode(3).await;
+            let zode = nodes[1].addr;
+            let blobs = || {
+                vec![
+                    net.n("zode").ss_blob(),
+                    oidc_login_blob(oidc_claims("alice"), &nonce),
+                ]
+            };
+            let op_id = new_op_id();
+            let position = h.asm.journal.position();
+            let send = || {
+                let (nodes, blobs) = (nodes.clone(), blobs());
+                tokio::task::spawn_local(async move { nodes[1].reauthorize_as(op_id, blobs).await })
+            };
+
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::AfterPlan);
+            let first = send();
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the login must reach the journal's plan");
+            race_gate::disarm(&zode);
+            first.abort(); // the node times out: its call is cancelled
+            let _ = first.await;
+
+            let retry = send();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!retry.is_finished(), "the retry waits for the parked login");
+            resume.notify_one();
+
+            let answer = tokio::time::timeout(Duration::from_secs(10), retry)
+                .await
+                .expect("the retry is answered once the login applies")
+                .unwrap()
+                .expect("the retry gets the login's outcome");
+            assert_eq!(answer.zpr_addr, zode);
+            assert_eq!(h.asm.journal.position(), position + 1, "one commit");
+            assert_eq!(h.attr(zode, "user.domain").await, vec!["example.com"]);
+
+            let spent = nodes[1].reauthorize_as(new_op_id(), blobs()).await;
+            assert!(
+                spent.is_err(),
+                "the nonce was spent at the handover: {spent:?}"
+            );
+            let again = nodes[1].reauthorize_as(op_id, Vec::new()).await.unwrap();
+            assert_eq!(again.auth_expires, answer.auth_expires, "a later retry too");
+            assert_eq!(h.asm.journal.position(), position + 1);
+        })
+        .await;
     }
 }

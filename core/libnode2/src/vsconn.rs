@@ -175,6 +175,7 @@ enum VS2Command {
     /// (zl-zipline#250, ZODE_LINKS.md "Reporting summary").
     ReportLinkStates(
         Vec<LinkStateReport>,
+        u64,
         oneshot::Sender<VSReportLinkStatesResponse>,
     ),
 
@@ -643,8 +644,11 @@ impl VSConn {
                         "not connected to VS-API".to_string(),
                     ))
                 } else {
-                    self.do_register_vss(cmd_state.vs_handle.as_ref().unwrap(), saddr)
-                        .await
+                    let vs_h = cmd_state.vs_handle.as_ref().unwrap();
+                    retried_while_unanswered("register_vss", |op_id| {
+                        self.do_register_vss(vs_h, saddr, op_id)
+                    })
+                    .await
                 };
                 if let Err(e) = resp_tx.send(resp) {
                     error!(target: VS_RPC, "failed to send register_vss response: {:?}", e);
@@ -675,8 +679,11 @@ impl VSConn {
                         "not connected to VS-API".to_string(),
                     ))
                 } else {
-                    self.do_reauthorize(cmd_state.vs_handle.as_ref().unwrap(), req)
-                        .await
+                    let vs_h = cmd_state.vs_handle.as_ref().unwrap();
+                    retried_while_unanswered("reauthorize", |op_id| {
+                        self.do_reauthorize(vs_h, req.clone(), op_id)
+                    })
+                    .await
                 };
                 if let Err(e) = resp_tx.send(resp) {
                     error!(target: VS_RPC, "failed to send reauthorize response: {:?}", e);
@@ -787,14 +794,14 @@ impl VSConn {
                 Ok(())
             }
 
-            VS2Command::ReportLinkStates(reports, resp_tx) => {
-                debug!(target: VS_RPC, "VSConn: report_link_states ({} links)", reports.len());
+            VS2Command::ReportLinkStates(reports, seq, resp_tx) => {
+                debug!(target: VS_RPC, "VSConn: report_link_states seq {seq} ({} links)", reports.len());
                 let resp = if !cmd_state.is_connected() {
                     Err(VSApiError::CommandFailed(
                         "not connected to VS-API".to_string(),
                     ))
                 } else {
-                    self.do_report_link_states(cmd_state.vs_handle.as_ref().unwrap(), reports)
+                    self.do_report_link_states(cmd_state.vs_handle.as_ref().unwrap(), reports, seq)
                         .await
                 };
                 if let Err(e) = resp_tx.send(resp) {
@@ -864,8 +871,12 @@ impl VSConn {
                         // zl-zipline#247) must not hold up the next command,
                         // e.g. its K2 re-authentication, for the rest of the
                         // RPC timeout. Its answer has nowhere to go.
+                        let reauthorize = retried_while_unanswered("reauthorize", |op_id| {
+                            let blobs = blobs.clone();
+                            self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs }, op_id)
+                        });
                         tokio::select! {
-                            resp = self.do_reauthorize(vs_h, ReauthRequest { zpr_addr, blobs }) => resp,
+                            resp = reauthorize => resp,
                             _ = resp_tx.closed() => {
                                 debug!(target: VS_RPC, "VSConn: reauthorize own actor abandoned: its caller gave up");
                                 return Ok(());
@@ -1104,8 +1115,10 @@ impl VSConn {
         &self,
         vs_h: &vsapi2::v_s_handle::Client,
         req: ReauthRequest,
+        op_id: OpId,
     ) -> Result<Connection, VSApiError> {
         let mut ra_request = vs_h.reauthorize_request();
+        ra_request.get().set_op_id(&op_id);
         let mut rr_bldr = ra_request.get().init_req();
         req.write_to(&mut rr_bldr);
 
@@ -1159,9 +1172,10 @@ impl VSConn {
         &self,
         vs_h: &vsapi2::v_s_handle::Client,
         reports: Vec<LinkStateReport>,
+        seq: u64,
     ) -> Result<(), VSApiError> {
         let mut request = vs_h.report_link_states_request();
-        write_link_state_reports(&reports, request.get())?;
+        write_link_state_reports(&reports, seq, request.get())?;
         debug!(target: VS_RPC, "VS-API -> report_link_states");
         let response = rpc_with_timeout(
             "report_link_states",
@@ -1246,8 +1260,10 @@ impl VSConn {
         &self,
         vs_h: &vsapi2::v_s_handle::Client,
         saddr: SocketAddr,
+        op_id: OpId,
     ) -> Result<Vec<VisaOp>, VSApiError> {
         let mut rvs_request = vs_h.register_vss_request();
+        rvs_request.get().set_op_id(&op_id);
         write_sock_addr(saddr, rvs_request.get().init_addr());
 
         let rvs_response = rpc_with_timeout(
@@ -1510,13 +1526,16 @@ impl VSConnHandle {
 
     /// Report this node's link states to the visa service (zl-zipline#250).
     /// `reports` is the whole snapshot: a link it leaves out is one the node
-    /// has nothing to say about.
+    /// has nothing to say about. `seq` is the snapshot's sequence number,
+    /// increasing within the VS-API session (vs.capnp `reportLinkStates`). An
+    /// `Ok` means the visa service has committed the snapshot.
     pub async fn report_link_states(
         &self,
         reports: Vec<LinkStateReport>,
+        seq: u64,
     ) -> Result<(), VSApiError> {
         let (resp_tx, resp_rx) = oneshot::channel();
-        let cmd = VS2Command::ReportLinkStates(reports, resp_tx);
+        let cmd = VS2Command::ReportLinkStates(reports, seq, resp_tx);
         self.send_command(cmd).await?;
         resp_rx.await.map_err(|_| VSApiError::ConnClosed)?
     }
@@ -1574,18 +1593,19 @@ fn write_sock_addr(addr: SocketAddr, mut bldr: vsapi2::sock_addr::Builder<'_>) {
     addr.ip().write_to(&mut bldr.init_addr());
 }
 
-/// Write `reports` into a `reportLinkStates` request's parameters.
+/// Write `reports`, the snapshot numbered `seq`, into a `reportLinkStates`
+/// request's parameters.
 fn write_link_state_reports(
     reports: &[LinkStateReport],
-    params: vsapi2::v_s_handle::report_link_states_params::Builder<'_>,
+    seq: u64,
+    mut params: vsapi2::v_s_handle::report_link_states_params::Builder<'_>,
 ) -> Result<(), VSApiError> {
     let len = u32::try_from(reports.len())
         .map_err(|_| VSApiError::CommandFailed("too many link-state reports".to_string()))?;
+    params.set_seq(seq);
     let mut list = params.init_links(len);
     for (i, report) in reports.iter().enumerate() {
-        let mut entry = list.reborrow().get(i as u32);
-        entry.set_peer_cn(report.peer_cn.as_str());
-        entry.set_state(report.state.into());
+        report.write_to(&mut list.reborrow().get(i as u32));
     }
     Ok(())
 }
@@ -1612,6 +1632,40 @@ fn sign_payload(
 }
 
 /// Wrap a Cap'n Proto RPC future with a timeout, mapping errors to VSApiError.
+/// The `opId` naming a `registerVss` or `reauthorize` (vs.capnp): the visa
+/// service answers a retry under the same one with the first try's outcome.
+type OpId = [u8; 16];
+
+/// How many times a request named by an `opId` is sent while no try is
+/// answered: the first try and one retry.
+const UNANSWERED_TRIES: usize = 2;
+
+/// Send a request named by an `opId` with `send`, under a new `opId`, and
+/// again under the same one while a try timed out with no answer, up to
+/// [UNANSWERED_TRIES] tries. A timed-out try may have landed, and its retry
+/// gets its outcome rather than doing it twice. Any answer, an error
+/// included, ends it: a later request is another one, under a new `opId`.
+/// A lost connection ends it too: the session is gone, and the next one
+/// starts afresh.
+async fn retried_while_unanswered<T, F, Fut>(name: &str, send: F) -> Result<T, VSApiError>
+where
+    F: Fn(OpId) -> Fut,
+    Fut: Future<Output = Result<T, VSApiError>>,
+{
+    let mut op_id: OpId = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut op_id).expect("the system RNG failed");
+    let mut tries = 1;
+    loop {
+        match send(op_id).await {
+            Err(VSApiError::Timeout(_)) if tries < UNANSWERED_TRIES => {
+                warn!(target: VS_RPC, "VS-API {name}: no answer; retrying under the same opId");
+                tries += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn rpc_with_timeout<F, T>(
     name: &'static str,
     duration: Duration,
@@ -1732,6 +1786,44 @@ mod tests {
     use aws_lc_rs::rsa::KeySize;
     use zpr::vsapi_types::ParamValue;
 
+    /// The `opId`s a request named by one is sent under, when its tries are
+    /// answered as `answers` says in turn.
+    async fn op_ids_sent(answers: Vec<Result<(), VSApiError>>) -> Vec<OpId> {
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let sent = std::sync::Mutex::new(Vec::new());
+        let _ = retried_while_unanswered("test", |op_id| {
+            sent.lock().unwrap().push(op_id);
+            let answer = answers.lock().unwrap().next().expect("an answer per try");
+            async move { answer }
+        })
+        .await;
+        sent.into_inner().unwrap()
+    }
+
+    /// A node reuses an `opId` only to retry a try that got no answer (a
+    /// timeout), once; any answer, an error included, ends the request, and
+    /// the next request is named afresh.
+    #[tokio::test]
+    async fn an_op_id_is_reused_only_after_a_try_with_no_answer() {
+        let timeout = || Err(VSApiError::Timeout("test".into()));
+        let refused = || Err(VSApiError::CommandFailed("refused".into()));
+
+        let answered = op_ids_sent(vec![Ok(())]).await;
+        assert_eq!(answered.len(), 1);
+        assert_eq!(op_ids_sent(vec![refused()]).await.len(), 1);
+
+        let retried = op_ids_sent(vec![timeout(), Ok(())]).await;
+        assert_eq!(retried.len(), 2);
+        assert_eq!(retried[0], retried[1], "the retry reuses the opId");
+        assert_eq!(
+            op_ids_sent(vec![timeout(), timeout()]).await.len(),
+            UNANSWERED_TRIES
+        );
+
+        let next = op_ids_sent(vec![Ok(())]).await;
+        assert_ne!(next[0], answered[0], "a new request, a new opId");
+    }
+
     impl VSConn {
         /// Construct a VSConn with a custom connect function.
         /// Intended only for unit tests that need to inject a stub TCP connector (e.g. a pending
@@ -1760,7 +1852,8 @@ mod tests {
 
     /// zl-zipline#250: a link-state snapshot round-trips through the
     /// `reportLinkStates` parameters exactly as `do_report_link_states`
-    /// writes them.
+    /// writes them: each entry with its link attempt, and the snapshot's
+    /// sequence number.
     #[test]
     fn report_link_states_capnp_builder_round_trip() {
         use zpr::vsapi_types::LinkState;
@@ -1768,22 +1861,29 @@ mod tests {
             LinkStateReport {
                 peer_cn: "a.zpr".to_string(),
                 state: LinkState::Up,
+                attempt: 0,
+                lost: 0,
             },
             LinkStateReport {
                 peer_cn: "b.zpr".to_string(),
                 state: LinkState::Failed,
+                attempt: 17,
+                lost: 0,
             },
             LinkStateReport {
                 peer_cn: "c.zpr".to_string(),
                 state: LinkState::Down,
+                attempt: 3,
+                lost: 0,
             },
         ];
         let mut msg = capnp::message::Builder::new_default();
         let params = msg.init_root::<vsapi2::v_s_handle::report_link_states_params::Builder>();
-        write_link_state_reports(&reports, params).unwrap();
+        write_link_state_reports(&reports, 9, params).unwrap();
         let reader = msg
             .get_root_as_reader::<vsapi2::v_s_handle::report_link_states_params::Reader>()
             .unwrap();
+        assert_eq!(reader.get_seq(), 9);
         let decoded: Vec<LinkStateReport> = reader
             .get_links()
             .unwrap()
@@ -1813,7 +1913,7 @@ mod tests {
         let (resp_tx, resp_rx) = oneshot::channel();
         conn.handle_command(
             &mut cmd_state,
-            VS2Command::ReportLinkStates(Vec::new(), resp_tx),
+            VS2Command::ReportLinkStates(Vec::new(), 1, resp_tx),
         )
         .await
         .unwrap();

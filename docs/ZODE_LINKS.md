@@ -163,13 +163,20 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
 
 12. A link removed from `setTopology` is closed, and its state cleared per rule 9.
     It is no longer reported.
-13. **Every `setTopology` retries** each `failed` or `down` link it still contains:
-    the owner makes one more attempt under rule 6. Links that are up, or still in
-    their link-up window, are untouched, and the Zode keeps no other retry logic.
-    Such a `setTopology` comes from a policy install, a peer's VS-API session
-    start, a peer's VSS worker's first topology sync (zl-zipline#287), or, since
-    zl-zipline#268, the visa service's re-proposal of a link reported `down`
-    (rule 13a).
+13. **Every new topology version retries** each `failed` or `down` link it still
+    contains: the owner makes one more attempt under rule 6. Links that are up, or
+    still in their link-up window, are untouched, and the Zode keeps no other retry
+    logic. `setTopology` carries a `version`, a log position of the visa service,
+    and its reply echoes it. The Zode keeps the last version it applied in the
+    VS-API session: a `setTopology` at or below it is acknowledged and not applied,
+    so a resent push after a lost acknowledgement opens no second window
+    (zl-zipline#323). Each owned link's window records the version that opened it,
+    or the newest one applied while it is open, and reports it as the entry's
+    `attempt`. A new version comes when the links the visa service computes for the
+    node change (a policy install, a peer's session start or end, a pair change),
+    or when it re-proposes a link reported `down` (rule 13a). The visa service
+    sends a version until the node acknowledges it, and nothing once it has
+    (docs/VS_CONTROL_JOURNAL.md, Design decisions).
 13b. **The visa service proposes a direct link only when it can work.** It needs a known substrate address for the peer the owner must dial, from policy or observed by the relay ([#264](https://github.com/org-zpr/zl-zipline/issues/264)). No address means no direct link, and traffic goes through the relay. The visa service never asks a Zode to make a connection it can't possibly make. *(Operator, 2026-11-12; #255 drops visaservice#65's `[::]:0` fallback.)* In detail (gate g115 q2-q4):
     - A node's **known address** is its policy substrate address (DNS-resolved).
       Failing that, it is the relay's observation of the node's initial link
@@ -221,21 +228,23 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
       the Zode dials: see VISA_SERVICE.md, "LAN candidates and pair keys".
 13a. **The visa service owns the retry policy.** It remembers links reported
     `failed` and leaves them out of the topology it proposes until something about
-    that pair changes: a peer reconnects, a peer's VSS worker first syncs its
-    topology (zl-zipline#287), or in v2 a rendezvous step says the pair can
-    try again. A peer's substrate address changes only that way:
+    that pair changes: a peer reconnects, a peer acknowledges its first topology
+    under a new VSS registration (zl-zipline#287), or in v2 a rendezvous step says
+    the pair can try again. A `failed` whose `attempt` is below the version at
+    which the visa service last proposed the pair to the owner is stale and
+    ignored: a newer attempt is already under way (zl-zipline#323). A peer's substrate address changes only that way:
     it is fixed for the life of a VS-API session, and a new one arrives with a
     rejoin, when the relay reports the address it observed on the new initial
     link (J2). (`updateSubstrateAddr` was removed from the
-    schema in #252, after #223 was closed.) A `failed` report never itself causes a topology send,
-    so the two can't loop. Dropping the link from topology closes it under rule 12.
+    schema in #252, after #223 was closed.) A `failed` report gives both ends a
+    topology without the link, which opens no attempt, so the two can't loop.
+    Dropping the link from topology closes it under rule 12.
     A policy install is not a pair change: it keeps the marks.
-    **The first-sync bound.** A failed pair gets one more try per VSS worker
-    start: the worker's first topology sync clears its node's failed pairs before
-    it builds the node's topology, clears them once more when the send succeeds,
-    and then re-proposes the node's links to its peers. A failed send is retried
-    without clearing again. A link's outcome never starts a worker (workers start only on
-    `registerVss` and on a VS-API `ping` that finds none), so link outcomes and
+    **The first-ack bound.** A failed pair gets one more try per VSS
+    registration: the node's first topology acknowledgement under a registration
+    clears its failed pairs, and the topology that follows gives the pairs back
+    to both ends. A registration starts only on `registerVss` and on a VS-API
+    `ping` that finds no worker, never on a link's outcome, so link outcomes and
     retries cannot loop.
     ZBOLT works inside this policy, not beside it ([ZBOLT.md](ZBOLT.md)):
     each proposal, the first or a re-proposal, is one window in which the
@@ -244,13 +253,16 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
     **A `down` report gets one re-proposal** (zl-zipline#268, visaservice#71).
     When either end of a direct link newly reports it `down` (its previous
     snapshot did not list the peer as `down`), the visa service waits
-    `LINK_REPROPOSE_DELAY` (5 s) and then sends `setTopology` to **both** ends.
-    The other end's `down`, and any repeated `down`, within the delay coalesce
-    into that one send. When the delay ends, the visa service checks again and
-    sends nothing if the pair has been marked failed, the link is up again, policy
-    no longer declares it, or either end has no live VSS connection (that end's
-    next VSS worker proposes its links again at its first topology sync). Relay links are
-    left out: the endpoint redials its initial link itself (rule 11).
+    `LINK_REPROPOSE_DELAY` (5 s) and then gives **both ends** a new topology
+    version: the owner dials again, and the other end, whose links did not
+    change, re-arms its side of the link (ZBOLT's punch run and answering window
+    restart on every topology it applies). The other end's `down`, and any
+    repeated `down`, within the delay coalesce into that one version. When the delay ends, the re-proposal is
+    superseded if the pair has been marked failed, the link is up again, policy
+    no longer declares it, the owner has no registered VSS (its next registration
+    proposes its links), or the pair was proposed to the owner again since the
+    `down`. Relay links are left out: the endpoint redials its initial link itself
+    (rule 11).
 
     **The bound.** Each re-proposal needs a new `down`, and a link reports `down`
     only after it was `up`. A failed attempt ends in `failed`, which marks the
@@ -350,6 +362,9 @@ the new one (rule 5), and both report `up`.
 | Established link lost or closed | `down` | `down` |
 | Removed from topology | nothing (no longer in topology) | nothing |
 
+Every listed entry also carries `lost`: the Zode's loss epoch when it last lost
+that link while up, 0 if it has not (see "Reporting contract").
+
 ## Scope of #250 (decided)
 
 core `feature/zodes` has none of core#104's link code, so #250 builds the Zode link
@@ -372,6 +387,17 @@ layer from scratch:
 
 `reportLinkStates` is a snapshot. A topology link that isn't listed counts as not up.
 
+- **Each snapshot is sent until it is acknowledged.** It carries `seq`, which
+  increases with every snapshot in the VS-API session, and each entry carries the
+  `attempt` it reports on (rule 13) and the loss it last saw (`lost`, below). An
+  `ok` answer means the snapshot is committed,
+  or was overtaken by a newer one already applied (at or below the last applied
+  `seq`): either way the Zode stops sending it. A send that times out, loses its
+  connection, or is answered `internal` or `temporarilyUnavailable` (the visa service
+  could not record it) is sent again after a pause that grows from 500 ms to 8 s, and the newest
+  snapshot taken meanwhile replaces it. `authRequired` ends it: the next session
+  sends a fresh snapshot.
+
 - The owner lists a link as `failed` **only while that link's attempt has ended
   without the link coming up** (the 10 s window ran out). Once a retry starts after a
   new `setTopology`, the entry is **no longer listed**. If the retry fails too, it is
@@ -379,11 +405,26 @@ layer from scratch:
 - Every change to the set of listed entries sends a new snapshot. That includes
   `failed` → not listed → `failed`.
 - The visa service marks a pair as failed (rule 13a) only on a **new** failure,
-  meaning an entry that has moved into `failed` since that reporter last listed it.
-  A snapshot that repeats an old `failed`, because it was sent for some other change
-  before the new topology arrived, does not mark the pair again. That prevents a
+  meaning a `failed` entry whose attempt that reporter's previous snapshot did not
+  already list as `failed`. A snapshot that repeats an old `failed`, because it was
+  sent for some other change before the new topology arrived, does not mark the pair
+  again. A retry's failure names a newer attempt, so it is new even when the
+  snapshot between the two failures was replaced before it was sent. That prevents a
   re-proposed link from being dropped before it is ever tried. *(Agreed between core
   and the visa service while implementing #250, from a Copilot review finding on visaservice#66.)*
+- **A loss is named, not inferred from two snapshots.** Each entry carries `lost`,
+  the Zode's loss epoch (a counter of its link losses, F6, that never goes back
+  while the Zode runs) at its last loss of that link while up; 0 if it has not lost
+  it. A snapshot may replace an older one before it is sent, so a `down` can be
+  followed by an `up` the visa service sees first. The visa service treats an entry
+  whose `lost` is above the one it stored for that link as "went down", whatever the
+  entry's state: it revokes the visas crossing the pair in the report's commit, as
+  for a `down`, and if the entry is `down` it is a new `down` (re-proposed), even
+  after a `down`. With no stored entry (the session's first report, or after its
+  reports were forgotten) the state alone counts. A restarted Zode starts its epoch
+  again at 0, but it also rejoins, which forgets its stored reports. So any snapshot
+  may replace any older one without losing a transition: the queue-cap merge and
+  the resend's replacement are lossless.
 
 ## Forwarding over Zode links (#251, design approved 2026-11-12, implemented)
 
@@ -1310,38 +1351,21 @@ question.
     (`repropose_link_after_down` skips it), and nothing told the owner once
     the worker was back.
 
-  Now the worker's first topology sync (`vss_worker::send_topology`) clears
-  its node's failed pairs before it builds the node's topology, sends it,
-  clears them once more when the send succeeds (an owner whose window ended
-  while the RPC was in flight may have reported `failed` meanwhile), and
-  then re-proposes the node's links to its peers
-  (`repropose_links_to_peers`). A failed send is retried at the next
-  heartbeat without clearing again, and keeps the cleared peers for the
-  re-proposal. A send for a `SetTopology` command that succeeds first
-  completes the first sync the same way. If the clear after the send finds a
-  pair, the topology just delivered lacks its link, so the node is sent its
-  topology again at the next heartbeat.
-
-  **Known races, accepted** (operator, 2026-12-03; tracked in
-  org-zpr/zl-zipline#323). Each can leave a direct link on the relay until the
-  next pair change, never a wrong link:
-  - *Re-proposal before the corrected topology.* When the clear after the send
-    finds a pair, the peers are re-proposed at once, while the node gets its
-    corrected topology only at the next heartbeat. An owner whose rule-6 window
-    ends first is refused and may report `failed` again.
-  - *A late `failed` from a dial before the sync.* An owner's report from its
-    earlier window can land after the first sync clears the pair, so the
-    re-proposal leaves the link out.
-  - *A superseded worker.* A worker replaced by `VssMgr::restart_vss_worker`
-    can still clear its node's failed pairs, for its replacement, before it
-    reads its `Stop`.
-
-  Upgrade path, if these ever matter: a worker generation checked under
-  `TopoOps` before each clear, a peer re-proposal held until the node acks a
-  topology that has the link, and failed marks scoped to the attempt that
-  failed. The bound is in rule 13a: one more try per VSS worker start,
-  and a link's outcome never starts a worker. The session start's
-  clear-and-re-propose is unchanged.
+  The first cut of the fix made the worker's first topology sync clear its
+  node's failed pairs and re-propose its links to its peers. It left three
+  races (org-zpr/zl-zipline#323): a re-proposal before the node had its
+  corrected topology, a late `failed` from a dial before the sync, and a
+  superseded worker clearing pairs for its replacement. All three are
+  closed since zl-zipline#359 (docs/VS_CONTROL_JOURNAL.md, Design
+  decisions): the clear is the apply of the node's first topology
+  acknowledgement under its VSS registration, an operation superseded for a
+  registration that is not the current one; an owner is given a link only
+  once the other end has acknowledged a topology containing it; and a
+  `failed` names the attempt it reports on, and one older than the pair's
+  latest proposal is ignored. The bound is in rule 13a: one more try per VSS
+  registration, and a link's outcome never starts one. The session start's
+  clear is unchanged; its re-proposal is the topology refresh after the
+  session's operation applies.
 
 - **The trade-off.** A Zode that vanishes without a disconnect keeps its
   observation known until its actor is removed: by `notifyDisconnect`, by the
@@ -1354,8 +1378,8 @@ question.
   `failed`, not `down`, and `failed` schedules no departure check, so the
   actor stays until a later visa-service start finds it stale, which may be
   never. The pair is marked failed (rule 13a) and left out, so the cost is
-  one wasted dial per pair until a pair change (a session start, or a VSS
-  worker's first topology sync) clears it.
+  one wasted dial per pair until a pair change (a session start, or a node's
+  first topology acknowledgement under a VSS registration) clears it.
 - **Why that is acceptable.** A dial to an address that now belongs to someone
   else is refused by the dialer's CN check (`check_keyed_peer`,
   `Refusal::WrongCn`): a peer is never linked to the wrong Zode.
@@ -1439,8 +1463,10 @@ handshake. The visa service runs behind the relay, never as a docked adapter.
 | The per-connection state machine (`LinkType::NodeToNode`, `ZodeEnd::Dialer`/`Answerer`) | `core/adapter/ph/src/link_state.rs` |
 | Recognising an inbound Zode handshake; the return-address check and per-source cap before keying (#291, #286) | `core/adapter/ph/src/mgmt/dispatch.rs` (`answer_first_message`, `handle_check_reply`), `km_noise.rs` (`ZODE_HANDSHAKE_MARKER`), `zode_check.rs` |
 | `reportLinkStates` RPC; per-link `setTopology` decoding | `core/libnode2/src/vsconn.rs`, `libnode2/src/vss.rs` (`decode_topology_links`) |
-| Rule 14 (`end_agrees`), rule 13a (failed pairs, `record_failures`, `clear_failed_pairs_for`, called on a session start and on a VSS worker's first topology sync) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs`, `vs/src/vss_worker.rs` |
-| The re-proposal after a `down` report (rules 10, 13 and 13a; zl-zipline#268, visaservice#71): newly-down detection and the pending marks (`LinkStateTable::newly_down`, `mark_repropose`, `take_repropose`), `TopologyMgr::record_link_states`; scheduling and the delayed send (`schedule_link_repropose`, `repropose_link_after_down`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs` |
+| Rule 14 (`end_agrees`), rule 13a (failed pairs, `record_failures`, `clear_failed_pairs_for`, called on a session start and on a node's first topology acknowledgement under a VSS registration) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs`, `vs/src/journal/topology.rs` |
+| The link-state report operation (zl-zipline#359): session and `seq` checks, stale `failed` attempts, the links a report takes down and the revocation of their visas in its commit | `visaservice/vs/src/journal/link_state.rs`, `vs/src/topology_mgr.rs` (`links_a_report_takes_down`) |
+| Topology versions, acknowledgements and the delivery condition (rule 13; zl-zipline#359) | `visaservice/vs/src/node_topology.rs`, `vs/src/journal/topology.rs`, `vs/src/vss_worker.rs` |
+| The re-proposal after a `down` report (rules 10, 13 and 13a; zl-zipline#268, visaservice#71): newly-down detection (`LinkStateTable::newly_down`), `TopologyMgr::record_link_states`; scheduling (`schedule_link_repropose`) and the re-proposal operation (`journal::Repropose`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs`, `vs/src/journal/topology.rs` |
 | Removing a departed Zode (rule 11b; zl-zipline#284, visaservice#72): the pending checks (`LinkStateTable::mark_departure`, `take_departure`, `link_is_up`), `TopologyMgr::mark_departure`, `take_departure`; scheduling and the delayed removal (`schedule_departure_check`, `remove_if_departed`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs` |
 | A graceful stop deregisters first (rule 11b; zl-zipline#284, core#138): `Assembly::deregister_from_vs`, called first in `Assembly::shutdown`; the debug CLI's stop (`deregister_and_stop`) | `core/adapter/ph/src/assembly.rs`, `libnode2/src/cli/handler.rs` |
 | `ph-cli visa show [id]` (zl-zipline#321): the pure formatters `visa_role`, `visa_summary_line` and `visa_detail`, which never print key material; the admin handlers collect under the visa-table read lock and format after releasing it | `core/adapter/ph/src/visa_show.rs`, `adapter/ph/src/admin_worker.rs` |
@@ -1656,16 +1682,30 @@ lives beside the visas in `VisaTable`.
 
 Decided while building it:
 
-- **The F6 barrier releases when the report's RPC returns**, Ok or error. With
-  no VS-API session the report fails locally at once, so a visa request never
-  hangs on it. Each send is bounded by the RPC timeout, but snapshots go out one
+- **The F6 barrier releases when the report is acknowledged, when the
+  VS-API session is over, or when the visa service refuses the report**
+  (zl-zipline#359). A report is resent until one of these
+  (Reporting contract), so a visa request waits for a report the visa service
+  has committed. With no VS-API session the report fails locally at once, so a
+  visa request never hangs on it. A refusal (`paramError`, `invalidOperation`)
+  says the report itself is wrong, so a resend would be refused again and
+  waiting for it would keep the barrier closed for good; the reporter gives up
+  on that report and the next change sends a fresh one. This matches the
+  behaviour before the journal. Only one refusal happens without a Zode bug:
+  the report lists more links than the policy now declares, because a policy
+  install dropped a peer and the snapshot was taken before the Zode applied the
+  new topology. That topology push heals it: forgetting the dropped peer's
+  listed record asks for a report (rule 12), and the fresh snapshot is within
+  the count. In the window before the push a visa request can pass the barrier
+  without the loss being committed; that costs liveness only, since the Zode
+  revokes visas over a lost link itself (F3). Each send is bounded by the RPC timeout, but snapshots go out one
   at a time, in order, so the loss report can also wait behind earlier sends
   still queued (at most `REPORT_QUEUE_MAX`, each bounded the same way). A
   waiting request rechecks the current loss epoch whenever the reported epoch
   moves, so a second loss registered while it waits holds it until that report
   has returned too (core#110 review). Each snapshot carries
   the loss epoch read just before it was taken; the reporter publishes it once
-  the send returns.
+  sending that snapshot ends, by any of the three.
 - **A loss is registered before any revocation.** `drop_peer` registers it
   first, then revokes and withdraws, so a visa request that a withdrawal
   triggers already waits. Only a connection serving an up link record counts as
@@ -1789,7 +1829,7 @@ zplc 0.21.0) are p37's merge set, which merges together with this document.
 | The one rule for a node's address on `connect` and `open` (`substrate_addr_for`, since #264; `require_dialable_substrate`) | `visaservice/vs/src/connection_control.rs`, called from `vs/src/vsapi_worker.rs` |
 | A node's known address (`known_substrate_addr`); which links are proposed and with which `peer` (`proposed_links`) | `visaservice/vs/src/vss_worker.rs` |
 | A peer with no policy address kept as `None` (`resolve_peers`) | `visaservice/vs/src/policy_mgr.rs` |
-| Re-proposal on session start (`repropose_links_to_peers`), and on a VSS worker's first topology sync, which also clears the node's failed pairs (`send_topology`, since #287) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/vss_worker.rs` |
+| Re-proposal on session start, and after a node's first topology acknowledgement under a VSS registration, which also clears its failed pairs: the topology refresh after each applied operation (`NodeTopologies::refresh`, since zl-zipline#359) | `visaservice/vs/src/node_topology.rs`, `vs/src/journal/topology.rs` |
 | `Link.peer: Option<SockAddr>`, the decoder's refusal of an unspecified IP or port 0 | `common/` `vsapi_types` |
 | An owned link with no `peer` skipped (`apply_topology`); `LinkRecord.dial_addr` is an `Option` | `core/adapter/ph/src/zode_links.rs`, `zode_link_record.rs` |
 
@@ -1826,7 +1866,7 @@ binds that address, so it does not follow a network change (gate g114 q5). Detec
 12 s, plus the redial backoff (at most 30 s) after a long outage. Direct links
 to a Zode at its new address need peers to receive the new `Link.peer`, which
 the visa service sends with the topology it re-proposes on that Zode's session
-start (#255) and again at its VSS worker's first topology sync (#287). Windows and macOS were checked by hand before #264: a Zode with a wildcard `self_addr` starts, joins through
+start (#255) and again after its first topology acknowledgement under a VSS registration (#287). Windows and macOS were checked by hand before #264: a Zode with a wildcard `self_addr` starts, joins through
 the relay and is known at its real local address (`windows-zode-test.md` and
 `macos-zode-test.md`, section 2 "a Zode with a wildcard address", with the
 results under Findings). Network-change runs on those two hosts are

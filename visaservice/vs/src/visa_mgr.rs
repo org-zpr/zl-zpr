@@ -487,6 +487,24 @@ impl VisaMgr {
         }
         let visa_id =
             crate::core_visas::issue_vss_visa(&asm, node_addr, vss_addr.port(), session).await?;
+        self.vss_visas_by_id(node_addr, Some(visa_id)).await
+    }
+
+    /// The VSS visa `visa_id` of `node_addr`, read from the store and made
+    /// ready to grant to the node, or none if `visa_id` is none (the relay
+    /// gets no VSS visa): what a `registerVss` answers with, the first time
+    /// and on a retry.
+    ///
+    /// ## Errors
+    /// The visa cannot be read, or is gone (revoked or purged).
+    pub async fn vss_visas_by_id(
+        &self,
+        node_addr: &IpAddr,
+        visa_id: Option<u64>,
+    ) -> Result<Vec<Visa>, ServiceError> {
+        let Some(visa_id) = visa_id else {
+            return Ok(Vec::new());
+        };
         let visa = self.repo.get_visa_by_id(visa_id)?;
         Ok(vec![
             self.actualize_visa_for_target_node(visa, node_addr).await?,
@@ -752,8 +770,8 @@ impl VisaMgr {
     /// now says -- the state the visa service holds may not show the change yet (a
     /// trusted service's new attributes are refreshed only for actors behind live
     /// visas). The node re-requests. An operation that cannot touch this visa (a
-    /// disconnect of an actor that is not one of its endpoints, its requester or on its
-    /// path) does not refuse it.
+    /// disconnect of an actor that is not one of its endpoints or its requester, and
+    /// declares no link on its path) does not refuse it.
     async fn check_commit_overlap(
         &self,
         asm: &Assembly,
@@ -761,13 +779,17 @@ impl VisaMgr {
         start: u64,
     ) -> Result<(), ServiceError> {
         let metadata = &vwmd.metadata;
-        let mut visa_addrs = vec![
+        let endpoints = [
             metadata.five_tuple.source_addr,
             metadata.five_tuple.dest_addr,
             metadata.requesting_node,
         ];
-        visa_addrs.extend(metadata.path.iter().flatten());
-        if !asm.journal.mark.overlapped(start, &visa_addrs) {
+        let path: Vec<IpAddr> = metadata.path.iter().flatten().copied().collect();
+        let reach = crate::journal::mark::VisaReach {
+            endpoints: &endpoints,
+            path: &path,
+        };
+        if !asm.journal.mark.overlapped(start, reach) {
             return Ok(());
         }
         Err(self

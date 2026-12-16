@@ -86,8 +86,8 @@ REPORT_ZB_DOWN=$(link_report zb Down)
 VS_LINK_UP='link zb-zc between .* is now up'
 VS_LINK_DOWN='link zb-zc between .* is now down'
 REPORT_ZC_FAILED=$(link_report zc Failed)
-# The visa service's two lines for a down direct link (vsapi_worker.rs
-# repropose_link_after_down) and its rule-13a mark (topology_mgr.rs).
+# The visa service's two lines for a down direct link (the re-proposal
+# operation, journal/topology.rs) and its rule-13a mark (topology_mgr.rs).
 VS_REPROPOSED='proposing link .* again after a down report'
 VS_FAILED_PAIR='reported failed; left out of topology'
 # Logged on every policy install that lands (journal/install.rs).
