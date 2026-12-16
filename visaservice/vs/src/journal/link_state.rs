@@ -449,14 +449,18 @@ mod tests {
             h.asm
                 .node_topologies
                 .refresh(&h.asm, h.asm.journal.position());
-            // Proposed to `a` once `b` acked the restored link.
-            let second = crate::test_harness::eventually("the pair is proposed again", || async {
-                h.asm
-                    .node_topologies
-                    .proposed(&a, &b)
-                    .filter(|proposed| *proposed > first)
+            // `a` is given the link's `peer` again once `b` acked the restored
+            // link; that bump opens the attempt.
+            crate::test_harness::eventually("a has the link's peer again", || async {
+                let (_, links) = h.asm.node_topologies.desired(&a)?;
+                links
+                    .iter()
+                    .any(|link| link.zpr_addr == b && link.peer.is_some())
+                    .then_some(())
             })
             .await;
+            let second = h.asm.node_topologies.proposed(&a, &b).unwrap();
+            assert!(second > first, "the pair is proposed again");
 
             report(
                 &h.asm,

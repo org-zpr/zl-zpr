@@ -19,13 +19,12 @@ use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 
 /// A node echoed topology `version`, sent by its VSS worker under VSS
-/// registration `registration`: it holds the links to `peers`.
+/// registration `registration`: it holds its topology at that version.
 #[derive(Debug, Clone)]
 pub struct TopologyAck {
     pub node: IpAddr,
     pub registration: u64,
     pub version: u64,
-    pub peers: Vec<IpAddr>,
 }
 
 /// Propose the direct link between `a` and `b` to its owner again, for the
@@ -71,7 +70,7 @@ pub async fn repropose(asm: &Arc<Assembly>, request: Repropose) -> Result<Outcom
 ///
 /// The plan supersedes an ack under a registration that is not the node's
 /// current one (a replaced worker's, #323 race 3) and one at or below the
-/// acked version. Apply records the version and the peers the node holds; the
+/// acked version. Apply records the version the node holds; the
 /// first ack under a registration also clears the node's failed pairs (R13a:
 /// the node's topology is new, so its pairs changed), and the refresh that
 /// follows every operation bumps whoever that, or the ack, gives a link.
@@ -114,7 +113,7 @@ pub(super) async fn run_ack(
     if committed.outcome == Outcome::Applied
         && asm
             .node_topologies
-            .record_ack(&ack.node, ack.registration, ack.version, &ack.peers)
+            .record_ack(&ack.node, ack.registration, ack.version)
     {
         let cleared = asm.topo_mgr.clear_failed_pairs_for(&topo, &ack.node);
         info!(target: JOURNAL, "node {} holds its first topology (version {}); failed pairs cleared with {cleared:?}", ack.node, ack.version);
@@ -302,12 +301,11 @@ pub(crate) mod tests {
     fn fresh_ack(asm: &Assembly, node: IpAddr) -> TopologyAck {
         let registration = asm.journal.position() + 1;
         asm.node_topologies.register(asm, node, registration);
-        let (version, links) = asm.node_topologies.desired(&node).unwrap();
+        let (version, _) = asm.node_topologies.desired(&node).unwrap();
         TopologyAck {
             node,
             registration,
             version,
-            peers: links.iter().map(|link| link.zpr_addr).collect(),
         }
     }
 
@@ -491,14 +489,14 @@ pub(crate) mod tests {
             // A registration of b that b's own worker does not serve: the
             // test acks for it.
             let ack = fresh_ack(&h.asm, b);
-            assert!(ack.peers.contains(&a), "the link is in b's topology");
+            assert!(names(&h.asm, b, a), "the link is in b's topology");
 
             nodes[1]
                 .report_links(&[("relay", LinkState::Up), ("b", LinkState::Failed)])
                 .await
                 .unwrap();
             assert!(!names(&h.asm, b, a), "the failed pair leaves b's topology");
-            assert!(topologies.record_ack(&b, ack.registration, ack.version, &ack.peers));
+            assert!(topologies.record_ack(&b, ack.registration, ack.version));
 
             {
                 let topo = h.asm.topo_mgr.ops().await;

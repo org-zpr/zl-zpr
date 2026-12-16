@@ -546,7 +546,6 @@ async fn send_topology(
         node: *node_addr,
         registration,
         version,
-        peers: links.iter().map(|link| link.zpr_addr).collect(),
     };
     match crate::journal::topology_acked(asm, ack).await {
         Ok(outcome) => {
@@ -1812,7 +1811,6 @@ mod tests {
                         node: ip(A),
                         registration: old,
                         version,
-                        peers: vec![ip(R), ip(B)],
                     };
                     let outcome = crate::journal::topology_acked(&asm, ack).await.unwrap();
                     assert_eq!(
@@ -1838,10 +1836,9 @@ mod tests {
                     connect(&asm, B, "198.51.100.20:7001").await;
                     a_reports_b_failed(&asm).await;
                     let b_registration = register(&asm, B);
-                    let (version, links) = asm.node_topologies.desired(&ip(B)).unwrap();
-                    let peers: Vec<IpAddr> = links.iter().map(|link| link.zpr_addr).collect();
+                    let (version, _) = asm.node_topologies.desired(&ip(B)).unwrap();
                     asm.node_topologies
-                        .record_ack(&ip(B), b_registration, version, &peers);
+                        .record_ack(&ip(B), b_registration, version);
                     let a_registration = register(&asm, A);
                     assert!(!desired_links_of(&asm, A).contains_key(&ip(B)));
                     assert!(!desired_links_of(&asm, B).contains_key(&ip(A)));
@@ -2178,7 +2175,6 @@ mod tests {
                 node: ip(B),
                 registration: 1,
                 version: 1,
-                peers: vec![ip(A)],
             };
             let outcome = crate::journal::topology_acked(&asm, ack).await.unwrap();
             assert_eq!(outcome, crate::journal::Outcome::Applied);

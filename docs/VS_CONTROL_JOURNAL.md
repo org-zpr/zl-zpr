@@ -1139,22 +1139,32 @@ to the control path keeps them passing:
   O(nodes x links) pass on the applier. Tracking the nodes an operation
   touches would narrow it, if the applier's rate ever needs it.
 - **A link is given to its owner only once the other end holds it (J4a).**
-  The owner's computed topology gives a link's `peer` only once the
-  answering end has acked a topology containing the link under its current
-  registration, or the link is up (rule 13b keeps the owner off it until
-  then). The answerer's ack bumps the owner through the refresh above. An
-  ack counts only while the link stays in the answerer's desired topology:
-  a refresh that takes the link out drops the ack, and a late ack of a
-  version from before the removal does not count for it, so a link put
-  back waits for an ack of a version that holds it again (the answerer
-  may hold the removal, its ack lost). This
-  closes org-zpr/zl-zipline#323's "re-proposal before the corrected
-  topology".
+  The owner's computed topology gives a link's `peer` only while the link
+  is up, or once the answering end has acked, under its current
+  registration, a version at or above the one at which its entry for the
+  link last changed (rule 13b keeps the owner off it until then). The
+  service keeps that version per answering end and peer (`since`); it
+  depends on no ack, as the delivery condition never touches the answering
+  end's entry. Every change bumps, a version names one link list, and acks
+  only rise, so an ack counts if the answerer acked at or above the
+  version at which its entry last changed: it then holds its current
+  entry, whether the link was removed and re-added, changed in place, or
+  an ack was lost or came late. The refresh runs in two passes: the first
+  computes every node's links and moves `since` (bumping the node) for
+  each entry it does not own that is new or changed; the second applies
+  the condition to every owner's links, reading only the acks and `since`
+  the first left, and bumps an owner whose links differ. A re-proposal
+  bumps the answering end without changing its entry, so it does not hold
+  the owner back. The answerer's ack bumps the owner through the refresh
+  above. This closes org-zpr/zl-zipline#323's "re-proposal before the
+  corrected topology".
 - **A link attempt is named by the owner's topology version (J4a, gate
   answer `owner-window`).** The service records, per pair, the owner's
-  version at which it last proposed the pair (`proposed[pair]`): at a
-  registration, for every link the owner may dial then, and at a refresh,
-  for every link that became dialable. Each `failed` entry carries the
+  version at which it last proposed the pair (`proposed[pair]`): at every
+  bump of the owner, for every link it owns, with or without its `peer`.
+  Holding a link back changes the owner's entry, and the Zode forgets the
+  link's record when it applies that (rule 13b), so an attempt from before
+  is over. Each `failed` entry carries the
   attempt it reports on: the version that opened the owner's window, or
   the newest version applied while it was open (a re-proposal in the middle
   of a window must not leave the attempt older than the proposal). A
