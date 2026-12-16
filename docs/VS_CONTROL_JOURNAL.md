@@ -1265,11 +1265,19 @@ to the control path keeps them passing:
   by the node's worker until the node acks them. The node answers for each
   address it knows and skips the others (contract K1), so an answered
   request is acked whole; an entry asked for again while a request was in
-  flight carries a new stamp and stays. A node's entries go when its
-  session ends or it starts afresh. A restart loses them: a lost revocation
-  leaves the node a session the service does not know, which gets no visa
-  and no renewal; a lost re-authentication request is asked again by the
-  authentication sweep while the actor owes it. A revocation is not
+  flight carries a new stamp and stays. A push reads the pending
+  authentication requests before the policy, and sends a re-authentication
+  request only once the node holds the services list built from that
+  policy or a newer one; an install publishes its policy before it records
+  its requests, so a pushed request never reaches a node ahead of its
+  install's services list. The authentication sweep still sends its own
+  re-authentication requests outside the push, and those can reach a node
+  ahead of the services list until the housekeeper (J5) replaces the
+  sweep. A node's entries go when its session ends or it starts afresh. A
+  restart loses them: a lost revocation leaves the node a session the
+  service does not know, which gets no visa and no renewal; a lost
+  re-authentication request is asked again by the authentication sweep
+  while the actor owes it. A revocation is not
   withdrawn if the adapter is admitted again at the same node before it is
   delivered; it then ends the new session, which fails closed. No adapter
   docks on a Zode (org-zpr/zl-zipline#234).
