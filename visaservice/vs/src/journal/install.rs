@@ -691,8 +691,9 @@ fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
 /// their workers stopped, before the candidate is published: a worker that
 /// checked its registration before that reads the old policy, and one that
 /// checks after finds it gone ([crate::node_topology::NodeTopologies::deliverable]),
-/// so a cut-off node is sent nothing of the new policy. The others are sent
-/// the new policy ([push_policy_to_nodes]), neither waiting on a node.
+/// so the install sends a cut-off node nothing of the new policy. The
+/// others are sent the new policy ([push_policy_to_nodes]), neither waiting
+/// on a node.
 fn apply(
     asm: &Arc<Assembly>,
     topo: &TopoOps<'_>,
@@ -712,9 +713,12 @@ fn apply(
     info!(target: JOURNAL, "policy install vinst={vinst}: links removed={} updated={} repaired={} orphaned={}, {} visa(s) revoked", report.links_removed, report.links_updated, report.links_repaired, report.orphaned_nodes.len(), applied.revoked);
     // A node the new links cut off from the visa service gets nothing more
     // over them (zl-zipline#252): every call would wait out its RPC timeout. Its
-    // registration is forgotten and its VSS worker stopped instead; its
-    // VS-API session ran over the same links, so it rejoins, and the rejoin
-    // starts a new worker. Judged by the candidate, before it is published.
+    // registration is forgotten and its VSS worker stopped instead. Its
+    // VS-API session ran over the same links, so it usually breaks and the
+    // node rejoins, and the rejoin registers again. A ping that still
+    // reaches the service before then resumes the VSS (`resumeVss`), and
+    // that worker sends the current state, whose topology drops the links.
+    // Judged by the candidate, before it is published.
     let cut_off = nodes_cut_off(asm, &prepared.snapshot(), &links_down, &applied.kept);
     let mut reached = applied.kept;
     reached.retain(|node| {

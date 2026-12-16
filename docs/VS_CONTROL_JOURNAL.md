@@ -1315,11 +1315,16 @@ to the control path keeps them passing:
   its node with a stored VSS but no registration with a live worker (after
   a restart, a cut-off, or a worker that gave up on missed VSS pings)
   queues a `resumeVss` naming the node and the session it came in, and does
-  not wait: a ping has nothing to reply with. The VSS address is read on
-  the applier before its plan, so it is the one the last `registerVss`
-  committed. Its plan supersedes it if that session has ended, which every
-  session end applies in order, or if the node already has a registration
-  with a live worker, which is how a duplicate ends; it costs one commit.
+  not wait: a ping has nothing to reply with. A node an install cut off is
+  sent nothing by the install, which never waits on it; a ping that still
+  arrives shows the node is reachable over the old links, so its worker
+  resumes and sends the current topology, which drops them. The
+  withholding is about waiting, not secrecy: the node is still approved.
+  The VSS address is read on the applier before its plan, so it is the one
+  the last `registerVss` committed. Its plan supersedes it if that session
+  has ended, which every session end applies in order, or if the node
+  already has a registration with a live worker, which is how a duplicate
+  ends; it costs one commit.
   Its commit holds the outcome and the summary and no store key; its apply
   registers the node at its own position and starts the worker at once.
   Chosen over a ping that registers the node itself: such a ping minted its
