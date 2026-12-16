@@ -24,9 +24,11 @@
 //! acked a version at or above the one at which its entry for the link (any
 //! field) last changed: every change bumps, a version names one link list, and
 //! acks only rise, so that ack means the answering end holds its current entry,
-//! whatever was removed, re-added, changed or lost in between. Until then the
-//! owner skips the link (rule 13b), so it never dials an end that would refuse
-//! it. The answering end's ack bumps the owner through the refresh.
+//! whatever was removed, re-added, changed or lost in between. That version is
+//! kept per answering end and peer (`since`): a node has at most one link to a
+//! peer, so `since` is kept per peer. Until then the owner skips the link (rule
+//! 13b), so it never dials an end that would refuse it. The answering end's ack
+//! bumps the owner through the refresh.
 //!
 //! **Attempts.** Every link a node owns is recorded as proposed at each bump of
 //! the node, with or without its `peer`: a Zode restarts its owned links on

@@ -1143,8 +1143,9 @@ to the control path keeps them passing:
   is up, or once the answering end has acked, under its current
   registration, a version at or above the one at which its entry for the
   link last changed (rule 13b keeps the owner off it until then). The
-  service keeps that version per answering end and peer (`since`); it
-  depends on no ack, as the delivery condition never touches the answering
+  service keeps that version per answering end and peer (`since`): a node
+  has at most one link to a peer, so `since` is kept per peer. It depends
+  on no ack, as the delivery condition never touches the answering
   end's entry. Every change bumps, a version names one link list, and acks
   only rise, so an ack counts if the answerer acked at or above the
   version at which its entry last changed: it then holds its current
