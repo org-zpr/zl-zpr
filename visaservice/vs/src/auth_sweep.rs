@@ -33,7 +33,7 @@
 //! passes directly. Expired nodes are out of scope (operator decision on
 //! zipline#44): they are culled at startup by `actor_mgr::refresh_state`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +54,7 @@ use crate::db;
 use crate::error::ServiceError;
 use crate::journal::{self, Disconnect, Due, Outcome, Requester};
 use crate::logging::targets::ACTOR;
+use crate::node_auth::AuthRequest;
 
 /// How soon the housekeeper looks again at a deadline whose disconnect was
 /// refused or could not be queued.
@@ -381,15 +382,29 @@ pub(crate) async fn sweep_reauth_obligations(
     // was acked, or lost to a restart, and nothing for a generation whose
     // policy is not published: a request recorded before the publish could
     // reach the node ahead of the new services list. The node dedups via
-    // `renewal_in_flight`, and skips an address it does not know (K1).
+    // `renewal_in_flight`, and skips an address it does not know (K1). A
+    // node whose owing actors all have a request pending as read here is not
+    // asked: its operation would only commit an outcome that asks nothing.
     let owed_v = unmet.iter().map(|ob| ob.vinst).max();
     if let Some(required_v) = owed_v.filter(|_| resend) {
         let mut by_node: BTreeMap<IpAddr, usize> = BTreeMap::new();
+        // The actors each node is already to ask, read once per node.
+        let mut pending_at: BTreeMap<IpAddr, BTreeSet<IpAddr>> = BTreeMap::new();
         for entry in entries.iter().filter(|e| e.vinst < required_v) {
             let Some(dock) = entry.dock else {
                 continue; // Nothing to send to.
             };
             if disconnected_nodes.contains(&dock) {
+                continue;
+            }
+            let pending = pending_at.entry(dock).or_insert_with(|| {
+                asm.auth_requests
+                    .pending(AuthRequest::Reauthenticate, &dock)
+                    .into_iter()
+                    .map(|(actor, _)| actor)
+                    .collect()
+            });
+            if pending.contains(&entry.addr) {
                 continue;
             }
             *by_node.entry(dock).or_default() += 1;
@@ -1003,6 +1018,29 @@ mod tests {
                 .pending(AuthRequest::Reauthenticate, &node),
             first,
             "the pending request was stamped again"
+        );
+    }
+
+    /// A cadence pass queues no ask for a node whose owing actors all have a
+    /// request pending (a node whose VSS has not acked the install's): it
+    /// would only commit an outcome that asks nothing.
+    #[tokio::test]
+    async fn test_a_cadence_pass_queues_no_ask_while_every_request_is_pending() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, NODE, "1", published).await;
+        add_adapter_with_vinst(&asm, ADAPTER, &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
+        assert_eq!(stats.requested, 1);
+
+        let position = asm.journal.position();
+        sweep_reauth_obligations(&asm, true).await;
+        assert_eq!(
+            asm.journal.position(),
+            position,
+            "the pass queued an ask with nothing to ask"
         );
     }
 
