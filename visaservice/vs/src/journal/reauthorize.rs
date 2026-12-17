@@ -382,11 +382,28 @@ fn plan(
         || request
             .prepared_vinst
             .is_some_and(|vinst| vinst != policy.vinst());
-    let (mut actor, without_enrichment) = match (moved, request.logout) {
+    // What the renewal enriched is written only if it makes the actor fresh
+    // now, by the predicate every reader applies (`crate::freshness`): an
+    // input invalidated since it began supersedes a renewal, and a logout
+    // is then written without re-enrichment, as when the state moved.
+    let stale = match &request.enrichment {
+        Some(enrichment) if !moved => crate::attr_refresh::admits(
+            asm,
+            &request.renewed,
+            enrichment,
+            std::time::SystemTime::now(),
+        )
+        .err(),
+        _ => None,
+    };
+    let (mut actor, without_enrichment) = match (moved || stale.is_some(), request.logout) {
         (false, _) => (request.renewed.clone(), request.enrichment.is_none()),
-        (true, false) => return Plan::none(Outcome::Superseded(STATE_MOVED.into())),
+        (true, false) => {
+            let why = stale.unwrap_or(STATE_MOVED);
+            return Plan::none(Outcome::Superseded(why.into()));
+        }
         (true, true) => {
-            info!(target: JOURNAL, "logout of {addr}: policy or actor changed; writing it without re-enrichment");
+            info!(target: JOURNAL, "logout of {addr}: policy, actor or its enrichment changed; writing it without re-enrichment");
             (
                 logout_without_reauthorization(&stored, policy.policy()),
                 true,
@@ -420,7 +437,14 @@ fn plan(
     // the node asks again. Its core visas and bootstrap visas follow its
     // join, not its attributes ([no_longer_allowed]).
     let visas = if may_revoke {
-        let revoked = no_longer_allowed(asm, visa_writes, &actor, vss_port, !without_enrichment);
+        let revoked = no_longer_allowed(
+            asm,
+            visa_writes,
+            &actor,
+            vss_port,
+            !without_enrichment,
+            false,
+        );
         match visa_writes.plan_revocation_of(&revoked) {
             Ok(visas) => Some(visas),
             Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
@@ -450,12 +474,17 @@ fn plan(
 /// join is over, and nothing renews one revoked. When `actor` was not re-enriched (`enriched`
 /// false), its trusted-service attributes are unknown, so every other visa
 /// is revoked unjudged, except a bootstrap visa, which its peering decides.
+/// With `judge_others`, every other actor is judged as a visa request judges
+/// it ([crate::visareq_worker::judged_for_visa]): one that is unknown makes
+/// its visa unjudgeable, so revoked, and its credential-borne claims that are
+/// not fresh are marked expired.
 pub(super) fn no_longer_allowed(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
     actor: &Actor,
     vss_port: Option<u16>,
     enriched: bool,
+    judge_others: bool,
 ) -> Vec<u64> {
     let addr = *actor
         .get_zpr_addr()
@@ -467,7 +496,9 @@ pub(super) fn no_longer_allowed(
             return Ok(Some(actor.clone()));
         }
         match reader.get_actor_by_zpr_addr(at) {
-            Ok(actor) => Ok(Some(actor)),
+            Ok(other) if judge_others => crate::visareq_worker::judged_for_visa(asm, &other, true)
+                .map(|judged| Some(judged.actor)),
+            Ok(other) => Ok(Some(other)),
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -791,10 +822,11 @@ mod tests {
     }
 
     /// A renewal whose enrichment was asked for other lookup identities than
-    /// the actor's anchors give at its apply leaves the actor unknown: every
-    /// stamping point is bound to the identities, not only the refresh.
+    /// the actor's anchors give at its apply is refused and writes nothing:
+    /// every operation that writes an enrichment applies the one predicate,
+    /// not only the refresh.
     #[tokio::test]
-    async fn test_a_renewal_enriched_for_other_identities_leaves_the_actor_unknown() {
+    async fn test_a_renewal_enriched_for_other_identities_is_refused() {
         let z = LoggedIn::new("zode-g443r.zpr").await;
         crate::test_helpers::register_ts(&z.asm, &[]);
         let mut request = renewal_of(&z.asm, z.addr);
@@ -802,7 +834,10 @@ mod tests {
         let outcome = reauthorize(&z.asm, OpId::mint(), request, z.addr, None)
             .await
             .unwrap();
-        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
         assert!(
             !crate::test_helpers::fresh(&z.asm, &z.addr),
             "an enrichment for other identities made the actor fresh"

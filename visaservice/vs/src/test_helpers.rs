@@ -1160,6 +1160,42 @@ pub async fn try_create_visa_on_route(
     vinst: u64,
     route: &Route,
 ) -> Result<u64, crate::error::ServiceError> {
+    try_create_visa_expiring(
+        asm,
+        req,
+        pdesc,
+        vinst,
+        route,
+        SystemTime::now() + DEFAULT_EXPIRES,
+    )
+    .await
+}
+
+/// Create the sweep visa (`::4000::a` -> `::4000::b`, TCP 80) held by `req`
+/// on a direct route, seeded at `vinst` and expiring at `expires`. Returns
+/// its id.
+pub async fn create_sweep_visa_expiring(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    vinst: u64,
+    expires: SystemTime,
+) -> u64 {
+    let pdesc = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
+    let route = Route::new_direct((*req).into());
+    try_create_visa_expiring(asm, req, &pdesc, vinst, &route, expires)
+        .await
+        .unwrap()
+}
+
+/// As [try_create_visa_on_route], expiring at `expires`.
+async fn try_create_visa_expiring(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    pdesc: &PacketDesc,
+    vinst: u64,
+    route: &Route,
+    expires: SystemTime,
+) -> Result<u64, crate::error::ServiceError> {
     let hit = Hit::new_no_signal(0, Direction::Forward);
     let vwmd = asm
         .visa_mgr
@@ -1172,7 +1208,7 @@ pub async fn try_create_visa_on_route(
             "",
             0,
             vinst,
-            SystemTime::now() + DEFAULT_EXPIRES,
+            expires,
             asm.journal.mark.read().start(),
         )
         .await?;
@@ -1212,9 +1248,11 @@ impl crate::trusted_services::AttributeLookup for MutableTrustedService {
             .unwrap()
             .iter()
             .map(|(k, v)| {
+                // Longer than a test visa holds: a visa cannot outlive
+                // what its actors are known for.
                 AttributeSource::new(TS_SOURCE)
                     .builder(k)
-                    .expires_in(Duration::from_secs(600))
+                    .expires_in(2 * DEFAULT_EXPIRES)
                     .value(v)
             })
             .collect())
@@ -1458,7 +1496,7 @@ pub(crate) fn fresh(asm: &Assembly, addr: &IpAddr) -> bool {
 /// Refresh the actor at `addr` as the refresher does; whether the refresh
 /// was queued.
 pub(crate) async fn refresh_actor(asm: &Arc<Assembly>, addr: IpAddr) -> bool {
-    crate::attr_refresh::refresh_one(asm, addr).await
+    crate::attr_refresh::refresh_one(asm, addr, &asm.ts_mgr.services()).await
 }
 
 /// The change deadline stored for the actor at `addr`, if any.
@@ -1479,6 +1517,17 @@ pub(crate) fn enrichment_of(
         .actor_reader()
         .get_actor_by_zpr_addr(addr)
         .unwrap();
+    enrichment_for(asm, &actor, at)
+}
+
+/// An enrichment of `actor`, stored or not, as if every published queryable
+/// trusted service had answered at log position `at` by its anchors,
+/// holding for an hour.
+pub(crate) fn enrichment_for(
+    asm: &Assembly,
+    actor: &Actor,
+    at: u64,
+) -> crate::freshness::Enrichment {
     let policy = asm.policy_mgr.get_current();
     let mut sources = asm.ts_mgr.queryable_sources();
     sources.sort_unstable();
@@ -1511,4 +1560,29 @@ pub(crate) fn enriched_for_another(asm: &Assembly) -> crate::freshness::Enrichme
         valid_until: Some(valid_hour()),
         ..Default::default()
     }
+}
+
+/// Queue a change notice from [TS_SOURCE] naming the identity `(key,
+/// value)`, and return its outcome.
+pub(crate) async fn notice_naming_identity(
+    asm: &Arc<Assembly>,
+    key: &str,
+    value: &str,
+) -> crate::journal::Outcome {
+    let request = crate::journal::ServiceChanged {
+        source: TS_SOURCE.to_string(),
+        identities: Some(vec![std::collections::HashMap::from([(
+            key.to_string(),
+            value.to_string(),
+        )])]),
+        flushed: None,
+    };
+    crate::journal::service_changed(
+        asm,
+        crate::journal::OpId::mint(),
+        request,
+        crate::journal::Requester::Service("test"),
+    )
+    .await
+    .unwrap()
 }

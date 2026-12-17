@@ -357,7 +357,7 @@ pub(crate) mod tests {
     /// from [TS_SOURCE] is due: fetch it and queue the result. Returns whether
     /// the fetch was queued.
     async fn refresh(asm: &Arc<Assembly>, zpr_addr: &str) -> bool {
-        crate::attr_refresh::refresh_one(asm, zpr_addr.parse().unwrap()).await
+        crate::test_helpers::refresh_actor(asm, zpr_addr.parse().unwrap()).await
     }
 
     /// A refresh writes what the service vends now to the stored actor --

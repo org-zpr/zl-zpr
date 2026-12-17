@@ -1,5 +1,6 @@
 //! Visa reconciliation at startup: revoke the live visas whose recorded path
-//! crosses a link that is down, or a node that is no longer transit-capable.
+//! crosses a link that is down, or a node that is no longer transit-capable,
+//! and those the loaded policy no longer allows ([revoke_visa_ids]).
 
 use std::sync::Arc;
 
@@ -46,35 +47,45 @@ pub(crate) async fn revoke_visas_through_non_transit(asm: &Arc<Assembly>) -> Res
 }
 
 /// Revoke every live visa whose recorded node path (`VisaMetadata.path`) satisfies
-/// `affected`. `why` names the cause in the logs.
-///
-/// Each such visa is marked `PendingRevoke` on all its nodes through the ungated
-/// [VisaMgr::mark_visa_revoked] -- the same path the attribute sweep uses -- so VSS
-/// housekeeping revokes it and the flow re-requests, getting a route that avoids the
-/// cause. A visa with no recorded path is never affected.
-///
-/// Every affected visa is attempted even if some writes fail. A visa whose write fails
-/// is quarantined ([VisaMgr::quarantine]): withheld from distribution and retried on
-/// every pending-visa read. Returns `Ok(marked)` when every write succeeded, or
-/// `Err(failed)` with the number quarantined.
-///
-/// [VisaMgr::quarantine]: crate::visa_mgr::VisaMgr::quarantine
-///
-/// [VisaMgr::mark_visa_revoked]: crate::visa_mgr::VisaMgr::mark_visa_revoked
+/// `affected` ([revoke_visa_ids]), so the flow re-requests and gets a route that
+/// avoids the cause. A visa with no recorded path is never affected. `why` names the
+/// cause in the logs.
 async fn revoke_visas_on_paths(
     asm: &Arc<Assembly>,
     why: &str,
     affected: impl Fn(&[std::net::IpAddr]) -> bool,
 ) -> Result<usize, usize> {
+    let ids: Vec<u64> = asm
+        .visa_mgr
+        .list_visa_metadata()
+        .await
+        .into_iter()
+        .filter(|(_, metadata)| metadata.path.as_deref().is_some_and(&affected))
+        .map(|(visa_id, _)| visa_id)
+        .collect();
+    revoke_visa_ids(asm, why, &ids).await
+}
+
+/// Revoke the visas `ids`, each marked `PendingRevoke` on all its nodes
+/// through the ungated [VisaMgr::mark_visa_revoked], so VSS housekeeping
+/// revokes it and the flow re-requests. `why` names the cause in the logs.
+///
+/// Every visa is attempted even if some writes fail. A visa whose write
+/// fails is quarantined ([VisaMgr::quarantine]): withheld from distribution
+/// and retried on every pending-visa read. Returns `Ok(marked)` when every
+/// write succeeded, or `Err(failed)` with the number quarantined.
+///
+/// [VisaMgr::quarantine]: crate::visa_mgr::VisaMgr::quarantine
+///
+/// [VisaMgr::mark_visa_revoked]: crate::visa_mgr::VisaMgr::mark_visa_revoked
+pub(crate) async fn revoke_visa_ids(
+    asm: &Arc<Assembly>,
+    why: &str,
+    ids: &[u64],
+) -> Result<usize, usize> {
     let mut revoked = 0;
     let mut failed = 0;
-    for (visa_id, metadata) in asm.visa_mgr.list_visa_metadata().await {
-        let Some(path) = &metadata.path else {
-            continue;
-        };
-        if !affected(path) {
-            continue;
-        }
+    for visa_id in ids.iter().copied() {
         match asm.visa_mgr.mark_visa_revoked(visa_id).await {
             Ok(true) => revoked += 1,
             Ok(false) => {} // already being revoked
@@ -86,7 +97,7 @@ async fn revoke_visas_on_paths(
             }
         }
     }
-    info!(target: VISA, "{why}: revoked {revoked} visa(s) on it, {failed} failed");
+    info!(target: VISA, "{why}: revoked {revoked} visa(s), {failed} failed");
     if failed == 0 {
         Ok(revoked)
     } else {

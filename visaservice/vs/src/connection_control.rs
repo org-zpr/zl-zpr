@@ -3076,14 +3076,15 @@ pub(crate) mod tests {
         let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
         let cc = make_cc("test-vs");
         let policy = asm.policy_mgr.get_current();
-        let authd = vec![Attribute::builder(key::CN).value(config::VS_CN)];
+        // Not the visa service's CN: its own actor is never looked up.
+        let authd = vec![Attribute::builder(key::CN).value("some.adapter")];
 
         // Baseline: the same call with no trusted services succeeds, so the
         // rejection below is caused by the failure and not the setup.
         cc.authorize_connection(
             asm.clone(),
             &snap(policy.clone(), Vec::new()),
-            config::VS_CN,
+            "some.adapter",
             Vec::new(),
             authd.clone(),
             0,
@@ -3095,7 +3096,7 @@ pub(crate) mod tests {
             .authorize_connection(
                 asm,
                 &snap(policy, vec![Arc::new(FailingTrustedService)]),
-                config::VS_CN,
+                "some.adapter",
                 Vec::new(),
                 authd,
                 0,
@@ -10705,7 +10706,7 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         let ts = crate::test_helpers::register_ts(&asm, &[("device.blocked", "true")]);
-        assert!(crate::attr_refresh::refresh_one(&asm, addr).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, addr).await);
         assert!(crate::test_helpers::fresh(&asm, &addr), "a healthy refresh");
 
         ts.fail.store(true, Ordering::SeqCst);
@@ -10724,16 +10725,16 @@ pub(crate) mod tests {
             "the fallback logout leaves the service unknown"
         );
         assert!(
-            !crate::attr_refresh::refresh_one(&asm, addr).await,
+            !crate::test_helpers::refresh_actor(&asm, addr).await,
             "with the service still down the refresh fails"
         );
         assert!(!crate::test_helpers::fresh(&asm, &addr));
     }
 
     /// A renewal carries over no queryable attribute: what its enrichment
-    /// did not return is gone, not kept from before. And a change notice
-    /// that lands after the renewal's enrichment began is not met by it:
-    /// the actor stays unknown, with its deadline.
+    /// did not return is gone, not kept from before. And a renewal whose
+    /// enrichment began before a flush is refused, writing nothing: the
+    /// actor stays unknown, with its deadline, and the node asks again.
     #[tokio::test]
     async fn test_a_renewal_carries_over_no_queryable_attribute() {
         let cn = "zode-g443c.zpr";
@@ -10784,7 +10785,10 @@ pub(crate) mod tests {
         .unwrap();
         let deadline = crate::test_helpers::deadline_of(&asm, &addr).expect("a deadline");
         resume.notify_one();
-        task.await.unwrap().expect("the renewal applies");
+        assert!(
+            task.await.unwrap().is_err(),
+            "a renewal enriched before the flush applied"
+        );
         assert!(
             !crate::test_helpers::fresh(&asm, &addr),
             "met by an older fetch"
@@ -10898,9 +10902,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(
             outcome,
-            crate::journal::Outcome::Superseded(
-                crate::journal::refresh::FETCHED_BEFORE_CHANGE.into()
-            )
+            crate::journal::Outcome::Superseded(crate::freshness::FETCHED_BEFORE_CHANGE.into())
         );
         assert!(
             !crate::test_helpers::fresh(&asm, &addr),
@@ -10918,7 +10920,7 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         crate::test_helpers::register_ts(&asm, &[("device.blocked", "true")]);
-        assert!(crate::attr_refresh::refresh_one(&asm, addr).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, addr).await);
         assert!(crate::test_helpers::fresh(&asm, &addr));
 
         let current = asm.policy_mgr.get_current_snapshot();

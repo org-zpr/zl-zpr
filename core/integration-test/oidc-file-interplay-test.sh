@@ -130,10 +130,12 @@ function assert_user_actor() {
 
 # What the visa service logs when a flush has made happyfile's attributes
 # unknown (vs/src/journal/notice.rs), and when it commits a refresh of an
-# actor's happyfile attributes (vs/src/journal/refresh.rs; zl-zipline#360).
-# A refresh commit re-checks the actor's visas and names those it revoked.
+# actor (vs/src/journal/refresh.rs; zl-zipline#360): one enrichment, which
+# asks every queryable service, happyfile included, so the line names no
+# service. A refresh commit re-checks the actor's visas and names those it
+# revoked.
 HAPPYFILE_FLUSHED='attributes from happyfile changed for every actor\(s\)'
-HAPPYFILE_REFRESHED='refreshed [^ ]+ from happyfile fetched at .* visas revoked \(journal position'
+HAPPYFILE_REFRESHED='refreshed [^ ]+ enriched at .* visas revoked \(journal position'
 
 # Assert that the visa service's last happyfile refresh revoked no visa:
 # the lazy visa survives the refresh ($1 is the phase label).

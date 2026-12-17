@@ -1123,7 +1123,7 @@ REVOKED='Revoked visa [0-9]+'
 # result, of a node's refresh its approval rejects, or of attributes left
 # unknown past their deadline. Each names the visas it revoked; the second
 # pattern matches one that revoked a visa.
-VS_SWEEP_HEAD='(refreshed [^ ]+ from [^ ]+ fetched at|refresh of [^ ]+ from [^ ]+: the node is no longer approved|attributes of [^ ]+ from [^ ]+ unknown past their deadline)'
+VS_SWEEP_HEAD='(refreshed [^ ]+ enriched at|refresh of [^ ]+: the node is no longer approved|attributes of [^ ]+ unknown past their deadline)'
 VS_SWEEP="$VS_SWEEP_HEAD.* [0-9]+ visas revoked \\(journal position"
 VS_SWEEP_REVOKED="$VS_SWEEP_HEAD.* [1-9][0-9]* visas revoked \\(journal position"
 # A login, renewal or logout the visa service committed that revoked visas

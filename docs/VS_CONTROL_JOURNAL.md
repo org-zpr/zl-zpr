@@ -1511,19 +1511,47 @@ to the control path keeps them passing:
   anchors carry over, so a renewal keeps the claims it did not renew and
   nothing a store answered before.
 
-  **F, the read side: when an actor is fresh** (`attr_refresh::is_fresh`,
-  the one predicate the visa path, the deadline, the refresher and every
-  plan call). Its stamp:
-  1. is at or after the actor's invalidation and every declared queryable
-     service's, and asked each of those services;
-  2. is within its validity. Past it the actor is unknown, and it is due
-     for a refresh `ATTRIBUTE_REFRESH_AHEAD` before;
-  3. was asked by the lookup identities the actor's **current** anchors
-     give under the current policy. A change to the anchors by any writer
-     (a login, a logout, a renewal, a policy that changes the lookup keys)
-     that comes without an accepted enrichment leaves the actor unknown,
-     so no inventory of the anchor writers is needed, and an A-B-A change
-     is harmless.
+  **F: an enrichment is fresh if none of its inputs changed since it
+  began.** An enrichment's inputs are each queryable service the policy
+  declares, each lookup identity it asked by together with the source that
+  identity came from (the visa service's own attributes, or a
+  credential-borne service), and time. Every invalidation is recorded
+  against the inputs it names, never only against the actors stored when
+  it applies:
+  - a flush, an install that rebuilds a service, and the start name a
+    service;
+  - a targeted notice names each `(service, key, value)` identity it
+    carries, kept as the latest position per identity (memory only,
+    bounded by the identities the stores name). It also invalidates each
+    stored actor that carries one, since a notice may name a key that is
+    not a lookup identity;
+  - a provider flush names a credential-borne service, through the
+    position each actor's claims were last validated at by a login;
+  - a logout written without re-enrichment names the actor.
+
+  An enrichment is fresh (`Freshness::check`) only if:
+  1. it asked every queryable service the policy declares;
+  2. its identities are the ones the actor's **current** anchors give under
+     the current policy, and each credential-borne identity's claims were
+     validated at or after the latest invalidation of their service. A
+     change to the anchors by any writer (a login, a logout, a renewal, a
+     policy that changes the lookup keys) that comes without an accepted
+     enrichment leaves the actor unknown, so no inventory of the anchor
+     writers is needed, and an A-B-A change is harmless;
+  3. it began at or after the latest invalidation of the actor, of every
+     declared service, and of every `(service, identity)` it asked by;
+  4. now is before its validity: the soonest expiry of its answers and of
+     the credential claims it asked by. It is due for a refresh
+     `ATTRIBUTE_REFRESH_AHEAD` before.
+
+  The apply that would record an enrichment and every reader (the visa
+  path, the deadline, the refresher, every plan) decide it with this one
+  predicate (`attr_refresh::admits` at apply, `attr_refresh::known` and
+  `is_fresh` on read). An operation whose enrichment fails it at apply
+  writes nothing: a connect, a join or a reauthorize is refused (the node
+  or adapter retries), a refresh is superseded. So nothing stale is ever
+  stored, and an admission in flight across a notice naming its identity
+  needs no deadline.
 
   An actor no queryable service is declared for is fresh. Unknown means
   no, decided per actor whatever it holds, nothing included: the visa path
@@ -1538,14 +1566,16 @@ to the control path keeps them passing:
   satisfies no allow and fails a deny closed; the service cannot refresh
   it, an actor holding none has no token, and refusing every OIDC user
   after each start until a re-login is a different decision. A refresh
-  result is superseded if the services it asked are not the ones declared,
-  if its identities are not the actor's current anchors' or one is an
-  expired claim, if its fetch is not newer than what is held, or if it
-  began before an invalidation.
+  result is superseded if it fails F, if its session moved, or if its fetch
+  is not newer than what is held.
 
-  A visa's expiry is also capped at both actors' validity, so an attribute
-  a deny alone keys on cannot expire under a live visa: validity passing
-  needs no operation.
+  A visa's expiry is also capped at both actors' validity, as read by the
+  one read its decision used (`visareq_worker::judged_for_visa`), so an
+  attribute a deny alone keys on cannot expire under a live visa: validity
+  passing needs no operation. A refresh whose answer is valid for less
+  time than what is held revokes, in its commit, the actor's live visas
+  that would outlive it, as a changed value revokes what it no longer
+  allows.
 
   Rejected: refusing only when the policy names a key of the unknown
   service, which needs a key-to-service map for the same answer in nearly
@@ -1634,7 +1664,7 @@ to the control path keeps them passing:
   housekeeper starts refreshes in the order of "Attribute refresh": nudged
   actors, then actors behind live visas that are unknown or whose
   enrichment is within `ATTRIBUTE_REFRESH_AHEAD` (45 s) of the end of its
-  validity (invariant F, check 2), then idle ones. A refresh is one
+  validity (invariant F, condition 4), then idle ones. A refresh is one
   enrichment and takes a slot in every queryable service: at most
   `refresh_cap` (default 8) per trusted service are in flight, a refresh
   starts only when each service has a slot, and one per actor; a burst of
@@ -1742,12 +1772,18 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   its visa sweep are gone, and so is the revocation ledger. Freshness is
   per actor: one enrichment, keyed only on the actor's anchors, asks every
   queryable service, and one path makes it. An unknown actor is refused a
-  visa and revoked unjudged at its deadline, whatever it holds; an
-  enrichment is fresh only for the identities it used and within its
-  validity, a visa's expiry is capped at both actors' validity, and every
-  operation that makes actors unknown stores the deadlines it owes through
-  one helper (Design decisions, "Freshness is log positions", invariants F
-  and D). Open, owner J6: an actor whose answer is shorter-lived than
+  visa and revoked unjudged at its deadline, whatever it holds; every
+  invalidation is recorded against the inputs it names (a service, a
+  `(service, identity)`, a credential-borne service's claims, an actor),
+  and an enrichment is fresh only if none of its inputs changed since it
+  began, for the identities it used and within its validity, decided by
+  one predicate at apply and on read, so an admission enriched before an
+  invalidation is refused; a visa's expiry is capped at both actors'
+  validity, and every operation that makes actors unknown stores the
+  deadlines it owes through one helper (Design decisions, "Freshness is
+  log positions", invariants F and D). A start judges every visa it
+  restores under the policy it loaded, as an install does, before it
+  listens. Open, owner J6: an actor whose answer is shorter-lived than
   `ATTRIBUTE_REFRESH_AHEAD` is refreshed again at once (liveness only); the
   start stores a deadline for every actor holding claims of a
   credential-borne service as well; and an empty answer from a store that

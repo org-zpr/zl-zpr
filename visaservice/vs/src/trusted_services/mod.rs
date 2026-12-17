@@ -266,6 +266,15 @@ pub(crate) fn anchor_identities<'a>(
 /// queryable service is asked: connect, join, reauthorize and the refresher
 /// all enrich, so no lookup is keyed on what a service vended.
 ///
+/// The enrichment holds until the soonest validity of the answers and of
+/// the credential-borne claims among its lookup identities: past a claim's
+/// expiry the key it was asked by is not vouched for.
+///
+/// The visa service's own actor (its anchors carry the visa service's CN as
+/// the visa service's own attribute) is never looked up: its enrichment asks
+/// nothing, so a trusted service's outage does not keep it from authorizing
+/// itself (`crate::attr_refresh::never_looked_up`).
+///
 /// ## Errors
 /// [ServiceError::AttributesIndeterminate] if a service fails, whole:
 /// unknown means no, never "nothing", since some policy conditions are
@@ -278,6 +287,17 @@ pub(crate) async fn enrich(
     anchors: &[Attribute],
     fetched_at: u64,
 ) -> Result<crate::freshness::Enrichment, ServiceError> {
+    let is_vs = anchors.iter().any(|attr| {
+        attr.get_source() == libeval::attribute::SOURCE_ZPR
+            && attr.get_key() == key::CN
+            && attr.get_value().iter().any(|cn| cn == crate::config::VS_CN)
+    });
+    if is_vs {
+        return Ok(crate::freshness::Enrichment {
+            fetched_at,
+            ..Default::default()
+        });
+    }
     let credential = |source: &str| {
         services
             .iter()
@@ -285,11 +305,17 @@ pub(crate) async fn enrich(
     };
     let identities = anchor_identities(lookup_keys, anchors.iter(), credential);
     let asks_any = services.iter().any(|service| service.lookup().is_some());
-    if let Some(expired) = anchors.iter().filter(|_| asks_any).find(|attr| {
-        credential(attr.get_source())
-            && attr.is_expired()
-            && identities.iter().any(|(key, _)| key == attr.get_key())
-    }) {
+    let identity_claims: Vec<&Attribute> = anchors
+        .iter()
+        .filter(|attr| {
+            credential(attr.get_source()) && identities.iter().any(|(key, _)| key == attr.get_key())
+        })
+        .collect();
+    if let Some(expired) = identity_claims
+        .iter()
+        .filter(|_| asks_any)
+        .find(|attr| attr.is_expired())
+    {
         return Err(ServiceError::AttributesIndeterminate(format!(
             "the lookup identity {} has expired",
             expired.get_key()
@@ -329,6 +355,12 @@ pub(crate) async fn enrich(
         enrichment.sources.push(source);
     }
     enrichment.sources.sort_unstable();
+    enrichment.valid_until = enrichment.valid_until.map(|valid_until| {
+        identity_claims
+            .iter()
+            .map(|attr| attr.get_expires())
+            .fold(valid_until, SystemTime::min)
+    });
     Ok(enrichment)
 }
 

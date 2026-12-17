@@ -257,6 +257,21 @@ fn plan(asm: &Assembly, request: &Connect, position: u64, actor_writes: &HeldAct
     actor
         .add_attribute(Attribute::builder(key::ZPR_ADDR).value(addr.to_string()))
         .expect("an address attribute is valid");
+    // An adapter's connect writes what its approval enriched: only if that
+    // makes it fresh now, by the predicate every reader applies
+    // (`crate::freshness`). An input of the enrichment invalidated since it
+    // began, a notice naming an identity of an actor not yet stored
+    // included, supersedes it: the node retries with a new one.
+    if !actor.is_node()
+        && let Err(why) = crate::attr_refresh::admits(
+            asm,
+            &actor,
+            &request.approved.enrichment,
+            std::time::SystemTime::now(),
+        )
+    {
+        return Plan::none(Outcome::Superseded(why.into()), drawn);
+    }
     let planned = if actor.is_node() {
         plan_node(asm, request.via, actor)
     } else {
@@ -434,20 +449,53 @@ mod tests {
     }
 
     /// A connect whose enrichment was asked for other lookup identities than
-    /// the actor's anchors give at its apply leaves the actor unknown.
+    /// the actor's anchors give at its apply is refused, and records no
+    /// enrichment.
     #[tokio::test]
-    async fn test_a_connect_enriched_for_other_identities_leaves_the_actor_unknown() {
+    async fn test_a_connect_enriched_for_other_identities_is_refused() {
         let (asm, _db, mut request) = fixture("fd5a:5052:c0::43", "fd5a:5052:90de::443").await;
         crate::test_helpers::register_ts(&asm, &[]);
         request.approved.enrichment = crate::test_helpers::enriched_for_another(&asm);
-        connect(&asm, request)
-            .await
-            .unwrap()
-            .expect("the connect applies");
-        let adapter: IpAddr = "fd5a:5052:90de::443".parse().unwrap();
+        let outcome = connect(&asm, request).await.unwrap();
         assert!(
-            !crate::test_helpers::fresh(&asm, &adapter),
-            "an enrichment for other identities made the actor fresh"
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        let adapter: IpAddr = "fd5a:5052:90de::443".parse().unwrap();
+        assert_eq!(
+            asm.freshness.fetched_at(&adapter),
+            None,
+            "a stamp is written"
+        );
+    }
+
+    /// A connect whose enrichment began before a change notice naming its
+    /// lookup identity, and applies after it, is refused and records no
+    /// enrichment: the notice could not name an actor not yet stored, so
+    /// only the order of the two says the answer may be the old one.
+    #[tokio::test]
+    async fn test_a_connect_enriched_before_a_notice_naming_its_identity_is_refused() {
+        let (asm, _db, mut request) = fixture("fd5a:5052:c0::45", "fd5a:5052:90de::445").await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        request.approved.enrichment = crate::test_helpers::enrichment_for(
+            &asm,
+            &request.approved.actor,
+            asm.journal.applied(),
+        );
+        assert_eq!(
+            crate::test_helpers::notice_naming_identity(&asm, key::CN, "adapter-357c").await,
+            Outcome::Applied
+        );
+        let outcome = connect(&asm, request).await.unwrap();
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        let adapter: IpAddr = "fd5a:5052:90de::445".parse().unwrap();
+        assert_eq!(
+            asm.freshness.fetched_at(&adapter),
+            None,
+            "a stamp is written"
         );
     }
 

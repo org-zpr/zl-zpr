@@ -4,9 +4,10 @@
 //!
 //! `POST /admin/services/{id}/changed` and `DELETE /admin/services/{id}/cache`
 //! queue a [ServiceChanged]. Its apply invalidates, at its own log position,
-//! what the actors it names hold from the trusted service (a notice naming
-//! identities), or what every actor holds from it (a notice naming none, or
-//! a flush) ([crate::freshness]), and stores a change deadline
+//! what the trusted service answers for the identities a notice names, and
+//! what the actors carrying one hold from it, or what every actor holds from
+//! it (a notice naming none, or a flush) ([crate::freshness]), and stores a
+//! change deadline
 //! ([CHANGE_DEADLINE]) for each actor it names, or else each holding
 //! something from it and, for a queryable service, each behind a live
 //! visa ([owed_deadlines]). It revokes nothing and writes nothing but its
@@ -210,7 +211,15 @@ pub(super) async fn run(
         let position = committed.position;
         match &request.identities {
             None => asm.freshness.invalidate_source(&request.source, position),
-            Some(_) => {
+            Some(identities) => {
+                // The input it names, for every enrichment asked by one of
+                // its identities, stored or in flight; and the actors
+                // carrying one, which may carry it as an attribute no lookup
+                // was keyed on.
+                for (key, value) in identities.iter().flatten() {
+                    asm.freshness
+                        .invalidate_identity(&request.source, key, value, position);
+                }
                 for actor in &deadlined {
                     asm.freshness.invalidate(*actor, &request.source, position);
                 }

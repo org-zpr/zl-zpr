@@ -1094,6 +1094,28 @@ impl HeldVisaWrites<'_> {
         visas
     }
 
+    /// Every live visa whose source or destination is `actor` and that
+    /// expires after `at`, with its metadata: those a visa issued on what
+    /// `actor` was known for until `at` could not be.
+    pub fn live_visas_of_expiring_after(
+        &self,
+        actor: &IpAddr,
+        at: SystemTime,
+    ) -> Vec<(u64, VisaMetadata)> {
+        let store = self.inner.store.read().unwrap();
+        let mut visas: Vec<(u64, VisaMetadata)> = store
+            .by_actor
+            .get(actor)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| live_entry(&store, *id).map(|entry| (*id, entry)))
+            .filter(|(_, entry)| entry.visa.expires > at)
+            .map(|(id, entry)| (id, entry.metadata.clone()))
+            .collect();
+        visas.sort_unstable_by_key(|(id, _)| *id);
+        visas
+    }
+
     /// Plan the revocation of exactly the live visas `ids`, as
     /// [Self::plan_revocation] revokes each: every copy goes `PendingRevoke`,
     /// and a visa with no copy is deleted. A visa no longer live is left out.

@@ -215,14 +215,25 @@ async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
     job.complete(vrr);
 }
 
-/// `actor` as a visa request judges it. Unknown means no
-/// ([crate::freshness]): if the actor is not fresh, whatever it holds,
-/// nothing included, the request is refused
+/// An actor as a decision judges it ([judged_for_visa]).
+pub(crate) struct Judged {
+    /// The actor, its credential-borne claims that are not fresh marked
+    /// expired.
+    pub(crate) actor: Actor,
+    /// Until when its freshness, as the same read found it, bounds a visa
+    /// granted on it: past it the actor is unknown. `None` if nothing does.
+    pub(crate) known_until: Option<SystemTime>,
+}
+
+/// `actor` as a decision judges it: the one function that judges an actor's
+/// attributes, for a visa request and for a change deadline's recheck.
+/// Unknown means no ([crate::freshness]): if the actor is not fresh,
+/// whatever it holds, nothing included, it is refused
 /// ([ServiceError::AttributesIndeterminate]) and not evaluated. The claims
 /// it holds from a credential-borne service (OIDC) that are not fresh are
 /// marked expired ([crate::freshness::Freshness::judged]). The refresher is
 /// nudged first if a refresh is due ([crate::attr_refresh::due]). Reads
-/// memory only and never waits: the visa path does not refresh.
+/// memory only and never waits: no decision refreshes.
 ///
 /// An actor that is not `stored` (a fabricated AAA actor, reaching an
 /// authentication service before it has authenticated) and the visa
@@ -231,12 +242,19 @@ async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
 ///
 /// ## Errors
 /// [ServiceError::AttributesIndeterminate] if the actor is unknown.
-fn judged_for_visa(asm: &Assembly, actor: &Actor, stored: bool) -> Result<Actor, ServiceError> {
+pub(crate) fn judged_for_visa(
+    asm: &Assembly,
+    actor: &Actor,
+    stored: bool,
+) -> Result<Judged, ServiceError> {
     let exempt = actor
         .get_zpr_addr()
         .is_some_and(|addr| crate::attr_refresh::never_looked_up(asm, addr));
     if !stored || exempt {
-        return Ok(actor.clone());
+        return Ok(Judged {
+            actor: actor.clone(),
+            known_until: None,
+        });
     }
     let now = std::time::SystemTime::now();
     if let Some(addr) = actor.get_zpr_addr()
@@ -244,15 +262,18 @@ fn judged_for_visa(asm: &Assembly, actor: &Actor, stored: bool) -> Result<Actor,
     {
         asm.refresher.nudge(*addr);
     }
-    if !crate::attr_refresh::is_fresh(asm, actor, now) {
-        return Err(ServiceError::AttributesIndeterminate(format!(
-            "actor {:?}: attributes unknown",
+    let known_until = crate::attr_refresh::known(asm, actor, now).map_err(|why| {
+        ServiceError::AttributesIndeterminate(format!(
+            "actor {:?}: attributes unknown: {why}",
             actor.get_zpr_addr()
-        )));
-    }
-    Ok(asm
-        .freshness
-        .judged(actor, |source| crate::attr_refresh::credential(asm, source)))
+        ))
+    })?;
+    Ok(Judged {
+        actor: asm
+            .freshness
+            .judged(actor, |source| crate::attr_refresh::credential(asm, source)),
+        known_until,
+    })
 }
 
 /// Run visa request.
@@ -336,7 +357,7 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
         judged_for_visa(&asm, &source_actor, stored.0),
         judged_for_visa(&asm, &dest_actor, stored.1),
     );
-    let (source_actor, dest_actor) = match judged {
+    let (source, dest) = match judged {
         (Ok(source), Ok(dest)) => (source, dest),
         (Err(e), _) | (_, Err(e)) => {
             info!(target: VREQ,
@@ -361,8 +382,8 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     let policy = asm.policy_mgr.get_current();
     let outcome = evaluate_against_policy(
         &asm,
-        &source_actor,
-        &dest_actor,
+        &source.actor,
+        &dest.actor,
         &source_zpr_addr,
         &dest_zpr_addr,
         &job.packet_desc,
@@ -408,8 +429,8 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
                 &hits,
                 &policy,
                 default_route,
-                &source_actor,
-                &dest_actor,
+                &source,
+                &dest,
             )
             .await
         }
@@ -471,8 +492,8 @@ async fn visa_from_allow(
     hits: &[Hit],
     policy: &Policy,
     default_route: Option<Route>,
-    src_actor: &Actor,
-    dst_actor: &Actor,
+    src: &Judged,
+    dst: &Judged,
 ) -> Result<VisaDecision, ServiceError> {
     debug_assert!(!hits.is_empty(), "allow decision with no hits"); // should never happen.
     let policy_version = policy.get_version().unwrap_or(0);
@@ -485,11 +506,12 @@ async fn visa_from_allow(
 
     let allowed_route: Route = route_for_allow(hits, default_route)?;
 
-    let (mut expiration, mut gate) = compute_expiration(src_actor, dst_actor, policy, &hits[0])?;
-    // Nor does a visa outlive what its actors' attributes are known for:
-    // past its validity an actor is unknown, whatever its visa keys on.
-    for (end, actor) in [("source", src_actor), ("destination", dst_actor)] {
-        if let Some(valid_until) = crate::attr_refresh::known_until(&asm, actor)
+    let (mut expiration, mut gate) = compute_expiration(&src.actor, &dst.actor, policy, &hits[0])?;
+    // Nor does a visa outlive what its actors' attributes are known for, as
+    // the decision read it: past its validity an actor is unknown, whatever
+    // its visa keys on.
+    for (end, judged) in [("source", src), ("destination", dst)] {
+        if let Some(valid_until) = judged.known_until
             && valid_until < expiration
         {
             expiration = valid_until;
@@ -1159,8 +1181,8 @@ mod tests {
             &hits,
             &policy,
             Some(route),
-            &src_actor,
-            &dst_actor,
+            &unbounded(src_actor),
+            &unbounded(dst_actor),
         )
         .await;
         let visa = match result {
@@ -1211,8 +1233,8 @@ mod tests {
             &hits,
             &policy,
             Some(route),
-            &src_actor,
-            &dst_actor,
+            &unbounded(src_actor),
+            &unbounded(dst_actor),
         )
         .await;
 
@@ -1224,6 +1246,15 @@ mod tests {
             asm.visa_mgr.list_all_visa_ids().await.unwrap().is_empty(),
             "no visa may be stored when the request is denied"
         );
+    }
+
+    /// `actor` judged with no freshness bound, as an actor no queryable
+    /// service is declared for is.
+    fn unbounded(actor: Actor) -> Judged {
+        Judged {
+            actor,
+            known_until: None,
+        }
     }
 
     // The attribute named by a policy condition expires before MAX_VISA_LIFETIME, so it
@@ -1249,7 +1280,7 @@ mod tests {
                 .value("ops"),
         )
         .unwrap();
-        let judged = judged_for_visa(&asm, &vs, true).unwrap();
+        let judged = judged_for_visa(&asm, &vs, true).unwrap().actor;
         assert!(
             !judged.get_attribute("user.role").unwrap().is_expired(),
             "the visa service's own attribute is judged"
@@ -1628,7 +1659,7 @@ mod tests {
         let asm = build_aaa_test_asm(true).await;
         crate::test_helpers::register_ts(&asm, &[]);
         let auth: IpAddr = "fd5a:5052:3000::30".parse().unwrap();
-        assert!(crate::attr_refresh::refresh_one(&asm, auth).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, auth).await);
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
         let pkt = PacketDesc::new_tcp(
             "fd5a:5052:0:aaa:0:100::1",
@@ -2007,6 +2038,56 @@ mod tests {
         );
     }
 
+    /// A visa is capped at the validity its decision read: the client was
+    /// known for two minutes when its request was judged, and a refresh
+    /// that lands before the visa is issued, holding for an hour, does not
+    /// lengthen it.
+    #[tokio::test]
+    async fn test_a_visa_is_capped_at_the_validity_its_decision_read() {
+        // Subnets unique to this test: the race gate is keyed by requesting-node
+        // address.
+        let asm = build_binding_test_asm_in("fd5a:5052:3e44", "fd5a:5052:4e44").await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        let n1: IpAddr = "fd5a:5052:3e44::1".parse().unwrap();
+        let ends: [IpAddr; 2] = [
+            "fd5a:5052:4e44::a".parse().unwrap(),
+            "fd5a:5052:4e44::b".parse().unwrap(),
+        ];
+        let known_for = Duration::from_secs(120);
+        let stamp = |valid_until: SystemTime| {
+            for end in ends {
+                let enrichment = crate::freshness::Enrichment {
+                    valid_until: Some(valid_until),
+                    ..crate::test_helpers::enrichment_of(&asm, &end, asm.journal.applied())
+                };
+                asm.freshness.accept(end, &enrichment);
+            }
+        };
+        let asked = SystemTime::now();
+        stamp(asked + known_for);
+        let pkt =
+            PacketDesc::new_tcp("fd5a:5052:4e44::a", "fd5a:5052:4e44::b", 12345, 8080).unwrap();
+        let (parked, resume) = race_gate::arm(n1, race_gate::Point::AfterRefresh);
+        let asm_task = asm.clone();
+        let request = tokio::spawn(async move {
+            let (job, _rx) = VisaRequestJob::new(n1, pkt);
+            process_visa_request(asm_task, &job).await
+        });
+        parked.notified().await;
+        stamp(SystemTime::now() + Duration::from_secs(3600));
+        resume.notify_one();
+        let decided = request.await.unwrap();
+        race_gate::disarm(&n1);
+        let Ok(VisaDecision::Allow(visa, _)) = decided else {
+            panic!("the visa is granted");
+        };
+        assert!(
+            visa.expires <= asked + known_for + Duration::from_secs(1),
+            "the visa outlives the validity its decision read: {:?}",
+            visa.expires.duration_since(asked)
+        );
+    }
+
     // zipline#183 review (Codex P1, PR #52): the requester-binding check must hold
     // against the docking state policy evaluation resolves, not a snapshot taken
     // before the attribute-refresh awaits. Here the source adapter A undocks from
@@ -2111,7 +2192,7 @@ mod tests {
         // The client holds a fetch, so only the TTL can make the source due
         // for a refresh: what it holds now has 20 s left.
         let client: IpAddr = CLIENT_A.parse().unwrap();
-        assert!(crate::attr_refresh::refresh_one(&asm, client).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, client).await);
         let held = asm
             .actor_mgr
             .actor_reader()
@@ -2144,11 +2225,11 @@ mod tests {
             crate::attr_refresh::due(&asm, &stored, SystemTime::now()),
             "the attribute is due ahead of its expiry"
         );
-        assert!(crate::attr_refresh::refresh_one(&asm, client).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, client).await);
         // The provider's attributes from the service are known too: unknown
         // means no, whatever it holds.
         let provider: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
-        assert!(crate::attr_refresh::refresh_one(&asm, provider).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, provider).await);
 
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, binding_allowed_pkt());

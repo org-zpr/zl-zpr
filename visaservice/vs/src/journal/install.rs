@@ -724,6 +724,40 @@ fn judge_visas(
         .collect()
 }
 
+/// The live visas restored from the store that the policy the visa service
+/// started with no longer allows, judged as an install judges them
+/// ([judge_visas]) with that policy as the candidate: the start loads a
+/// policy, which may not be the one the visas were issued under, and runs
+/// no install. Read before the visa service listens, so none is used once
+/// it serves. No actor is taken as unknown here: the start's change
+/// deadlines decide what freshness owes (`auth_sweep::start_change_deadlines`).
+///
+/// ## Errors
+/// A store error waiting cannot clear ([super::recoverable]).
+pub(crate) async fn restored_visas_denied(asm: &Assembly) -> Result<Vec<u64>, StoreError> {
+    let reads = read(asm).await?;
+    let candidate = asm.policy_mgr.get_current_snapshot();
+    let reader = asm.actor_mgr.actor_reader();
+    let actor_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
+        match reader.get_actor_by_zpr_addr(addr) {
+            Ok(actor) => Ok(Some(actor)),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
+    Ok(judge_visas(
+        asm,
+        &candidate,
+        &visa_writes,
+        &LinkPlan::transit_only(&candidate),
+        &HashSet::new(),
+        &HashSet::new(),
+        &reads.vss_ports,
+        &actor_at,
+    ))
+}
+
 /// The store op recording the re-authentication obligation of the install
 /// of `vinst` (zipline#123): every connected actor re-authenticates under it
 /// by the configured deadline, or is revoked (`auth_sweep`). Built for each
@@ -1231,7 +1265,9 @@ pub(crate) mod tests {
     /// `db`, the policy is [attr_policy], and the attribute file in `dir`
     /// gives the sweep's client adapter (cn `src`) the color red. Both sweep
     /// adapters dock at one node, the provider offers `svc:web`, and the
-    /// client's visa to it has been through a refresh, which kept it.
+    /// client's visa to it, holding for half an hour (within what the
+    /// store's answer is valid for: a visa cannot outlive it), has been
+    /// through a refresh, which kept it.
     /// Returns the assembly, the attribute file, the visa's requesting node
     /// and the visa.
     pub(crate) async fn attr_visa_fixture(
@@ -1278,8 +1314,14 @@ pub(crate) mod tests {
         }
         let asm = Arc::new(asm);
         let vinst = asm.policy_mgr.get_current_snapshot().vinst();
-        let visa = create_sweep_visa(&asm, &node, vinst).await;
-        assert!(crate::attr_refresh::refresh_one(&asm, fixture_client()).await);
+        let visa = crate::test_helpers::create_sweep_visa_expiring(
+            &asm,
+            &node,
+            vinst,
+            SystemTime::now() + Duration::from_secs(1800),
+        )
+        .await;
+        assert!(crate::test_helpers::refresh_actor(&asm, fixture_client()).await);
         assert_eq!(
             stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
             Some("red".to_string()),
@@ -1502,14 +1544,14 @@ pub(crate) mod tests {
             !matches!(request().await, Ok(VisaDecision::Allow(..))),
             "denied while the attribute is unknown"
         );
-        assert!(crate::attr_refresh::refresh_one(&asm, client).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, client).await);
         assert!(crate::test_helpers::fresh(&asm, &client), "refreshed");
         assert!(
             !matches!(request().await, Ok(VisaDecision::Allow(..))),
             "denied while the provider's attributes are unknown"
         );
         let provider: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
-        assert!(crate::attr_refresh::refresh_one(&asm, provider).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, provider).await);
         assert!(
             matches!(request().await, Ok(VisaDecision::Allow(..))),
             "granted again"
@@ -1763,7 +1805,7 @@ pub(crate) mod tests {
         );
         assert!(!crate::test_helpers::fresh(&restarted, &client));
 
-        assert!(crate::attr_refresh::refresh_one(&restarted, client).await);
+        assert!(crate::test_helpers::refresh_actor(&restarted, client).await);
         assert!(
             revoked(&restarted, node, visa).await,
             "the refresh revokes the visa the withdrawn attribute allowed"

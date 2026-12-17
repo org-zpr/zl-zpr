@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use libeval::actor::Actor;
+use libeval::attribute::Attribute;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -40,9 +41,10 @@ use tracing::{debug, warn};
 use crate::assembly::Assembly;
 use crate::config::ATTRIBUTE_REFRESH_AHEAD;
 use crate::connection_control::actor_session;
+use crate::freshness::{Current, Enrichment, PAST_VALIDITY};
 use crate::journal::{self, Outcome, Refresh, Requester};
 use crate::logging::targets::VREQ;
-use crate::trusted_services::{anchor_identities, enrich, is_anchor};
+use crate::trusted_services::{TrustedServiceInterface, anchor_identities, enrich, is_anchor};
 
 /// How often the refresher reads every actor for refreshes due ahead of
 /// expiry and for unknown actors nobody nudged.
@@ -92,26 +94,86 @@ pub(crate) fn credential(asm: &Assembly, source: &str) -> bool {
     asm.ts_mgr.source_is_queryable(source) == Some(false)
 }
 
-/// Whether `actor` is fresh at `now` ([crate::freshness]): its enrichment is
-/// at or after every invalidation, within its validity, and was asked by the
-/// lookup identities its current anchors give under the current policy. The
-/// one predicate of an actor's freshness: the visa path, the refresher, the
-/// settling of a deadline and a deadline's plan all ask it. An actor never
-/// looked up ([never_looked_up]) is fresh; one without an address is not.
-pub(crate) fn is_fresh(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
-    let Some(addr) = actor.get_zpr_addr() else {
-        return false;
-    };
-    if never_looked_up(asm, addr) {
-        return true;
-    }
+/// What an enrichment of `actor` must have used to make it fresh now
+/// ([crate::freshness::Current]): the queryable services the current policy
+/// declares, the lookup identities of the actor's anchors under it, and the
+/// credential-borne services those identities came from.
+pub(crate) fn current(asm: &Assembly, actor: &Actor) -> Current {
     let policy = asm.policy_mgr.get_current();
     let identities = anchor_identities(&policy.lookup_identity_keys(), actor.attrs_iter(), |s| {
         credential(asm, s)
     });
+    let mut credentials: Vec<String> = identity_claims(asm, actor, &identities)
+        .map(|attr| attr.get_source().to_string())
+        .collect();
+    credentials.sort_unstable();
+    credentials.dedup();
     let mut queryable = asm.ts_mgr.queryable_sources();
     queryable.sort_unstable();
-    asm.freshness.is_fresh(addr, &queryable, &identities, now)
+    Current {
+        queryable,
+        identities,
+        credentials,
+    }
+}
+
+/// The claims of `actor` from a credential-borne service that are among its
+/// lookup `identities`.
+fn identity_claims<'a>(
+    asm: &'a Assembly,
+    actor: &'a Actor,
+    identities: &'a [(String, String)],
+) -> impl Iterator<Item = &'a Attribute> {
+    actor
+        .attrs_iter()
+        .filter(|attr| credential(asm, attr.get_source()))
+        .filter(|attr| identities.iter().any(|(key, _)| key == attr.get_key()))
+}
+
+/// Whether `actor` is fresh at `now` ([crate::freshness]), and if so until
+/// when its freshness bounds a visa granted on it: the one predicate of an
+/// actor's freshness, which the visa path, the refresher, the settling of a
+/// deadline and a deadline's plan all ask, here or through [is_fresh]. An
+/// actor never looked up ([never_looked_up]) is fresh with no bound, as is
+/// every actor while no queryable service is declared; one without an
+/// address is not fresh.
+pub(crate) fn known(
+    asm: &Assembly,
+    actor: &Actor,
+    now: SystemTime,
+) -> Result<Option<SystemTime>, &'static str> {
+    let Some(addr) = actor.get_zpr_addr() else {
+        return Err("the actor has no address");
+    };
+    if never_looked_up(asm, addr) {
+        return Ok(None);
+    }
+    asm.freshness.known(addr, &current(asm, actor), now)
+}
+
+/// Whether `actor` is fresh at `now` ([known]).
+pub(crate) fn is_fresh(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
+    known(asm, actor, now).is_ok()
+}
+
+/// Whether `enrichment`, carried by an operation that writes `actor`, makes
+/// it fresh at `now`: the predicate [known] applies to the stamp held
+/// ([crate::freshness::Freshness::admits]). An operation whose enrichment it
+/// refuses writes nothing. An actor never looked up is admitted.
+pub(crate) fn admits(
+    asm: &Assembly,
+    actor: &Actor,
+    enrichment: &Enrichment,
+    now: SystemTime,
+) -> Result<(), &'static str> {
+    let Some(addr) = actor.get_zpr_addr() else {
+        return Err("the actor has no address");
+    };
+    if never_looked_up(asm, addr) {
+        return Ok(());
+    }
+    asm.freshness
+        .admits(addr, enrichment, &current(asm, actor), now)
 }
 
 /// Whether nothing `actor` holds is unknown at `now`: it is fresh
@@ -128,53 +190,39 @@ pub(crate) fn settled(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
         })
 }
 
-/// Until when `actor`'s enrichment holds, if its freshness is judged at all:
-/// past it the actor is unknown, so a visa granted on it is capped there.
-/// `None` for an actor never looked up ([never_looked_up]), one without an
-/// address or an enrichment, or any while no queryable service is declared.
-pub(crate) fn known_until(asm: &Assembly, actor: &Actor) -> Option<SystemTime> {
-    let addr = actor.get_zpr_addr()?;
-    if never_looked_up(asm, addr) || asm.ts_mgr.queryable_sources().is_empty() {
-        return None;
-    }
-    asm.freshness.valid_until(addr)
-}
-
 /// Whether `actor` can be enriched at `now`: no lookup identity of its
-/// anchors is a credential-borne claim that has expired or is not fresh. A
-/// key the service may no longer vouch for is no key to look the actor up
-/// by, and the lookup is never made with the rest instead, whose answer
-/// would be "nothing" for an actor that may have something.
+/// anchors is a credential-borne claim that has expired by `now` or is not
+/// fresh. A key the service may no longer vouch for is no key to look the
+/// actor up by, and the lookup is never made with the rest instead, whose
+/// answer would be "nothing" for an actor that may have something.
 pub(crate) fn can_enrich(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
     let Some(addr) = actor.get_zpr_addr() else {
         return false;
     };
-    let policy = asm.policy_mgr.get_current();
-    let keys = policy.lookup_identity_keys();
-    let identities = anchor_identities(&keys, actor.attrs_iter(), |s| credential(asm, s));
-    actor
-        .attrs_iter()
-        .filter(|attr| credential(asm, attr.get_source()))
-        .filter(|attr| identities.iter().any(|(key, _)| key == attr.get_key()))
-        .all(|attr| {
-            attr.get_expires() > now && asm.freshness.claims_are_fresh(addr, attr.get_source())
-        })
+    let identities = current(asm, actor).identities;
+    identity_claims(asm, actor, &identities).all(|attr| {
+        attr.get_expires() > now && asm.freshness.claims_are_fresh(addr, attr.get_source())
+    })
 }
 
 /// Whether `actor` is due for a refresh at `now`: it is not fresh, or its
-/// enrichment holds no longer than [ATTRIBUTE_REFRESH_AHEAD] (zl-zipline#275),
-/// so a visa granted on it can still reach [crate::config::MIN_VISA_LIFETIME].
-/// An actor that cannot be enriched ([can_enrich]) is not due: a login makes
-/// it so. Nor is one never looked up ([never_looked_up]), one without an
-/// address, or any while no queryable service is declared.
+/// enrichment holds no longer than [ATTRIBUTE_REFRESH_AHEAD] (zl-zipline#275)
+/// and a refresh can extend it, so a visa granted on it can still reach
+/// [crate::config::MIN_VISA_LIFETIME]. An actor that cannot be enriched
+/// ([can_enrich]) is not due: a login makes it so. Nor is one whose
+/// credential-borne identity expires within the window: a refresh would end
+/// at that expiry again. Nor is one never looked up ([never_looked_up]), one
+/// without an address, or any while no queryable service is declared.
 pub fn due(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
     let Some(addr) = actor.get_zpr_addr() else {
         return false;
     };
+    let ahead = now + ATTRIBUTE_REFRESH_AHEAD;
     !never_looked_up(asm, addr)
         && !asm.ts_mgr.queryable_sources().is_empty()
-        && !is_fresh(asm, actor, now + ATTRIBUTE_REFRESH_AHEAD)
         && can_enrich(asm, actor, now)
+        && (!is_fresh(asm, actor, now)
+            || (!is_fresh(asm, actor, ahead) && can_enrich(asm, actor, ahead)))
 }
 
 /// A failed refresh's retry: not before `until`, and the delay after it.
@@ -277,7 +325,15 @@ fn start_due(
         .collect();
     let reader = asm.actor_mgr.actor_reader();
     let now = SystemTime::now();
-    let sources = asm.ts_mgr.queryable_sources();
+    // One snapshot of the published services: a refresh takes its slots in
+    // these and asks these, so an install publishing others meanwhile never
+    // has a refresh ask a service it holds no slot in.
+    let services = asm.ts_mgr.services();
+    let sources: Vec<String> = services
+        .iter()
+        .filter(|service| service.lookup().is_some())
+        .map(|service| service.get_source_id().to_string())
+        .collect();
     let mut settled = HashSet::new();
     for addr in nudged.iter().chain(dispatch.scanned.iter()) {
         if dispatch.in_flight.contains(addr) || settled.contains(addr) {
@@ -307,9 +363,10 @@ fn start_due(
         for source in &sources {
             *dispatch.per_source.entry(source.clone()).or_default() += 1;
         }
-        let (asm, addr, sources) = (asm.clone(), *addr, sources.clone());
+        let (asm, addr, sources, services) =
+            (asm.clone(), *addr, sources.clone(), services.clone());
         tasks.spawn(async move {
-            let ok = refresh_one(&asm, addr).await;
+            let ok = refresh_one(&asm, addr, &services).await;
             (addr, sources, ok)
         });
     }
@@ -348,19 +405,22 @@ fn finished(dispatch: &mut Dispatch, addr: IpAddr, sources: &[String], ok: bool)
     );
 }
 
-/// Enrich the actor at `addr` ([enrich]) and queue the result
+/// Enrich the actor at `addr` ([enrich]) by `services`, the published
+/// trusted services the refresher took its slots in, and queue the result
 /// ([journal::refresh]). The enrichment is stamped with the position the
 /// journal had applied before it read the policy and the actor
 /// ([crate::journal::Journal::applied]). Returns false if the enrichment or
-/// the queueing failed, for a retry; true if the result was queued,
-/// whatever its outcome, or there is nothing to enrich (the actor is gone,
-/// or cannot be enriched, [can_enrich]).
-pub(crate) async fn refresh_one(asm: &Arc<Assembly>, addr: IpAddr) -> bool {
+/// the queueing failed, or the result was past its validity when it applied,
+/// for a retry with backoff; true if the result was queued, whatever else
+/// its outcome, or there is nothing to enrich (the actor is gone, or cannot
+/// be enriched, [can_enrich]).
+pub(crate) async fn refresh_one(
+    asm: &Arc<Assembly>,
+    addr: IpAddr,
+    services: &[Arc<dyn TrustedServiceInterface>],
+) -> bool {
     let fetched_at = asm.journal.applied();
     let policy = asm.policy_mgr.get_current();
-    // The stores the refresh result's plan checks the services against: the
-    // published ones.
-    let services = asm.ts_mgr.services();
     let Ok(actor) = asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) else {
         return true;
     };
@@ -374,7 +434,7 @@ pub(crate) async fn refresh_one(asm: &Arc<Assembly>, addr: IpAddr) -> bool {
         .cloned()
         .collect();
     let enrichment = match enrich(
-        &services,
+        services,
         &policy.lookup_identity_keys(),
         &anchors,
         fetched_at,
@@ -397,6 +457,12 @@ pub(crate) async fn refresh_one(asm: &Arc<Assembly>, addr: IpAddr) -> bool {
         // state that refused it may not have moved.
         Ok(Outcome::Rejected(reason)) => {
             warn!(target: VREQ, "attribute refresh of {addr} was refused: {reason}");
+            false
+        }
+        // A service vending what has already expired would otherwise be
+        // asked again at once, and again.
+        Ok(Outcome::Superseded(reason)) if reason == PAST_VALIDITY => {
+            warn!(target: VREQ, "attribute refresh of {addr} was past its validity when it applied");
             false
         }
         Ok(outcome) => {
@@ -509,11 +575,23 @@ mod tests {
 
     /// A trusted service whose lookups take a while, counting how many are
     /// in flight at once.
-    #[derive(Default)]
     struct SlowService {
+        id: &'static str,
         in_flight: AtomicUsize,
         most: AtomicUsize,
         done: AtomicUsize,
+    }
+
+    impl SlowService {
+        /// A slow service whose source id is `id`.
+        fn new(id: &'static str) -> Arc<Self> {
+            Arc::new(SlowService {
+                id,
+                in_flight: AtomicUsize::new(0),
+                most: AtomicUsize::new(0),
+                done: AtomicUsize::new(0),
+            })
+        }
     }
 
     #[async_trait::async_trait]
@@ -528,7 +606,7 @@ mod tests {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             self.done.fetch_add(1, Ordering::SeqCst);
             Ok(vec![
-                AttributeSource::new(TS_SOURCE)
+                AttributeSource::new(self.id)
                     .builder("user.dept")
                     .expires_in(Duration::from_secs(600))
                     .value("eng"),
@@ -543,7 +621,7 @@ mod tests {
         }
 
         fn get_source_id(&self) -> &str {
-            TS_SOURCE
+            self.id
         }
 
         fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
@@ -556,7 +634,7 @@ mod tests {
     #[tokio::test]
     async fn test_the_cap_per_service_is_never_exceeded() {
         let (asm, node) = build_sweep_asm(false).await;
-        let svc = Arc::new(SlowService::default());
+        let svc = SlowService::new(TS_SOURCE);
         asm.ts_mgr.update_services(vec![svc.clone()]);
         asm.policy_mgr.add_trusted_service_for_tests(svc.clone());
         fetched_but(&asm, None);
@@ -583,5 +661,57 @@ mod tests {
         let most = svc.most.load(Ordering::SeqCst);
         assert!(most <= cap, "{most} in flight, cap {cap}");
         assert!(most > 1, "refreshes run side by side");
+    }
+
+    /// A refresh asks the trusted services whose slots it holds: those of the
+    /// snapshot the refresher reserved them in, even if an install publishes
+    /// others before the refresh starts. Were it to read the services again,
+    /// the refreshes started before the install would ask the new service
+    /// without a slot in it, beside those the refresher then starts there,
+    /// and the cap per service would be exceeded.
+    #[tokio::test]
+    async fn test_a_refresh_asks_the_services_whose_slots_it_holds() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let (asm, node) = build_sweep_asm(false).await;
+        let old = SlowService::new(TS_SOURCE);
+        asm.ts_mgr.update_services(vec![old.clone()]);
+        asm.policy_mgr.add_trusted_service_for_tests(old.clone());
+        fetched_but(&asm, None);
+        let cap = asm.config.refresh_cap();
+        for i in 0..3 * cap {
+            let addr: IpAddr = format!("fd5a:5052:4200::{:x}", i + 1).parse().unwrap();
+            let actor = make_adapter_actor_defexp(&addr.to_string(), &format!("slot-{i}"));
+            asm.actor_mgr
+                .add_adapter_via_node(&actor, &node, &Default::default())
+                .await
+                .unwrap();
+            asm.refresher.nudge(addr);
+        }
+        // One pass of the refresher, driven here: it reserves a slot in the
+        // old service for each refresh it starts, up to the cap, and waits.
+        let mut refresher = Box::pin(run(asm.clone()));
+        assert!(
+            refresher
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        // An install publishes another service before those refreshes run.
+        let new = SlowService::new("other");
+        asm.ts_mgr.update_services(vec![new.clone()]);
+        let refresher = tokio::spawn(refresher);
+        // Wake it while they are in flight, so it starts more in the new one.
+        asm.refresher.nudge(node);
+        until("refreshes ran in the new service", || {
+            new.done.load(Ordering::SeqCst) >= 2 * cap
+        })
+        .await;
+        refresher.abort();
+        let most = new.most.load(Ordering::SeqCst);
+        assert!(
+            most <= cap,
+            "{most} in flight in the new service, cap {cap}"
+        );
     }
 }

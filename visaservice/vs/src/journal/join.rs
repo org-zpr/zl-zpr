@@ -487,6 +487,22 @@ fn plan(
     }
 
     let mut actor = joining_actor(approved, addr, Some(position));
+    // The join writes what its approval enriched: only if that makes the
+    // node fresh now, by the predicate every reader applies
+    // (`crate::freshness`). An input of the enrichment invalidated since it
+    // began, a notice naming an identity of a node not yet stored included,
+    // supersedes it: the node retries with a new one.
+    if let Err(why) = crate::attr_refresh::admits(
+        asm,
+        &actor,
+        &request.approved.enrichment,
+        std::time::SystemTime::now(),
+    ) {
+        return Plan {
+            drawn,
+            ..Plan::none(Outcome::Superseded(why.into()))
+        };
+    }
     // The substrate claim, resolved under the topology guard the relay's
     // bootstrap request also holds when it records an observation, so a
     // rejoin observed meanwhile is not lost, and a claim nothing vouches for
@@ -528,7 +544,7 @@ fn plan(
             .as_ref()
             .is_some_and(|stored| attributes_dropped(stored, &actor));
     let own: Vec<u64> = if revokes_own {
-        reauthorize::no_longer_allowed(asm, visa_writes, &actor, vss_port, true)
+        reauthorize::no_longer_allowed(asm, visa_writes, &actor, vss_port, true, false)
     } else {
         Vec::new()
     };
@@ -1076,6 +1092,35 @@ pub(crate) mod tests {
             .await
             .expect("the join does not wait for the issuance lock");
         assert!(joined.unwrap().is_ok());
+    }
+
+    /// A join whose enrichment began before a change notice naming its
+    /// lookup identity, and applies after it, is refused and records no
+    /// enrichment: the node retries with a new one.
+    #[tokio::test]
+    async fn test_a_join_enriched_before_a_notice_naming_its_identity_is_refused() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        crate::test_helpers::register_ts(&asm, &[]);
+        let node = make_node_actor_defexp("fd5a:5052::3581", "node-3581", "[fd5a:5052::1]:1");
+        let mut request = approved_join(&asm, &node, false);
+        request.approved.enrichment = crate::test_helpers::enrichment_for(
+            &asm,
+            &request.approved.actor,
+            asm.journal.applied(),
+        );
+        assert_eq!(
+            crate::test_helpers::notice_naming_identity(&asm, key::CN, "node-3581").await,
+            Outcome::Applied
+        );
+        let outcome = join(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        let addr: IpAddr = "fd5a:5052::3581".parse().unwrap();
+        assert_eq!(asm.freshness.fetched_at(&addr), None, "a stamp is written");
     }
 
     /// A join refused in its plan returns the address it drew from the pool.
