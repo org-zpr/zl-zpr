@@ -1521,8 +1521,15 @@ to the control path keeps them passing:
      identity writers, and an A-B-A change is harmless. The refresher makes
      no lookup with an identity that is not fresh, and never looks up with
      the rest instead: a reduced lookup answers "nothing", which would make
-     the pair fresh-with-nothing. An identity S itself vended (the user
-     authority it derived) is S's own to ask by;
+     the pair fresh-with-nothing. One exception: an identity S itself
+     vended may scope S's own lookup. It is unknown exactly when S is due,
+     S is the authority for it, and the fetch's answer replaces it at the
+     apply; refusing it would stop every `user.*` store from refreshing, and
+     dropping it would be the reduced lookup forbidden above. This matters
+     because `user.zpr.authority` is always sent with a lookup
+     (`trusted_services::lookup_identities`), and a store vending `user.*`
+     derives that authority itself. The exception covers S's own lookup
+     only: an identity S vended that keys another service T must be fresh;
   3. is within its validity: the soonest expiry of what it returned or, for
      an empty answer, the store's answer lifetime (a file store's snapshot,
      a `zpr-attr/1` store's `expiration_seconds`). Past it the pair is
@@ -1543,10 +1550,14 @@ to the control path keeps them passing:
   mark check; one stored before the hold is in the read. A service an
   install drops is owed none: the new policy cannot name its keys, and the
   install judges every visa under it. A logout written without
-  re-enrichment makes its actor's pairs unknown too, but owes no deadline:
-  under the mark over the actor, it revokes in its own commit every visa
-  of the actor but its core visas and the bootstrap visas its peering
-  keeps.
+  re-enrichment is the fifth writer that makes pairs unknown, and it stores
+  no deadline: under the mark over the actor and the visa-writes hold, it
+  revokes in its own commit every visa of the actor but its core visas and
+  the bootstrap visas its peering keeps, which rest on no attribute. A
+  deadline would find nothing left to revoke, and the pairs stay unknown,
+  so the visa path refuses (F) until a refresh lands. So D's rule is: an
+  invalidating writer either stores a deadline for everything behind a
+  live visa, or revokes it all in its own commit.
 
   **Exempt: actors that are never looked up.** The visa service's own
   actor, which it authenticates itself, and a fabricated AAA actor, which
