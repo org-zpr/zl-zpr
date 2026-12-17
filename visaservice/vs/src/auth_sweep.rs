@@ -216,18 +216,18 @@ pub(crate) async fn sweep_change_deadlines(asm: &Arc<Assembly>) -> Option<System
     next
 }
 
-/// Store the change deadlines a start owes ([crate::freshness::CHANGE_DEADLINE]
-/// from now), before the housekeeper runs: freshness is memory only, so
-/// what every actor holds from a trusted service is unknown at a start. One
-/// for each actor behind a live visa, and each trusted service the policy
-/// declares: a visa granted on it is judged at the deadline unless a refresh
-/// lands first. For a queryable service, whatever the actor holds from it,
-/// nothing included: unknown means no ([crate::freshness]). For a
-/// credential-borne one (OIDC), only if the actor holds something from it:
-/// its claims cannot be refreshed, only a renewal makes them known again,
-/// and an actor holding none has no token to judge.
+/// Store the change deadlines a start owes, before the housekeeper runs:
+/// freshness is memory only, so what every actor holds from a trusted
+/// service is unknown at a start. For each trusted service the policy
+/// declares, the actors owed one are those a flush of it would owe
+/// ([journal::notice::owed_deadlines]): for a queryable service every actor
+/// behind a live visa, whatever it holds from it, nothing included (unknown
+/// means no); for any service every actor holding something from it (a
+/// credential-borne one's claims cannot be refreshed, only a renewal makes
+/// them known again, and an actor holding none has no token to judge). The
+/// read is taken under the held visa writes, as every operation that makes
+/// pairs unknown takes it, though nothing writes a visa yet at a start.
 pub(crate) async fn start_change_deadlines(asm: &Assembly) {
-    let deadline = SystemTime::now() + crate::freshness::CHANGE_DEADLINE;
     let declared: Vec<(String, bool)> = asm
         .policy_mgr
         .get_current_snapshot()
@@ -239,27 +239,16 @@ pub(crate) async fn start_change_deadlines(asm: &Assembly) {
             (source, queryable)
         })
         .collect();
-    let reader = asm.actor_mgr.actor_reader();
-    let mut behind_visas: Vec<IpAddr> = asm
-        .visa_mgr
-        .actors_behind_live_visas()
-        .await
-        .into_iter()
-        .collect();
-    behind_visas.sort_unstable();
+    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
+    let behind = journal::notice::behind_live_visas(&visa_writes);
     let mut stored = 0;
-    for addr in behind_visas {
-        let Ok(actor) = reader.get_actor_by_zpr_addr(&addr) else {
-            continue;
-        };
-        for (source, queryable) in &declared {
-            if *queryable || crate::actor_attributes::holds_attributes_from(&actor, source) {
-                asm.freshness.set_deadline(addr, source, deadline);
-                stored += 1;
-            }
-        }
+    for (source, queryable) in &declared {
+        let owed = journal::notice::owed_deadlines(asm, source, *queryable, &behind);
+        journal::notice::store_change_deadlines(asm, source, &owed);
+        stored += owed.len();
     }
-    info!(target: ACTOR, "start: {stored} attribute change deadline(s) stored for the actors behind live visas");
+    drop(visa_writes);
+    info!(target: ACTOR, "start: {stored} attribute change deadline(s) stored");
 }
 
 /// Queue the disconnect of the actor at `addr`, ending `session`, for

@@ -1,7 +1,7 @@
 //! Trusted-service abstractions and implementations.
 
 use async_trait::async_trait;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use libeval::attribute::{Attribute, AttributeSource, key};
 
@@ -174,6 +174,60 @@ pub trait AttributeLookup: Send + Sync {
         &self,
         identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError>;
+
+    /// How long, from now, an empty answer stays the store's answer: after
+    /// that, a record added for the actor may be vended, so the actor is
+    /// looked up again ([answer_valid_until]). The default is the shortest
+    /// lifetime a declaration may configure ([MIN_ATTRIBUTE_TTL]): no store
+    /// holds an answer for less, so a store that does not say is asked again
+    /// too early, never too late.
+    fn empty_answer_lifetime(&self) -> Duration {
+        MIN_ATTRIBUTE_TTL
+    }
+}
+
+/// Until when the answer of each queryable service among `services` holds
+/// ([answer_valid_until]), for a fetch asked at `asked` whose answers are
+/// among `attrs`, each stamped with the source that vended it. Credential-borne
+/// services have no entry: their claims carry their own expiry.
+pub(crate) fn answers_valid_until(
+    services: &[std::sync::Arc<dyn TrustedServiceInterface>],
+    attrs: &[Attribute],
+    asked: SystemTime,
+) -> std::collections::BTreeMap<String, SystemTime> {
+    services
+        .iter()
+        .filter_map(|service| {
+            let lookup = service.lookup()?;
+            let source = service.get_source_id();
+            let answer: Vec<Attribute> = attrs
+                .iter()
+                .filter(|attr| attr.get_source() == source)
+                .cloned()
+                .collect();
+            Some((
+                source.to_string(),
+                answer_valid_until(lookup, &answer, asked),
+            ))
+        })
+        .collect()
+}
+
+/// Until when an answer of `lookup` holds, asked at `asked` and returning
+/// `attrs`: the soonest expiry of what it returned or, for an empty answer,
+/// the store's answer lifetime from `asked` ([AttributeLookup::empty_answer_lifetime]).
+/// Past it, what the actor holds from the store is unknown, as if it had
+/// been invalidated (`crate::freshness`).
+pub(crate) fn answer_valid_until(
+    lookup: &dyn AttributeLookup,
+    attrs: &[Attribute],
+    asked: SystemTime,
+) -> SystemTime {
+    attrs
+        .iter()
+        .map(Attribute::get_expires)
+        .min()
+        .unwrap_or_else(|| asked + lookup.empty_answer_lifetime())
 }
 
 #[cfg(test)]

@@ -244,6 +244,9 @@ struct Applied {
     kept: Vec<IpAddr>,
     /// How many visas it revokes, the teardown's included.
     revoked: u64,
+    /// The change deadlines it owes, by trusted service it rebuilds
+    /// ([super::notice::owed_deadlines]).
+    deadlines: Vec<(String, Vec<IpAddr>)>,
     /// Every store key it changes beyond the teardown's.
     ops: Vec<DbOp>,
 }
@@ -628,9 +631,31 @@ fn plan(
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
     ops.append(&mut links.ops);
+
+    // What every actor holds from a service the candidate rebuilds is unknown
+    // from the install's position on, holder or not, and is owed a change
+    // deadline as a flush's is (invariant D), read under the mark and the
+    // held visa writes. A service the candidate drops is owed none: the
+    // candidate cannot name its keys, and every visa is judged under it here.
+    let behind = super::notice::behind_live_visas(visa_writes)
+        .into_iter()
+        .filter(|addr| !removed.contains(addr))
+        .collect();
+    let deadlines = prepared
+        .changed_stores()
+        .iter()
+        .map(|store| {
+            let source = store.get_source_id();
+            let queryable = store.lookup().is_some();
+            let mut owed = super::notice::owed_deadlines(asm, source, queryable, &behind);
+            owed.retain(|addr| !removed.contains(addr)); // the teardown forgets them
+            (source.to_string(), owed)
+        })
+        .collect();
     Plan {
         outcome: Outcome::Applied,
         applied: Some(Applied {
+            deadlines,
             revoked: teardown.revoked(),
             teardown,
             links,
@@ -783,9 +808,12 @@ fn apply(
     // What actors hold from a trusted service the install rebuilds or drops
     // is unknown from its position on ([crate::freshness]): its plan revoked
     // the visas that relied on it, and the refreshes that follow fetch from
-    // the published store.
+    // the published store. The change deadlines it owes are stored with it.
     for source in prepared.changed_sources() {
         asm.freshness.invalidate_source(&source, position);
+    }
+    for (source, actors) in &applied.deadlines {
+        super::notice::store_change_deadlines(asm, source, actors);
     }
     asm.policy_mgr.publish_prepared(prepared);
     push_policy_to_nodes(asm, reached);

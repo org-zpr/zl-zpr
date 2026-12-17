@@ -227,7 +227,9 @@ async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
 ///
 /// An actor that is not `stored` (a fabricated AAA actor, reaching an
 /// authentication service before it has authenticated) holds nothing from
-/// any trusted service and no fetch can reach it, so it is never unknown.
+/// any trusted service and no fetch can reach it, so it is never unknown;
+/// nor is the visa service's own actor, which is never looked up
+/// ([crate::attr_refresh::never_looked_up]).
 ///
 /// ## Errors
 /// [ServiceError::AttributesIndeterminate], naming the services unknown.
@@ -2048,16 +2050,15 @@ mod tests {
     }
 
     // zl-zipline#275 end to end: the client's com-policy condition attribute comes
-    // from a trusted service and has 20 s left, under MIN_VISA_LIFETIME (30 s). It is
-    // due for a refresh ahead of expiry, so the actor is refreshed (here as the
-    // refresher would, after the request nudged it) and the next request is allowed
+    // from a trusted service whose answer has 20 s left, under MIN_VISA_LIFETIME
+    // (30 s). It is due for a refresh ahead of expiry, so the actor is refreshed (here
+    // as the refresher would, after the request nudged it) and the next request is allowed
     // with a visa that outlives MIN_VISA_LIFETIME, instead of being capped at 20 s by
     // the stale copy.
     #[tokio::test]
     async fn visa_request_after_a_refresh_ahead_of_expiry_outlives_the_minimum() {
         use crate::test_helpers::{
-            TS_KEY, TS_SOURCE, make_trusted_services_policy_allowing, register_ts,
-            seed_source_attr_expiring, ts_source_spec,
+            TS_KEY, TS_SOURCE, make_trusted_services_policy_allowing, register_ts, ts_source_spec,
         };
         const CLIENT_A: &str = "fd5a:5052:4000::a";
 
@@ -2075,14 +2076,30 @@ mod tests {
         // for a refresh: what it holds now has 20 s left.
         let client: IpAddr = CLIENT_A.parse().unwrap();
         assert!(crate::attr_refresh::refresh_one(&asm, client, TS_SOURCE).await);
-        seed_source_attr_expiring(
+        let held = asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&client)
+            .unwrap();
+        let short = crate::journal::refresh::refresh_for_tests(
             &asm,
-            CLIENT_A,
-            TS_KEY,
-            "engineering",
-            SystemTime::now() + Duration::from_secs(20),
-        )
-        .await;
+            client,
+            TS_SOURCE,
+            crate::connection_control::actor_session(&held),
+            asm.journal.applied(),
+            vec![
+                libeval::attribute::AttributeSource::new(TS_SOURCE)
+                    .builder(TS_KEY)
+                    .expires(SystemTime::now() + Duration::from_secs(20))
+                    .value("engineering"),
+            ],
+        );
+        assert_eq!(
+            crate::journal::refresh(&asm, short, crate::journal::Requester::Service("test"))
+                .await
+                .unwrap(),
+            crate::journal::Outcome::Applied
+        );
         let stored = asm
             .actor_mgr
             .actor_reader()

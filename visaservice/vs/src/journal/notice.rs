@@ -9,10 +9,12 @@
 //! a flush) ([crate::freshness]), and stores a change deadline
 //! ([CHANGE_DEADLINE]) for each actor it names, or else each holding
 //! something from it and, for a queryable service, each behind a live
-//! visa. It revokes nothing, so it raises no mark and writes nothing but its
-//! outcome record and summary: the refresh results that follow revoke only
-//! what the change invalidates, and a deadline that passes first revokes
-//! what relied on it ([super::refresh]).
+//! visa ([owed_deadlines]). It revokes nothing and writes nothing but its
+//! outcome record and summary, but raises the mark over the visas it makes
+//! unknown so that none is granted on what it invalidates without a deadline
+//! (invariant D, [run]): the refresh results that follow revoke only what
+//! the change invalidates, and a deadline that passes first revokes what
+//! relied on it ([super::refresh]).
 //!
 //! A flush reloads the store before the operation is queued. The operation
 //! names the store it reloaded, and is superseded if a policy install has
@@ -26,9 +28,12 @@ use std::time::SystemTime;
 use libeval::actor::Actor;
 use tracing::{debug, info};
 
+use super::mark::Scope;
 use super::{About, Committed, OpId, OpKind, Operation, Outcome, Requester};
 use crate::actor_attributes::holds_attributes_from;
 use crate::assembly::Assembly;
+use crate::attr_refresh::never_looked_up;
+use crate::db::HeldVisaWrites;
 use crate::error::{ServiceError, StoreError};
 use crate::freshness::CHANGE_DEADLINE;
 use crate::logging::targets::JOURNAL;
@@ -131,16 +136,28 @@ fn carries(actor: &Actor, identities: &[HashMap<String, String>]) -> bool {
     })
 }
 
-/// Carry out the notice or flush `op` asks for on the applier: plan, commit,
-/// apply. The plan reads memory only: the actors it invalidates (those
-/// carrying a named identity, or every actor for a notice naming none) and,
-/// of those, the ones to give a deadline. Those are, for a targeted notice,
-/// every actor it names, since the change may give one something; for one
-/// naming none, those holding something from the service, and, for a
-/// queryable service, every actor behind a live visa too: unknown means no,
-/// whatever an actor holds ([crate::freshness]). The apply invalidates,
-/// stores the deadlines, wakes the housekeeper and nudges the refresher for
-/// each of them.
+/// What a notice or flush that applies is about, decided before the mark.
+struct Decided {
+    /// Whether the trusted service can be queried.
+    queryable: bool,
+    /// The actors a targeted notice names; `None` for one naming none, or a
+    /// flush, which is about every actor.
+    named: Option<Vec<IpAddr>>,
+}
+
+/// Carry out the notice or flush `op` asks for on the applier, in the order
+/// every operation that makes pairs unknown takes (`docs/VS_CONTROL_JOURNAL.md`,
+/// invariant D): decide from memory whether it applies and which actors a
+/// targeted notice names; raise the mark over the visas it can make unknown
+/// (those of the named actors, or every visa); hold the visa writes; read
+/// the actors behind live visas; commit; at the apply invalidate and store a
+/// change deadline for each actor owed one ([owed_deadlines]). A visa
+/// planned before the invalidation and stored after it is refused by the
+/// mark check, and one stored before the hold is in the read. It revokes
+/// nothing: the refresh results that follow revoke only what the change
+/// invalidates, and a deadline that passes first revokes what relied on it
+/// ([super::refresh]). The apply wakes the housekeeper and nudges the
+/// refresher for each actor given a deadline.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -149,9 +166,26 @@ pub(super) async fn run(
     op: &Operation,
     request: &ServiceChanged,
 ) -> Result<Committed, StoreError> {
-    let behind_visas = asm.visa_mgr.actors_behind_live_visas().await;
-    let (outcome, deadlined) = match plan(asm, request, &behind_visas) {
-        Ok(actors) => (Outcome::Applied, actors),
+    let decided = decide(asm, request);
+    let _in_progress = decided.as_ref().ok().map(|decided| {
+        asm.journal.mark.begin(match &decided.named {
+            Some(named) => Scope::Actors(named.iter().copied().collect()),
+            None => Scope::All,
+        })
+    });
+    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
+    let (outcome, deadlined) = match decided {
+        Ok(Decided {
+            named: Some(named), ..
+        }) => (Outcome::Applied, named),
+        Ok(Decided {
+            queryable,
+            named: None,
+        }) => {
+            let behind = behind_live_visas(&visa_writes);
+            let owed = owed_deadlines(asm, &request.source, queryable, &behind);
+            (Outcome::Applied, owed)
+        }
         Err(outcome) => (outcome, Vec::new()),
     };
     let about = About {
@@ -165,6 +199,12 @@ pub(super) async fn run(
         cause: Some(request.source.clone()),
         invalidated: None,
     };
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        &op.id.gate_addr(),
+        crate::visareq_worker::race_gate::Point::AfterPlan,
+    )
+    .await;
     let committed = asm.journal.commit(op, outcome, about, Vec::new()).await?;
     if committed.outcome == Outcome::Applied {
         let position = committed.position;
@@ -176,30 +216,23 @@ pub(super) async fn run(
                 }
             }
         }
-        let deadline = SystemTime::now() + CHANGE_DEADLINE;
-        for actor in &deadlined {
-            asm.freshness
-                .set_deadline(*actor, &request.source, deadline);
-            asm.refresher.nudge(*actor);
-        }
+        store_change_deadlines(asm, &request.source, &deadlined);
         asm.housekeeper.wake();
         info!(target: JOURNAL, "attributes from {} changed for {} actor(s), deadline in {}s (journal position {position})", request.source, if request.identities.is_some() { deadlined.len().to_string() } else { "every".into() }, CHANGE_DEADLINE.as_secs());
     } else {
         debug!(target: JOURNAL, "change of {} at position {}: {:?}", request.source, committed.position, committed.outcome);
     }
+    drop(visa_writes);
     Ok(committed)
 }
 
-/// Decide the notice or flush from memory: the actors that get a deadline,
-/// in address order, or why it changes nothing. `behind_visas` are the
-/// actors at either end of a live visa. A targeted notice for a service
-/// that cannot be queried changes nothing: the HTTP handler refused one,
-/// but an install may have replaced a queryable service of that id since.
-fn plan(
-    asm: &Assembly,
-    request: &ServiceChanged,
-    behind_visas: &HashSet<IpAddr>,
-) -> Result<Vec<IpAddr>, Outcome> {
+/// Decide the notice or flush from memory: whether it applies and, for a
+/// targeted notice, the actors it names (those carrying a named identity),
+/// in address order; or why it changes nothing. A targeted notice for a
+/// service that cannot be queried changes nothing: the HTTP handler refused
+/// one, but an install may have replaced a queryable service of that id
+/// since. An actor never looked up ([never_looked_up]) is never named.
+fn decide(asm: &Assembly, request: &ServiceChanged) -> Result<Decided, Outcome> {
     let Some(published) = asm.ts_mgr.published(&request.source) else {
         return Err(Outcome::Superseded(NOT_DECLARED.into()));
     };
@@ -212,27 +245,88 @@ fn plan(
     {
         return Err(Outcome::Superseded(STORE_REPLACED.into()));
     }
+    let named = request.identities.as_ref().map(|identities| {
+        let reader = asm.actor_mgr.actor_reader();
+        let mut named: Vec<IpAddr> = reader
+            .list_actors(None)
+            .into_iter()
+            .map(|(addr, _)| addr)
+            .filter(|addr| !never_looked_up(asm, addr))
+            .filter(|addr| match reader.get_actor_by_zpr_addr(addr) {
+                Ok(actor) => carries(&actor, identities),
+                // A record that does not decode may carry anything: its
+                // deadline revokes its visas unjudged. Unknown means no.
+                Err(StoreError::NotFound(_)) => false,
+                Err(_) => true,
+            })
+            .collect();
+        named.sort_unstable();
+        named
+    });
+    Ok(Decided { queryable, named })
+}
+
+/// The actors at either end of a live visa, as the held visa writes have
+/// them: what an operation that makes pairs unknown reads once it holds them
+/// (invariant D).
+pub(crate) fn behind_live_visas(visa_writes: &HeldVisaWrites<'_>) -> HashSet<IpAddr> {
+    visa_writes
+        .live_visas()
+        .into_iter()
+        .flat_map(|(_, metadata)| {
+            [
+                metadata.five_tuple.source_addr,
+                metadata.five_tuple.dest_addr,
+            ]
+        })
+        .collect()
+}
+
+/// The stored actors, in address order, that an operation making what every
+/// actor holds from the trusted service `source` unknown (a flush, a notice
+/// naming no actor, an install that rebuilds the service, the start) owes a
+/// change deadline: for a `queryable` service every actor in `behind_visas`
+/// (behind a live visa, [behind_live_visas]), holder or not, since unknown
+/// means no whatever an actor holds; for any service every actor holding
+/// something from it; and every actor whose record does not decode, whose
+/// deadline revokes its visas unjudged. An actor never looked up
+/// ([never_looked_up]) is owed none, nor is an address with no stored actor
+/// (a fabricated AAA actor).
+pub(crate) fn owed_deadlines(
+    asm: &Assembly,
+    source: &str,
+    queryable: bool,
+    behind_visas: &HashSet<IpAddr>,
+) -> Vec<IpAddr> {
     let reader = asm.actor_mgr.actor_reader();
     let mut actors: Vec<IpAddr> = reader
         .list_actors(None)
         .into_iter()
         .map(|(addr, _)| addr)
+        .filter(|addr| !never_looked_up(asm, addr))
         .filter(|addr| match reader.get_actor_by_zpr_addr(addr) {
-            Ok(actor) => match &request.identities {
-                Some(identities) => carries(&actor, identities),
-                None => {
-                    (queryable && behind_visas.contains(addr))
-                        || holds_attributes_from(&actor, &request.source)
-                }
-            },
-            // A record that does not decode may hold anything: its deadline
-            // revokes its visas unjudged. Unknown means no.
+            Ok(actor) => {
+                (queryable && behind_visas.contains(addr)) || holds_attributes_from(&actor, source)
+            }
             Err(StoreError::NotFound(_)) => false,
             Err(_) => true,
         })
         .collect();
     actors.sort_unstable();
-    Ok(actors)
+    actors
+}
+
+/// Store a change deadline ([CHANGE_DEADLINE] from now) for each of `actors`'
+/// attributes from `source`, and nudge the refresher for each: the one
+/// writer of the deadlines an operation that makes pairs unknown owes
+/// (invariant D). Only the applier calls this, at an apply, and the start
+/// before the applier runs; the caller wakes the housekeeper.
+pub(crate) fn store_change_deadlines(asm: &Assembly, source: &str, actors: &[IpAddr]) {
+    let deadline = SystemTime::now() + CHANGE_DEADLINE;
+    for actor in actors {
+        asm.freshness.set_deadline(*actor, source, deadline);
+        asm.refresher.nudge(*actor);
+    }
 }
 
 #[cfg(test)]

@@ -51,8 +51,9 @@ pub enum Scope {
     /// order ([crate::link_state::pair_key]): the links a link-state report
     /// takes down, or those of a node that is removed.
     Links(HashSet<(IpAddr, IpAddr)>),
-    /// Every visa: a reconciler pass, which can refresh any actor's
-    /// attributes and re-checks every visa against policy.
+    /// Every visa: a policy install, which re-checks every visa against the
+    /// new policy, and a change notice or cache flush that makes what every
+    /// actor holds from a trusted service unknown.
     All,
 }
 

@@ -45,7 +45,9 @@ use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
 };
 use crate::policy_mgr::PolicySnapshot;
-use crate::trusted_services::{TrustedServicesMgr, derive_user_authority, lookup_identities};
+use crate::trusted_services::{
+    TrustedServicesMgr, answers_valid_until, derive_user_authority, lookup_identities,
+};
 
 // TODO: move to libeval
 const CLASS_DEVICE: &str = "device";
@@ -1662,6 +1664,9 @@ impl ConnectionControl {
             crate::visareq_worker::race_gate::Point::BeforeReauthEnrichment,
         )
         .await;
+        // When the policy re-run asks the trusted services: an empty answer
+        // holds for the store's answer lifetime from then (`crate::freshness`).
+        let asked = SystemTime::now();
         let reauthorized = self
             .authorize_connection_impl(
                 asm.clone(),
@@ -1752,6 +1757,11 @@ impl ConnectionControl {
                 })
                 .map(|service| service.get_source_id().to_string())
                 .collect(),
+            valid_until: answers_valid_until(
+                psnap.trusted_services(),
+                &renewed.attrs_iter().cloned().collect::<Vec<_>>(),
+                asked,
+            ),
         });
         let request = crate::journal::Reauthorize::new(
             actor,
@@ -2052,6 +2062,9 @@ impl ConnectionControl {
         // revision the decision is evaluated under (PR #6 review). The
         // stores are shared Arcs, so an unchanged store carries the same
         // cached/admitted data either way.
+        // When the services were asked: an empty answer holds for the store's
+        // answer lifetime from then (`crate::freshness`).
+        let asked = SystemTime::now();
         for (source_id, ts_results) in
             TrustedServicesMgr::get_attributes_for_actor_from(psnap.trusted_services(), &identities)
                 .await
@@ -2218,6 +2231,7 @@ impl ConnectionControl {
                 .iter()
                 .map(|service| service.get_source_id().to_string())
                 .collect(),
+            valid_until: answers_valid_until(psnap.trusted_services(), &authd_claims, asked),
         };
         Ok(Approved {
             actor: authd_actor,
@@ -4233,7 +4247,10 @@ pub(crate) mod tests {
 
         // Both actors hold a fetch from the source.
         for addr in [node_addr, adapter_addr] {
-            assert!(asm.freshness.accept(addr, "src", 1));
+            assert!(
+                asm.freshness
+                    .accept(addr, "src", 1, crate::test_helpers::valid_hour())
+            );
         }
 
         // Node disconnect cascades to the attached adapter.
@@ -9922,13 +9939,14 @@ pub(crate) mod tests {
                     .value(v.to_string())
             })
             .collect();
-        let request = crate::journal::Refresh {
-            actor: addr,
-            source: crate::test_helpers::TS_SOURCE.to_string(),
-            session: session.map(str::to_string),
+        let request = crate::journal::refresh::refresh_for_tests(
+            asm,
+            addr,
+            crate::test_helpers::TS_SOURCE,
+            session,
             fetched_at,
             attrs,
-        };
+        );
         crate::journal::refresh(asm, request, crate::journal::Requester::Service("test"))
             .await
             .expect("the refresh is carried out")

@@ -17,7 +17,11 @@
 //!   drops the source ([Freshness::invalidate_source]).
 //!
 //! A pair (actor, source) is fresh if its fetch is at or after both
-//! ([Freshness::is_fresh]). Anything else is unknown, and unknown means no,
+//! ([Freshness::is_fresh]). For a queryable source it is also bound to the
+//! lookup identities the fetch used (checked at the refresh result's apply,
+//! [crate::journal::refresh]) and current only within its answer's validity
+//! ([crate::attr_refresh::is_current]): `docs/VS_CONTROL_JOURNAL.md`,
+//! invariant F. Anything else is unknown, and unknown means no,
 //! never absent: some policy conditions are satisfied by a missing
 //! attribute, and a deny keyed on a value the actor holds can miss the value
 //! it has now, so judging what is held could grant what policy refuses.
@@ -34,15 +38,19 @@
 //!
 //! The journal's applier is the only writer, at the apply of an operation;
 //! readers take the lock briefly. Everything here is memory only: a start
-//! trusts none of it, so every pair starts unknown, and the start stores a
-//! change deadline for the actors behind live visas (`main`).
+//! trusts none of it, so every pair starts unknown, and the start stores the
+//! change deadlines it owes as a flush would (`main`). The visa service's
+//! own actor is never looked up, so none of this applies to it
+//! ([crate::attr_refresh::never_looked_up]).
 //!
-//! The change deadlines live here too: an invalidation stores one for each
-//! pair it makes unknown, ten seconds out, and the housekeeper queues an
+//! The change deadlines live here too: an operation that makes pairs
+//! unknown stores one for each actor it owes one, ten seconds out
+//! (`docs/VS_CONTROL_JOURNAL.md`, invariant D;
+//! [crate::journal::notice::owed_deadlines]), and the housekeeper queues an
 //! `AttributesUnknown` operation for each that passes while its pair is
 //! still unknown ([crate::journal::refresh]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -61,6 +69,13 @@ pub const CHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
 struct Stamp {
     /// The position the latest accepted fetch was stamped with, if any.
     fetched_at: Option<u64>,
+    /// Until when that fetch's answer holds, for a queryable source: the
+    /// soonest expiry of what it returned or, for an empty answer, the
+    /// store's answer lifetime ([crate::trusted_services::answer_valid_until]).
+    /// `None` for a credential-borne source, whose claims carry their own
+    /// expiry, and for a queryable one whose fetch recorded none, which is
+    /// then never current ([crate::attr_refresh::is_current]).
+    valid_until: Option<SystemTime>,
     /// The position of the latest invalidation naming this actor and source.
     invalidated_at: u64,
 }
@@ -109,8 +124,9 @@ pub struct Freshness {
 }
 
 /// One fetch of an actor's attributes: the log position it began at
-/// ([crate::journal::Journal::applied]) and the trusted services it covered.
-/// Carried by the operation that writes what the fetch returned.
+/// ([crate::journal::Journal::applied]), the trusted services it covered,
+/// and how long each queryable one's answer holds. Carried by the operation
+/// that writes what the fetch returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fetched {
     /// The position the journal had applied when the fetch began.
@@ -118,6 +134,9 @@ pub struct Fetched {
     /// The trusted services (by source id) the fetch asked or that vouched
     /// for the credentials it validated.
     pub sources: Vec<String>,
+    /// Until when the answer of each queryable service it asked holds
+    /// ([crate::trusted_services::answer_valid_until]).
+    pub valid_until: BTreeMap<String, SystemTime>,
 }
 
 impl Freshness {
@@ -131,10 +150,11 @@ impl Freshness {
         self.state.write().expect("freshness lock poisoned")
     }
 
-    /// Record a fetch of `actor`'s attributes from `source` that began at
-    /// log position `at`, if it is newer than the fetch held. Returns
-    /// whether it was. Only the applier calls this, at an apply.
-    pub fn accept(&self, actor: IpAddr, source: &str, at: u64) -> bool {
+    /// Record a fetch of `actor`'s attributes from the queryable `source`
+    /// that began at log position `at` and whose answer holds until
+    /// `valid_until`, if it is newer than the fetch held. Returns whether it
+    /// was. Only the applier calls this, at an apply.
+    pub fn accept(&self, actor: IpAddr, source: &str, at: u64, valid_until: SystemTime) -> bool {
         let mut state = self.write();
         let stamp = state
             .pairs
@@ -146,6 +166,7 @@ impl Freshness {
             return false;
         }
         stamp.fetched_at = Some(at);
+        stamp.valid_until = Some(valid_until);
         true
     }
 
@@ -159,13 +180,14 @@ impl Freshness {
     pub fn restamp(&self, actor: IpAddr, fetched: &Fetched) {
         let mut state = self.write();
         for source in &fetched.sources {
-            state
+            let stamp = state
                 .pairs
                 .entry(actor)
                 .or_default()
                 .entry(source.clone())
-                .or_default()
-                .fetched_at = Some(fetched.at);
+                .or_default();
+            stamp.fetched_at = Some(fetched.at);
+            stamp.valid_until = fetched.valid_until.get(source).copied();
             if state.is_fresh(&actor, source) {
                 state.deadlines.remove(&(actor, source.clone()));
             }
@@ -185,6 +207,16 @@ impl Freshness {
     /// and at or after every invalidation of it.
     pub fn is_fresh(&self, actor: &IpAddr, source: &str) -> bool {
         self.read().is_fresh(actor, source)
+    }
+
+    /// Until when the answer of the fetch held for `actor` from `source`
+    /// holds, if one was recorded.
+    pub fn valid_until(&self, actor: &IpAddr, source: &str) -> Option<SystemTime> {
+        self.read()
+            .pairs
+            .get(actor)
+            .and_then(|sources| sources.get(source))
+            .and_then(|stamp| stamp.valid_until)
     }
 
     /// Whether what `actor` holds from `source` would be fresh if it were
@@ -356,6 +388,7 @@ mod tests {
         Fetched {
             at,
             sources: vec![source.to_string()],
+            ..Default::default()
         }
     }
 
@@ -371,33 +404,39 @@ mod tests {
         let (a, b) = (addr(1), addr(2));
         assert!(!freshness.is_fresh(&a, HR), "never fetched");
 
-        assert!(freshness.accept(a, HR, 10));
+        assert!(freshness.accept(a, HR, 10, crate::test_helpers::valid_hour()));
         assert!(freshness.is_fresh(&a, HR));
         assert!(
-            !freshness.accept(a, HR, 10),
+            !freshness.accept(a, HR, 10, crate::test_helpers::valid_hour()),
             "an equal position is not newer"
         );
-        assert!(!freshness.accept(a, HR, 9), "a lower position is ignored");
+        assert!(
+            !freshness.accept(a, HR, 9, crate::test_helpers::valid_hour()),
+            "a lower position is ignored"
+        );
         assert_eq!(freshness.fetched_at(&a, HR), Some(10));
 
         // A targeted invalidation names one actor and one source.
         freshness.invalidate(a, HR, 12);
         assert!(!freshness.is_fresh(&a, HR));
-        assert!(freshness.accept(a, HR, 11), "newer than what is held");
+        assert!(
+            freshness.accept(a, HR, 11, crate::test_helpers::valid_hour()),
+            "newer than what is held"
+        );
         assert!(
             !freshness.is_fresh(&a, HR),
             "fetched before the invalidation"
         );
-        assert!(freshness.accept(a, HR, 12));
+        assert!(freshness.accept(a, HR, 12, crate::test_helpers::valid_hour()));
         assert!(freshness.is_fresh(&a, HR), "fetched at the invalidation");
 
         // An untargeted one invalidates every actor's fetch from the source.
-        assert!(freshness.accept(b, HR, 12));
+        assert!(freshness.accept(b, HR, 12, crate::test_helpers::valid_hour()));
         freshness.invalidate_source(HR, 13);
         assert!(!freshness.is_fresh(&a, HR));
         assert!(!freshness.is_fresh(&b, HR));
         assert!(!freshness.is_fresh(&a, "other"));
-        assert!(freshness.accept(b, HR, 14));
+        assert!(freshness.accept(b, HR, 14, crate::test_helpers::valid_hour()));
         assert!(freshness.is_fresh(&b, HR));
         assert!(!freshness.is_fresh(&a, HR));
 
@@ -405,7 +444,7 @@ mod tests {
         // before it, applied after it, stays unknown.
         let c = addr(3);
         freshness.invalidate(c, HR, 20);
-        assert!(freshness.accept(c, HR, 19));
+        assert!(freshness.accept(c, HR, 19, crate::test_helpers::valid_hour()));
         assert!(!freshness.is_fresh(&c, HR));
 
         // A restamp replaces the fetch held, newer or not, and keeps the
@@ -496,7 +535,7 @@ mod tests {
                 .unwrap();
         }
         let declared = |source: &str| source != "zpr";
-        assert!(freshness.accept(a, "ops", 1));
+        assert!(freshness.accept(a, "ops", 1, crate::test_helpers::valid_hour()));
         let judged = freshness.judged(&actor, declared);
         let dept = judged.get_attribute("device.dept").expect("kept");
         assert!(dept.is_expired(), "an unknown attribute is marked expired");
@@ -523,7 +562,7 @@ mod tests {
         let freshness = Freshness::default();
         let a = addr(1);
         if fetched {
-            assert!(freshness.accept(a, HR, 1));
+            assert!(freshness.accept(a, HR, 1, crate::test_helpers::valid_hour()));
         }
         let mut user = libeval::actor::Actor::new();
         user.add_attribute(Attribute::builder(key::ZPR_ADDR).value(a.to_string()))
@@ -580,9 +619,10 @@ mod tests {
     }
 
     /// Freshness has one writer, the applier: outside the test code, only
-    /// an operation's apply under `journal/` writes it -- and the start,
-    /// which stores the change deadlines it owes before any operation runs
-    /// (`auth_sweep::start_change_deadlines`).
+    /// code under `journal/` writes it, at an operation's apply -- and the
+    /// start, which stores the change deadlines it owes before any operation
+    /// runs through the same helper the operations use
+    /// (`journal::notice::store_change_deadlines`), and writes nothing else.
     #[test]
     fn test_only_the_applier_writes_freshness() {
         let writes = [
@@ -595,27 +635,26 @@ mod tests {
             "freshness.clear_deadline(",
             "freshness.settle(",
         ];
-        let writers: Vec<String> = crate::test_helpers::production_sources()
-            .into_iter()
+        let sources = crate::test_helpers::production_sources();
+        let writers: Vec<&str> = sources
+            .iter()
             .filter(|(path, code)| {
                 !path.starts_with("journal/") && writes.iter().any(|w| code.contains(w))
             })
-            .map(|(path, _)| path)
+            .map(|(path, _)| path.as_str())
             .collect();
+        assert!(writers.is_empty(), "freshness is written in {writers:?}");
+        let calls = |helper: &str| -> Vec<&str> {
+            sources
+                .iter()
+                .filter(|(path, code)| !path.starts_with("journal/") && code.contains(helper))
+                .map(|(path, _)| path.as_str())
+                .collect()
+        };
         assert_eq!(
-            writers,
+            calls("notice::store_change_deadlines("),
             ["auth_sweep.rs"],
-            "freshness is written in {writers:?}"
-        );
-        let (_, start) = crate::test_helpers::production_sources()
-            .into_iter()
-            .find(|(path, _)| path == "auth_sweep.rs")
-            .unwrap();
-        let start_writes: Vec<&str> = writes.into_iter().filter(|w| start.contains(w)).collect();
-        assert_eq!(
-            start_writes,
-            ["freshness.set_deadline("],
-            "the start only stores deadlines"
+            "only the start stores deadlines outside an apply"
         );
     }
 }

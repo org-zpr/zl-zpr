@@ -225,6 +225,15 @@ impl AttributeLookup for FileAttributeStore {
         }
         Ok(result)
     }
+
+    /// An empty answer holds while the snapshot it came from does: once the
+    /// store reloads the file, a record added for the actor may be vended.
+    /// Read after the lookup, so it is the snapshot that lookup used, or one
+    /// a concurrent lookup loaded since, which happens only within moments of
+    /// [MIN_ATTRIBUTE_TTL] remaining.
+    fn empty_answer_lifetime(&self) -> Duration {
+        self.snapshot.load().remaining()
+    }
 }
 
 #[async_trait]

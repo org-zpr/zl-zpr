@@ -3,10 +3,14 @@
 //!
 //! The only source of attribute refreshes. An actor is due for a refresh
 //! from a queryable trusted service the policy declares when what it holds
-//! from it is not fresh ([crate::freshness]), or expires within
-//! [ATTRIBUTE_REFRESH_AHEAD] ([due_sources]). The refresher fetches from the
-//! service and queues the result as an operation ([crate::journal::refresh]);
-//! it never writes an actor. In priority order it refreshes:
+//! from it is not current: not fresh ([crate::freshness]), or the answer it
+//! came from holds for less than [ATTRIBUTE_REFRESH_AHEAD] ([due_sources],
+//! [is_current]). The refresher fetches from the service by the actor's
+//! lookup identities, never with one that is not current
+//! ([lookup_identities_for]), and queues the result as an operation
+//! ([crate::journal::refresh]); it never writes an actor. The visa service's
+//! own actor is never refreshed ([never_looked_up]). In priority order it
+//! refreshes:
 //!
 //! 1. actors the visa path nudged ([Refresher::nudge]);
 //! 2. actors with a live visa;
@@ -38,7 +42,7 @@ use crate::config::ATTRIBUTE_REFRESH_AHEAD;
 use crate::connection_control::actor_session;
 use crate::journal::{self, Outcome, Refresh, Requester};
 use crate::logging::targets::VREQ;
-use crate::trusted_services::lookup_identities;
+use crate::trusted_services::{answer_valid_until, lookup_identities};
 
 /// How often the refresher reads every actor for refreshes due ahead of
 /// expiry and for unknown attributes nobody nudged.
@@ -73,41 +77,109 @@ impl Refresher {
     }
 }
 
+/// Whether the actor at `addr` is never looked up from a trusted service, so
+/// freshness, the unknown check and change deadlines do not apply to it: the
+/// visa service's own actor, which it authenticates itself. (A fabricated
+/// AAA actor is never stored, so nothing that reads stored actors reaches it;
+/// the visa path exempts it by that.)
+pub(crate) fn never_looked_up(asm: &Assembly, addr: &IpAddr) -> bool {
+    *addr == asm.config.get_vs_addr()
+}
+
+/// Whether what the actor at `addr` holds from the trusted service `source`
+/// is current at `now`: fresh by positions ([crate::freshness]) and, for a
+/// queryable service, within the validity of the answer it came from (the
+/// soonest expiry of what it returned, or the store's answer lifetime for an
+/// empty answer, [crate::trusted_services::answer_valid_until]). A queryable
+/// pair whose fetch recorded no validity is not current.
+pub(crate) fn is_current(asm: &Assembly, addr: &IpAddr, source: &str, now: SystemTime) -> bool {
+    if !asm.freshness.is_fresh(addr, source) {
+        return false;
+    }
+    match asm.ts_mgr.source_is_queryable(source) {
+        Some(true) => asm
+            .freshness
+            .valid_until(addr, source)
+            .is_some_and(|valid_until| valid_until > now),
+        _ => true,
+    }
+}
+
+/// The lookup identities to ask the queryable trusted service `source` for
+/// `actor` by under `policy` ([lookup_identities]), sorted, or `None` if one
+/// of them comes from another trusted service the current policy declares
+/// that is not current for the actor ([is_current]): a key that service may
+/// no longer vouch for is no key to look the actor up by, and the lookup is
+/// never made with the rest instead, whose answer would be "nothing" for an
+/// actor that may have something. An identity `source` vended itself (the
+/// user authority it derived) is its own to ask by.
+pub(crate) fn lookup_identities_for(
+    asm: &Assembly,
+    policy: &libeval::policy::Policy,
+    actor: &Actor,
+    source: &str,
+    now: SystemTime,
+) -> Option<Vec<(String, String)>> {
+    let addr = actor.get_zpr_addr()?;
+    let mut identities = lookup_identities(&policy.lookup_identity_keys(), actor.attrs_iter());
+    let unknown = identities
+        .iter()
+        .filter_map(|(key, _)| actor.get_attribute(key))
+        .map(|attr| attr.get_source())
+        .filter(|vouched_by| {
+            *vouched_by != source && asm.ts_mgr.source_is_queryable(vouched_by).is_some()
+        })
+        .any(|vouched_by| !is_current(asm, addr, vouched_by, now));
+    if unknown {
+        return None;
+    }
+    identities.sort_unstable();
+    Some(identities)
+}
+
 /// The queryable trusted services the current policy declares that `actor`
 /// is due for a refresh from at `now`: what it holds from one is not fresh,
-/// or expires within [ATTRIBUTE_REFRESH_AHEAD] (zl-zipline#275), so a visa
-/// granted on it can still reach [crate::config::MIN_VISA_LIFETIME]. A
-/// service it holds nothing from that is not fresh is due too: a change
-/// notice may have given it something. An actor without an address has
-/// nothing to refresh.
+/// or the answer it came from holds no longer than [ATTRIBUTE_REFRESH_AHEAD]
+/// (zl-zipline#275), so a visa granted on it can still reach
+/// [crate::config::MIN_VISA_LIFETIME]. A service it holds nothing from is
+/// due the same way: a change notice may have given it something, and an
+/// empty answer holds only for the store's answer lifetime. A service the
+/// actor cannot be looked up in yet ([lookup_identities_for]) is not due:
+/// the refresh of the service its identity comes from is. An actor without
+/// an address, or one never looked up ([never_looked_up]), has nothing to
+/// refresh.
 pub fn due_sources(asm: &Assembly, actor: &Actor, now: SystemTime) -> Vec<String> {
     let Some(addr) = actor.get_zpr_addr() else {
         return Vec::new();
     };
+    if never_looked_up(asm, addr) {
+        return Vec::new();
+    }
+    let policy = asm.policy_mgr.get_current();
     asm.ts_mgr
         .queryable_sources()
         .into_iter()
-        .filter(|source| {
-            !asm.freshness.is_fresh(addr, source)
-                || actor.attrs_iter().any(|attr| {
-                    attr.get_source() == source
-                        && attr.get_expires() <= now + ATTRIBUTE_REFRESH_AHEAD
-                })
-        })
+        .filter(|source| !is_current(asm, addr, source, now + ATTRIBUTE_REFRESH_AHEAD))
+        .filter(|source| lookup_identities_for(asm, &policy, actor, source, now).is_some())
         .collect()
 }
 
 /// The queryable trusted services the current policy declares that what
-/// `actor` holds from is unknown: not fresh ([crate::freshness]), whatever
-/// it holds from them, nothing included. An actor without an address has
-/// nothing fresh. The visa path refuses a request while this is not empty
-/// for either actor.
+/// `actor` holds from is unknown: not current ([is_current]), whatever it
+/// holds from them, nothing included. An actor without an address has
+/// nothing current; one never looked up ([never_looked_up]) is never
+/// unknown. The visa path refuses a request while this is not empty for
+/// either actor.
 pub fn unknown_sources(asm: &Assembly, actor: &Actor) -> Vec<String> {
     let addr = actor.get_zpr_addr();
+    if addr.is_some_and(|addr| never_looked_up(asm, addr)) {
+        return Vec::new();
+    }
+    let now = SystemTime::now();
     asm.ts_mgr
         .queryable_sources()
         .into_iter()
-        .filter(|source| addr.is_none_or(|addr| !asm.freshness.is_fresh(addr, source)))
+        .filter(|source| addr.is_none_or(|addr| !is_current(asm, addr, source, now)))
         .collect()
 }
 
@@ -294,7 +366,13 @@ pub(crate) async fn refresh_one(asm: &Arc<Assembly>, addr: IpAddr, source: &str)
     let Some(lookup) = store.lookup() else {
         return true;
     };
-    let identities = lookup_identities(&psnap.policy().lookup_identity_keys(), actor.attrs_iter());
+    let asked = SystemTime::now();
+    // No lookup is made with an identity that is not current; the refresh of
+    // the service it comes from, or a login, makes it current.
+    let Some(identities) = lookup_identities_for(asm, psnap.policy(), &actor, source, asked) else {
+        debug!(target: VREQ, "attribute refresh of {addr} from {source}: an identity is unknown, no lookup");
+        return true;
+    };
     let attrs = match lookup.get_attributes_for_actor(&identities).await {
         Ok(attrs) => attrs,
         Err(e) => {
@@ -307,6 +385,8 @@ pub(crate) async fn refresh_one(asm: &Arc<Assembly>, addr: IpAddr, source: &str)
         source: source.to_string(),
         session: actor_session(&actor).map(str::to_string),
         fetched_at,
+        identities,
+        valid_until: answer_valid_until(lookup, &attrs, asked),
         attrs,
     };
     match journal::refresh(asm, request, Requester::Service("housekeeper")).await {
@@ -353,7 +433,8 @@ mod tests {
     fn fetched_but(asm: &Assembly, except: Option<IpAddr>) {
         for addr in SWEEP_ACTORS.map(|a| a.parse::<IpAddr>().unwrap()) {
             if Some(addr) != except {
-                asm.freshness.accept(addr, TS_SOURCE, 0);
+                asm.freshness
+                    .accept(addr, TS_SOURCE, 0, crate::test_helpers::valid_hour());
             }
         }
     }

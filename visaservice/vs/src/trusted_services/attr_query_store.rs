@@ -444,6 +444,12 @@ impl AttributeLookup for AttrQueryStore {
         }
         Ok(mapped.into_values().collect())
     }
+
+    /// An empty answer holds as long as an attribute without its own expiry
+    /// would: the declaration's `expiration_seconds` (rule 5).
+    fn empty_answer_lifetime(&self) -> Duration {
+        self.expiration
+    }
 }
 
 #[async_trait]

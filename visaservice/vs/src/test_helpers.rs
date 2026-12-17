@@ -1426,3 +1426,9 @@ fn without_test_code(code: &str) -> String {
     kept.push_str(rest);
     kept
 }
+
+/// An hour from now: the validity of a test's fetch that is to stay current
+/// for the test's whole run (`Freshness::accept`).
+pub fn valid_hour() -> SystemTime {
+    SystemTime::now() + DEFAULT_EXPIRES
+}

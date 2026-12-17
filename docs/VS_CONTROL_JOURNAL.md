@@ -1504,6 +1504,62 @@ to the control path keeps them passing:
   invalidation generations, the store revisions and the claims stamp are
   gone. Rejected: keeping revisions beside positions; two clocks for one
   question is what the earlier checks failed on.
+
+  Two invariants make "unknown means no" hold; each check is written
+  against one of them, not against a finding.
+
+  **F, the read side: when a queryable pair is fresh.** A pair (actor,
+  queryable service S) is fresh only if an applied fetch for it:
+  1. began at or after every invalidation of the pair and of S;
+  2. used the actor's current lookup identities, every one of them from a
+     service whose pair is fresh. A `Refresh` carries the identities it
+     looked up by; its plan recomputes them from the stored actor and the
+     current policy, and the result is superseded if they differ or if one
+     is not fresh. The answer is keyed by the identities, and an in-place
+     login or logout changes them without a new session; comparing at the
+     one serial point every result passes through needs no inventory of the
+     identity writers, and an A-B-A change is harmless. The refresher makes
+     no lookup with an identity that is not fresh, and never looks up with
+     the rest instead: a reduced lookup answers "nothing", which would make
+     the pair fresh-with-nothing. An identity S itself vended (the user
+     authority it derived) is S's own to ask by;
+  3. is within its validity: the soonest expiry of what it returned or, for
+     an empty answer, the store's answer lifetime (a file store's snapshot,
+     a `zpr-attr/1` store's `expiration_seconds`). Past it the pair is
+     unknown, and it is due for a refresh `ATTRIBUTE_REFRESH_AHEAD` before.
+     So a held value past its expiry is unknown, not judged, and a record
+     added for an actor that got an empty answer is learned once the
+     snapshot is over.
+
+  **D, the write side: who gets a change deadline.** An operation that
+  makes pairs unknown -- a notice, a flush, an install that rebuilds a
+  service, the start -- raises the mark over the visas it can invalidate
+  before it reads anything (every visa for a whole service, the named
+  actors for a targeted notice), holds the visa writes, reads the actors
+  behind live visas, commits, and at its apply invalidates and stores a
+  deadline for every actor owed one, holder or not, through one helper
+  (`journal::notice::owed_deadlines`, `store_change_deadlines`). A visa
+  planned before the invalidation and stored after it is refused by the
+  mark check; one stored before the hold is in the read. A service an
+  install drops is owed none: the new policy cannot name its keys, and the
+  install judges every visa under it. A logout written without
+  re-enrichment makes its actor's pairs unknown too, but owes no deadline:
+  under the mark over the actor, it revokes in its own commit every visa
+  of the actor but its core visas and the bootstrap visas its peering
+  keeps.
+
+  **Exempt: actors that are never looked up.** The visa service's own
+  actor, which it authenticates itself, and a fabricated AAA actor, which
+  is never stored, are not fetched from a trusted service: freshness, the
+  unknown check and deadlines do not apply to them. A deadline that does
+  fire classifies a core visa by its node end, the end that is not the
+  visa service, and judges a bootstrap visa by its peering, never revoking
+  it unjudged.
+
+  Accepted cost of F2: after a start or a provider flush, a queryable
+  service keyed on OIDC claims stays unknown for the actor until its next
+  login, as the node's own renewal already does ("A login over unknown
+  credential claims is a gain").
 - **Refresh results and deadlines are operations (J5b).** The refresher
   fetches outside the applier and queues the result as a `Refresh`
   operation. Its plan judges the result against held freshness; if the
@@ -1511,16 +1567,15 @@ to the control path keeps them passing:
   values no longer allow, in its commit; if they did not, it raises nothing
   and commits only the new fetch. A node's refresh re-runs its approval, and
   a node the policy no longer approves is disconnected with what it docks.
-  A notice, a flush and a start make attributes unknown and store a change
-  deadline (`freshness::CHANGE_DEADLINE`, 10 seconds): a targeted notice
-  for every actor it names; a flush, or a notice naming no one, for every
-  actor holding something from the service and, for a queryable service,
-  every actor behind a live visa, holder or not; a start for every actor
-  behind a live visa, for each queryable service, and for each
-  credential-borne one it holds something from. An install that rebuilds
-  or drops a service makes it unknown for every actor too, but stores no
-  deadline: it revokes, unjudged in its own commit, the visas of the actors
-  holding something from it. A join, a connect or a
+  A notice, a flush, an install that rebuilds a service and a start make
+  attributes unknown and store a change deadline
+  (`freshness::CHANGE_DEADLINE`, 10 seconds), in the order of invariant D
+  ("Freshness is log positions"): a targeted notice for every actor it
+  names; the others for every actor holding something from the service
+  and, for a queryable service, every actor behind a live visa, holder or
+  not. An install also revokes, unjudged in its own commit, the visas of
+  the actors holding something from a service it rebuilds or drops, and a
+  service it drops is owed no deadline. A join, a connect or a
   reauthorize that writes the actor from a fetch at or after the
   invalidation meets the deadline, as a refresh result does. The
   housekeeper queues `AttributesUnknown` for each deadline that passes
@@ -1538,7 +1593,8 @@ to the control path keeps them passing:
   the cap is 8).** Every 5 seconds, and when the visa path nudges it, the
   housekeeper starts refreshes in the order of "Attribute refresh": nudged
   actors, then actors behind live visas whose attributes are unknown or
-  within `ATTRIBUTE_REFRESH_AHEAD` (45 s) of expiry, then idle ones. At most
+  whose answer is within `ATTRIBUTE_REFRESH_AHEAD` (45 s) of the end of its
+  validity (invariant F3), then idle ones. At most
   `refresh_cap` (default 8) per trusted service are in flight, and one per
   actor; a burst of nudges for one actor gives one refresh. A failed fetch
   is retried with backoff from 1 to 30 seconds. The visa path no longer
@@ -1643,6 +1699,12 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   operations"). The visa path no longer refreshes, the reconcile pass and
   its visa sweep are gone, and so is the revocation ledger. Unknown
   attributes from a queryable service refuse a visa request and revoke
-  unjudged at their deadline, whatever the actor holds from the service
-  (Design decisions, "Freshness is log positions").
+  unjudged at their deadline, whatever the actor holds from the service;
+  a fetch is fresh only for the identities it used and within its answer's
+  validity, and every operation that makes pairs unknown stores the
+  deadlines it owes through one helper (Design decisions, "Freshness is log
+  positions", invariants F and D). Open, owner J6: a visa's expiry is
+  capped only by its allow keys, so an attribute a deny alone keys on can
+  expire under a live visa; and a pair whose answer is shorter-lived than
+  `ATTRIBUTE_REFRESH_AHEAD` is refreshed again at once (liveness only).
 - Everything else in this document is still to come.

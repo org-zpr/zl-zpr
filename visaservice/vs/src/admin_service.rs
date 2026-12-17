@@ -3712,8 +3712,16 @@ pub(crate) mod tests {
             .unwrap();
         let alice_addr: IpAddr = "fd5a:5052::61".parse().unwrap();
         let bob_addr: IpAddr = "fd5a:5052::62".parse().unwrap();
-        assert!(asm.freshness.accept(alice_addr, FLUSH_TS_ID, 0));
-        assert!(asm.freshness.accept(bob_addr, FLUSH_TS_ID, 0));
+        assert!(asm.freshness.accept(
+            alice_addr,
+            FLUSH_TS_ID,
+            0,
+            crate::test_helpers::valid_hour()
+        ));
+        assert!(
+            asm.freshness
+                .accept(bob_addr, FLUSH_TS_ID, 0, crate::test_helpers::valid_hour())
+        );
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);

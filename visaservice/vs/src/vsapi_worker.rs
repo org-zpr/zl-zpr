@@ -7428,6 +7428,52 @@ mod tests {
                 .await;
         }
 
+        /// A change deadline that passes with the joiner's attributes from a queryable
+        /// trusted service unknown revokes its visas unjudged, but a bootstrap pair is
+        /// judged by its peering, never revoked unjudged: the peering holds, so the pair
+        /// is kept.
+        #[tokio::test]
+        async fn a_deadline_keeps_a_bootstrap_pair_its_peering_holds() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, relay, zode) = join_net().await;
+                    let bv = request(&handle_for(&asm, &relay).await, "zode.zpr")
+                        .await
+                        .expect("the bootstrap visas are granted");
+                    crate::test_helpers::register_ts(&asm, &[]);
+                    let source = crate::test_helpers::TS_SOURCE;
+                    let deadline = std::time::SystemTime::now();
+                    asm.freshness.set_deadline(zode, source, deadline);
+                    let stored = asm.actor_mgr.get_actor_by_zpr_addr(&zode).await.unwrap();
+                    let session = stored
+                        .as_ref()
+                        .and_then(|actor| crate::connection_control::actor_session(actor))
+                        .map(str::to_string);
+                    let outcome = crate::journal::attributes_unknown(
+                        &asm,
+                        crate::journal::AttributesUnknown {
+                            actor: zode,
+                            source: source.to_string(),
+                            session,
+                            deadline,
+                        },
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(outcome, crate::journal::Outcome::Applied);
+                    for id in ids(&bv.peer).into_iter().chain(ids(&bv.relay)) {
+                        for node in [&relay, &zode] {
+                            assert!(
+                                !revoked_on(&asm, id, node).await,
+                                "bootstrap visa {id} is kept on {node}: its peering holds"
+                            );
+                        }
+                    }
+                })
+                .await;
+        }
+
         /// An operation that judges live visas rechecks a bootstrap visa against what
         /// authorised it -- the relay's policy peering with the joiner, and the joiner's
         /// CN -- never against the route (g94 q1). A live peer's rejoin forgets its link
