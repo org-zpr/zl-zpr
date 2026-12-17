@@ -97,6 +97,20 @@ pub fn due_sources(asm: &Assembly, actor: &Actor, now: SystemTime) -> Vec<String
         .collect()
 }
 
+/// The queryable trusted services the current policy declares that what
+/// `actor` holds from is unknown: not fresh ([crate::freshness]), whatever
+/// it holds from them, nothing included. An actor without an address has
+/// nothing fresh. The visa path refuses a request while this is not empty
+/// for either actor.
+pub fn unknown_sources(asm: &Assembly, actor: &Actor) -> Vec<String> {
+    let addr = actor.get_zpr_addr();
+    asm.ts_mgr
+        .queryable_sources()
+        .into_iter()
+        .filter(|source| addr.is_none_or(|addr| !asm.freshness.is_fresh(addr, source)))
+        .collect()
+}
+
 /// A failed fetch's retry: not before `until`, and the delay after it.
 struct Backoff {
     until: Instant,
@@ -153,13 +167,7 @@ pub(crate) async fn run(asm: Arc<Assembly>) {
 /// The actors with a refresh due, those with a live visa first, each in
 /// address order.
 async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
-    let live: HashSet<IpAddr> = asm
-        .visa_mgr
-        .list_visa_metadata()
-        .await
-        .into_iter()
-        .flat_map(|(_, md)| [md.five_tuple.source_addr, md.five_tuple.dest_addr])
-        .collect();
+    let live = asm.visa_mgr.actors_behind_live_visas().await;
     let reader = asm.actor_mgr.actor_reader();
     let now = SystemTime::now();
     let mut due: Vec<(bool, IpAddr)> = reader

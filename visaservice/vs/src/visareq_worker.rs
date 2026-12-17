@@ -34,7 +34,7 @@ use libeval::route::Route;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use zpr::vsapi_types::{DenyCode, PacketDesc, Visa};
 
 use crate::assembly::Assembly;
@@ -215,20 +215,44 @@ async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
     job.complete(vrr);
 }
 
-/// `actor` as a visa request judges it ([crate::freshness::Freshness::judged]):
-/// what it holds from a trusted service the current policy declares that is
-/// not fresh is marked expired. The refresher is nudged for it if a refresh
-/// is due ([crate::attr_refresh::due_sources]). Reads memory only and never
-/// waits: the visa path does not refresh.
-fn judged_for_visa(asm: &Assembly, actor: &Actor) -> Actor {
+/// `actor` as a visa request judges it. Unknown means no
+/// ([crate::freshness]): if what it holds from a queryable trusted service
+/// the current policy declares is not fresh, whatever it holds from it,
+/// nothing included, the request is refused
+/// ([ServiceError::AttributesIndeterminate]) and not evaluated. What it holds
+/// from a credential-borne service (OIDC) that is not fresh is marked
+/// expired ([crate::freshness::Freshness::judged]). The refresher is nudged
+/// first if a refresh is due ([crate::attr_refresh::due_sources]). Reads
+/// memory only and never waits: the visa path does not refresh.
+///
+/// An actor that is not `stored` (a fabricated AAA actor, reaching an
+/// authentication service before it has authenticated) holds nothing from
+/// any trusted service and no fetch can reach it, so it is never unknown.
+///
+/// ## Errors
+/// [ServiceError::AttributesIndeterminate], naming the services unknown.
+fn judged_for_visa(asm: &Assembly, actor: &Actor, stored: bool) -> Result<Actor, ServiceError> {
+    let now = std::time::SystemTime::now();
     if let Some(addr) = actor.get_zpr_addr()
-        && !crate::attr_refresh::due_sources(asm, actor, std::time::SystemTime::now()).is_empty()
+        && !crate::attr_refresh::due_sources(asm, actor, now).is_empty()
     {
         asm.refresher.nudge(*addr);
     }
-    asm.freshness.judged(actor, |source| {
+    let unknown = if stored {
+        crate::attr_refresh::unknown_sources(asm, actor)
+    } else {
+        Vec::new()
+    };
+    if !unknown.is_empty() {
+        return Err(ServiceError::AttributesIndeterminate(format!(
+            "actor {:?}: attributes from {} unknown",
+            actor.get_zpr_addr(),
+            unknown.join(", ")
+        )));
+    }
+    Ok(asm.freshness.judged(actor, |source| {
         asm.ts_mgr.source_is_queryable(source).is_some()
-    })
+    }))
 }
 
 /// Run visa request.
@@ -239,6 +263,8 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     let reading = asm.journal.mark.read();
     let commit_generation = reading.start();
     let (source_actor, dest_actor) = get_actors(&asm, job).await?;
+    // Which ends are stored actors: the other is a fabricated AAA actor.
+    let stored = (source_actor.is_some(), dest_actor.is_some());
 
     let (source_actor, dest_actor) =
         match resolve_actors_or_deny(&asm, job, source_actor, dest_actor).await {
@@ -301,11 +327,26 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
         return Ok(VisaDecision::Deny(DenyCode::NoMatch));
     }
 
-    // Decide on what is held: the actors with what they hold from a trusted
-    // service that is not fresh marked expired (unknown, never absent), and
-    // the refresher nudged for any actor with attributes unknown or due.
-    let source_actor = judged_for_visa(&asm, &source_actor);
-    let dest_actor = judged_for_visa(&asm, &dest_actor);
+    // Decide on what is known: an actor whose attributes from a queryable
+    // trusted service are unknown is refused (unknown means no, never
+    // absent), and what it holds from a credential-borne one that is not
+    // fresh is marked expired. The refresher is nudged for any actor with
+    // attributes unknown or due, both actors judged before either refuses.
+    let judged = (
+        judged_for_visa(&asm, &source_actor, stored.0),
+        judged_for_visa(&asm, &dest_actor, stored.1),
+    );
+    let (source_actor, dest_actor) = match judged {
+        (Ok(source), Ok(dest)) => (source, dest),
+        (Err(e), _) | (_, Err(e)) => {
+            info!(target: VREQ,
+                "visa request from node {} denied: flow {}: {e}",
+                job.requesting_node,
+                describe_five_tuple(&job.packet_desc.five_tuple)
+            );
+            return Ok(VisaDecision::Deny(DenyCode::NoReason));
+        }
+    };
 
     // Test seam (zipline#183 review): docking state can move between the early
     // binding check and the evaluation. A gated test parks the request here and
@@ -1540,6 +1581,29 @@ mod tests {
         Arc::new(asm)
     }
 
+    // A fabricated AAA actor holds nothing from any trusted service and no
+    // fetch can reach it: a queryable service the policy declares does not
+    // make it unknown, so its request still reaches policy evaluation once
+    // the stored end is fresh. Deny(NoMatch), not the refusal's NoReason.
+    #[tokio::test]
+    async fn process_visa_request_aaa_source_is_not_unknown_to_a_queryable_service() {
+        let asm = build_aaa_test_asm(true).await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        let auth: IpAddr = "fd5a:5052:3000::30".parse().unwrap();
+        assert!(crate::attr_refresh::refresh_one(&asm, auth, crate::test_helpers::TS_SOURCE).await);
+        let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
+        let pkt = PacketDesc::new_tcp(
+            "fd5a:5052:0:aaa:0:100::1",
+            "fd5a:5052:3000::30",
+            12345,
+            4000,
+        )
+        .unwrap();
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let result = process_visa_request(asm, &job).await.unwrap();
+        assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
+    }
+
     // An AAA source actor passes the docking-node check and reaches policy evaluation.
     // Deny(NoMatch) confirms the actor was resolved and routing succeeded.
     #[tokio::test]
@@ -2030,6 +2094,10 @@ mod tests {
             "the attribute is due ahead of its expiry"
         );
         assert!(crate::attr_refresh::refresh_one(&asm, client, TS_SOURCE).await);
+        // The provider's attributes from the service are known too: unknown
+        // means no, whatever it holds.
+        let provider: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
+        assert!(crate::attr_refresh::refresh_one(&asm, provider, TS_SOURCE).await);
 
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, binding_allowed_pkt());

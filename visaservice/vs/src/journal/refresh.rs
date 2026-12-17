@@ -11,9 +11,10 @@
 //! the fetch ([crate::freshness::Freshness::accept]).
 //!
 //! A change deadline that passes while the attributes are still unknown is
-//! queued as [AttributesUnknown]: it judges the actor's visas with what it
-//! holds from that service marked expired, and revokes those that relied on
-//! it. Neither operation fetches anything.
+//! queued as [AttributesUnknown]: unknown means no, so it revokes the
+//! actor's visas unjudged, but for its core visas (for a credential-borne
+//! service, it judges them with what the actor holds from it marked
+//! expired). Neither operation fetches anything.
 //!
 //! Either one raises the in-progress mark over the actor only when it can
 //! revoke a visa, decided before the mark goes up: a refresh whose values
@@ -446,13 +447,15 @@ fn plan_refresh(
 /// It is superseded, with no mark, if the actor left or moved to another
 /// session, if another deadline is stored for the pair, or if the attributes
 /// are fresh by now (a refresh landed in time). Otherwise the mark goes up
-/// over the actor, and the plan revokes its live visas the policy no longer
-/// allows with what it holds from a service that is not fresh marked
-/// expired: unknown is expired, never absent. Its core visas are kept and
-/// its bootstrap visas are judged by their peering ([revokes]); a node
-/// keeps its join (its membership is decided only by a refresh result). An
-/// actor whose record does not decode has its visas revoked unjudged. The
-/// apply clears the deadline.
+/// over the actor, and unknown means no: for a queryable service the plan
+/// revokes the actor's live visas unjudged, whatever it holds from the
+/// service, nothing included ([revoked_unjudged]), as it does for an actor
+/// whose record does not decode. For a credential-borne one (OIDC) it
+/// revokes those the policy no longer allows with what the actor holds
+/// from a service that is not fresh marked expired. Either way its core
+/// visas are kept and its bootstrap visas are judged by their peering
+/// ([revokes]); a node keeps its join (its membership is decided only by a
+/// refresh result). The apply clears the deadline.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -477,14 +480,15 @@ pub(super) async fn run_attributes_unknown(
     let (outcome, visas) = match decided {
         Err(outcome) => (outcome, None),
         Ok(stored) => {
+            let queryable = asm.ts_mgr.source_is_queryable(&request.source) == Some(true);
             let revoked = match &stored {
-                Some(actor) => {
+                Some(actor) if !queryable => {
                     let judged = asm.freshness.judged(actor, |source| {
                         asm.ts_mgr.source_is_queryable(source).is_some()
                     });
                     no_longer_allowed(asm, &visa_writes, &judged, vss_port, true)
                 }
-                None => revoked_unjudged(asm, &visa_writes, addr, vss_port),
+                _ => revoked_unjudged(asm, &visa_writes, addr, vss_port),
             };
             match visa_writes.plan_revocation_of(&revoked) {
                 Ok(visas) => (Outcome::Applied, Some(visas)),
@@ -573,9 +577,10 @@ fn decide_unknown(asm: &Assembly, request: &AttributesUnknown) -> Result<Option<
     }
 }
 
-/// The live visas of the actor at `addr`, whose record does not decode,
-/// that are revoked unjudged: all but its core visas, and its bootstrap
-/// visas, which their peering decides ([revokes]). Unknown means no.
+/// The live visas of the actor at `addr` that are revoked unjudged, its
+/// attributes from a queryable service unknown past their deadline or its
+/// record not decoding: all but its core visas, and its bootstrap visas,
+/// which their peering decides ([revokes]). Unknown means no.
 fn revoked_unjudged(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
@@ -1033,8 +1038,8 @@ mod tests {
     }
 
     /// A deadline the attributes were refreshed before is superseded and
-    /// revokes nothing; one met by nothing revokes, judged with the unknown
-    /// attributes marked expired, the visa they allowed (rows 1 and 11).
+    /// revokes nothing; one met by nothing revokes the visa they allowed
+    /// (rows 1 and 11).
     #[tokio::test]
     async fn test_a_deadline_revokes_only_what_no_refresh_met() {
         let dir = tempfile::tempdir().unwrap();
@@ -1078,6 +1083,220 @@ mod tests {
             stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
             Some("red".to_string()),
             "the attribute is kept, unknown"
+        );
+    }
+
+    // ---- Unknown means no, per (actor, queryable source). ----
+
+    /// The provider of [attr_visa_fixture]'s visa, which holds nothing from
+    /// [SOURCE].
+    fn fixture_provider() -> IpAddr {
+        "fd5a:5052:4000::b".parse().unwrap()
+    }
+
+    /// [attr_visa_fixture] under a policy whose allow keys on nothing and
+    /// whose never refuses `svc:web` to a client holding blue from
+    /// [SOURCE], standing in for `user.suspended`: a deny the client's red
+    /// does not fire. The client's user authority is another service's, as
+    /// for a user who logged in and whom [SOURCE] decorates, so what it
+    /// holds from [SOURCE] does not bound its authentication. If `holds` is
+    /// false, a refresh first leaves the client holding nothing from
+    /// [SOURCE]. Both ends of the visa are fresh, and it is live. Returns
+    /// the assembly, the node and the visa.
+    async fn never_fixture(dir: &std::path::Path, holds: bool) -> (Arc<Assembly>, IpAddr, u64) {
+        let (asm, _attrs, node, visa) = attr_visa_fixture(Arc::new(FakeDb::new()), dir).await;
+        asm.policy_mgr
+            .update_policy_from_container_bytes(
+                crate::test_helpers::make_trusted_services_policy_never(
+                    &[attrfile_spec(3600)],
+                    &[("svc:web", 80)],
+                    ("user.color", "blue"),
+                ),
+            )
+            .await
+            .unwrap();
+        let client = fixture_client();
+        let mut decorated = stored(&asm, &client);
+        decorated
+            .add_attribute(
+                AttributeSource::new("idp")
+                    .builder(key::USER_AUTHORITY)
+                    .expires_in(Duration::from_secs(3600))
+                    .value("idp"),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&decorated, &Default::default())
+            .await
+            .unwrap();
+        if !holds {
+            let request = Refresh {
+                attrs: Vec::new(),
+                ..refresh_to(&asm, client, "red")
+            };
+            assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+            assert_eq!(
+                stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+                None
+            );
+        }
+        assert!(crate::attr_refresh::refresh_one(&asm, fixture_provider(), SOURCE).await);
+        for end in [client, fixture_provider()] {
+            assert!(asm.freshness.is_fresh(&end, SOURCE), "{end} is fresh");
+        }
+        assert!(!revoked(&asm, node, visa).await, "the visa is live");
+        (asm, node, visa)
+    }
+
+    /// Queue a change notice from [SOURCE] naming the actor at `addr`, and
+    /// return the change deadline it stored for it.
+    async fn notice_naming(asm: &Arc<Assembly>, addr: IpAddr) -> SystemTime {
+        let request = crate::journal::ServiceChanged {
+            source: SOURCE.to_string(),
+            identities: Some(vec![std::collections::HashMap::from([(
+                key::ZPR_ADDR.to_string(),
+                addr.to_string(),
+            )])]),
+            flushed: None,
+        };
+        let outcome =
+            crate::journal::service_changed(asm, OpId::mint(), request, Requester::Service("test"))
+                .await
+                .unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert!(!asm.freshness.is_fresh(&addr, SOURCE), "the notice applied");
+        asm.freshness.deadline(&addr, SOURCE).expect("a deadline")
+    }
+
+    /// The fixture's visa request, client to provider on `svc:web`, as
+    /// `node` asks for it: whether it is granted.
+    async fn granted(asm: &Arc<Assembly>, node: IpAddr) -> bool {
+        use crate::visareq_worker::{VisaDecision, process_visa_request_for_test};
+        let pkt = zpr::vsapi_types::PacketDesc::new_tcp(
+            "fd5a:5052:4000::a",
+            "fd5a:5052:4000::b",
+            1234,
+            80,
+        )
+        .unwrap();
+        matches!(
+            process_visa_request_for_test(asm.clone(), node, pkt).await,
+            Ok(VisaDecision::Allow(..))
+        )
+    }
+
+    /// Queue the deadline `deadline` of the actor at `addr` for [SOURCE], as
+    /// the housekeeper does once it passed, and return its outcome.
+    async fn deadline_passes(asm: &Arc<Assembly>, addr: IpAddr, deadline: SystemTime) -> Outcome {
+        let request = AttributesUnknown {
+            actor: addr,
+            source: SOURCE.to_string(),
+            session: actor_session(&stored(asm, &addr)).map(str::to_string),
+            deadline,
+        };
+        attributes_unknown(asm, request, Requester::Service("test"))
+            .await
+            .unwrap()
+    }
+
+    /// Unknown means no, for a holder: once a notice names the client, what
+    /// it holds from a queryable service is unknown, and its visa request
+    /// is refused, though the red it holds fires no never: the change may
+    /// have made it blue.
+    #[tokio::test]
+    async fn test_a_visa_request_of_a_holder_a_notice_names_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, _visa) = never_fixture(dir.path(), true).await;
+        assert!(granted(&asm, node).await, "granted while fresh");
+        notice_naming(&asm, fixture_client()).await;
+        assert!(!granted(&asm, node).await, "refused while unknown");
+    }
+
+    /// Unknown means no, for a non-holder: a client holding nothing from a
+    /// queryable service is refused once a notice names it, though nothing
+    /// it holds fires the never: the change may have given it blue.
+    #[tokio::test]
+    async fn test_a_visa_request_of_a_non_holder_a_notice_names_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, _visa) = never_fixture(dir.path(), false).await;
+        assert!(granted(&asm, node).await, "granted while fresh");
+        notice_naming(&asm, fixture_client()).await;
+        assert!(!granted(&asm, node).await, "refused while unknown");
+    }
+
+    /// A deadline that passes with what a client holds from a queryable
+    /// service unknown revokes its live visa unjudged, whether it holds
+    /// something from the service or nothing: the red it holds, or its
+    /// holding nothing, would fire no never.
+    #[tokio::test]
+    async fn test_a_deadline_revokes_unjudged_for_a_holder_and_a_non_holder() {
+        for holds in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (asm, node, visa) = never_fixture(dir.path(), holds).await;
+            let deadline = notice_naming(&asm, fixture_client()).await;
+            let outcome = deadline_passes(&asm, fixture_client(), deadline).await;
+            assert_eq!(outcome, Outcome::Applied);
+            assert!(revoked(&asm, node, visa).await, "holds {holds}: revoked");
+        }
+    }
+
+    /// A node whose attributes from a queryable service are unknown at their
+    /// deadline, holding nothing from it, has its visas revoked unjudged --
+    /// here one to the visa service's address, whose other end is not
+    /// stored, so judged it would be kept -- but keeps its join, its core
+    /// visas, and its bootstrap visa as its peering decides (none authorizes
+    /// it here).
+    #[tokio::test]
+    async fn test_a_deadline_keeps_a_nodes_join_and_core_visas_and_revokes_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, _visa) = never_fixture(dir.path(), true).await;
+        let [vsapi, vss, bootstrap, other] = node_visas(&asm, node).await;
+        let deadline = notice_naming(&asm, node).await;
+        assert_eq!(
+            deadline_passes(&asm, node, deadline).await,
+            Outcome::Applied
+        );
+        assert!(asm.topo_mgr.has_node(&node), "the node keeps its join");
+        let revoked = revoked_on(&asm, &node).await;
+        assert!(revoked.contains(&other), "the other visa is revoked");
+        assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
+        assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(
+            revoked.contains(&bootstrap),
+            "no peering keeps the bootstrap visa"
+        );
+    }
+
+    /// A start and a flush each make every actor's attributes from a
+    /// queryable service unknown, and store a change deadline for every
+    /// actor behind a live visa, whether it holds something from the
+    /// service or nothing: the provider of the fixture's visa holds nothing
+    /// from it.
+    #[tokio::test]
+    async fn test_a_start_and_a_flush_give_a_non_holder_behind_a_visa_a_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let provider = fixture_provider();
+        assert!(!crate::actor_attributes::holds_attributes_from(
+            &stored(&asm, &provider),
+            SOURCE
+        ));
+        crate::auth_sweep::start_change_deadlines(&asm).await;
+        assert!(
+            asm.freshness.deadline(&provider, SOURCE).is_some(),
+            "the start gives the provider a deadline"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(
+            asm.freshness.deadline(&provider, SOURCE).is_some(),
+            "the flush gives the provider a deadline"
         );
     }
 

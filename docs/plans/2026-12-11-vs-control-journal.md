@@ -319,11 +319,17 @@ For the J4 and J5 plans to take in before they start:
   that carries an OIDC login over claims the service no longer knows (a
   provider flush, a start) is classified as a login, so it is checked like
   one, with its nonce. A plain renewal of unknown claims is still refused.
-- **Open, for the planner.** A queryable source an actor holds nothing
-  from is evaluated as absent even when it is unknown (for example after a
-  logout written without re-enrichment): only what is held is marked
-  expired. The start's deadlines cover credential sources too, which only a
+- **Unknown means no, per actor and queryable source.** Whatever the
+  actor holds from a queryable service, nothing included: the visa path
+  refuses while it is unknown, and its deadline revokes unjudged. A
+  credential-borne service keeps the marking of held claims as expired.
+  The start and a flush store deadlines for non-holders behind a live
+  visa. The start's deadlines cover credential sources too, which only a
   renewal or a login makes known again.
+- **Open, for the planner.** A policy install that rebuilds or drops a
+  queryable service revokes only its holders' visas, unjudged, and stores
+  no deadline, so a non-holder behind a live visa keeps it while the
+  service is unknown for it, until a refresh brings a changed value.
 
 ### Interim rule while paths move
 

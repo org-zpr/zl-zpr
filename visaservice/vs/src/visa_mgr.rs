@@ -1144,6 +1144,16 @@ impl VisaMgr {
         self.repo.list_visa_metadata().await
     }
 
+    /// The actors at either end of a live visa: those a change to what they
+    /// hold can revoke a visa of.
+    pub async fn actors_behind_live_visas(&self) -> HashSet<IpAddr> {
+        self.list_visa_metadata()
+            .await
+            .into_iter()
+            .flat_map(|(_, md)| [md.five_tuple.source_addr, md.five_tuple.dest_addr])
+            .collect()
+    }
+
     /// Mark every node of a visa `PendingRevoke`. Used by the visa sweep. See
     /// [db::VisaRepo::mark_visa_revoked].
     pub async fn mark_visa_revoked(&self, visa_id: u64) -> Result<bool, ServiceError> {

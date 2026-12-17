@@ -423,6 +423,31 @@ pub fn make_trusted_services_policy_joining(
     client_cond: Option<(&str, &str)>,
     node_cond: Option<(&str, &str)>,
 ) -> Vec<u8> {
+    trusted_services_policy(specs, services, client_cond, node_cond, None)
+}
+
+/// As [make_trusted_services_policy_allowing] with no client condition, plus
+/// one NEVER (deny) communication policy per service, refusing it to a client
+/// whose `(key, value)` is `never`: a policy whose deny keys on an attribute
+/// a trusted service vends while its allow keys on nothing.
+pub fn make_trusted_services_policy_never(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    never: (&str, &str),
+) -> Vec<u8> {
+    trusted_services_policy(specs, services, None, None, Some(never))
+}
+
+/// The builder behind [make_trusted_services_policy_joining] and
+/// [make_trusted_services_policy_never]: `client_cond` conditions every
+/// allow, and `never`, if given, adds a deny per service on that condition.
+fn trusted_services_policy(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    node_cond: Option<(&str, &str)>,
+    never: Option<(&str, &str)>,
+) -> Vec<u8> {
     let trusted = specs.iter().map(|spec| Service {
         id: spec.id.to_string(),
         endpoints: Vec::new(),
@@ -472,7 +497,7 @@ pub fn make_trusted_services_policy_joining(
         if let Some(node_jp) = &node_jp {
             node_jp.write_to(&mut jps.reborrow().get(1));
         }
-        init_allow_tcp_com_policies(&mut policy_bldr, services);
+        init_tcp_com_policies(&mut policy_bldr, services, never);
         set_client_cond(&mut policy_bldr, client_cond);
 
         let records: Vec<TrustedService> = specs
@@ -591,7 +616,7 @@ pub fn make_allow_policy_for_tcp_services(services: &[(&str, u16)]) -> Vec<u8> {
         policy_bldr.set_created("2024-01-01T00:00:00Z");
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
-        init_allow_tcp_com_policies(&mut policy_bldr, services);
+        init_tcp_com_policies(&mut policy_bldr, services, None);
     }
     let mut bytes = Vec::new();
     capnp::serialize::write_message(&mut bytes, &msg).unwrap();
@@ -603,8 +628,9 @@ pub fn make_allow_policy_for_tcp_services(services: &[(&str, u16)]) -> Vec<u8> {
     )
 }
 
-/// Condition the client of every communication policy in `policy_bldr` on its
-/// `(key, value)` attribute from `client_cond`. Does nothing for `None`.
+/// Condition the client of every ALLOW communication policy in `policy_bldr`
+/// on its `(key, value)` attribute from `client_cond`. Does nothing for
+/// `None`.
 fn set_client_cond(
     policy_bldr: &mut capnp_policy::policy::Builder<'_>,
     client_cond: Option<(&str, &str)>,
@@ -617,6 +643,9 @@ fn set_client_cond(
     }
     let mut coms = policy_bldr.reborrow().get_com_policies().unwrap();
     for i in 0..coms.len() {
+        if !coms.reborrow().get(i).get_allow() {
+            continue;
+        }
         let mut cond = coms.reborrow().get(i).init_client_conds(1).get(0);
         cond.set_key(cond_key);
         cond.set_op(capnp_policy::AttrOp::Eq);
@@ -624,26 +653,42 @@ fn set_client_cond(
     }
 }
 
-/// Write one unconditional ALLOW communication policy per `(service_id, port)` (TCP) into
-/// `policy_bldr`. Writes nothing for an empty `services`.
-fn init_allow_tcp_com_policies(
+/// Write one unconditional ALLOW communication policy per `(service_id, port)`
+/// (TCP) into `policy_bldr`, and, if `never` is given, one NEVER (deny)
+/// policy per service after them, refusing it to a client whose
+/// `(key, value)` is `never`. Writes nothing for an empty `services`.
+fn init_tcp_com_policies(
     policy_bldr: &mut capnp_policy::policy::Builder<'_>,
     services: &[(&str, u16)],
+    never: Option<(&str, &str)>,
 ) {
     if services.is_empty() {
         return;
     }
+    let per_service = 1 + never.is_some() as u32;
     let mut coms = policy_bldr
         .reborrow()
-        .init_com_policies(services.len() as u32);
-    for (i, (service_id, port)) in services.iter().enumerate() {
+        .init_com_policies(services.len() as u32 * per_service);
+    let denies = never.iter().flat_map(|never| {
+        services
+            .iter()
+            .map(move |service| (service, false, Some(*never)))
+    });
+    let allows = services.iter().map(|service| (service, true, None));
+    for (i, ((service_id, port), allow, cond)) in allows.chain(denies).enumerate() {
         let mut com = coms.reborrow().get(i as u32);
-        com.set_allow(true);
+        com.set_allow(allow);
         com.set_service_id(service_id);
         let mut scopes = com.reborrow().init_scope(1);
         let mut scope = scopes.reborrow().get(0);
         scope.set_protocol(6); // TCP
         scope.init_port().set_port_num(*port);
+        if let Some((key, value)) = cond {
+            let mut client = com.init_client_conds(1).get(0);
+            client.set_key(key);
+            client.set_op(capnp_policy::AttrOp::Eq);
+            client.init_value(1).set(0, value);
+        }
     }
 }
 
@@ -803,7 +848,7 @@ pub fn policy_with_peerings_cns_services_and_transit(
     {
         let mut policy = msg.init_root::<capnp_policy::policy::Builder>();
         policy.reborrow().set_created("1970-01-01T00:00:00Z");
-        init_allow_tcp_com_policies(&mut policy, services);
+        init_tcp_com_policies(&mut policy, services, None);
         if !peerings.is_empty() {
             let mut topo = policy.reborrow().init_topology(peerings.len() as u32);
             for (i, p) in peerings.iter().enumerate() {

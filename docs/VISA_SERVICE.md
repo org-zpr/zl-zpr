@@ -543,9 +543,11 @@ and their attributes; a visa is denied outright if an actor is unknown, and
 expired or nearly expired attributes are refreshed from trusted services
 first (see *Attributes are refreshed ahead of expiry (#275)* below). An
 expired authentication token is a denial. On the `feature/vs-control-journal`
-branch the visa path no longer refreshes: it judges what the actor holds,
-with attributes whose freshness is unknown marked expired, nudges the
-housekeeper's refresher, and answers (zl-zipline#360).
+branch the visa path no longer refreshes: it nudges the housekeeper's
+refresher and answers from what is held. A request is refused while either
+actor's attributes from a queryable trusted service are unknown, whatever it
+holds from it; credential-borne (OIDC) claims whose freshness is unknown are
+marked expired (zl-zipline#360).
 
 The evaluator receives the current policy, both actors with their attributes,
 and a description of the attempt: source and destination ZPR addresses, ports
@@ -768,10 +770,12 @@ the same way (`Policy::vouches_for`; the visa service's own `zpr` source
 always counts as declared): a service the policy no longer declares vouches
 for nothing. So after an install drops a trusted service, what actors still
 hold from it grants nothing, though it stays on their records until it
-expires (zl-zipline#366). On the `feature/vs-control-journal` branch an
-attribute the visa service no longer knows to be current (a change notice,
-a flush, an install or a start invalidated it, and no refresh has landed
-since) is marked expired for the evaluator the same way, never stripped
+expires (zl-zipline#366). On the `feature/vs-control-journal` branch,
+attributes the visa service no longer knows to be current (a change notice,
+a flush, an install or a start invalidated them, and no refresh has landed
+since) are never evaluated as held or as absent: from a queryable trusted
+service they refuse the request, and claims from a credential-borne one
+(OIDC) are marked expired for the evaluator the same way
 (`Freshness::judged`, zl-zipline#360).
 
 ### Service-centric matching

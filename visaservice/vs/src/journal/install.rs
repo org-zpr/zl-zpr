@@ -1442,10 +1442,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// After such an install, the actor's next visa request judges what it
+    /// After such an install, the actor's next visa request finds what it
     /// holds from the rebuilt store unknown, so it is denied and the actor is
-    /// nudged for a refresh; once the refresh has applied, the request is
-    /// granted as the policy allows: the re-grant path, end to end.
+    /// nudged for a refresh; once the refreshes of both ends have applied,
+    /// the request is granted as the policy allows: the re-grant path, end
+    /// to end.
     #[tokio::test]
     async fn test_a_visa_request_after_an_install_is_granted_once_refreshed() {
         use crate::visareq_worker::{VisaDecision, process_visa_request_for_test};
@@ -1475,6 +1476,12 @@ pub(crate) mod tests {
         );
         assert!(crate::attr_refresh::refresh_one(&asm, client, "attrfile").await);
         assert!(asm.freshness.is_fresh(&client, "attrfile"), "refreshed");
+        assert!(
+            !matches!(request().await, Ok(VisaDecision::Allow(..))),
+            "denied while the provider's attributes are unknown"
+        );
+        let provider: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
+        assert!(crate::attr_refresh::refresh_one(&asm, provider, "attrfile").await);
         assert!(
             matches!(request().await, Ok(VisaDecision::Allow(..))),
             "granted again"

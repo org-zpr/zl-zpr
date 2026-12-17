@@ -1478,10 +1478,27 @@ to the control path keeps them passing:
   "everything changed". What an actor holds from a service is fresh when
   its fetch is no older than either invalidation. Memory only, and the
   applier's apply is its only writer (a test reads the source to keep it
-  so), except the start's deadlines (above). The visa path judges an actor
-  with every attribute it holds from a declared service that is not fresh
-  marked expired: never absent, so a `never` keyed on a held value still
-  denies, and an allow cannot use it. A refresh result whose fetch is older
+  so), except the start's deadlines (above). Unknown means no, decided per
+  actor and *queryable* service whatever the actor holds from it, nothing
+  included: the visa path refuses a request (as `AttributesIndeterminate`,
+  after the nudge) while either actor's attributes from a queryable service
+  the policy declares are not fresh, and does not evaluate it. Neither
+  marking what is held nor leaving it would do: the evaluator's deny pass
+  matches what is held, so a `never` on `user.suspended = true` would see
+  a stale `false` and an allow keyed elsewhere would grant, and an actor
+  holding nothing would fire no `never` at all. A fabricated AAA actor,
+  which is not stored, holds nothing and no fetch can reach, is never
+  unknown. A *credential-borne* service (OIDC) keeps the older rule: what
+  an actor holds from it that is not fresh is marked expired, never
+  absent, so it satisfies no allow and fails a deny closed; the service
+  cannot refresh it, an actor holding none has no token, and refusing every
+  OIDC user after each start until a re-login is a different decision.
+  Rejected: refusing only when the policy names a key of the unknown
+  service, which needs a key-to-service map for the same answer in nearly
+  every real policy, since a held stale value is as unknown as a missing
+  one. Accepted cost, as before J5b: after a start, a notice or a flush, an
+  actor's requests are refused until its refresh lands, even for flows that
+  do not use the service. A refresh result whose fetch is older
   than what is held, or began before an invalidation, is ignored and the
   actor stays unknown. The per-actor trusted-service revisions, the
   invalidation generations, the store revisions and the claims stamp are
@@ -1494,12 +1511,26 @@ to the control path keeps them passing:
   values no longer allow, in its commit; if they did not, it raises nothing
   and commits only the new fetch. A node's refresh re-runs its approval, and
   a node the policy no longer approves is disconnected with what it docks.
-  A notice, a flush, an install and a start make attributes unknown and
-  store a change deadline (`freshness::CHANGE_DEADLINE`, 10 seconds); the
-  housekeeper queues `AttributesUnknown` for each deadline that passes,
-  whose plan is superseded if a refresh met it and otherwise revokes, in
-  its commit, the actor's visas unjudged, keeping a node's join, core and
-  bootstrap visas. A notice or a flush is itself an operation
+  A notice, a flush and a start make attributes unknown and store a change
+  deadline (`freshness::CHANGE_DEADLINE`, 10 seconds): a targeted notice
+  for every actor it names; a flush, or a notice naming no one, for every
+  actor holding something from the service and, for a queryable service,
+  every actor behind a live visa, holder or not; a start for every actor
+  behind a live visa, for each queryable service, and for each
+  credential-borne one it holds something from. An install that rebuilds
+  or drops a service makes it unknown for every actor too, but stores no
+  deadline: it revokes, unjudged in its own commit, the visas of the actors
+  holding something from it. A join, a connect or a
+  reauthorize that writes the actor from a fetch at or after the
+  invalidation meets the deadline, as a refresh result does. The
+  housekeeper queues `AttributesUnknown` for each deadline that passes
+  (and retries one it could not carry out a second later), whose plan is
+  superseded if a refresh met it and otherwise revokes, in its commit, the
+  actor's visas unjudged for a queryable service (judged with the claims
+  marked expired for a credential-borne one), keeping a node's join, core
+  and bootstrap visas. A targeted notice for a service that cannot be
+  queried is refused by the HTTP handler and superseded on the applier,
+  where an install may have replaced a queryable service of that id. A notice or a flush is itself an operation
   (`ServiceChanged`), so its invalidation is ordered against every refresh.
   Refresh and deadline operations hold the visa path's race gate on their
   operation id, so two of them for one actor do not wait on each other.
@@ -1511,7 +1542,7 @@ to the control path keeps them passing:
   `refresh_cap` (default 8) per trusted service are in flight, and one per
   actor; a burst of nudges for one actor gives one refresh. A failed fetch
   is retried with backoff from 1 to 30 seconds. The visa path no longer
-  refreshes: it judges what is held, nudges, and answers.
+  refreshes: it nudges, and answers from what is known.
 - **A connected node with unknown attributes keeps its membership (J5b,
   gate answer).** A deadline keeps a node's join, core and bootstrap
   visas, and revokes only its other visas; only a refresh result its
@@ -1610,8 +1641,8 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   trusted-service notices and flushes are operations (Design decisions,
   "Freshness is log positions", "Refresh results and deadlines are
   operations"). The visa path no longer refreshes, the reconcile pass and
-  its visa sweep are gone, and so is the revocation ledger. Open: a
-  queryable source an actor holds nothing from is evaluated as absent even
-  while it is unknown (after a logout written without re-enrichment, say),
-  because only held attributes are marked expired.
+  its visa sweep are gone, and so is the revocation ledger. Unknown
+  attributes from a queryable service refuse a visa request and revoke
+  unjudged at their deadline, whatever the actor holds from the service
+  (Design decisions, "Freshness is log positions").
 - Everything else in this document is still to come.

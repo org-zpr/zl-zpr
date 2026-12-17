@@ -187,9 +187,10 @@ fn earliest(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> 
 /// passed ([crate::freshness::Freshness::due]), naming the actor's session as
 /// read, and wait for each outcome. Its plan supersedes it if the
 /// attributes are fresh by then. Returns the earliest deadline still to
-/// come.
+/// come, or a retry after [RETRY_AFTER] if one passed could not be carried
+/// out (refused, or not queued): it stays stored.
 pub(crate) async fn sweep_change_deadlines(asm: &Arc<Assembly>) -> Option<SystemTime> {
-    let (due, next) = asm.freshness.due(SystemTime::now());
+    let (due, mut next) = asm.freshness.due(SystemTime::now());
     let reader = asm.actor_mgr.actor_reader();
     for (actor, source, deadline) in due {
         let session = reader
@@ -202,9 +203,15 @@ pub(crate) async fn sweep_change_deadlines(asm: &Arc<Assembly>) -> Option<System
             session,
             deadline,
         };
-        if let Err(e) = journal::attributes_unknown(asm, request, REQUESTER).await {
-            warn!(target: ACTOR, "attribute change deadline of {actor}: not carried out: {e}");
-        }
+        let failed = match journal::attributes_unknown(asm, request, REQUESTER).await {
+            Ok(Outcome::Rejected(why)) => why,
+            Ok(_) => continue,
+            Err(e) => e.to_string(),
+        };
+        // The deadline stays stored: look at it again soon, not at the
+        // cadence.
+        warn!(target: ACTOR, "attribute change deadline of {actor}: not carried out: {failed}; retrying");
+        next = earliest(next, Some(SystemTime::now() + RETRY_AFTER));
     }
     next
 }
@@ -212,37 +219,41 @@ pub(crate) async fn sweep_change_deadlines(asm: &Arc<Assembly>) -> Option<System
 /// Store the change deadlines a start owes ([crate::freshness::CHANGE_DEADLINE]
 /// from now), before the housekeeper runs: freshness is memory only, so
 /// what every actor holds from a trusted service is unknown at a start. One
-/// for each trusted service the policy declares that an actor behind a live
-/// visa holds an attribute from: a visa granted on it is judged at the
-/// deadline unless a refresh lands first. Credential-borne claims (OIDC)
-/// included: they cannot be refreshed, and only a renewal makes them known
-/// again.
+/// for each actor behind a live visa, and each trusted service the policy
+/// declares: a visa granted on it is judged at the deadline unless a refresh
+/// lands first. For a queryable service, whatever the actor holds from it,
+/// nothing included: unknown means no ([crate::freshness]). For a
+/// credential-borne one (OIDC), only if the actor holds something from it:
+/// its claims cannot be refreshed, only a renewal makes them known again,
+/// and an actor holding none has no token to judge.
 pub(crate) async fn start_change_deadlines(asm: &Assembly) {
     let deadline = SystemTime::now() + crate::freshness::CHANGE_DEADLINE;
-    let declared: Vec<String> = asm
+    let declared: Vec<(String, bool)> = asm
         .policy_mgr
         .get_current_snapshot()
         .trusted_services()
         .iter()
-        .map(|service| service.get_source_id().to_string())
+        .map(|service| {
+            let source = service.get_source_id().to_string();
+            let queryable = asm.ts_mgr.source_is_queryable(&source) == Some(true);
+            (source, queryable)
+        })
         .collect();
     let reader = asm.actor_mgr.actor_reader();
     let mut behind_visas: Vec<IpAddr> = asm
         .visa_mgr
-        .list_visa_metadata()
+        .actors_behind_live_visas()
         .await
         .into_iter()
-        .flat_map(|(_, md)| [md.five_tuple.source_addr, md.five_tuple.dest_addr])
         .collect();
     behind_visas.sort_unstable();
-    behind_visas.dedup();
     let mut stored = 0;
     for addr in behind_visas {
         let Ok(actor) = reader.get_actor_by_zpr_addr(&addr) else {
             continue;
         };
-        for source in &declared {
-            if crate::actor_attributes::holds_attributes_from(&actor, source) {
+        for (source, queryable) in &declared {
+            if *queryable || crate::actor_attributes::holds_attributes_from(&actor, source) {
                 asm.freshness.set_deadline(addr, source, deadline);
                 stored += 1;
             }
@@ -733,6 +744,25 @@ mod tests {
             .iter()
             .map(|(actor, _)| *actor)
             .collect()
+    }
+
+    /// A change deadline whose operation could not be carried out (here the
+    /// journal has stopped) is looked at again after [RETRY_AFTER], not at
+    /// the next cadence: the pass asks for a prompt retry.
+    #[tokio::test]
+    async fn test_a_change_deadline_not_carried_out_is_retried_promptly() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let adapter: IpAddr = ADAPTER.parse().unwrap();
+        asm.freshness
+            .set_deadline(adapter, "attrfile", SystemTime::now());
+        asm.journal.stop().await;
+        let before = SystemTime::now();
+        let next = sweep_change_deadlines(&asm).await;
+        let retry = next.expect("a retry is asked for");
+        assert!(
+            retry <= SystemTime::now() + RETRY_AFTER && retry >= before,
+            "retried promptly, at {retry:?}"
+        );
     }
 
     /// An adapter past its authentication expiry is disconnected by one

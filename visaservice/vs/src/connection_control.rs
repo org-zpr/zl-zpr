@@ -10817,7 +10817,7 @@ pub(crate) mod tests {
 
     /// #63 review: a fallback logout makes what the actor holds unknown at
     /// its position, so a refresh fetched before the logout and applied
-    /// after it does not make it known again.
+    /// after it is superseded and does not make it known again.
     #[tokio::test]
     async fn test_fallback_logout_outlasts_a_refresh_fetched_before_it() {
         let cn = "zode-ai.zpr";
@@ -10846,7 +10846,12 @@ pub(crate) mod tests {
             &[("device.blocked", "true")],
         )
         .await;
-        assert_eq!(outcome, crate::journal::Outcome::Applied);
+        assert_eq!(
+            outcome,
+            crate::journal::Outcome::Superseded(
+                crate::journal::refresh::FETCHED_BEFORE_CHANGE.into()
+            )
+        );
         assert!(
             !asm.freshness.is_fresh(&addr, "hr"),
             "the service stays unknown until a fetch after the logout"

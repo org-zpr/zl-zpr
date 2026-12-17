@@ -17,11 +17,20 @@
 //!   drops the source ([Freshness::invalidate_source]).
 //!
 //! A pair (actor, source) is fresh if its fetch is at or after both
-//! ([Freshness::is_fresh]). Anything else is unknown, and the visa path and
-//! the operations that judge visas see what the actor holds from it marked
-//! expired ([Freshness::judged]), never removed: some policy conditions are
-//! satisfied by a missing attribute, so treating stale as absent could grant
-//! what policy refuses.
+//! ([Freshness::is_fresh]). Anything else is unknown, and unknown means no,
+//! never absent: some policy conditions are satisfied by a missing
+//! attribute, and a deny keyed on a value the actor holds can miss the value
+//! it has now, so judging what is held could grant what policy refuses.
+//!
+//! - **A queryable trusted service** (an attribute store) is decided per
+//!   pair, whatever the actor holds from it, nothing included: the visa path
+//!   refuses a request while either actor's pair is unknown, and a change
+//!   deadline that passes with the pair unknown revokes the actor's visas
+//!   unjudged ([crate::journal::refresh]).
+//! - **A credential-borne one** (OIDC), which cannot be queried and from
+//!   which an actor that holds nothing has no token, is judged on what the
+//!   actor holds from it marked expired ([Freshness::judged]): it satisfies
+//!   no allow and fails a deny closed.
 //!
 //! The journal's applier is the only writer, at the apply of an operation;
 //! readers take the lock briefly. Everything here is memory only: a start
@@ -66,6 +75,29 @@ struct State {
     sources: HashMap<String, u64>,
     /// Per pair, the change deadline it is to be fresh by.
     deadlines: HashMap<(IpAddr, String), SystemTime>,
+}
+
+impl State {
+    /// The position of the latest invalidation of `actor`'s fetch from
+    /// `source`, by a change naming it or one naming the whole source; 0 if
+    /// none.
+    fn invalidated_at(&self, actor: &IpAddr, source: &str) -> u64 {
+        self.pairs
+            .get(actor)
+            .and_then(|sources| sources.get(source))
+            .map_or(0, |stamp| stamp.invalidated_at)
+            .max(self.sources.get(source).copied().unwrap_or(0))
+    }
+
+    /// Whether what `actor` holds from `source` is fresh: it was fetched,
+    /// and at or after every invalidation of it.
+    fn is_fresh(&self, actor: &IpAddr, source: &str) -> bool {
+        self.pairs
+            .get(actor)
+            .and_then(|sources| sources.get(source))
+            .and_then(|stamp| stamp.fetched_at)
+            .is_some_and(|fetched| fetched >= self.invalidated_at(actor, source))
+    }
 }
 
 /// The freshness of every actor's attributes, by trusted service, and the
@@ -121,13 +153,22 @@ impl Freshness {
     /// began at log position `at` returned, whatever fetch was held: an
     /// operation that writes the actor's attributes from its own fetch (a
     /// join, a connect, a reauthorize) replaces what any earlier one
-    /// fetched. Invalidations are kept. Only the applier calls this, at an
-    /// apply.
+    /// fetched. Invalidations are kept. A pair it makes fresh has its
+    /// change deadline met, as a refresh result's does ([Self::settle]).
+    /// Only the applier calls this, at an apply.
     pub fn restamp(&self, actor: IpAddr, fetched: &Fetched) {
         let mut state = self.write();
-        let pairs = state.pairs.entry(actor).or_default();
         for source in &fetched.sources {
-            pairs.entry(source.clone()).or_default().fetched_at = Some(fetched.at);
+            state
+                .pairs
+                .entry(actor)
+                .or_default()
+                .entry(source.clone())
+                .or_default()
+                .fetched_at = Some(fetched.at);
+            if state.is_fresh(&actor, source) {
+                state.deadlines.remove(&(actor, source.clone()));
+            }
         }
     }
 
@@ -143,22 +184,14 @@ impl Freshness {
     /// Whether what `actor` holds from `source` is fresh: it was fetched,
     /// and at or after every invalidation of it.
     pub fn is_fresh(&self, actor: &IpAddr, source: &str) -> bool {
-        self.fetched_at(actor, source)
-            .is_some_and(|fetched| self.fresh_if_fetched_at(actor, source, fetched))
+        self.read().is_fresh(actor, source)
     }
 
     /// Whether what `actor` holds from `source` would be fresh if it were
     /// fetched at log position `at`: at or after every invalidation of it.
     /// A refresh result's plan applies only a fetch this holds for.
     pub fn fresh_if_fetched_at(&self, actor: &IpAddr, source: &str, at: u64) -> bool {
-        let state = self.read();
-        let invalidated = state
-            .pairs
-            .get(actor)
-            .and_then(|sources| sources.get(source))
-            .map_or(0, |stamp| stamp.invalidated_at)
-            .max(state.sources.get(source).copied().unwrap_or(0));
-        at >= invalidated
+        at >= self.read().invalidated_at(actor, source)
     }
 
     /// Invalidate `actor`'s fetch from `source` at log position `at`: a
@@ -235,8 +268,9 @@ impl Freshness {
     /// `source` if they are fresh: a refresh landed in time. Only the
     /// applier calls this, at an apply.
     pub fn settle(&self, actor: IpAddr, source: &str) {
-        if self.is_fresh(&actor, source) {
-            self.write().deadlines.remove(&(actor, source.to_string()));
+        let mut state = self.write();
+        if state.is_fresh(&actor, source) {
+            state.deadlines.remove(&(actor, source.to_string()));
         }
     }
 
@@ -263,7 +297,12 @@ impl Freshness {
     /// `actor` as the evaluator is to judge it: every attribute it holds
     /// from a source `declared` names (a trusted service of the current
     /// policy) that is not fresh marked expired, so it satisfies no allow
-    /// and fails a deny closed, as an expired attribute does. Attributes
+    /// and fails a deny closed, as an expired attribute does. The visa path
+    /// and a deadline judge so only what a credential-borne service vouches
+    /// for: a queryable one unknown refuses or revokes unjudged (module
+    /// doc). A refresh result judges so what the actor holds from the
+    /// services it did not fetch from, each of which has a deadline of its
+    /// own. Attributes
     /// from other sources (the visa service's own, or a trusted service the
     /// policy no longer declares, which the evaluator does not vouch for)
     /// are left as they are. An actor without an address has nothing fresh.
@@ -407,6 +446,24 @@ mod tests {
         freshness.set_deadline(a, HR, late);
         freshness.forget(&a);
         assert_eq!(freshness.deadline(&a, HR), None);
+    }
+
+    /// A restamp that makes a pair fresh settles its change deadline, as a
+    /// refresh result does: an operation that writes the actor from its own
+    /// fetch, at or after the invalidation, meets it. One that leaves the
+    /// pair unknown keeps it.
+    #[test]
+    fn test_a_restamp_that_makes_a_pair_fresh_settles_its_deadline() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let deadline = SystemTime::now() + Duration::from_secs(10);
+        freshness.invalidate(a, HR, 5);
+        freshness.set_deadline(a, HR, deadline);
+        freshness.restamp(a, &fetch(HR, 4));
+        assert_eq!(freshness.deadline(&a, HR), Some(deadline), "still unknown");
+        freshness.restamp(a, &fetch(HR, 5));
+        assert!(freshness.is_fresh(&a, HR));
+        assert_eq!(freshness.deadline(&a, HR), None, "met by the restamp");
     }
 
     /// A stale attribute is never treated as absent: the view the evaluator
