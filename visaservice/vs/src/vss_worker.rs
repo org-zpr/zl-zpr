@@ -498,17 +498,10 @@ async fn push_desired(
     )));
 }
 
-/// Send `node`, entry by entry, each of `batches`: the requests of a kind
-/// pending for it ([crate::node_auth::AuthRequests::pending]), revocations
-/// first. Each entry is its own call, so each is acked on its own, and an
-/// entry the node acked is never sent again: the node answers a call naming
-/// several actors with a count that cannot tell which of them it failed on
-/// (it skips the addresses it does not know, contract K1). An entry is
-/// removed once the node acks it under the worker's `registration`, if that
-/// is still current: an ack from a VSS a later registration replaced counts
-/// for nothing, as a topology ack does. A reply that carries an error, a
-/// refusal or a failed call leaves the entry pending, for the next push.
-/// Stops once the registration is not current.
+/// Send `node` each entry of `batches`, the requests of a kind pending for
+/// it ([crate::node_auth::AuthRequests::pending]), all at once, each in a
+/// call of its own ([send_auth_request]): a node that lets the calls time
+/// out costs the send one RPC timeout, not one per entry.
 async fn send_auth_requests(
     asm: Arc<Assembly>,
     node: IpAddr,
@@ -516,28 +509,50 @@ async fn send_auth_requests(
     batches: Vec<(AuthRequest, crate::node_auth::Pending)>,
     vss_handle: v1::v_s_s_handle::Client,
 ) {
-    for (kind, sent) in batches {
-        for entry in sent {
-            if !is_current(&asm, &node, registration) {
-                return;
-            }
-            let addrs = [entry.0];
-            let answered = match kind {
-                AuthRequest::Revoke => vss_do_revoke_auths(&vss_handle, &addrs).await,
-                AuthRequest::Reauthenticate => vss_do_request_auths(&vss_handle, &addrs).await,
-            };
-            match answered {
-                Ok(_) => {
-                    debug!(target: VSS, "node {node} acked {kind:?} of {}", entry.0);
-                    asm.auth_requests.acked(kind, &node, &[entry], || {
-                        is_current(&asm, &node, registration)
-                    });
-                }
-                Err(e) => {
-                    warn!(target: VSS, "node {node} did not ack {kind:?} of {}, sending it again: {e}", entry.0);
-                    asm.counters.incr(CounterType::VssErrors);
-                }
-            }
+    let sends = batches
+        .iter()
+        .flat_map(|(kind, sent)| sent.iter().map(move |entry| (*kind, *entry)))
+        .map(|(kind, entry)| send_auth_request(&asm, node, registration, kind, entry, &vss_handle));
+    futures::future::join_all(sends).await;
+}
+
+/// Send `node` the request of `kind` for one pending `entry`, in a call of
+/// its own, so it is acked on its own and an entry the node acked is never
+/// sent again: the node answers a call naming several actors with a count
+/// that cannot tell which of them it failed on (it skips the addresses it
+/// does not know, contract K1). Nothing is sent if the worker's
+/// `registration` is no longer current, or the entry is no longer pending
+/// under its stamp (an earlier send acked it after the push read it). The
+/// entry is removed once the node acks it under `registration`, if that is
+/// still current: an ack from a VSS a later registration replaced counts for
+/// nothing, as a topology ack does. A reply that carries an error, a refusal
+/// or a failed call leaves the entry pending, for the next push.
+async fn send_auth_request(
+    asm: &Assembly,
+    node: IpAddr,
+    registration: u64,
+    kind: AuthRequest,
+    entry: (IpAddr, u64),
+    vss_handle: &v1::v_s_s_handle::Client,
+) {
+    if !is_current(asm, &node, registration) || !asm.auth_requests.is_pending(kind, &node, &entry) {
+        return;
+    }
+    let addrs = [entry.0];
+    let answered = match kind {
+        AuthRequest::Revoke => vss_do_revoke_auths(vss_handle, &addrs).await,
+        AuthRequest::Reauthenticate => vss_do_request_auths(vss_handle, &addrs).await,
+    };
+    match answered {
+        Ok(_) => {
+            debug!(target: VSS, "node {node} acked {kind:?} of {}", entry.0);
+            asm.auth_requests.acked(kind, &node, &[entry], || {
+                is_current(asm, &node, registration)
+            });
+        }
+        Err(e) => {
+            warn!(target: VSS, "node {node} did not ack {kind:?} of {}, sending it again: {e}", entry.0);
+            asm.counters.incr(CounterType::VssErrors);
         }
     }
 }

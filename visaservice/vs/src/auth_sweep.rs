@@ -427,6 +427,9 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
             }
             Ok(Outcome::Superseded(why)) => {
                 info!(target: ACTOR, "auth sweep: actor {addr} kept: {why}");
+                // A renewal that superseded it set a new expiry, which may
+                // come before the cadence.
+                stats.next = earliest(stats.next, renewed_expiry(asm, &addr).await);
             }
             Ok(Outcome::Rejected(why)) => {
                 warn!(target: ACTOR, "auth sweep: failed to disconnect expired actor {addr}: {why}; deferring");
@@ -450,6 +453,14 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
         );
     }
     stats
+}
+
+/// The authentication expiry of the actor at `addr` as stored now, if it has
+/// one still to come.
+async fn renewed_expiry(asm: &Assembly, addr: &IpAddr) -> Option<SystemTime> {
+    let actor = asm.actor_mgr.get_actor_by_zpr_addr(addr).await.ok()??;
+    let (expiry, _gate) = actor.get_authentication_expiration_with_gate()?;
+    (expiry > SystemTime::now()).then_some(expiry)
 }
 
 /// The instant of the wall-clock time `at`, for a timer: now if it has

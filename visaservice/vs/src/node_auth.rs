@@ -102,6 +102,17 @@ impl AuthRequests {
             .unwrap_or_default()
     }
 
+    /// Whether `entry`, as [Self::pending] returned it, is still pending for
+    /// `node` under its stamp: not acked, and not recorded again since.
+    pub fn is_pending(&self, kind: AuthRequest, node: &IpAddr, entry: &(IpAddr, u64)) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .pending
+            .get(&(*node, kind))
+            .and_then(|pending| pending.get(&entry.0))
+            == Some(&entry.1)
+    }
+
     /// `node` acked `sent`, entries [Self::pending] returned: remove each of
     /// its entries that was not recorded again since, if `counts` (asked
     /// under this store's lock) says the ack still counts: it came from the
@@ -210,5 +221,23 @@ mod tests {
         requests.acked(AuthRequest::Reauthenticate, &node, &sent, || true);
         let left = requests.pending(AuthRequest::Reauthenticate, &node);
         assert_eq!(left.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [y]);
+    }
+
+    /// An entry is pending under the stamp it was read with until it is
+    /// acked or recorded again.
+    #[test]
+    fn test_an_entry_is_pending_until_acked_or_recorded_again() {
+        let requests = AuthRequests::default();
+        let (node, x) = (ip("fd5a::1"), ip("fd5a::2"));
+        requests.add(AuthRequest::Revoke, node, &[x]);
+        let first = requests.pending(AuthRequest::Revoke, &node)[0];
+        assert!(requests.is_pending(AuthRequest::Revoke, &node, &first));
+        assert!(!requests.is_pending(AuthRequest::Reauthenticate, &node, &first));
+
+        requests.add(AuthRequest::Revoke, node, &[x]);
+        assert!(!requests.is_pending(AuthRequest::Revoke, &node, &first));
+        let second = requests.pending(AuthRequest::Revoke, &node)[0];
+        requests.acked(AuthRequest::Revoke, &node, &[second], || true);
+        assert!(!requests.is_pending(AuthRequest::Revoke, &node, &second));
     }
 }
