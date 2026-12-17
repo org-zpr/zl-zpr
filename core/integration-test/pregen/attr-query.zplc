@@ -13,9 +13,9 @@
 #     attribute: the test runs the reference zpr-attr-server on the relay
 #     namespace's loopback, next to the visa service, TLS-pinned to the
 #     pregen test CA (ca-cert.pem), authenticated by the bearer token the
-#     vs reads from ts_secrets_dir/zipline.token. expiration_seconds = 90
-#     deliberately exceeds the vs's 60 s MIN_ATTRIBUTE_TTL while keeping
-#     any TTL-derived wait in the test bounded.
+#     vs reads from ts_secrets_dir/zipline.token. expiration_seconds = 300
+#     keeps the visa service's refresh ahead of expiry (45 s before it)
+#     out of the test's run, so only a notify refreshes the attributes.
 #
 # `service` (the JWKS CONNECT proxy) is deliberately omitted — the visa
 # service fetches the JWKS directly — so zplc emits a warning; expected.
@@ -60,7 +60,7 @@ api = "zpr-attr/1"
 url = "https://127.0.0.1:8443/"
 ca_cert_path = "ca-cert.pem"
 timeout_seconds = 5
-expiration_seconds = 90
+expiration_seconds = 300
 returns_attributes = ["dept -> user.dept", "contractor -> #user.contractor"]
 
 [trusted_services.google]
