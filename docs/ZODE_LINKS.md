@@ -71,6 +71,10 @@ handling.
 If a link is both (the relay also appears in the endpoint's topology), the
 **initial-link rule wins**: the endpoint owns it and retries it.
 
+The internal pair inside `ph` (links 1 and 2: the local actor link and the
+dock link) is not a Zode link, and it is never closed or reset ("Internal
+links are never closed or reset", under Design decisions).
+
 `Link.zprAddr` and `Link.peerCn` are **required** in `setTopology`. A link missing
 either is rejected and logged, and the rest of the topology is applied. The schema
 comments saying "may be unset (older senders)" go away.
@@ -1453,6 +1457,26 @@ nothing enforced it, and the slab's free list hands a freed slot out first.
   construction (each sender would need its own guarantee, and the
   receiver-side check covers all of them); doing nothing (the gap is latent,
   but a new sender could open it silently).
+
+**Internal links are never closed or reset**
+([zl-zipline#371](https://github.com/org-zpr/zl-zipline/issues/371)). An
+admin `reset_link` of link 1 or 2 used to drop that link and send a Terminate
+over the pair; the other link went `Closing`, then `Inactive` for good, kept
+its peer entry, and kept the visas bound over it. A link cleanup also called
+`PeerForwardingTable::clear()`, an empty stub left from when links restarted
+in place.
+
+- **Internal links never leave `Active`.** Every entry into `Closing` or
+  `Resetting` refuses an Internal link: a close, a reset (so `reset_link`
+  fails on links 1 and 2) and a received Terminate. A closed or reset Zode
+  link always drops its peer entry; no link stays `Inactive` after a close.
+- **A PFT is emptied only through the visa table**: per visa through
+  `revoke_no_rebuild` and `PeerTable::remove_route` (revocation, expiry,
+  match eject), and per link through `Assembly::drop_peer` and
+  `revoke_for_link`. `clear()` is gone.
+- **Rejected:** implementing `clear()`. It would empty only the link's own
+  PFT, not the entries on other links that forward into it, and it would be
+  a second way to remove bindings that bypasses the visa table.
 
 ### Deferred
 

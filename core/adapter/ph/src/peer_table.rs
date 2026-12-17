@@ -637,16 +637,6 @@ impl PeerTable {
         handle.take()
     }
 
-    /// Clear out peer state upon link close/reset
-    /// This does not remove the peer, but it clears any relevant tables
-    pub fn clear_peer_state(&self, link_id: LinkId) {
-        let Some(entry) = self.get(link_id) else {
-            // If the entry being cleared is gone, who cares?
-            return;
-        };
-        entry.pft.clear();
-    }
-
     /// Remove a route from a peer forwarding table. The route's stream ID
     /// goes into quarantine and is not handed out again before
     /// [crate::config::STREAM_ID_REUSE_GRACE] has passed (zl-zipline#282):

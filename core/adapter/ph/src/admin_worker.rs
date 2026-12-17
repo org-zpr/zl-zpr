@@ -601,8 +601,12 @@ impl svc::Server for AdminServiceImpl {
         let id = params.get()?.get_id();
         debug!(target: RPC, "Reset {} requested", self.asm.formatted_link_id(id));
 
-        self.asm.reset_peer(id).await;
-        Ok(())
+        // The reply has no error field: a refused reset (an Internal link,
+        // zl-zipline#371) fails the call instead.
+        self.asm
+            .reset_peer(id)
+            .await
+            .map_err(|e| capnp::Error::failed(format!("Failed to reset link {id}: {e:?}")))
     }
 
     async fn change_logging(
