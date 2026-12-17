@@ -659,17 +659,19 @@ fn judge_visas(
 /// when the install lands, however long the store held the commit back.
 ///
 /// ## Errors
-/// The deadline cannot be stored.
+/// The deadline cannot be stamped or stored.
 fn reauth_obligation_op(asm: &Assembly, vinst: u64) -> Result<DbOp, StoreError> {
     let deadline_secs = asm
         .config
         .core
         .reauth_deadline
         .unwrap_or(crate::config::DEFAULT_REAUTH_DEADLINE_SECS);
-    ReauthRepo::obligation_op(&ReauthObligation {
-        vinst,
-        deadline: SystemTime::now() + Duration::from_secs(deadline_secs),
-    })
+    // The config bounds the deadline (`config::MAX_REAUTH_DEADLINE_SECS`);
+    // the arithmetic is checked for one set any other way.
+    let deadline = SystemTime::now()
+        .checked_add(Duration::from_secs(deadline_secs))
+        .ok_or_else(|| StoreError::InvalidData("reauth deadline out of range".into()))?;
+    ReauthRepo::obligation_op(&ReauthObligation { vinst, deadline })
 }
 
 /// Whether the policy in `ectx` affirmatively rejects the connected `actor`.
@@ -732,6 +734,9 @@ fn apply(
     let flushed = asm.policy_mgr.publish_prepared(prepared);
     reflush(asm, vinst, flushed);
     push_policy_to_nodes(asm, reached);
+    // The housekeeper keeps the install's re-authentication deadline
+    // ([crate::auth_sweep]).
+    asm.housekeeper.wake();
 }
 
 /// Flush again, now that they are published, the rebuilt stores in
@@ -2518,5 +2523,20 @@ pub(crate) mod tests {
             .get_pending_revoke_visa_ids_for_node(node)
             .await
             .unwrap()
+    }
+
+    /// A re-authentication deadline that cannot be stamped is an error, not
+    /// a panic (zl-zipline#365): the config refuses one at load, and the
+    /// stamp's arithmetic is checked for one set any other way.
+    #[tokio::test]
+    async fn test_a_reauth_deadline_that_cannot_be_stamped_is_an_error() {
+        let mut asm = new_assembly_for_tests(None).await;
+        asm.config.core.reauth_deadline = Some(u64::MAX);
+        let stamped = std::panic::AssertUnwindSafe(|| reauth_obligation_op(&asm, 2));
+        let stamped = std::panic::catch_unwind(stamped);
+        assert!(
+            matches!(stamped, Ok(Err(_))),
+            "the stamp panicked or succeeded"
+        );
     }
 }

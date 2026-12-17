@@ -471,14 +471,16 @@ generation survives, as the applier's in-progress mark.
 ## The housekeeper
 
 The housekeeper is the control path's background worker. It reads state and
-queues operations; it never writes state itself. It extends today's
+queues operations; its only store write is the pruning of a
+re-authentication obligation every connected actor has met. It extends today's
 authentication-expiry sweeper (`auth_sweep.rs`), which already visits every
 connected actor every 30 seconds, and takes over its sweeps and the
 reconciler's timer:
 
 - **Expired authentication**: queue "remove actor X, session epoch e".
 - **Re-authentication deadlines** after a policy install: queue the request
-  or, past the deadline, the removal.
+  (one operation per node, naming the node's session as read) or, past the
+  deadline, the removal.
 - **The bootstrap denylist**: queue the removal of a denylisted actor.
 - **Attribute-change deadlines** (see "Attribute change notices").
 - **Attribute refresh**, below.
@@ -1256,28 +1258,30 @@ to the control path keeps them passing:
   worker sends both once). So an install's pushes are nudges, two installs
   close together can never reach a node out of order, and an unchanged
   services list is not sent again. The authentication sweep's two commands
-  (`RevokeAuthsByZprAddr`, `RequestAuthsByZprAddr`) still carry their
-  addresses and are sent once per sweep, until the housekeeper (J5).
+  (`RevokeAuthsByZprAddr`, `RequestAuthsByZprAddr`), which carried their
+  addresses, went in J5a ("One sender of authentication requests").
 - **Authentication requests to nodes are desired state, in memory (J4b).**
   The denylist add's request that a staying node drop a removed adapter's
   authentication, and the install's request that each node it keeps
   re-authenticate itself and its adapters, are recorded per node and sent
   by the node's worker until the node acks them. The node answers for each
-  address it knows and skips the others (contract K1), so an answered
-  request is acked whole; an entry asked for again while a request was in
-  flight carries a new stamp and stays. A push reads the pending
+  address it knows and skips the others (contract K1); since J5a each entry
+  is its own call and is acked on its own ("One sender of authentication
+  requests"). An entry asked for again while a request was in flight
+  carries a new stamp and stays. A push reads the pending
   authentication requests before the policy, and sends a re-authentication
   request only once the node holds the services list built from that
   policy or a newer one; an install publishes its policy before it records
   its requests, so a pushed request never reaches a node ahead of its
-  install's services list. The authentication sweep still sends its own
-  re-authentication requests outside the push, and those can reach a node
-  ahead of the services list until the housekeeper (J5) replaces the
-  sweep. A node's entries go when its session ends or it starts afresh. A
+  install's services list. Until J5a the authentication sweep sent its own
+  re-authentication requests outside the push, which could reach a node
+  ahead of the services list; since J5a they are recorded here, by an
+  operation the housekeeper queues.
+  A node's entries go when its session ends or it starts afresh. A
   restart loses them: a lost revocation leaves the node a session the
   service does not know, which gets no visa and no renewal; a lost
-  re-authentication request is asked again by the authentication sweep
-  while the actor owes it. A revocation is not
+  re-authentication request is asked again by the housekeeper while the
+  actor owes it. A revocation is not
   withdrawn if the adapter is admitted again at the same node before it is
   delivered; it then ends the new session, which fails closed. No adapter
   docks on a Zode (org-zpr/zl-zipline#234).
@@ -1380,6 +1384,87 @@ to the control path keeps them passing:
   written. This is a wire change; nodes and the visa service change
   together.
 
+- **The housekeeper's deadlines are disconnects (J5a).** The
+  authentication sweep (`auth_sweep.rs`) is the housekeeper. One timer: it
+  sleeps until the earliest deadline still to come (an adapter's
+  authentication expiry, a policy install's re-authentication deadline) or
+  until its cadence (`MIN_VISA_LIFETIME`, 30 s), whichever is first.
+  Writes wake it at the write point: the actor store calls a hook with the
+  authentication expiry of every actor a committed write sets, at the one
+  place its image changes (`apply_committed`, which both the journal's
+  writes and every other actor write go through), and the hook wakes the
+  housekeeper if that expiry is earlier than the deadline it sleeps until,
+  or if a pass is running (the pass may have read the actor before the
+  write). So a connect, a renewal and an attribute refresh are all covered,
+  and no writer has to remember to wake it; a write with a later expiry
+  costs no pass. A policy install, whose re-authentication deadline is not
+  an actor write, wakes it itself. Chosen over a wake in each writer, which
+  missed two writers in review. It finds its deadlines in state at every pass, so a restart
+  stores nothing and loses nothing, and its first pass counts as a cadence
+  pass, so it asks again at once for the re-authentications a restart
+  lost. It still kicks the revocation
+  reconciler at the cadence, until J5b deletes it. An expired adapter, or
+  an actor overdue on a re-authentication, is queued as a disconnect that
+  names the session the housekeeper read and the deadline it found the
+  actor past (`Disconnect::due`): the plan supersedes it unless the actor
+  is still past that deadline, so a renewal or a re-authentication that
+  lands first wins. An adapter's disconnect asks the node it was docked at
+  to drop its authentication through the node's pending requests, as a
+  denylist add does. Before, the sweep sent `revokeAuthentication` itself
+  and removed the adapter outside the applier only once the node acked, so
+  a node that did not answer kept the adapter; now the removal is the
+  operation, and the node's revocation is desired state its worker
+  delivers. A disconnect the housekeeper queued is named
+  `service housekeeper` in the journal, its cause names the deadline, and
+  an expired adapter's reason is `Timeout`. A deadline whose disconnect was
+  refused, or could not be queued, is looked at again a second later. The
+  housekeeper mints no epoch and writes no registration; its only store
+  write is the pruning of a re-authentication obligation every connected
+  actor has met.
+- **One sender of authentication requests (J5a).** Every authentication
+  revocation and re-authentication request goes through the node's
+  pending requests (`node_auth`), and only the node's worker sends them.
+  The housekeeper asks an actor that still owes a re-authentication inside
+  its window again only at its cadence, and never records the request
+  itself: it queues one operation per node (`AskReauth`), naming the
+  node, the node's session as the pass read it and the newest generation
+  owed. The plan decides from what is held: it is superseded if the
+  node's session is not the one named or the generation is above the
+  published policy's, and otherwise asks the node and the adapters docked
+  at it that are still below the generation and have no request pending
+  (`AuthRequests::add_missing` keeps a pending entry's stamp, so a request
+  in flight is not sent twice). Only its apply records the request. So a
+  request never outlives the session it was about (a session end forgets
+  the node's requests on the applier, and a write outside it could put one
+  back for the next session), never goes to an actor that re-authenticated
+  or left since the read, and never precedes its policy's publish: an
+  install commits its obligation before it publishes, and a request
+  recorded before the publish could reach the node ahead of the new
+  services list. So the push's order (services list, then
+  re-authentication) covers every request. The ask changes memory only, so
+  its commit holds its outcome record and summary, and a restart, which
+  loses the pending requests, replays nothing: the first pass asks again. The worker sends the
+  pending requests in a task beside it, one such send at a time, aborted
+  when the worker exits: a node that lets these calls time out no longer
+  holds up its core-visa renewal and visa queues, which waited up to the
+  RPC timeout per batch at every heartbeat. The send reads its entries
+  where the push did, before the policy, and starts only once the node
+  holds the services list, so the read boundary of "Authentication
+  requests to nodes are desired state" holds. Each entry is its own call,
+  up to eight in flight at once, skipped if it is no longer pending under
+  its stamp, and removed when the node acks it: the node's count of a call
+  naming several actors cannot tell which it failed on (it skips what it
+  does not know), so a batch with an error acked nothing, and an acked
+  entry was sent again with the rest. Chosen over a shorter RPC timeout,
+  which would still stall the worker at every heartbeat, and over sending
+  the requests after the visa queues, which would still hold the next
+  visa push.
+- **A re-authentication deadline is bounded at load (J5a,
+  org-zpr/zl-zipline#365).** The install stamps its deadline in its
+  commit, so a `reauth_deadline` too long to stamp stopped the journal, or
+  panicked. The config refuses one above a hundred years, and the stamp
+  uses a checked add.
+
 ## Implementation status
 
 Nothing in this document is implemented on `main` yet; the work is tracked in
@@ -1452,7 +1537,12 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   VSS worker of the newest registration connected in its VS-API session:
   `VSSConnectRequest` carries the registration, and `ph`'s VSS handler
   refuses the rest (Design decisions, "The node fences VSS calls by
-  registration"). The authentication sweep
-  still sends its own revocations and re-authentication requests once per
-  sweep, until J5.
+  registration").
+- The housekeeper (J5a, org-zpr/zl-zipline#360) keeps the authentication
+  expiry and re-authentication deadlines on one timer and queues them as
+  disconnects, and every authentication request to a node goes through its
+  pending requests, sent beside its worker one entry per call (Design
+  decisions, "The housekeeper's deadlines are disconnects", "One sender of
+  authentication requests"). Attribute refresh, change notices and the
+  revocation ledger are unchanged until J5b.
 - Everything else in this document is still to come.

@@ -57,7 +57,8 @@ use libeval::attribute::key;
 use libeval::pubkey::decode_public_key;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard};
+use std::time::SystemTime;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use zpr::vsapi_types::PublicKey;
@@ -170,7 +171,14 @@ struct ActorRepoInner {
     /// `.await` (its guard is `!Send`, so doing so does not compile in a spawned
     /// task).
     image: RwLock<ActorImage>,
+    /// Called once a commit has applied, with the authentication expiry of
+    /// each actor it set ([ActorRepo::on_auth_expiry]). Unset in a store
+    /// with no housekeeper (most unit tests).
+    on_auth_expiry: OnceLock<AuthExpiryHook>,
 }
+
+/// See [ActorRepo::on_auth_expiry].
+type AuthExpiryHook = Box<dyn Fn(SystemTime) + Send + Sync>;
 
 /// Read-only handle on the actor store. It exposes only reads, all served from
 /// the in-memory image, so code holding an `ActorReader` (the policy manager)
@@ -471,9 +479,28 @@ impl ActorRepo {
                     backing: Arc::new(Mutex::new(())),
                     unsure: Default::default(),
                     image: RwLock::new(image),
+                    on_auth_expiry: OnceLock::new(),
                 }),
             },
         })
+    }
+
+    /// Install `hook`, called after every committed write with the
+    /// authentication expiry of each actor the write set, once the image
+    /// holds it. The visa service passes its housekeeper's
+    /// [crate::auth_sweep::Wake::wake_if_before], so an earlier expiry wakes
+    /// it whichever path wrote it: this is the one point the image changes
+    /// ([apply_committed]). The hook runs under `backing`, so it MUST be
+    /// synchronous and touch memory only, as `after` must
+    /// ([ActorReader::write]).
+    ///
+    /// ## Panics
+    /// If a hook is already installed: one store has one housekeeper.
+    pub fn on_auth_expiry(&self, hook: impl Fn(SystemTime) + Send + Sync + 'static) {
+        assert!(
+            self.reader.inner.on_auth_expiry.set(Box::new(hook)).is_ok(),
+            "the actor store's expiry hook is installed once"
+        );
     }
 
     /// A read-only handle on this store.
@@ -718,14 +745,33 @@ where
 }
 
 /// Apply `change` to the image once its commit has landed. The commit
-/// rewrote every unsure key from memory, so none is unsure any more. The
-/// caller holds `backing`.
+/// rewrote every unsure key from memory, so none is unsure any more. Then
+/// pass the authentication expiry of each actor it set to the store's hook
+/// ([ActorRepo::on_auth_expiry]): after the apply, so a housekeeper it wakes
+/// reads the new expiry. Every write reaches the image here, the journal's
+/// through [HeldActorWrites::apply] and every other through
+/// [ActorReader::write]. The caller holds `backing`.
 fn apply_committed(inner: &ActorRepoInner, change: Change) {
+    let expiries: Vec<SystemTime> = change
+        .actors
+        .values()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .actor
+                .as_ref()?
+                .get_authentication_expiration_with_gate()
+        })
+        .map(|(expiry, _gate)| expiry)
+        .collect();
     *inner
         .unsure
         .lock()
         .expect("actor unsure keys lock poisoned") = Keys::default();
     change.apply(&mut inner.image.write().expect("actor image lock poisoned"));
+    if let Some(hook) = inner.on_auth_expiry.get() {
+        expiries.into_iter().for_each(|expiry| hook(expiry));
+    }
 }
 
 /// Every actor write held off while another component commits an actor

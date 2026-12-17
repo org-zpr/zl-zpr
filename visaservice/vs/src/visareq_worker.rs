@@ -877,6 +877,10 @@ pub(crate) mod race_gate {
         /// The VSS worker's push, after it checked its registration and read
         /// what it sends, in one locked step.
         AfterSendCheck,
+        /// The housekeeper's re-authentication pass, after it read the
+        /// connected actors and before it asks a node again for those that
+        /// still owe a re-authentication, keyed by the node.
+        BeforeReauthAsk,
     }
 
     struct Gate {

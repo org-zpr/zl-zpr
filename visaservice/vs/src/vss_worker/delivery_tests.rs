@@ -364,54 +364,119 @@ async fn test_an_install_asks_each_node_to_reauthenticate_until_acked() {
     .await;
 }
 
-/// A reply that carries an error acks nothing (contract K1 makes a resend
-/// safe): for each kind of authentication request, `a` answers a call
-/// naming two actors with `ok`, one of two processed, and an error. Both
-/// stay pending, and once `a` acks they are sent again and removed.
+/// Each authentication request is acked on its own: `a` fails on `y`, as
+/// a node that fails part way through a request does, and acks `x`. `x` is
+/// acked once and never sent again, while `y` stays pending and is sent
+/// again at each push.
 #[tokio::test]
-async fn test_a_partial_auth_reply_with_an_error_acks_nothing() {
+async fn test_an_acked_auth_entry_is_not_sent_again() {
     local(async {
         let (h, nodes) = joined(&net(19)).await;
         let a = &nodes[1];
-        let actors: [IpAddr; 2] = [
-            "fd5a:5052:e4:13::98".parse().unwrap(),
-            "fd5a:5052:e4:13::99".parse().unwrap(),
-        ];
-        let pending = |kind| -> Vec<IpAddr> {
-            let mut addrs: Vec<IpAddr> = h
+        let x: IpAddr = "fd5a:5052:e4:13::98".parse().unwrap();
+        let y: IpAddr = "fd5a:5052:e4:13::99".parse().unwrap();
+
+        for kind in [AuthRequest::Revoke, AuthRequest::Reauthenticate] {
+            a.vss.refuse_auth_of(y);
+            h.asm.auth_requests.add(kind, a.addr, &[x, y]);
+            a.vss
+                .wait_for(&format!("{kind:?} of y sent three times"), |msgs| {
+                    (auth_calls(msgs, kind, y) >= 3).then_some(())
+                })
+                .await;
+            assert_eq!(
+                auth_calls(&a.vss.received(), kind, x),
+                1,
+                "{kind:?}: x was sent again after it was acked"
+            );
+            let pending: Vec<IpAddr> = h
                 .asm
                 .auth_requests
                 .pending(kind, &a.addr)
                 .iter()
                 .map(|(actor, _)| *actor)
                 .collect();
-            addrs.sort();
-            addrs
-        };
+            assert_eq!(pending, [y], "{kind:?}: only the refused entry is pending");
+            h.asm.auth_requests.forget(&a.addr);
+        }
+    })
+    .await;
+}
 
-        for kind in [AuthRequest::Revoke, AuthRequest::Reauthenticate] {
-            a.vss.set_reply(Reply::Partial);
-            h.asm.auth_requests.add(kind, a.addr, &actors);
-            a.vss
-                .wait_for(&format!("{kind:?}, answered in part"), |msgs| {
-                    (auth_calls(msgs, kind, actors[0]) > 0).then_some(())
-                })
-                .await;
-            tokio::time::sleep(HEARTBEATS).await;
-            assert_eq!(pending(kind), actors, "{kind:?}: a partial reply acked");
+/// A node that refuses its install's services list is not asked to
+/// re-authenticate until it acks the list, by the install or by the
+/// housekeeper: `a` refuses everything while an install declares an identity
+/// provider, and gets no `requestAuthentication`; once it acks, it gets the
+/// list, then the request.
+#[tokio::test]
+async fn test_a_refused_services_push_holds_the_reauth_request() {
+    local(async {
+        let base = net(23);
+        let (h, nodes) = joined(&base).await;
+        let a = &nodes[1];
+        let before = a.vss.received().len();
 
-            let partial = auth_calls(&a.vss.received(), kind, actors[0]);
-            a.vss.set_reply(Reply::Ack);
-            a.vss
-                .wait_for(&format!("{kind:?} sent again"), |msgs| {
-                    (auth_calls(msgs, kind, actors[0]) > partial).then_some(())
-                })
-                .await;
-            crate::test_harness::eventually(&format!("{kind:?} acked"), || async {
-                pending(kind).is_empty().then_some(())
+        a.vss.set_reply(Reply::Refuse);
+        assert!(h.install(&with_oidc(base, "idp")).await.is_success());
+        wait_services(&a.vss, &["idp"]).await;
+        tokio::time::sleep(HEARTBEATS).await;
+        let refused = a.vss.received().split_off(before);
+        assert_eq!(
+            auth_calls(&refused, AuthRequest::Reauthenticate, a.addr),
+            0,
+            "a was asked to re-authenticate while refusing the services list: {refused:?}"
+        );
+
+        a.vss.set_reply(Reply::Ack);
+        crate::test_harness::eventually("a acked the request", || async {
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Reauthenticate, &a.addr)
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+        let after = a.vss.received().split_off(before);
+        assert!(auth_calls(&after, AuthRequest::Reauthenticate, a.addr) > 0);
+        assert_reauth_follows_services(&after, a.addr, &["idp"]);
+    })
+    .await;
+}
+
+/// A node that lets its authentication calls time out holds up none of the
+/// worker's other sends: while `b` holds an authentication revocation
+/// unanswered, a visa through it is still delivered to it at once.
+#[tokio::test]
+async fn test_a_hanging_auth_request_does_not_delay_visa_delivery() {
+    local(async {
+        let base = net(24).service("b", "web", 80).allow("web", 80);
+        let (h, nodes) = joined(&base).await;
+        let (a, b) = (&nodes[1], &nodes[2]);
+        let adapter: IpAddr = "fd5a:5052:e4:18::99".parse().unwrap();
+
+        b.vss.set_reply(Reply::HangAuth);
+        h.asm
+            .auth_requests
+            .add(AuthRequest::Revoke, b.addr, &[adapter]);
+        b.vss
+            .wait_for("the revocation, held", |msgs| {
+                (auth_calls(msgs, AuthRequest::Revoke, adapter) > 0).then_some(())
             })
             .await;
-        }
+
+        let id = a.visa(b.addr, 80).await.issuer_id;
+        crate::test_harness::eventually_within(
+            &format!("b sent visa {id} while its auth call hangs"),
+            Duration::from_secs(3),
+            || async {
+                b.vss
+                    .received()
+                    .iter()
+                    .any(|m| matches!(m, NodeMsg::Grant(v) if v.issuer_id == id))
+                    .then_some(())
+            },
+        )
+        .await;
     })
     .await;
 }
@@ -436,7 +501,8 @@ async fn test_a_replaced_worker_sends_nothing() {
         let stub = StubVss::default();
         let handle = super::vss_open_handle(stub.serve(), old).await.unwrap();
         let mut acked = super::Acked::default();
-        super::do_housekeeping(&mut acked, &h.asm, &vss_of(a.addr), old, &handle).await;
+        let mut auth = super::AuthSend::default();
+        super::do_housekeeping(&mut acked, &mut auth, &h.asm, &vss_of(a.addr), old, &handle).await;
         assert!(
             stub.received().is_empty(),
             "the replaced worker sent {:?}",
@@ -997,6 +1063,48 @@ async fn test_a_reauth_request_never_rides_with_an_older_services_list() {
         let after = a.vss.received().split_off(before);
         assert!(auth_calls(&after, AuthRequest::Reauthenticate, a.addr) > 0);
         assert_reauth_follows_services(&after, a.addr, &["idp"]);
+    })
+    .await;
+}
+
+/// A send keeps a bounded number of authentication calls in flight: with
+/// many entries pending and `b` holding every authentication call, `b` gets
+/// exactly that many calls until it answers.
+#[tokio::test]
+async fn test_an_auth_send_keeps_a_bounded_number_of_calls_in_flight() {
+    local(async {
+        let (h, nodes) = joined(&net(25)).await;
+        let b = &nodes[2];
+        let actors: Vec<IpAddr> = (1..=20)
+            .map(|i| format!("fd5a:5052:e4:19::{i:x}").parse().unwrap())
+            .collect();
+
+        b.vss.set_reply(Reply::HangAuth);
+        h.asm
+            .auth_requests
+            .add(AuthRequest::Revoke, b.addr, &actors);
+        let held = |msgs: &[NodeMsg]| {
+            msgs.iter()
+                .filter(|m| matches!(m, NodeMsg::RevokeAuth(_)))
+                .count()
+        };
+        b.vss
+            .wait_for("the first calls, held", |msgs| {
+                (held(msgs) > 0).then_some(())
+            })
+            .await;
+        tokio::time::sleep(HEARTBEATS).await;
+        assert_eq!(held(&b.vss.received()), super::AUTH_CALLS_IN_FLIGHT);
+
+        b.vss.set_reply(Reply::Ack);
+        crate::test_harness::eventually("every revocation acked", || async {
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Revoke, &b.addr)
+                .is_empty()
+                .then_some(())
+        })
+        .await;
     })
     .await;
 }

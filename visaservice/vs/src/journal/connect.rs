@@ -347,7 +347,8 @@ fn plan_node(asm: &Assembly, via: IpAddr, actor: Actor) -> Result<Plan, String> 
 
 /// Bring memory in line with a connect whose commit has landed at
 /// `position`, and return the connected actor. Synchronous: nothing can come
-/// between the store and memory.
+/// between the store and memory. An adapter's connect wakes the housekeeper,
+/// which keeps its authentication expiry ([crate::auth_sweep]).
 fn apply(
     asm: &Assembly,
     topo: &TopoOps<'_>,

@@ -52,6 +52,39 @@ pub struct Disconnect {
     /// disconnect is superseded if not. `None` for the visa service's own
     /// disconnects.
     pub asked_by: Option<AskedBy>,
+    /// The deadline the housekeeper found the actor past
+    /// ([crate::auth_sweep]): the disconnect is superseded unless the actor is
+    /// still past it ([Due::still_due]), so a renewal or a re-authentication
+    /// that lands first wins. A disconnect with a deadline also asks the
+    /// node an adapter was docked at to drop its authentication
+    /// ([revoke_undocked_auths]). `None` for every other disconnect.
+    pub due: Option<Due>,
+}
+
+/// A deadline an actor is past, which a disconnect the housekeeper queues
+/// for it carries ([Disconnect::due]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// Its authentication expired at this time.
+    AuthExpired(std::time::SystemTime),
+    /// It owes a re-authentication under this policy generation (vinst),
+    /// whose deadline has passed.
+    Reauth(u64),
+}
+
+impl Due {
+    /// Whether `actor` is still past this deadline: its authentication
+    /// expires no later than the expiry the housekeeper saw (a renewal moves
+    /// it later), or its `zpr.vinst` is still below the generation it owes
+    /// (a re-authentication raises it).
+    fn still_due(&self, actor: &Actor) -> bool {
+        match self {
+            Due::AuthExpired(expired) => actor
+                .get_authentication_expiration_with_gate()
+                .is_some_and(|(expiry, _gate)| expiry <= *expired),
+            Due::Reauth(vinst) => crate::auth_sweep::actor_vinst(actor) < *vinst,
+        }
+    }
 }
 
 /// A node that asks for a disconnect: its address and session, and its
@@ -136,6 +169,7 @@ impl Disconnect {
             reason,
             departure: None,
             asked_by: None,
+            due: None,
         }
     }
 }
@@ -151,22 +185,6 @@ pub async fn disconnect(
     by: Requester,
 ) -> Result<Outcome, ServiceError> {
     let request = Disconnect::of(addr, session_of(asm, &addr), reason);
-    disconnect_session(asm, request, by).await
-}
-
-/// Disconnect `actor`, ending the session it carries, and wait for the
-/// outcome: for a caller that decided on the actor as it read it, so a
-/// session started since is left alone. See [disconnect_session].
-pub async fn disconnect_actor(
-    asm: &Arc<Assembly>,
-    actor: &Actor,
-    reason: vsapi::DisconnectReason,
-    by: Requester,
-) -> Result<Outcome, ServiceError> {
-    let Some(addr) = actor.get_zpr_addr() else {
-        return Ok(Outcome::Superseded("the actor has no address".into()));
-    };
-    let request = Disconnect::of(*addr, actor_session(actor).map(str::to_string), reason);
     disconnect_session(asm, request, by).await
 }
 
@@ -342,7 +360,11 @@ pub(super) async fn run(
         if let Some(token) = request.departure {
             asm.topo_mgr.take_departure(&topo, &request.addr, token);
         }
-        apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
+        if request.due.is_some() {
+            revoke_undocked_auths(asm, &topo, teardown, &actor_writes, &visa_writes);
+        } else {
+            apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
+        }
         log_disconnected(&request.addr, request.reason, committed.position);
     } else {
         debug!(target: JOURNAL, "disconnect of {} at position {}: {:?}", request.addr, committed.position, committed.outcome);
@@ -420,6 +442,13 @@ fn plan(
     };
     if actor_session(&actor) != request.session.as_deref() {
         return Plan::none(Outcome::Superseded("its session has ended".into()));
+    }
+    if let Some(due) = &request.due
+        && !due.still_due(&actor)
+    {
+        return Plan::none(Outcome::Superseded(
+            "it renewed or re-authenticated since it was found past its deadline".into(),
+        ));
     }
     if let Some(token) = request.departure
         && (!asm.topo_mgr.departure_pending(topo, &addr, token)
@@ -565,13 +594,21 @@ fn plan_visas_only(asm: &Assembly, request: &Disconnect, visa_writes: &HeldVisaW
 }
 
 /// The summary fields of a disconnect: the actor, the session generation it
-/// ends, its reason, and the visas it revoked.
+/// ends, its reason and the deadline it was queued for, and the visas it
+/// revoked.
 fn about(request: &Disconnect, plan: &Plan) -> About {
     About {
         kind: "disconnect",
         actors: vec![request.addr],
         epoch: Some(crate::link_state::session_epoch(request.session.as_deref())),
-        cause: Some(format!("{:?}", request.reason)),
+        cause: Some(match request.due {
+            None => format!("{:?}", request.reason),
+            Some(Due::AuthExpired(_)) => format!("{:?}: authentication expired", request.reason),
+            Some(Due::Reauth(vinst)) => format!(
+                "{:?}: no re-authentication under vinst {vinst} by the deadline",
+                request.reason
+            ),
+        }),
         invalidated: plan
             .teardown
             .as_ref()
@@ -625,5 +662,39 @@ pub(super) fn apply_teardown(
     }
     for adapter in &teardown.undocked {
         asm.actor_mgr.forget_docking(adapter);
+    }
+}
+
+/// Apply `teardown`, as [apply_teardown] does, and ask each node that stays
+/// to drop the authentication of the adapters it undocked from it: the
+/// request is recorded for the node ([crate::node_auth]) and its worker is
+/// nudged, which sends it until the node acks it. Used by the operations
+/// that remove an adapter the node did not ask to remove: a denylist add,
+/// and a disconnect the housekeeper queued for a deadline.
+pub(super) fn revoke_undocked_auths(
+    asm: &Assembly,
+    topo: &TopoOps<'_>,
+    teardown: Teardown,
+    actor_writes: &HeldActorWrites,
+    visa_writes: &HeldVisaWrites<'_>,
+) {
+    // Read before the teardown forgets the dockings. A node the teardown
+    // removes takes its adapters' authentications with it.
+    let departing: std::collections::HashSet<IpAddr> = teardown.targets.iter().copied().collect();
+    let mut by_node: std::collections::BTreeMap<IpAddr, Vec<IpAddr>> = Default::default();
+    for adapter in teardown.undocked_adapters() {
+        if let Some(node) = asm.actor_mgr.get_docking_node_for_adapter(adapter)
+            && !departing.contains(&node)
+        {
+            by_node.entry(node).or_default().push(*adapter);
+        }
+    }
+    apply_teardown(asm, topo, teardown, actor_writes, visa_writes);
+    for (node, adapters) in by_node {
+        asm.auth_requests
+            .add(crate::node_auth::AuthRequest::Revoke, node, &adapters);
+        if let Some(handle) = asm.node_topologies.worker(&node) {
+            handle.nudge();
+        }
     }
 }

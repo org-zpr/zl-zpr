@@ -1,5 +1,6 @@
 //! Each node's VSS service is managed by a worker here on the VS side.
 
+use futures::StreamExt;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -48,6 +49,35 @@ struct Acked {
     services: Option<Vec<ServiceDescriptor>>,
 }
 
+/// The worker's send of pending authentication requests, while it runs
+/// ([send_auth_requests]). It runs beside the worker, not in it, so a node
+/// that lets those calls time out holds up nothing else the worker sends:
+/// its configuration, services and topology, its core-visa renewal, and its
+/// visa queues. At most one runs at a time, and the worker aborts it when it
+/// exits.
+#[derive(Default)]
+struct AuthSend(Option<tokio::task::JoinHandle<()>>);
+
+impl AuthSend {
+    /// Whether a send is still running.
+    fn running(&self) -> bool {
+        self.0.as_ref().is_some_and(|send| !send.is_finished())
+    }
+}
+
+impl Drop for AuthSend {
+    /// Abort a send still running: its worker is gone.
+    fn drop(&mut self) {
+        if let Some(send) = self.0.take() {
+            send.abort();
+        }
+    }
+}
+
+/// How many authentication calls one send keeps in flight at once
+/// ([send_auth_requests]).
+const AUTH_CALLS_IN_FLIGHT: usize = 8;
+
 /// The first wait before a worker tries a failed connect again, and the
 /// longest: each failure doubles it up to the longest.
 const CONNECT_RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -82,7 +112,16 @@ pub async fn vss_worker_loop(
 
     info!(target: VSS, "now connected to VSS at {}", node_addr);
     let mut acked = Acked::default();
-    do_housekeeping(&mut acked, &asm, &node_addr, registration, &vss_handle).await;
+    let mut auth = AuthSend::default();
+    do_housekeeping(
+        &mut acked,
+        &mut auth,
+        &asm,
+        &node_addr,
+        registration,
+        &vss_handle,
+    )
+    .await;
 
     let ping_timeout = tokio::time::sleep(config::VSS_PING_INTERVAL);
     tokio::pin!(ping_timeout);
@@ -115,20 +154,8 @@ pub async fn vss_worker_loop(
                             asm.counters.incr(CounterType::VssErrors);
                         }
                     }
-                    VssCmd::RevokeAuthsByZprAddr(zpr_addrs, resp_tx) => {
-                        if let Err(e) = resp_tx.send(vss_do_revoke_auths(&vss_handle, &zpr_addrs).await) {
-                            error!(target: VSS, "failed to send response for revoke-auths command: {:?}", e);
-                            asm.counters.incr(CounterType::VssErrors);
-                        }
-                    }
-                    VssCmd::RequestAuthsByZprAddr(zpr_addrs, resp_tx) => {
-                        if let Err(e) = resp_tx.send(vss_do_request_auths(&vss_handle, &zpr_addrs).await) {
-                            error!(target: VSS, "failed to send response for request-auths command: {:?}", e);
-                            asm.counters.incr(CounterType::VssErrors);
-                        }
-                    }
                     VssCmd::Push => {
-                        push_desired(&mut acked, &asm, &node, registration, &vss_handle).await;
+                        push_desired(&mut acked, &mut auth, &asm, &node, registration, &vss_handle).await;
                     }
                 }
             }
@@ -138,7 +165,7 @@ pub async fn vss_worker_loop(
                     info!(target: VSS, "VSS worker for {node_addr} under registration {registration} is no longer the node's; exiting");
                     break;
                 }
-                do_housekeeping(&mut acked, &asm, &node_addr, registration, &vss_handle).await;
+                do_housekeeping(&mut acked, &mut auth, &asm, &node_addr, registration, &vss_handle).await;
             }
 
             () = &mut ping_timeout => {
@@ -237,12 +264,6 @@ async fn connect_while_current(
 fn refuse_command(cmd: VssCmd) {
     match cmd {
         VssCmd::PushVisas(_, resp_tx) => {
-            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
-        }
-        VssCmd::RevokeAuthsByZprAddr(_, resp_tx) => {
-            let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
-        }
-        VssCmd::RequestAuthsByZprAddr(_, resp_tx) => {
             let _ = resp_tx.send(Err(VssSyncError::ConnClosed));
         }
         VssCmd::Stop() | VssCmd::Push => {}
@@ -367,13 +388,14 @@ async fn vss_open_handle(
 /// pending visa and revoke queues.
 async fn do_housekeeping(
     acked: &mut Acked,
+    auth: &mut AuthSend,
     asm: &Arc<Assembly>,
     vss_addr: &SocketAddr,
     registration: u64,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
     let node_addr = &vss_addr.ip();
-    push_desired(acked, asm, node_addr, registration, vss_handle).await;
+    push_desired(acked, auth, asm, node_addr, registration, vss_handle).await;
     if !is_current(asm, node_addr, registration) {
         return;
     }
@@ -410,9 +432,9 @@ async fn do_housekeeping(
 /// from current state now: its configuration and its services list, each
 /// sent while it differs from what the node last acked ([Acked]), its
 /// topology ([send_topology]), then the authentication revocations and
-/// re-authentication requests pending for it ([send_auth_requests]). Called
-/// at every heartbeat and on a [VssCmd::Push]; a part that fails is sent
-/// again the next time.
+/// re-authentication requests pending for it, which a send beside the worker
+/// carries ([AuthSend]). Called at every heartbeat and on a [VssCmd::Push]; a
+/// part that fails is sent again the next time.
 ///
 /// The policy and the topology are read in one locked step with the check
 /// that this worker's registration is current
@@ -423,13 +445,17 @@ async fn do_housekeeping(
 /// The pending authentication requests are read before that step (their
 /// lock comes first), and the re-authentication requests are sent only once
 /// the node holds the services list built from that step's policy. An
-/// install publishes its policy before it records its requests, so a request
-/// read first was recorded under the policy read after it or an older one:
-/// the node is never asked to re-authenticate ahead of its install's
-/// services list. A node that has not acked the list keeps the requests
-/// pending for the next push. Revocations do not depend on the list.
+/// install publishes its policy before it records its requests, and the
+/// housekeeper records one only for an install already published
+/// ([crate::auth_sweep]), so a request read first was recorded under the
+/// policy read after it or an older one: the node is never asked to
+/// re-authenticate ahead of the services list. A node that has not acked
+/// the list keeps the requests pending for the next push. Revocations do not
+/// depend on the list. While an earlier send is still running, the requests
+/// stay pending for the push after it ends.
 async fn push_desired(
     acked: &mut Acked,
+    auth: &mut AuthSend,
     asm: &Arc<Assembly>,
     node_addr: &IpAddr,
     registration: u64,
@@ -457,51 +483,85 @@ async fn push_desired(
     if let Some((version, links)) = deliverable.topology {
         send_topology(asm, node_addr, registration, version, &links, vss_handle).await;
     }
+    if auth.running() {
+        return;
+    }
     let mut batches = vec![(AuthRequest::Revoke, revokes)];
     if holds_services {
         batches.push((AuthRequest::Reauthenticate, reauths));
     }
-    for (kind, sent) in batches {
-        if !is_current(asm, node_addr, registration) {
-            return;
-        }
-        send_auth_requests(asm, node_addr, registration, kind, &sent, vss_handle).await;
-    }
-}
-
-/// Send `node_addr` the batch `sent` of requests of `kind` pending for it
-/// ([crate::node_auth::AuthRequests::pending]), and remove them once it acks under the
-/// worker's `registration`, if that is still current: an ack from a VSS a
-/// later registration replaced counts for nothing, as a topology ack does. An
-/// answered request is acked whole: the node skips the addresses it does not
-/// know (contract K1), and would skip them again. A reply that carries an
-/// error, even one that processed some ([auth_ack]), a refusal or a failed call
-/// leaves them all pending, for the next push.
-async fn send_auth_requests(
-    asm: &Assembly,
-    node_addr: &IpAddr,
-    registration: u64,
-    kind: AuthRequest,
-    sent: &crate::node_auth::Pending,
-    vss_handle: &v1::v_s_s_handle::Client,
-) {
-    if sent.is_empty() {
+    batches.retain(|(_, sent)| !sent.is_empty());
+    if batches.is_empty() {
         return;
     }
-    let addrs: Vec<IpAddr> = sent.iter().map(|(addr, _)| *addr).collect();
+    auth.0 = Some(tokio::task::spawn_local(send_auth_requests(
+        asm.clone(),
+        *node_addr,
+        registration,
+        batches,
+        vss_handle.clone(),
+    )));
+}
+
+/// Send `node` each entry of `batches`, the requests of a kind pending for
+/// it ([crate::node_auth::AuthRequests::pending]), each in a call of its own
+/// ([send_auth_request]), up to [AUTH_CALLS_IN_FLIGHT] at once: a node that
+/// lets the calls time out costs the send one RPC timeout per that many
+/// entries, not one per entry, and a large batch does not flood the
+/// connection its visa calls share.
+async fn send_auth_requests(
+    asm: Arc<Assembly>,
+    node: IpAddr,
+    registration: u64,
+    batches: Vec<(AuthRequest, crate::node_auth::Pending)>,
+    vss_handle: v1::v_s_s_handle::Client,
+) {
+    let sends = batches
+        .iter()
+        .flat_map(|(kind, sent)| sent.iter().map(move |entry| (*kind, *entry)))
+        .map(|(kind, entry)| send_auth_request(&asm, node, registration, kind, entry, &vss_handle));
+    futures::stream::iter(sends)
+        .buffer_unordered(AUTH_CALLS_IN_FLIGHT)
+        .collect::<Vec<()>>()
+        .await;
+}
+
+/// Send `node` the request of `kind` for one pending `entry`, in a call of
+/// its own, so it is acked on its own and an entry the node acked is never
+/// sent again: the node answers a call naming several actors with a count
+/// that cannot tell which of them it failed on (it skips the addresses it
+/// does not know, contract K1). Nothing is sent if the worker's
+/// `registration` is no longer current, or the entry is no longer pending
+/// under its stamp (an earlier send acked it after the push read it). The
+/// entry is removed once the node acks it under `registration`, if that is
+/// still current: an ack from a VSS a later registration replaced counts for
+/// nothing, as a topology ack does. A reply that carries an error, a refusal
+/// or a failed call leaves the entry pending, for the next push.
+async fn send_auth_request(
+    asm: &Assembly,
+    node: IpAddr,
+    registration: u64,
+    kind: AuthRequest,
+    entry: (IpAddr, u64),
+    vss_handle: &v1::v_s_s_handle::Client,
+) {
+    if !is_current(asm, &node, registration) || !asm.auth_requests.is_pending(kind, &node, &entry) {
+        return;
+    }
+    let addrs = [entry.0];
     let answered = match kind {
         AuthRequest::Revoke => vss_do_revoke_auths(vss_handle, &addrs).await,
         AuthRequest::Reauthenticate => vss_do_request_auths(vss_handle, &addrs).await,
     };
     match answered {
-        Ok(processed) => {
-            debug!(target: VSS, "node {node_addr} acked {kind:?} of {processed} of {:?}", addrs);
-            asm.auth_requests.acked(kind, node_addr, sent, || {
-                is_current(asm, node_addr, registration)
+        Ok(_) => {
+            debug!(target: VSS, "node {node} acked {kind:?} of {}", entry.0);
+            asm.auth_requests.acked(kind, &node, &[entry], || {
+                is_current(asm, &node, registration)
             });
         }
         Err(e) => {
-            warn!(target: VSS, "node {node_addr} did not ack {kind:?} of {addrs:?}, sending it again: {e}");
+            warn!(target: VSS, "node {node} did not ack {kind:?} of {}, sending it again: {e}", entry.0);
             asm.counters.incr(CounterType::VssErrors);
         }
     }

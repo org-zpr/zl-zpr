@@ -301,6 +301,9 @@ async fn main() -> std::process::ExitCode {
             .await;
         }
     };
+    // The housekeeper's wake: the actor store wakes it for an earlier
+    // authentication expiry at every write (zl-zipline#360).
+    let housekeeper = auth_sweep::Wake::for_store(&actor_repo);
     let actor_mgr = ActorMgr::new(
         actor_repo.clone(),
         db::NodeRepo::new(db_handle.clone()),
@@ -496,6 +499,7 @@ async fn main() -> std::process::ExitCode {
         lan_candidates: Default::default(),
         node_topologies: Default::default(),
         auth_requests: Default::default(),
+        housekeeper,
         revocations,
         journal,
         denylist,
@@ -616,12 +620,12 @@ async fn main() -> std::process::ExitCode {
         config::MAX_VISA_REQUEST_WORKERS,
     ));
 
-    // Periodic authentication-expiry sweep (zipline#44): notice actors whose
-    // authentication ran out, revoke on the docking node, drop them from the
-    // store. MIN_VISA_LIFETIME is fine-grained enough that a revocation lands
-    // inside the shortest possible visa lifetime.
-    let _auth_sweeper =
-        auth_sweep::spawn_auth_expiry_sweeper(asm.clone(), config::MIN_VISA_LIFETIME);
+    // The housekeeper (zl-zipline#360): disconnects adapters whose
+    // authentication ran out (zipline#44) and actors that missed a policy
+    // install's re-authentication deadline (zipline#123), each at its
+    // deadline. MIN_VISA_LIFETIME is its cadence, at which it also kicks the
+    // revocation reconciler.
+    let _housekeeper = auth_sweep::spawn_housekeeper(asm.clone(), config::MIN_VISA_LIFETIME);
 
     // zl-zipline#285, Q3: one line that says the visa service is ready.
     info!(

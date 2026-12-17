@@ -677,7 +677,7 @@ impl Harness {
                 config::MAX_VISA_REQUEST_WORKERS,
             ),
         ));
-        tasks.push(crate::auth_sweep::spawn_auth_expiry_sweeper(
+        tasks.push(crate::auth_sweep::spawn_housekeeper(
             asm.clone(),
             SWEEP_PERIOD,
         ));
@@ -1366,6 +1366,10 @@ pub(crate) enum Reply {
     /// Hold every call, answering none until the reply is changed: then each
     /// held call is answered as the new reply says.
     Hang,
+    /// Hold every authentication call (`revokeAuthentication`,
+    /// `requestAuthentication`) as [Reply::Hang] does, and acknowledge every
+    /// other call.
+    HangAuth,
 }
 
 /// What a [StubVss] shares between the test and the service's VSS worker thread.
@@ -1378,6 +1382,8 @@ struct StubState {
     connect_registrations: Mutex<Vec<u64>>,
     /// How to answer; a held call waits on it (see [Reply::Hang]).
     reply: tokio::sync::watch::Sender<Reply>,
+    /// Actors whose authentication calls are refused ([StubVss::refuse_auth_of]).
+    refused_auth: Mutex<Vec<IpAddr>>,
 }
 
 impl Default for StubState {
@@ -1388,6 +1394,7 @@ impl Default for StubState {
             conns: Mutex::default(),
             connect_registrations: Mutex::default(),
             reply: tokio::sync::watch::Sender::new(Reply::Ack),
+            refused_auth: Mutex::default(),
         }
     }
 }
@@ -1415,6 +1422,13 @@ impl StubVss {
     /// Answer every later call (but `ping`) as `reply` says.
     pub(crate) fn set_reply(&self, reply: Reply) {
         self.state.reply.send_replace(reply);
+    }
+
+    /// Refuse every authentication call that names `actor`, as a node that
+    /// fails on it does: the call is answered `ok` with the actors before it
+    /// processed, and an error.
+    pub(crate) fn refuse_auth_of(&self, actor: IpAddr) {
+        self.state.refused_auth.lock().unwrap().push(actor);
     }
 
     /// Every call received so far, in order.
@@ -1550,16 +1564,33 @@ impl StubVssHandle {
     /// Returns how to answer: never [Reply::Hang].
     async fn receive(&self, msgs: Vec<NodeMsg>) -> Reply {
         let now = tokio::time::Instant::now();
+        let auth = msgs
+            .iter()
+            .any(|m| matches!(m, NodeMsg::RevokeAuth(_) | NodeMsg::RequestAuth(_)));
         self.state
             .received
             .lock()
             .unwrap()
             .extend(msgs.into_iter().map(|msg| (now, msg)));
         let mut reply = self.state.reply.subscribe();
-        match reply.wait_for(|r| *r != Reply::Hang).await {
+        let held = |r: &Reply| *r == Reply::Hang || (auth && *r == Reply::HangAuth);
+        match reply.wait_for(|r| !held(r)).await {
+            Ok(answer) if *answer == Reply::HangAuth => Reply::Ack,
             Ok(answer) => *answer,
             // The stub is gone: never answer.
             Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// Answer an authentication call naming `addrs` that `reply` would
+    /// acknowledge, as a node that fails on the first actor of
+    /// [StubVss::refuse_auth_of] does, if one is named: `ok` with the actors
+    /// before it processed, and an error.
+    fn auth_ack(&self, ack: vsapi::ack::Builder<'_>, reply: Reply, addrs: &[IpAddr]) {
+        let refused = self.state.refused_auth.lock().unwrap().clone();
+        match addrs.iter().position(|a| refused.contains(a)) {
+            Some(first) if reply == Reply::Ack => Self::refuse_from(ack, first as u32),
+            _ => Self::ack(ack, reply, addrs.len() as u32),
         }
     }
 
@@ -1573,8 +1604,13 @@ impl StubVssHandle {
                 return;
             }
             Reply::Partial => count.saturating_sub(1),
-            Reply::Refuse | Reply::Hang => 0,
+            Reply::Refuse | Reply::Hang | Reply::HangAuth => 0,
         };
+        Self::refuse_from(ack, processed);
+    }
+
+    /// Fill an `Ack` with `processed` items processed and an error.
+    fn refuse_from(mut ack: vsapi::ack::Builder<'_>, processed: u32) {
         ack.set_ok(processed > 0);
         ack.set_processed(processed);
         let mut err = ack.init_error();
@@ -1630,9 +1666,8 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
         mut results: vsapi::v_s_s_handle::RevokeAuthenticationResults,
     ) -> Result<(), capnp::Error> {
         let addrs = decode_addrs(params.get()?.get_addrs()?)?;
-        let count = addrs.len() as u32;
-        let reply = self.receive(vec![NodeMsg::RevokeAuth(addrs)]).await;
-        Self::ack(results.get().init_ack(), reply, count);
+        let reply = self.receive(vec![NodeMsg::RevokeAuth(addrs.clone())]).await;
+        self.auth_ack(results.get().init_ack(), reply, &addrs);
         Ok(())
     }
 
@@ -1702,9 +1737,10 @@ impl vsapi::v_s_s_handle::Server for StubVssHandle {
         mut results: vsapi::v_s_s_handle::RequestAuthenticationResults,
     ) -> Result<(), capnp::Error> {
         let addrs = decode_addrs(params.get()?.get_addrs()?)?;
-        let count = addrs.len() as u32;
-        let reply = self.receive(vec![NodeMsg::RequestAuth(addrs)]).await;
-        Self::ack(results.get().init_ack(), reply, count);
+        let reply = self
+            .receive(vec![NodeMsg::RequestAuth(addrs.clone())])
+            .await;
+        self.auth_ack(results.get().init_ack(), reply, &addrs);
         Ok(())
     }
 }

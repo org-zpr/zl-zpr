@@ -28,7 +28,7 @@
 //!
 //! Each kind of operation has its own module that plans, commits and applies
 //! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist],
-//! [install], [register_vss], [topology]). After an operation that can change
+//! [install], [register_vss], [topology], [ask_reauth]). After an operation that can change
 //! a node's links, the applier recomputes them ([refresh_topologies]).
 //!
 //! # The interim rule
@@ -46,6 +46,7 @@
 //! its outcome record in the store, or the applier does when it takes the
 //! retry from the queue, and nothing is applied twice.
 
+pub(crate) mod ask_reauth;
 pub(crate) mod bootstrap;
 pub(crate) mod connect;
 pub(crate) mod denylist;
@@ -76,12 +77,13 @@ use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use mark::InvalidationMark;
 
+pub use ask_reauth::{AskReauth, ask_reauth};
 pub use bootstrap::{Bootstrap, bootstrap};
 pub use connect::{Connect, connect};
 pub use denylist::{Denylist, change_denylist};
 #[cfg(test)]
 pub use disconnect::disconnect;
-pub use disconnect::{Disconnect, disconnect_actor, disconnect_session};
+pub use disconnect::{Disconnect, Due, disconnect_session};
 pub use install::{Install, install};
 pub use join::{Join, join};
 pub use link_state::{LinkStates, report_link_states};
@@ -232,14 +234,21 @@ pub enum OpKind {
     Repropose(Repropose),
     /// A node's link-state report: its `reportLinkStates` ([link_state]).
     LinkStates(LinkStates),
+    /// The housekeeper's ask that a node re-authenticate the actors that
+    /// still owe it after a policy install ([ask_reauth]).
+    AskReauth(AskReauth),
 }
 
 impl OpKind {
     /// Whether applying an operation of this kind can change the links the
     /// visa service gives a node ([crate::node_topology]): every kind but
-    /// those that only concern adapters.
+    /// those that only concern adapters, and the re-authentication ask,
+    /// which records only authentication requests.
     fn can_change_topology(&self) -> bool {
-        !matches!(self, OpKind::Connect(_) | OpKind::Reauthorize(_))
+        !matches!(
+            self,
+            OpKind::Connect(_) | OpKind::Reauthorize(_) | OpKind::AskReauth(_)
+        )
     }
 }
 
@@ -1093,6 +1102,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::TopologyAck(ack) => topology::run_ack(asm, op, ack).await,
         OpKind::Repropose(request) => topology::run_repropose(asm, op, request).await,
         OpKind::LinkStates(report) => link_state::run(asm, op, report).await,
+        OpKind::AskReauth(request) => ask_reauth::run(asm, op, request).await,
     }
 }
 
@@ -2564,6 +2574,7 @@ mod tests {
                         reason: DisconnectReason::Admin,
                         departure: None,
                         asked_by: None,
+                        due: None,
                     };
                     disconnect_session(&asm, request, Requester::Service("measurement")).await
                 })

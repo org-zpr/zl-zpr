@@ -60,6 +60,10 @@ pub struct Assembly {
     /// node is to be sent, until it acks them. In memory only. See
     /// [crate::node_auth].
     pub auth_requests: crate::node_auth::AuthRequests,
+    /// Wakes the housekeeper before its next deadline. The actor store
+    /// holds it too, and wakes it for an earlier authentication expiry at
+    /// every actor write. See [crate::auth_sweep::Wake].
+    pub housekeeper: Arc<crate::auth_sweep::Wake>,
     /// Durable visa-revocation obligations and the barrier that orders their writers
     /// against the reconciler (zl-zipline#289). See [crate::revocation].
     pub revocations: Arc<RevocationLedger>,
@@ -256,6 +260,7 @@ pub mod tests {
         let policy_repo = PolicyRepo::new(db_handle.clone());
 
         let actor_repo = ActorRepo::new(db_handle.clone()).await.unwrap();
+        let housekeeper = crate::auth_sweep::Wake::for_store(&actor_repo);
         let node_repo = NodeRepo::new(db_handle.clone());
         let visa_repo = VisaRepo::new(db_handle.clone(), 1).await.unwrap();
 
@@ -330,6 +335,7 @@ pub mod tests {
             lan_candidates: Default::default(),
             node_topologies: Default::default(),
             auth_requests: Default::default(),
+            housekeeper,
             revocations: Arc::new(RevocationLedger::new(
                 db_handle_for_tests.clone(),
                 ledger_actor_reader,

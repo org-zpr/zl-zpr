@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use tracing::{debug, info, warn};
 
-use super::disconnect::{Teardown, apply_teardown, docked_adapters, plan_teardown};
+use super::disconnect::{Teardown, docked_adapters, plan_teardown, revoke_undocked_auths};
 use super::{About, Committed, Invalidated, OpId, OpKind, Operation, Outcome, Reply, Requester};
 use crate::assembly::Assembly;
 use crate::db::{BootstrapDenylist, DbOp};
@@ -434,24 +434,7 @@ fn apply(
     let Some(teardown) = plan.teardown else {
         return;
     };
-    // Read before the teardown forgets the dockings.
-    let departing: std::collections::HashSet<IpAddr> = teardown.targets.iter().copied().collect();
-    let mut by_node: std::collections::BTreeMap<IpAddr, Vec<IpAddr>> = Default::default();
-    for adapter in teardown.undocked_adapters() {
-        if let Some(node) = asm.actor_mgr.get_docking_node_for_adapter(adapter)
-            && !departing.contains(&node)
-        {
-            by_node.entry(node).or_default().push(*adapter);
-        }
-    }
-    apply_teardown(asm, topo, teardown, actor_writes, visa_writes);
-    for (node, adapters) in by_node {
-        asm.auth_requests
-            .add(crate::node_auth::AuthRequest::Revoke, node, &adapters);
-        if let Some(handle) = asm.node_topologies.worker(&node) {
-            handle.nudge();
-        }
-    }
+    revoke_undocked_auths(asm, topo, teardown, actor_writes, visa_writes);
 }
 
 #[cfg(test)]

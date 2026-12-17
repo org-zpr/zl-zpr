@@ -1,20 +1,46 @@
-//! Periodic authentication-expiry sweep: find connected adapter actors whose
-//! authentication has expired, revoke their authentications on the docking
-//! node's VSS, and drop them from the actor store — but only after the node
-//! positively acks the revocation, so a VSS outage just defers the removal to
-//! the next pass.
+//! The housekeeper (`docs/VS_CONTROL_JOURNAL.md`, "The housekeeper";
+//! org-zpr/zl-zipline#360): the control path's background worker. It reads
+//! state and queues operations; its only store write is the pruning of a
+//! re-authentication obligation every connected actor has met.
 //!
-//! Like `visa_reconciler::revalidate_visas`, the pass is a plain async fn the
-//! spawned loop calls, so tests drive single passes directly — no timers in
-//! tests. Node actors are out of scope (operator decision on zipline#44):
-//! expired nodes are culled at startup by `actor_mgr::refresh_state`.
+//! It keeps two kinds of deadline:
+//!
+//! - **Authentication expiry** ([sweep_expired_auths]): an adapter whose
+//!   authentication has expired is queued as a disconnect naming its session
+//!   and the expiry it was found past ([journal::Due::AuthExpired]).
+//! - **Re-authentication after a policy install** ([sweep_reauth_obligations],
+//!   zipline#123): an actor that has not re-authenticated under the
+//!   install's generation by its deadline is queued as a disconnect naming
+//!   its session and the generation it owes ([journal::Due::Reauth]).
+//!
+//! A renewal or a re-authentication that lands before such a disconnect is
+//! applied supersedes it. An adapter's disconnect asks the node it was docked
+//! at to drop its authentication. An actor that still owes a
+//! re-authentication inside its window is asked again once per cadence by an
+//! operation, one per node ([journal::AskReauth]), whose plan decides from
+//! what is held which actors of the node's session the read named still owe
+//! it. Both are desired state the node's VSS worker sends until the node acks it
+//! ([crate::node_auth]), so the worker is the one sender of authentication
+//! requests.
+//!
+//! One timer drives both: the housekeeper sleeps until the earliest deadline
+//! still to come, or until its cadence, whichever is first
+//! ([spawn_housekeeper]). Writes wake it at the write point ([Wake]): every
+//! committed actor write that leaves an authentication expiry earlier than
+//! that deadline, or that lands while a pass runs, wakes it from the actor
+//! store itself, whichever path wrote the actor; a policy install wakes it
+//! for its re-authentication deadline. Each pass is a plain async fn, so tests drive single
+//! passes directly. Expired nodes are out of scope (operator decision on
+//! zipline#44): they are culled at startup by `actor_mgr::refresh_state`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use libeval::actor::Actor;
@@ -23,50 +49,164 @@ use zpr::vsapi::v1::DisconnectReason;
 
 use crate::assembly::Assembly;
 use crate::config;
+use crate::connection_control::actor_session;
 use crate::db;
-use crate::journal::{self, Outcome, Requester};
+use crate::error::ServiceError;
+use crate::journal::{self, Disconnect, Due, Outcome, Requester};
 use crate::logging::targets::ACTOR;
+use crate::node_auth::AuthRequest;
 
-/// What one sweep pass did, for logging and tests.
+/// How soon the housekeeper looks again at a deadline whose disconnect was
+/// refused or could not be queued.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// Who the journal names as asking for the housekeeper's operations.
+const REQUESTER: Requester = Requester::Service("housekeeper");
+
+/// Wakes the housekeeper before its next deadline. Every committed actor
+/// write passes the authentication expiry of each actor it sets to
+/// [Wake::wake_if_before], at the one point the actor image changes (the
+/// actor store's expiry hook, installed where the visa service is
+/// assembled), so no writer has to remember to. A policy install, whose
+/// re-authentication deadline is not an actor write, calls [Wake::wake].
+/// One per visa service, in the [Assembly] as `housekeeper`.
+#[derive(Default)]
+pub struct Wake {
+    notify: tokio::sync::Notify,
+    /// The deadline the housekeeper sleeps until, in milliseconds since the
+    /// Unix epoch, or [Wake::IN_PASS] while it is in a pass (and before its
+    /// first one).
+    sleeping_until: AtomicU64,
+}
+
+impl Wake {
+    /// A wake for the housekeeper of `store`: every write to the store
+    /// passes it the authentication expiries it set
+    /// ([db::ActorRepo::on_auth_expiry]).
+    pub fn for_store(store: &db::ActorRepo) -> Arc<Wake> {
+        let wake = Arc::new(Wake::default());
+        let hook = Arc::clone(&wake);
+        store.on_auth_expiry(move |expiry| hook.wake_if_before(expiry));
+        wake
+    }
+
+    /// [Wake::sleeping_until] while the housekeeper is in a pass: it may
+    /// already have read an actor a write changes, so every write wakes it.
+    const IN_PASS: u64 = 0;
+
+    /// Wake the housekeeper to look at its deadlines now. A wake while it is
+    /// in a pass is kept, so it looks again once that pass ends.
+    pub fn wake(&self) {
+        self.notify.notify_one();
+    }
+
+    /// Wake the housekeeper if `at` (an authentication expiry a write just
+    /// set) is earlier than the deadline it sleeps until, or if it is in a
+    /// pass. A later time needs no wake: the housekeeper reads every actor
+    /// again at its deadline. Synchronous and memory only, as the actor
+    /// store's hook must be.
+    pub fn wake_if_before(&self, at: SystemTime) {
+        let until = self.sleeping_until.load(Ordering::SeqCst);
+        if until == Self::IN_PASS || millis_since_epoch(at) < until {
+            self.wake();
+        }
+    }
+
+    /// The housekeeper starts a pass: every write wakes it until it sleeps
+    /// again.
+    fn pass_started(&self) {
+        self.sleeping_until.store(Self::IN_PASS, Ordering::SeqCst);
+    }
+
+    /// The housekeeper is about to sleep until `at`: only a write that sets
+    /// an earlier expiry wakes it.
+    pub(crate) fn sleeping_until(&self, at: SystemTime) {
+        // Never IN_PASS: a deadline at the epoch itself is the first
+        // millisecond after it.
+        let at = millis_since_epoch(at).max(Self::IN_PASS + 1);
+        self.sleeping_until.store(at, Ordering::SeqCst);
+    }
+}
+
+/// `at` in whole milliseconds since the Unix epoch; 0 for an earlier time.
+fn millis_since_epoch(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// What one expiry pass did, for logging and tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SweepStats {
     /// Actors examined.
     pub checked: usize,
-    /// Actors revoked on their docking node and removed from the store.
+    /// Expired actors disconnected.
     pub revoked: usize,
-    /// Expired actors left in place for the next pass (no VSS handle, or the
-    /// revocation was not positively acked).
+    /// Expired actors left for the next pass: their disconnect was refused
+    /// or could not be queued.
     pub deferred: usize,
+    /// When the pass should run again: the earliest expiry still to come, or
+    /// a retry of a deferred one.
+    pub next: Option<SystemTime>,
 }
 
-/// What one reauth-obligation sweep pass did (zipline#123), for logging and tests.
+/// What one reauth-obligation pass did (zipline#123), for logging and tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReauthSweepStats {
     /// Pending obligations considered.
     pub obligations: usize,
     /// Obligations pruned as satisfied (every connected actor at or past V).
     pub pruned: usize,
-    /// Actors still inside their window that were asked (again) to re-auth.
+    /// Actors still inside their window the pass read as owing a re-auth,
+    /// at the nodes whose ask applied (recorded to be asked again).
     pub requested: usize,
-    /// Actors revoked for missing the deadline (nodes disconnected, adapters
-    /// revoked-and-removed).
+    /// Actors disconnected for missing the deadline (a node's disconnect
+    /// also removes its docked adapters).
     pub revoked: usize,
-    /// Overdue actors left in place for the next pass (no VSS handle, or the
-    /// revocation was not positively acked).
+    /// Overdue actors left for the next pass: their disconnect was refused
+    /// or could not be queued.
     pub deferred: usize,
+    /// When the pass should run again: the earliest deadline still to come,
+    /// or a retry of a deferred actor.
+    pub next: Option<SystemTime>,
+}
+
+/// The earlier of two optional times.
+fn earliest(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+    a.into_iter().chain(b).min()
+}
+
+/// Queue the disconnect of the actor at `addr`, ending `session`, for
+/// `reason`, superseded unless the actor is still past `due`, and wait for
+/// its outcome.
+async fn disconnect_due(
+    asm: &Arc<Assembly>,
+    addr: IpAddr,
+    session: Option<String>,
+    reason: DisconnectReason,
+    due: Due,
+) -> Result<Outcome, ServiceError> {
+    let request = Disconnect {
+        due: Some(due),
+        ..Disconnect::of(addr, session, reason)
+    };
+    journal::disconnect_session(asm, request, REQUESTER).await
 }
 
 /// Enforce pending policy-install re-authentication obligations (zipline#123):
 /// for every recorded `(V, T)`, an actor whose `zpr.vinst` is below `V` is
-/// re-asked to authenticate while `now <= T` and revoked once `now > T` —
-/// adapters through the batched per-node `revokeAuthentication` (removed only
-/// on a positive ack), nodes through `journal::disconnect_actor(.., Admin)`, which also
-/// drops their docked adapters. With several obligations the earliest unmet
-/// deadline applies (an actor is revoked as soon as ANY obligation it has not
-/// met is overdue), authenticating under the newest generation satisfies all
-/// older ones (the checks compare `zpr.vinst` against each obligation's own
-/// `V`), and satisfied obligations are pruned.
-pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweepStats {
+/// asked again to authenticate while `now <= T` if `resend` (once per
+/// cadence) and no request is pending for it, and disconnected once `now > T`
+/// ([journal::Due::Reauth]); a node's disconnect also removes its docked
+/// adapters, and an adapter's asks its node to drop its authentication. With
+/// several obligations the earliest unmet deadline applies (an actor is
+/// disconnected as soon as ANY obligation it has not met is overdue),
+/// authenticating under the newest generation satisfies all older ones (the
+/// checks compare `zpr.vinst` against each obligation's own `V`), and
+/// satisfied obligations are pruned.
+pub(crate) async fn sweep_reauth_obligations(
+    asm: &Arc<Assembly>,
+    resend: bool,
+) -> ReauthSweepStats {
     let mut stats = ReauthSweepStats::default();
 
     let repo = db::ReauthRepo::new(asm.state_db.clone());
@@ -74,6 +214,7 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
         Ok(o) => o,
         Err(e) => {
             warn!(target: ACTOR, "reauth sweep: failed to list obligations: {e}");
+            stats.next = Some(SystemTime::now() + RETRY_AFTER);
             return stats;
         }
     };
@@ -82,11 +223,12 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
     }
     stats.obligations = obligations.len();
 
-    /// A connected actor as the sweep sees it: its address, the policy
-    /// generation it was last authenticated under, whether it is a node, and
-    /// (for adapters) its docking node.
+    /// A connected actor as the sweep sees it: its address and session, the
+    /// policy generation it was last authenticated under, whether it is a
+    /// node, and (for adapters) its docking node.
     struct Entry {
         addr: IpAddr,
+        session: Option<String>,
         vinst: u64,
         is_node: bool,
         dock: Option<IpAddr>,
@@ -97,6 +239,7 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
         Ok(entries) => entries,
         Err(e) => {
             warn!(target: ACTOR, "reauth sweep: failed to list actors: {e}");
+            stats.next = Some(SystemTime::now() + RETRY_AFTER);
             return stats;
         }
     };
@@ -122,6 +265,7 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
         }
         entries.push(Entry {
             addr,
+            session: actor_session(&actor).map(str::to_string),
             vinst: actor_vinst(&actor),
             is_node: actor.is_node(),
             dock: asm.actor_mgr.get_docking_node_for_actor(&actor),
@@ -146,7 +290,7 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
     }
 
     // The generation each phase enforces: an actor owes a re-auth when its
-    // vinst is below an unmet obligation's V; it is revoked when that
+    // vinst is below an unmet obligation's V; it is disconnected when that
     // obligation is also overdue. Taking the max V per phase implements both
     // rules at once — earliest unmet deadline (any overdue obligation
     // suffices) and newest-satisfies-older (one comparison per phase).
@@ -156,176 +300,141 @@ pub(crate) async fn sweep_reauth_obligations(asm: &Arc<Assembly>) -> ReauthSweep
         .filter(|ob| now > ob.deadline)
         .map(|ob| ob.vinst)
         .max();
-    let pending_v = unmet.iter().map(|ob| ob.vinst).max();
+    stats.next = unmet
+        .iter()
+        .map(|ob| ob.deadline)
+        .filter(|deadline| *deadline >= now)
+        .min();
 
-    // Phase 1: revoke actors that missed an overdue deadline. Nodes first —
-    // a disconnect also drops their docked adapters, so those adapters
-    // never need their own revoke.
+    // Phase 1: disconnect actors that missed an overdue deadline. Nodes
+    // first — a node's disconnect also removes its docked adapters, so those
+    // adapters need no disconnect of their own.
     let mut disconnected_nodes: Vec<IpAddr> = Vec::new();
     if let Some(required_v) = overdue_v {
-        for entry in entries.iter().filter(|e| e.is_node && e.vinst < required_v) {
-            // Serialize against a concurrent re-auth: re-load and re-check the
-            // stored vinst right before disconnecting, so a node that made the
-            // deadline while this pass ran is kept.
-            let actor = match asm.actor_mgr.get_actor_by_zpr_addr(&entry.addr).await {
-                Ok(Some(actor)) if actor_vinst(&actor) >= required_v => {
-                    info!(target: ACTOR, "reauth sweep: node {} re-authenticated while the sweep ran; keeping it", entry.addr);
-                    continue;
-                }
-                Ok(Some(actor)) => actor,
-                Ok(None) => continue, // Already gone.
-                Err(e) => {
-                    warn!(target: ACTOR, "reauth sweep: failed to re-load node {}: {e}; deferring", entry.addr);
-                    stats.deferred += 1;
-                    continue;
-                }
-            };
-            info!(
-                target: ACTOR,
-                "reauth sweep: node {} did not re-authenticate under vinst {} by the deadline; disconnecting it (and its adapters)",
-                entry.addr, required_v
-            );
-            // The disconnect ends the session just re-checked: if the node
-            // rejoins into a new session before the applier reaches it, the
-            // disconnect is superseded and the new session kept. A re-auth
-            // within the same session in that window is not seen; the vinst
-            // check moves into the plan when re-auth moves onto the journal.
-            match journal::disconnect_actor(
-                &asm,
-                &actor,
-                DisconnectReason::Admin,
-                Requester::Service("reauth sweep"),
-            )
-            .await
+        // Nodes first, so the adapters of a node disconnected here are
+        // skipped below.
+        let mut overdue: Vec<&Entry> = entries.iter().filter(|e| e.vinst < required_v).collect();
+        overdue.sort_by_key(|e| !e.is_node);
+        for entry in overdue {
+            if !entry.is_node
+                && entry
+                    .dock
+                    .is_some_and(|dock| disconnected_nodes.contains(&dock))
             {
+                continue;
+            }
+            if entry.is_node {
+                info!(
+                    target: ACTOR,
+                    "reauth sweep: node {} did not re-authenticate under vinst {} by the deadline; disconnecting it (and its adapters)",
+                    entry.addr, required_v
+                );
+            }
+            let outcome = disconnect_due(
+                asm,
+                entry.addr,
+                entry.session.clone(),
+                DisconnectReason::Admin,
+                Due::Reauth(required_v),
+            )
+            .await;
+            match outcome {
                 Ok(Outcome::Applied) => {
-                    disconnected_nodes.push(entry.addr);
+                    if entry.is_node {
+                        disconnected_nodes.push(entry.addr);
+                    } else {
+                        info!(
+                            target: ACTOR,
+                            "reauth sweep: adapter {} did not re-authenticate under vinst {required_v} by the deadline; disconnected it",
+                            entry.addr
+                        );
+                    }
                     stats.revoked += 1;
                 }
                 Ok(Outcome::Superseded(why)) => {
-                    info!(target: ACTOR, "reauth sweep: node {} kept: {why}", entry.addr);
+                    info!(target: ACTOR, "reauth sweep: actor {} kept: {why}", entry.addr);
                 }
-                Ok(Outcome::Rejected(e)) => {
-                    warn!(target: ACTOR, "reauth sweep: failed to disconnect node {}: {e}; deferring", entry.addr);
+                Ok(Outcome::Rejected(why)) => {
+                    warn!(target: ACTOR, "reauth sweep: failed to disconnect actor {}: {why}; deferring", entry.addr);
                     stats.deferred += 1;
                 }
                 Err(e) => {
-                    warn!(target: ACTOR, "reauth sweep: failed to disconnect node {}: {e}; deferring", entry.addr);
+                    warn!(target: ACTOR, "reauth sweep: failed to disconnect actor {}: {e}; deferring", entry.addr);
                     stats.deferred += 1;
-                }
-            }
-        }
-
-        // Overdue adapters, batched per docking node — skipping adapters whose
-        // node was just disconnected (the cascade already removed them).
-        let mut by_node: BTreeMap<IpAddr, Vec<IpAddr>> = BTreeMap::new();
-        for entry in entries
-            .iter()
-            .filter(|e| !e.is_node && e.vinst < required_v)
-        {
-            let Some(dock) = entry.dock else {
-                warn!(target: ACTOR, "reauth sweep: no docking node for stale adapter {}; deferring", entry.addr);
-                stats.deferred += 1;
-                continue;
-            };
-            if disconnected_nodes.contains(&dock) {
-                continue;
-            }
-            by_node.entry(dock).or_default().push(entry.addr);
-        }
-        for (node_addr, addrs) in by_node {
-            let Some(vss_handle) = asm.node_topologies.worker(&node_addr) else {
-                warn!(
-                    target: ACTOR,
-                    "reauth sweep: no VSS handle for node {node_addr} ({} stale adapter(s)); deferring",
-                    addrs.len()
-                );
-                stats.deferred += addrs.len();
-                continue;
-            };
-            match vss_handle.revoke_auths(addrs.clone()).await {
-                Ok(processed) => {
-                    // A short count is PARTIAL success (PR #41 review, Codex
-                    // P2): the VSS processes the batch in order and stops
-                    // counting at the first failure, so exactly the first
-                    // `processed` entries had their node-side auth revoked.
-                    // Remove only those; the rest keep their node-side auth
-                    // and are deferred to the next sweep tick.
-                    if processed < addrs.len() {
-                        warn!(
-                            target: ACTOR,
-                            "reauth sweep: node {node_addr} revoked {processed} of {} stale adapter(s); deferring the rest",
-                            addrs.len()
-                        );
-                        stats.deferred += addrs.len() - processed;
-                    }
-                    for addr in addrs.into_iter().take(processed) {
-                        // Same re-check as above: a concurrent reauthorize that
-                        // landed while the revoke was in flight wins, and the
-                        // renewed actor's node-side auth is re-established by
-                        // its own reauth flow.
-                        match asm.actor_mgr.get_actor_by_zpr_addr(&addr).await {
-                            Ok(Some(actor)) if actor_vinst(&actor) >= required_v => {
-                                info!(target: ACTOR, "reauth sweep: adapter {addr} re-authenticated while the revoke was in flight; keeping it");
-                                continue;
-                            }
-                            Ok(Some(_)) => {}
-                            Ok(None) => continue, // Already removed concurrently.
-                            Err(e) => {
-                                warn!(target: ACTOR, "reauth sweep: revoked {addr} but failed to re-load actor: {e}; deferring");
-                                stats.deferred += 1;
-                                continue;
-                            }
-                        }
-                        info!(
-                            target: ACTOR,
-                            "reauth sweep: adapter {addr} did not re-authenticate under vinst {required_v} by the deadline; revoked on node {node_addr}, removing actor"
-                        );
-                        if let Err(e) = asm.actor_mgr.remove_actor_by_zpr_addr(&addr).await {
-                            warn!(target: ACTOR, "reauth sweep: revoked {addr} but failed to remove actor: {e}");
-                            continue;
-                        }
-                        stats.revoked += 1;
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        target: ACTOR,
-                        "reauth sweep: failed to revoke {} stale adapter(s) on node {node_addr}: {e}; deferring",
-                        addrs.len()
-                    );
-                    stats.deferred += addrs.len();
                 }
             }
         }
     }
+    if stats.deferred > 0 {
+        stats.next = earliest(stats.next, Some(SystemTime::now() + RETRY_AFTER));
+    }
 
-    // Phase 2: re-send requestAuthentication to actors that still owe a
-    // re-auth inside their window (the node dedups via `renewal_in_flight`).
-    // Actors already revoked above are gone from the store, but the snapshot
-    // may still list them — the node skips unknown addresses (K1), so a stale
-    // entry costs nothing.
-    if let Some(required_v) = pending_v {
-        let mut by_node: BTreeMap<IpAddr, Vec<IpAddr>> = BTreeMap::new();
+    // Phase 2, at the cadence only: ask each actor that still owes a
+    // re-auth inside its window to re-authenticate, through its node's
+    // pending requests, which its VSS worker sends until the node acks them
+    // ([crate::node_auth]). One operation per node ([journal::AskReauth]),
+    // naming the node's session as read here and the newest generation owed;
+    // its plan, on the applier, decides from what is held which actors to
+    // record, so a request never outlives the session it was about, nor goes
+    // to an actor that re-authenticated or left since this read. It records
+    // no actor already pending (the install's own request, or an earlier
+    // pass's, not yet acked), so this only asks again once an earlier request
+    // was acked, or lost to a restart, and nothing for a generation whose
+    // policy is not published: a request recorded before the publish could
+    // reach the node ahead of the new services list. The node dedups via
+    // `renewal_in_flight`, and skips an address it does not know (K1). A
+    // node whose owing actors all have a request pending as read here is not
+    // asked: its operation would only commit an outcome that asks nothing.
+    let owed_v = unmet.iter().map(|ob| ob.vinst).max();
+    if let Some(required_v) = owed_v.filter(|_| resend) {
+        let mut by_node: BTreeMap<IpAddr, usize> = BTreeMap::new();
+        // The actors each node is already to ask, read once per node.
+        let mut pending_at: BTreeMap<IpAddr, BTreeSet<IpAddr>> = BTreeMap::new();
         for entry in entries.iter().filter(|e| e.vinst < required_v) {
             let Some(dock) = entry.dock else {
-                continue; // Logged in phase 1 when overdue; nothing to send to.
+                continue; // Nothing to send to.
             };
             if disconnected_nodes.contains(&dock) {
                 continue;
             }
-            by_node.entry(dock).or_default().push(entry.addr);
+            let pending = pending_at.entry(dock).or_insert_with(|| {
+                asm.auth_requests
+                    .pending(AuthRequest::Reauthenticate, &dock)
+                    .into_iter()
+                    .map(|(actor, _)| actor)
+                    .collect()
+            });
+            if pending.contains(&entry.addr) {
+                continue;
+            }
+            *by_node.entry(dock).or_default() += 1;
         }
-        for (node_addr, addrs) in by_node {
-            let Some(vss_handle) = asm.node_topologies.worker(&node_addr) else {
-                debug!(target: ACTOR, "reauth sweep: no VSS handle for node {node_addr}; re-send skipped this pass");
+        for (node, owing) in by_node {
+            // The node's session as this pass read it; a node it did not
+            // read (gone, or not loaded) is asked by a later pass.
+            let Some(session) = entries
+                .iter()
+                .find(|e| e.is_node && e.addr == node)
+                .map(|e| e.session.clone())
+            else {
                 continue;
             };
-            let count = addrs.len();
-            match vss_handle.request_auths(addrs).await {
-                Ok(_accepted) => stats.requested += count,
+            #[cfg(test)]
+            crate::visareq_worker::race_gate::pause_if_gated(
+                &node,
+                crate::visareq_worker::race_gate::Point::BeforeReauthAsk,
+            )
+            .await;
+            let request = journal::AskReauth {
+                node,
+                session,
+                vinst: required_v,
+            };
+            match journal::ask_reauth(asm, request, REQUESTER).await {
+                Ok(Outcome::Applied) => stats.requested += owing,
+                Ok(_) => {}
                 Err(e) => {
-                    warn!(target: ACTOR, "reauth sweep: failed to request_auths on node {node_addr}: {e}");
+                    warn!(target: ACTOR, "reauth sweep: failed to ask node {node} again: {e}");
                 }
             }
         }
@@ -353,14 +462,12 @@ pub(crate) fn actor_vinst(actor: &Actor) -> u64 {
         .unwrap_or(0)
 }
 
-/// One sweep pass over the connected adapters, in two phases. Phase 1 walks
-/// the adapters and collects every one whose authentication expiration has
-/// passed, grouped by docking node. Phase 2 sends **one batched**
-/// `revokeAuthentication` per docking node (PR #20 review: N expired adapters
-/// behind one unresponsive node cost the pass one RPC timeout, not N), and —
-/// **only on a positive ack** — logs (with the gate: the credential that drove
-/// the expiry) and removes the batch's actors from the store. A missing VSS
-/// handle, an error, or a timeout leaves the batch untouched for the next pass.
+/// One pass over the connected adapters: each whose authentication has
+/// expired is queued as a disconnect naming its session and that expiry
+/// ([journal::Due::AuthExpired]), so a renewal that lands first supersedes
+/// it. The disconnect removes the adapter and asks its docking node to drop
+/// its authentication, which the node's VSS worker sends until it is acked.
+/// The pass waits for each outcome, and returns when it should run again.
 pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
     let mut stats = SweepStats::default();
 
@@ -368,23 +475,12 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
         Ok(entries) => entries,
         Err(e) => {
             warn!(target: ACTOR, "auth sweep: failed to list actors: {e}");
+            stats.next = Some(SystemTime::now() + RETRY_AFTER);
             return stats;
         }
     };
 
-    /// An adapter phase 1 found expired: its snapshot expiry and the gate
-    /// (credential key) that drove it. The expiry snapshot is re-checked
-    /// against the store after the revoke ack, so a concurrent renewal wins;
-    /// the gate is for logging at removal time.
-    struct Expired {
-        addr: IpAddr,
-        expiry: SystemTime,
-        gate: String,
-    }
-
-    // Phase 1: collect expired adapters per docking node.
     let now = SystemTime::now();
-    let mut by_node: BTreeMap<IpAddr, Vec<Expired>> = BTreeMap::new();
     for (addr, _cn) in entries {
         let actor = match asm.actor_mgr.get_actor_by_zpr_addr(&addr).await {
             Ok(Some(actor)) => actor,
@@ -396,89 +492,50 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
         };
         stats.checked += 1;
 
-        // No expiration means no authentication to expire; in-window means fine.
+        // No expiration means no authentication to expire.
         let Some((expiry, gate)) = actor.get_authentication_expiration_with_gate() else {
             continue;
         };
         if expiry > now {
+            stats.next = earliest(stats.next, Some(expiry));
             continue;
         }
 
-        let Some(node_addr) = asm.actor_mgr.get_docking_node_for_actor(&actor) else {
-            warn!(target: ACTOR, "auth sweep: no docking node for expired actor {addr}; deferring to next pass");
-            stats.deferred += 1;
-            continue;
-        };
-        by_node
-            .entry(node_addr)
-            .or_default()
-            .push(Expired { addr, expiry, gate });
-    }
-
-    // Phase 2: one batched revoke per docking node; drop the batch's actors
-    // only on a positive ack, so a VSS outage leaves them for the next pass
-    // rather than half-removing them.
-    for (node_addr, expired) in by_node {
-        let Some(vss_handle) = asm.node_topologies.worker(&node_addr) else {
-            warn!(
-                target: ACTOR,
-                "auth sweep: no VSS handle for node {node_addr} ({} expired actor(s)); deferring to next pass",
-                expired.len()
-            );
-            stats.deferred += expired.len();
-            continue;
-        };
-
-        let addrs: Vec<IpAddr> = expired.iter().map(|e| e.addr).collect();
-        match vss_handle.revoke_auths(addrs).await {
-            Ok(_processed) => {
-                for Expired { addr, expiry, gate } in expired {
-                    // Serialize against a concurrent reauthorization (PR #20
-                    // review): the expiry decision was made on a pre-RPC
-                    // snapshot, and `reauthorize_actor` may have renewed the
-                    // actor while the revoke ack was in flight. Re-load the
-                    // stored actor and remove it only if its authentication
-                    // expiration still matches the expired snapshot; a renewed
-                    // actor stays, and its (revoked-then-renewed) node-side
-                    // auth is re-established by its own reauth flow.
-                    let stored_expiry = match asm.actor_mgr.get_actor_by_zpr_addr(&addr).await {
-                        Ok(Some(actor)) => actor
-                            .get_authentication_expiration_with_gate()
-                            .map(|(exp, _gate)| exp),
-                        Ok(None) => continue, // Already removed concurrently.
-                        Err(e) => {
-                            warn!(target: ACTOR, "auth sweep: revoked {addr} but failed to re-load actor: {e}; deferring to next pass");
-                            stats.deferred += 1;
-                            continue;
-                        }
-                    };
-                    if stored_expiry != Some(expiry) {
-                        info!(
-                            target: ACTOR,
-                            "auth sweep: actor {addr} was reauthorized while the revoke was in flight (stored expiration changed); keeping actor"
-                        );
-                        continue;
-                    }
-                    info!(
-                        target: ACTOR,
-                        "authentication expired for actor {addr} (gate: {gate}); revoked on node {node_addr}, removing actor"
-                    );
-                    if let Err(e) = asm.actor_mgr.remove_actor_by_zpr_addr(&addr).await {
-                        warn!(target: ACTOR, "auth sweep: revoked {addr} but failed to remove actor: {e}");
-                        continue;
-                    }
-                    stats.revoked += 1;
-                }
+        let session = actor_session(&actor).map(str::to_string);
+        let outcome = disconnect_due(
+            asm,
+            addr,
+            session,
+            DisconnectReason::Timeout,
+            Due::AuthExpired(expiry),
+        )
+        .await;
+        match outcome {
+            Ok(Outcome::Applied) => {
+                info!(target: ACTOR, "authentication expired for actor {addr} (gate: {gate}); disconnected it");
+                stats.revoked += 1;
+            }
+            Ok(Outcome::Superseded(why)) => {
+                info!(target: ACTOR, "auth sweep: actor {addr} kept: {why}");
+                // A renewal that superseded it set a new expiry, which may
+                // come before the cadence: look again then, and no sooner
+                // than a retry, in case it has passed too.
+                let retry = SystemTime::now() + RETRY_AFTER;
+                let renewed = stored_expiry(asm, &addr).await.map(|e| e.max(retry));
+                stats.next = earliest(stats.next, renewed);
+            }
+            Ok(Outcome::Rejected(why)) => {
+                warn!(target: ACTOR, "auth sweep: failed to disconnect expired actor {addr}: {why}; deferring");
+                stats.deferred += 1;
             }
             Err(e) => {
-                warn!(
-                    target: ACTOR,
-                    "auth sweep: failed to revoke auths for {} actor(s) on node {node_addr}: {e}; deferring to next pass",
-                    expired.len()
-                );
-                stats.deferred += expired.len();
+                warn!(target: ACTOR, "auth sweep: failed to disconnect expired actor {addr}: {e}; deferring");
+                stats.deferred += 1;
             }
         }
+    }
+    if stats.deferred > 0 {
+        stats.next = earliest(stats.next, Some(SystemTime::now() + RETRY_AFTER));
     }
 
     if stats.revoked > 0 || stats.deferred > 0 {
@@ -491,24 +548,56 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
     stats
 }
 
-/// Run [sweep_expired_auths] and [sweep_reauth_obligations] every `period`
-/// in a background task, mirroring `KeySource::spawn_refresher` (`oidc/jwks.rs`).
-/// A pass never fails as such — per-actor trouble is logged and deferred
-/// inside each sweep — so the loop just sleeps and sweeps. Callers pass
-/// [crate::config::MIN_VISA_LIFETIME]: fine-grained enough that a revocation
-/// lands inside the shortest visa lifetime, and well inside any sane
-/// `reauth_deadline`. Each tick also kicks the
-/// revocation reconciler (`event_mgr::reconcile_obligations`), the retry path
-/// for obligations a pass left pending (zl-zipline#289).
-pub(crate) fn spawn_auth_expiry_sweeper(asm: Arc<Assembly>, period: Duration) -> JoinHandle<()> {
+/// The authentication expiry of the actor at `addr` as stored now, if it has
+/// one.
+async fn stored_expiry(asm: &Assembly, addr: &IpAddr) -> Option<SystemTime> {
+    let actor = asm.actor_mgr.get_actor_by_zpr_addr(addr).await.ok()??;
+    let (expiry, _gate) = actor.get_authentication_expiration_with_gate()?;
+    Some(expiry)
+}
+
+/// The instant of the wall-clock time `at`, for a timer: now if it has
+/// passed.
+fn instant_of(at: SystemTime) -> Instant {
+    Instant::now() + at.duration_since(SystemTime::now()).unwrap_or_default()
+}
+
+/// Run the housekeeper in a background task: a pass of [sweep_expired_auths]
+/// and [sweep_reauth_obligations] at once, as at a cadence, then again at the earliest time
+/// either asks for (its next deadline), at the end of each `cadence`, or
+/// when it is woken ([Wake]), whichever is first. A pass never fails as such:
+/// per-actor trouble is logged and retried inside each sweep. Callers pass
+/// [crate::config::MIN_VISA_LIFETIME]. At each cadence the housekeeper also
+/// kicks the revocation reconciler (`event_mgr::reconcile_obligations`), the
+/// retry path for obligations a pass left pending (zl-zipline#289).
+pub(crate) fn spawn_housekeeper(asm: Arc<Assembly>, cadence: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // The first pass is a cadence pass: it asks again for the
+        // re-authentications a restart lost.
+        let mut next_cadence = Instant::now();
         loop {
-            tokio::time::sleep(period).await;
-            sweep_expired_auths(&asm).await;
-            sweep_reauth_obligations(&asm).await;
-            // Retry any revocation obligation a reconciler pass left pending
-            // (zl-zipline#289): no timer of its own.
-            asm.event_mgr.kick_reconcile();
+            asm.housekeeper.pass_started();
+            let expiry = sweep_expired_auths(&asm).await;
+            let cadence_due = Instant::now() >= next_cadence;
+            let reauth = sweep_reauth_obligations(&asm, cadence_due).await;
+            if cadence_due {
+                // Retry any revocation obligation a reconciler pass left
+                // pending (zl-zipline#289): no timer of its own.
+                asm.event_mgr.kick_reconcile();
+                next_cadence = Instant::now() + cadence;
+            }
+            let cadence_at =
+                SystemTime::now() + next_cadence.saturating_duration_since(Instant::now());
+            let wake_at =
+                earliest(expiry.next, reauth.next).map_or(cadence_at, |next| next.min(cadence_at));
+            // A write from here on that sets an earlier expiry wakes it; one
+            // during the pass already left a wake, which ends this sleep at
+            // once.
+            asm.housekeeper.sleeping_until(wake_at);
+            tokio::select! {
+                () = tokio::time::sleep_until(instant_of(wake_at)) => {}
+                () = asm.housekeeper.notify.notified() => {}
+            }
         }
     })
 }
@@ -519,13 +608,12 @@ mod tests {
     use crate::assembly::Assembly;
     use crate::assembly::tests::new_assembly_for_tests;
     use crate::config;
+    use crate::node_auth::AuthRequest;
     use crate::test_helpers::make_adapter_actor;
-    use crate::vss::VssCmd;
     use libeval::attribute::{Attribute, key};
     use std::net::IpAddr;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     const NODE: &str = "fd5a:5052:3000::1";
     const ADAPTER: &str = "fd5a:5052:4000::a";
@@ -552,165 +640,96 @@ mod tests {
             .unwrap();
     }
 
-    /// Install a fake VSS handle for `node` whose worker answers every
-    /// `RevokeAuthsByZprAddr` per `ok`, recording the addr batches it saw.
-    fn install_fake_vss(
-        asm: &Arc<Assembly>,
-        node: IpAddr,
-        ok: bool,
-    ) -> Arc<Mutex<Vec<Vec<IpAddr>>>> {
-        let (revokes, _requests) = install_fake_vss_with_requests(asm, node, ok);
-        revokes
+    /// The actors `node` is to be asked to drop the authentication of, in
+    /// address order.
+    fn revocations(asm: &Assembly, node: &IpAddr) -> Vec<IpAddr> {
+        pending(asm, AuthRequest::Revoke, node)
     }
 
-    /// As [install_fake_vss], but also recording (and acking) the
-    /// `RequestAuthsByZprAddr` batches — returns `(revokes, requests)`.
-    fn install_fake_vss_with_requests(
-        asm: &Arc<Assembly>,
-        node: IpAddr,
-        ok: bool,
-    ) -> (Arc<Mutex<Vec<Vec<IpAddr>>>>, Arc<Mutex<Vec<Vec<IpAddr>>>>) {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.node_topologies.serve_for_test(&asm, node, cmd_tx);
-        let revokes = Arc::new(Mutex::new(Vec::new()));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let revokes_task = revokes.clone();
-        let requests_task = requests.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    VssCmd::RevokeAuthsByZprAddr(addrs, resp_tx) => {
-                        revokes_task.lock().unwrap().push(addrs.clone());
-                        let resp = if ok {
-                            Ok(addrs.len())
-                        } else {
-                            Err(crate::error::VssSyncError::Timeout("test".to_string()))
-                        };
-                        let _ = resp_tx.send(resp);
-                    }
-                    VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
-                        requests_task.lock().unwrap().push(addrs.clone());
-                        let resp = if ok {
-                            Ok(addrs.len())
-                        } else {
-                            Err(crate::error::VssSyncError::Timeout("test".to_string()))
-                        };
-                        let _ = resp_tx.send(resp);
-                    }
-                    _ => {}
-                }
-            }
-        });
-        (revokes, requests)
+    /// The actors `node` is to be sent `kind` for, in address order.
+    fn pending(asm: &Assembly, kind: AuthRequest, node: &IpAddr) -> Vec<IpAddr> {
+        asm.auth_requests
+            .pending(kind, node)
+            .iter()
+            .map(|(actor, _)| *actor)
+            .collect()
     }
 
-    /// An adapter past its authentication expiry is revoked by one pass —
-    /// the docking node's VSS sees the revoke — and is gone afterwards.
+    /// An adapter past its authentication expiry is disconnected by one
+    /// pass, and its docking node is to be asked to drop its authentication.
     #[tokio::test]
-    async fn test_sweep_revokes_and_drops_expired_actor() {
+    async fn test_sweep_disconnects_an_expired_actor_and_revokes_its_auth() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
         add_adapter_with_auth(&asm, ADAPTER, &node, Duration::ZERO).await;
-        let seen = install_fake_vss(&asm, node, true);
 
         let stats = sweep_expired_auths(&asm).await;
 
-        assert_eq!(stats.revoked, 1, "one expired actor must be revoked");
+        assert_eq!(stats.revoked, 1, "one expired actor must be disconnected");
         assert_eq!(stats.deferred, 0);
-        assert_eq!(
-            seen.lock().unwrap().as_slice(),
-            &[vec![adapter]],
-            "the docking node's VSS must see exactly the expired addr"
-        );
         assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_none(),
-            "the actor must be gone after a positive ack"
+            !actor_exists(&asm, &adapter).await,
+            "the actor must be gone"
+        );
+        assert_eq!(revocations(&asm, &node), [adapter]);
+        let summary = &asm.journal.page(1, None).operations[0];
+        assert_eq!(summary.kind, "disconnect");
+        assert_eq!(summary.requested_by, "service housekeeper");
+        assert_eq!(
+            summary.cause.as_deref(),
+            Some("Timeout: authentication expired")
         );
     }
 
-    /// An adapter still inside its authentication window is untouched: no
-    /// revoke sent, actor still present.
+    /// An adapter still inside its authentication window is untouched, and
+    /// its expiry is the pass's next deadline.
     #[tokio::test]
     async fn test_sweep_leaves_in_window_actor_untouched() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
         add_adapter_with_auth(&asm, ADAPTER, &node, Duration::from_secs(3600)).await;
-        let seen = install_fake_vss(&asm, node, true);
 
         let stats = sweep_expired_auths(&asm).await;
 
         assert_eq!(stats.revoked, 0);
         assert_eq!(stats.deferred, 0);
-        assert!(seen.lock().unwrap().is_empty(), "no revoke may be sent");
         assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_some()
+            revocations(&asm, &node).is_empty(),
+            "no revocation may be recorded"
+        );
+        assert!(actor_exists(&asm, &adapter).await);
+        let actor = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&adapter)
+            .await
+            .unwrap()
+            .unwrap();
+        let (expiry, _gate) = actor.get_authentication_expiration_with_gate().unwrap();
+        assert_eq!(
+            stats.next,
+            Some(expiry),
+            "the pass runs again at the expiry"
         );
     }
 
-    /// A VSS outage during a sweep leaves the actor for the next pass rather
-    /// than half-removing it: no handle for the docking node, and a handle
-    /// answering Err, both defer; a later pass with an acking handle removes it.
+    /// The disconnect does not wait on the node: an adapter docked at a node
+    /// with no VSS worker is disconnected all the same, and the revocation
+    /// stays recorded for the node until a worker sends it.
     #[tokio::test]
-    async fn test_sweep_vss_outage_leaves_actor_for_next_pass() {
+    async fn test_sweep_disconnects_without_the_nodes_vss() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
         add_adapter_with_auth(&asm, ADAPTER, &node, Duration::ZERO).await;
+        assert!(asm.node_topologies.worker(&node).is_none());
 
-        // Pass 1: no handle at all for the docking node.
         let stats = sweep_expired_auths(&asm).await;
-        assert_eq!(stats.revoked, 0);
-        assert_eq!(stats.deferred, 1, "missing handle must defer, not remove");
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_some(),
-            "actor must survive a missing-handle pass"
-        );
 
-        // Pass 2: a handle that answers Err.
-        let seen_err = install_fake_vss(&asm, node, false);
-        let stats = sweep_expired_auths(&asm).await;
-        assert_eq!(stats.revoked, 0);
-        assert_eq!(stats.deferred, 1, "an Err ack must defer, not remove");
-        assert_eq!(
-            seen_err.lock().unwrap().len(),
-            1,
-            "the revoke was attempted"
-        );
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_some(),
-            "actor must survive an Err pass"
-        );
-
-        // Pass 3: an acking handle finally removes it.
-        let seen_ok = install_fake_vss(&asm, node, true);
-        let stats = sweep_expired_auths(&asm).await;
         assert_eq!(stats.revoked, 1);
-        assert_eq!(seen_ok.lock().unwrap().as_slice(), &[vec![adapter]]);
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(!actor_exists(&asm, &adapter).await);
+        assert_eq!(revocations(&asm, &node), [adapter]);
     }
 
     /// zipline#119: an adapter whose device authority carries the far-future
@@ -723,21 +742,18 @@ mod tests {
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
         add_adapter_with_auth(&asm, ADAPTER, &node, config::VS_AUTH_EXPIRATION).await;
-        let seen = install_fake_vss(&asm, node, true);
 
         let stats = sweep_expired_auths(&asm).await;
 
-        assert_eq!(stats.revoked, 0, "a bootstrap actor must never be revoked");
-        assert_eq!(stats.deferred, 0);
-        assert!(seen.lock().unwrap().is_empty(), "no revoke may be sent");
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_some(),
-            "the bootstrap actor must survive the sweep"
+        assert_eq!(
+            stats.revoked, 0,
+            "bootstrap authentication must never expire"
         );
+        assert!(
+            revocations(&asm, &node).is_empty(),
+            "no revocation may be recorded"
+        );
+        assert!(actor_exists(&asm, &adapter).await);
     }
 
     /// An actor with no authentication expiration at all (no authority and no
@@ -747,159 +763,59 @@ mod tests {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
-        // Plain adapter: role/CN/zpr-addr only — get_authentication_expiration() is None.
-        let actor = make_adapter_actor(ADAPTER, "no-auth", Duration::ZERO);
+        let actor = make_adapter_actor(ADAPTER, "sweep-test", Duration::from_secs(3600));
         asm.actor_mgr
             .add_adapter_via_node(&actor, &node, &Default::default())
             .await
             .unwrap();
-        let seen = install_fake_vss(&asm, node, true);
 
         let stats = sweep_expired_auths(&asm).await;
 
+        assert_eq!(stats.checked, 1);
         assert_eq!(stats.revoked, 0);
-        assert_eq!(stats.deferred, 0);
-        assert!(seen.lock().unwrap().is_empty());
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert_eq!(stats.next, None, "nothing is due");
+        assert!(actor_exists(&asm, &adapter).await);
     }
 
-    /// Two expired adapters docked at the same node are revoked with ONE
-    /// batched `revokeAuthentication` RPC (PR #20 review): an unresponsive
-    /// node costs the pass one RPC timeout, not one per expired adapter.
+    /// Two expired adapters docked at the same node are both disconnected,
+    /// and the node is to be asked to drop both authentications, which its
+    /// worker sends in one batch.
     #[tokio::test]
-    async fn test_sweep_batches_expired_actors_per_node() {
+    async fn test_sweep_records_the_expired_actors_of_one_node_together() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let adapter_a: IpAddr = ADAPTER.parse().unwrap();
         let adapter_b: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
         add_adapter_with_auth(&asm, ADAPTER, &node, Duration::ZERO).await;
         add_adapter_with_auth(&asm, "fd5a:5052:4000::b", &node, Duration::ZERO).await;
-        let seen = install_fake_vss(&asm, node, true);
 
         let stats = sweep_expired_auths(&asm).await;
 
-        assert_eq!(stats.revoked, 2, "both expired actors must be revoked");
-        assert_eq!(stats.deferred, 0);
-        let batches = seen.lock().unwrap().clone();
-        assert_eq!(
-            batches.len(),
-            1,
-            "one docking node must see exactly one batched revoke, got {batches:?}"
-        );
-        let mut batch = batches[0].clone();
-        batch.sort();
-        let mut expected = vec![adapter_a, adapter_b];
-        expected.sort();
-        assert_eq!(batch, expected, "the batch must carry both expired addrs");
+        assert_eq!(stats.revoked, 2, "both expired actors must be disconnected");
+        assert_eq!(revocations(&asm, &node), [adapter_a, adapter_b]);
         for addr in [adapter_a, adapter_b] {
             assert!(
-                asm.actor_mgr
-                    .get_actor_by_zpr_addr(&addr)
-                    .await
-                    .unwrap()
-                    .is_none(),
-                "actor {addr} must be gone after the batched ack"
+                !actor_exists(&asm, &addr).await,
+                "actor {addr} must be gone"
             );
         }
     }
 
-    /// A renewal that lands while the sweep is awaiting the revoke ack wins
-    /// (PR #20 review): the sweep re-checks the stored authentication
-    /// expiration against its pre-RPC snapshot and must NOT remove an actor
-    /// whose authentication was concurrently renewed by `reauthorize_actor`.
+    /// The spawned housekeeper removes an expired actor without any direct
+    /// call to the sweep.
     #[tokio::test]
-    async fn test_sweep_skips_actor_renewed_during_revoke() {
+    async fn test_the_housekeeper_task_removes_an_expired_actor() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
         add_adapter_with_auth(&asm, ADAPTER, &node, Duration::ZERO).await;
 
-        // Fake VSS that renews the actor's device authority *while the sweep
-        // awaits the revoke ack*, then acks OK — the reauthorize race.
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.node_topologies.serve_for_test(&asm, node, cmd_tx);
-        let asm_task = asm.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                if let VssCmd::RevokeAuthsByZprAddr(addrs, resp_tx) = cmd {
-                    let renewed_addr: IpAddr = ADAPTER.parse().unwrap();
-                    let mut actor = asm_task
-                        .actor_mgr
-                        .get_actor_by_zpr_addr(&renewed_addr)
-                        .await
-                        .unwrap()
-                        .expect("actor must still exist during the revoke");
-                    actor
-                        .add_attribute(
-                            Attribute::builder(key::DEVICE_AUTHORITY)
-                                .expires_in(Duration::from_secs(3600))
-                                .value(key::AUTHORITY_METHOD_BOOTSTRAP),
-                        )
-                        .unwrap();
-                    asm_task
-                        .actor_mgr
-                        .update_actor(&actor, &Default::default())
-                        .await
-                        .unwrap();
-                    let _ = resp_tx.send(Ok(addrs.len()));
-                }
-            }
-        });
-
-        let stats = sweep_expired_auths(&asm).await;
-
-        assert_eq!(
-            stats.revoked, 0,
-            "a concurrently renewed actor must not be counted revoked"
-        );
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&adapter)
-                .await
-                .unwrap()
-                .is_some(),
-            "the renewed actor must survive the sweep"
-        );
-    }
-
-    /// The spawned periodic task removes an expired actor without any direct
-    /// call to the sweep: spawn with a millisecond period against the fake-VSS
-    /// assembly and await removal with a bounded timeout (two-ish periods).
-    #[tokio::test]
-    async fn test_sweeper_task_removes_expired_actor_within_two_periods() {
-        let asm = Arc::new(new_assembly_for_tests(None).await);
-        let node: IpAddr = NODE.parse().unwrap();
-        let adapter: IpAddr = ADAPTER.parse().unwrap();
-        add_adapter_with_auth(&asm, ADAPTER, &node, Duration::ZERO).await;
-        let _seen = install_fake_vss(&asm, node, true);
-
-        let handle = spawn_auth_expiry_sweeper(asm.clone(), Duration::from_millis(20));
-
-        let removed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if asm
-                    .actor_mgr
-                    .get_actor_by_zpr_addr(&adapter)
-                    .await
-                    .unwrap()
-                    .is_none()
-                {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        let handle = spawn_housekeeper(asm.clone(), Duration::from_millis(20));
+        let removed = wait_gone(&asm, &adapter, Duration::from_secs(5)).await;
         handle.abort();
         assert!(
-            removed.is_ok(),
-            "the periodic sweeper must remove the expired actor within the timeout"
+            removed,
+            "the housekeeper must remove the expired actor within the timeout"
         );
     }
 
@@ -962,10 +878,9 @@ mod tests {
 
     /// STEP-1 end-to-end (zipline#123): an adapter whose bootstrap key was
     /// removed by a policy install — so it cannot re-authenticate and its
-    /// `zpr.vinst` stays below the new generation — is revoked once
-    /// `reauth_deadline` has passed: the docking node's VSS sees the batched
-    /// `revokeAuthentication`, and the actor is removed from the store.
-    /// This fails today because nothing enforces the obligation.
+    /// `zpr.vinst` stays below the new generation — is disconnected once
+    /// `reauth_deadline` has passed, and its docking node is to be asked to
+    /// drop its authentication.
     #[tokio::test]
     async fn test_reauth_stale_actor_revoked_after_deadline() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
@@ -975,16 +890,11 @@ mod tests {
         // and its deadline has already passed.
         add_adapter_with_vinst(&asm, ADAPTER, &node, 1).await;
         record_obligation(&asm, 2, -5).await;
-        let (revokes, _requests) = install_fake_vss_with_requests(&asm, node, true);
 
-        let stats = sweep_reauth_obligations(&asm).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
 
-        assert_eq!(stats.revoked, 1, "the stale actor must be revoked");
-        assert_eq!(
-            revokes.lock().unwrap().as_slice(),
-            &[vec![adapter]],
-            "the docking node's VSS must see the batched revoke"
-        );
+        assert_eq!(stats.revoked, 1, "the stale actor must be disconnected");
+        assert_eq!(revocations(&asm, &node), [adapter]);
         assert!(
             !actor_exists(&asm, &adapter).await,
             "the actor must be gone after the deadline"
@@ -1000,14 +910,18 @@ mod tests {
         let adapter: IpAddr = ADAPTER.parse().unwrap();
         add_adapter_with_vinst(&asm, ADAPTER, &node, 2).await;
         record_obligation(&asm, 2, -5).await; // Overdue, but already satisfied.
-        let (revokes, requests) = install_fake_vss_with_requests(&asm, node, true);
-
-        let stats = sweep_reauth_obligations(&asm).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
 
         assert_eq!(stats.revoked, 0, "a satisfied actor must never be revoked");
         assert_eq!(stats.pruned, 1, "the satisfied obligation must be pruned");
-        assert!(revokes.lock().unwrap().is_empty(), "no revoke may be sent");
-        assert!(requests.lock().unwrap().is_empty(), "no re-ask may be sent");
+        assert!(
+            revocations(&asm, &node).is_empty(),
+            "no revocation may be recorded"
+        );
+        assert!(
+            pending(&asm, AuthRequest::Reauthenticate, &node).is_empty(),
+            "no re-ask may be recorded"
+        );
         assert!(actor_exists(&asm, &adapter).await);
         assert!(
             ReauthRepo::new(asm.state_db.clone())
@@ -1019,25 +933,39 @@ mod tests {
         );
     }
 
-    /// A silent actor inside its window is re-asked (requestAuthentication),
-    /// not revoked; only once the deadline passes is it revoked.
+    /// A silent actor inside its window is asked again, through its node's
+    /// pending requests, once the install is published, and not revoked; the
+    /// deadline is the pass's next. Only once the deadline passes is it
+    /// revoked.
     #[tokio::test]
     async fn test_reauth_silent_actor_revoked_after_deadline_not_before() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
-        add_adapter_with_vinst(&asm, ADAPTER, &node, 1).await;
-        record_obligation(&asm, 2, 3600).await; // Deadline well in the future.
-        let (revokes, requests) = install_fake_vss_with_requests(&asm, node, true);
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        // The node, which the ask names in the session read, is current.
+        add_node_in_session(&asm, NODE, "1", published).await;
+        add_adapter_with_vinst(&asm, ADAPTER, &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await; // Deadline well in the future.
 
-        let stats = sweep_reauth_obligations(&asm).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
         assert_eq!(stats.revoked, 0, "inside the window no one is revoked");
         assert_eq!(stats.requested, 1, "the laggard must be re-asked");
-        assert!(revokes.lock().unwrap().is_empty());
+        assert!(revocations(&asm, &node).is_empty());
         assert_eq!(
-            requests.lock().unwrap().as_slice(),
-            &[vec![adapter]],
-            "the docking node must see the re-ask for the laggard"
+            pending(&asm, AuthRequest::Reauthenticate, &node),
+            [adapter],
+            "the docking node is to be asked to re-authenticate the laggard"
+        );
+        let deadline = ReauthRepo::new(asm.state_db.clone())
+            .list_obligations()
+            .await
+            .unwrap()[0]
+            .deadline;
+        assert_eq!(
+            stats.next,
+            Some(deadline),
+            "the pass runs again at the deadline"
         );
         assert!(
             actor_exists(&asm, &adapter).await,
@@ -1045,10 +973,75 @@ mod tests {
         );
 
         // The deadline passes (rewrite the obligation into the past).
-        record_obligation(&asm, 2, -5).await;
-        let stats = sweep_reauth_obligations(&asm).await;
+        record_obligation(&asm, published, -5).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
         assert_eq!(stats.revoked, 1, "past the deadline the laggard is revoked");
         assert!(!actor_exists(&asm, &adapter).await);
+    }
+
+    /// The housekeeper asks again only between the requests it is sent: not
+    /// while a request is pending for the actor, not off the cadence, and not
+    /// for an install whose policy is not published yet, whose services list
+    /// the node may not hold.
+    #[tokio::test]
+    async fn test_reauth_is_asked_again_only_when_nothing_is_pending() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        // The node, which the ask names in the session read, is current.
+        add_node_in_session(&asm, NODE, "1", published).await;
+        add_adapter_with_vinst(&asm, ADAPTER, &node, published - 1).await;
+
+        record_obligation(&asm, published + 1, 3600).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
+        assert_eq!(stats.requested, 0, "asked for an install not yet published");
+
+        // The ask names the newest generation owed, so the unpublished
+        // obligation goes before the published one is asked for.
+        ReauthRepo::new(asm.state_db.clone())
+            .remove_obligation(published + 1)
+            .await
+            .unwrap();
+        record_obligation(&asm, published, 3600).await;
+        let stats = sweep_reauth_obligations(&asm, false).await;
+        assert_eq!(stats.requested, 0, "asked off the cadence");
+
+        let stats = sweep_reauth_obligations(&asm, true).await;
+        assert_eq!(stats.requested, 1);
+        let first = asm
+            .auth_requests
+            .pending(AuthRequest::Reauthenticate, &node);
+        let stats = sweep_reauth_obligations(&asm, true).await;
+        assert_eq!(stats.requested, 0, "asked again while a request is pending");
+        assert_eq!(
+            asm.auth_requests
+                .pending(AuthRequest::Reauthenticate, &node),
+            first,
+            "the pending request was stamped again"
+        );
+    }
+
+    /// A cadence pass queues no ask for a node whose owing actors all have a
+    /// request pending (a node whose VSS has not acked the install's): it
+    /// would only commit an outcome that asks nothing.
+    #[tokio::test]
+    async fn test_a_cadence_pass_queues_no_ask_while_every_request_is_pending() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, NODE, "1", published).await;
+        add_adapter_with_vinst(&asm, ADAPTER, &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
+        assert_eq!(stats.requested, 1);
+
+        let position = asm.journal.position();
+        sweep_reauth_obligations(&asm, true).await;
+        assert_eq!(
+            asm.journal.position(),
+            position,
+            "the pass queued an ask with nothing to ask"
+        );
     }
 
     /// Two installs V2 then V3: re-authenticating under V3 (the newest)
@@ -1067,15 +1060,14 @@ mod tests {
         // deadline (V2's) applies to the laggard anyway.
         record_obligation(&asm, 2, -5).await;
         record_obligation(&asm, 3, 3600).await;
-        let (revokes, _requests) = install_fake_vss_with_requests(&asm, node, true);
 
-        let stats = sweep_reauth_obligations(&asm).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
 
         assert_eq!(
             stats.revoked, 1,
             "only the laggard is revoked; newest-generation auth satisfies both"
         );
-        assert_eq!(revokes.lock().unwrap().as_slice(), &[vec![laggard]]);
+        assert_eq!(revocations(&asm, &node), [laggard]);
         assert!(actor_exists(&asm, &good).await, "the good actor is kept");
         assert!(!actor_exists(&asm, &laggard).await);
     }
@@ -1117,10 +1109,8 @@ mod tests {
         add_adapter_with_vinst(&asm, ADAPTER, &bad_node, 1).await;
 
         record_obligation(&asm, 2, -5).await;
-        let (good_revokes, _) = install_fake_vss_with_requests(&asm, good_node, true);
-        let (bad_revokes, _) = install_fake_vss_with_requests(&asm, bad_node, true);
 
-        let stats = sweep_reauth_obligations(&asm).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
 
         assert_eq!(
             stats.revoked, 1,
@@ -1139,44 +1129,53 @@ mod tests {
             "the disconnected node's adapters must cascade away"
         );
         assert!(
-            bad_revokes.lock().unwrap().is_empty(),
-            "no separate adapter revoke may be sent through the disconnected node"
+            revocations(&asm, &bad_node).is_empty(),
+            "no separate adapter revoke may be recorded for the disconnected node"
         );
-        assert!(good_revokes.lock().unwrap().is_empty());
+        assert!(revocations(&asm, &good_node).is_empty());
     }
 
-    /// Revocation waits for a positive ack: an erroring VSS defers the stale
-    /// adapter to the next pass rather than half-removing it, and a later
-    /// acking pass removes it.
+    /// A node that re-authenticates after the sweep found it overdue, but
+    /// before its disconnect is applied, is kept: the disconnect names the
+    /// generation it owed, and the re-authentication supersedes it.
     #[tokio::test]
-    async fn test_reauth_revocation_waits_for_positive_ack() {
+    async fn test_a_reauth_that_lands_before_the_overdue_disconnect_supersedes_it() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
-        let node: IpAddr = NODE.parse().unwrap();
-        let adapter: IpAddr = ADAPTER.parse().unwrap();
-        add_adapter_with_vinst(&asm, ADAPTER, &node, 1).await;
-        record_obligation(&asm, 2, -5).await;
-
-        // Pass 1: the VSS answers Err — the actor must survive.
-        let (revokes_err, _) = install_fake_vss_with_requests(&asm, node, false);
-        let stats = sweep_reauth_obligations(&asm).await;
-        assert_eq!(stats.revoked, 0);
-        assert_eq!(stats.deferred, 1, "an Err ack must defer, not remove");
-        assert_eq!(
-            revokes_err.lock().unwrap().len(),
-            1,
-            "the revoke was attempted"
+        let node: IpAddr = "fd5a:5052:3000::3".parse().unwrap();
+        let mut actor = make_node_actor_defexp(
+            "fd5a:5052:3000::3",
+            "node-late",
+            "[fd5a:5052:3000::103]:1234",
         );
+        actor
+            .add_attribute(Attribute::builder(key::VINST).value("1"))
+            .unwrap();
+        asm.actor_mgr
+            .add_node(&actor, false, &Default::default())
+            .await
+            .unwrap();
+
+        // It re-authenticates under generation 2 first.
+        actor
+            .add_attribute(Attribute::builder(key::VINST).value("2"))
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&actor, &Default::default())
+            .await
+            .unwrap();
+
+        let request = journal::Disconnect {
+            due: Some(journal::Due::Reauth(2)),
+            ..journal::Disconnect::of(node, None, DisconnectReason::Admin)
+        };
+        let outcome = journal::disconnect_session(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
         assert!(
-            actor_exists(&asm, &adapter).await,
-            "actor must survive an unacked revoke"
+            actor_exists(&asm, &node).await,
+            "the node that re-authenticated was removed"
         );
-
-        // Pass 2: an acking handle finally removes it.
-        let (revokes_ok, _) = install_fake_vss_with_requests(&asm, node, true);
-        let stats = sweep_reauth_obligations(&asm).await;
-        assert_eq!(stats.revoked, 1);
-        assert_eq!(revokes_ok.lock().unwrap().as_slice(), &[vec![adapter]]);
-        assert!(!actor_exists(&asm, &adapter).await);
     }
 
     /// Pending `(V, T)` survives a VS restart: a fresh repo over the same
@@ -1199,74 +1198,563 @@ mod tests {
 
         // And the sweep — which builds its own repo from asm.state_db, as the
         // restarted process would — enforces it.
-        let (revokes, _) = install_fake_vss_with_requests(&asm, node, true);
-        let stats = sweep_reauth_obligations(&asm).await;
+        let stats = sweep_reauth_obligations(&asm, true).await;
         assert_eq!(
             stats.revoked, 1,
             "the persisted obligation must be enforced"
         );
-        assert_eq!(revokes.lock().unwrap().as_slice(), &[vec![adapter]]);
+        assert_eq!(revocations(&asm, &node), [adapter]);
         assert!(!actor_exists(&asm, &adapter).await);
     }
 
-    /// PR #41 review (Codex P2, zipline#123): `revoke_auths` represents
-    /// partial success as `Ok(processed)` with `processed < addrs.len()`,
-    /// and the VSS processes the batch in order. The sweep must remove only
-    /// the first `processed` actors — deleting an actor whose node-side auth
-    /// was NOT revoked leaves the two sides inconsistent. The remainder is
-    /// deferred to the next tick.
+    // ---- the housekeeper's timer and its deadlines as operations (zl-zipline#360) ----
+
+    use crate::assembly::tests::{new_assembly_on_db, new_assembly_with_event_rx_and_db};
+    use crate::db::FakeDb;
+    use crate::visareq_worker::race_gate;
+
+    /// Wait up to `within` for the actor at `addr` to be gone from the store;
+    /// whether it went.
+    async fn wait_gone(asm: &Arc<Assembly>, addr: &IpAddr, within: Duration) -> bool {
+        tokio::time::timeout(within, async {
+            while actor_exists(asm, addr).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// The housekeeper sleeps until its next deadline, not for its cadence:
+    /// an adapter whose authentication expires in a second is removed within
+    /// the slack after that, while the cadence is 30 s.
     #[tokio::test]
-    async fn test_reauth_partial_revoke_ack_removes_only_processed() {
+    async fn test_an_expiry_is_enforced_at_its_deadline_not_at_the_cadence() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
-        let adapter_a: IpAddr = ADAPTER.parse().unwrap();
-        let adapter_b: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
-        add_adapter_with_vinst(&asm, ADAPTER, &node, 1).await;
-        add_adapter_with_vinst(&asm, "fd5a:5052:4000::b", &node, 1).await;
-        record_obligation(&asm, 2, -5).await;
+        let adapter: IpAddr = "fd5a:5052:4000::5a1".parse().unwrap();
+        add_adapter_with_auth(&asm, "fd5a:5052:4000::5a1", &node, Duration::from_secs(1)).await;
 
-        // A VSS that acks only ONE item of whatever batch it receives.
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.node_topologies.serve_for_test(&asm, node, cmd_tx);
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let batches_task = batches.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    VssCmd::RevokeAuthsByZprAddr(addrs, resp_tx) => {
-                        batches_task.lock().unwrap().push(addrs.clone());
-                        let _ = resp_tx.send(Ok(1)); // partial: first item only
-                    }
-                    VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
-                        let _ = resp_tx.send(Ok(addrs.len()));
-                    }
-                    _ => {}
-                }
-            }
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(
+            gone,
+            "the expired adapter was not removed within the slack of its deadline"
+        );
+    }
+
+    /// An install's re-authentication deadline is enforced at the deadline,
+    /// not at the cadence: an adapter that owes a re-authentication due in a
+    /// second is removed within the slack after that, while the cadence is
+    /// 30 s.
+    #[tokio::test]
+    async fn test_a_reauth_deadline_is_enforced_at_the_deadline_not_at_the_cadence() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5a2".parse().unwrap();
+        add_adapter_with_vinst(&asm, "fd5a:5052:4000::5a2", &node, 1).await;
+        record_obligation(&asm, 2, 1).await;
+
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(
+            gone,
+            "the overdue adapter was not removed within the slack of the deadline"
+        );
+    }
+
+    /// An adapter added to a visa service whose housekeeper sleeps till its
+    /// cadence (30 s, nothing due) is removed at its expiry: the actor write
+    /// that added it woke the housekeeper.
+    #[tokio::test]
+    async fn test_a_deadline_set_while_the_housekeeper_sleeps_wakes_it() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5a3".parse().unwrap();
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        add_adapter_with_auth(&asm, "fd5a:5052:4000::5a3", &node, Duration::from_secs(1)).await;
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(
+            gone,
+            "the housekeeper slept through a deadline it was woken for"
+        );
+    }
+
+    /// A renewal that lands before the expiry's disconnect is applied
+    /// supersedes it: the housekeeper decided on the expiry it read, and the
+    /// renewal moved it.
+    #[tokio::test]
+    async fn test_an_expiry_that_races_a_renewal_is_superseded() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5a4".parse().unwrap();
+        add_adapter_with_auth(&asm, "fd5a:5052:4000::5a4", &node, Duration::ZERO).await;
+        let mut actor = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&adapter)
+            .await
+            .unwrap()
+            .unwrap();
+        let (expiry, _gate) = actor.get_authentication_expiration_with_gate().unwrap();
+
+        // The renewal lands first.
+        actor
+            .add_attribute(
+                Attribute::builder(key::DEVICE_AUTHORITY)
+                    .expires_in(Duration::from_secs(3600))
+                    .value(key::AUTHORITY_METHOD_BOOTSTRAP),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&actor, &Default::default())
+            .await
+            .unwrap();
+
+        let request = journal::Disconnect {
+            due: Some(journal::Due::AuthExpired(expiry)),
+            ..journal::Disconnect::of(adapter, None, DisconnectReason::Timeout)
+        };
+        let outcome = journal::disconnect_session(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert!(
+            actor_exists(&asm, &adapter).await,
+            "the renewed adapter was removed"
+        );
+        assert!(
+            asm.auth_requests
+                .pending(crate::node_auth::AuthRequest::Revoke, &node)
+                .is_empty(),
+            "the node was asked to drop a renewed adapter's authentication"
+        );
+    }
+
+    /// A visa service on a fresh store, holding an adapter docked at [NODE]
+    /// whose authentication has expired; the adapter's address is `addr`
+    /// (unique per test: race gates are keyed by address).
+    async fn expired_adapter(addr: &str) -> (Arc<Assembly>, Arc<FakeDb>, IpAddr) {
+        let (asm, event_rx, db) = new_assembly_with_event_rx_and_db(None).await;
+        std::mem::forget(event_rx);
+        let asm = Arc::new(asm);
+        add_adapter_with_auth(&asm, addr, &NODE.parse().unwrap(), Duration::ZERO).await;
+        (asm, db, addr.parse().unwrap())
+    }
+
+    /// Park the expiry's disconnect of a fresh expired adapter at `point`,
+    /// and "crash" there: restart on the same store. Returns the restarted
+    /// service and the adapter.
+    async fn crash_expiry_at(addr: &str, point: race_gate::Point) -> (Arc<Assembly>, IpAddr) {
+        let (asm, db, adapter) = expired_adapter(addr).await;
+        let (parked, _resume) = race_gate::arm(adapter, point);
+        let pass = tokio::spawn({
+            let asm = asm.clone();
+            async move { sweep_expired_auths(&asm).await }
         });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the expiry's disconnect must reach the gate");
+        race_gate::disarm(&adapter);
+        pass.abort();
+        let (restarted, event_rx) = new_assembly_on_db(db).await;
+        std::mem::forget(event_rx);
+        (Arc::new(restarted), adapter)
+    }
 
-        let stats = sweep_reauth_obligations(&asm).await;
+    /// A crash after the expiry's plan leaves the adapter, and the restarted
+    /// housekeeper finds it expired again and removes it.
+    #[tokio::test]
+    async fn test_a_crash_after_the_expirys_plan_is_found_again_after_the_restart() {
+        let (asm, adapter) =
+            crash_expiry_at("fd5a:5052:4000::5a5", race_gate::Point::AfterPlan).await;
+        assert!(
+            actor_exists(&asm, &adapter).await,
+            "nothing of the expiry landed"
+        );
+        sweep_expired_auths(&asm).await;
+        assert!(
+            !actor_exists(&asm, &adapter).await,
+            "the restart did not find the expiry again"
+        );
+    }
 
-        assert_eq!(stats.revoked, 1, "only the acked entry may be revoked");
-        assert_eq!(stats.deferred, 1, "the unacked entry must be deferred");
-        let batch = batches.lock().unwrap()[0].clone();
-        assert_eq!(batch.len(), 2, "both stale adapters were in the batch");
-        // VSS processes in order: the first batch entry was revoked, the
-        // second was not. Exactly the unprocessed one must survive.
-        let (revoked_addr, kept_addr) = (batch[0], batch[1]);
-        assert!(
-            !actor_exists(&asm, &revoked_addr).await,
-            "the acked adapter must be removed"
+    /// A crash after the expiry's commit, or after its apply, leaves the
+    /// adapter removed.
+    #[tokio::test]
+    async fn test_a_crash_after_the_expirys_commit_or_apply_leaves_it_removed() {
+        for (addr, point) in [
+            ("fd5a:5052:4000::5a6", race_gate::Point::AfterCommit),
+            ("fd5a:5052:4000::5a7", race_gate::Point::AfterApply),
+        ] {
+            let (asm, adapter) = crash_expiry_at(addr, point).await;
+            assert!(
+                !actor_exists(&asm, &adapter).await,
+                "{point:?}: the expiry did not land whole"
+            );
+        }
+    }
+
+    /// An expiry whose commit reply is lost is applied once: one disconnect,
+    /// at one position.
+    #[tokio::test]
+    async fn test_an_expiry_whose_reply_is_lost_is_applied_once() {
+        let (asm, db, adapter) = expired_adapter("fd5a:5052:4000::5a8").await;
+        db.set_key_fault("journal:", crate::db::FaultMode::ApplyThenErrorOnce);
+        let stats = sweep_expired_auths(&asm).await;
+        assert_eq!(stats.revoked, 1);
+        assert!(!actor_exists(&asm, &adapter).await);
+        assert_eq!(
+            asm.journal.position(),
+            1,
+            "the expiry is one operation, applied once"
         );
+    }
+
+    /// A housekeeper pass cancelled while its expiry's disconnect is planned
+    /// does not cancel the disconnect: it completes, once.
+    #[tokio::test]
+    async fn test_a_cancelled_pass_leaves_its_expiry_to_complete_once() {
+        let (asm, _db, adapter) = expired_adapter("fd5a:5052:4000::5a9").await;
+        let (parked, resume) = race_gate::arm(adapter, race_gate::Point::AfterPlan);
+        let pass = tokio::spawn({
+            let asm = asm.clone();
+            async move { sweep_expired_auths(&asm).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the expiry's disconnect must reach the gate");
+        pass.abort();
+        race_gate::disarm(&adapter);
+        resume.notify_one();
+        assert!(wait_gone(&asm, &adapter, Duration::from_secs(5)).await);
+        assert_eq!(asm.journal.position(), 1, "the expiry completed once");
+    }
+
+    /// A restart loses the pending re-authentication requests: the
+    /// housekeeper's first pass asks again for an actor that still owes one,
+    /// without waiting for its cadence (30 s here).
+    #[tokio::test]
+    async fn test_the_first_pass_asks_again_for_a_lost_reauth_request() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5aa".parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        // The node, which the ask names in the session read, is current.
+        add_node_in_session(&asm, NODE, "1", published).await;
+        add_adapter_with_vinst(&asm, "fd5a:5052:4000::5aa", &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        let asked = tokio::time::timeout(Duration::from_secs(2), async {
+            while pending(&asm, AuthRequest::Reauthenticate, &node) != [adapter] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        housekeeper.abort();
+        assert!(asked.is_ok(), "the first pass did not ask again");
+    }
+
+    /// Add the node at `addr`, in VS-API session `session`, authenticated
+    /// under policy generation `vinst`.
+    async fn add_node_in_session(asm: &Arc<Assembly>, addr: &str, session: &str, vinst: u64) {
+        let mut node = make_node_actor_defexp(addr, "reauth-node", "[fd5a:5052:3000::1ff]:1234");
+        node.add_attribute(Attribute::builder(key::VINST).value(vinst.to_string()))
+            .unwrap();
+        node.add_attribute(Attribute::builder(key::SESSION).value(session))
+            .unwrap();
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+    }
+
+    /// Run one cadence pass of the re-authentication sweep, parked where it
+    /// is about to ask `node` again; run `meanwhile` there, then let the pass
+    /// finish.
+    async fn race_the_reauth_ask<F: std::future::Future<Output = ()>>(
+        asm: &Arc<Assembly>,
+        node: IpAddr,
+        meanwhile: F,
+    ) {
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::BeforeReauthAsk);
+        let pass = tokio::spawn({
+            let asm = asm.clone();
+            async move { sweep_reauth_obligations(&asm, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the pass must reach its ask");
+        race_gate::disarm(&node);
+        meanwhile.await;
+        resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass must finish")
+            .unwrap();
+    }
+
+    /// The pass reads node N in session s1; N's session ends (which forgets
+    /// what was pending for it) and a new one starts before the pass asks
+    /// again. The ask is about the old session, so nothing is left pending
+    /// for N's new session.
+    #[tokio::test]
+    async fn test_a_reauth_ask_for_an_ended_session_records_nothing() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:3000::5b1".parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, "fd5a:5052:3000::5b1", "11", published - 1).await;
+        add_adapter_with_vinst(&asm, "fd5a:5052:4000::5b1", &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+
+        race_the_reauth_ask(&asm, node, async {
+            // Session 11 ends and session 12 starts, as a rejoin does.
+            let mut actor = asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .unwrap();
+            actor
+                .add_attribute(Attribute::builder(key::SESSION).value("12"))
+                .unwrap();
+            asm.actor_mgr
+                .update_actor(&actor, &Default::default())
+                .await
+                .unwrap();
+            asm.auth_requests.forget(&node);
+        })
+        .await;
+
         assert!(
-            actor_exists(&asm, &kept_addr).await,
-            "an adapter beyond the processed count must survive for the next tick"
+            pending(&asm, AuthRequest::Reauthenticate, &node).is_empty(),
+            "the new session inherited a request about the old one"
         );
-        // Sanity: the two are the adapters we added.
-        let mut both = vec![revoked_addr, kept_addr];
-        both.sort();
-        let mut expected = vec![adapter_a, adapter_b];
-        expected.sort();
-        assert_eq!(both, expected);
+    }
+
+    /// An adapter that re-authenticated, and one that left, between the
+    /// pass's read and its ask are not asked again; one that still owes is.
+    #[tokio::test]
+    async fn test_a_reauth_ask_skips_actors_that_moved_since_the_pass_read_them() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:3000::5b2".parse().unwrap();
+        let (renewed, left, owing): (IpAddr, IpAddr, IpAddr) = (
+            "fd5a:5052:4000::5b2".parse().unwrap(),
+            "fd5a:5052:4000::5b3".parse().unwrap(),
+            "fd5a:5052:4000::5b4".parse().unwrap(),
+        );
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, "fd5a:5052:3000::5b2", "21", published).await;
+        for adapter in [renewed, left, owing] {
+            add_adapter_with_vinst(&asm, &adapter.to_string(), &node, published - 1).await;
+        }
+        record_obligation(&asm, published, 3600).await;
+
+        race_the_reauth_ask(&asm, node, async {
+            let mut actor = asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&renewed)
+                .await
+                .unwrap()
+                .unwrap();
+            actor
+                .add_attribute(Attribute::builder(key::VINST).value(published.to_string()))
+                .unwrap();
+            asm.actor_mgr
+                .update_actor(&actor, &Default::default())
+                .await
+                .unwrap();
+            let outcome = journal::disconnect(
+                &asm,
+                left,
+                DisconnectReason::Admin,
+                Requester::Service("test"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, Outcome::Applied);
+        })
+        .await;
+
+        assert_eq!(
+            pending(&asm, AuthRequest::Reauthenticate, &node),
+            [owing],
+            "only the adapter that still owes is asked again"
+        );
+    }
+
+    // ---- the actor write point wakes the housekeeper (zl-zipline#360) ----
+
+    /// The stored actor at `addr`.
+    fn stored(asm: &Assembly, addr: &IpAddr) -> Actor {
+        asm.actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(addr)
+            .unwrap()
+    }
+
+    /// `actor` with its device authority now expiring in `expires_in`, as a
+    /// renewal or an attribute refresh may leave it.
+    fn with_auth_expiring_in(mut actor: Actor, expires_in: Duration) -> Actor {
+        actor
+            .add_attribute(
+                Attribute::builder(key::DEVICE_AUTHORITY)
+                    .expires_in(expires_in)
+                    .value(key::AUTHORITY_METHOD_BOOTSTRAP),
+            )
+            .unwrap();
+        actor
+    }
+
+    /// Whether the housekeeper has been woken since it last looked: takes
+    /// the wake, as its sleep would.
+    fn woken(asm: &Assembly) -> bool {
+        use futures::FutureExt;
+        asm.housekeeper.notify.notified().now_or_never().is_some()
+    }
+
+    /// An adapter's reauthorize that moves its authentication expiry earlier
+    /// than the housekeeper's next deadline (its 30 s cadence) wakes it: the
+    /// adapter is removed within the slack of its new expiry.
+    #[tokio::test]
+    async fn test_a_reauthorize_that_moves_an_expiry_earlier_wakes_the_housekeeper() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c1".parse().unwrap();
+        add_adapter_with_auth(
+            &asm,
+            "fd5a:5052:4000::5c1",
+            &node,
+            Duration::from_secs(3600),
+        )
+        .await;
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let loaded = stored(&asm, &adapter);
+        let renewed = with_auth_expiring_in(loaded.clone(), Duration::from_secs(1));
+        let request = journal::Reauthorize::new(
+            loaded,
+            renewed,
+            None,
+            false,
+            false,
+            false,
+            asm.cc.ident.clone(),
+        );
+        let written = journal::reauthorize(&asm, journal::OpId::mint(), request, node, None)
+            .await
+            .unwrap();
+        assert!(written.is_ok(), "the renewal must apply: {written:?}");
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(
+            gone,
+            "the housekeeper slept through an expiry a reauthorize moved earlier"
+        );
+    }
+
+    /// An attribute refresh persisted outside the applier
+    /// (`ActorMgr::update_actor`) that moves an adapter's authentication
+    /// expiry earlier than the housekeeper's next deadline wakes it.
+    #[tokio::test]
+    async fn test_a_refresh_that_moves_an_expiry_earlier_wakes_the_housekeeper() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c2".parse().unwrap();
+        add_adapter_with_auth(
+            &asm,
+            "fd5a:5052:4000::5c2",
+            &node,
+            Duration::from_secs(3600),
+        )
+        .await;
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let refreshed = with_auth_expiring_in(stored(&asm, &adapter), Duration::from_secs(1));
+        asm.actor_mgr
+            .update_actor(&refreshed, &Default::default())
+            .await
+            .unwrap();
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(
+            gone,
+            "the housekeeper slept through an expiry a refresh moved earlier"
+        );
+    }
+
+    /// A write that lands while a pass runs, after the pass read the actor
+    /// and before it sleeps, is not lost: the housekeeper looks again once
+    /// the pass ends. The pass is parked at its re-authentication ask, after
+    /// its expiry pass read the adapter.
+    #[tokio::test]
+    async fn test_a_write_during_a_pass_is_not_lost() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:3000::5c3".parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c3".parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, "fd5a:5052:3000::5c3", "31", published - 1).await;
+        add_adapter_with_vinst(&asm, "fd5a:5052:4000::5c4", &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+        add_adapter_with_auth(
+            &asm,
+            "fd5a:5052:4000::5c3",
+            &node,
+            Duration::from_secs(3600),
+        )
+        .await;
+
+        // The first pass is a cadence pass, so it asks the node again.
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::BeforeReauthAsk);
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the pass must reach its ask");
+        race_gate::disarm(&node);
+        let refreshed = with_auth_expiring_in(stored(&asm, &adapter), Duration::from_secs(1));
+        asm.actor_mgr
+            .update_actor(&refreshed, &Default::default())
+            .await
+            .unwrap();
+        resume.notify_one();
+
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(gone, "a write during the pass was lost");
+    }
+
+    /// A write whose authentication expiry is not earlier than the
+    /// housekeeper's next deadline does not wake it; one whose expiry is
+    /// earlier does.
+    #[tokio::test]
+    async fn test_a_later_expiry_does_not_wake_the_housekeeper() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c5".parse().unwrap();
+        add_adapter_with_auth(&asm, "fd5a:5052:4000::5c5", &node, Duration::from_secs(60)).await;
+        asm.housekeeper
+            .sleeping_until(SystemTime::now() + Duration::from_secs(600));
+        woken(&asm); // The adds before it slept.
+
+        let later = with_auth_expiring_in(stored(&asm, &adapter), Duration::from_secs(3600));
+        asm.actor_mgr
+            .update_actor(&later, &Default::default())
+            .await
+            .unwrap();
+        assert!(!woken(&asm), "an expiry after the deadline woke it");
+
+        let earlier = with_auth_expiring_in(later, Duration::from_secs(60));
+        asm.actor_mgr
+            .update_actor(&earlier, &Default::default())
+            .await
+            .unwrap();
+        assert!(woken(&asm), "an expiry before the deadline did not wake it");
     }
 }

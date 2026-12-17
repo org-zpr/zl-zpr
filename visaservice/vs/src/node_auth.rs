@@ -20,7 +20,7 @@
 //! loses them: a pending revocation lost that way leaves the node a session
 //! for an actor the visa service does not know, which gets no visa and no
 //! renewal; a lost re-authentication request is asked again by the
-//! authentication sweep while the actor owes it.
+//! housekeeper while the actor owes it ([crate::auth_sweep]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -71,6 +71,27 @@ impl AuthRequests {
         }
     }
 
+    /// Record that `node` is to be sent `kind` for each of `actors` not
+    /// already pending, which keep their stamps, so a request in flight is
+    /// not sent again for them. Returns whether any was recorded.
+    pub fn add_missing(&self, kind: AuthRequest, node: IpAddr, actors: &[IpAddr]) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.stamp += 1;
+        let stamp = inner.stamp;
+        let pending = inner.pending.entry((node, kind)).or_default();
+        let mut added = false;
+        for actor in actors {
+            if !pending.contains_key(actor) {
+                pending.insert(*actor, stamp);
+                added = true;
+            }
+        }
+        if pending.is_empty() {
+            inner.pending.remove(&(node, kind));
+        }
+        added
+    }
+
     /// What `node` is to be sent of `kind` now, in address order.
     pub fn pending(&self, kind: AuthRequest, node: &IpAddr) -> Pending {
         let inner = self.inner.lock().unwrap();
@@ -81,7 +102,18 @@ impl AuthRequests {
             .unwrap_or_default()
     }
 
-    /// `node` acked `sent`, a batch [Self::pending] returned: remove each of
+    /// Whether `entry`, as [Self::pending] returned it, is still pending for
+    /// `node` under its stamp: not acked, and not recorded again since.
+    pub fn is_pending(&self, kind: AuthRequest, node: &IpAddr, entry: &(IpAddr, u64)) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .pending
+            .get(&(*node, kind))
+            .and_then(|pending| pending.get(&entry.0))
+            == Some(&entry.1)
+    }
+
+    /// `node` acked `sent`, entries [Self::pending] returned: remove each of
     /// its entries that was not recorded again since, if `counts` (asked
     /// under this store's lock) says the ack still counts: it came from the
     /// VSS that serves the node now.
@@ -89,7 +121,7 @@ impl AuthRequests {
         &self,
         kind: AuthRequest,
         node: &IpAddr,
-        sent: &Pending,
+        sent: &[(IpAddr, u64)],
         counts: impl FnOnce() -> bool,
     ) {
         let mut inner = self.inner.lock().unwrap();
@@ -173,5 +205,39 @@ mod tests {
         assert!(requests.pending(AuthRequest::Revoke, &a).is_empty());
         assert!(requests.pending(AuthRequest::Reauthenticate, &a).is_empty());
         assert_eq!(requests.pending(AuthRequest::Reauthenticate, &b).len(), 1);
+    }
+
+    /// Adding what is missing leaves an entry already pending as it was, so
+    /// an ack of the request in flight still removes it.
+    #[test]
+    fn test_add_missing_keeps_a_pending_entrys_stamp() {
+        let requests = AuthRequests::default();
+        let (node, x, y) = (ip("fd5a::1"), ip("fd5a::2"), ip("fd5a::3"));
+        requests.add(AuthRequest::Reauthenticate, node, &[x]);
+        let sent = requests.pending(AuthRequest::Reauthenticate, &node);
+
+        assert!(!requests.add_missing(AuthRequest::Reauthenticate, node, &[x]));
+        assert!(requests.add_missing(AuthRequest::Reauthenticate, node, &[x, y]));
+        requests.acked(AuthRequest::Reauthenticate, &node, &sent, || true);
+        let left = requests.pending(AuthRequest::Reauthenticate, &node);
+        assert_eq!(left.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [y]);
+    }
+
+    /// An entry is pending under the stamp it was read with until it is
+    /// acked or recorded again.
+    #[test]
+    fn test_an_entry_is_pending_until_acked_or_recorded_again() {
+        let requests = AuthRequests::default();
+        let (node, x) = (ip("fd5a::1"), ip("fd5a::2"));
+        requests.add(AuthRequest::Revoke, node, &[x]);
+        let first = requests.pending(AuthRequest::Revoke, &node)[0];
+        assert!(requests.is_pending(AuthRequest::Revoke, &node, &first));
+        assert!(!requests.is_pending(AuthRequest::Reauthenticate, &node, &first));
+
+        requests.add(AuthRequest::Revoke, node, &[x]);
+        assert!(!requests.is_pending(AuthRequest::Revoke, &node, &first));
+        let second = requests.pending(AuthRequest::Revoke, &node)[0];
+        requests.acked(AuthRequest::Revoke, &node, &[second], || true);
+        assert!(!requests.is_pending(AuthRequest::Revoke, &node, &second));
     }
 }
