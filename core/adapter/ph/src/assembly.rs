@@ -234,7 +234,10 @@ impl Assembly {
                 // This should be a short block and must be blocked on,
                 // otherwise the messages won't get sent
                 let spawn_self = self.clone();
-                join_set.spawn_local(async move { spawn_self.reset_peer(peer_id.get()).await });
+                // Not Internal, so never refused.
+                join_set.spawn_local(async move {
+                    let _ = spawn_self.reset_peer(peer_id.get()).await;
+                });
             }
         });
 
@@ -260,7 +263,10 @@ impl Assembly {
                 // This should be a short block and must be blocked on,
                 // otherwise the messages won't get sent
                 let spawn_self = self.clone();
-                join_set.spawn_local(async move { spawn_self.reset_peer(peer_id.get()).await });
+                // Not Internal, so never refused.
+                join_set.spawn_local(async move {
+                    let _ = spawn_self.reset_peer(peer_id.get()).await;
+                });
             }
         });
         join_set.join_all().await;
@@ -583,10 +589,12 @@ impl Assembly {
     /// Reset peer at given link.
     ///
     /// Calls down to `LinkStateWrapper::reset` which will ultimately end up calling back
-    /// here to [Assembly::drop_peer].
-    pub async fn reset_peer(self: &Arc<Self>, link_id: LinkId) {
-        if let Some(peer) = self.peer_table.get(link_id) {
-            peer.link_state_machine.reset(self).await;
+    /// here to [Assembly::drop_peer]. An Internal link is never reset: that
+    /// is refused with an error (zl-zipline#371). An unknown link is `Ok`.
+    pub async fn reset_peer(self: &Arc<Self>, link_id: LinkId) -> Result<(), LinkStateError> {
+        match self.peer_table.get(link_id) {
+            Some(peer) => peer.link_state_machine.reset(self).await,
+            None => Ok(()),
         }
     }
 
@@ -2040,6 +2048,52 @@ pub mod test {
             assert!(
                 try_recv_packet(&mut egress_rx).is_none(),
                 "expiry must not emit any unbind indication"
+            );
+        }
+
+        /// zl-zipline#371: resetting the local actor link (the admin
+        /// `reset_link` RPC) is refused, and the internal pair is untouched.
+        #[tokio::test(flavor = "local")]
+        async fn test_reset_local_actor_link_is_refused() {
+            assert_internal_reset_refused(|local_actor, _dock| local_actor).await;
+        }
+
+        /// zl-zipline#371: resetting the dock link is refused, and the
+        /// internal pair is untouched.
+        #[tokio::test(flavor = "local")]
+        async fn test_reset_dock_link_is_refused() {
+            assert_internal_reset_refused(|_local_actor, dock| dock).await;
+        }
+
+        /// Reset the link of the real internal pair that `pick` chooses
+        /// from (local actor, dock), and check that the reset is refused:
+        /// both links stay in the peer table and `Active`, the visa bound
+        /// over each keeps its binding and forwarding entry, and no
+        /// Terminate is sent.
+        async fn assert_internal_reset_refused(pick: impl Fn(LinkId, LinkId) -> LinkId) {
+            let (asm, mut egress_rx, mut hairpin_rx, local_actor, dock) =
+                zode_with_local_actor(never_expires());
+            bind_visa_on(&asm, local_actor);
+            bind_visa_on(&asm, dock);
+
+            assert!(asm.reset_peer(pick(local_actor, dock)).await.is_err());
+
+            for link in [local_actor, dock] {
+                let peer = asm.peer_table.get(link).expect("the peer stays");
+                assert_eq!(
+                    peer.link_state_machine.get_state(),
+                    crate::link_state::LinkState::Active
+                );
+                assert_eq!(peer.pft.len(), 1, "link {link} keeps its forwarding entry");
+            }
+            assert_eq!(asm.visa_table.read().unwrap().bindings(VISA_ID).len(), 2);
+            assert!(
+                hairpin_rx.try_recv().is_err(),
+                "no Terminate on the hairpin"
+            );
+            assert!(
+                try_recv_packet(&mut egress_rx).is_none(),
+                "no Terminate sent"
             );
         }
     }
