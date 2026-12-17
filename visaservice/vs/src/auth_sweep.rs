@@ -428,8 +428,11 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
             Ok(Outcome::Superseded(why)) => {
                 info!(target: ACTOR, "auth sweep: actor {addr} kept: {why}");
                 // A renewal that superseded it set a new expiry, which may
-                // come before the cadence.
-                stats.next = earliest(stats.next, renewed_expiry(asm, &addr).await);
+                // come before the cadence: look again then, and no sooner
+                // than a retry, in case it has passed too.
+                let retry = SystemTime::now() + RETRY_AFTER;
+                let renewed = stored_expiry(asm, &addr).await.map(|e| e.max(retry));
+                stats.next = earliest(stats.next, renewed);
             }
             Ok(Outcome::Rejected(why)) => {
                 warn!(target: ACTOR, "auth sweep: failed to disconnect expired actor {addr}: {why}; deferring");
@@ -456,11 +459,11 @@ pub(crate) async fn sweep_expired_auths(asm: &Arc<Assembly>) -> SweepStats {
 }
 
 /// The authentication expiry of the actor at `addr` as stored now, if it has
-/// one still to come.
-async fn renewed_expiry(asm: &Assembly, addr: &IpAddr) -> Option<SystemTime> {
+/// one.
+async fn stored_expiry(asm: &Assembly, addr: &IpAddr) -> Option<SystemTime> {
     let actor = asm.actor_mgr.get_actor_by_zpr_addr(addr).await.ok()??;
     let (expiry, _gate) = actor.get_authentication_expiration_with_gate()?;
-    (expiry > SystemTime::now()).then_some(expiry)
+    Some(expiry)
 }
 
 /// The instant of the wall-clock time `at`, for a timer: now if it has
@@ -470,7 +473,7 @@ fn instant_of(at: SystemTime) -> Instant {
 }
 
 /// Run the housekeeper in a background task: a pass of [sweep_expired_auths]
-/// and [sweep_reauth_obligations] at once, then again at the earliest time
+/// and [sweep_reauth_obligations] at once, as at a cadence, then again at the earliest time
 /// either asks for (its next deadline), at the end of each `cadence`, or
 /// when it is woken ([Wake]), whichever is first. A pass never fails as such:
 /// per-actor trouble is logged and retried inside each sweep. Callers pass
@@ -479,7 +482,9 @@ fn instant_of(at: SystemTime) -> Instant {
 /// retry path for obligations a pass left pending (zl-zipline#289).
 pub(crate) fn spawn_housekeeper(asm: Arc<Assembly>, cadence: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut next_cadence = Instant::now() + cadence;
+        // The first pass is a cadence pass: it asks again for the
+        // re-authentications a restart lost.
+        let mut next_cadence = Instant::now();
         loop {
             let expiry = sweep_expired_auths(&asm).await;
             let cadence_due = Instant::now() >= next_cadence;
@@ -1298,5 +1303,28 @@ mod tests {
         resume.notify_one();
         assert!(wait_gone(&asm, &adapter, Duration::from_secs(5)).await);
         assert_eq!(asm.journal.position(), 1, "the expiry completed once");
+    }
+
+    /// A restart loses the pending re-authentication requests: the
+    /// housekeeper's first pass asks again for an actor that still owes one,
+    /// without waiting for its cadence (30 s here).
+    #[tokio::test]
+    async fn test_the_first_pass_asks_again_for_a_lost_reauth_request() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5aa".parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_adapter_with_vinst(&asm, "fd5a:5052:4000::5aa", &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        let asked = tokio::time::timeout(Duration::from_secs(2), async {
+            while pending(&asm, AuthRequest::Reauthenticate, &node) != [adapter] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        housekeeper.abort();
+        assert!(asked.is_ok(), "the first pass did not ask again");
     }
 }

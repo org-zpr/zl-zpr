@@ -1,5 +1,6 @@
 //! Each node's VSS service is managed by a worker here on the VS side.
 
+use futures::StreamExt;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -72,6 +73,10 @@ impl Drop for AuthSend {
         }
     }
 }
+
+/// How many authentication calls one send keeps in flight at once
+/// ([send_auth_requests]).
+const AUTH_CALLS_IN_FLIGHT: usize = 8;
 
 /// The first wait before a worker tries a failed connect again, and the
 /// longest: each failure doubles it up to the longest.
@@ -499,9 +504,11 @@ async fn push_desired(
 }
 
 /// Send `node` each entry of `batches`, the requests of a kind pending for
-/// it ([crate::node_auth::AuthRequests::pending]), all at once, each in a
-/// call of its own ([send_auth_request]): a node that lets the calls time
-/// out costs the send one RPC timeout, not one per entry.
+/// it ([crate::node_auth::AuthRequests::pending]), each in a call of its own
+/// ([send_auth_request]), up to [AUTH_CALLS_IN_FLIGHT] at once: a node that
+/// lets the calls time out costs the send one RPC timeout per that many
+/// entries, not one per entry, and a large batch does not flood the
+/// connection its visa calls share.
 async fn send_auth_requests(
     asm: Arc<Assembly>,
     node: IpAddr,
@@ -513,7 +520,10 @@ async fn send_auth_requests(
         .iter()
         .flat_map(|(kind, sent)| sent.iter().map(move |entry| (*kind, *entry)))
         .map(|(kind, entry)| send_auth_request(&asm, node, registration, kind, entry, &vss_handle));
-    futures::future::join_all(sends).await;
+    futures::stream::iter(sends)
+        .buffer_unordered(AUTH_CALLS_IN_FLIGHT)
+        .collect::<Vec<()>>()
+        .await;
 }
 
 /// Send `node` the request of `kind` for one pending `entry`, in a call of

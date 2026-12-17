@@ -1066,3 +1066,45 @@ async fn test_a_reauth_request_never_rides_with_an_older_services_list() {
     })
     .await;
 }
+
+/// A send keeps a bounded number of authentication calls in flight: with
+/// many entries pending and `b` holding every authentication call, `b` gets
+/// exactly that many calls until it answers.
+#[tokio::test]
+async fn test_an_auth_send_keeps_a_bounded_number_of_calls_in_flight() {
+    local(async {
+        let (h, nodes) = joined(&net(25)).await;
+        let b = &nodes[2];
+        let actors: Vec<IpAddr> = (1..=20)
+            .map(|i| format!("fd5a:5052:e4:19::{i:x}").parse().unwrap())
+            .collect();
+
+        b.vss.set_reply(Reply::HangAuth);
+        h.asm
+            .auth_requests
+            .add(AuthRequest::Revoke, b.addr, &actors);
+        let held = |msgs: &[NodeMsg]| {
+            msgs.iter()
+                .filter(|m| matches!(m, NodeMsg::RevokeAuth(_)))
+                .count()
+        };
+        b.vss
+            .wait_for("the first calls, held", |msgs| {
+                (held(msgs) > 0).then_some(())
+            })
+            .await;
+        tokio::time::sleep(HEARTBEATS).await;
+        assert_eq!(held(&b.vss.received()), super::AUTH_CALLS_IN_FLIGHT);
+
+        b.vss.set_reply(Reply::Ack);
+        crate::test_harness::eventually("every revocation acked", || async {
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Revoke, &b.addr)
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+    })
+    .await;
+}
