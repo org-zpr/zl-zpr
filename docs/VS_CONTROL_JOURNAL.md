@@ -471,14 +471,16 @@ generation survives, as the applier's in-progress mark.
 ## The housekeeper
 
 The housekeeper is the control path's background worker. It reads state and
-queues operations; it never writes state itself. It extends today's
+queues operations; its only store write is the pruning of a
+re-authentication obligation every connected actor has met. It extends today's
 authentication-expiry sweeper (`auth_sweep.rs`), which already visits every
 connected actor every 30 seconds, and takes over its sweeps and the
 reconciler's timer:
 
 - **Expired authentication**: queue "remove actor X, session epoch e".
 - **Re-authentication deadlines** after a policy install: queue the request
-  or, past the deadline, the removal.
+  (one operation per node, naming the node's session as read) or, past the
+  deadline, the removal.
 - **The bootstrap denylist**: queue the removal of a denylisted actor.
 - **Attribute-change deadlines** (see "Attribute change notices").
 - **Attribute refresh**, below.
@@ -1273,7 +1275,8 @@ to the control path keeps them passing:
   its requests, so a pushed request never reaches a node ahead of its
   install's services list. Until J5a the authentication sweep sent its own
   re-authentication requests outside the push, which could reach a node
-  ahead of the services list; the housekeeper records them here instead.
+  ahead of the services list; since J5a they are recorded here, by an
+  operation the housekeeper queues.
   A node's entries go when its session ends or it starts afresh. A
   restart loses them: a lost revocation leaves the node a session the
   service does not know, which gets no visa and no renewal; a lost
@@ -1406,20 +1409,32 @@ to the control path keeps them passing:
   `service housekeeper` in the journal, its cause names the deadline, and
   an expired adapter's reason is `Timeout`. A deadline whose disconnect was
   refused, or could not be queued, is looked at again a second later. The
-  housekeeper mints no epoch and writes no registration; the only store
-  write it makes itself is the pruning of a re-authentication obligation
-  every connected actor has met.
+  housekeeper mints no epoch and writes no registration; its only store
+  write is the pruning of a re-authentication obligation every connected
+  actor has met.
 - **One sender of authentication requests (J5a).** Every authentication
   revocation and re-authentication request goes through the node's
   pending requests (`node_auth`), and only the node's worker sends them.
   The housekeeper asks an actor that still owes a re-authentication inside
-  its window again only at its cadence, only if no request is pending for
-  it (`AuthRequests::add_missing` keeps a pending entry's stamp, so a
-  request in flight is not sent twice), and only for an install whose
-  policy is published: an install commits its obligation before it
-  publishes, and a request recorded before the publish could reach the
-  node ahead of the new services list. So the push's order (services list,
-  then re-authentication) covers every request. The worker sends the
+  its window again only at its cadence, and never records the request
+  itself: it queues one operation per node (`AskReauth`), naming the
+  node, the node's session as the pass read it and the newest generation
+  owed. The plan decides from what is held: it is superseded if the
+  node's session is not the one named or the generation is above the
+  published policy's, and otherwise asks the node and the adapters docked
+  at it that are still below the generation and have no request pending
+  (`AuthRequests::add_missing` keeps a pending entry's stamp, so a request
+  in flight is not sent twice). Only its apply records the request. So a
+  request never outlives the session it was about (a session end forgets
+  the node's requests on the applier, and a write outside it could put one
+  back for the next session), never goes to an actor that re-authenticated
+  or left since the read, and never precedes its policy's publish: an
+  install commits its obligation before it publishes, and a request
+  recorded before the publish could reach the node ahead of the new
+  services list. So the push's order (services list, then
+  re-authentication) covers every request. The ask changes memory only, so
+  its commit holds its outcome record and summary, and a restart, which
+  loses the pending requests, replays nothing: the first pass asks again. The worker sends the
   pending requests in a task beside it, one such send at a time, aborted
   when the worker exits: a node that lets these calls time out no longer
   holds up its core-visa renewal and visa queues, which waited up to the

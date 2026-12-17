@@ -280,8 +280,11 @@ For the J4 and J5 plans to take in before they start:
   Neither revokes anything or sets an epoch. J5b or J6 can move them into
   an operation.
 - **Re-authentication requests.** The install records its request when it
-  applies; the housekeeper asks again only at its cadence, only for an
-  actor with nothing pending, and only for a published install. So a node
+  applies; the housekeeper asks again only at its cadence, by an operation
+  per node (`AskReauth`) whose plan checks the node's session and records
+  only actors with nothing pending, for a published install. J5b's refresh
+  results and change deadlines should follow the same shape: the
+  housekeeper names what it read, the plan decides from held state. So a node
   may still be asked twice in a window (the install's request, acked, then
   a cadence re-ask before the actor finished), which the node coalesces.
   A restart loses the pending requests; the housekeeper's first pass asks

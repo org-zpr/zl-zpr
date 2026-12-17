@@ -1,7 +1,7 @@
 //! The housekeeper (`docs/VS_CONTROL_JOURNAL.md`, "The housekeeper";
 //! org-zpr/zl-zipline#360): the control path's background worker. It reads
-//! state and queues operations; the only store write it makes itself is the
-//! pruning of a re-authentication obligation every connected actor has met.
+//! state and queues operations; its only store write is the pruning of a
+//! re-authentication obligation every connected actor has met.
 //!
 //! It keeps two kinds of deadline:
 //!
@@ -15,9 +15,11 @@
 //!
 //! A renewal or a re-authentication that lands before such a disconnect is
 //! applied supersedes it. An adapter's disconnect asks the node it was docked
-//! at to drop its authentication, and an actor that still owes a
-//! re-authentication inside its window is asked again once per cadence; both
-//! are desired state the node's VSS worker sends until the node acks it
+//! at to drop its authentication. An actor that still owes a
+//! re-authentication inside its window is asked again once per cadence by an
+//! operation, one per node ([journal::AskReauth]), whose plan decides from
+//! what is held which actors of the node's session the read named still owe
+//! it. Both are desired state the node's VSS worker sends until the node acks it
 //! ([crate::node_auth]), so the worker is the one sender of authentication
 //! requests.
 //!
@@ -48,13 +50,12 @@ use crate::db;
 use crate::error::ServiceError;
 use crate::journal::{self, Disconnect, Due, Outcome, Requester};
 use crate::logging::targets::ACTOR;
-use crate::node_auth::AuthRequest;
 
 /// How soon the housekeeper looks again at a deadline whose disconnect was
 /// refused or could not be queued.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// Who the journal names as asking for the housekeeper's disconnects.
+/// Who the journal names as asking for the housekeeper's operations.
 const REQUESTER: Requester = Requester::Service("housekeeper");
 
 /// Wakes the housekeeper before its next deadline. An operation whose apply
@@ -94,8 +95,8 @@ pub(crate) struct ReauthSweepStats {
     pub obligations: usize,
     /// Obligations pruned as satisfied (every connected actor at or past V).
     pub pruned: usize,
-    /// Actors still inside their window recorded to be asked (again) to
-    /// re-auth.
+    /// Actors still inside their window the pass read as owing a re-auth,
+    /// at the nodes whose ask applied (recorded to be asked again).
     pub requested: usize,
     /// Actors disconnected for missing the deadline (a node's disconnect
     /// also removes its docked adapters).
@@ -310,24 +311,20 @@ pub(crate) async fn sweep_reauth_obligations(
     // Phase 2, at the cadence only: ask each actor that still owes a
     // re-auth inside its window to re-authenticate, through its node's
     // pending requests, which its VSS worker sends until the node acks them
-    // ([crate::node_auth]). An actor already pending (the install's own
-    // request, or an earlier pass's, not yet acked) is not recorded again,
-    // so this only asks again once an earlier request was acked, or lost to
-    // a restart. Only obligations of a published install count: an install
-    // commits its obligation before it publishes its policy, and a request
-    // recorded before the publish could reach the node ahead of the new
-    // services list (the worker sends a request only once the node holds the
-    // list of the policy it read after the request). The node dedups via
-    // `renewal_in_flight`, and skips an address it does not know (K1), such
-    // as an actor disconnected above.
-    let published = asm.policy_mgr.get_current_snapshot().vinst();
-    let resend_v = unmet
-        .iter()
-        .map(|ob| ob.vinst)
-        .filter(|vinst| *vinst <= published)
-        .max();
-    if let Some(required_v) = resend_v.filter(|_| resend) {
-        let mut by_node: BTreeMap<IpAddr, Vec<IpAddr>> = BTreeMap::new();
+    // ([crate::node_auth]). One operation per node ([journal::AskReauth]),
+    // naming the node's session as read here and the newest generation owed;
+    // its plan, on the applier, decides from what is held which actors to
+    // record, so a request never outlives the session it was about, nor goes
+    // to an actor that re-authenticated or left since this read. It records
+    // no actor already pending (the install's own request, or an earlier
+    // pass's, not yet acked), so this only asks again once an earlier request
+    // was acked, or lost to a restart, and nothing for a generation whose
+    // policy is not published: a request recorded before the publish could
+    // reach the node ahead of the new services list. The node dedups via
+    // `renewal_in_flight`, and skips an address it does not know (K1).
+    let owed_v = unmet.iter().map(|ob| ob.vinst).max();
+    if let Some(required_v) = owed_v.filter(|_| resend) {
+        let mut by_node: BTreeMap<IpAddr, usize> = BTreeMap::new();
         for entry in entries.iter().filter(|e| e.vinst < required_v) {
             let Some(dock) = entry.dock else {
                 continue; // Nothing to send to.
@@ -335,16 +332,34 @@ pub(crate) async fn sweep_reauth_obligations(
             if disconnected_nodes.contains(&dock) {
                 continue;
             }
-            by_node.entry(dock).or_default().push(entry.addr);
+            *by_node.entry(dock).or_default() += 1;
         }
-        for (node, actors) in by_node {
-            if asm
-                .auth_requests
-                .add_missing(AuthRequest::Reauthenticate, node, &actors)
-            {
-                stats.requested += actors.len();
-                if let Some(handle) = asm.node_topologies.worker(&node) {
-                    handle.nudge();
+        for (node, owing) in by_node {
+            // The node's session as this pass read it; a node it did not
+            // read (gone, or not loaded) is asked by a later pass.
+            let Some(session) = entries
+                .iter()
+                .find(|e| e.is_node && e.addr == node)
+                .map(|e| e.session.clone())
+            else {
+                continue;
+            };
+            #[cfg(test)]
+            crate::visareq_worker::race_gate::pause_if_gated(
+                &node,
+                crate::visareq_worker::race_gate::Point::BeforeReauthAsk,
+            )
+            .await;
+            let request = journal::AskReauth {
+                node,
+                session,
+                vinst: required_v,
+            };
+            match journal::ask_reauth(asm, request, REQUESTER).await {
+                Ok(Outcome::Applied) => stats.requested += owing,
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(target: ACTOR, "reauth sweep: failed to ask node {node} again: {e}");
                 }
             }
         }
@@ -511,6 +526,7 @@ mod tests {
     use crate::assembly::Assembly;
     use crate::assembly::tests::new_assembly_for_tests;
     use crate::config;
+    use crate::node_auth::AuthRequest;
     use crate::test_helpers::make_adapter_actor;
     use libeval::attribute::{Attribute, key};
     use std::net::IpAddr;
@@ -845,6 +861,8 @@ mod tests {
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = ADAPTER.parse().unwrap();
         let published = asm.policy_mgr.get_current_snapshot().vinst();
+        // The node, which the ask names in the session read, is current.
+        add_node_in_session(&asm, NODE, "1", published).await;
         add_adapter_with_vinst(&asm, ADAPTER, &node, published - 1).await;
         record_obligation(&asm, published, 3600).await; // Deadline well in the future.
 
@@ -888,12 +906,20 @@ mod tests {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let node: IpAddr = NODE.parse().unwrap();
         let published = asm.policy_mgr.get_current_snapshot().vinst();
+        // The node, which the ask names in the session read, is current.
+        add_node_in_session(&asm, NODE, "1", published).await;
         add_adapter_with_vinst(&asm, ADAPTER, &node, published - 1).await;
 
         record_obligation(&asm, published + 1, 3600).await;
         let stats = sweep_reauth_obligations(&asm, true).await;
         assert_eq!(stats.requested, 0, "asked for an install not yet published");
 
+        // The ask names the newest generation owed, so the unpublished
+        // obligation goes before the published one is asked for.
+        ReauthRepo::new(asm.state_db.clone())
+            .remove_obligation(published + 1)
+            .await
+            .unwrap();
         record_obligation(&asm, published, 3600).await;
         let stats = sweep_reauth_obligations(&asm, false).await;
         assert_eq!(stats.requested, 0, "asked off the cadence");
@@ -1314,6 +1340,8 @@ mod tests {
         let node: IpAddr = NODE.parse().unwrap();
         let adapter: IpAddr = "fd5a:5052:4000::5aa".parse().unwrap();
         let published = asm.policy_mgr.get_current_snapshot().vinst();
+        // The node, which the ask names in the session read, is current.
+        add_node_in_session(&asm, NODE, "1", published).await;
         add_adapter_with_vinst(&asm, "fd5a:5052:4000::5aa", &node, published - 1).await;
         record_obligation(&asm, published, 3600).await;
 
@@ -1326,5 +1354,133 @@ mod tests {
         .await;
         housekeeper.abort();
         assert!(asked.is_ok(), "the first pass did not ask again");
+    }
+
+    /// Add the node at `addr`, in VS-API session `session`, authenticated
+    /// under policy generation `vinst`.
+    async fn add_node_in_session(asm: &Arc<Assembly>, addr: &str, session: &str, vinst: u64) {
+        let mut node = make_node_actor_defexp(addr, "reauth-node", "[fd5a:5052:3000::1ff]:1234");
+        node.add_attribute(Attribute::builder(key::VINST).value(vinst.to_string()))
+            .unwrap();
+        node.add_attribute(Attribute::builder(key::SESSION).value(session))
+            .unwrap();
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+    }
+
+    /// Run one cadence pass of the re-authentication sweep, parked where it
+    /// is about to ask `node` again; run `meanwhile` there, then let the pass
+    /// finish.
+    async fn race_the_reauth_ask<F: std::future::Future<Output = ()>>(
+        asm: &Arc<Assembly>,
+        node: IpAddr,
+        meanwhile: F,
+    ) {
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::BeforeReauthAsk);
+        let pass = tokio::spawn({
+            let asm = asm.clone();
+            async move { sweep_reauth_obligations(&asm, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the pass must reach its ask");
+        race_gate::disarm(&node);
+        meanwhile.await;
+        resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass must finish")
+            .unwrap();
+    }
+
+    /// The pass reads node N in session s1; N's session ends (which forgets
+    /// what was pending for it) and a new one starts before the pass asks
+    /// again. The ask is about the old session, so nothing is left pending
+    /// for N's new session.
+    #[tokio::test]
+    async fn test_a_reauth_ask_for_an_ended_session_records_nothing() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:3000::5b1".parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, "fd5a:5052:3000::5b1", "11", published - 1).await;
+        add_adapter_with_vinst(&asm, "fd5a:5052:4000::5b1", &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+
+        race_the_reauth_ask(&asm, node, async {
+            // Session 11 ends and session 12 starts, as a rejoin does.
+            let mut actor = asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .unwrap();
+            actor
+                .add_attribute(Attribute::builder(key::SESSION).value("12"))
+                .unwrap();
+            asm.actor_mgr
+                .update_actor(&actor, &Default::default())
+                .await
+                .unwrap();
+            asm.auth_requests.forget(&node);
+        })
+        .await;
+
+        assert!(
+            pending(&asm, AuthRequest::Reauthenticate, &node).is_empty(),
+            "the new session inherited a request about the old one"
+        );
+    }
+
+    /// An adapter that re-authenticated, and one that left, between the
+    /// pass's read and its ask are not asked again; one that still owes is.
+    #[tokio::test]
+    async fn test_a_reauth_ask_skips_actors_that_moved_since_the_pass_read_them() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:3000::5b2".parse().unwrap();
+        let (renewed, left, owing): (IpAddr, IpAddr, IpAddr) = (
+            "fd5a:5052:4000::5b2".parse().unwrap(),
+            "fd5a:5052:4000::5b3".parse().unwrap(),
+            "fd5a:5052:4000::5b4".parse().unwrap(),
+        );
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, "fd5a:5052:3000::5b2", "21", published).await;
+        for adapter in [renewed, left, owing] {
+            add_adapter_with_vinst(&asm, &adapter.to_string(), &node, published - 1).await;
+        }
+        record_obligation(&asm, published, 3600).await;
+
+        race_the_reauth_ask(&asm, node, async {
+            let mut actor = asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&renewed)
+                .await
+                .unwrap()
+                .unwrap();
+            actor
+                .add_attribute(Attribute::builder(key::VINST).value(published.to_string()))
+                .unwrap();
+            asm.actor_mgr
+                .update_actor(&actor, &Default::default())
+                .await
+                .unwrap();
+            let outcome = journal::disconnect(
+                &asm,
+                left,
+                DisconnectReason::Admin,
+                Requester::Service("test"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, Outcome::Applied);
+        })
+        .await;
+
+        assert_eq!(
+            pending(&asm, AuthRequest::Reauthenticate, &node),
+            [owing],
+            "only the adapter that still owes is asked again"
+        );
     }
 }
