@@ -80,8 +80,9 @@ background work.
 | `connection_control` | New connections to the ZPRnet, node and adapter: authenticate, then authorize against policy. |
 | `lan_candidates` | Each Zode's LAN candidate for its current VS-API session, and the change history that limits it (ZBOLT v1.1, see "LAN candidates and pair keys" below). In memory; not a claim. |
 | `login_nonce` | Visa-service-minted OIDC login nonces for a Zode's own login (`getLoginNonce`): bound to actor and VS-API session, single-use, short-lived. In memory. |
-| `event_mgr` | High-level events with system-wide consequences, such as actor joins and leaves. Fire-and-forget: it cannot report success back to a caller. Runs the revocation reconciler (`reconcile_obligations`) on its worker. |
-| `revocation` | Durable revocation obligations (`RevocationLedger`, store in `db/revocation.rs`) and the barrier that orders their writers against the reconciler (zl-zipline#289); a pass sets the journal's in-progress mark, which a visa request's commit check reads (zl-zipline#248); a policy obligation names its vinst (zl-zipline#290). |
+| `event_mgr` | High-level events with system-wide consequences, such as actor joins and leaves. Fire-and-forget: it cannot report success back to a caller. |
+| `freshness` | Whether what an actor holds from each trusted service is fresh: the journal positions of its fetch and of its last invalidation, held in memory and written by the control journal's applier; the visa path judges what is not fresh as expired (zl-zipline#360, on the `feature/vs-control-journal` branch). |
+| `attr_refresh` | The housekeeper's attribute refresher: actors the visa path nudged first, then those behind live visas, then idle ones, at most `refresh_cap` in flight per trusted service and one per actor; each result is a journal operation (zl-zipline#360). |
 | `journal` | The control journal (`docs/VS_CONTROL_JOURNAL.md`): one queue and one applier for control operations, each planned, committed in one transaction with its outcome record and summary, then applied; the in-progress mark (`journal/mark.rs`); the disconnect operation (`journal/disconnect.rs`). Store in `db/journal.rs`. |
 | `visa_reconciler` | Re-evaluates live visas against a policy snapshot and queues revocations for those that no longer hold. |
 | `visareq_worker` | "The beating heart" — one worker per visa request. |
@@ -541,7 +542,10 @@ Nodes request visas. Before evaluating, the visa service gathers both actors
 and their attributes; a visa is denied outright if an actor is unknown, and
 expired or nearly expired attributes are refreshed from trusted services
 first (see *Attributes are refreshed ahead of expiry (#275)* below). An
-expired authentication token is a denial.
+expired authentication token is a denial. On the `feature/vs-control-journal`
+branch the visa path no longer refreshes: it judges what the actor holds,
+with attributes whose freshness is unknown marked expired, nudges the
+housekeeper's refresher, and answers (zl-zipline#360).
 
 The evaluator receives the current policy, both actors with their attributes,
 and a description of the attempt: source and destination ZPR addresses, ports
@@ -764,7 +768,11 @@ the same way (`Policy::vouches_for`; the visa service's own `zpr` source
 always counts as declared): a service the policy no longer declares vouches
 for nothing. So after an install drops a trusted service, what actors still
 hold from it grants nothing, though it stays on their records until it
-expires (zl-zipline#366).
+expires (zl-zipline#366). On the `feature/vs-control-journal` branch an
+attribute the visa service no longer knows to be current (a change notice,
+a flush, an install or a start invalidated it, and no refresh has landed
+since) is marked expired for the evaluator the same way, never stripped
+(`Freshness::judged`, zl-zipline#360).
 
 ### Service-centric matching
 
@@ -813,8 +821,10 @@ compiled `.bin2` policy. TLS credentials for the admin API default to
 `identity` (ties this instance to its state in the database), `api_keys`,
 `file_ts_dir` (where `<service-id>.json` files for `api = "file"` trusted
 services live), and `ts_secrets_dir` (where `<service-id>.token` bearer-token
-files for `api = "zpr-attr/1"` trusted services live). Unknown keys are
-rejected.
+files for `api = "zpr-attr/1"` trusted services live). On the
+`feature/vs-control-journal` branch, `refresh_cap` (default 8, 0 refused)
+caps the attribute refreshes in flight to one trusted service
+(zl-zipline#360). Unknown keys are rejected.
 
 `vs_addr` (default `fd5a:5052::1`, see below) is the visa service's own ZPR
 address, and it is used in both directions. The VS-API and admin listeners
@@ -1704,6 +1714,11 @@ decisions (gate g234):
 - **Not done.** The sweep is still a full sweep of every live visa per pass
   (a `ponytail:` note marks it). The link-down quarantine stays in memory; a
   restart re-derives link state.
+- **Gone on the control journal branch** (zl-zipline#360). The ledger, its
+  obligations, its barrier and the reconciler are deleted: every operation
+  that invalidates visas revokes them in its own commit, a trusted-service
+  change is an operation with a deadline, and the in-progress mark has the
+  journal's applier as its only writer.
 
 ### A disconnect's revocation is durable; a policy obligation waits for its policy (#290)
 
@@ -1994,6 +2009,15 @@ approach A):
   authentication expiry. A source that keeps vending a short expiry (a
   `zpr-attr/1` `expires_at`) is re-queried on every request in its last 45 s;
   there is no per-source back-off or coalescing of concurrent lookups.
+- **Changed by the control journal** (zl-zipline#360, on the
+  `feature/vs-control-journal` branch). The background refresher rejected
+  above is what replaces the request-path refresh: the housekeeper
+  refreshes ahead of expiry under a cap per trusted service (`refresh_cap`,
+  default 8), so its cost is bounded by the cap rather than by the actor
+  count, and idle actors get only what active ones leave. One refresh per
+  actor at a time coalesces concurrent lookups, and a failing source is
+  retried with backoff from 1 to 30 s. `ATTRIBUTE_REFRESH_AHEAD` is
+  unchanged. See "Attribute refresh" in `docs/VS_CONTROL_JOURNAL.md`.
 
 ### Admin listener deadlines and connection cap (#267)
 

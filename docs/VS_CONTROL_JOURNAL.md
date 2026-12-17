@@ -252,16 +252,15 @@ the service stopped is lost; its caller never got a reply and retries with
 the same identity. Nodes resend until they get an acknowledgement (see
 "Messages from nodes"), and the housekeeper rediscovers its work from state.
 
-Freshness state is held in memory only, so a start trusts none of it: the
-per-actor trusted-service revisions, the invalidation generations and the
-flush counts of the previous run are gone, and the trusted-service stores
-reload fresh. So every start owes one full refresh-and-sweep pass, recorded
-before it listens: the pass refreshes every actor behind a live visa and
-judges every live visa, and visa requests that overlap it are refused, as
-during any pass. A visa the previous run kept on data it would have
-rechecked, had it not stopped, is judged on the reloaded data. Until J5 the pass is an
-attribute obligation recorded at start, and a start that cannot record it
-fails (see "A start trusts no in-memory freshness").
+Freshness state is held in memory only, so a start trusts none of it: what
+every actor holds from a trusted service is unknown, and the trusted-service
+stores reload fresh. Before it listens, a start stores a change deadline
+for every actor behind a live visa that holds attributes from a trusted
+service, as an "everything changed" notice would. The housekeeper refreshes
+those actors; a visa whose actor's refresh has not landed by the deadline
+is judged unknown and revoked. A visa the previous run kept on data it
+would have rechecked, had it not stopped, is judged on the reloaded data
+(see "A start trusts no in-memory freshness").
 
 ### What the journal holds and what it does not
 
@@ -1076,7 +1075,13 @@ to the control path keeps them passing:
   at a fresh revision, which invalidates the old claims as a flush would.
   The flush counts itself before it picks its store and the apply reads the
   counts after it publishes, so every flush is either seen by the apply or
-  reaches the new store itself.
+  reaches the new store itself. J5b replaces the re-flush: a flush of a
+  store the install rebuilds that lands after the install began preparing
+  supersedes the install, which the caller prepares again, so the
+  published store never holds data from before a flush. The install's
+  apply makes what actors hold from each service it rebuilds or drops
+  unknown from its position on, and the refreshes that follow fetch from
+  the published store.
 - **An install judges routes as they stand (J3b).** The plan judges each
   live visa with the per-visa verdict against the router as it is before
   the install, and revokes as well every visa whose path crosses a link the
@@ -1116,7 +1121,14 @@ to the control path keeps them passing:
   the apply's flush lands, so closing the gap would need a barrier between
   that flush and the pass: a new synchronisation edge in code J5 removes.
   J5's housekeeper keeps the rule: its first round after a start treats
-  every actor's freshness as unknown.
+  every actor's freshness as unknown. Since J5b the start records no
+  obligation: it stores a change deadline, 10 seconds out, for every actor
+  behind a live visa and every trusted service the policy declares that it
+  holds attributes from, before the housekeeper runs. That is the one
+  write of freshness outside the applier, made before any operation runs.
+  Credential sources (OIDC) are included: a visa granted on claims the
+  start no longer knows is revoked at the deadline unless a renewal or a
+  login lands first.
 - **A policy install fits in one operation (J3b measurement).** On the
   10,000-actor network with 9,900 live visas, all judged and revoked, the
   plan takes about 100 ms, the commit 40 ms and the apply 3 ms (local
@@ -1459,6 +1471,59 @@ to the control path keeps them passing:
   which would still stall the worker at every heartbeat, and over sending
   the requests after the visa queues, which would still hold the next
   visa push.
+- **Freshness is log positions (J5b, gate answer: freshness is log
+  positions).** For each actor and trusted service the service holds the
+  journal position its attributes were fetched at and the position they
+  were last invalidated at, and for each service the position of its last
+  "everything changed". What an actor holds from a service is fresh when
+  its fetch is no older than either invalidation. Memory only, and the
+  applier's apply is its only writer (a test reads the source to keep it
+  so), except the start's deadlines (above). The visa path judges an actor
+  with every attribute it holds from a declared service that is not fresh
+  marked expired: never absent, so a `never` keyed on a held value still
+  denies, and an allow cannot use it. A refresh result whose fetch is older
+  than what is held, or began before an invalidation, is ignored and the
+  actor stays unknown. The per-actor trusted-service revisions, the
+  invalidation generations, the store revisions and the claims stamp are
+  gone. Rejected: keeping revisions beside positions; two clocks for one
+  question is what the earlier checks failed on.
+- **Refresh results and deadlines are operations (J5b).** The refresher
+  fetches outside the applier and queues the result as a `Refresh`
+  operation. Its plan judges the result against held freshness; if the
+  values changed it raises the mark for the actor and revokes what the new
+  values no longer allow, in its commit; if they did not, it raises nothing
+  and commits only the new fetch. A node's refresh re-runs its approval, and
+  a node the policy no longer approves is disconnected with what it docks.
+  A notice, a flush, an install and a start make attributes unknown and
+  store a change deadline (`freshness::CHANGE_DEADLINE`, 10 seconds); the
+  housekeeper queues `AttributesUnknown` for each deadline that passes,
+  whose plan is superseded if a refresh met it and otherwise revokes, in
+  its commit, the actor's visas unjudged, keeping a node's join, core and
+  bootstrap visas. A notice or a flush is itself an operation
+  (`ServiceChanged`), so its invalidation is ordered against every refresh.
+  Refresh and deadline operations hold the visa path's race gate on their
+  operation id, so two of them for one actor do not wait on each other.
+- **The housekeeper refreshes, under a cap per service (J5b, gate answer:
+  the cap is 8).** Every 5 seconds, and when the visa path nudges it, the
+  housekeeper starts refreshes in the order of "Attribute refresh": nudged
+  actors, then actors behind live visas whose attributes are unknown or
+  within `ATTRIBUTE_REFRESH_AHEAD` (45 s) of expiry, then idle ones. At most
+  `refresh_cap` (default 8) per trusted service are in flight, and one per
+  actor; a burst of nudges for one actor gives one refresh. A failed fetch
+  is retried with backoff from 1 to 30 seconds. The visa path no longer
+  refreshes: it judges what is held, nudges, and answers.
+- **A connected node with unknown attributes keeps its membership (J5b,
+  gate answer).** A deadline keeps a node's join, core and bootstrap
+  visas, and revokes only its other visas; only a refresh result its
+  approval rejects disconnects it. Rejected: disconnecting a node whose
+  attribute service is down, which would turn an outage of one service
+  into the loss of every node that relies on it.
+- **A login over unknown credential claims is a gain (J5b).** A node's
+  renewal that carries an OIDC login while the claims it holds are unknown
+  (a provider flush, a start) is classified as a login, so it is checked
+  as one, nonce included, and its claims become known. A renewal without a
+  login over unknown claims is still refused: credential-borne claims are
+  never stripped and never refreshed by the service.
 - **A re-authentication deadline is bounded at load (J5a,
   org-zpr/zl-zipline#365).** The install stamps its deadline in its
   commit, so a `reauth_deadline` too long to stamp stopped the journal, or
@@ -1483,7 +1548,8 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   join (`authenticate`; `AuthenticateUndo` is gone), `open`, `registerVss`
   and `requestBootstrapVisas`, an adapter's or a linked node's connect
   (`authorizeConnect`), a login, renewal or logout (`reauthorize`), the
-  denylist's add, removal and clear, and a policy install.
+  denylist's add, removal and clear, a policy install, a refresh result, an
+  attribute deadline, and a trusted-service notice or flush.
 - Every commit is fenced (Design decisions, "A commit is conditional on the
   state it expects"), and the instance lock's value is per process.
 - A node's session epoch, and an adapter's, is a log position; an adapter's
@@ -1491,12 +1557,10 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
 - The bootstrap pair is minted in its plan; the VS-API pair and the VSS visa
   are issued on the visa path after their operation applies.
 - The in-progress mark replaces the revocation generation, scoped to
-  actors (endpoints only), to links or to every visa. Its writers
-  are the applier and, until obligations go, the revocation ledger's
-  passes, which set it for every visa. The commit check refuses an overlapped
-  visa request (Design decisions, above). Only administrative
-  trusted-service changes still record an obligation, outside the applier;
-  a join, a reauthorize and a policy install revoke in their commits.
+  actors (endpoints only), to links or to every visa. The applier is its
+  only writer. The commit check refuses an overlapped visa request (Design
+  decisions, above). The revocation ledger is gone (J5b): every operation
+  that invalidates visas revokes in its own commit.
 - Interim rule: the applier takes the topology operation lock, the node
   commit lock and the actor and visa stores' write locks around each
   operation, in that order, and the core-visa issuance lock before them for
@@ -1515,13 +1579,9 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
 - Policy installs are on the applier (J3b): one operation, one commit, no
   reconciler pass (Design decisions, "A policy install is one operation").
   An install reads no attributes: a connected node holding attributes from
-  a trusted service the install changes is judged, and its services
-  recalculated, on the attributes it holds until J5.
-- `SelfRenewals` stays until attribute refresh moves (J5).
-- Left to J3 to J5 (the plan's J2 checkpoint note): every operation that
-  writes an actor with unknown trusted-service attributes revokes its visas
-  unjudged, except those that follow the join; an operation that can revoke
-  nothing puts up no mark.
+  a trusted service the install changes keeps its membership, and the
+  refresh that follows decides it (J5b).
+- `SelfRenewals` is gone (J5b).
 - Node messages are on the applier (J4a, org-zpr/zl-zipline#359):
   link-state reports, topology acks and link re-proposals are operations;
   `setTopology` carries a version, reports a sequence number and per-entry
@@ -1543,6 +1603,15 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   disconnects, and every authentication request to a node goes through its
   pending requests, sent beside its worker one entry per call (Design
   decisions, "The housekeeper's deadlines are disconnects", "One sender of
-  authentication requests"). Attribute refresh, change notices and the
-  revocation ledger are unchanged until J5b.
+  authentication requests").
+- Attribute freshness (J5b, org-zpr/zl-zipline#360) is journal positions
+  held in memory; the housekeeper refreshes ahead of expiry under a cap per
+  trusted service, and refresh results, attribute deadlines and
+  trusted-service notices and flushes are operations (Design decisions,
+  "Freshness is log positions", "Refresh results and deadlines are
+  operations"). The visa path no longer refreshes, the reconcile pass and
+  its visa sweep are gone, and so is the revocation ledger. Open: a
+  queryable source an actor holds nothing from is evaluated as absent even
+  while it is unknown (after a logout written without re-enrichment, say),
+  because only held attributes are marked expired.
 - Everything else in this document is still to come.
