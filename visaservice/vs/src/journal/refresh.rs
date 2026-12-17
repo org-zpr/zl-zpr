@@ -74,6 +74,8 @@ pub const ACTOR_GONE: &str = "the actor is gone";
 pub const SESSION_MOVED: &str = "the actor's session has moved on";
 pub const NOT_DECLARED: &str = "the policy does not declare the trusted service as queryable";
 pub const NOT_NEWER: &str = "a fetch at least as recent is held";
+pub const FETCHED_BEFORE_CHANGE: &str =
+    "the attributes were invalidated after the fetch began; fetch again";
 pub const DEADLINE_MOVED: &str = "the deadline is no longer stored";
 pub const FRESH: &str = "the attributes are fresh";
 
@@ -331,7 +333,10 @@ pub(super) async fn run_refresh(
 }
 
 /// Whether the refresh result applies, from memory, and if so the actor as
-/// stored and the actor it writes (services not yet recomputed).
+/// stored and the actor it writes (services not yet recomputed). A result
+/// fetched before an invalidation of what it fetched does not apply: it may
+/// carry the values from before the change. It writes nothing, the actor
+/// stays unknown, and the refresher fetches again.
 fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<(Actor, Actor), Outcome> {
     let held = stored_in_session(asm, &request.actor, request.session.as_deref())?;
     if asm.ts_mgr.source_is_queryable(&request.source) != Some(true) {
@@ -344,6 +349,12 @@ fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<(Actor, Actor), O
     {
         return Err(Outcome::Superseded(NOT_NEWER.into()));
     }
+    if !asm
+        .freshness
+        .fresh_if_fetched_at(&request.actor, &request.source, request.fetched_at)
+    {
+        return Err(Outcome::Superseded(FETCHED_BEFORE_CHANGE.into()));
+    }
     let written = refreshed_actor(&held, &request.source, &request.attrs);
     Ok((held, written))
 }
@@ -353,7 +364,10 @@ fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<(Actor, Actor), O
 /// longer approves is torn down with the adapters `docked` at it; otherwise
 /// the live visas the policy no longer allows with the actor as written are
 /// revoked, judged with what it holds from another service that is not
-/// fresh marked expired. `vss_port` is as for [no_longer_allowed].
+/// fresh marked expired. A node's approval is judged on the actor as
+/// written, what another service left unknown included as held: only the
+/// values the result brings decide its membership, never another service's
+/// outage. `vss_port` is as for [no_longer_allowed].
 #[allow(clippy::too_many_arguments)]
 fn plan_refresh(
     asm: &Assembly,
@@ -369,18 +383,9 @@ fn plan_refresh(
     let addr = request.actor;
     let policy = asm.policy_mgr.get_current();
     restamp_services(&policy, &mut written);
-    // What the policy is to judge: the actor as written, with what it holds
-    // from a service that is not fresh marked expired. The refreshed
-    // service counts as fresh if this fetch makes it so.
-    let fresh_now = asm
-        .freshness
-        .fresh_if_fetched_at(&addr, &request.source, request.fetched_at);
-    let judged = asm.freshness.judged(&written, |source| {
-        (source != request.source || !fresh_now) && asm.ts_mgr.source_is_queryable(source).is_some()
-    });
     if changes
         && let Some(docked) = docked
-        && rejected_by(&EvalContext::new(policy.clone()), &judged)
+        && rejected_by(&EvalContext::new(policy.clone()), &written)
     {
         info!(target: JOURNAL, "refresh of {addr} from {}: the node is no longer approved by policy", request.source);
         return match plan_teardown(
@@ -411,6 +416,12 @@ fn plan_refresh(
         Err(e) => return RefreshPlan::none(Outcome::Rejected(format!("{e}"))),
     };
     let visas = if changes {
+        // The visas are judged on the actor as written, with what it holds
+        // from another declared service that is not fresh marked expired;
+        // the refreshed service is fresh with this fetch ([decide_refresh]).
+        let judged = asm.freshness.judged(&written, |source| {
+            source != request.source && asm.ts_mgr.source_is_queryable(source).is_some()
+        });
         let revoked = no_longer_allowed(asm, visa_writes, &judged, vss_port, true);
         match visa_writes.plan_revocation_of(&revoked) {
             Ok(visas) => Some(visas),
@@ -887,6 +898,90 @@ mod tests {
             "the node approval rejects is torn down"
         );
         assert!(!asm.topo_mgr.has_node(&node));
+    }
+
+    /// A refresh fetched before an invalidation of what it fetches is
+    /// superseded: it may carry the values from before the change, so it
+    /// writes nothing and revokes nothing, and the actor stays unknown for
+    /// the refresher to fetch again.
+    #[tokio::test]
+    async fn test_a_refresh_fetched_before_an_invalidation_is_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let client = fixture_client();
+        let request = refresh_to(&asm, client, "blue");
+        crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
+            .await
+            .unwrap();
+        let outcome = carry_out(&asm, request).await;
+        assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("red".to_string()),
+            "nothing is written"
+        );
+        assert!(!revoked(&asm, node, visa).await, "nothing is revoked");
+        assert!(!asm.freshness.is_fresh(&client, SOURCE), "still unknown");
+    }
+
+    /// A node's approval is decided by the values a refresh brings, not by
+    /// what another service left unknown: a refresh from one service while
+    /// the attribute the node joined on is unknown keeps the node.
+    #[tokio::test]
+    async fn test_a_refresh_keeps_a_node_another_service_left_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        std::fs::write(
+            dir.path().join("badgefile.json"),
+            r#"{"device.zpr.adapter.cn": {"na": {"badge": ["b-1"]}}}"#,
+        )
+        .unwrap();
+        let badgefile = crate::test_helpers::TrustedServiceSpec {
+            id: "badgefile",
+            api: "file",
+            expiration_seconds: Some(3600),
+            mappings: &["badge -> user.badge"],
+            identity: &[],
+            oidc: None,
+            attr_query: None,
+        };
+        asm.policy_mgr
+            .update_policy_from_container_bytes(
+                crate::test_helpers::make_trusted_services_policy_joining(
+                    &[attrfile_spec(3600), badgefile],
+                    &[("svc:web", 80)],
+                    Some(("user.color", "red")),
+                    Some(("user.color", "red")),
+                ),
+            )
+            .await
+            .unwrap();
+        // What the node joined on, from attrfile, is unknown.
+        crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(!asm.freshness.is_fresh(&node, SOURCE));
+        let request = Refresh {
+            source: "badgefile".to_string(),
+            attrs: vec![
+                AttributeSource::new("badgefile")
+                    .builder("user.badge")
+                    .expires_in(Duration::from_secs(600))
+                    .value("b-1"),
+            ],
+            ..refresh_to(&asm, node, "red")
+        };
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        assert!(asm.topo_mgr.has_node(&node), "the node keeps its join");
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .is_some(),
+            "and its actor"
+        );
     }
 
     /// A connected node whose attributes are unknown at their deadline keeps

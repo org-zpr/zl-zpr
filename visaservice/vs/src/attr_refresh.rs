@@ -181,7 +181,7 @@ async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
 /// nudged, then the last scan's), while the cap of its trusted service
 /// allows: one per actor, from the first service due that is neither
 /// backing off nor at its cap. An actor with nothing left due leaves the
-/// queues; one held back by a cap or a refresh in flight stays.
+/// queues; one held back by a cap, a backoff or a refresh in flight stays.
 // ponytail: walks every queued actor per wake, O(actors); index the queues by
 // service if a large scan makes this show.
 fn start_due(
@@ -209,23 +209,20 @@ fn start_due(
             settled.insert(*addr);
             continue;
         };
-        let due: Vec<String> = due_sources(asm, &actor, now)
-            .into_iter()
-            .filter(|source| {
-                dispatch
-                    .backoff
-                    .get(&(*addr, source.clone()))
-                    .is_none_or(|backoff| backoff.until <= Instant::now())
-            })
-            .collect();
+        let due = due_sources(asm, &actor, now);
         if due.is_empty() {
             settled.insert(*addr);
             continue;
         }
-        let Some(source) = due
-            .into_iter()
-            .find(|source| dispatch.per_source.get(source).copied().unwrap_or(0) < cap)
-        else {
+        // An actor whose due services all back off stays queued: the loop
+        // wakes when the first backoff ends.
+        let Some(source) = due.into_iter().find(|source| {
+            let backing_off = dispatch
+                .backoff
+                .get(&(*addr, source.clone()))
+                .is_some_and(|backoff| backoff.until > Instant::now());
+            !backing_off && dispatch.per_source.get(source).copied().unwrap_or(0) < cap
+        }) else {
             continue;
         };
         dispatch.in_flight.insert(*addr);
@@ -387,6 +384,36 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         refresher.abort();
         assert_eq!(svc.lookups.load(Ordering::SeqCst) - lookups_before, 1);
+    }
+
+    /// A fetch that failed is retried once its backoff ends, without a new
+    /// nudge and before the next scan: an actor backing off stays queued.
+    #[tokio::test]
+    async fn test_a_failed_fetch_is_retried_when_its_backoff_ends() {
+        let (asm, _node) = build_sweep_asm(false).await;
+        let svc = register_ts(&asm, &[("user.dept", "eng")]);
+        let client: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
+        fetched_but(&asm, Some(client));
+        svc.fail.store(true, Ordering::SeqCst);
+        let lookups_before = svc.lookups.load(Ordering::SeqCst);
+        asm.refresher.nudge(client);
+        let refresher = tokio::spawn(run(asm.clone()));
+        until("the first fetch failed", || {
+            svc.lookups.load(Ordering::SeqCst) > lookups_before
+        })
+        .await;
+        let failed = Instant::now();
+        svc.fail.store(false, Ordering::SeqCst);
+        until("the client refreshed", || {
+            asm.freshness.is_fresh(&client, TS_SOURCE)
+        })
+        .await;
+        refresher.abort();
+        let waited = failed.elapsed();
+        assert!(
+            waited < SCAN_PERIOD - BACKOFF_MIN,
+            "retried after {waited:?}, not at its backoff"
+        );
     }
 
     /// A trusted service whose lookups take a while, counting how many are

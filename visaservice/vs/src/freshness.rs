@@ -149,8 +149,7 @@ impl Freshness {
 
     /// Whether what `actor` holds from `source` would be fresh if it were
     /// fetched at log position `at`: at or after every invalidation of it.
-    /// A refresh result judges visas with this before its apply records
-    /// the fetch.
+    /// A refresh result's plan applies only a fetch this holds for.
     pub fn fresh_if_fetched_at(&self, actor: &IpAddr, source: &str, at: u64) -> bool {
         let state = self.read();
         let invalidated = state
