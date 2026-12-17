@@ -812,8 +812,8 @@ fn apply(
     for source in prepared.changed_sources() {
         asm.freshness.invalidate_source(&source, position);
     }
-    for (source, actors) in &applied.deadlines {
-        super::notice::store_change_deadlines(asm, source, actors);
+    for (_, actors) in &applied.deadlines {
+        super::notice::store_change_deadlines(asm, actors);
     }
     asm.policy_mgr.publish_prepared(prepared);
     push_policy_to_nodes(asm, reached);
@@ -1279,7 +1279,7 @@ pub(crate) mod tests {
         let asm = Arc::new(asm);
         let vinst = asm.policy_mgr.get_current_snapshot().vinst();
         let visa = create_sweep_visa(&asm, &node, vinst).await;
-        assert!(crate::attr_refresh::refresh_one(&asm, fixture_client(), "attrfile").await);
+        assert!(crate::attr_refresh::refresh_one(&asm, fixture_client()).await);
         assert_eq!(
             stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
             Some("red".to_string()),
@@ -1465,7 +1465,7 @@ pub(crate) mod tests {
             "the actor is not refreshed"
         );
         assert!(
-            !asm.freshness.is_fresh(&fixture_client(), "attrfile"),
+            !crate::test_helpers::fresh(&asm, &fixture_client()),
             "the rebuilt store is asked nothing"
         );
     }
@@ -1484,7 +1484,7 @@ pub(crate) mod tests {
         install_policy(&asm, attr_policy(7200)).await;
         let client = fixture_client();
         assert!(
-            !asm.freshness.is_fresh(&client, "attrfile"),
+            !crate::test_helpers::fresh(&asm, &client),
             "unknown after the install"
         );
 
@@ -1502,14 +1502,14 @@ pub(crate) mod tests {
             !matches!(request().await, Ok(VisaDecision::Allow(..))),
             "denied while the attribute is unknown"
         );
-        assert!(crate::attr_refresh::refresh_one(&asm, client, "attrfile").await);
-        assert!(asm.freshness.is_fresh(&client, "attrfile"), "refreshed");
+        assert!(crate::attr_refresh::refresh_one(&asm, client).await);
+        assert!(crate::test_helpers::fresh(&asm, &client), "refreshed");
         assert!(
             !matches!(request().await, Ok(VisaDecision::Allow(..))),
             "denied while the provider's attributes are unknown"
         );
         let provider: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
-        assert!(crate::attr_refresh::refresh_one(&asm, provider, "attrfile").await);
+        assert!(crate::attr_refresh::refresh_one(&asm, provider).await);
         assert!(
             matches!(request().await, Ok(VisaDecision::Allow(..))),
             "granted again"
@@ -1758,12 +1758,12 @@ pub(crate) mod tests {
         crate::auth_sweep::start_change_deadlines(&restarted).await;
         let client = fixture_client();
         assert!(
-            restarted.freshness.deadline(&client, "attrfile").is_some(),
+            restarted.freshness.deadline(&client).is_some(),
             "the start gives the client a change deadline"
         );
-        assert!(!restarted.freshness.is_fresh(&client, "attrfile"));
+        assert!(!crate::test_helpers::fresh(&restarted, &client));
 
-        assert!(crate::attr_refresh::refresh_one(&restarted, client, "attrfile").await);
+        assert!(crate::attr_refresh::refresh_one(&restarted, client).await);
         assert!(
             revoked(&restarted, node, visa).await,
             "the refresh revokes the visa the withdrawn attribute allowed"
@@ -1774,7 +1774,7 @@ pub(crate) mod tests {
             "the refresh wrote the actor"
         );
         assert_eq!(
-            restarted.freshness.deadline(&client, "attrfile"),
+            restarted.freshness.deadline(&client),
             None,
             "the refresh met the deadline"
         );

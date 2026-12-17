@@ -357,7 +357,7 @@ pub(crate) mod tests {
     /// from [TS_SOURCE] is due: fetch it and queue the result. Returns whether
     /// the fetch was queued.
     async fn refresh(asm: &Arc<Assembly>, zpr_addr: &str) -> bool {
-        crate::attr_refresh::refresh_one(asm, zpr_addr.parse().unwrap(), TS_SOURCE).await
+        crate::attr_refresh::refresh_one(asm, zpr_addr.parse().unwrap()).await
     }
 
     /// A refresh writes what the service vends now to the stored actor --
@@ -385,7 +385,7 @@ pub(crate) mod tests {
             "attribute no longer vended must be pruned"
         );
         let addr: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
-        assert!(asm.freshness.is_fresh(&addr, TS_SOURCE));
+        assert!(crate::test_helpers::fresh(&asm, &addr));
     }
 
     /// A refresh that cannot reach the service writes nothing: the actor keeps
@@ -410,7 +410,7 @@ pub(crate) mod tests {
             "the attribute is kept"
         );
         let addr: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
-        assert!(!asm.freshness.is_fresh(&addr, TS_SOURCE), "and unknown");
+        assert!(!crate::test_helpers::fresh(&asm, &addr), "and unknown");
     }
 
     /// End-to-end for the targeted change notification (zipline#79): a
@@ -452,10 +452,10 @@ pub(crate) mod tests {
                 .actor_reader()
                 .get_actor_by_zpr_addr(&addr)
                 .unwrap();
-            crate::attr_refresh::due_sources(&asm, &actor, std::time::SystemTime::now())
+            crate::attr_refresh::due(&asm, &actor, std::time::SystemTime::now())
         };
-        assert_eq!(due(listed), vec![TS_SOURCE.to_string()]);
-        assert!(due(unlisted).is_empty(), "the unlisted actor is not due");
+        assert!(due(listed), "the listed actor is due");
+        assert!(!due(unlisted), "the unlisted actor is not due");
     }
 
     // ---- zipline#181: the services an actor provides follow its attributes. ----

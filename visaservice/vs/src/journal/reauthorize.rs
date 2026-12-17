@@ -30,7 +30,7 @@ use crate::core_visas::is_core_flow;
 use crate::counters::CounterType;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
-use crate::freshness::Fetched;
+use crate::freshness::Enrichment;
 use crate::logging::targets::JOURNAL;
 use crate::login_nonce::Reservation;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
@@ -65,12 +65,12 @@ pub struct Reauthorize {
     /// actor or a moved policy, which would leave the login in place: it
     /// reduces the stored actor instead ([logout_without_reauthorization]).
     pub logout: bool,
-    /// What the renewal fetched (`crate::freshness`), or `None` for a logout
+    /// What the renewal enriched (`crate::freshness`), or `None` for a logout
     /// the caller reduced without re-enrichment (its policy re-run failed):
     /// every live visa of the actor is then revoked, and what it holds from
     /// every trusted service the policy declares is made unknown, so the
     /// next refresh fetches it again.
-    pub fetched: Option<Fetched>,
+    pub enrichment: Option<Enrichment>,
     /// Whether the actor's namespace set changes (a login or a logout): its
     /// live visas are judged again. A renewal that keeps it has them judged
     /// only if it loses an attribute value ([attributes_dropped]).
@@ -90,7 +90,7 @@ impl Reauthorize {
         renewed: Actor,
         prepared_vinst: Option<u64>,
         logout: bool,
-        fetched: Option<Fetched>,
+        enrichment: Option<Enrichment>,
         namespace_changed: bool,
         issuer: IdentIssuer,
     ) -> Self {
@@ -99,7 +99,7 @@ impl Reauthorize {
             renewed,
             prepared_vinst,
             logout,
-            fetched,
+            enrichment,
             namespace_changed,
             issuer,
             written: Arc::default(),
@@ -116,7 +116,7 @@ impl Reauthorize {
     fn may_revoke(&self) -> bool {
         self.logout
             || self.namespace_changed
-            || self.fetched.is_none()
+            || self.enrichment.is_none()
             || attributes_dropped(&self.loaded, &self.renewed)
     }
 
@@ -365,11 +365,11 @@ fn plan(
     // authenticates again (zl-zipline#322). Checked again here, on the
     // applier, since one may have landed after the caller's check.
     if !request.namespace_changed
-        && let Some(fetched) = &request.fetched
-        && fetched.sources.iter().any(|source| {
-            asm.ts_mgr.source_is_queryable(source) == Some(false)
-                && !asm.freshness.is_fresh(&addr, source)
-        })
+        && let Some(enrichment) = &request.enrichment
+        && enrichment
+            .credentials
+            .iter()
+            .any(|source| !asm.freshness.claims_are_fresh(&addr, source))
     {
         return Plan::none(Outcome::Rejected(CLAIMS_UNKNOWN.into()));
     }
@@ -383,7 +383,7 @@ fn plan(
             .prepared_vinst
             .is_some_and(|vinst| vinst != policy.vinst());
     let (mut actor, without_enrichment) = match (moved, request.logout) {
-        (false, _) => (request.renewed.clone(), request.fetched.is_none()),
+        (false, _) => (request.renewed.clone(), request.enrichment.is_none()),
         (true, false) => return Plan::none(Outcome::Superseded(STATE_MOVED.into())),
         (true, true) => {
             info!(target: JOURNAL, "logout of {addr}: policy or actor changed; writing it without re-enrichment");
@@ -541,10 +541,13 @@ fn apply(
     let addr = *actor
         .get_zpr_addr()
         .expect("a reauthorized actor has an address");
-    match (&request.fetched, plan.without_enrichment) {
-        // What it holds from the trusted services the renewal fetched from
-        // is as of that fetch (`crate::freshness`).
-        (Some(fetched), false) => asm.freshness.restamp(addr, fetched),
+    match (&request.enrichment, plan.without_enrichment) {
+        // What it holds from the trusted services is the renewal's
+        // enrichment (`crate::freshness`), which settles its deadline.
+        (Some(enrichment), false) => {
+            asm.freshness.accept(addr, enrichment);
+            super::refresh::settle(asm, &actor);
+        }
         // A logout written without re-enrichment kept what it held from
         // the trusted services, fetched for the identities it had before the
         // logout (#63 review). Its commit revoked every visa of the actor;
@@ -781,10 +784,29 @@ mod tests {
             actor,
             None,
             false,
-            Some(Fetched::default()),
+            Some(Enrichment::default()),
             false,
             asm.cc.ident.clone(),
         )
+    }
+
+    /// A renewal whose enrichment was asked for other lookup identities than
+    /// the actor's anchors give at its apply leaves the actor unknown: every
+    /// stamping point is bound to the identities, not only the refresh.
+    #[tokio::test]
+    async fn test_a_renewal_enriched_for_other_identities_leaves_the_actor_unknown() {
+        let z = LoggedIn::new("zode-g443r.zpr").await;
+        crate::test_helpers::register_ts(&z.asm, &[]);
+        let mut request = renewal_of(&z.asm, z.addr);
+        request.enrichment = Some(crate::test_helpers::enriched_for_another(&z.asm));
+        let outcome = reauthorize(&z.asm, OpId::mint(), request, z.addr, None)
+            .await
+            .unwrap();
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(
+            !crate::test_helpers::fresh(&z.asm, &z.addr),
+            "an enrichment for other identities made the actor fresh"
+        );
     }
 
     /// A retry with the same identity gets the first outcome and writes
@@ -976,7 +998,7 @@ mod tests {
                     &request.loaded,
                     asm.policy_mgr.get_current_snapshot().policy(),
                 );
-                request.fetched = None;
+                request.enrichment = None;
             }
             reauthorize(&asm, OpId::mint(), request, addr, None)
                 .await

@@ -367,9 +367,11 @@ fn apply(
         }
         actor_writes.apply(actors);
         // What the adapter holds from its trusted services is what the
-        // connect's approval fetched (`crate::freshness`). A node's connect
-        // writes no actor: it keeps what its join fetched.
-        asm.freshness.restamp(addr, &request.approved.fetched);
+        // connect's approval enriched (`crate::freshness`), which settles
+        // its deadline. A node's connect writes no actor: it keeps what its
+        // join enriched.
+        asm.freshness.accept(addr, &request.approved.enrichment);
+        super::refresh::settle(asm, &actor);
     }
     if actor.is_node() {
         let snapshot = asm.policy_mgr.get_current_snapshot();
@@ -422,13 +424,31 @@ mod tests {
         let approved = Approved {
             actor,
             addr_source: "static",
-            fetched: Default::default(),
+            enrichment: Default::default(),
         };
         (
             asm,
             db,
             Connect::new(approved, via.parse().unwrap(), session),
         )
+    }
+
+    /// A connect whose enrichment was asked for other lookup identities than
+    /// the actor's anchors give at its apply leaves the actor unknown.
+    #[tokio::test]
+    async fn test_a_connect_enriched_for_other_identities_leaves_the_actor_unknown() {
+        let (asm, _db, mut request) = fixture("fd5a:5052:c0::43", "fd5a:5052:90de::443").await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        request.approved.enrichment = crate::test_helpers::enriched_for_another(&asm);
+        connect(&asm, request)
+            .await
+            .unwrap()
+            .expect("the connect applies");
+        let adapter: IpAddr = "fd5a:5052:90de::443".parse().unwrap();
+        assert!(
+            !crate::test_helpers::fresh(&asm, &adapter),
+            "an enrichment for other identities made the actor fresh"
+        );
     }
 
     /// Park the connect of `adapter` through `via` at `point` and "crash"

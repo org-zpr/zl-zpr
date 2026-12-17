@@ -146,7 +146,7 @@ struct Decided {
 }
 
 /// Carry out the notice or flush `op` asks for on the applier, in the order
-/// every operation that makes pairs unknown takes (`docs/VS_CONTROL_JOURNAL.md`,
+/// every operation that makes actors unknown takes (`docs/VS_CONTROL_JOURNAL.md`,
 /// invariant D): decide from memory whether it applies and which actors a
 /// targeted notice names; raise the mark over the visas it can make unknown
 /// (those of the named actors, or every visa); hold the visa writes; read
@@ -216,7 +216,7 @@ pub(super) async fn run(
                 }
             }
         }
-        store_change_deadlines(asm, &request.source, &deadlined);
+        store_change_deadlines(asm, &deadlined);
         asm.housekeeper.wake();
         info!(target: JOURNAL, "attributes from {} changed for {} actor(s), deadline in {}s (journal position {position})", request.source, if request.identities.is_some() { deadlined.len().to_string() } else { "every".into() }, CHANGE_DEADLINE.as_secs());
     } else {
@@ -267,7 +267,7 @@ fn decide(asm: &Assembly, request: &ServiceChanged) -> Result<Decided, Outcome> 
 }
 
 /// The actors at either end of a live visa, as the held visa writes have
-/// them: what an operation that makes pairs unknown reads once it holds them
+/// them: what an operation that makes actors unknown reads once it holds them
 /// (invariant D).
 pub(crate) fn behind_live_visas(visa_writes: &HeldVisaWrites<'_>) -> HashSet<IpAddr> {
     visa_writes
@@ -316,15 +316,16 @@ pub(crate) fn owed_deadlines(
     actors
 }
 
-/// Store a change deadline ([CHANGE_DEADLINE] from now) for each of `actors`'
-/// attributes from `source`, and nudge the refresher for each: the one
-/// writer of the deadlines an operation that makes pairs unknown owes
-/// (invariant D). Only the applier calls this, at an apply, and the start
-/// before the applier runs; the caller wakes the housekeeper.
-pub(crate) fn store_change_deadlines(asm: &Assembly, source: &str, actors: &[IpAddr]) {
+/// Store a change deadline ([CHANGE_DEADLINE] from now) for each of
+/// `actors`, and nudge the refresher for each: the one writer of the
+/// deadlines an operation that makes actors unknown owes (invariant D). An
+/// actor holds at most one; an earlier one stored is kept. Only the applier
+/// calls this, at an apply, and the start before the applier runs; the
+/// caller wakes the housekeeper.
+pub(crate) fn store_change_deadlines(asm: &Assembly, actors: &[IpAddr]) {
     let deadline = SystemTime::now() + CHANGE_DEADLINE;
     for actor in actors {
-        asm.freshness.set_deadline(*actor, source, deadline);
+        asm.freshness.set_deadline(*actor, deadline);
         asm.refresher.nudge(*actor);
     }
 }
@@ -364,6 +365,6 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
-        assert_eq!(asm.freshness.deadline(&alice_addr, "google"), None);
+        assert_eq!(asm.freshness.deadline(&alice_addr), None);
     }
 }

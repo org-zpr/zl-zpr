@@ -666,9 +666,10 @@ fn apply(
         asm.auth_requests.forget(&addr);
     }
     // What the node holds from its trusted services is what the join's
-    // approval fetched (`crate::freshness`), after the removed actors'
-    // freshness went.
-    asm.freshness.restamp(addr, &request.approved.fetched);
+    // approval enriched (`crate::freshness`), after the removed actors'
+    // freshness went; the enrichment settles its deadline.
+    asm.freshness.accept(addr, &request.approved.enrichment);
+    super::refresh::settle(asm, &actor);
     if plan.docks_vs
         && asm
             .actor_mgr
@@ -735,7 +736,7 @@ pub(crate) mod tests {
         let approved = Approved {
             actor,
             addr_source: "static",
-            fetched: Default::default(),
+            enrichment: Default::default(),
         };
         Join::new(approved, requested, false, reconnect, None)
     }

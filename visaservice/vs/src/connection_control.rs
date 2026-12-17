@@ -37,7 +37,7 @@ use crate::assembly::Assembly;
 use crate::auth;
 use crate::config;
 use crate::error::ServiceError;
-use crate::freshness::Fetched;
+use crate::freshness::Enrichment;
 use crate::logging::targets::CC;
 use crate::login_nonce::{LoginNonceStore, Reservation};
 use crate::net_mgr::NetMgr;
@@ -45,9 +45,7 @@ use crate::oidc::{
     NonceExpectation, OidcError, OidcTrustedService, ValidatedToken, validate_id_token,
 };
 use crate::policy_mgr::PolicySnapshot;
-use crate::trusted_services::{
-    TrustedServicesMgr, answers_valid_until, derive_user_authority, lookup_identities,
-};
+use crate::trusted_services::{enrich, is_anchor};
 
 // TODO: move to libeval
 const CLASS_DEVICE: &str = "device";
@@ -591,20 +589,20 @@ impl ConnectionControl {
 
     /// Test fixture: as [Self::authenticate_adapter_or_node], with what the
     /// approval fetched, which the connect's apply records
-    /// ([crate::freshness::Freshness::restamp]).
+    /// ([crate::freshness::Freshness::accept]).
     #[cfg(test)]
     pub async fn authenticate_and_fetch(
         &self,
         asm: Arc<Assembly>,
         req: ConnectRequest,
         connect_via: &IpAddr,
-    ) -> Result<(Actor, Fetched), ServiceError> {
+    ) -> Result<(Actor, Enrichment), ServiceError> {
         let approved = self
             .approve_adapter_or_node(asm.clone(), req, connect_via)
             .await?;
-        let fetched = approved.fetched.clone();
+        let enrichment = approved.enrichment.clone();
         let cn = approved.actor.get_cn().unwrap_or_default().to_string();
-        Ok((Self::assign(&asm, approved, &cn, None).await?, fetched))
+        Ok((Self::assign(&asm, approved, &cn, None).await?, enrichment))
     }
 
     /// Confirm adapter/node authentication and then get policy approval,
@@ -1110,7 +1108,7 @@ impl ConnectionControl {
         let now = SystemTime::now();
         let fresh = actor
             .get_zpr_addr()
-            .is_some_and(|addr| freshness.is_fresh(addr, svc.id()));
+            .is_some_and(|addr| freshness.claims_are_fresh(addr, svc.id()));
         let Some(anchors) = current_oidc_session(actor, svc.id(), fresh, now) else {
             info!(target: CC, "reauth rejected: the actor holds no current session of provider '{}'", svc.id());
             return Err(reject());
@@ -1528,7 +1526,7 @@ impl ConnectionControl {
             .filter(|authority| psnap.declares_oidc_service(authority));
         let user_credential_backed = credential_authority.is_some();
         let user_claims_unknown = credential_authority
-            .is_some_and(|authority| !asm.freshness.is_fresh(&zpr_addr, authority));
+            .is_some_and(|authority| !asm.freshness.claims_are_fresh(&zpr_addr, authority));
         let actor_has_user_authority = actor.get_attribute(key::USER_AUTHORITY).is_some();
         let Some(user_change) = classify_user_namespace_change(
             ss_blob.is_some(),
@@ -1664,26 +1662,33 @@ impl ConnectionControl {
             crate::visareq_worker::race_gate::Point::BeforeReauthEnrichment,
         )
         .await;
-        // When the policy re-run asks the trusted services: an empty answer
-        // holds for the store's answer lifetime from then (`crate::freshness`).
-        let asked = SystemTime::now();
-        let reauthorized = self
-            .authorize_connection_impl(
-                asm.clone(),
+        // The policy re-run enriches the actor from its anchors
+        // ([crate::trusted_services::enrich]): nothing a queryable service
+        // vended is carried over into it.
+        let reauthorized = match self
+            .approve_endpoint(
+                &asm,
                 &psnap,
                 &endpoint_cn,
                 Vec::new(),
                 authd_claims,
                 0,
-                Some(zpr_addr),
                 fetched_at,
             )
-            .await;
-        // Set when a logout persists without re-enrichment (below); the
+            .await
+        {
+            Ok(approved) => {
+                let enrichment = approved.enrichment.clone();
+                Self::assign(&asm, approved, &endpoint_cn, Some(zpr_addr))
+                    .await
+                    .map(|renewed| (renewed, enrichment))
+            }
+            Err(e) => Err(e),
+        };
+        // `None` when a logout persists without re-enrichment (below); the
         // trusted-service attributes it dropped must then be re-fetched.
-        let mut logout_without_enrichment = false;
-        let mut renewed = match reauthorized {
-            Ok(renewed) => renewed,
+        let (mut renewed, mut enrichment) = match reauthorized {
+            Ok((renewed, enrichment)) => (renewed, Some(enrichment)),
             // A logout must not depend on the policy re-run (#63 review): if
             // it fails -- a trusted service is down, say -- persist the
             // loaded actor with its user namespace removed instead of leaving
@@ -1691,8 +1696,7 @@ impl ConnectionControl {
             // and the device proof has already been checked.
             Err(e) if dropping_user => {
                 warn!(target: CC, "logout of {zpr_addr}: policy re-run failed ({e}); persisting the logout without re-enrichment");
-                logout_without_enrichment = true;
-                logout_without_reauthorization(&actor, psnap.policy())
+                (logout_without_reauthorization(&actor, psnap.policy()), None)
             }
             // An install landed while the policy re-ran (#247: the re-run
             // holds no lock), so its failure may be the superseded policy's,
@@ -1742,33 +1746,21 @@ impl ConnectionControl {
         // under the current policy. The plan re-mints the identity token of
         // the actor it writes, and revokes in the same commit the actor's
         // visas the new actor no longer allows.
-        // What the renewal fetched: every trusted service the policy re-run
-        // asked, and the credential-borne ones whose claims it renewed. The
-        // claims of one it did not renew are carried over, fetched when they
-        // were. A logout without re-enrichment fetched nothing.
-        let fetched = (!logout_without_enrichment).then(|| Fetched {
-            at: fetched_at,
-            sources: psnap
-                .trusted_services()
-                .iter()
-                .filter(|service| {
-                    service.lookup().is_some()
-                        || renewed_sources.iter().any(|s| s == service.get_source_id())
-                })
-                .map(|service| service.get_source_id().to_string())
-                .collect(),
-            valid_until: answers_valid_until(
-                psnap.trusted_services(),
-                &renewed.attrs_iter().cloned().collect::<Vec<_>>(),
-                asked,
-            ),
-        });
+        // What the renewal enriched, and the credential-borne services whose
+        // claims it renewed: the claims of one it did not renew are carried
+        // over, validated when they were. A logout without re-enrichment
+        // enriched nothing.
+        if let Some(enrichment) = enrichment.as_mut() {
+            enrichment
+                .credentials
+                .retain(|source| renewed_sources.contains(source));
+        }
         let request = crate::journal::Reauthorize::new(
             actor,
             renewed,
             self_renewal.then(|| psnap.vinst()),
             dropping_user,
-            fetched,
+            enrichment,
             user_change != UserNamespaceChange::Keep,
             self.ident.clone(),
         );
@@ -2041,65 +2033,59 @@ impl ConnectionControl {
                 .value(format!("{}", current_policy.get_version().unwrap_or(0))),
         );
 
-        // The trusted-service lookup is keyed on the actor's lookup-identity set: the
-        // policy's lookup-identity keys intersected with the *authenticated* claims, as
-        // (key, value) pairs so a source can tell a device CN from a user subject. Both
-        // are in hand before approve_connection runs and before any ZPR address exists,
-        // which matters because the attributes fetched here feed the join decision
-        // itself. The fetch is stamped with `fetched_at`, read before the policy
-        // snapshot was: the operation that writes the actor records it
-        // (`crate::freshness`).
-        let lookup_keys = current_policy.lookup_identity_keys();
-        let identities = lookup_identities(&lookup_keys, authd_claims.iter());
-
-        // A lookup failure is indeterminate, not "the actor has no such attribute", and
-        // the two are indistinguishable once evaluation starts: a join policy can be
-        // satisfied by a missing key. Refuse the connection rather than authorize
-        // against a partial claim set. Note this means a trusted-service outage blocks
-        // new connections.
-        // Query the snapshot's stores, not the live ts_mgr list, so the
+        // The enrichment (`crate::trusted_services::enrich`): every queryable
+        // trusted service is asked by the lookup identities of the actor's
+        // anchors -- the *authenticated* claims that no queryable service
+        // vended -- as (key, value) pairs so a source can tell a device CN from
+        // a user subject. They are in hand before approve_connection runs and
+        // before any ZPR address exists, which matters because the attributes
+        // fetched here feed the join decision itself. It is stamped with
+        // `fetched_at`, read before the policy snapshot was: the operation that
+        // writes the actor records it (`crate::freshness`).
+        //
+        // A lookup failure is indeterminate, not "the actor has no such
+        // attribute", and the two are indistinguishable once evaluation
+        // starts: a join policy can be satisfied by a missing key. The
+        // connection is refused rather than authorized against a partial claim
+        // set, so a trusted-service outage blocks new connections.
+        //
+        // The snapshot's stores are asked, not the live ts_mgr list, so the
         // attributes feeding this join decision come from the same policy
-        // revision the decision is evaluated under (PR #6 review). The
-        // stores are shared Arcs, so an unchanged store carries the same
+        // revision the decision is evaluated under (PR #6 review). The stores
+        // are shared Arcs, so an unchanged store carries the same
         // cached/admitted data either way.
-        // When the services were asked: an empty answer holds for the store's
-        // answer lifetime from then (`crate::freshness`).
-        let asked = SystemTime::now();
-        for (source_id, ts_results) in
-            TrustedServicesMgr::get_attributes_for_actor_from(psnap.trusted_services(), &identities)
-                .await
-        {
-            match ts_results {
-                Ok(ts_attrs) => {
-                    // A source that vends `user.*` attributes is the authority asserting
-                    // that user identity, so it installs `user.zpr.authority = <source id>`
-                    // alongside them (#324 follow-up); see [derive_user_authority]. The
-                    // identity-key registration below then picks it up unchanged.
-                    // Recomputed per iteration so the first vouching source in
-                    // `policy.list_services()` order wins — and an authority stamped by
-                    // the auth-blob arm before this loop wins over all of them
-                    // (zipline#26).
-                    let existing_authority: Option<String> = authd_claims
-                        .iter()
-                        .find(|a| a.get_key() == key::USER_AUTHORITY)
-                        .and_then(|a| a.get_value().first().cloned());
-                    if let Some(authority) =
-                        derive_user_authority(&source_id, &ts_attrs, existing_authority.as_deref())
-                    {
-                        authd_claims.push(authority);
-                    }
-                    for attr in ts_attrs {
-                        authd_claims.push(attr);
-                    }
-                }
-                Err(e) => {
-                    error!(target: CC, "ts service attr lookup failed for actor {}: {}", endpoint_cn, e);
-                    return Err(ServiceError::AttributesIndeterminate(format!(
-                        "trusted service lookup failed for {endpoint_cn}: {e}"
-                    )));
-                }
-            }
-        }
+        let services = psnap.trusted_services();
+        let credential = |source: &str| {
+            services
+                .iter()
+                .any(|service| service.get_source_id() == source && service.lookup().is_none())
+        };
+        let anchors: Vec<Attribute> = authd_claims
+            .iter()
+            .filter(|attr| is_anchor(attr, credential))
+            .cloned()
+            .collect();
+        let mut enrichment = enrich(
+            services,
+            &current_policy.lookup_identity_keys(),
+            &anchors,
+            fetched_at,
+        )
+        .await
+        .inspect_err(
+            |e| error!(target: CC, "ts service attr lookup failed for actor {endpoint_cn}: {e}"),
+        )?;
+        // What every credential-borne service vouches for arrived with this
+        // authentication, validated as of the same position.
+        enrichment.credentials = services
+            .iter()
+            .filter(|service| service.lookup().is_none())
+            .map(|service| service.get_source_id().to_string())
+            .collect();
+        // Only anchors go into the approval beside what the enrichment
+        // returned: nothing a queryable service vended before is carried over.
+        authd_claims = anchors;
+        authd_claims.extend(enrichment.attrs.iter().cloned());
 
         // zipline#102: the visa service's own address is fixed by configuration. It
         // cannot come from a policy pin (zipline#98 rejects pinning it) and a peer's
@@ -2221,22 +2207,10 @@ impl ConnectionControl {
             }
         }
 
-        // Every trusted service the snapshot declares was fetched from at
-        // `fetched_at`: the queryable ones were asked above, and what a
-        // credential-borne one vouches for arrived with this authentication.
-        let fetched = Fetched {
-            at: fetched_at,
-            sources: psnap
-                .trusted_services()
-                .iter()
-                .map(|service| service.get_source_id().to_string())
-                .collect(),
-            valid_until: answers_valid_until(psnap.trusted_services(), &authd_claims, asked),
-        };
         Ok(Approved {
             actor: authd_actor,
             addr_source,
-            fetched,
+            enrichment,
         })
     }
 
@@ -2355,9 +2329,9 @@ pub(crate) struct Approved {
     /// Where that address came from, for the log and errors: "static" (a
     /// policy pin) or "granted" (a trusted-service grant).
     pub addr_source: &'static str,
-    /// The fetch its trusted-service attributes came from: the operation
-    /// that writes it records it (`crate::freshness`).
-    pub fetched: Fetched,
+    /// The enrichment its trusted-service attributes came from: the
+    /// operation that writes it records it (`crate::freshness`).
+    pub enrichment: Enrichment,
 }
 
 /// Where an authorized actor's ZPR address comes from ([assign_address]).
@@ -2796,7 +2770,7 @@ pub(crate) mod tests {
     /// does: write the actor, and record what its approval fetched.
     pub(crate) async fn persist_connected_adapter(
         asm: &Assembly,
-        (actor, fetched): (Actor, Fetched),
+        (actor, fetched): (Actor, Enrichment),
         connect_via: &IpAddr,
     ) -> Actor {
         asm.actor_mgr
@@ -2804,21 +2778,21 @@ pub(crate) mod tests {
             .await
             .expect("the adapter must persist");
         asm.freshness
-            .restamp(*actor.get_zpr_addr().unwrap(), &fetched);
+            .accept(*actor.get_zpr_addr().unwrap(), &fetched);
         actor
     }
 
     /// Persist a connected node the way `vsapi_worker::authorize_connect`
     /// persists a new one: write the actor, and record what its approval
     /// fetched.
-    async fn persist_new_node(asm: &Assembly, (mut node, fetched): (Actor, Fetched)) -> Actor {
+    async fn persist_new_node(asm: &Assembly, (mut node, fetched): (Actor, Enrichment)) -> Actor {
         crate::vsapi_worker::set_substrate_claim(&mut node, "127.0.0.1:1234".parse().unwrap());
         asm.actor_mgr
             .add_node(&node, false, &Default::default())
             .await
             .expect("the new node persists");
         asm.freshness
-            .restamp(*node.get_zpr_addr().unwrap(), &fetched);
+            .accept(*node.get_zpr_addr().unwrap(), &fetched);
         node
     }
 
@@ -4247,10 +4221,7 @@ pub(crate) mod tests {
 
         // Both actors hold a fetch from the source.
         for addr in [node_addr, adapter_addr] {
-            assert!(
-                asm.freshness
-                    .accept(addr, "src", 1, crate::test_helpers::valid_hour())
-            );
+            crate::test_helpers::stamp_fresh(&asm, addr, 1);
         }
 
         // Node disconnect cascades to the attached adapter.
@@ -4265,8 +4236,8 @@ pub(crate) mod tests {
 
         // Neither address holds a fetch any more: a recycled address starts
         // from scratch.
-        assert_eq!(asm.freshness.fetched_at(&node_addr, "src"), None);
-        assert_eq!(asm.freshness.fetched_at(&adapter_addr, "src"), None);
+        assert_eq!(asm.freshness.fetched_at(&node_addr), None);
+        assert_eq!(asm.freshness.fetched_at(&adapter_addr), None);
     }
 
     /// ZBOLT v1.1 (zl-zipline#340): a disconnect forgets the node's LAN candidate and
@@ -6729,8 +6700,9 @@ pub(crate) mod tests {
             .builder("user.zpr.tag.lazy")
             .expires_in(Duration::from_secs(3600))
             .value("");
-        let derived = derive_user_authority("happyfile", &[vended.clone()], None)
-            .expect("a vended user.* attribute derives the authority");
+        let derived =
+            crate::trusted_services::derive_user_authority("happyfile", &[vended.clone()], None)
+                .expect("a vended user.* attribute derives the authority");
         actor.add_attribute(vended).unwrap();
         actor.add_attribute(derived).unwrap();
         asm.actor_mgr
@@ -6770,8 +6742,9 @@ pub(crate) mod tests {
             .builder("user.zpr.tag.lazy")
             .expires_in(Duration::from_secs(3600))
             .value("");
-        let derived = derive_user_authority("happyfile", &[vended.clone()], None)
-            .expect("a vended user.* attribute derives the authority");
+        let derived =
+            crate::trusted_services::derive_user_authority("happyfile", &[vended.clone()], None)
+                .expect("a vended user.* attribute derives the authority");
         actor.add_attribute(vended).unwrap();
         actor.add_attribute(derived).unwrap();
         asm.actor_mgr
@@ -9939,14 +9912,8 @@ pub(crate) mod tests {
                     .value(v.to_string())
             })
             .collect();
-        let request = crate::journal::refresh::refresh_for_tests(
-            asm,
-            addr,
-            crate::test_helpers::TS_SOURCE,
-            session,
-            fetched_at,
-            attrs,
-        );
+        let request =
+            crate::journal::refresh::refresh_for_tests(asm, addr, session, fetched_at, attrs);
         crate::journal::refresh(asm, request, crate::journal::Requester::Service("test"))
             .await
             .expect("the refresh is carried out")
@@ -10738,8 +10705,8 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         let ts = crate::test_helpers::register_ts(&asm, &[("device.blocked", "true")]);
-        assert!(crate::attr_refresh::refresh_one(&asm, addr, "hr").await);
-        assert!(asm.freshness.is_fresh(&addr, "hr"), "a healthy refresh");
+        assert!(crate::attr_refresh::refresh_one(&asm, addr).await);
+        assert!(crate::test_helpers::fresh(&asm, &addr), "a healthy refresh");
 
         ts.fail.store(true, Ordering::SeqCst);
         let current = asm.policy_mgr.get_current_snapshot();
@@ -10753,14 +10720,79 @@ pub(crate) mod tests {
         let renewed = zode_logout(&asm, &cc, addr, &privkey, cn).await;
         assert!(renewed.get_attribute("device.blocked").is_none());
         assert!(
-            !asm.freshness.is_fresh(&addr, "hr"),
+            !crate::test_helpers::fresh(&asm, &addr),
             "the fallback logout leaves the service unknown"
         );
         assert!(
-            !crate::attr_refresh::refresh_one(&asm, addr, "hr").await,
+            !crate::attr_refresh::refresh_one(&asm, addr).await,
             "with the service still down the refresh fails"
         );
-        assert!(!asm.freshness.is_fresh(&addr, "hr"));
+        assert!(!crate::test_helpers::fresh(&asm, &addr));
+    }
+
+    /// A renewal carries over no queryable attribute: what its enrichment
+    /// did not return is gone, not kept from before. And a change notice
+    /// that lands after the renewal's enrichment began is not met by it:
+    /// the actor stays unknown, with its deadline.
+    #[tokio::test]
+    async fn test_a_renewal_carries_over_no_queryable_attribute() {
+        let cn = "zode-g443c.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        let ts = crate::test_helpers::register_ts(&asm, &[("device.blocked", "true")]);
+        assert!(crate::test_helpers::refresh_actor(&asm, addr).await);
+        assert!(
+            stored_actor(&asm, addr)
+                .await
+                .get_attribute("device.blocked")
+                .is_some()
+        );
+        ts.attrs.lock().unwrap().clear();
+        cc.reauthorize_actor(
+            asm.clone(),
+            addr,
+            vec![make_fresh_ss_blob(&privkey, cn)],
+            &addr,
+            Some(ZODE_SESSION),
+        )
+        .await
+        .expect("a device-only renewal");
+        assert!(
+            stored_actor(&asm, addr)
+                .await
+                .get_attribute("device.blocked")
+                .is_none(),
+            "the renewal carried over what its answer omitted"
+        );
+
+        // The Zode holds something from the service again, so a flush owes
+        // it a deadline.
+        ts.attrs
+            .lock()
+            .unwrap()
+            .push(("device.blocked".into(), "true".into()));
+        assert!(crate::test_helpers::refresh_actor(&asm, addr).await);
+        let cc = Arc::new(cc);
+        let (task, resume) =
+            park_reauth_before_enrichment(&asm, &cc, addr, vec![make_fresh_ss_blob(&privkey, cn)])
+                .await;
+        crate::journal::notice::flush(
+            &asm,
+            crate::test_helpers::TS_SOURCE,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+        let deadline = crate::test_helpers::deadline_of(&asm, &addr).expect("a deadline");
+        resume.notify_one();
+        task.await.unwrap().expect("the renewal applies");
+        assert!(
+            !crate::test_helpers::fresh(&asm, &addr),
+            "met by an older fetch"
+        );
+        assert_eq!(
+            crate::test_helpers::deadline_of(&asm, &addr),
+            Some(deadline)
+        );
     }
 
     /// #63 audit, after the merge with #224, and zl-zipline#322: a refresh
@@ -10871,7 +10903,7 @@ pub(crate) mod tests {
             )
         );
         assert!(
-            !asm.freshness.is_fresh(&addr, "hr"),
+            !crate::test_helpers::fresh(&asm, &addr),
             "the service stays unknown until a fetch after the logout"
         );
     }
@@ -10886,8 +10918,8 @@ pub(crate) mod tests {
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
         crate::test_helpers::register_ts(&asm, &[("device.blocked", "true")]);
-        assert!(crate::attr_refresh::refresh_one(&asm, addr, "hr").await);
-        assert!(asm.freshness.is_fresh(&addr, "hr"));
+        assert!(crate::attr_refresh::refresh_one(&asm, addr).await);
+        assert!(crate::test_helpers::fresh(&asm, &addr));
 
         let current = asm.policy_mgr.get_current_snapshot();
         let mut services = current.trusted_services().to_vec();
@@ -10919,7 +10951,7 @@ pub(crate) mod tests {
             "the logout write landed"
         );
         assert!(
-            !asm.freshness.is_fresh(&addr, "hr"),
+            !crate::test_helpers::fresh(&asm, &addr),
             "the cancelled logout still made the service unknown"
         );
     }
@@ -11051,7 +11083,7 @@ pub(crate) mod tests {
             "the request commits its claims"
         );
         assert!(
-            !asm.freshness.is_fresh(&addr, "google"),
+            !asm.freshness.claims_are_fresh(&addr, "google"),
             "claims validated before the flush are unknown"
         );
     }
@@ -11212,10 +11244,10 @@ pub(crate) mod tests {
         let id = create_zode_files_visa(&asm, addr).await;
 
         flush_google(&asm).await;
-        assert!(!asm.freshness.is_fresh(&addr, "google"));
+        assert!(!asm.freshness.claims_are_fresh(&addr, "google"));
         let deadline = asm
             .freshness
-            .deadline(&addr, "google")
+            .deadline(&addr)
             .expect("the flush sets a change deadline");
         assert!(
             asm.visa_mgr
@@ -11230,7 +11262,6 @@ pub(crate) mod tests {
             &asm,
             crate::journal::AttributesUnknown {
                 actor: addr,
-                source: "google".to_string(),
                 session: Some(ZODE_SESSION.to_string()),
                 deadline,
             },
@@ -11289,12 +11320,15 @@ pub(crate) mod tests {
     async fn test_fresh_oidc_authentication_holds_fresh_claims() {
         let (asm, _cc, actor, _via, _iat1) = reauth_fixture(120).await;
         let addr = *actor.get_zpr_addr().unwrap();
-        assert!(asm.freshness.is_fresh(&addr, "google"), "the connect");
+        assert!(
+            asm.freshness.claims_are_fresh(&addr, "google"),
+            "the connect"
+        );
 
         let cn = "zode-322e.zpr";
         let (asm, cc, addr, privkey) = zode_fixture(cn).await;
         zode_login(&asm, &cc, addr, &privkey, cn).await;
-        assert!(asm.freshness.is_fresh(&addr, "google"), "the login");
+        assert!(asm.freshness.claims_are_fresh(&addr, "google"), "the login");
     }
 
     /// Behaviour 5b: a flush of the OIDC service landing after a login's token
@@ -11347,7 +11381,7 @@ pub(crate) mod tests {
         pinned: &str,
         connect_via: IpAddr,
         claims: serde_json::Value,
-    ) -> Result<(Actor, Fetched), ServiceError> {
+    ) -> Result<(Actor, Enrichment), ServiceError> {
         let req = pinned_node_connect_request(privkey, cn, pinned, claims);
         cc.authenticate_and_fetch(asm.clone(), req, &connect_via)
             .await
@@ -11566,7 +11600,7 @@ pub(crate) mod tests {
             .expect_err("a Zode with unknown claims cannot renew");
         let login = zode_login(&asm, &cc, addr, &privkey, cn).await;
         assert!(has_google_claims(&login), "it logs in again");
-        assert!(asm.freshness.is_fresh(&addr, "google"));
+        assert!(asm.freshness.claims_are_fresh(&addr, "google"));
     }
 
     /// The renewal blob of the fixture adapter of [reauth_fixture]: a token of
@@ -11632,7 +11666,7 @@ pub(crate) mod tests {
             .await
             .expect_err("a session established before the flush cannot renew");
         assert!(
-            !asm.freshness.is_fresh(&addr, "google"),
+            !asm.freshness.claims_are_fresh(&addr, "google"),
             "its claims are unknown"
         );
     }
@@ -11659,7 +11693,7 @@ pub(crate) mod tests {
             .await
             .expect_err("a login established before the flush cannot renew");
         assert!(
-            !asm.freshness.is_fresh(&addr, "google"),
+            !asm.freshness.claims_are_fresh(&addr, "google"),
             "its claims are unknown"
         );
     }

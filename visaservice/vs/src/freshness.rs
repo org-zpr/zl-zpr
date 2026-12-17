@@ -1,56 +1,66 @@
-//! Attribute freshness as log positions (`docs/VS_CONTROL_JOURNAL.md`,
-//! "Attribute freshness is log positions"; org-zpr/zl-zipline#360).
+//! Attribute freshness as log positions, per actor (`docs/VS_CONTROL_JOURNAL.md`,
+//! "Freshness is log positions"; org-zpr/zl-zipline#360).
 //!
-//! What an actor holds from a trusted service is fresh only while nothing
-//! has said it may have changed since it was fetched. Both sides are log
-//! positions of the control journal:
+//! The unit of freshness is an actor's **enrichment**: one ask of every
+//! queryable trusted service the policy declares, by the lookup identities
+//! of the actor's anchors ([crate::trusted_services::enrich]). An actor's
+//! **anchors** are the attributes no queryable service vended: the visa
+//! service's own (certificate CN, address, configuration) and the claims a
+//! credential-borne service (OIDC) vouched for with a login
+//! ([crate::trusted_services::is_anchor]). A queryable service's answer
+//! never keys another's lookup.
 //!
-//! - **A fetch is stamped** with the position the journal had applied when
-//!   the fetch began ([crate::journal::Journal::applied]): an attribute
-//!   service's answer, a join's, connect's or reauthorize's enrichment, a
-//!   login's validated claims. The operation that writes the result carries
-//!   that position, and its apply records it ([Freshness::accept]) if it is
-//!   newer than the one held.
+//! Both sides of freshness are log positions of the control journal:
+//!
+//! - **An enrichment is stamped** with the position the journal had applied
+//!   when it began ([crate::journal::Journal::applied]). The operation that
+//!   writes what it returned (a connect, a join, a reauthorize, a refresh
+//!   result) carries it as an [Enrichment], and its apply records it
+//!   ([Freshness::accept]), the one writer of an actor's [Stamp].
 //! - **An invalidation is the position of the operation that made it**: a
-//!   change notice naming the actor ([Freshness::invalidate]), or one that
-//!   names no actor, a cache flush, and a policy install that rebuilds or
-//!   drops the source ([Freshness::invalidate_source]).
+//!   change notice naming the actor, a logout written without re-enrichment
+//!   ([Freshness::invalidate]), or a notice naming no actor, a cache flush,
+//!   a policy install that rebuilds or drops the service, and the start
+//!   ([Freshness::invalidate_source]).
 //!
-//! A pair (actor, source) is fresh if its fetch is at or after both
-//! ([Freshness::is_fresh]). For a queryable source it is also bound to the
-//! lookup identities the fetch used (checked at the refresh result's apply,
-//! [crate::journal::refresh]) and current only within its answer's validity
-//! ([crate::attr_refresh::is_current]): `docs/VS_CONTROL_JOURNAL.md`,
-//! invariant F. Anything else is unknown, and unknown means no,
-//! never absent: some policy conditions are satisfied by a missing
-//! attribute, and a deny keyed on a value the actor holds can miss the value
-//! it has now, so judging what is held could grant what policy refuses.
+//! An actor is fresh ([Freshness::is_fresh]) if its stamp
 //!
-//! - **A queryable trusted service** (an attribute store) is decided per
-//!   pair, whatever the actor holds from it, nothing included: the visa path
-//!   refuses a request while either actor's pair is unknown, and a change
-//!   deadline that passes with the pair unknown revokes the actor's visas
-//!   unjudged ([crate::journal::refresh]).
-//! - **A credential-borne one** (OIDC), which cannot be queried and from
-//!   which an actor that holds nothing has no token, is judged on what the
-//!   actor holds from it marked expired ([Freshness::judged]): it satisfies
-//!   no allow and fails a deny closed.
+//! 1. is at or after every invalidation of the actor and of each queryable
+//!    service the policy declares, and asked every one of them;
+//! 2. is within its validity: the soonest expiry the answer returned or,
+//!    for an empty answer, the store's answer lifetime;
+//! 3. was asked by the lookup identities the actor's **current** anchors
+//!    give under the current policy. A change to the anchors by any writer
+//!    that brings no accepted enrichment leaves the actor unknown.
+//!
+//! Anything else is unknown, and unknown means no, never absent: the visa
+//! path refuses a request while either actor is unknown, and a change
+//! deadline that passes with the actor unknown revokes its visas unjudged
+//! ([crate::journal::refresh]). An actor no queryable service is declared
+//! for is fresh. The visa service's own actor and a fabricated AAA actor
+//! are never looked up, so none of this applies to them
+//! ([crate::attr_refresh::never_looked_up]).
+//!
+//! **Credential-borne claims** cannot be queried: only a login or renewal
+//! validates them again. Each is fresh while the validation is at or after
+//! every invalidation of its service for the actor
+//! ([Freshness::claims_are_fresh]), and claims that are not are judged
+//! marked expired ([Freshness::judged]): they satisfy no allow and fail a
+//! deny closed.
 //!
 //! The journal's applier is the only writer, at the apply of an operation;
 //! readers take the lock briefly. Everything here is memory only: a start
-//! trusts none of it, so every pair starts unknown, and the start stores the
-//! change deadlines it owes as a flush would (`main`). The visa service's
-//! own actor is never looked up, so none of this applies to it
-//! ([crate::attr_refresh::never_looked_up]).
+//! trusts none of it, so every actor starts unknown, and the start stores
+//! the change deadlines it owes as a flush would (`main`).
 //!
-//! The change deadlines live here too: an operation that makes pairs
-//! unknown stores one for each actor it owes one, ten seconds out
-//! (`docs/VS_CONTROL_JOURNAL.md`, invariant D;
+//! The change deadlines live here too, at most one per actor: an operation
+//! that makes actors unknown stores one for each it owes one, ten seconds
+//! out (`docs/VS_CONTROL_JOURNAL.md`, invariant D;
 //! [crate::journal::notice::owed_deadlines]), and the housekeeper queues an
-//! `AttributesUnknown` operation for each that passes while its pair is
+//! `AttributesUnknown` operation for each that passes while the actor is
 //! still unknown ([crate::journal::refresh]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,85 +68,80 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use libeval::actor::Actor;
 use libeval::attribute::Attribute;
 
-/// How long after an invalidation a pair it made unknown may stay so before
-/// the visas that rely on it are judged with it unknown
+/// How long after an invalidation an actor it made unknown may stay so
+/// before the visas that rely on it are judged with it unknown
 /// (`docs/VS_CONTROL_JOURNAL.md`, "Attribute change notices").
 pub const CHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// One actor's fetch from one source, and the last invalidation naming that
-/// pair.
-#[derive(Debug, Default, Clone, Copy)]
+/// One enrichment of an actor: what every queryable trusted service the
+/// policy declares returned for it, asked by the lookup identities of its
+/// anchors ([crate::trusted_services::enrich]). Carried by the operation
+/// that writes it, whose apply records it ([Freshness::accept]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Enrichment {
+    /// The position the journal had applied when the enrichment began.
+    pub fetched_at: u64,
+    /// The queryable trusted services it asked, by source id, sorted.
+    pub sources: Vec<String>,
+    /// The lookup identities it asked them by, sorted.
+    pub identities: Vec<(String, String)>,
+    /// What they returned, and the user authority it derives.
+    pub attrs: Vec<Attribute>,
+    /// Until when the answer holds: the soonest validity of the services'
+    /// answers ([crate::trusted_services::Answer]). `None` if it asked none.
+    pub valid_until: Option<SystemTime>,
+    /// The credential-borne services whose claims the operation validated
+    /// at the same position (a connect's or login's), by source id: none for
+    /// a refresh.
+    pub credentials: Vec<String>,
+}
+
+/// An actor's accepted enrichment, as [Freshness] keeps it.
+#[derive(Debug, Clone)]
 struct Stamp {
-    /// The position the latest accepted fetch was stamped with, if any.
-    fetched_at: Option<u64>,
-    /// Until when that fetch's answer holds, for a queryable source: the
-    /// soonest expiry of what it returned or, for an empty answer, the
-    /// store's answer lifetime ([crate::trusted_services::answer_valid_until]).
-    /// `None` for a credential-borne source, whose claims carry their own
-    /// expiry, and for a queryable one whose fetch recorded none, which is
-    /// then never current ([crate::attr_refresh::is_current]).
+    fetched_at: u64,
+    sources: Vec<String>,
+    identities: Vec<(String, String)>,
     valid_until: Option<SystemTime>,
-    /// The position of the latest invalidation naming this actor and source.
-    invalidated_at: u64,
 }
 
 /// What [Freshness] holds, under its one lock.
 #[derive(Debug, Default)]
 struct State {
-    /// Per actor (by ZPR address) and source.
-    pairs: HashMap<IpAddr, HashMap<String, Stamp>>,
-    /// Per source, the position of the latest invalidation of every actor's
-    /// fetch from it.
+    /// Per actor (by ZPR address), its accepted enrichment.
+    stamps: HashMap<IpAddr, Stamp>,
+    /// Per actor and credential-borne service, the position its claims were
+    /// last validated at.
+    claims: HashMap<IpAddr, HashMap<String, u64>>,
+    /// Per actor and service, the position of the latest invalidation naming
+    /// the actor.
+    invalidated: HashMap<IpAddr, HashMap<String, u64>>,
+    /// Per service, the position of the latest invalidation of every actor.
     sources: HashMap<String, u64>,
-    /// Per pair, the change deadline it is to be fresh by.
-    deadlines: HashMap<(IpAddr, String), SystemTime>,
+    /// Per actor, the change deadline it is to be fresh by.
+    deadlines: HashMap<IpAddr, SystemTime>,
 }
 
 impl State {
-    /// The position of the latest invalidation of `actor`'s fetch from
-    /// `source`, by a change naming it or one naming the whole source; 0 if
+    /// The position of the latest invalidation of what `actor` holds from
+    /// `source`, by a change naming it or one naming the whole service; 0 if
     /// none.
     fn invalidated_at(&self, actor: &IpAddr, source: &str) -> u64 {
-        self.pairs
+        self.invalidated
             .get(actor)
             .and_then(|sources| sources.get(source))
-            .map_or(0, |stamp| stamp.invalidated_at)
+            .copied()
+            .unwrap_or(0)
             .max(self.sources.get(source).copied().unwrap_or(0))
-    }
-
-    /// Whether what `actor` holds from `source` is fresh: it was fetched,
-    /// and at or after every invalidation of it.
-    fn is_fresh(&self, actor: &IpAddr, source: &str) -> bool {
-        self.pairs
-            .get(actor)
-            .and_then(|sources| sources.get(source))
-            .and_then(|stamp| stamp.fetched_at)
-            .is_some_and(|fetched| fetched >= self.invalidated_at(actor, source))
     }
 }
 
-/// The freshness of every actor's attributes, by trusted service, and the
-/// change deadlines (module doc). One per visa service, in the
-/// [crate::assembly::Assembly] as `freshness`.
+/// The freshness of every actor's attributes and the change deadlines
+/// (module doc). One per visa service, in the [crate::assembly::Assembly]
+/// as `freshness`.
 #[derive(Debug, Default)]
 pub struct Freshness {
     state: RwLock<State>,
-}
-
-/// One fetch of an actor's attributes: the log position it began at
-/// ([crate::journal::Journal::applied]), the trusted services it covered,
-/// and how long each queryable one's answer holds. Carried by the operation
-/// that writes what the fetch returned.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Fetched {
-    /// The position the journal had applied when the fetch began.
-    pub at: u64,
-    /// The trusted services (by source id) the fetch asked or that vouched
-    /// for the credentials it validated.
-    pub sources: Vec<String>,
-    /// Until when the answer of each queryable service it asked holds
-    /// ([crate::trusted_services::answer_valid_until]).
-    pub valid_until: BTreeMap<String, SystemTime>,
 }
 
 impl Freshness {
@@ -150,98 +155,113 @@ impl Freshness {
         self.state.write().expect("freshness lock poisoned")
     }
 
-    /// Record a fetch of `actor`'s attributes from the queryable `source`
-    /// that began at log position `at` and whose answer holds until
-    /// `valid_until`, if it is newer than the fetch held. Returns whether it
-    /// was. Only the applier calls this, at an apply.
-    pub fn accept(&self, actor: IpAddr, source: &str, at: u64, valid_until: SystemTime) -> bool {
+    /// Record that what `actor` holds from the queryable services is what
+    /// `enrichment` returned, whatever enrichment was held: the operation
+    /// writing it replaced every attribute they vended. The claims of the
+    /// credential-borne services it names are recorded as validated at its
+    /// position. Invalidations are kept. The one writer of a [Stamp]; only
+    /// the applier calls this, at the apply of an operation that carries an
+    /// enrichment, and then settles the actor's deadline
+    /// ([crate::journal::refresh::settle]).
+    pub fn accept(&self, actor: IpAddr, enrichment: &Enrichment) {
         let mut state = self.write();
-        let stamp = state
-            .pairs
-            .entry(actor)
-            .or_default()
-            .entry(source.to_string())
-            .or_default();
-        if stamp.fetched_at.is_some_and(|held| held >= at) {
-            return false;
-        }
-        stamp.fetched_at = Some(at);
-        stamp.valid_until = Some(valid_until);
-        true
-    }
-
-    /// Record that what `actor` holds from `source` is what a fetch that
-    /// began at log position `at` returned, whatever fetch was held: an
-    /// operation that writes the actor's attributes from its own fetch (a
-    /// join, a connect, a reauthorize) replaces what any earlier one
-    /// fetched. Invalidations are kept. A pair it makes fresh has its
-    /// change deadline met, as a refresh result's does ([Self::settle]).
-    /// Only the applier calls this, at an apply.
-    pub fn restamp(&self, actor: IpAddr, fetched: &Fetched) {
-        let mut state = self.write();
-        for source in &fetched.sources {
-            let stamp = state
-                .pairs
-                .entry(actor)
-                .or_default()
-                .entry(source.clone())
-                .or_default();
-            stamp.fetched_at = Some(fetched.at);
-            stamp.valid_until = fetched.valid_until.get(source).copied();
-            if state.is_fresh(&actor, source) {
-                state.deadlines.remove(&(actor, source.clone()));
-            }
+        state.stamps.insert(
+            actor,
+            Stamp {
+                fetched_at: enrichment.fetched_at,
+                sources: enrichment.sources.clone(),
+                identities: enrichment.identities.clone(),
+                valid_until: enrichment.valid_until,
+            },
+        );
+        let claims = state.claims.entry(actor).or_default();
+        for source in &enrichment.credentials {
+            claims.insert(source.clone(), enrichment.fetched_at);
         }
     }
 
-    /// The position of the fetch held for `actor` from `source`, if any.
-    pub fn fetched_at(&self, actor: &IpAddr, source: &str) -> Option<u64> {
-        self.read()
-            .pairs
-            .get(actor)
-            .and_then(|sources| sources.get(source))
-            .and_then(|stamp| stamp.fetched_at)
+    /// The position of the enrichment held for `actor`, if any.
+    pub fn fetched_at(&self, actor: &IpAddr) -> Option<u64> {
+        self.read().stamps.get(actor).map(|stamp| stamp.fetched_at)
     }
 
-    /// Whether what `actor` holds from `source` is fresh: it was fetched,
-    /// and at or after every invalidation of it.
-    pub fn is_fresh(&self, actor: &IpAddr, source: &str) -> bool {
-        self.read().is_fresh(actor, source)
-    }
-
-    /// Until when the answer of the fetch held for `actor` from `source`
-    /// holds, if one was recorded.
-    pub fn valid_until(&self, actor: &IpAddr, source: &str) -> Option<SystemTime> {
+    /// Until when the enrichment held for `actor` holds, if one asked any
+    /// service.
+    pub fn valid_until(&self, actor: &IpAddr) -> Option<SystemTime> {
         self.read()
-            .pairs
+            .stamps
             .get(actor)
-            .and_then(|sources| sources.get(source))
             .and_then(|stamp| stamp.valid_until)
     }
 
-    /// Whether what `actor` holds from `source` would be fresh if it were
-    /// fetched at log position `at`: at or after every invalidation of it.
-    /// A refresh result's plan applies only a fetch this holds for.
-    pub fn fresh_if_fetched_at(&self, actor: &IpAddr, source: &str, at: u64) -> bool {
-        at >= self.read().invalidated_at(actor, source)
+    /// Whether the enrichment held for `actor` makes it fresh at `now`
+    /// (module doc): at or after every invalidation of the actor and of each
+    /// of the `queryable` services declared, having asked each; within its
+    /// validity; and asked by `identities`, the lookup identities of the
+    /// actor's current anchors under the current policy. Fresh if no
+    /// queryable service is declared. Every reader of an actor's freshness
+    /// goes through [crate::attr_refresh::is_fresh], which supplies these.
+    pub fn is_fresh(
+        &self,
+        actor: &IpAddr,
+        queryable: &[String],
+        identities: &[(String, String)],
+        now: SystemTime,
+    ) -> bool {
+        if queryable.is_empty() {
+            return true;
+        }
+        let state = self.read();
+        let Some(stamp) = state.stamps.get(actor) else {
+            return false;
+        };
+        queryable.iter().all(|source| {
+            stamp.sources.contains(source)
+                && stamp.fetched_at >= state.invalidated_at(actor, source)
+        }) && stamp
+            .valid_until
+            .is_some_and(|valid_until| now < valid_until)
+            && stamp.identities == identities
     }
 
-    /// Invalidate `actor`'s fetch from `source` at log position `at`: a
-    /// change notice naming it, or an actor written without re-enrichment.
-    /// Kept for an actor with no fetch yet, so a fetch that began before it
+    /// Whether an enrichment of `actor` that began at log position `at`
+    /// would be at or after every invalidation of it and of the `queryable`
+    /// services. A refresh result's plan applies only an enrichment this
+    /// holds for.
+    pub fn fresh_if_fetched_at(&self, actor: &IpAddr, queryable: &[String], at: u64) -> bool {
+        let state = self.read();
+        queryable
+            .iter()
+            .all(|source| at >= state.invalidated_at(actor, source))
+    }
+
+    /// Whether the claims `actor` holds from the credential-borne `source`
+    /// are fresh: validated at or after every invalidation of them.
+    pub fn claims_are_fresh(&self, actor: &IpAddr, source: &str) -> bool {
+        let state = self.read();
+        state
+            .claims
+            .get(actor)
+            .and_then(|claims| claims.get(source))
+            .is_some_and(|validated| *validated >= state.invalidated_at(actor, source))
+    }
+
+    /// Invalidate what `actor` holds from `source` at log position `at`: a
+    /// change notice naming it, or a logout written without re-enrichment.
+    /// Kept for an actor with no enrichment yet, so one that began before it
     /// stays unknown. Only the applier calls this, at an apply.
     pub fn invalidate(&self, actor: IpAddr, source: &str, at: u64) {
         let mut state = self.write();
-        let stamp = state
-            .pairs
+        let held = state
+            .invalidated
             .entry(actor)
             .or_default()
             .entry(source.to_string())
             .or_default();
-        stamp.invalidated_at = stamp.invalidated_at.max(at);
+        *held = (*held).max(at);
     }
 
-    /// Invalidate every actor's fetch from `source` at log position `at`.
+    /// Invalidate what every actor holds from `source` at log position `at`.
     /// Only the applier calls this, at an apply.
     pub fn invalidate_source(&self, source: &str, at: u64) {
         let mut state = self.write();
@@ -249,74 +269,61 @@ impl Freshness {
         *held = (*held).max(at);
     }
 
-    /// The position of the latest invalidation of every actor's fetch from
-    /// `source`; 0 if none.
+    /// The position of the latest invalidation of what every actor holds
+    /// from `source`; 0 if none.
     pub fn source_invalidated_at(&self, source: &str) -> u64 {
         self.read().sources.get(source).copied().unwrap_or(0)
     }
 
-    /// Forget everything held for `actor`: its address goes back to the
-    /// pool, and the next actor there starts unknown. Only the applier calls
-    /// this, at the apply of an operation that removes the actor.
+    /// Forget everything held for `actor`, its deadline included: its address
+    /// goes back to the pool, and the next actor there starts unknown. Only
+    /// the applier calls this, at the apply of an operation that removes the
+    /// actor.
     pub fn forget(&self, actor: &IpAddr) {
         let mut state = self.write();
-        state.pairs.remove(actor);
-        state.deadlines.retain(|(addr, _), _| addr != actor);
+        state.stamps.remove(actor);
+        state.claims.remove(actor);
+        state.invalidated.remove(actor);
+        state.deadlines.remove(actor);
     }
 
-    /// Store a change deadline for `actor`'s attributes from `source`,
-    /// unless an earlier one is stored: a later notice never postpones an
-    /// earlier deadline. Only the applier calls this, at an apply, and the
-    /// start before the applier runs.
-    pub fn set_deadline(&self, actor: IpAddr, source: &str, at: SystemTime) {
+    /// Store a change deadline for `actor`, unless an earlier one is
+    /// stored: a later notice never postpones an earlier deadline. Only the
+    /// applier calls this, at an apply, and the start before the applier
+    /// runs, both through `journal::notice::store_change_deadlines`.
+    pub fn set_deadline(&self, actor: IpAddr, at: SystemTime) {
         let mut state = self.write();
-        let held = state
-            .deadlines
-            .entry((actor, source.to_string()))
-            .or_insert(at);
+        let held = state.deadlines.entry(actor).or_insert(at);
         *held = (*held).min(at);
     }
 
-    /// The change deadline stored for `actor`'s attributes from `source`.
-    pub fn deadline(&self, actor: &IpAddr, source: &str) -> Option<SystemTime> {
-        self.read()
-            .deadlines
-            .get(&(*actor, source.to_string()))
-            .copied()
+    /// The change deadline stored for `actor`.
+    pub fn deadline(&self, actor: &IpAddr) -> Option<SystemTime> {
+        self.read().deadlines.get(actor).copied()
     }
 
-    /// Clear the change deadline `at` stored for `actor`'s attributes from
-    /// `source`; another deadline stored since is kept. Only the applier
-    /// calls this, at an apply.
-    pub fn clear_deadline(&self, actor: IpAddr, source: &str, at: SystemTime) {
+    /// Clear the change deadline `at` stored for `actor`; another deadline
+    /// stored since is kept. Only the applier calls this, at an apply: an
+    /// accept that left the actor fresh, or the deadline's own operation
+    /// ([crate::journal::refresh]).
+    pub fn clear_deadline(&self, actor: IpAddr, at: SystemTime) {
         let mut state = self.write();
-        let key = (actor, source.to_string());
-        if state.deadlines.get(&key) == Some(&at) {
-            state.deadlines.remove(&key);
+        if state.deadlines.get(&actor) == Some(&at) {
+            state.deadlines.remove(&actor);
         }
     }
 
-    /// Clear the change deadline stored for `actor`'s attributes from
-    /// `source` if they are fresh: a refresh landed in time. Only the
-    /// applier calls this, at an apply.
-    pub fn settle(&self, actor: IpAddr, source: &str) {
-        let mut state = self.write();
-        if state.is_fresh(&actor, source) {
-            state.deadlines.remove(&(actor, source.to_string()));
-        }
-    }
-
-    /// The change deadlines passed by `now`, each with its pair, in time
+    /// The change deadlines passed by `now`, each with its actor, in time
     /// order, and the earliest still to come.
-    pub fn due(&self, now: SystemTime) -> (Vec<(IpAddr, String, SystemTime)>, Option<SystemTime>) {
+    pub fn due(&self, now: SystemTime) -> (Vec<(IpAddr, SystemTime)>, Option<SystemTime>) {
         let state = self.read();
-        let mut due: Vec<(IpAddr, String, SystemTime)> = state
+        let mut due: Vec<(IpAddr, SystemTime)> = state
             .deadlines
             .iter()
             .filter(|(_, at)| **at <= now)
-            .map(|((actor, source), at)| (*actor, source.clone(), *at))
+            .map(|(actor, at)| (*actor, *at))
             .collect();
-        due.sort_by_key(|(actor, source, at)| (*at, *actor, source.clone()));
+        due.sort_by_key(|(actor, at)| (*at, *actor));
         let next = state
             .deadlines
             .values()
@@ -326,33 +333,20 @@ impl Freshness {
         (due, next)
     }
 
-    /// `actor` as the evaluator is to judge it: every attribute it holds
-    /// from a source `declared` names (a trusted service of the current
-    /// policy) that is not fresh marked expired, so it satisfies no allow
-    /// and fails a deny closed, as an expired attribute does. The visa path
-    /// and a deadline judge so only what a credential-borne service vouches
-    /// for: a queryable one unknown refuses or revokes unjudged (module
-    /// doc). A refresh result judges so what the actor holds from the
-    /// services it did not fetch from, each of which has a deadline of its
-    /// own. Attributes
-    /// from other sources (the visa service's own, or a trusted service the
-    /// policy no longer declares, which the evaluator does not vouch for)
-    /// are left as they are. An actor without an address has nothing fresh.
-    pub fn judged(&self, actor: &Actor, declared: impl Fn(&str) -> bool) -> Actor {
+    /// `actor` as the evaluator is to judge it: every claim it holds from a
+    /// service `credential` names (a credential-borne service the current
+    /// policy declares) that is not fresh ([Self::claims_are_fresh]) marked
+    /// expired, so it satisfies no allow and fails a deny closed, as an
+    /// expired attribute does. Everything else is left as it is: what a
+    /// queryable service vended is decided for the actor as a whole
+    /// ([crate::attr_refresh::is_fresh]). An actor without an address has no
+    /// fresh claims.
+    pub fn judged(&self, actor: &Actor, credential: impl Fn(&str) -> bool) -> Actor {
         let addr = actor.get_zpr_addr().copied();
-        let mut unknown: Vec<String> = actor
-            .attrs_iter()
-            .map(Attribute::get_source)
-            .filter(|source| declared(source))
-            .filter(|source| addr.is_none_or(|addr| !self.is_fresh(&addr, source)))
-            .map(str::to_string)
-            .collect();
-        unknown.sort_unstable();
-        unknown.dedup();
-        let mut judged = actor.clone();
         let stale: Vec<Attribute> = actor
             .attrs_iter()
-            .filter(|attr| unknown.iter().any(|source| source == attr.get_source()))
+            .filter(|attr| credential(attr.get_source()))
+            .filter(|attr| addr.is_none_or(|addr| !self.claims_are_fresh(&addr, attr.get_source())))
             .map(|attr| {
                 Attribute::new(
                     attr.get_key().to_string(),
@@ -362,6 +356,7 @@ impl Freshness {
                 )
             })
             .collect();
+        let mut judged = actor.clone();
         for attr in stale {
             // Replacing an attribute with a copy of itself cannot fail: its
             // key and value passed the same checks when it was added.
@@ -383,85 +378,147 @@ mod tests {
         IpAddr::V6(std::net::Ipv6Addr::new(0xfd5a, 0x5052, 0, 0, 0, 0, 0, last))
     }
 
-    /// A fetch from the one `source` at log position `at`.
-    fn fetch(source: &str, at: u64) -> Fetched {
-        Fetched {
-            at,
-            sources: vec![source.to_string()],
+    /// The lookup identities of an actor whose CN is `cn`.
+    fn ids(cn: &str) -> Vec<(String, String)> {
+        vec![("device.zpr.adapter.cn".to_string(), cn.to_string())]
+    }
+
+    /// An enrichment that asked [HR] at log position `at` by the identities
+    /// of `cn`, holding until `valid_until`.
+    fn enriched(at: u64, cn: &str, valid_until: SystemTime) -> Enrichment {
+        Enrichment {
+            fetched_at: at,
+            sources: vec![HR.to_string()],
+            identities: ids(cn),
+            valid_until: Some(valid_until),
             ..Default::default()
         }
     }
 
-    /// The matrix of [Freshness::accept] and [Freshness::is_fresh]: a pair
-    /// never fetched is unknown; a fetch makes it fresh; an invalidation at
-    /// or after the fetch's position makes it unknown again, whether it
-    /// names the actor or the whole source; a fetch stamped before an
-    /// invalidation stays unknown; one stamped at or after it is fresh; a
-    /// lower or equal position is ignored.
+    /// The matrix of [Freshness::accept] and [Freshness::is_fresh]: an actor
+    /// never enriched is unknown; an enrichment makes it fresh; an
+    /// invalidation after it makes it unknown again, whether it names the
+    /// actor or the whole service; an enrichment that began before an
+    /// invalidation stays unknown, one at or after it is fresh; an accept
+    /// replaces what is held, older or not, and keeps the invalidations.
     #[test]
     fn test_freshness_is_decided_by_positions() {
         let freshness = Freshness::default();
+        let queryable = [HR.to_string()];
+        let now = SystemTime::now();
+        let hour = now + Duration::from_secs(3600);
+        let fresh = |actor: &IpAddr, cn: &str| freshness.is_fresh(actor, &queryable, &ids(cn), now);
         let (a, b) = (addr(1), addr(2));
-        assert!(!freshness.is_fresh(&a, HR), "never fetched");
-
-        assert!(freshness.accept(a, HR, 10, crate::test_helpers::valid_hour()));
-        assert!(freshness.is_fresh(&a, HR));
+        assert!(!fresh(&a, "a"), "never enriched");
         assert!(
-            !freshness.accept(a, HR, 10, crate::test_helpers::valid_hour()),
-            "an equal position is not newer"
+            freshness.is_fresh(&a, &[], &ids("a"), now),
+            "nothing is queryable"
         );
-        assert!(
-            !freshness.accept(a, HR, 9, crate::test_helpers::valid_hour()),
-            "a lower position is ignored"
-        );
-        assert_eq!(freshness.fetched_at(&a, HR), Some(10));
 
-        // A targeted invalidation names one actor and one source.
+        freshness.accept(a, &enriched(10, "a", hour));
+        assert!(fresh(&a, "a"));
+        assert_eq!(freshness.fetched_at(&a), Some(10));
+
+        // A targeted invalidation names one actor and one service.
         freshness.invalidate(a, HR, 12);
-        assert!(!freshness.is_fresh(&a, HR));
-        assert!(
-            freshness.accept(a, HR, 11, crate::test_helpers::valid_hour()),
-            "newer than what is held"
-        );
-        assert!(
-            !freshness.is_fresh(&a, HR),
-            "fetched before the invalidation"
-        );
-        assert!(freshness.accept(a, HR, 12, crate::test_helpers::valid_hour()));
-        assert!(freshness.is_fresh(&a, HR), "fetched at the invalidation");
+        assert!(!fresh(&a, "a"));
+        freshness.accept(a, &enriched(11, "a", hour));
+        assert!(!fresh(&a, "a"), "enriched before the invalidation");
+        freshness.accept(a, &enriched(12, "a", hour));
+        assert!(fresh(&a, "a"), "enriched at the invalidation");
+        freshness.invalidate(a, "other", 20);
+        assert!(fresh(&a, "a"), "a service not declared as queryable");
 
-        // An untargeted one invalidates every actor's fetch from the source.
-        assert!(freshness.accept(b, HR, 12, crate::test_helpers::valid_hour()));
+        // An untargeted one invalidates every actor's enrichment.
+        freshness.accept(b, &enriched(12, "b", hour));
         freshness.invalidate_source(HR, 13);
-        assert!(!freshness.is_fresh(&a, HR));
-        assert!(!freshness.is_fresh(&b, HR));
-        assert!(!freshness.is_fresh(&a, "other"));
-        assert!(freshness.accept(b, HR, 14, crate::test_helpers::valid_hour()));
-        assert!(freshness.is_fresh(&b, HR));
-        assert!(!freshness.is_fresh(&a, HR));
+        assert!(!fresh(&a, "a"));
+        assert!(!fresh(&b, "b"));
+        freshness.accept(b, &enriched(14, "b", hour));
+        assert!(fresh(&b, "b"));
 
-        // An invalidation of an actor never fetched is kept: a fetch read
-        // before it, applied after it, stays unknown.
+        // An invalidation of an actor never enriched is kept: an enrichment
+        // that began before it, applied after it, stays unknown.
         let c = addr(3);
         freshness.invalidate(c, HR, 20);
-        assert!(freshness.accept(c, HR, 19, crate::test_helpers::valid_hour()));
-        assert!(!freshness.is_fresh(&c, HR));
+        freshness.accept(c, &enriched(19, "c", hour));
+        assert!(!fresh(&c, "c"));
+        assert!(
+            !freshness.fresh_if_fetched_at(&c, &queryable, 19),
+            "a refresh result's plan sees it"
+        );
+        assert!(freshness.fresh_if_fetched_at(&c, &queryable, 20));
 
-        // A restamp replaces the fetch held, newer or not, and keeps the
-        // invalidations.
-        freshness.restamp(c, &fetch(HR, 25));
-        freshness.restamp(c, &fetch(HR, 18));
-        assert_eq!(freshness.fetched_at(&c, HR), Some(18));
-        assert!(!freshness.is_fresh(&c, HR));
-
-        // Forgetting an actor forgets its fetches and invalidations: its
+        // Forgetting an actor forgets its enrichment and invalidations: its
         // address may go to another actor.
         freshness.forget(&a);
-        assert_eq!(freshness.fetched_at(&a, HR), None);
-        assert!(!freshness.is_fresh(&a, HR));
+        assert_eq!(freshness.fetched_at(&a), None);
+        assert!(!fresh(&a, "a"));
     }
 
-    /// A change deadline keeps the earliest of those stored for a pair, is
+    /// An enrichment makes the actor fresh only for the lookup identities it
+    /// was asked by, within its validity, and if it asked every queryable
+    /// service declared now.
+    #[test]
+    fn test_freshness_is_bound_to_identities_validity_and_services() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        freshness.accept(a, &enriched(1, "a", now + Duration::from_secs(60)));
+        let queryable = [HR.to_string()];
+        assert!(freshness.is_fresh(&a, &queryable, &ids("a"), now));
+        assert!(
+            !freshness.is_fresh(&a, &queryable, &ids("someone-else"), now),
+            "asked by other identities"
+        );
+        assert!(
+            !freshness.is_fresh(&a, &queryable, &ids("a"), now + Duration::from_secs(60)),
+            "past its validity"
+        );
+        assert!(
+            !freshness.is_fresh(&a, &[HR.to_string(), "new".to_string()], &ids("a"), now),
+            "a service it did not ask"
+        );
+        assert_eq!(
+            freshness.valid_until(&a),
+            Some(now + Duration::from_secs(60))
+        );
+    }
+
+    /// The claims of a credential-borne service are fresh from the
+    /// validation an accepted enrichment names on, until an invalidation of
+    /// them.
+    #[test]
+    fn test_claims_are_fresh_from_their_validation() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        assert!(!freshness.claims_are_fresh(&a, "google"), "never validated");
+        freshness.accept(
+            a,
+            &Enrichment {
+                fetched_at: 5,
+                credentials: vec!["google".to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(freshness.claims_are_fresh(&a, "google"));
+        assert!(!freshness.claims_are_fresh(&a, "other"));
+        freshness.invalidate_source("google", 6);
+        assert!(!freshness.claims_are_fresh(&a, "google"));
+        freshness.accept(
+            a,
+            &Enrichment {
+                fetched_at: 7,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !freshness.claims_are_fresh(&a, "google"),
+            "a refresh validates no claims"
+        );
+    }
+
+    /// An actor's change deadline keeps the earliest of those stored, is
     /// cleared only by the deadline it names, and is due once passed.
     #[test]
     fn test_a_change_deadline_keeps_the_earliest() {
@@ -469,46 +526,24 @@ mod tests {
         let a = addr(1);
         let now = SystemTime::now();
         let (early, late) = (now + Duration::from_secs(5), now + Duration::from_secs(10));
-        freshness.set_deadline(a, HR, late);
-        freshness.set_deadline(a, HR, early);
-        freshness.set_deadline(a, HR, late);
-        assert_eq!(freshness.deadline(&a, HR), Some(early));
+        freshness.set_deadline(a, late);
+        freshness.set_deadline(a, early);
+        freshness.set_deadline(a, late);
+        assert_eq!(freshness.deadline(&a), Some(early));
         assert_eq!(freshness.due(now), (Vec::new(), Some(early)));
-        assert_eq!(
-            freshness.due(early),
-            (vec![(a, HR.to_string(), early)], None)
-        );
-        freshness.clear_deadline(a, HR, late);
-        assert_eq!(freshness.deadline(&a, HR), Some(early), "another deadline");
-        freshness.clear_deadline(a, HR, early);
-        assert_eq!(freshness.deadline(&a, HR), None);
-        freshness.set_deadline(a, HR, late);
+        assert_eq!(freshness.due(early), (vec![(a, early)], None));
+        freshness.clear_deadline(a, late);
+        assert_eq!(freshness.deadline(&a), Some(early), "another deadline");
+        freshness.clear_deadline(a, early);
+        assert_eq!(freshness.deadline(&a), None);
+        freshness.set_deadline(a, late);
         freshness.forget(&a);
-        assert_eq!(freshness.deadline(&a, HR), None);
+        assert_eq!(freshness.deadline(&a), None);
     }
 
-    /// A restamp that makes a pair fresh settles its change deadline, as a
-    /// refresh result does: an operation that writes the actor from its own
-    /// fetch, at or after the invalidation, meets it. One that leaves the
-    /// pair unknown keeps it.
-    #[test]
-    fn test_a_restamp_that_makes_a_pair_fresh_settles_its_deadline() {
-        let freshness = Freshness::default();
-        let a = addr(1);
-        let deadline = SystemTime::now() + Duration::from_secs(10);
-        freshness.invalidate(a, HR, 5);
-        freshness.set_deadline(a, HR, deadline);
-        freshness.restamp(a, &fetch(HR, 4));
-        assert_eq!(freshness.deadline(&a, HR), Some(deadline), "still unknown");
-        freshness.restamp(a, &fetch(HR, 5));
-        assert!(freshness.is_fresh(&a, HR));
-        assert_eq!(freshness.deadline(&a, HR), None, "met by the restamp");
-    }
-
-    /// A stale attribute is never treated as absent: the view the evaluator
-    /// gets keeps every attribute of a source that is not fresh, marked
-    /// expired, and leaves the fresh sources and the sources that are not
-    /// trusted services alone.
+    /// A stale claim is never treated as absent: the view the evaluator gets
+    /// keeps every claim of a credential-borne service that is not fresh,
+    /// marked expired, and leaves fresh claims and everything else alone.
     #[test]
     fn test_a_stale_attribute_is_marked_expired_never_removed() {
         let freshness = Freshness::default();
@@ -534,11 +569,18 @@ mod tests {
                 )
                 .unwrap();
         }
-        let declared = |source: &str| source != "zpr";
-        assert!(freshness.accept(a, "ops", 1, crate::test_helpers::valid_hour()));
-        let judged = freshness.judged(&actor, declared);
+        let credential = |source: &str| source != "zpr";
+        freshness.accept(
+            a,
+            &Enrichment {
+                fetched_at: 1,
+                credentials: vec!["ops".to_string()],
+                ..Default::default()
+            },
+        );
+        let judged = freshness.judged(&actor, credential);
         let dept = judged.get_attribute("device.dept").expect("kept");
-        assert!(dept.is_expired(), "an unknown attribute is marked expired");
+        assert!(dept.is_expired(), "an unknown claim is marked expired");
         assert_eq!(dept.get_value(), ["v"], "and keeps its value");
         assert!(!judged.get_attribute("device.team").unwrap().is_expired());
         assert!(!judged.get_attribute("zpr.x").unwrap().is_expired());
@@ -562,7 +604,14 @@ mod tests {
         let freshness = Freshness::default();
         let a = addr(1);
         if fetched {
-            assert!(freshness.accept(a, HR, 1, crate::test_helpers::valid_hour()));
+            freshness.accept(
+                a,
+                &Enrichment {
+                    fetched_at: 1,
+                    credentials: vec![HR.to_string()],
+                    ..Default::default()
+                },
+            );
         }
         let mut user = libeval::actor::Actor::new();
         user.add_attribute(Attribute::builder(key::ZPR_ADDR).value(a.to_string()))
@@ -618,6 +667,36 @@ mod tests {
         ));
     }
 
+    /// One enrichment path: outside the tests, a queryable trusted service
+    /// is asked only by the enrichment and the manager's fan-out it uses, so
+    /// no caller can look an actor up by anything but its anchors.
+    #[test]
+    fn test_one_enrichment_path() {
+        let mut callers: Vec<&str> = Vec::new();
+        let sources = crate::test_helpers::production_sources();
+        // A module only the tests compile (its name says so) is no caller.
+        for (path, code) in sources.iter().filter(|(path, _)| !path.contains("test")) {
+            let calls = code.lines().any(|line| {
+                [
+                    "get_attributes_for_actor(",
+                    "get_attributes_for_actor_from(",
+                    "get_answer_for_actor(",
+                ]
+                .iter()
+                .any(|call| line.contains(call))
+                    && !line.contains("fn ")
+            });
+            if calls {
+                callers.push(path);
+            }
+        }
+        assert_eq!(
+            callers,
+            ["trusted_services/manager.rs", "trusted_services/mod.rs"],
+            "a queryable trusted service is asked outside the enrichment"
+        );
+    }
+
     /// Freshness has one writer, the applier: outside the test code, only
     /// code under `journal/` writes it, at an operation's apply -- and the
     /// start, which stores the change deadlines it owes before any operation
@@ -627,13 +706,11 @@ mod tests {
     fn test_only_the_applier_writes_freshness() {
         let writes = [
             "freshness.accept(",
-            "freshness.restamp(",
             "freshness.invalidate(",
             "freshness.invalidate_source(",
             "freshness.forget(",
             "freshness.set_deadline(",
             "freshness.clear_deadline(",
-            "freshness.settle(",
         ];
         let sources = crate::test_helpers::production_sources();
         let writers: Vec<&str> = sources

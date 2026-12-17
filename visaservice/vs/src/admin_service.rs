@@ -3712,16 +3712,8 @@ pub(crate) mod tests {
             .unwrap();
         let alice_addr: IpAddr = "fd5a:5052::61".parse().unwrap();
         let bob_addr: IpAddr = "fd5a:5052::62".parse().unwrap();
-        assert!(asm.freshness.accept(
-            alice_addr,
-            FLUSH_TS_ID,
-            0,
-            crate::test_helpers::valid_hour()
-        ));
-        assert!(
-            asm.freshness
-                .accept(bob_addr, FLUSH_TS_ID, 0, crate::test_helpers::valid_hour())
-        );
+        crate::test_helpers::stamp_fresh(&asm, alice_addr, 0);
+        crate::test_helpers::stamp_fresh(&asm, bob_addr, 0);
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);
@@ -3730,15 +3722,15 @@ pub(crate) mod tests {
 
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(
-            !asm.freshness.is_fresh(&alice_addr, FLUSH_TS_ID),
+            !crate::test_helpers::fresh(&asm, &alice_addr),
             "what the listed actor holds from the source is unknown"
         );
-        assert!(asm.freshness.deadline(&alice_addr, FLUSH_TS_ID).is_some());
+        assert!(asm.freshness.deadline(&alice_addr).is_some());
         assert!(
-            asm.freshness.is_fresh(&bob_addr, FLUSH_TS_ID),
+            crate::test_helpers::fresh(&asm, &bob_addr),
             "the unlisted actor stays fresh"
         );
-        assert_eq!(asm.freshness.deadline(&bob_addr, FLUSH_TS_ID), None);
+        assert_eq!(asm.freshness.deadline(&bob_addr), None);
         // Targeted notification does NOT flush the whole service.
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(asm.freshness.source_invalidated_at(FLUSH_TS_ID), 0);
@@ -3770,7 +3762,7 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(reply.contains("flushed as a whole"), "reply: {reply}");
         assert_eq!(asm.journal.position(), 0, "no operation is queued");
-        assert_eq!(asm.freshness.deadline(&alice_addr, "google"), None);
+        assert_eq!(asm.freshness.deadline(&alice_addr), None);
     }
 
     /// Malformed bodies are 400 (zipline#79): non-JSON, an unknown field, and

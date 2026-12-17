@@ -1237,8 +1237,9 @@ impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService 
 }
 
 /// Register one [MutableTrustedService] vending `attrs` on the assembly, as the
-/// current policy's only published store and beside the snapshot's trusted
-/// services, and return it so the test can change its data or knock it over.
+/// current policy's only published queryable store (the credential-borne
+/// services it publishes stay) and beside the snapshot's trusted services,
+/// and return it so the test can change its data or knock it over.
 pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTrustedService> {
     let svc = Arc::new(MutableTrustedService {
         attrs: std::sync::Mutex::new(
@@ -1250,7 +1251,15 @@ pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTr
         fail: std::sync::atomic::AtomicBool::new(false),
         lookups: std::sync::atomic::AtomicUsize::new(0),
     });
-    asm.ts_mgr.update_services(vec![svc.clone()]);
+    let mut services: Vec<Arc<dyn crate::trusted_services::TrustedServiceInterface>> = asm
+        .ts_mgr
+        .services()
+        .iter()
+        .filter(|service| service.lookup().is_none())
+        .cloned()
+        .collect();
+    services.push(svc.clone());
+    asm.ts_mgr.update_services(services);
     asm.policy_mgr.add_trusted_service_for_tests(svc.clone());
     svc
 }
@@ -1431,4 +1440,75 @@ fn without_test_code(code: &str) -> String {
 /// for the test's whole run (`Freshness::accept`).
 pub fn valid_hour() -> SystemTime {
     SystemTime::now() + DEFAULT_EXPIRES
+}
+
+// ---- an actor's freshness, as the tests of the actor unit read it ----
+
+/// Whether the stored actor at `addr` is fresh now
+/// ([crate::attr_refresh::is_fresh]).
+pub(crate) fn fresh(asm: &Assembly, addr: &IpAddr) -> bool {
+    let actor = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .unwrap();
+    crate::attr_refresh::is_fresh(asm, &actor, SystemTime::now())
+}
+
+/// Refresh the actor at `addr` as the refresher does; whether the refresh
+/// was queued.
+pub(crate) async fn refresh_actor(asm: &Arc<Assembly>, addr: IpAddr) -> bool {
+    crate::attr_refresh::refresh_one(asm, addr).await
+}
+
+/// The change deadline stored for the actor at `addr`, if any.
+pub(crate) fn deadline_of(asm: &Assembly, addr: &IpAddr) -> Option<SystemTime> {
+    asm.freshness.deadline(addr)
+}
+
+/// An enrichment of the stored actor at `addr`, as if every published
+/// queryable trusted service had answered at log position `at` by its
+/// anchors, holding for an hour.
+pub(crate) fn enrichment_of(
+    asm: &Assembly,
+    addr: &IpAddr,
+    at: u64,
+) -> crate::freshness::Enrichment {
+    let actor = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .unwrap();
+    let policy = asm.policy_mgr.get_current();
+    let mut sources = asm.ts_mgr.queryable_sources();
+    sources.sort_unstable();
+    crate::freshness::Enrichment {
+        fetched_at: at,
+        sources,
+        identities: crate::trusted_services::anchor_identities(
+            &policy.lookup_identity_keys(),
+            actor.attrs_iter(),
+            |source| crate::attr_refresh::credential(asm, source),
+        ),
+        valid_until: Some(valid_hour()),
+        ..Default::default()
+    }
+}
+
+/// Make the stored actor at `addr` fresh as of log position `at`, as an
+/// applied enrichment would.
+pub(crate) fn stamp_fresh(asm: &Assembly, addr: IpAddr, at: u64) {
+    asm.freshness.accept(addr, &enrichment_of(asm, &addr, at));
+}
+
+/// An enrichment from [TS_SOURCE], asked now for an actor other than the
+/// one it is written for.
+pub(crate) fn enriched_for_another(asm: &Assembly) -> crate::freshness::Enrichment {
+    crate::freshness::Enrichment {
+        fetched_at: asm.journal.applied(),
+        sources: vec![TS_SOURCE.to_string()],
+        identities: vec![(key::CN.to_string(), "another".to_string())],
+        valid_until: Some(valid_hour()),
+        ..Default::default()
+    }
 }

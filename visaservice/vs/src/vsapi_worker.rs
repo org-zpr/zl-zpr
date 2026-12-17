@@ -2492,7 +2492,7 @@ mod tests {
                         .unwrap()
                 };
                 let before = stored().await;
-                let fetched_before = asm.freshness.fetched_at(&addr, "google");
+                let fetched_before = asm.freshness.fetched_at(&addr);
                 assert!(
                     before
                         .get_attribute(&crate::trusted_services::session_iat_key("google"))
@@ -2533,7 +2533,7 @@ mod tests {
                     "the stored node, its claims and anchors included, is unchanged"
                 );
                 assert_eq!(
-                    asm.freshness.fetched_at(&addr, "google"),
+                    asm.freshness.fetched_at(&addr),
                     fetched_before,
                     "a connect that writes no actor records no fetch"
                 );
@@ -3888,7 +3888,7 @@ mod tests {
             let approved = crate::connection_control::Approved {
                 actor: newcomer,
                 addr_source: "static",
-                fetched: Default::default(),
+                enrichment: Default::default(),
             };
 
             let mut renewed = make_node_actor_defexp(NODE, "node-k3", "[fd5a:5052:3000::101]:1234");
@@ -7441,9 +7441,8 @@ mod tests {
                         .await
                         .expect("the bootstrap visas are granted");
                     crate::test_helpers::register_ts(&asm, &[]);
-                    let source = crate::test_helpers::TS_SOURCE;
                     let deadline = std::time::SystemTime::now();
-                    asm.freshness.set_deadline(zode, source, deadline);
+                    asm.freshness.set_deadline(zode, deadline);
                     let stored = asm.actor_mgr.get_actor_by_zpr_addr(&zode).await.unwrap();
                     let session = stored
                         .as_ref()
@@ -7453,7 +7452,6 @@ mod tests {
                         &asm,
                         crate::journal::AttributesUnknown {
                             actor: zode,
-                            source: source.to_string(),
                             session,
                             deadline,
                         },

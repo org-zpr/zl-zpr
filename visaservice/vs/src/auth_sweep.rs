@@ -192,19 +192,21 @@ fn earliest(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> 
 pub(crate) async fn sweep_change_deadlines(asm: &Arc<Assembly>) -> Option<SystemTime> {
     let (due, mut next) = asm.freshness.due(SystemTime::now());
     let reader = asm.actor_mgr.actor_reader();
-    for (actor, source, deadline) in due {
+    for (actor, deadline) in due {
         let session = reader
             .get_actor_by_zpr_addr(&actor)
             .ok()
             .and_then(|stored| actor_session(&stored).map(str::to_string));
         let request = journal::AttributesUnknown {
             actor,
-            source,
             session,
             deadline,
         };
         let failed = match journal::attributes_unknown(asm, request, REQUESTER).await {
             Ok(Outcome::Rejected(why)) => why,
+            // The session moved between the read and the plan: the deadline
+            // stays, for the new session.
+            Ok(Outcome::Superseded(why)) if why == journal::refresh::SESSION_MOVED => why,
             Ok(_) => continue,
             Err(e) => e.to_string(),
         };
@@ -226,7 +228,7 @@ pub(crate) async fn sweep_change_deadlines(asm: &Arc<Assembly>) -> Option<System
 /// credential-borne one's claims cannot be refreshed, only a renewal makes
 /// them known again, and an actor holding none has no token to judge). The
 /// read is taken under the held visa writes, as every operation that makes
-/// pairs unknown takes it, though nothing writes a visa yet at a start.
+/// actors unknown takes it, though nothing writes a visa yet at a start.
 pub(crate) async fn start_change_deadlines(asm: &Assembly) {
     let declared: Vec<(String, bool)> = asm
         .policy_mgr
@@ -244,7 +246,7 @@ pub(crate) async fn start_change_deadlines(asm: &Assembly) {
     let mut stored = 0;
     for (source, queryable) in &declared {
         let owed = journal::notice::owed_deadlines(asm, source, *queryable, &behind);
-        journal::notice::store_change_deadlines(asm, source, &owed);
+        journal::notice::store_change_deadlines(asm, &owed);
         stored += owed.len();
     }
     drop(visa_writes);
@@ -742,8 +744,7 @@ mod tests {
     async fn test_a_change_deadline_not_carried_out_is_retried_promptly() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let adapter: IpAddr = ADAPTER.parse().unwrap();
-        asm.freshness
-            .set_deadline(adapter, "attrfile", SystemTime::now());
+        asm.freshness.set_deadline(adapter, SystemTime::now());
         asm.journal.stop().await;
         let before = SystemTime::now();
         let next = sweep_change_deadlines(&asm).await;
@@ -1742,7 +1743,7 @@ mod tests {
             renewed,
             None,
             false,
-            Some(crate::freshness::Fetched::default()),
+            Some(crate::freshness::Enrichment::default()),
             false,
             asm.cc.ident.clone(),
         );

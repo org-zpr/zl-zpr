@@ -2,21 +2,24 @@
 //! (`docs/VS_CONTROL_JOURNAL.md`, "Attribute refresh" and "Attribute change
 //! notices"; org-zpr/zl-zipline#360).
 //!
-//! The housekeeper fetches an actor's attributes from one trusted service
-//! and queues what came back as a [Refresh]; it never writes the actor
-//! itself. The plan decides on the actor as stored then: the result is
-//! superseded if the actor left, its session moved on, the policy no longer
-//! declares the service, a fetch at least as recent is held, or the fetch
-//! used other lookup identities than the actor has now, or one that is not
-//! current (`docs/VS_CONTROL_JOURNAL.md`, invariant F). Otherwise it
-//! writes the actor with what the service vends now, and the apply records
-//! the fetch ([crate::freshness::Freshness::accept]).
+//! The housekeeper enriches an actor ([crate::trusted_services::enrich]) and
+//! queues what came back as a [Refresh]; it never writes the actor itself.
+//! The plan decides on the actor as stored then: the result is superseded if
+//! the actor left, its session moved on, the policy no longer declares the
+//! queryable services it asked, an enrichment at least as recent is held,
+//! it began before an invalidation, or it was asked by other lookup
+//! identities than the actor's anchors give now, or by a claim that is no
+//! longer fresh ([crate::attr_refresh::can_enrich]). Otherwise it writes the
+//! actor with what the services vend now, replacing everything they vended
+//! before, and the apply records the enrichment
+//! ([crate::freshness::Freshness::accept]) and settles the actor's deadline
+//! ([settle]).
 //!
-//! A change deadline that passes while the attributes are still unknown is
-//! queued as [AttributesUnknown]: unknown means no, so it revokes the
-//! actor's visas unjudged, but for its core visas (for a credential-borne
-//! service, it judges them with what the actor holds from it marked
-//! expired). Neither operation fetches anything.
+//! A change deadline that passes while the actor is still unknown is queued
+//! as [AttributesUnknown]: unknown means no, so it revokes the actor's
+//! visas unjudged, but for its core visas (if only claims of a
+//! credential-borne service are unknown, it judges them with those claims
+//! marked expired). Neither operation fetches anything.
 //!
 //! Either one raises the in-progress mark over the actor only when it can
 //! revoke a visa, decided before the mark goes up: a refresh whose values
@@ -28,7 +31,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use libeval::actor::Actor;
-use libeval::attribute::{Attribute, key};
+use libeval::attribute::Attribute;
 use libeval::eval::EvalContext;
 use tracing::{debug, info, warn};
 
@@ -39,40 +42,32 @@ use super::reauthorize::{no_longer_allowed, registered_vss_port, revokes};
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::actor_attributes::restamp_services;
 use crate::assembly::Assembly;
-use crate::attr_refresh::{lookup_identities_for, never_looked_up};
+use crate::attr_refresh::{can_enrich, credential, is_fresh, never_looked_up, settled};
 use crate::connection_control::actor_session;
 use crate::core_visas::is_core_flow;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
+use crate::freshness::Enrichment;
 use crate::logging::targets::JOURNAL;
 use crate::topology_mgr::TopoOps;
-use crate::trusted_services::derive_user_authority;
+use crate::trusted_services::{anchor_identities, is_anchor};
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::visa_verdict;
 
-/// What the trusted service `source` vends for the actor at `actor` now,
-/// fetched by the housekeeper in the actor's session `session` from log
-/// position `fetched_at` on ([crate::journal::Journal::applied]), by the
-/// lookup identities `identities` (sorted), and holding until `valid_until`
-/// ([crate::trusted_services::answer_valid_until]).
+/// What the queryable trusted services vend for the actor at `actor` now:
+/// the housekeeper's enrichment of it in its session `session`.
 #[derive(Debug, Clone)]
 pub struct Refresh {
     pub actor: IpAddr,
-    pub source: String,
     pub session: Option<String>,
-    pub fetched_at: u64,
-    pub identities: Vec<(String, String)>,
-    pub valid_until: SystemTime,
-    pub attrs: Vec<Attribute>,
+    pub enrichment: Enrichment,
 }
 
-/// The change deadline `deadline` for the actor at `actor`'s attributes
-/// from `source` has passed, as the housekeeper read it, in the actor's
-/// session `session`.
+/// The change deadline `deadline` for the actor at `actor` has passed, as
+/// the housekeeper read it, in the actor's session `session`.
 #[derive(Debug, Clone)]
 pub struct AttributesUnknown {
     pub actor: IpAddr,
-    pub source: String,
     pub session: Option<String>,
     pub deadline: SystemTime,
 }
@@ -81,12 +76,13 @@ pub struct AttributesUnknown {
 /// outcome.
 pub const ACTOR_GONE: &str = "the actor is gone";
 pub const SESSION_MOVED: &str = "the actor's session has moved on";
-pub const NOT_DECLARED: &str = "the policy does not declare the trusted service as queryable";
-pub const NOT_NEWER: &str = "a fetch at least as recent is held";
+pub const NOT_DECLARED: &str =
+    "the policy does not declare as queryable the trusted services the enrichment asked";
+pub const NOT_NEWER: &str = "an enrichment at least as recent is held";
 pub const FETCHED_BEFORE_CHANGE: &str =
-    "the attributes were invalidated after the fetch began; fetch again";
-pub const IDENTITIES_CHANGED: &str =
-    "the actor's lookup identities are not those the fetch used, or one is unknown; fetch again";
+    "the attributes were invalidated after the enrichment began; enrich again";
+pub const IDENTITIES_CHANGED: &str = "the actor's lookup identities are not those the enrichment \
+     asked by, or one is a claim that is not fresh; enrich again";
 pub const NEVER_LOOKED_UP: &str = "the actor is never looked up from a trusted service";
 pub const DEADLINE_MOVED: &str = "the deadline is no longer stored";
 pub const FRESH: &str = "the attributes are fresh";
@@ -120,16 +116,15 @@ pub async fn attributes_unknown(
     Ok(asm.journal.submit(asm, op).await?.outcome)
 }
 
-/// A refresh result for tests: what `source` vends for the actor at `addr`
-/// (`attrs`), fetched in `session` from `fetched_at` on, by the lookup
-/// identities the stored actor has now (none if one is unknown), and
-/// holding as the published store's answer would
-/// ([crate::trusted_services::answer_valid_until]).
+/// A refresh result for tests: the published queryable services vending
+/// `attrs` for the actor at `addr`, enriched in `session` from `fetched_at`
+/// on by the lookup identities of its stored anchors, and holding as their
+/// answers would (the soonest expiry, or a store's answer lifetime for an
+/// empty answer).
 #[cfg(test)]
 pub(crate) fn refresh_for_tests(
     asm: &Assembly,
     addr: IpAddr,
-    source: &str,
     session: Option<&str>,
     fetched_at: u64,
     attrs: Vec<Attribute>,
@@ -140,57 +135,109 @@ pub(crate) fn refresh_for_tests(
         .actor_mgr
         .actor_reader()
         .get_actor_by_zpr_addr(&addr)
-        .ok()
-        .and_then(|actor| lookup_identities_for(asm, &policy, &actor, source, now))
+        .map(|actor| {
+            anchor_identities(&policy.lookup_identity_keys(), actor.attrs_iter(), |s| {
+                credential(asm, s)
+            })
+        })
         .unwrap_or_default();
-    let store = asm.ts_mgr.published(source);
-    let valid_until = store
-        .as_ref()
-        .and_then(|store| store.lookup())
-        .map_or(now, |lookup| {
-            crate::trusted_services::answer_valid_until(lookup, &attrs, now)
-        });
+    let mut sources = asm.ts_mgr.queryable_sources();
+    sources.sort_unstable();
+    // The user authority the answers derive, as the enrichment derives it.
+    let mut authority = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(&addr)
+        .ok()
+        .and_then(|actor| {
+            actor
+                .get_attribute(libeval::attribute::key::USER_AUTHORITY)
+                .cloned()
+        })
+        .filter(|held| crate::attr_refresh::credential(asm, held.get_source()))
+        .and_then(|held| held.get_value().first().cloned());
+    let mut attrs = attrs;
+    for source in &sources {
+        let answer: Vec<Attribute> = attrs
+            .iter()
+            .filter(|attr| attr.get_source() == source)
+            .cloned()
+            .collect();
+        if let Some(derived) =
+            crate::trusted_services::derive_user_authority(source, &answer, authority.as_deref())
+        {
+            authority = Some(source.clone());
+            attrs.push(derived);
+        }
+    }
+    let valid_until = sources
+        .iter()
+        .filter_map(|source| asm.ts_mgr.published(source))
+        .filter_map(|store| {
+            let lookup = store.lookup()?;
+            let answer: Vec<Attribute> = attrs
+                .iter()
+                .filter(|attr| attr.get_source() == store.get_source_id())
+                .cloned()
+                .collect();
+            let empty_until = now + lookup.empty_answer_lifetime();
+            Some(crate::trusted_services::Answer::new(answer, empty_until).valid_until)
+        })
+        .min();
     Refresh {
         actor: addr,
-        source: source.to_string(),
         session: session.map(str::to_string),
-        fetched_at,
-        identities,
-        valid_until,
-        attrs,
+        enrichment: Enrichment {
+            fetched_at,
+            sources,
+            identities,
+            attrs,
+            valid_until,
+            credentials: Vec::new(),
+        },
     }
 }
 
-/// The values `actor` holds from `source`, by key, without their expiry:
-/// what a refresh compares to decide whether it can revoke a visa.
-fn values_from(actor: &Actor, source: &str) -> BTreeMap<String, Vec<String>> {
+/// Clear the change deadline of `actor`, as written at an apply that
+/// accepted an enrichment, if nothing it holds is unknown now
+/// ([crate::attr_refresh::settled]): the enrichment met it. Only the
+/// applier calls this, right after [crate::freshness::Freshness::accept].
+pub(crate) fn settle(asm: &Assembly, actor: &Actor) {
+    let Some(addr) = actor.get_zpr_addr() else {
+        return;
+    };
+    if let Some(deadline) = asm.freshness.deadline(addr)
+        && settled(asm, actor, SystemTime::now())
+    {
+        asm.freshness.clear_deadline(*addr, deadline);
+    }
+}
+
+/// The values `actor` holds that are not anchors (`credential` names the
+/// credential-borne services), by key, without their expiry: what a refresh
+/// compares to decide whether it can revoke a visa.
+fn vended_values(
+    actor: &Actor,
+    credential: impl Fn(&str) -> bool,
+) -> BTreeMap<String, Vec<String>> {
     actor
         .attrs_iter()
-        .filter(|attr| attr.get_source() == source)
+        .filter(|attr| !is_anchor(attr, &credential))
         .map(|attr| (attr.get_key().to_string(), attr.get_value().to_vec()))
         .collect()
 }
 
-/// `held` with what it holds from `source` replaced by `attrs`, what the
-/// service vends now, and the `user.zpr.authority` they derive (#324
-/// follow-up): a source vending `user.*` attributes installs itself as the
-/// authority, unless another source already is (zipline#26,
-/// [derive_user_authority]). The authority the actor held from this source
-/// goes with the rest of what it held from it. What the service still vends
-/// is replaced in place, so an identity key it names stays registered; only
-/// what it no longer vends is removed.
-fn refreshed_actor(held: &Actor, source: &str, attrs: &[Attribute]) -> Actor {
+/// `held` with everything that is not an anchor (`credential` names the
+/// credential-borne services) replaced by `vended`, what the queryable
+/// services vend now with the user authority it derives
+/// ([crate::trusted_services::enrich]): nothing a service vended before is
+/// carried over. What is vended again is replaced in place, so an identity
+/// key it names stays registered; only what is no longer vended is removed.
+fn refreshed_actor(held: &Actor, vended: &[Attribute], credential: impl Fn(&str) -> bool) -> Actor {
     let mut actor = held.clone();
-    let mut vended = attrs.to_vec();
-    let authority = held
-        .get_attribute(key::USER_AUTHORITY)
-        .and_then(|a| a.get_value().first().cloned());
-    if let Some(derived) = derive_user_authority(source, &vended, authority.as_deref()) {
-        vended.push(derived);
-    }
     let dropped: Vec<String> = held
         .attrs_iter()
-        .filter(|attr| attr.get_source() == source)
+        .filter(|attr| !is_anchor(attr, &credential))
         .map(|attr| attr.get_key().to_string())
         .filter(|key| !vended.iter().any(|attr| attr.get_key() == key))
         .collect();
@@ -198,8 +245,8 @@ fn refreshed_actor(held: &Actor, source: &str, attrs: &[Attribute]) -> Actor {
         actor.remove_attribute(key);
     }
     for attr in vended {
-        if let Err(e) = actor.add_attribute(attr) {
-            warn!(target: JOURNAL, "refresh of {:?} from {source}: an attribute is not kept: {e}", held.get_zpr_addr());
+        if let Err(e) = actor.add_attribute(attr.clone()) {
+            warn!(target: JOURNAL, "refresh of {:?}: an attribute is not kept: {e}", held.get_zpr_addr());
         }
     }
     actor
@@ -234,6 +281,8 @@ struct RefreshPlan {
     /// The node's teardown, if the policy no longer approves it.
     teardown: Option<Teardown>,
     ops: Vec<DbOp>,
+    /// The actor it writes, which the apply settles ([settle]).
+    written: Option<Actor>,
 }
 
 impl RefreshPlan {
@@ -271,7 +320,8 @@ pub(super) async fn run_refresh(
     // applier does.
     let decided = decide_refresh(asm, request);
     let changes = decided.as_ref().is_ok_and(|(held, written)| {
-        values_from(held, &request.source) != values_from(written, &request.source)
+        let credential = |source: &str| credential(asm, source);
+        vended_values(held, credential) != vended_values(written, credential)
     });
     let is_node = decided.as_ref().is_ok_and(|(held, _)| held.is_node());
     let docked = if changes && is_node {
@@ -331,7 +381,7 @@ pub(super) async fn run_refresh(
         kind: "refresh",
         actors: vec![addr],
         epoch: None,
-        cause: Some(request.source.clone()),
+        cause: None,
         invalidated: changes.then(|| Invalidated::Actors(vec![addr], revoked)),
     };
     let mut ops = std::mem::take(&mut plan.ops);
@@ -363,7 +413,7 @@ pub(super) async fn run_refresh(
     if outcome == Outcome::Applied {
         if let Some(teardown) = plan.teardown {
             apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
-            info!(target: JOURNAL, "refresh of {addr} from {}: the node is no longer approved by policy, disconnected it, {revoked} visas revoked (journal position {})", request.source, committed.position);
+            info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy, disconnected it, {revoked} visas revoked (journal position {})", committed.position);
         } else {
             if let Some(actors) = plan.actors {
                 actor_writes.apply(actors);
@@ -371,17 +421,14 @@ pub(super) async fn run_refresh(
             if let Some(visas) = plan.visas {
                 visa_writes.apply(visas);
             }
-            asm.freshness.accept(
-                addr,
-                &request.source,
-                request.fetched_at,
-                request.valid_until,
-            );
-            asm.freshness.settle(addr, &request.source);
-            info!(target: JOURNAL, "refreshed {addr} from {} fetched at {}, {} values, {revoked} visas revoked (journal position {})", request.source, request.fetched_at, if changes { "changed" } else { "same" }, committed.position);
+            asm.freshness.accept(addr, &request.enrichment);
+            if let Some(written) = &plan.written {
+                settle(asm, written);
+            }
+            info!(target: JOURNAL, "refreshed {addr} enriched at {}, {} values, {revoked} visas revoked (journal position {})", request.enrichment.fetched_at, if changes { "changed" } else { "same" }, committed.position);
         }
     } else {
-        debug!(target: JOURNAL, "refresh of {addr} from {} at position {}: {:?}", request.source, committed.position, committed.outcome);
+        debug!(target: JOURNAL, "refresh of {addr} at position {}: {:?}", committed.position, committed.outcome);
     }
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -393,38 +440,50 @@ pub(super) async fn run_refresh(
 }
 
 /// Whether the refresh result applies, from memory, and if so the actor as
-/// stored and the actor it writes (services not yet recomputed). A result
-/// fetched before an invalidation of what it fetched does not apply: it may
-/// carry the values from before the change. Nor does one fetched by other
-/// lookup identities than the stored actor has under the current policy, or
-/// by one that is not current ([lookup_identities_for]): the answer is keyed
-/// by the identities, so it may be another identity's (an in-place login or
-/// logout changes them without a new session). Either way it writes
-/// nothing, the actor stays unknown, and the refresher fetches again.
+/// stored and the actor it writes (services not yet recomputed). An
+/// enrichment that began before an invalidation of the actor or of a
+/// queryable service does not apply: it may carry the values from before
+/// the change. Nor does one asked by other lookup identities than the stored
+/// actor's anchors give under the current policy, or of other services than
+/// the policy declares as queryable now: the answer is keyed by the
+/// identities, so it may be another identity's (an in-place login or logout
+/// changes them without a new session). Nor does one whose identities
+/// include a claim that is not fresh or has expired
+/// ([crate::attr_refresh::can_enrich]): no lookup is made with it, and none
+/// that was is applied. Either way it writes nothing, the actor stays
+/// unknown, and the refresher enriches it again.
 fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<(Actor, Actor), Outcome> {
     let held = stored_in_session(asm, &request.actor, request.session.as_deref())?;
-    if asm.ts_mgr.source_is_queryable(&request.source) != Some(true) {
+    let enrichment = &request.enrichment;
+    let mut queryable = asm.ts_mgr.queryable_sources();
+    queryable.sort_unstable();
+    if queryable != enrichment.sources {
         return Err(Outcome::Superseded(NOT_DECLARED.into()));
     }
     let policy = asm.policy_mgr.get_current();
-    let identities = lookup_identities_for(asm, &policy, &held, &request.source, SystemTime::now());
-    if identities.as_ref() != Some(&request.identities) {
+    let credential = |source: &str| credential(asm, source);
+    let identities = anchor_identities(
+        &policy.lookup_identity_keys(),
+        held.attrs_iter(),
+        credential,
+    );
+    if identities != enrichment.identities || !can_enrich(asm, &held, SystemTime::now()) {
         return Err(Outcome::Superseded(IDENTITIES_CHANGED.into()));
     }
     if asm
         .freshness
-        .fetched_at(&request.actor, &request.source)
-        .is_some_and(|held| held >= request.fetched_at)
+        .fetched_at(&request.actor)
+        .is_some_and(|held| held >= enrichment.fetched_at)
     {
         return Err(Outcome::Superseded(NOT_NEWER.into()));
     }
     if !asm
         .freshness
-        .fresh_if_fetched_at(&request.actor, &request.source, request.fetched_at)
+        .fresh_if_fetched_at(&request.actor, &queryable, enrichment.fetched_at)
     {
         return Err(Outcome::Superseded(FETCHED_BEFORE_CHANGE.into()));
     }
-    let written = refreshed_actor(&held, &request.source, &request.attrs);
+    let written = refreshed_actor(&held, &enrichment.attrs, credential);
     Ok((held, written))
 }
 
@@ -432,11 +491,10 @@ fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<(Actor, Actor), O
 /// its attributes grant now. If it `changes` a value: a node the policy no
 /// longer approves is torn down with the adapters `docked` at it; otherwise
 /// the live visas the policy no longer allows with the actor as written are
-/// revoked, judged with what it holds from another service that is not
-/// fresh marked expired. A node's approval is judged on the actor as
-/// written, what another service left unknown included as held: only the
-/// values the result brings decide its membership, never another service's
-/// outage. `vss_port` is as for [no_longer_allowed].
+/// revoked, judged with the claims it holds from a credential-borne service
+/// that are not fresh marked expired. A node's approval is judged on the
+/// actor as written, as held: only the values the result brings decide its
+/// membership. `vss_port` is as for [no_longer_allowed].
 #[allow(clippy::too_many_arguments)]
 fn plan_refresh(
     asm: &Assembly,
@@ -456,7 +514,7 @@ fn plan_refresh(
         && let Some(docked) = docked
         && rejected_by(&EvalContext::new(policy.clone()), &written)
     {
-        info!(target: JOURNAL, "refresh of {addr} from {}: the node is no longer approved by policy", request.source);
+        info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy");
         return match plan_teardown(
             asm,
             topo,
@@ -485,12 +543,12 @@ fn plan_refresh(
         Err(e) => return RefreshPlan::none(Outcome::Rejected(format!("{e}"))),
     };
     let visas = if changes {
-        // The visas are judged on the actor as written, with what it holds
-        // from another declared service that is not fresh marked expired;
-        // the refreshed service is fresh with this fetch ([decide_refresh]).
-        let judged = asm.freshness.judged(&written, |source| {
-            source != request.source && asm.ts_mgr.source_is_queryable(source).is_some()
-        });
+        // The visas are judged on the actor as written, with the claims it
+        // holds from a credential-borne service that are not fresh marked
+        // expired: what the queryable services vend is this enrichment.
+        let judged = asm
+            .freshness
+            .judged(&written, |source| credential(asm, source));
         let revoked = no_longer_allowed(asm, visa_writes, &judged, vss_port, true);
         match visa_writes.plan_revocation_of(&revoked) {
             Ok(visas) => Some(visas),
@@ -506,24 +564,28 @@ fn plan_refresh(
         visas,
         teardown: None,
         ops,
+        written: Some(written),
     }
 }
 
 /// Carry out the deadline `op` asks for on the applier: plan, commit, apply,
 /// under the interim locks in the order the disconnect takes them.
 ///
-/// It is superseded, with no mark, if the actor left or moved to another
-/// session, if another deadline is stored for the pair, or if the attributes
-/// are fresh by now (a refresh landed in time). Otherwise the mark goes up
-/// over the actor, and unknown means no: for a queryable service the plan
-/// revokes the actor's live visas unjudged, whatever it holds from the
-/// service, nothing included ([revoked_unjudged]), as it does for an actor
-/// whose record does not decode. For a credential-borne one (OIDC) it
-/// revokes those the policy no longer allows with what the actor holds
-/// from a service that is not fresh marked expired. Either way its core
-/// visas are kept and its bootstrap visas are judged by their peering
-/// ([revokes]); a node keeps its join (its membership is decided only by a
-/// refresh result). The apply clears the deadline.
+/// It is superseded, with no mark, if another deadline is stored for the
+/// actor, if the actor is never looked up, if it left or moved to another
+/// session, or if nothing it holds is unknown by now (an enrichment landed
+/// in time). The deadline is cleared then only if the actor is fresh,
+/// never looked up, or gone: one superseded because the session moved stays
+/// while the actor is unknown, and fires against the new session.
+/// Otherwise the mark goes up over the actor, and unknown means no: if the
+/// actor is not fresh ([is_fresh]) the plan revokes its live visas
+/// unjudged, whatever it holds, nothing included ([revoked_unjudged]), as
+/// it does for an actor whose record does not decode. If only claims of a
+/// credential-borne service (OIDC) are unknown, it revokes those the policy
+/// no longer allows with them marked expired. Either way its core visas are
+/// kept and its bootstrap visas are judged by their peering ([revokes]); a
+/// node keeps its join (its membership is decided only by a refresh
+/// result). The apply clears the deadline.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -548,12 +610,11 @@ pub(super) async fn run_attributes_unknown(
     let (outcome, visas) = match decided {
         Err(outcome) => (outcome, None),
         Ok(stored) => {
-            let queryable = asm.ts_mgr.source_is_queryable(&request.source) == Some(true);
             let revoked = match &stored {
-                Some(actor) if !queryable => {
-                    let judged = asm.freshness.judged(actor, |source| {
-                        asm.ts_mgr.source_is_queryable(source).is_some()
-                    });
+                Some(actor) if is_fresh(asm, actor, SystemTime::now()) => {
+                    let judged = asm
+                        .freshness
+                        .judged(actor, |source| credential(asm, source));
                     no_longer_allowed(asm, &visa_writes, &judged, vss_port, true)
                 }
                 _ => revoked_unjudged(asm, &visa_writes, addr, vss_port),
@@ -576,7 +637,7 @@ pub(super) async fn run_attributes_unknown(
         kind: "attributesUnknown",
         actors: vec![addr],
         epoch: None,
-        cause: Some(request.source.clone()),
+        cause: None,
         invalidated: in_progress
             .is_some()
             .then(|| Invalidated::Actors(vec![addr], revoked)),
@@ -606,18 +667,19 @@ pub(super) async fn run_attributes_unknown(
         if let Some(visas) = visas {
             visa_writes.apply(visas);
         }
-        asm.freshness
-            .clear_deadline(addr, &request.source, request.deadline);
-        info!(target: JOURNAL, "attributes of {addr} from {} unknown past their deadline, {revoked} visas revoked (journal position {})", request.source, committed.position);
+        asm.freshness.clear_deadline(addr, request.deadline);
+        info!(target: JOURNAL, "attributes of {addr} unknown past their deadline, {revoked} visas revoked (journal position {})", committed.position);
     } else {
-        // A deadline that is moot goes (a refresh settled it, or the actor's
-        // session it was about is over); another one stored, or one whose
-        // operation was refused, stays for the housekeeper.
-        if matches!(&outcome, Outcome::Superseded(reason) if reason != DEADLINE_MOVED) {
-            asm.freshness
-                .clear_deadline(addr, &request.source, request.deadline);
+        // A deadline that is moot goes: the actor is fresh (the enrichment
+        // that made it so would have met it), never looked up, or gone. One
+        // superseded because the actor's session moved stays while the
+        // actor is unknown, and fires against the new session; another one
+        // stored, or one whose operation was refused, stays too.
+        if matches!(&outcome, Outcome::Superseded(reason) if [FRESH, NEVER_LOOKED_UP, ACTOR_GONE].contains(&reason.as_str()))
+        {
+            asm.freshness.clear_deadline(addr, request.deadline);
         }
-        debug!(target: JOURNAL, "attributes-unknown deadline of {addr} from {} at position {}: {:?}", request.source, committed.position, committed.outcome);
+        debug!(target: JOURNAL, "attributes-unknown deadline of {addr} at position {}: {:?}", committed.position, committed.outcome);
     }
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -632,7 +694,7 @@ pub(super) async fn run_attributes_unknown(
 /// if its record does not decode (its visas are then revoked unjudged), or
 /// why it is superseded.
 fn decide_unknown(asm: &Assembly, request: &AttributesUnknown) -> Result<Option<Actor>, Outcome> {
-    if asm.freshness.deadline(&request.actor, &request.source) != Some(request.deadline) {
+    if asm.freshness.deadline(&request.actor) != Some(request.deadline) {
         return Err(Outcome::Superseded(DEADLINE_MOVED.into()));
     }
     // No operation stores a deadline for it (`journal::notice`); kept for
@@ -640,10 +702,10 @@ fn decide_unknown(asm: &Assembly, request: &AttributesUnknown) -> Result<Option<
     if never_looked_up(asm, &request.actor) {
         return Err(Outcome::Superseded(NEVER_LOOKED_UP.into()));
     }
-    if asm.freshness.is_fresh(&request.actor, &request.source) {
-        return Err(Outcome::Superseded(FRESH.into()));
-    }
     match stored_in_session(asm, &request.actor, request.session.as_deref()) {
+        Ok(actor) if settled(asm, &actor, SystemTime::now()) => {
+            Err(Outcome::Superseded(FRESH.into()))
+        }
         Ok(actor) => Ok(Some(actor)),
         Err(Outcome::Rejected(_)) => Ok(None),
         Err(outcome) => Err(outcome),
@@ -716,7 +778,7 @@ mod tests {
     use crate::journal::{OpId, Outcome};
     use crate::test_helpers::stored_attr;
     use crate::visareq_worker::race_gate;
-    use libeval::attribute::AttributeSource;
+    use libeval::attribute::{AttributeSource, key};
     use std::time::Duration;
 
     const SOURCE: &str = "attrfile";
@@ -735,7 +797,6 @@ mod tests {
         refresh_vending(
             asm,
             addr,
-            SOURCE,
             vec![
                 AttributeSource::new(SOURCE)
                     .builder("user.color")
@@ -745,23 +806,11 @@ mod tests {
         )
     }
 
-    /// A refresh of the actor at `addr` vending `attrs` from `source`,
-    /// fetched in its session from the position applied now.
-    fn refresh_vending(
-        asm: &Assembly,
-        addr: IpAddr,
-        source: &str,
-        attrs: Vec<Attribute>,
-    ) -> Refresh {
+    /// A refresh of the actor at `addr` vending `attrs`, enriched in its
+    /// session from the position applied now.
+    fn refresh_vending(asm: &Assembly, addr: IpAddr, attrs: Vec<Attribute>) -> Refresh {
         let session = actor_session(&stored(asm, &addr)).map(str::to_string);
-        refresh_for_tests(
-            asm,
-            addr,
-            source,
-            session.as_deref(),
-            asm.journal.applied(),
-            attrs,
-        )
+        refresh_for_tests(asm, addr, session.as_deref(), asm.journal.applied(), attrs)
     }
 
     /// Queue `request` as the housekeeper does and return its outcome.
@@ -800,7 +849,7 @@ mod tests {
             stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
             Some("blue".to_string())
         );
-        assert!(asm.freshness.is_fresh(&client, SOURCE));
+        assert!(crate::test_helpers::fresh(&asm, &client));
         assert!(revoked(&asm, node, visa).await, "the visa is revoked");
         let page = asm.journal.page(1, None);
         let entry = &page.operations[0];
@@ -820,12 +869,12 @@ mod tests {
         let reading = asm.journal.mark.read();
         let start = reading.start();
         let request = refresh_to(&asm, client, "red");
-        let fetched_at = request.fetched_at;
+        let fetched_at = request.enrichment.fetched_at;
         assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
         assert!(!asm.journal.mark.overlapped_endpoints(start, &[client]));
         drop(reading);
         assert!(!revoked(&asm, node, visa).await);
-        assert_eq!(asm.freshness.fetched_at(&client, SOURCE), Some(fetched_at));
+        assert_eq!(asm.freshness.fetched_at(&client), Some(fetched_at));
         let page = asm.journal.page(1, None);
         assert!(page.operations[0].invalidated.is_none());
     }
@@ -1044,67 +1093,7 @@ mod tests {
             "nothing is written"
         );
         assert!(!revoked(&asm, node, visa).await, "nothing is revoked");
-        assert!(!asm.freshness.is_fresh(&client, SOURCE), "still unknown");
-    }
-
-    /// A node's approval is decided by the values a refresh brings, not by
-    /// what another service left unknown: a refresh from one service while
-    /// the attribute the node joined on is unknown keeps the node.
-    #[tokio::test]
-    async fn test_a_refresh_keeps_a_node_another_service_left_unknown() {
-        let dir = tempfile::tempdir().unwrap();
-        let (asm, node) = red_node_fixture(dir.path()).await;
-        std::fs::write(
-            dir.path().join("badgefile.json"),
-            r#"{"device.zpr.adapter.cn": {"na": {"badge": ["b-1"]}}}"#,
-        )
-        .unwrap();
-        let badgefile = crate::test_helpers::TrustedServiceSpec {
-            id: "badgefile",
-            api: "file",
-            expiration_seconds: Some(3600),
-            mappings: &["badge -> user.badge"],
-            identity: &[],
-            oidc: None,
-            attr_query: None,
-        };
-        asm.policy_mgr
-            .update_policy_from_container_bytes(
-                crate::test_helpers::make_trusted_services_policy_joining(
-                    &[attrfile_spec(3600), badgefile],
-                    &[("svc:web", 80)],
-                    Some(("user.color", "red")),
-                    Some(("user.color", "red")),
-                ),
-            )
-            .await
-            .unwrap();
-        // What the node joined on, from attrfile, is unknown.
-        crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
-            .await
-            .unwrap();
-        assert!(!asm.freshness.is_fresh(&node, SOURCE));
-        let request = refresh_vending(
-            &asm,
-            node,
-            "badgefile",
-            vec![
-                AttributeSource::new("badgefile")
-                    .builder("user.badge")
-                    .expires_in(Duration::from_secs(600))
-                    .value("b-1"),
-            ],
-        );
-        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
-        assert!(asm.topo_mgr.has_node(&node), "the node keeps its join");
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&node)
-                .await
-                .unwrap()
-                .is_some(),
-            "and its actor"
-        );
+        assert!(!crate::test_helpers::fresh(&asm, &client), "still unknown");
     }
 
     /// A connected node whose attributes are unknown at their deadline keeps
@@ -1122,12 +1111,11 @@ mod tests {
             .await
             .unwrap();
         // The deadline as the housekeeper reads it once passed.
-        let deadline = asm.freshness.deadline(&node, SOURCE).unwrap_or(deadline);
+        let deadline = asm.freshness.deadline(&node).unwrap_or(deadline);
         let outcome = attributes_unknown(
             &asm,
             AttributesUnknown {
                 actor: node,
-                source: SOURCE.to_string(),
                 session,
                 deadline,
             },
@@ -1148,11 +1136,7 @@ mod tests {
         let revoked = revoked_on(&asm, &node).await;
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
-        assert_eq!(
-            asm.freshness.deadline(&node, SOURCE),
-            None,
-            "the deadline is met"
-        );
+        assert_eq!(asm.freshness.deadline(&node), None, "the deadline is met");
     }
 
     /// A deadline the attributes were refreshed before is superseded and
@@ -1166,7 +1150,6 @@ mod tests {
         let client = fixture_client();
         let unknown = |deadline| AttributesUnknown {
             actor: client,
-            source: SOURCE.to_string(),
             session: actor_session(&stored(&asm, &client)).map(str::to_string),
             deadline,
         };
@@ -1175,11 +1158,11 @@ mod tests {
         crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
             .await
             .unwrap();
-        let deadline = asm.freshness.deadline(&client, SOURCE).expect("a deadline");
-        assert!(!asm.freshness.is_fresh(&client, SOURCE));
+        let deadline = asm.freshness.deadline(&client).expect("a deadline");
+        assert!(!crate::test_helpers::fresh(&asm, &client));
         let request = refresh_to(&asm, client, "red");
         assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
-        assert_eq!(asm.freshness.deadline(&client, SOURCE), None, "met");
+        assert_eq!(asm.freshness.deadline(&client), None, "met");
         let outcome = attributes_unknown(&asm, unknown(deadline), Requester::Service("test"))
             .await
             .unwrap();
@@ -1190,7 +1173,7 @@ mod tests {
         crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
             .await
             .unwrap();
-        let deadline = asm.freshness.deadline(&client, SOURCE).expect("a deadline");
+        let deadline = asm.freshness.deadline(&client).expect("a deadline");
         assert!(!revoked(&asm, node, visa).await, "not before the deadline");
         let outcome = attributes_unknown(&asm, unknown(deadline), Requester::Service("test"))
             .await
@@ -1234,6 +1217,7 @@ mod tests {
             .await
             .unwrap();
         let client = fixture_client();
+        declare_idp(&asm);
         let mut decorated = stored(&asm, &client);
         decorated
             .add_attribute(
@@ -1247,20 +1231,32 @@ mod tests {
             .update_actor(&decorated, &Default::default())
             .await
             .unwrap();
+        // The login that gave it the authority validated it, as of a
+        // position before the refreshes below.
+        vouch(&asm, client, "idp", asm.journal.applied().saturating_sub(1));
         if !holds {
-            let request = refresh_vending(&asm, client, SOURCE, Vec::new());
+            let request = refresh_vending(&asm, client, Vec::new());
             assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
             assert_eq!(
                 stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
                 None
             );
         }
-        assert!(crate::attr_refresh::refresh_one(&asm, fixture_provider(), SOURCE).await);
+        assert!(crate::attr_refresh::refresh_one(&asm, fixture_provider()).await);
         for end in [client, fixture_provider()] {
-            assert!(asm.freshness.is_fresh(&end, SOURCE), "{end} is fresh");
+            assert!(crate::test_helpers::fresh(&asm, &end), "{end} is fresh");
         }
         assert!(!revoked(&asm, node, visa).await, "the visa is live");
         (asm, node, visa)
+    }
+
+    /// Declare the credential-borne service `idp` beside the published
+    /// trusted services: a user's login authority, an anchor.
+    fn declare_idp(asm: &Assembly) {
+        let mut services = asm.ts_mgr.services().to_vec();
+        services.retain(|service| service.get_source_id() != "idp");
+        services.push(crate::trusted_services::test_support::CredentialBorneService::new("idp"));
+        asm.ts_mgr.update_services(services);
     }
 
     /// Queue a change notice from [SOURCE] naming the actor at `addr`, and
@@ -1279,8 +1275,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(outcome, Outcome::Applied);
-        assert!(!asm.freshness.is_fresh(&addr, SOURCE), "the notice applied");
-        asm.freshness.deadline(&addr, SOURCE).expect("a deadline")
+        assert!(
+            !crate::test_helpers::fresh(asm, &addr),
+            "the notice applied"
+        );
+        asm.freshness.deadline(&addr).expect("a deadline")
     }
 
     /// The fixture's visa request, client to provider on `svc:web`, as
@@ -1310,7 +1309,6 @@ mod tests {
     async fn deadline_passes(asm: &Arc<Assembly>, addr: IpAddr, deadline: SystemTime) -> Outcome {
         let request = AttributesUnknown {
             actor: addr,
-            source: SOURCE.to_string(),
             session: actor_session(&stored(asm, &addr)).map(str::to_string),
             deadline,
         };
@@ -1404,7 +1402,7 @@ mod tests {
         ));
         crate::auth_sweep::start_change_deadlines(&asm).await;
         assert!(
-            asm.freshness.deadline(&provider, SOURCE).is_some(),
+            asm.freshness.deadline(&provider).is_some(),
             "the start gives the provider a deadline"
         );
 
@@ -1415,7 +1413,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            asm.freshness.deadline(&provider, SOURCE).is_some(),
+            asm.freshness.deadline(&provider).is_some(),
             "the flush gives the provider a deadline"
         );
     }
@@ -1426,7 +1424,7 @@ mod tests {
     /// housekeeper does once each passed.
     async fn every_deadline_passes(asm: &Arc<Assembly>, by: SystemTime) {
         let (due, _) = asm.freshness.due(by);
-        for (actor, source, deadline) in due {
+        for (actor, deadline) in due {
             let session = asm
                 .actor_mgr
                 .actor_reader()
@@ -1435,7 +1433,6 @@ mod tests {
                 .and_then(|stored| actor_session(&stored).map(str::to_string));
             let request = AttributesUnknown {
                 actor,
-                source,
                 session,
                 deadline,
             };
@@ -1481,7 +1478,7 @@ mod tests {
     /// F2: a refresh is bound to the lookup identities it fetched with. One
     /// fetched for the client as it was, then an in-place login that gives it
     /// another identity (here the user authority of another service), then
-    /// the refresh: it is superseded, and the pair stays unknown.
+    /// the refresh: it is superseded, and the actor stays unknown.
     #[tokio::test]
     async fn test_a_refresh_fetched_for_identities_since_replaced_is_superseded() {
         let dir = tempfile::tempdir().unwrap();
@@ -1492,6 +1489,7 @@ mod tests {
             .await
             .unwrap();
         let request = refresh_to(&asm, client, "red");
+        declare_idp(&asm);
         // The login's commit: the same session, another identity.
         let mut logged_in = stored(&asm, &client);
         logged_in
@@ -1508,7 +1506,7 @@ mod tests {
             .unwrap();
         let outcome = carry_out(&asm, request).await;
         assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
-        assert!(!asm.freshness.is_fresh(&client, SOURCE), "still unknown");
+        assert!(!crate::test_helpers::fresh(&asm, &client), "still unknown");
     }
 
     /// F2: an identity from a trusted service that is not fresh is no key to
@@ -1528,14 +1526,7 @@ mod tests {
         ]);
         // The login vouched for the authority before the flushes.
         let login = asm.journal.applied();
-        asm.freshness.restamp(
-            client,
-            &crate::freshness::Fetched {
-                at: login,
-                sources: vec!["idp".to_string()],
-                ..Default::default()
-            },
-        );
+        vouch(&asm, client, "idp", login);
         for source in ["idp", SOURCE] {
             crate::journal::notice::flush(&asm, source, Requester::Service("test"))
                 .await
@@ -1543,19 +1534,19 @@ mod tests {
         }
         let request = refresh_to(&asm, client, "red");
 
-        assert!(crate::attr_refresh::refresh_one(&asm, client, SOURCE).await);
+        assert!(crate::attr_refresh::refresh_one(&asm, client).await);
         assert!(
-            !asm.freshness.is_fresh(&client, SOURCE),
+            !crate::test_helpers::fresh(&asm, &client),
             "no lookup made the client fresh"
         );
         let outcome = carry_out(&asm, request).await;
         assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
-        assert!(!asm.freshness.is_fresh(&client, SOURCE));
+        assert!(!crate::test_helpers::fresh(&asm, &client));
         assert!(!granted(&asm, node).await, "refused while unknown");
     }
 
     /// F3: a fetch is fresh only within its validity. A refresh whose answer
-    /// expired, with no invalidation since, leaves the pair unknown: the
+    /// expired, with no invalidation since, leaves the actor unknown: the
     /// visa request is refused.
     #[tokio::test]
     async fn test_a_visa_request_past_the_answers_validity_is_refused() {
@@ -1565,7 +1556,6 @@ mod tests {
         let request = refresh_vending(
             &asm,
             client,
-            SOURCE,
             vec![
                 AttributeSource::new(SOURCE)
                     .builder("user.color")
@@ -1579,7 +1569,7 @@ mod tests {
     }
 
     /// F3: an empty answer is valid for the store's answer lifetime (a file
-    /// store's snapshot): past it the pair is due, and a record added for
+    /// store's snapshot): past it the actor is due, and a record added for
     /// the actor since takes effect at that refresh.
     #[tokio::test]
     async fn test_an_empty_answer_is_due_past_the_stores_lifetime() {
@@ -1587,18 +1577,17 @@ mod tests {
         let (asm, attrs, _node, _visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         let provider = fixture_provider();
-        assert!(crate::attr_refresh::refresh_one(&asm, provider, SOURCE).await);
-        assert!(asm.freshness.is_fresh(&provider, SOURCE));
+        assert!(crate::attr_refresh::refresh_one(&asm, provider).await);
+        assert!(crate::test_helpers::fresh(&asm, &provider));
         let held = stored(&asm, &provider);
         let now = SystemTime::now();
         assert!(
-            crate::attr_refresh::due_sources(&asm, &held, now).is_empty(),
+            !crate::attr_refresh::due(&asm, &held, now),
             "not due while the answer is valid"
         );
         let lifetime = Duration::from_secs(3600);
-        assert_eq!(
-            crate::attr_refresh::due_sources(&asm, &held, now + lifetime),
-            [SOURCE],
+        assert!(
+            crate::attr_refresh::due(&asm, &held, now + lifetime),
             "due once the snapshot it came from is over"
         );
         // A record for the provider, in the snapshot the store loads next.
@@ -1608,7 +1597,7 @@ mod tests {
         )
         .unwrap();
         asm.ts_mgr.published(SOURCE).unwrap().flush().await.unwrap();
-        assert!(crate::attr_refresh::refresh_one(&asm, provider, SOURCE).await);
+        assert!(crate::attr_refresh::refresh_one(&asm, provider).await);
         assert_eq!(
             stored_attr(&asm, "fd5a:5052:4000::b", "user.color").await,
             Some("green".to_string())
@@ -1633,8 +1622,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(crate::attr_refresh::refresh_one(&asm, newcomer, SOURCE).await);
-        assert!(asm.freshness.is_fresh(&newcomer, SOURCE));
+        assert!(crate::attr_refresh::refresh_one(&asm, newcomer).await);
+        assert!(crate::test_helpers::fresh(&asm, &newcomer));
 
         let id = OpId::mint();
         let gate = id.gate_addr();
@@ -1662,7 +1651,7 @@ mod tests {
         assert_eq!(flushing.await.unwrap(), Outcome::Applied);
         let granted = requesting.await.unwrap();
         assert!(
-            !granted || asm.freshness.deadline(&newcomer, SOURCE).is_some(),
+            !granted || asm.freshness.deadline(&newcomer).is_some(),
             "granted, and no deadline"
         );
     }
@@ -1686,16 +1675,16 @@ mod tests {
         .await;
         assert!(!revoked(&asm, node, visa).await, "the visa is kept");
         for end in [fixture_client(), fixture_provider()] {
-            assert!(!asm.freshness.is_fresh(&end, SOURCE), "{end} is unknown");
+            assert!(!crate::test_helpers::fresh(&asm, &end), "{end} is unknown");
             assert!(
-                asm.freshness.deadline(&end, SOURCE).is_some(),
+                asm.freshness.deadline(&end).is_some(),
                 "{end} has a deadline"
             );
         }
     }
 
     /// What a refresh writes keeps an identity key registered when the
-    /// service still vends its attribute: it is replaced in place, not
+    /// enrichment still vends its attribute: it is replaced in place, not
     /// removed and added again.
     #[test]
     fn test_a_refresh_keeps_a_still_vended_identity_key_registered() {
@@ -1711,7 +1700,14 @@ mod tests {
             .unwrap();
         held.add_identity_key(usize::MAX, key::USER_AUTHORITY)
             .unwrap();
-        let written = refreshed_actor(&held, SOURCE, &[vended("user.color", "red")]);
+        let written = refreshed_actor(
+            &held,
+            &[
+                vended("user.color", "red"),
+                vended(key::USER_AUTHORITY, SOURCE),
+            ],
+            |_| false,
+        );
         assert!(
             written
                 .identity_keys_iter()
@@ -1720,79 +1716,305 @@ mod tests {
         );
     }
 
-    /// What a refresh writes from a service: what it vends now replaces what
-    /// the actor held from it, so a value it no longer vends goes; what the
-    /// actor holds from another source stays; a service vending `user.*`
-    /// attributes installs itself as the authority unless another source
-    /// already is (a decorating store does not displace the authenticator),
-    /// and the authority it installed goes with what it held.
+    /// What a refresh writes: the enrichment replaces everything the actor
+    /// held that is not an anchor, whatever service vended it, so a value
+    /// no longer vended goes and nothing is carried over; anchors (the visa
+    /// service's own attributes and credential-borne claims) stay; an
+    /// identical re-vend changes no value.
     #[test]
-    fn test_a_refreshed_actor_replaces_what_the_service_vended() {
-        let vended = |key: &str, value: &str| {
-            AttributeSource::new(SOURCE)
+    fn test_a_refreshed_actor_replaces_everything_but_its_anchors() {
+        let vended = |source: &str, key: &str, value: &str| {
+            AttributeSource::new(source)
                 .builder(key)
                 .expires_in(Duration::from_secs(600))
                 .value(value)
         };
+        let credential = |source: &str| source == "google";
         let mut held = Actor::new();
-        held.add_attribute(vended("user.color", "red")).unwrap();
-        held.add_attribute(vended("user.badge", "b-1")).unwrap();
-        held.add_attribute(
-            AttributeSource::new("other")
-                .builder("device.team")
-                .expires_in(Duration::from_secs(600))
-                .value("ops"),
-        )
-        .unwrap();
+        held.add_attribute(vended(SOURCE, "user.color", "red"))
+            .unwrap();
+        held.add_attribute(vended("other", "device.team", "ops"))
+            .unwrap();
+        held.add_attribute(vended("google", "user.email", "a@b"))
+            .unwrap();
+        held.add_attribute(Attribute::builder(key::CN).value("src"))
+            .unwrap();
 
-        let written = refreshed_actor(&held, SOURCE, &[vended("user.color", "blue")]);
+        let written = refreshed_actor(&held, &[vended(SOURCE, "user.color", "blue")], credential);
         assert_eq!(
             written.get_attribute("user.color").unwrap().get_value(),
             ["blue"]
         );
-        assert!(written.get_attribute("user.badge").is_none(), "pruned");
-        assert!(written.get_attribute("device.team").is_some(), "kept");
-        let authority = written.get_attribute(key::USER_AUTHORITY).unwrap();
-        assert_eq!(authority.get_value(), [SOURCE], "installed");
-
-        let gone = refreshed_actor(&written, SOURCE, &[]);
         assert!(
-            gone.get_attribute(key::USER_AUTHORITY).is_none(),
-            "the authority goes with what it held"
+            written.get_attribute("device.team").is_none(),
+            "not carried over"
         );
-
-        let mut authenticated = held.clone();
-        authenticated
-            .add_attribute(
-                AttributeSource::new("google")
-                    .builder(key::USER_AUTHORITY)
-                    .expires_in(Duration::from_secs(600))
-                    .value("google"),
-            )
-            .unwrap();
-        let decorated = refreshed_actor(&authenticated, SOURCE, &[vended("user.color", "red")]);
-        assert_eq!(
-            decorated
-                .get_attribute(key::USER_AUTHORITY)
-                .unwrap()
-                .get_value(),
-            ["google"],
-            "a decorating store does not displace the authenticator"
+        assert!(
+            written.get_attribute("user.email").is_some(),
+            "a claim stays"
         );
+        assert!(written.get_attribute(key::CN).is_some(), "the CN stays");
         assert_eq!(
-            values_from(
+            vended_values(
                 &refreshed_actor(
                     &held,
-                    SOURCE,
-                    &[vended("user.color", "red"), vended("user.badge", "b-1"),]
+                    &[
+                        vended(SOURCE, "user.color", "red"),
+                        vended("other", "device.team", "ops")
+                    ],
+                    credential
                 ),
-                SOURCE
-            )
-            .into_iter()
-            .filter(|(key, _)| key != key::USER_AUTHORITY)
-            .collect::<BTreeMap<_, _>>(),
-            values_from(&held, SOURCE),
+                credential
+            ),
+            vended_values(&held, credential),
             "an identical re-vend changes no value"
+        );
+    }
+
+    // ---- The actor's enrichment is the unit of freshness. ----
+
+    /// The deadline `deadline` of the actor at `addr`, as the housekeeper
+    /// queues it once passed, read in the actor's session `session`.
+    fn unknown_in(
+        addr: IpAddr,
+        session: Option<String>,
+        deadline: SystemTime,
+    ) -> AttributesUnknown {
+        AttributesUnknown {
+            actor: addr,
+            session,
+            deadline,
+        }
+    }
+
+    /// A store's answer never keys another store's lookup. [SOURCE] vends
+    /// the client a `user.badge`, an identity key of the policy, and the
+    /// store `badgefile` has a record keyed only on that badge. Refreshing
+    /// the client asks `badgefile` by its anchors alone, so the record is
+    /// never vended, and a visa request that needs it is refused.
+    #[tokio::test]
+    async fn test_an_identity_a_store_vends_never_keys_a_lookup() {
+        use crate::test_helpers::{TrustedServiceSpec, refresh_actor};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, attrs, node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let client = fixture_client();
+        std::fs::write(
+            &attrs,
+            r#"{"device.zpr.adapter.cn": {"src": {"color": ["red"], "badge": ["b-1"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("badgefile.json"),
+            r#"{"user.badge": {"b-1": {"clearance": ["high"]}}}"#,
+        )
+        .unwrap();
+        let attrfile = TrustedServiceSpec {
+            mappings: &["color -> user.color", "badge -> user.badge"],
+            identity: &["badge"],
+            ..attrfile_spec(3600)
+        };
+        let badgefile = TrustedServiceSpec {
+            id: "badgefile",
+            mappings: &["clearance -> user.clearance"],
+            ..attrfile_spec(3600)
+        };
+        crate::journal::install::tests::install_policy(
+            &asm,
+            crate::test_helpers::make_trusted_services_policy_allowing(
+                &[attrfile, badgefile],
+                &[("svc:web", 80)],
+                Some(("user.clearance", "high")),
+            ),
+        )
+        .await;
+        for end in [client, fixture_provider()] {
+            assert!(refresh_actor(&asm, end).await);
+        }
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.badge").await,
+            Some("b-1".to_string()),
+            "the store vended the badge"
+        );
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.clearance").await,
+            None,
+            "a vended identity keyed another store's lookup"
+        );
+        assert!(!granted(&asm, node).await, "refused without the clearance");
+    }
+
+    /// A deadline is cleared only by an enrichment that leaves the actor
+    /// fresh, the deadline's own revocation, or the actor leaving: a
+    /// deadline superseded because the actor's session moved (a reconnect
+    /// that did not make it fresh) stays, and fires on the new session.
+    #[tokio::test]
+    async fn test_a_deadline_superseded_by_a_session_move_stays_and_fires_later() {
+        use crate::test_helpers::deadline_of;
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let client = fixture_client();
+        let old = actor_session(&stored(&asm, &client)).map(str::to_string);
+        crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
+            .await
+            .unwrap();
+        let deadline = deadline_of(&asm, &client).expect("a deadline");
+        // A reconnect in another session, with no enrichment.
+        let mut moved = stored(&asm, &client);
+        moved
+            .add_attribute(Attribute::builder(key::SESSION).value("a-newer-session"))
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&moved, &Default::default())
+            .await
+            .unwrap();
+        let outcome = attributes_unknown(
+            &asm,
+            unknown_in(client, old, deadline),
+            Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Superseded(SESSION_MOVED.into()));
+        assert_eq!(
+            deadline_of(&asm, &client),
+            Some(deadline),
+            "the deadline stays while the actor is unknown"
+        );
+        let outcome = attributes_unknown(
+            &asm,
+            unknown_in(client, Some("a-newer-session".into()), deadline),
+            Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        assert!(
+            revoked(&asm, node, visa).await,
+            "it fires on the new session"
+        );
+    }
+
+    /// Freshness holds only within the answer's validity, at every reader:
+    /// a refresh whose answer has already expired leaves a notice's
+    /// deadline in place, and the deadline then revokes.
+    #[tokio::test]
+    async fn test_an_expired_answer_meets_no_deadline() {
+        use crate::test_helpers::deadline_of;
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, visa) = never_fixture(dir.path(), true).await;
+        let client = fixture_client();
+        let deadline = notice_naming(&asm, client).await;
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires(SystemTime::now() - Duration::from_secs(1))
+                    .value("red"),
+            ],
+        );
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        assert_eq!(
+            deadline_of(&asm, &client),
+            Some(deadline),
+            "an expired answer meets no deadline"
+        );
+        assert_eq!(
+            deadline_passes(&asm, client, deadline).await,
+            Outcome::Applied
+        );
+        assert!(revoked(&asm, node, visa).await, "the deadline revokes");
+    }
+
+    /// No lookup is made with a credential-borne identity that has expired:
+    /// the client's user authority, from the credential-borne `idp`, expired,
+    /// so a refresh after a flush asks no store and the client stays
+    /// unknown.
+    #[tokio::test]
+    async fn test_an_expired_credential_identity_stops_the_enrichment() {
+        use crate::test_helpers::{fresh, refresh_actor};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _node, _visa) = never_fixture(dir.path(), true).await;
+        let client = fixture_client();
+        let attrfile = asm.ts_mgr.published(SOURCE).unwrap();
+        asm.ts_mgr.update_services(vec![
+            attrfile,
+            crate::trusted_services::test_support::CredentialBorneService::new("idp"),
+        ]);
+        let mut expired = stored(&asm, &client);
+        expired
+            .add_attribute(
+                AttributeSource::new("idp")
+                    .builder(key::USER_AUTHORITY)
+                    .expires(SystemTime::now() - Duration::from_secs(1))
+                    .value("idp"),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&expired, &Default::default())
+            .await
+            .unwrap();
+        vouch(&asm, client, "idp", asm.journal.applied());
+        crate::journal::notice::flush(&asm, SOURCE, Requester::Service("test"))
+            .await
+            .unwrap();
+        refresh_actor(&asm, client).await;
+        assert!(!fresh(&asm, &client), "an expired claim keyed a lookup");
+    }
+
+    /// Record that the claims the actor at `addr` holds from the
+    /// credential-borne `source` were validated at log position `at`, as a
+    /// login does, with an enrichment that makes it fresh.
+    fn vouch(asm: &Assembly, addr: IpAddr, source: &str, at: u64) {
+        let enrichment = crate::freshness::Enrichment {
+            credentials: vec![source.to_string()],
+            ..crate::test_helpers::enrichment_of(asm, &addr, at)
+        };
+        asm.freshness.accept(addr, &enrichment);
+    }
+
+    /// A visa never outlives what its actors' attributes are known for: the
+    /// client's answer holds for two minutes, and the policy's allow keys on
+    /// nothing it holds (the color only feeds a never), so the visa is
+    /// capped at the client's validity.
+    #[tokio::test]
+    async fn test_a_visa_is_capped_at_its_actors_validity() {
+        use crate::visareq_worker::{VisaDecision, process_visa_request_for_test};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, _visa) = never_fixture(dir.path(), true).await;
+        let client = fixture_client();
+        let valid_for = Duration::from_secs(120);
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires_in(valid_for)
+                    .value("red"),
+            ],
+        );
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        let asked = SystemTime::now();
+        let pkt = zpr::vsapi_types::PacketDesc::new_tcp(
+            "fd5a:5052:4000::a",
+            "fd5a:5052:4000::b",
+            1234,
+            80,
+        )
+        .unwrap();
+        let Ok(VisaDecision::Allow(visa, _)) =
+            process_visa_request_for_test(asm.clone(), node, pkt).await
+        else {
+            panic!("the visa is granted");
+        };
+        assert!(
+            visa.expires <= asked + valid_for,
+            "the visa outlives the client's validity: {:?}",
+            visa.expires.duration_since(asked)
         );
     }
 }

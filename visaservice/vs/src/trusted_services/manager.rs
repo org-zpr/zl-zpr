@@ -3,13 +3,12 @@
 use arc_swap::ArcSwap;
 use futures::future::join_all;
 use std::sync::Arc;
-
-use libeval::attribute::Attribute;
+use std::time::SystemTime;
 
 use crate::error::ServiceError;
 use crate::oidc::OidcTrustedService;
 
-use super::TrustedServiceInterface;
+use super::{Answer, TrustedServiceInterface};
 
 /// Coordinates concurrent access to the configured trusted-service implementations.
 pub struct TrustedServicesMgr {
@@ -63,10 +62,11 @@ impl TrustedServicesMgr {
             .cloned()
     }
 
-    /// Query every given trusted service that can be queried
-    /// ([TrustedServiceInterface::lookup]) concurrently for an actor's attributes.
-    /// A source whose attributes arrive with a credential is not asked and has no
-    /// entry in the result.
+    /// Ask every given trusted service that can be queried
+    /// ([TrustedServiceInterface::lookup]) concurrently for an actor's
+    /// attributes, at `asked`. A source whose attributes arrive with a
+    /// credential is not asked and has no entry in the result. Only the
+    /// enrichment calls this ([super::enrich]).
     ///
     /// `identities` is the actor's lookup-identity (key, value) set; see
     /// [super::AttributeLookup::get_attributes_for_actor]. Takes an explicit
@@ -75,19 +75,21 @@ impl TrustedServicesMgr {
     /// list, pinning the whole authentication to one policy revision
     /// (PR #6 review).
     ///
-    /// Each result is paired with the service's source id so the caller can attribute
-    /// it (e.g. to derive `user.zpr.authority` from the vending source) without
-    /// trusting the source string stamped on the returned attributes themselves.
+    /// Each answer is paired with the service's source id so the caller can
+    /// attribute it (e.g. to derive `user.zpr.authority` from the vending
+    /// source) without trusting the source string stamped on the returned
+    /// attributes themselves.
     pub async fn get_attributes_for_actor_from(
         services: &[Arc<dyn TrustedServiceInterface>],
         identities: &[(String, String)],
-    ) -> Vec<(String, Result<Vec<Attribute>, ServiceError>)> {
+        asked: SystemTime,
+    ) -> Vec<(String, Result<Answer, ServiceError>)> {
         let futures = services.iter().filter_map(|service| {
             let lookup = service.lookup()?;
             Some(async move {
                 (
                     service.get_source_id().to_string(),
-                    lookup.get_attributes_for_actor(identities).await,
+                    lookup.get_answer_for_actor(identities, asked).await,
                 )
             })
         });
@@ -105,7 +107,7 @@ impl TrustedServicesMgr {
         &self,
         source_ident: &str,
         identities: &[(String, String)],
-    ) -> Vec<Result<Vec<Attribute>, ServiceError>> {
+    ) -> Vec<Result<Vec<libeval::attribute::Attribute>, ServiceError>> {
         let snapshot = self.services.load_full();
         if let Some(service) = snapshot
             .iter()
@@ -144,6 +146,12 @@ impl TrustedServicesMgr {
             .filter(|service| service.lookup().is_some())
             .map(|service| service.get_source_id().to_string())
             .collect()
+    }
+
+    /// The published trusted services: the stores the refresher enriches
+    /// from ([super::enrich]).
+    pub fn services(&self) -> Arc<Vec<Arc<dyn TrustedServiceInterface>>> {
+        self.services.load_full()
     }
 
     /// The published store of the trusted service `source_ident`, if the
@@ -188,10 +196,12 @@ mod tests {
             vec![file_store, CredentialBorneService::new("credential")];
         let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
 
-        let results = TrustedServicesMgr::get_attributes_for_actor_from(&services, &alice).await;
+        let results =
+            TrustedServicesMgr::get_attributes_for_actor_from(&services, &alice, SystemTime::now())
+                .await;
         assert_eq!(results.len(), 1, "only the queryable store is asked");
         assert_eq!(results[0].0, "test");
-        assert_eq!(results[0].1.as_ref().unwrap().len(), 1);
+        assert_eq!(results[0].1.as_ref().unwrap().attrs.len(), 1);
 
         let manager = TrustedServicesMgr::new();
         manager.update_services(services);
