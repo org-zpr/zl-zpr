@@ -254,6 +254,45 @@ For the J4 and J5 plans to take in before they start:
   restart, a cut-off or a worker exit), and once its worker is live later
   pings commit nothing; an idle network commits none.
 
+#### What J5a found (checkpoint note for J5b)
+
+- **The housekeeper has one timer, and finds its deadlines in state.**
+  `auth_sweep.rs` sleeps until the earliest deadline its passes return
+  (`SweepStats::next`, `ReauthSweepStats::next`) or its cadence, and
+  `Assembly::housekeeper` (`Wake`) wakes it; an adapter's connect and an
+  install wake it today. J5b's change deadlines should join the same
+  timer: return the next one from their pass, and wake the housekeeper
+  from the operations that set one. The reconciler kick is at the cadence
+  only; J5b deletes it.
+- **A deadline is a disconnect with a condition.** `Disconnect::due`
+  (`journal::Due`) carries what the housekeeper saw (the expiry, or the
+  generation owed); the plan supersedes the disconnect if the actor is no
+  longer past it. J5b's `AttributesUnknown` deadline is the same shape:
+  the condition is checked in the plan, against memory, not by the
+  housekeeper before it queues.
+- **The housekeeper still reads the store.** Each pass lists the actors
+  and loads each from the store, as the sweep did; passes now also run at
+  each deadline and wake. J5b's refresh scheduling (priority, the cap per
+  source) should read the in-memory actor image instead.
+- **Two store writes stay outside the applier.** The housekeeper prunes a
+  re-authentication obligation every connected actor has met, and
+  `ReauthRepo::list_obligations` deletes an entry that does not parse.
+  Neither revokes anything or sets an epoch. J5b or J6 can move them into
+  an operation.
+- **Re-authentication requests.** The install records its request when it
+  applies; the housekeeper asks again only at its cadence, only for an
+  actor with nothing pending, and only for a published install. So a node
+  may still be asked twice in a window (the install's request, acked, then
+  a cadence re-ask before the actor finished), which the node coalesces.
+  A restart loses the pending requests; the housekeeper's first pass asks
+  again.
+- **Authentication sends run beside the worker.** One send at a time per
+  worker, one call per entry, up to eight in flight: a node that times out
+  costs one RPC timeout per eight entries. Nothing else the worker sends
+  waits for it.
+- **Epochs.** The housekeeper names the session it read and mints
+  nothing; no new writer of registrations.
+
 ### Interim rule while paths move
 
 Between J1 and J6, some control paths run on the applier and others still
@@ -281,7 +320,8 @@ What each step left, so far:
   handler compiles and prepares before it queues, holding none of them,
   and reads no attributes. Still outside the applier: attribute refresh and administrative
   trusted-service changes (J5), and the expiry and re-authentication
-  sweeps (`auth_sweep`, J5's housekeeper); its denylist sweep is gone.
+  sweeps (`auth_sweep`, J5's housekeeper, which queues them as disconnects
+  since J5a); its denylist sweep is gone.
 - **J4a:** a link-state report, a topology acknowledgement and a link
   re-proposal take the topology operation lock, and a report also holds the
   visa store's writes, for the revocations in its commit. The report handler
@@ -298,6 +338,10 @@ What each step left, so far:
   `ph` judges it in its one serial VSS handler, which alone holds it; the
   node closes each VS-API session with a message in that handler's queue,
   and waits for the handler's answer before any session transition.
+- **J5a:** no lock is added. The housekeeper's disconnects take the
+  disconnect's locks; it holds none of them while it queues. The VSS
+  worker's authentication send takes only the pending requests' mutex, to
+  check and ack an entry.
 
 ## Merge gates
 
