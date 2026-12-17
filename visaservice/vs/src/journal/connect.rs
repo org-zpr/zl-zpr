@@ -378,9 +378,6 @@ fn apply(
             .install_join_links(topo, &snapshot, addr, links);
     } else {
         asm.actor_mgr.dock(addr, request.via, position);
-        // Its authentication expiry may be earlier than the housekeeper's
-        // next deadline.
-        asm.housekeeper.wake();
     }
     actor
 }

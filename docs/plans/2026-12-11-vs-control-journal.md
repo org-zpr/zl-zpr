@@ -259,10 +259,12 @@ For the J4 and J5 plans to take in before they start:
 - **The housekeeper has one timer, and finds its deadlines in state.**
   `auth_sweep.rs` sleeps until the earliest deadline its passes return
   (`SweepStats::next`, `ReauthSweepStats::next`) or its cadence, and
-  `Assembly::housekeeper` (`Wake`) wakes it; an adapter's connect and an
-  install wake it today. J5b's change deadlines should join the same
-  timer: return the next one from their pass, and wake the housekeeper
-  from the operations that set one. The reconciler kick is at the cadence
+  `Assembly::housekeeper` (`Wake`) wakes it: the actor store wakes it at
+  every committed write that sets an earlier authentication expiry (or
+  lands during a pass), and an install wakes it for its re-authentication
+  deadline. J5b's change deadlines should join the same timer: return the
+  next one from their pass, and wake the housekeeper where the deadline is
+  written (refresh results already wake it through the actor store). The reconciler kick is at the cadence
   only; J5b deletes it.
 - **A deadline is a disconnect with a condition.** `Disconnect::due`
   (`journal::Due`) carries what the housekeeper saw (the expiry, or the

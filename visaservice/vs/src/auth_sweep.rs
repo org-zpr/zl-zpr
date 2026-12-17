@@ -25,14 +25,18 @@
 //!
 //! One timer drives both: the housekeeper sleeps until the earliest deadline
 //! still to come, or until its cadence, whichever is first
-//! ([spawn_housekeeper]), and an operation that may set an earlier deadline
-//! wakes it ([Wake]). Each pass is a plain async fn, so tests drive single
+//! ([spawn_housekeeper]). Writes wake it at the write point ([Wake]): every
+//! committed actor write that leaves an authentication expiry earlier than
+//! that deadline, or that lands while a pass runs, wakes it from the actor
+//! store itself, whichever path wrote the actor; a policy install wakes it
+//! for its re-authentication deadline. Each pass is a plain async fn, so tests drive single
 //! passes directly. Expired nodes are out of scope (operator decision on
 //! zipline#44): they are culled at startup by `actor_mgr::refresh_state`.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tokio::task::JoinHandle;
@@ -58,19 +62,75 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Who the journal names as asking for the housekeeper's operations.
 const REQUESTER: Requester = Requester::Service("housekeeper");
 
-/// Wakes the housekeeper before its next deadline. An operation whose apply
-/// may set a deadline earlier than the one the housekeeper sleeps until (an
-/// adapter's connect, a policy install's re-authentication deadline) wakes
-/// it. One per visa service, in the [Assembly] as `housekeeper`.
+/// Wakes the housekeeper before its next deadline. Every committed actor
+/// write passes the authentication expiry of each actor it sets to
+/// [Wake::wake_if_before], at the one point the actor image changes (the
+/// actor store's expiry hook, installed where the visa service is
+/// assembled), so no writer has to remember to. A policy install, whose
+/// re-authentication deadline is not an actor write, calls [Wake::wake].
+/// One per visa service, in the [Assembly] as `housekeeper`.
 #[derive(Default)]
-pub struct Wake(tokio::sync::Notify);
+pub struct Wake {
+    notify: tokio::sync::Notify,
+    /// The deadline the housekeeper sleeps until, in milliseconds since the
+    /// Unix epoch, or [Wake::IN_PASS] while it is in a pass (and before its
+    /// first one).
+    sleeping_until: AtomicU64,
+}
 
 impl Wake {
+    /// A wake for the housekeeper of `store`: every write to the store
+    /// passes it the authentication expiries it set
+    /// ([db::ActorRepo::on_auth_expiry]).
+    pub fn for_store(store: &db::ActorRepo) -> Arc<Wake> {
+        let wake = Arc::new(Wake::default());
+        let hook = Arc::clone(&wake);
+        store.on_auth_expiry(move |expiry| hook.wake_if_before(expiry));
+        wake
+    }
+
+    /// [Wake::sleeping_until] while the housekeeper is in a pass: it may
+    /// already have read an actor a write changes, so every write wakes it.
+    const IN_PASS: u64 = 0;
+
     /// Wake the housekeeper to look at its deadlines now. A wake while it is
     /// in a pass is kept, so it looks again once that pass ends.
     pub fn wake(&self) {
-        self.0.notify_one();
+        self.notify.notify_one();
     }
+
+    /// Wake the housekeeper if `at` (an authentication expiry a write just
+    /// set) is earlier than the deadline it sleeps until, or if it is in a
+    /// pass. A later time needs no wake: the housekeeper reads every actor
+    /// again at its deadline. Synchronous and memory only, as the actor
+    /// store's hook must be.
+    pub fn wake_if_before(&self, at: SystemTime) {
+        let until = self.sleeping_until.load(Ordering::SeqCst);
+        if until == Self::IN_PASS || millis_since_epoch(at) < until {
+            self.wake();
+        }
+    }
+
+    /// The housekeeper starts a pass: every write wakes it until it sleeps
+    /// again.
+    fn pass_started(&self) {
+        self.sleeping_until.store(Self::IN_PASS, Ordering::SeqCst);
+    }
+
+    /// The housekeeper is about to sleep until `at`: only a write that sets
+    /// an earlier expiry wakes it.
+    pub(crate) fn sleeping_until(&self, at: SystemTime) {
+        // Never IN_PASS: a deadline at the epoch itself is the first
+        // millisecond after it.
+        let at = millis_since_epoch(at).max(Self::IN_PASS + 1);
+        self.sleeping_until.store(at, Ordering::SeqCst);
+    }
+}
+
+/// `at` in whole milliseconds since the Unix epoch; 0 for an earlier time.
+fn millis_since_epoch(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// What one expiry pass did, for logging and tests.
@@ -501,6 +561,7 @@ pub(crate) fn spawn_housekeeper(asm: Arc<Assembly>, cadence: Duration) -> JoinHa
         // re-authentications a restart lost.
         let mut next_cadence = Instant::now();
         loop {
+            asm.housekeeper.pass_started();
             let expiry = sweep_expired_auths(&asm).await;
             let cadence_due = Instant::now() >= next_cadence;
             let reauth = sweep_reauth_obligations(&asm, cadence_due).await;
@@ -510,11 +571,17 @@ pub(crate) fn spawn_housekeeper(asm: Arc<Assembly>, cadence: Duration) -> JoinHa
                 asm.event_mgr.kick_reconcile();
                 next_cadence = Instant::now() + cadence;
             }
-            let wake_at = earliest(expiry.next, reauth.next)
-                .map_or(next_cadence, |next| instant_of(next).min(next_cadence));
+            let cadence_at =
+                SystemTime::now() + next_cadence.saturating_duration_since(Instant::now());
+            let wake_at =
+                earliest(expiry.next, reauth.next).map_or(cadence_at, |next| next.min(cadence_at));
+            // A write from here on that sets an earlier expiry wakes it; one
+            // during the pass already left a wake, which ends this sleep at
+            // once.
+            asm.housekeeper.sleeping_until(wake_at);
             tokio::select! {
-                () = tokio::time::sleep_until(wake_at) => {}
-                () = asm.housekeeper.0.notified() => {}
+                () = tokio::time::sleep_until(instant_of(wake_at)) => {}
+                () = asm.housekeeper.notify.notified() => {}
             }
         }
     })
@@ -1160,9 +1227,9 @@ mod tests {
         );
     }
 
-    /// An expired adapter added to a visa service whose housekeeper sleeps
-    /// till its cadence (30 s, nothing due) is removed at its deadline once
-    /// the housekeeper is woken, as an adapter's connect wakes it.
+    /// An adapter added to a visa service whose housekeeper sleeps till its
+    /// cadence (30 s, nothing due) is removed at its expiry: the actor write
+    /// that added it woke the housekeeper.
     #[tokio::test]
     async fn test_a_deadline_set_while_the_housekeeper_sleeps_wakes_it() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
@@ -1172,7 +1239,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         add_adapter_with_auth(&asm, "fd5a:5052:4000::5a3", &node, Duration::from_secs(1)).await;
-        asm.housekeeper.wake();
         let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
         housekeeper.abort();
         assert!(
@@ -1482,5 +1548,175 @@ mod tests {
             [owing],
             "only the adapter that still owes is asked again"
         );
+    }
+
+    // ---- the actor write point wakes the housekeeper (zl-zipline#360) ----
+
+    /// The stored actor at `addr`.
+    fn stored(asm: &Assembly, addr: &IpAddr) -> Actor {
+        asm.actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(addr)
+            .unwrap()
+    }
+
+    /// `actor` with its device authority now expiring in `expires_in`, as a
+    /// renewal or an attribute refresh may leave it.
+    fn with_auth_expiring_in(mut actor: Actor, expires_in: Duration) -> Actor {
+        actor
+            .add_attribute(
+                Attribute::builder(key::DEVICE_AUTHORITY)
+                    .expires_in(expires_in)
+                    .value(key::AUTHORITY_METHOD_BOOTSTRAP),
+            )
+            .unwrap();
+        actor
+    }
+
+    /// Whether the housekeeper has been woken since it last looked: takes
+    /// the wake, as its sleep would.
+    fn woken(asm: &Assembly) -> bool {
+        use futures::FutureExt;
+        asm.housekeeper.notify.notified().now_or_never().is_some()
+    }
+
+    /// An adapter's reauthorize that moves its authentication expiry earlier
+    /// than the housekeeper's next deadline (its 30 s cadence) wakes it: the
+    /// adapter is removed within the slack of its new expiry.
+    #[tokio::test]
+    async fn test_a_reauthorize_that_moves_an_expiry_earlier_wakes_the_housekeeper() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c1".parse().unwrap();
+        add_adapter_with_auth(
+            &asm,
+            "fd5a:5052:4000::5c1",
+            &node,
+            Duration::from_secs(3600),
+        )
+        .await;
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let loaded = stored(&asm, &adapter);
+        let renewed = with_auth_expiring_in(loaded.clone(), Duration::from_secs(1));
+        let request = journal::Reauthorize::new(
+            loaded,
+            renewed,
+            None,
+            false,
+            false,
+            false,
+            asm.cc.ident.clone(),
+        );
+        let written = journal::reauthorize(&asm, journal::OpId::mint(), request, node, None)
+            .await
+            .unwrap();
+        assert!(written.is_ok(), "the renewal must apply: {written:?}");
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(
+            gone,
+            "the housekeeper slept through an expiry a reauthorize moved earlier"
+        );
+    }
+
+    /// An attribute refresh persisted outside the applier
+    /// (`ActorMgr::update_actor`) that moves an adapter's authentication
+    /// expiry earlier than the housekeeper's next deadline wakes it.
+    #[tokio::test]
+    async fn test_a_refresh_that_moves_an_expiry_earlier_wakes_the_housekeeper() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c2".parse().unwrap();
+        add_adapter_with_auth(
+            &asm,
+            "fd5a:5052:4000::5c2",
+            &node,
+            Duration::from_secs(3600),
+        )
+        .await;
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let refreshed = with_auth_expiring_in(stored(&asm, &adapter), Duration::from_secs(1));
+        asm.actor_mgr
+            .update_actor(&refreshed, &Default::default())
+            .await
+            .unwrap();
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(
+            gone,
+            "the housekeeper slept through an expiry a refresh moved earlier"
+        );
+    }
+
+    /// A write that lands while a pass runs, after the pass read the actor
+    /// and before it sleeps, is not lost: the housekeeper looks again once
+    /// the pass ends. The pass is parked at its re-authentication ask, after
+    /// its expiry pass read the adapter.
+    #[tokio::test]
+    async fn test_a_write_during_a_pass_is_not_lost() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = "fd5a:5052:3000::5c3".parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c3".parse().unwrap();
+        let published = asm.policy_mgr.get_current_snapshot().vinst();
+        add_node_in_session(&asm, "fd5a:5052:3000::5c3", "31", published - 1).await;
+        add_adapter_with_vinst(&asm, "fd5a:5052:4000::5c4", &node, published - 1).await;
+        record_obligation(&asm, published, 3600).await;
+        add_adapter_with_auth(
+            &asm,
+            "fd5a:5052:4000::5c3",
+            &node,
+            Duration::from_secs(3600),
+        )
+        .await;
+
+        // The first pass is a cadence pass, so it asks the node again.
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::BeforeReauthAsk);
+        let housekeeper = spawn_housekeeper(asm.clone(), Duration::from_secs(30));
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the pass must reach its ask");
+        race_gate::disarm(&node);
+        let refreshed = with_auth_expiring_in(stored(&asm, &adapter), Duration::from_secs(1));
+        asm.actor_mgr
+            .update_actor(&refreshed, &Default::default())
+            .await
+            .unwrap();
+        resume.notify_one();
+
+        let gone = wait_gone(&asm, &adapter, Duration::from_secs(3)).await;
+        housekeeper.abort();
+        assert!(gone, "a write during the pass was lost");
+    }
+
+    /// A write whose authentication expiry is not earlier than the
+    /// housekeeper's next deadline does not wake it; one whose expiry is
+    /// earlier does.
+    #[tokio::test]
+    async fn test_a_later_expiry_does_not_wake_the_housekeeper() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        let adapter: IpAddr = "fd5a:5052:4000::5c5".parse().unwrap();
+        add_adapter_with_auth(&asm, "fd5a:5052:4000::5c5", &node, Duration::from_secs(60)).await;
+        asm.housekeeper
+            .sleeping_until(SystemTime::now() + Duration::from_secs(600));
+        woken(&asm); // The adds before it slept.
+
+        let later = with_auth_expiring_in(stored(&asm, &adapter), Duration::from_secs(3600));
+        asm.actor_mgr
+            .update_actor(&later, &Default::default())
+            .await
+            .unwrap();
+        assert!(!woken(&asm), "an expiry after the deadline woke it");
+
+        let earlier = with_auth_expiring_in(later, Duration::from_secs(60));
+        asm.actor_mgr
+            .update_actor(&earlier, &Default::default())
+            .await
+            .unwrap();
+        assert!(woken(&asm), "an expiry before the deadline did not wake it");
     }
 }

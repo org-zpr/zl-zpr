@@ -301,6 +301,9 @@ async fn main() -> std::process::ExitCode {
             .await;
         }
     };
+    // The housekeeper's wake: the actor store wakes it for an earlier
+    // authentication expiry at every write (zl-zipline#360).
+    let housekeeper = auth_sweep::Wake::for_store(&actor_repo);
     let actor_mgr = ActorMgr::new(
         actor_repo.clone(),
         db::NodeRepo::new(db_handle.clone()),
@@ -496,7 +499,7 @@ async fn main() -> std::process::ExitCode {
         lan_candidates: Default::default(),
         node_topologies: Default::default(),
         auth_requests: Default::default(),
-        housekeeper: Default::default(),
+        housekeeper,
         revocations,
         journal,
         denylist,

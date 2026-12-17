@@ -1388,9 +1388,18 @@ to the control path keeps them passing:
   authentication sweep (`auth_sweep.rs`) is the housekeeper. One timer: it
   sleeps until the earliest deadline still to come (an adapter's
   authentication expiry, a policy install's re-authentication deadline) or
-  until its cadence (`MIN_VISA_LIFETIME`, 30 s), whichever is first, and an
-  adapter's connect and an install wake it, since each can set an earlier
-  deadline. It finds its deadlines in state at every pass, so a restart
+  until its cadence (`MIN_VISA_LIFETIME`, 30 s), whichever is first.
+  Writes wake it at the write point: the actor store calls a hook with the
+  authentication expiry of every actor a committed write sets, at the one
+  place its image changes (`apply_committed`, which both the journal's
+  writes and every other actor write go through), and the hook wakes the
+  housekeeper if that expiry is earlier than the deadline it sleeps until,
+  or if a pass is running (the pass may have read the actor before the
+  write). So a connect, a renewal and an attribute refresh are all covered,
+  and no writer has to remember to wake it; a write with a later expiry
+  costs no pass. A policy install, whose re-authentication deadline is not
+  an actor write, wakes it itself. Chosen over a wake in each writer, which
+  missed two writers in review. It finds its deadlines in state at every pass, so a restart
   stores nothing and loses nothing, and its first pass counts as a cadence
   pass, so it asks again at once for the re-authentications a restart
   lost. It still kicks the revocation
