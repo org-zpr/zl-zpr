@@ -270,10 +270,12 @@ For the J4 and J5 plans to take in before they start:
   longer past it. J5b's `AttributesUnknown` deadline is the same shape:
   the condition is checked in the plan, against memory, not by the
   housekeeper before it queues.
-- **The housekeeper still reads the store.** Each pass lists the actors
-  and loads each from the store, as the sweep did; passes now also run at
-  each deadline and wake. J5b's refresh scheduling (priority, the cap per
-  source) should read the in-memory actor image instead.
+- **What the housekeeper reads.** Each pass lists the actors and copies
+  each from the in-memory actor image (`ActorReader`), as the sweep did;
+  passes now also run at each deadline and wake, so J5b's refresh
+  scheduling (priority, the cap per source) should not copy every actor
+  per pass. The re-authentication obligations are read from the store
+  (`ReauthRepo::list_obligations`) at every pass.
 - **Two store writes stay outside the applier.** The housekeeper prunes a
   re-authentication obligation every connected actor has met, and
   `ReauthRepo::list_obligations` deletes an entry that does not parse.
