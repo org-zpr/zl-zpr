@@ -402,4 +402,19 @@ mod tests {
         assert!(mark.overlapped_endpoints(reading.start(), &visa));
         assert!(!mark.overlapped_endpoints(mark.read().start(), &visa));
     }
+
+    /// The mark has one writer, the applier: outside the test code, only an
+    /// operation's run under `journal/` raises it.
+    #[test]
+    fn test_the_mark_has_one_writer() {
+        let writers: Vec<String> = crate::test_helpers::production_sources()
+            .into_iter()
+            .filter(|(path, code)| {
+                !path.starts_with("journal/")
+                    && (code.contains("mark.begin(") || code.contains("mark.begin_removal("))
+            })
+            .map(|(path, _)| path)
+            .collect();
+        assert!(writers.is_empty(), "the mark is raised in {writers:?}");
+    }
 }

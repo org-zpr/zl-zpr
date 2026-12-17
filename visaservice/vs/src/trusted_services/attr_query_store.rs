@@ -8,16 +8,15 @@
 //! rules, and the fail-closed table).
 //!
 //! **Stateless**: the store holds no attribute cache. The actor's own
-//! attribute expiry is the cache — `refresh_expired_attributes` re-queries a
-//! source only when an attribute expired or is about to (within
-//! `config::ATTRIBUTE_REFRESH_AHEAD`), or the revision moved, so a snapshot
-//! cache here would just be a second TTL to reason about.
+//! attribute expiry is the cache — the housekeeper (`crate::attr_refresh`)
+//! re-queries a source only when an attribute is about to expire (within
+//! `config::ATTRIBUTE_REFRESH_AHEAD`) or is not fresh, so a snapshot cache
+//! here would just be a second TTL to reason about.
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use libeval::attribute::{Attribute, AttributeSource};
@@ -29,7 +28,7 @@ use crate::http_util::read_body_capped;
 use crate::logging::targets::TS;
 
 use super::attribute_mapper::{AttrHint, AttributeMapper};
-use super::{AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface, next_revision};
+use super::{AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface};
 
 /// Whole-request timeout when the policy record carries none (the compiler
 /// defaults to 5 and caps at 30; a hand-built record decoding to 0 gets the
@@ -55,9 +54,6 @@ pub(crate) struct AttrQueryStore {
     /// One client per store: no redirects, the policy timeout, and the
     /// policy CA pin (exclusive when set — built-in roots disabled).
     client: reqwest::Client,
-    /// Snapshot revision from the process-wide counter, so the ts_mgr
-    /// staleness machinery treats this store like any other.
-    revision: AtomicU64,
 }
 
 /// One attribute entry of a `/query` response. Unknown JSON fields are
@@ -152,7 +148,6 @@ impl AttrQueryStore {
             expiration,
             token,
             client,
-            revision: AtomicU64::new(next_revision()),
         })
     }
 
@@ -453,15 +448,10 @@ impl AttributeLookup for AttrQueryStore {
 
 #[async_trait]
 impl TrustedServiceInterface for AttrQueryStore {
-    /// Bump the revision so every actor becomes stale for this source and is
-    /// re-queried. There is no cache to drop — the store is stateless.
+    /// Nothing to drop — the store is stateless. The flush's operation
+    /// makes what every actor holds from it unknown (`journal::notice`).
     async fn flush(&self) -> Result<(), ServiceError> {
-        self.revision.store(next_revision(), Ordering::SeqCst);
         Ok(())
-    }
-
-    fn current_revision(&self) -> u64 {
-        self.revision.load(Ordering::SeqCst)
     }
 
     fn get_source_id(&self) -> &str {
@@ -855,19 +845,6 @@ mod tests {
                 Some("delegate-token".to_string())
             ]
         );
-    }
-
-    /// flush is a revision bump and nothing else — the store is stateless,
-    /// so the ts_mgr machinery re-queries every actor from the source.
-    #[tokio::test]
-    async fn test_flush_bumps_revision() {
-        let server = spawn_tls_attr_server(fixed(200, r#"{"attributes": {}}"#), None).await;
-        let dir = secrets_dir(&[("attrs", "t")]);
-        let store = make_store(&server, &dir);
-        assert_eq!(store.get_source_id(), "attrs");
-        let before = store.current_revision();
-        store.flush().await.unwrap();
-        assert!(store.current_revision() > before);
     }
 
     /// A record without an attr_query config is rejected (the factory also

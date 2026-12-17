@@ -16,7 +16,7 @@ use crate::error::ServiceError;
 use crate::logging::targets::TS;
 
 use super::attribute_mapper::{AttrHint, AttributeMapper};
-use super::{AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface, next_revision};
+use super::{AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface};
 
 /// File-based attributes encoded in JSON.
 #[derive(Debug)]
@@ -30,12 +30,11 @@ pub(super) struct FileAttributeStore {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
-/// Attribute data, expiration, and revision swapped as one consistent unit.
+/// Attribute data and expiration swapped as one consistent unit.
 #[derive(Debug)]
 struct Snapshot {
     attributes: ActorAttributes,
     expires_at: Instant,
-    revision: u64,
 }
 
 impl Snapshot {
@@ -98,7 +97,6 @@ impl FileAttributeStore {
         let snapshot = Snapshot {
             attributes,
             expires_at: Instant::now() + ttl,
-            revision: next_revision(),
         };
         Ok(Self {
             id,
@@ -129,7 +127,6 @@ impl FileAttributeStore {
         let fresh = Arc::new(Snapshot {
             attributes: load_actor_attributes_from_file(&self.fp)?,
             expires_at: Instant::now() + self.ttl,
-            revision: next_revision(),
         });
         self.snapshot.store(fresh.clone());
         Ok(fresh)
@@ -240,14 +237,8 @@ impl TrustedServiceInterface for FileAttributeStore {
         self.snapshot.store(Arc::new(Snapshot {
             attributes,
             expires_at: Instant::now() + self.ttl,
-            revision: next_revision(),
         }));
         Ok(())
-    }
-
-    /// Return the revision of the current file snapshot.
-    fn current_revision(&self) -> u64 {
-        self.snapshot.load().revision
     }
 
     /// Return the configured trusted-service identifier.
@@ -450,9 +441,9 @@ mod tests {
         fs::remove_file(&fp).unwrap();
     }
 
-    /// A failed flush preserves the current snapshot and revision.
+    /// A failed flush preserves the current snapshot.
     #[tokio::test]
-    async fn test_flush_failure_keeps_snapshot_and_revision() {
+    async fn test_flush_failure_keeps_snapshot() {
         let fp = write_fixture(
             "vs-fas-flush-fail.json",
             r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
@@ -464,11 +455,8 @@ mod tests {
             &fp,
         )
         .unwrap();
-        let revision = store.current_revision();
-
         fs::write(&fp, "not json").unwrap();
         assert!(store.flush().await.is_err());
-        assert_eq!(store.current_revision(), revision);
         assert!(has_cn_entry(&store.snapshot.load(), "alice"));
 
         fs::write(
@@ -477,7 +465,6 @@ mod tests {
         )
         .unwrap();
         store.flush().await.unwrap();
-        assert!(store.current_revision() > revision);
         assert!(has_cn_entry(&store.snapshot.load(), "bob"));
 
         fs::remove_file(&fp).unwrap();

@@ -21,6 +21,7 @@ mod admin_apikeys;
 mod admin_service;
 mod apikey;
 mod assembly;
+mod attr_refresh;
 mod auth;
 mod auth_sweep;
 mod config;
@@ -32,6 +33,7 @@ mod db_worker;
 mod deny_log;
 mod error;
 mod event_mgr;
+mod freshness;
 mod http_util;
 mod journal;
 mod lan_candidates;
@@ -49,7 +51,6 @@ mod node_topology;
 mod oidc;
 mod packet;
 mod policy_mgr;
-mod revocation;
 mod router;
 mod signal_worker;
 mod topology_mgr;
@@ -86,7 +87,6 @@ use crate::logging::enable_logging;
 use crate::logging::targets::MAIN;
 use crate::net_mgr::NetMgr;
 use crate::policy_mgr::{PolicyMgr, SystemResolver};
-use crate::revocation::RevocationLedger;
 use crate::topology_mgr::TopologyMgr;
 use crate::trusted_services::TrustedServicesMgr;
 use crate::visa_mgr::VisaMgr;
@@ -447,21 +447,17 @@ async fn main() -> std::process::ExitCode {
             admin_api_keys.get_path().display());
     }
 
-    // The in-progress mark, set by the journal's applier and by the revocation
-    // ledger's passes, and checked by the visa path.
-    let mark = Arc::new(journal::mark::InvalidationMark::default());
-    let journal =
-        match journal::Journal::load(db_handle.clone(), mark.clone(), vslock_desc.clone()).await {
-            Ok(journal) => journal,
-            Err(e) => {
-                return exit_after_startup_error(
-                    &format!("failed to load the control journal: {e}"),
-                    || local_set.run_until(js.shutdown()),
-                    || release_held_locks(db_handle.as_ref()),
-                )
-                .await;
-            }
-        };
+    let journal = match journal::Journal::load(db_handle.clone(), vslock_desc.clone()).await {
+        Ok(journal) => journal,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to load the control journal: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
     let denylist = match db::BootstrapDenylist::load(db_handle.as_ref()).await {
         Ok(denylist) => denylist,
         Err(e) => {
@@ -473,11 +469,6 @@ async fn main() -> std::process::ExitCode {
             .await;
         }
     };
-    let revocations = Arc::new(RevocationLedger::new(
-        db_handle.clone(),
-        actor_repo.reader(),
-        mark,
-    ));
     let asm = Arc::new(Assembly {
         config: cfg.clone(),
         counters,
@@ -500,8 +491,9 @@ async fn main() -> std::process::ExitCode {
         node_topologies: Default::default(),
         auth_requests: Default::default(),
         housekeeper,
-        revocations,
         journal,
+        freshness: Default::default(),
+        refresher: Default::default(),
         denylist,
     });
 
@@ -546,19 +538,12 @@ async fn main() -> std::process::ExitCode {
     }
     js.spawn_local(signal_worker::launch(asm.clone()));
     js.spawn_local(event_mgr::launch(asm.clone(), event_rx));
-    // Freshness state is held in memory only, so a start trusts none of it: record
-    // one attribute obligation over every actor and queue its pass, which also
-    // satisfies the obligations a previous run left pending (a crash, or a sweep that
-    // had not completed) (zl-zipline#289). Fail closed if it cannot be recorded. The
-    // auth-expiry sweeper re-kicks from here on.
-    if let Err(e) = event_mgr::begin_startup_pass(&asm).await {
-        return exit_after_startup_error(
-            &format!("failed to record the startup revocation obligation: {e}"),
-            || local_set.run_until(js.shutdown()),
-            || asm.shutdown(),
-        )
-        .await;
-    }
+    // Attribute freshness is held in memory only, so a start trusts none of it:
+    // what every actor holds from a trusted service is unknown until refreshed,
+    // and the visas that rely on it are judged at a change deadline unless a
+    // refresh lands first (`docs/VS_CONTROL_JOURNAL.md`, "A start trusts no
+    // in-memory freshness").
+    auth_sweep::start_change_deadlines(&asm).await;
 
     // zl-zipline#285: hydration is done. Perform the initial
     // self-authorization, with a time limit, and only then start listening
@@ -1097,8 +1082,7 @@ async fn synchronize_state(
 /// Tear down what a node culled by [ActorMgr::refresh_state] leaves behind,
 /// once the `Assembly` exists (zipline#145). `refresh_state` deleted nothing
 /// (PR #46 review), so this owns the whole removal, adapters first:
-/// - the adapters' actor records, trusted-service revisions and pool
-///   addresses (`ConnectionControl::remove_departed_adapters`); that helper
+/// - the adapters' actor records and pool addresses (`ConnectionControl::remove_departed_adapters`); that helper
 ///   itself spares the VS's own adapter (zipline#167): the VS is running
 ///   right now, and its record is re-created only at startup or when its
 ///   adapter re-docks;

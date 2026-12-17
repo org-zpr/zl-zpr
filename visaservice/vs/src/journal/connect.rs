@@ -366,6 +366,10 @@ fn apply(
             asm.counters.incr(CounterType::HostnameClaimRejected);
         }
         actor_writes.apply(actors);
+        // What the adapter holds from its trusted services is what the
+        // connect's approval fetched (`crate::freshness`). A node's connect
+        // writes no actor: it keeps what its join fetched.
+        asm.freshness.restamp(addr, &request.approved.fetched);
     }
     if actor.is_node() {
         let snapshot = asm.policy_mgr.get_current_snapshot();
@@ -418,6 +422,7 @@ mod tests {
         let approved = Approved {
             actor,
             addr_source: "static",
+            fetched: Default::default(),
         };
         (
             asm,

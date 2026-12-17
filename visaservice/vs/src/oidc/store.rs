@@ -7,19 +7,16 @@
 //! token's claims with [`OidcTrustedService::map_claims`] and put them on the
 //! actor as authenticated claims; the actor write is the only place they live,
 //! so a credential's claims reach an actor only through a committed
-//! authentication. The store keeps the provider configuration, its signing
-//! keys and a revision, and no session state: all OIDC session state (the
-//! claims, the session anchors a renewal is bound to) lives on the actor, and
-//! each commit of it writes beside it a claims stamp holding the revision the
-//! token was validated under. A flush (or a rebuilt store, or a restart)
-//! moves the revision; every reader then rejects a copy whose stamp is
-//! behind: the attribute refresh strips every claim this service vouched for,
-//! and a renewal is refused.
+//! authentication. The store keeps the provider configuration and its signing
+//! keys, and no session state: all OIDC session state (the claims, the
+//! session anchors a renewal is bound to) lives on the actor. A flush (or a
+//! rebuilt store, or a restart) makes every actor's claims from it unknown
+//! ([crate::freshness]): the visa path treats them as expired, and a renewal
+//! is refused.
 
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use libeval::attribute::{Attribute, AttributeSource};
@@ -27,7 +24,7 @@ use zpr::policy_types::{OidcConfig, TrustedService};
 
 use crate::error::ServiceError;
 use crate::trusted_services::{
-    AttrHint, AttributeLookup, AttributeMapper, TrustedServiceInterface, next_revision,
+    AttrHint, AttributeLookup, AttributeMapper, TrustedServiceInterface,
 };
 
 use super::jwks::KeySource;
@@ -38,7 +35,7 @@ use super::validate::{IdpParams, ValidatedToken};
 const SUB_CLAIM: &str = "sub";
 
 /// An `api = "oidc"` trusted service: the pinned provider configuration, its
-/// signing keys and claim mapping, and its revision. Its attributes arrive
+/// signing keys and claim mapping. Its attributes arrive
 /// with a credential, so it has no [`AttributeLookup`] (see the module
 /// documentation).
 pub struct OidcTrustedService {
@@ -53,11 +50,6 @@ pub struct OidcTrustedService {
     keys: Arc<KeySource>,
     /// How long mapped attributes live, from the policy record.
     expiration_seconds: u32,
-    /// Snapshot revision, from the process-wide trusted-service counter, which
-    /// an actor's claims stamp is compared with
-    /// ([crate::trusted_services::claims_stamp_key]). Moves only on a flush; a
-    /// rebuilt store starts with a fresh one.
-    revision: AtomicU64,
 }
 
 impl OidcTrustedService {
@@ -79,7 +71,6 @@ impl OidcTrustedService {
             },
             keys,
             expiration_seconds: record.expiration_seconds,
-            revision: AtomicU64::new(next_revision()),
         })
     }
 
@@ -211,18 +202,11 @@ impl OidcTrustedService {
 
 #[async_trait]
 impl TrustedServiceInterface for OidcTrustedService {
-    /// Move the revision: every actor's claims stamp from this service is then
-    /// behind, so the attribute refresh strips every claim this service
-    /// vouched for, and no session can renew (a renewal requires the stamp to
-    /// equal the current revision); the endpoint authenticates again. The OIDC
-    /// analogue of a data reload.
+    /// Nothing to drop: the store caches no claims. The flush's operation
+    /// makes every actor's claims from it unknown (`journal::notice`), so no
+    /// session can renew and the endpoint authenticates again.
     async fn flush(&self) -> Result<(), ServiceError> {
-        self.revision.store(next_revision(), Ordering::SeqCst);
         Ok(())
-    }
-
-    fn current_revision(&self) -> u64 {
-        self.revision.load(Ordering::SeqCst)
     }
 
     fn get_source_id(&self) -> &str {
@@ -373,27 +357,11 @@ mod tests {
         );
     }
 
-    /// The store cannot be queried, and mapping a token changes nothing in
-    /// it: the revision moves only on a flush.
+    /// The store cannot be queried.
     #[tokio::test]
-    async fn test_store_has_no_lookup_and_moves_revision_only_on_flush() {
+    async fn test_store_has_no_lookup() {
         let store = make_store(MAPPINGS).await;
         assert!(store.lookup().is_none());
-        let before = store.current_revision();
-        store
-            .map_claims(
-                &make_token("s-123", Some("jane@example.com")),
-                SystemTime::now() + Duration::from_secs(300),
-            )
-            .unwrap();
-        assert_eq!(
-            store.current_revision(),
-            before,
-            "mapping is side-effect free"
-        );
-
-        store.flush().await.unwrap();
-        assert!(store.current_revision() > before);
     }
 
     /// T3 (zipline#42): `session_ceiling` is `auth_time + max_auth_age_seconds

@@ -649,8 +649,9 @@ fn apply(
     }
     if !request.reconnect {
         for removed in &plan.removed {
-            // A later actor at a recycled address must not inherit these.
-            asm.ts_mgr.forget_actor_revisions(removed);
+            // A later actor at a recycled address must not inherit its
+            // freshness.
+            asm.freshness.forget(removed);
             if let Err(e) = asm.net_mgr.release_assigned(*removed) {
                 warn!(target: JOURNAL, "failed to release ZPR address {removed}: {e}");
             }
@@ -664,6 +665,10 @@ fn apply(
         asm.node_topologies.forget(&addr);
         asm.auth_requests.forget(&addr);
     }
+    // What the node holds from its trusted services is what the join's
+    // approval fetched (`crate::freshness`), after the removed actors'
+    // freshness went.
+    asm.freshness.restamp(addr, &request.approved.fetched);
     if plan.docks_vs
         && asm
             .actor_mgr
@@ -730,6 +735,7 @@ pub(crate) mod tests {
         let approved = Approved {
             actor,
             addr_source: "static",
+            fetched: Default::default(),
         };
         Join::new(approved, requested, false, reconnect, None)
     }

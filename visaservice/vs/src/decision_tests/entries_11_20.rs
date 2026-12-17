@@ -12,7 +12,6 @@ use serde_json::json;
 use super::two_nodes;
 use crate::config;
 use crate::db::FaultMode;
-use libeval::attribute::key;
 
 use crate::test_harness::{
     Harness, Net, NodeConn, NodeMsg, Reply, eventually, eventually_within, local, oidc_claims,
@@ -420,11 +419,13 @@ async fn e18_a_renewal_needs_a_newer_token() {
     .await;
 }
 
-/// Entry 18: a flush of the OIDC provider invalidates every session's claims: the
-/// actor's are stripped, with the visa granted on them, and the user logs in
-/// again.
+/// Entry 18: a flush of the OIDC provider invalidates every session's claims.
+/// They are never stripped: the provider cannot be asked again, so they stay
+/// on the actor, unknown. At the change deadline the visa granted on them is
+/// revoked (unknown means no), and the user logs in again, which replaces
+/// them.
 #[tokio::test]
-async fn e18_a_provider_flush_strips_the_claims() {
+async fn e18_a_provider_flush_leaves_the_claims_unknown() {
     local(async {
         let net = login_net();
         let h = Harness::start(&net).await;
@@ -440,19 +441,17 @@ async fn e18_a_provider_flush_strips_the_claims() {
             .await;
         assert!(status.is_success(), "{status}");
         srv.vss.wait_revoked(id).await;
-        eventually("the claims stripped", || async {
-            // Today a visa request refreshes the requester; the rewrite's
-            // housekeeper does it on its own.
-            zode.visa_request(srv.addr, 80).await;
-            h.attr(zode.addr, "user.sub").await.is_empty().then_some(())
-        })
-        .await;
+        assert_eq!(
+            h.attr(zode.addr, "user.sub").await,
+            ["alice"],
+            "the claims are kept, unknown"
+        );
 
-        assert!(h.attr(zode.addr, key::USER_AUTHORITY).await.is_empty());
         zode.login(net.n("zode"), oidc_claims("alice"))
             .await
             .expect("logs in again");
         assert_eq!(h.attr(zode.addr, "user.sub").await, ["alice"]);
+        web_visa(zode, srv).await;
     })
     .await;
 }

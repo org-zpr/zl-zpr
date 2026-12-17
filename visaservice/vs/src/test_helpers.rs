@@ -412,6 +412,17 @@ pub fn make_trusted_services_policy_allowing(
     services: &[(&str, u16)],
     client_cond: Option<(&str, &str)>,
 ) -> Vec<u8> {
+    make_trusted_services_policy_joining(specs, services, client_cond, None)
+}
+
+/// As [make_trusted_services_policy_allowing], with the node join policy
+/// admitting only a node whose `(key, value)` is `node_cond`, if given.
+pub fn make_trusted_services_policy_joining(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    node_cond: Option<(&str, &str)>,
+) -> Vec<u8> {
     let trusted = specs.iter().map(|spec| Service {
         id: spec.id.to_string(),
         endpoints: Vec::new(),
@@ -435,7 +446,15 @@ pub fn make_trusted_services_policy_allowing(
     // A node join policy too, once flows are allowed: the flows run between
     // adapters docked at nodes, which an install of this policy must keep.
     let node_jp = (!services.is_empty()).then(|| JoinPolicy {
-        conditions: Vec::new(),
+        conditions: node_cond
+            .map(|(key, value)| {
+                zpr::policy_types::Attribute::tuple(key)
+                    .value(value)
+                    .build()
+                    .unwrap()
+            })
+            .into_iter()
+            .collect(),
         flags: PFlags::node(false),
         provides: None,
     });
@@ -1115,19 +1134,18 @@ pub async fn try_create_visa_on_route(
     Ok(vwmd.visa.issuer_id)
 }
 
-// ---- attribute-change sweep ----
+// ---- trusted services whose data a test changes ----
 
 pub const TS_SOURCE: &str = "hr";
 pub const TS_KEY: &str = "user.dept";
 
-/// A trusted service whose vended attributes, revision, and failure mode are all
+/// A trusted service whose vended attributes and failure mode are both
 /// settable, so a test can simulate "the external data changed" and "the service is
 /// down".
 pub struct MutableTrustedService {
     /// (key, value) pairs to vend; empty means the actor has no attributes here.
     pub attrs: std::sync::Mutex<Vec<(String, String)>>,
     pub fail: std::sync::atomic::AtomicBool,
-    pub revision: std::sync::atomic::AtomicU64,
     /// How many lookups were asked of it, failed ones included.
     pub lookups: std::sync::atomic::AtomicUsize,
 }
@@ -1161,13 +1179,7 @@ impl crate::trusted_services::AttributeLookup for MutableTrustedService {
 #[async_trait::async_trait]
 impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService {
     async fn flush(&self) -> Result<(), ServiceError> {
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
-    }
-
-    fn current_revision(&self) -> u64 {
-        self.revision.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn get_source_id(&self) -> &str {
@@ -1179,8 +1191,9 @@ impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService 
     }
 }
 
-/// Register one [MutableTrustedService] vending `attrs` on the assembly, and return
-/// it so the test can change its data or knock it over.
+/// Register one [MutableTrustedService] vending `attrs` on the assembly, as the
+/// current policy's only published store and beside the snapshot's trusted
+/// services, and return it so the test can change its data or knock it over.
 pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTrustedService> {
     let svc = Arc::new(MutableTrustedService {
         attrs: std::sync::Mutex::new(
@@ -1190,10 +1203,10 @@ pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTr
                 .collect(),
         ),
         fail: std::sync::atomic::AtomicBool::new(false),
-        revision: std::sync::atomic::AtomicU64::new(1),
         lookups: std::sync::atomic::AtomicUsize::new(0),
     });
     asm.ts_mgr.update_services(vec![svc.clone()]);
+    asm.policy_mgr.add_trusted_service_for_tests(svc.clone());
     svc
 }
 
@@ -1279,4 +1292,92 @@ pub fn stamp_test_session(actor: &mut Actor) {
     actor
         .add_attribute(Attribute::builder(key::SESSION).value(session.to_string()))
         .expect("session attribute is unvalidated and cannot fail");
+}
+
+/// The visa service's production source: every `.rs` file under `src/`,
+/// relative to it, with what only tests compile left out -- the modules
+/// `main.rs` declares under `#[cfg(test)]`, and every item or statement
+/// marked `#[cfg(test)]`. For the tests that check by reading the code who
+/// writes a piece of state.
+pub fn production_sources() -> Vec<(String, String)> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let main = std::fs::read_to_string(src.join("main.rs")).unwrap();
+    let lines: Vec<&str> = main.lines().collect();
+    let test_only: Vec<String> = lines
+        .windows(2)
+        .filter(|pair| pair[0].trim() == "#[cfg(test)]")
+        .filter_map(|pair| pair[1].trim().strip_prefix("mod "))
+        .filter_map(|rest| rest.strip_suffix(';'))
+        .map(str::to_string)
+        .collect();
+    let mut files = Vec::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let module = rel
+                .trim_end_matches(".rs")
+                .split('/')
+                .next()
+                .unwrap()
+                .to_string();
+            if test_only.contains(&module) {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else if rel.ends_with(".rs") {
+                let code = std::fs::read_to_string(&path).unwrap();
+                files.push((rel, without_test_code(&code)));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// `code` without the items and statements marked `#[cfg(test)]`: from the
+/// attribute to the end of the braced block it opens, or to the `;` or `,`
+/// that ends it first.
+fn without_test_code(code: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("#[cfg(test)]") {
+        kept.push_str(&rest[..at]);
+        let item = &rest[at + "#[cfg(test)]".len()..];
+        let mut depth = 0usize;
+        let mut end = item.len();
+        for (i, c) in item.char_indices() {
+            match c {
+                '{' => depth += 1,
+                // A closing brace before any opening one closes the
+                // enclosing item, and stays.
+                '}' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                // A field, an argument or an arm ends at a comma.
+                ';' | ',' if depth == 0 => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &item[end..];
+    }
+    kept.push_str(rest);
+    kept
 }

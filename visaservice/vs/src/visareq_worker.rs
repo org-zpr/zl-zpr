@@ -34,10 +34,9 @@ use libeval::route::Route;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 use zpr::vsapi_types::{DenyCode, PacketDesc, Visa};
 
-use crate::actor_attributes::{DuringRenewal, refresh_and_persist_actor};
 use crate::assembly::Assembly;
 use crate::counters::CounterType;
 use crate::deny_log::deny_code_name;
@@ -216,6 +215,22 @@ async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
     job.complete(vrr);
 }
 
+/// `actor` as a visa request judges it ([crate::freshness::Freshness::judged]):
+/// what it holds from a trusted service the current policy declares that is
+/// not fresh is marked expired. The refresher is nudged for it if a refresh
+/// is due ([crate::attr_refresh::due_sources]). Reads memory only and never
+/// waits: the visa path does not refresh.
+fn judged_for_visa(asm: &Assembly, actor: &Actor) -> Actor {
+    if let Some(addr) = actor.get_zpr_addr()
+        && !crate::attr_refresh::due_sources(asm, actor, std::time::SystemTime::now()).is_empty()
+    {
+        asm.refresher.nudge(*addr);
+    }
+    asm.freshness.judged(actor, |source| {
+        asm.ts_mgr.source_is_queryable(source).is_some()
+    })
+}
+
 /// Run visa request.
 async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaRequestResult {
     // The in-progress mark, read before anything the decision rests on (actors,
@@ -225,7 +240,7 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
     let commit_generation = reading.start();
     let (source_actor, dest_actor) = get_actors(&asm, job).await?;
 
-    let (mut source_actor, mut dest_actor) =
+    let (source_actor, dest_actor) =
         match resolve_actors_or_deny(&asm, job, source_actor, dest_actor).await {
             Ok(actors) => actors,
             Err(decision) => return Ok(decision),
@@ -286,21 +301,16 @@ async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaR
         return Ok(VisaDecision::Deny(DenyCode::NoMatch));
     }
 
-    // If necessary, refresh any expired or about-to-expire attributes
-    if let Err(e) = refresh_and_persist_actor(&asm, &mut source_actor, DuringRenewal::GiveWay).await
-    {
-        error!(target: VREQ, "failed to update source actor after refreshing attributes: {}", e);
-        return Ok(VisaDecision::Deny(DenyCode::NoReason));
-    }
-    if let Err(e) = refresh_and_persist_actor(&asm, &mut dest_actor, DuringRenewal::GiveWay).await {
-        error!(target: VREQ, "failed to update dest actor after refreshing attributes: {}", e);
-        return Ok(VisaDecision::Deny(DenyCode::NoReason));
-    }
+    // Decide on what is held: the actors with what they hold from a trusted
+    // service that is not fresh marked expired (unknown, never absent), and
+    // the refresher nudged for any actor with attributes unknown or due.
+    let source_actor = judged_for_visa(&asm, &source_actor);
+    let dest_actor = judged_for_visa(&asm, &dest_actor);
 
-    // Test seam (zipline#183 review): the two refresh awaits above are suspension
-    // points where docking state can move. A gated test parks the request here and
+    // Test seam (zipline#183 review): docking state can move between the early
+    // binding check and the evaluation. A gated test parks the request here and
     // mutates the connection table, standing in for a disconnect/reconnect that
-    // lands mid-await -- deterministic, no timing games. Compiled out of release.
+    // lands meanwhile -- deterministic, no timing games. Compiled out of release.
     #[cfg(test)]
     race_gate::pause_if_gated(&job.requesting_node, race_gate::Point::AfterRefresh).await;
 
@@ -1974,17 +1984,17 @@ mod tests {
     }
 
     // zl-zipline#275 end to end: the client's com-policy condition attribute comes
-    // from a trusted service and has 20 s left, under MIN_VISA_LIFETIME (30 s). The
-    // request path must refresh it ahead of expiry, so the flow is allowed with a visa
-    // that outlives MIN_VISA_LIFETIME, instead of being denied because the stale copy
-    // would cap the visa at 20 s.
+    // from a trusted service and has 20 s left, under MIN_VISA_LIFETIME (30 s). It is
+    // due for a refresh ahead of expiry, so the actor is refreshed (here as the
+    // refresher would, after the request nudged it) and the next request is allowed
+    // with a visa that outlives MIN_VISA_LIFETIME, instead of being capped at 20 s by
+    // the stale copy.
     #[tokio::test]
-    async fn visa_request_refreshes_a_condition_attribute_about_to_expire() {
+    async fn visa_request_after_a_refresh_ahead_of_expiry_outlives_the_minimum() {
         use crate::test_helpers::{
             TS_KEY, TS_SOURCE, make_trusted_services_policy_allowing, register_ts,
             seed_source_attr_expiring, ts_source_spec,
         };
-        use crate::trusted_services::TrustedServiceInterface;
         const CLIENT_A: &str = "fd5a:5052:4000::a";
 
         let asm = build_binding_test_asm().await;
@@ -1996,7 +2006,11 @@ mod tests {
             ))
             .await
             .unwrap();
-        let ts = register_ts(&asm, &[(TS_KEY, "engineering")]);
+        register_ts(&asm, &[(TS_KEY, "engineering")]);
+        // The client holds a fetch, so only the TTL can make the source due
+        // for a refresh: what it holds now has 20 s left.
+        let client: IpAddr = CLIENT_A.parse().unwrap();
+        assert!(crate::attr_refresh::refresh_one(&asm, client, TS_SOURCE).await);
         seed_source_attr_expiring(
             &asm,
             CLIENT_A,
@@ -2005,13 +2019,17 @@ mod tests {
             SystemTime::now() + Duration::from_secs(20),
         )
         .await;
-        // Both actors are current with the service's revision, so only the TTL can make
-        // the source due for a refresh. (A refresh of provider B would restamp its
-        // fixture-set zpr.services under a policy with no join policy granting it.)
-        for addr in [CLIENT_A, "fd5a:5052:4000::b"] {
-            asm.ts_mgr
-                .record_revision(&addr.parse().unwrap(), TS_SOURCE, ts.current_revision());
-        }
+        let stored = asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&client)
+            .unwrap();
+        assert_eq!(
+            crate::attr_refresh::due_sources(&asm, &stored, SystemTime::now()),
+            vec![TS_SOURCE.to_string()],
+            "the attribute is due ahead of its expiry"
+        );
+        assert!(crate::attr_refresh::refresh_one(&asm, client, TS_SOURCE).await);
 
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
         let (job, _rx) = VisaRequestJob::new(requesting_node, binding_allowed_pkt());

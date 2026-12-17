@@ -254,6 +254,12 @@ pub const DEFAULT_REAUTH_DEADLINE_SECS: u64 = 300;
 /// window an operator means.
 pub const MAX_REAUTH_DEADLINE_SECS: u64 = 100 * 365 * 24 * 3600;
 
+/// Default for the `refresh_cap` setting: how many attribute refreshes the
+/// housekeeper keeps in flight to one trusted service at once. At 20 ms a
+/// lookup that is about 400 a second, which keeps 10,000 actors with 60-second
+/// attribute lifetimes fresh.
+pub const DEFAULT_REFRESH_CAP: usize = 8;
+
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct VSConfig {
@@ -319,6 +325,11 @@ pub struct CoreSection {
     /// (zipline#123). Default [DEFAULT_REAUTH_DEADLINE_SECS], at most
     /// [MAX_REAUTH_DEADLINE_SECS].
     pub reauth_deadline: Option<u64>,
+
+    /// How many attribute refreshes the housekeeper keeps in flight to one
+    /// trusted service at once (`docs/VS_CONTROL_JOURNAL.md`, "Attribute
+    /// refresh"). Default [DEFAULT_REFRESH_CAP]; 0 is refused.
+    pub refresh_cap: Option<usize>,
 }
 
 impl Default for VSConfig {
@@ -343,11 +354,17 @@ impl Default for CoreSection {
             ts_secrets_dir: Some(PathBuf::from(".")),
             oidc_refresh_seconds: None,
             reauth_deadline: Some(DEFAULT_REAUTH_DEADLINE_SECS),
+            refresh_cap: Some(DEFAULT_REFRESH_CAP),
         }
     }
 }
 
 impl VSConfig {
+    /// The refresh cap per trusted service ([CoreSection::refresh_cap]).
+    pub fn refresh_cap(&self) -> usize {
+        self.core.refresh_cap.unwrap_or(DEFAULT_REFRESH_CAP).max(1)
+    }
+
     /// Load configuration from a file. Relative paths in the file resolve
     /// relative to the directory containing the file, not the CWD.
     pub fn from_file(path: &std::path::Path) -> Result<Self, ServiceError> {
@@ -363,8 +380,12 @@ impl VSConfig {
     }
 
     /// Refuse a setting outside the range the service can use: a
-    /// `reauth_deadline` beyond [MAX_REAUTH_DEADLINE_SECS].
+    /// `reauth_deadline` beyond [MAX_REAUTH_DEADLINE_SECS], or a
+    /// `refresh_cap` of 0, which would never refresh an attribute.
     fn check_ranges(&self) -> Result<(), ServiceError> {
+        if self.core.refresh_cap == Some(0) {
+            return Err(ServiceError::Param("refresh_cap must be at least 1".into()));
+        }
         match self.core.reauth_deadline {
             Some(secs) if secs > MAX_REAUTH_DEADLINE_SECS => Err(ServiceError::Param(format!(
                 "reauth_deadline {secs} is longer than the longest allowed, {MAX_REAUTH_DEADLINE_SECS} seconds"
@@ -533,6 +554,20 @@ mod test {
             "[core]\nreauth_deadline = {MAX_REAUTH_DEADLINE_SECS}\n"
         ));
         assert_eq!(cfg.core.reauth_deadline, Some(MAX_REAUTH_DEADLINE_SECS));
+    }
+
+    /// The refresh cap per trusted service defaults to 8, is read from the
+    /// config, and 0 is refused at load.
+    #[test]
+    fn test_the_refresh_cap_is_configured_and_never_zero() {
+        assert_eq!(VSConfig::default().refresh_cap(), DEFAULT_REFRESH_CAP);
+        assert_eq!(DEFAULT_REFRESH_CAP, 8);
+        let (cfg, _dir) = load_from_temp_dir("[core]\nrefresh_cap = 3\n");
+        assert_eq!(cfg.refresh_cap(), 3);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("vs.toml");
+        std::fs::write(&cfg_path, "[core]\nrefresh_cap = 0\n").unwrap();
+        assert!(VSConfig::from_file(&cfg_path).is_err());
     }
 
     // Relative path fields in the config file must resolve relative to the

@@ -252,9 +252,10 @@ impl ActorMgr {
         Ok(())
     }
 
-    // TODO: This probably updates too much ... all we really need is to update the attributes.
-    // Only called from refresh_and_persist_actor, after an attribute refresh: from the
-    // visa request path and from the attribute reconcile sweep in event_mgr.
+    /// Write `actor` over the record at its address, outside the journal.
+    /// Test-only: sets an actor up for a test; an operation writes actors
+    /// through the held writes ([crate::db::HeldActorWrites]).
+    #[cfg(test)]
     pub async fn update_actor(
         &self,
         actor: &Actor,

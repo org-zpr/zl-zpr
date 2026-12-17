@@ -40,7 +40,7 @@ use crate::admin_apikeys::Permission;
 use crate::apikey::ApiKey;
 use crate::assembly::Assembly;
 use crate::counters::CounterType;
-use crate::db::{Obligation, Role};
+use crate::db::Role;
 use crate::error::ServiceError;
 use crate::journal::{OpId, Outcome, Reply, Requester};
 use crate::listeners::{
@@ -1175,15 +1175,16 @@ async fn get_host(
     }))
 }
 
-/// DELETE /admin/services/{id}/cache — reload a trusted service's attribute data and
-/// reconcile against it: the actors behind live visas are refreshed and their visas
-/// re-checked, so no visa keeps relying on the old data.
+/// DELETE /admin/services/{id}/cache — reload a trusted service's attribute data
+/// and invalidate what every actor holds from it ([crate::journal::notice::flush]):
+/// the refreshes that follow revoke the visas the new data no longer allows, and
+/// those that have not landed by the change deadline revoke what relied on it.
 ///
-/// The reload is synchronous (its failure is reported to the caller); the reconciliation
-/// runs on the event worker, so success returns `202 Accepted` and the outcome shows up
-/// in the log rather than the response.
+/// `202 Accepted` once the invalidation is applied; `404` for a service the policy
+/// does not declare; `409` if policy installs kept replacing the store meanwhile.
 async fn flush_service_cache(
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
     State(state): State<SharedState>,
     EPath(svc_id): EPath<String>,
 ) -> StatusCode {
@@ -1194,23 +1195,25 @@ async fn flush_service_cache(
 
     // Clone the Arc and drop the read guard before awaiting the flush.
     let asm = state.read().await.asm.clone();
-    if !asm.ts_mgr.has_source(&svc_id) {
-        return StatusCode::NOT_FOUND;
-    }
+    let flushed = crate::journal::notice::flush(&asm, &svc_id, Requester::Admin(owner.0)).await;
+    change_status(&svc_id, flushed)
+}
 
-    // The reloaded data can make live visas unacceptable; a failed record of
-    // the revocation obligation fails the request: nothing would re-check the
-    // visas.
-    let flushed =
-        crate::actor_attributes::flush_and_revalidate(&asm, asm.ts_mgr.flush_one(&svc_id)).await;
-    match flushed {
-        Ok(()) => {
-            info!(target: ADMIN, "flushed trusted service {}, revalidation queued", svc_id);
-            StatusCode::ACCEPTED
+/// The status of a change notice or flush of the trusted service `svc_id`
+/// that ended as `result`.
+fn change_status(svc_id: &str, result: Result<Outcome, ServiceError>) -> StatusCode {
+    match result {
+        Ok(Outcome::Applied) => StatusCode::ACCEPTED,
+        Ok(Outcome::Superseded(reason)) if reason == crate::journal::notice::NOT_DECLARED => {
+            StatusCode::NOT_FOUND
+        }
+        Ok(outcome) => {
+            warn!(target: ADMIN, "change of trusted service {svc_id} not applied: {outcome:?}");
+            StatusCode::CONFLICT
         }
         Err(ServiceError::TrustedServiceNotFound(_)) => StatusCode::NOT_FOUND,
         Err(e) => {
-            error!(target: ADMIN, "error flushing trusted service {}: {}", svc_id, e);
+            error!(target: ADMIN, "error changing trusted service {}: {}", svc_id, e);
             StatusCode::INTERNAL_SERVER_ERROR
         }
     }
@@ -1250,15 +1253,17 @@ where
 /// changed (zipline#79, spec ATTRIBUTE_SERVICE.md contract 4).
 ///
 /// Body `{}`: everything changed — same effect as `DELETE .../cache`
-/// ([flush_service_cache]): reload the service and queue the reconcile.
+/// ([flush_service_cache]).
 ///
 /// Body `{"identities": [{"<zpr key>": "<value>"}, ...]}`: only the actors
-/// carrying a listed identity pair changed — forget those actors' recorded
-/// revision for this source ([crate::trusted_services::TrustedServicesMgr::forget_source_revision])
-/// and queue the reconcile; the service's own snapshot is NOT flushed (an
-/// attribute service pushing a notification vends current data already). A
-/// service that cannot be queried (OIDC) refuses this form with 400: it can
-/// only be flushed as a whole (zl-zipline#322).
+/// carrying a listed identity pair changed — what they hold from this source
+/// is invalidated, with a change deadline ([crate::journal::notice]); the
+/// service's own snapshot is NOT flushed (an attribute service pushing a
+/// notification vends current data already). A service that cannot be
+/// queried (OIDC) refuses this form with 400: it can only be flushed as a
+/// whole (zl-zipline#322). Each notice is an operation of its own identity:
+/// a flush's reload is not part of its operation (see
+/// [crate::journal::notice::flush]).
 ///
 /// Auth: `can_notify()` (notify and readwrite). A notify key is bound to one
 /// service id; a mismatch is 403 checked BEFORE the 404 existence check, so a
@@ -1266,6 +1271,7 @@ where
 async fn service_changed(
     Extension(perm): Extension<Permission>,
     Extension(binding): Extension<ApiKeyServiceBinding>,
+    Extension(owner): Extension<ApiKeyOwner>,
     State(state): State<SharedState>,
     EPath(svc_id): EPath<String>,
     body: axum::body::Bytes,
@@ -1307,25 +1313,15 @@ async fn service_changed(
         }
     };
 
-    // Clone the Arcs and drop the read guard before awaiting.
-    let (ts_mgr, event_mgr, actor_mgr, revocations) = {
-        let rstate = state.read().await;
-        (
-            rstate.asm.ts_mgr.clone(),
-            rstate.asm.event_mgr.clone(),
-            rstate.asm.actor_mgr.clone(),
-            rstate.asm.revocations.clone(),
-        )
-    };
+    // Clone the Arc and drop the read guard before awaiting.
+    let asm = state.read().await.asm.clone();
+    let by = Requester::Admin(owner.0);
 
-    // One read of the configured services answers both whether the source
-    // exists and whether it can be queried, so a concurrent policy install
-    // cannot fall between the two. A source whose attributes arrive with a
-    // credential (OIDC) keeps nothing per identity: an actor's claims from it
-    // carry the revision they were validated under, so it can be invalidated
-    // only as a whole (a flush moves its revision for every actor at once). A
-    // targeted notification is refused and changes nothing (zl-zipline#322).
-    let Some(queryable) = ts_mgr.source_is_queryable(&svc_id) else {
+    // A source whose attributes arrive with a credential (OIDC) keeps nothing
+    // per identity: its claims can be invalidated only as a whole, and only a
+    // renewal replaces them. A targeted notification is refused and changes
+    // nothing (zl-zipline#322).
+    let Some(queryable) = asm.ts_mgr.source_is_queryable(&svc_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if identities.is_some() && !queryable {
@@ -1337,80 +1333,21 @@ async fn service_changed(
             .into_response();
     }
 
-    // The changed data can make live visas unacceptable: record the obligation
-    // durably before marking anything stale, and hold its guard until the marks are
-    // done (zl-zipline#289). A failed record fails the request.
-    let obligation = match revocations.begin(Obligation::attributes(Vec::new())).await {
-        Ok(guard) => guard,
-        Err(e) => {
-            error!(target: ADMIN, "could not record the revocation obligation for the change to {}: {}", svc_id, e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let result = match identities {
+        // "Everything changed": same effect as DELETE .../cache.
+        None => crate::journal::notice::flush(&asm, &svc_id, by).await,
+        // Targeted: the service vends current data already, so nothing is
+        // reloaded; the actors carrying a listed pair are invalidated.
+        Some(identities) => {
+            let request = crate::journal::ServiceChanged {
+                source: svc_id.clone(),
+                identities: Some(identities),
+                flushed: None,
+            };
+            crate::journal::service_changed(&asm, OpId::mint(), request, by).await
         }
     };
-
-    match identities {
-        // "Everything changed": same effect as DELETE .../cache.
-        None => match ts_mgr.flush_one(&svc_id).await {
-            Ok(()) => {
-                info!(target: ADMIN, "trusted service {} reported change, flushed, queueing revalidation", svc_id);
-            }
-            Err(ServiceError::TrustedServiceNotFound(_)) => {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            Err(e) => {
-                error!(target: ADMIN, "error flushing trusted service {}: {}", svc_id, e);
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
-        // Targeted: forget the revision for each connected actor carrying a
-        // listed pair, so the reconcile re-queries exactly those actors.
-        Some(identities) => {
-            let actors = match actor_mgr.list_actors(None).await {
-                Ok(actors) => actors,
-                Err(e) => {
-                    error!(target: ADMIN, "error listing actors for change notification: {}", e);
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-            let mut forgotten = 0usize;
-            for (zpr_addr, _cn) in actors {
-                let actor = match actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
-                    Ok(Some(actor)) => actor,
-                    // Departed mid-listing, or a load error: skip — a missed
-                    // actor stays lazily protected by the TTL refresh.
-                    Ok(None) => continue,
-                    Err(e) => {
-                        warn!(target: ADMIN, "error loading actor {} for change notification: {}", zpr_addr, e);
-                        continue;
-                    }
-                };
-                // The actor "carries" a listed pair when its stored attributes
-                // contain that exact key=value.
-                let carries = actor.attrs_iter().any(|attr| {
-                    identities.iter().any(|pairs| {
-                        pairs
-                            .get(attr.get_key())
-                            .is_some_and(|v| attr.get_value().iter().any(|av| av == v))
-                    })
-                });
-                if carries {
-                    ts_mgr.forget_source_revision(&zpr_addr, &svc_id);
-                    forgotten += 1;
-                }
-            }
-            info!(
-                target: ADMIN,
-                "trusted service {} reported change for {} identity pair(s); {} actor(s) marked stale, queueing revalidation",
-                svc_id,
-                identities.len(),
-                forgotten
-            );
-        }
-    }
-
-    drop(obligation);
-    event_mgr.kick_reconcile();
-    StatusCode::ACCEPTED.into_response()
+    change_status(&svc_id, result).into_response()
 }
 
 fn service_endpoints_to_string(endpoints: &[Scope]) -> String {
@@ -1831,7 +1768,7 @@ pub(crate) mod tests {
     use zpr::vsapi_types::{DenyCode, PacketDesc};
 
     use crate::admin_apikeys::{ApiKeyRecord, KeyStatus};
-    use crate::assembly::tests::{new_assembly_for_tests, new_assembly_with_event_rx};
+    use crate::assembly::tests::new_assembly_for_tests;
     use crate::test_helpers::{
         make_actor_with_services_defexp, make_adapter_actor_defexp, make_node_actor_defexp,
         make_oidc_only_adapter_defexp, make_peering, policy_with_peerings,
@@ -3561,11 +3498,6 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        // Holds no snapshot; its flush count doubles as the revision.
-        fn current_revision(&self) -> u64 {
-            self.flushes.load(std::sync::atomic::Ordering::SeqCst) as u64
-        }
-
         fn get_source_id(&self) -> &str {
             FLUSH_TS_ID
         }
@@ -3585,11 +3517,11 @@ pub(crate) mod tests {
         svc
     }
 
-    /// DELETE /admin/services/{id}/cache flushes the named trusted service.
+    /// DELETE /admin/services/{id}/cache flushes the named trusted service and
+    /// invalidates what every actor holds from it, on the journal.
     #[tokio::test]
     async fn test_flush_service_cache_ok() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3607,34 +3539,23 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // The revalidation of existing visas is queued for the event worker.
-        assert_obligation_recorded_and_kicked(&asm, &mut event_rx).await;
+        assert_source_invalidated(&asm);
     }
 
-    /// A trusted-service change recorded one attribute revocation obligation and
-    /// kicked the reconciler (zl-zipline#289).
-    async fn assert_obligation_recorded_and_kicked(
-        asm: &Arc<Assembly>,
-        event_rx: &mut tokio::sync::mpsc::Receiver<crate::event_mgr::VsEvent>,
-    ) {
-        let pending = asm.revocations.start_pass().await.unwrap();
+    /// A change to the whole of [FLUSH_TS_ID] was applied: what every actor
+    /// holds from it is invalidated at the operation's log position.
+    fn assert_source_invalidated(asm: &Assembly) {
         assert_eq!(
-            pending.len(),
-            1,
-            "one obligation must be pending: {:?}",
-            *pending
+            asm.freshness.source_invalidated_at(FLUSH_TS_ID),
+            asm.journal.position(),
+            "the source is invalidated at the change's position"
         );
-        match event_rx.try_recv() {
-            Ok(crate::event_mgr::VsEvent::Reconcile) => {}
-            other => panic!("expected a Reconcile kick, got {other:?}"),
-        }
     }
 
     /// DELETE /admin/services/{id}/cache for an unregistered service returns NOT_FOUND.
     #[tokio::test]
     async fn test_flush_service_cache_unknown_not_found() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3651,8 +3572,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        // Nothing was invalidated, so nothing needs revalidating.
-        assert!(event_rx.try_recv().is_err());
+        assert_eq!(asm.journal.position(), 0, "nothing was invalidated");
     }
 
     /// POST /admin/services/{id}/changed with the given key and body
@@ -3753,12 +3673,11 @@ pub(crate) mod tests {
     }
 
     /// `{}` means "everything changed": same effect as DELETE .../cache —
-    /// the service is flushed and the unscoped revalidation is queued
+    /// the service is flushed and what every actor holds from it invalidated
     /// (zipline#79).
     #[tokio::test]
-    async fn test_service_changed_empty_body_flushes_and_queues_event() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+    async fn test_service_changed_empty_body_flushes_and_invalidates() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3768,16 +3687,15 @@ pub(crate) mod tests {
 
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_obligation_recorded_and_kicked(&asm, &mut event_rx).await;
+        assert_source_invalidated(&asm);
     }
 
-    /// A targeted body forgets the listed actor's revision for this source
-    /// and leaves an unlisted actor's record intact (zipline#79); the
-    /// reconcile event is still queued.
+    /// A targeted body invalidates what the listed actor holds from this
+    /// source, with a change deadline, and leaves an unlisted actor fresh
+    /// (zipline#79).
     #[tokio::test]
-    async fn test_service_changed_targeted_forgets_listed_actor_only() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+    async fn test_service_changed_targeted_invalidates_listed_actor_only() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
 
@@ -3794,12 +3712,8 @@ pub(crate) mod tests {
             .unwrap();
         let alice_addr: IpAddr = "fd5a:5052::61".parse().unwrap();
         let bob_addr: IpAddr = "fd5a:5052::62".parse().unwrap();
-        let rev = {
-            use crate::trusted_services::TrustedServiceInterface;
-            svc.current_revision()
-        };
-        asm.ts_mgr.record_revision(&alice_addr, FLUSH_TS_ID, rev);
-        asm.ts_mgr.record_revision(&bob_addr, FLUSH_TS_ID, rev);
+        assert!(asm.freshness.accept(alice_addr, FLUSH_TS_ID, 0));
+        assert!(asm.freshness.accept(bob_addr, FLUSH_TS_ID, 0));
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);
@@ -3807,32 +3721,29 @@ pub(crate) mod tests {
         let status = post_service_changed(app, &api_key, FLUSH_TS_ID, body).await;
 
         assert_eq!(status, StatusCode::ACCEPTED);
-        // Alice's record for this source is gone (source now stale for her)...
-        assert_eq!(
-            asm.ts_mgr.stale_sources_for_actor(&alice_addr),
-            vec![(FLUSH_TS_ID.to_string(), rev)],
-            "listed actor's revision for this source must be forgotten"
-        );
-        // ...Bob's is intact.
         assert!(
-            asm.ts_mgr.stale_sources_for_actor(&bob_addr).is_empty(),
-            "unlisted actor's revision must be left alone"
+            !asm.freshness.is_fresh(&alice_addr, FLUSH_TS_ID),
+            "what the listed actor holds from the source is unknown"
         );
+        assert!(asm.freshness.deadline(&alice_addr, FLUSH_TS_ID).is_some());
+        assert!(
+            asm.freshness.is_fresh(&bob_addr, FLUSH_TS_ID),
+            "the unlisted actor stays fresh"
+        );
+        assert_eq!(asm.freshness.deadline(&bob_addr, FLUSH_TS_ID), None);
         // Targeted notification does NOT flush the whole service.
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_obligation_recorded_and_kicked(&asm, &mut event_rx).await;
+        assert_eq!(asm.freshness.source_invalidated_at(FLUSH_TS_ID), 0);
     }
 
     /// Behaviour 12: a targeted change notification for a trusted service
     /// whose attributes arrive with a credential (OIDC) is refused with 400:
     /// such a source can only be flushed as a whole. Nothing changes: no
-    /// revision moves, no actor is marked, no obligation or event is queued.
+    /// operation is queued, and nothing is invalidated.
     #[tokio::test]
     async fn test_service_changed_targeted_refused_for_credential_borne_source() {
-        use crate::trusted_services::TrustedServiceInterface;
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
-        let svc = crate::trusted_services::test_support::CredentialBorneService::new("google", 3);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let svc = crate::trusted_services::test_support::CredentialBorneService::new("google");
         asm.ts_mgr.update_services(vec![svc.clone()]);
         let api_key = setup_test_api_rw_key(&asm);
         let alice = make_node_actor_defexp("fd5a:5052::63", "alice", "[fd5a:5052::163]:1234");
@@ -3850,18 +3761,15 @@ pub(crate) mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(reply.contains("flushed as a whole"), "reply: {reply}");
-        assert_eq!(svc.current_revision(), 3, "nothing is flushed");
-        assert_eq!(asm.ts_mgr.invalidation_generation(&alice_addr, "google"), 0);
-        assert!(asm.revocations.start_pass().await.unwrap().is_empty());
-        assert!(event_rx.try_recv().is_err(), "no reconcile is queued");
+        assert_eq!(asm.journal.position(), 0, "no operation is queued");
+        assert_eq!(asm.freshness.deadline(&alice_addr, "google"), None);
     }
 
     /// Malformed bodies are 400 (zipline#79): non-JSON, an unknown field, and
     /// an empty identity object. Nothing is flushed and no event is queued.
     #[tokio::test]
     async fn test_service_changed_malformed_body_bad_request() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3883,7 +3791,7 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(event_rx.try_recv().is_err());
+        assert_eq!(asm.journal.position(), 0, "nothing was invalidated");
     }
 
     /// GET /admin/actors/{addr} returns the actor's descriptor, keyed on the
@@ -4249,8 +4157,7 @@ pub(crate) mod tests {
     /// A read-only key may not flush a trusted service.
     #[tokio::test]
     async fn test_flush_service_cache_read_key_forbidden() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_r_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -4268,7 +4175,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(event_rx.try_recv().is_err());
+        assert_eq!(asm.journal.position(), 0, "nothing was invalidated");
     }
 
     /// GET /admin/services returns the service list with a resolve-only key
@@ -5528,11 +5435,11 @@ mod e2e_actor_guard {
 
         let authenticated = asm
             .cc
-            .authenticate_adapter_or_node(asm.clone(), req, &node_addr)
+            .authenticate_and_fetch(asm.clone(), req, &node_addr)
             .await
             .expect("OIDC-only connect must authorize");
         assert!(
-            authenticated.get_attribute(key::CN).is_none(),
+            authenticated.0.get_attribute(key::CN).is_none(),
             "fixture must be CN-less; the defect class is a CN-less actor"
         );
         // Store it exactly the way vsapi_worker::authorize_connect does.

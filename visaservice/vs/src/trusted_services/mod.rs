@@ -1,8 +1,6 @@
 //! Trusted-service abstractions and implementations.
 
 use async_trait::async_trait;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use libeval::attribute::{Attribute, AttributeSource, key};
@@ -40,43 +38,10 @@ pub(crate) const MIN_ATTRIBUTE_TTL: Duration = Duration::from_secs(60);
 const _: () =
     assert!(crate::config::ATTRIBUTE_REFRESH_AHEAD.as_secs() < MIN_ATTRIBUTE_TTL.as_secs());
 
-/// A revision no snapshot will ever carry (the counter is seeded above it). Recording
-/// it for an actor keeps a source relevant-and-stale, forcing a retry on the next
-/// request.
-pub const REVISION_NEVER: u64 = 0;
-
-/// The range the revision counter is seeded from at startup: never
-/// [REVISION_NEVER], and far below `u64::MAX`, so the counter cannot wrap however
-/// long the process runs.
-const REVISION_SEED_RANGE: std::ops::Range<u64> = (1 << 32)..(1 << 62);
-
-/// Process-wide source of snapshot revisions, seeded randomly at startup
-/// ([REVISION_SEED_RANGE]) so that revisions are unique across restarts: the
-/// revision persisted in an actor's claims stamp ([claims_stamp_key]) before a
-/// restart never equals a revision handed out after it, and the claims are
-/// withdrawn at the actor's first refresh, as the in-memory revision records of the
-/// queryable sources (reset on restart) force a refresh from those.
-static REVISION_COUNTER: LazyLock<AtomicU64> =
-    LazyLock::new(|| AtomicU64::new(rand::random_range(REVISION_SEED_RANGE)));
-
-/// Hand out the next process-wide trusted-service snapshot revision.
-pub(crate) fn next_revision() -> u64 {
-    REVISION_COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
-/// The key of the claims stamp for the trusted service `source`: the internal
-/// attribute recording the revision of `source` under which the credential
-/// carrying the actor's claims from `source` was validated. It lives in the
-/// reserved `zpr.` namespace, which neither a trusted service's mappings nor
-/// policy can write.
-pub(crate) fn claims_stamp_key(source: &str) -> String {
-    format!("zpr.claims_revision.{source}")
-}
-
 /// The key of the session anchor holding the provider subject (`sub`) the
 /// login whose claims from the OIDC provider `source` the actor carries
 /// authenticated: a renewal must present the same. Written, sourced and
-/// expiring with the claims and the claims stamp ([claims_stamp_key]).
+/// expiring with the claims.
 pub(crate) fn session_sub_key(source: &str) -> String {
     format!("zpr.session_sub.{source}")
 }
@@ -84,7 +49,7 @@ pub(crate) fn session_sub_key(source: &str) -> String {
 /// The key of the session anchor holding the `auth_time` (UNIX seconds) of the
 /// login whose claims from the OIDC provider `source` the actor carries: fixed
 /// for the session, a renewal must present the same. Written, sourced and
-/// expiring with the claims and the claims stamp ([claims_stamp_key]).
+/// expiring with the claims.
 pub(crate) fn session_auth_time_key(source: &str) -> String {
     format!("zpr.session_auth_time.{source}")
 }
@@ -92,7 +57,7 @@ pub(crate) fn session_auth_time_key(source: &str) -> String {
 /// The key of the session anchor holding the `iat` (UNIX seconds) of the latest
 /// token from the OIDC provider `source` whose claims the actor carries: a
 /// renewal must present a strictly newer one. Written, sourced and expiring
-/// with the claims and the claims stamp ([claims_stamp_key]).
+/// with the claims.
 pub(crate) fn session_iat_key(source: &str) -> String {
     format!("zpr.session_iat.{source}")
 }
@@ -171,8 +136,8 @@ pub(crate) fn derive_user_authority(
 }
 
 /// The base contract of every trusted service: it stamps its source id on what it
-/// vouches for, carries a revision, and withdraws everything it vouched for when the
-/// revision moves.
+/// vouches for, and can drop its cached data. Whether what an actor holds from it
+/// is current is decided by log positions (`crate::freshness`).
 ///
 /// Whether the service can also be asked for an arbitrary actor's attributes is a
 /// separate capability, [AttributeLookup], offered through [Self::lookup].
@@ -180,9 +145,6 @@ pub(crate) fn derive_user_authority(
 pub trait TrustedServiceInterface: Send + Sync {
     /// Drop cached attribute data so the next lookup fetches fresh data.
     async fn flush(&self) -> Result<(), ServiceError>;
-
-    /// Return the revision of the data the service currently serves.
-    fn current_revision(&self) -> u64;
 
     /// Return the stable source identifier stamped on this service's attributes.
     fn get_source_id(&self) -> &str;
@@ -212,30 +174,6 @@ pub trait AttributeLookup: Send + Sync {
         &self,
         identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError>;
-}
-
-#[cfg(test)]
-mod revision_tests {
-    use super::*;
-
-    /// Behaviour 14: revisions are seeded randomly at startup, so a revision
-    /// handed out by one run of the visa service is not handed out again
-    /// after a restart. A random seed lands far above the first few values a
-    /// counter starting at a fixed point would hand out, never on
-    /// [REVISION_NEVER], and with headroom left below `u64::MAX`.
-    #[test]
-    fn test_revisions_are_seeded_randomly() {
-        let revision = next_revision();
-        assert_ne!(revision, REVISION_NEVER);
-        assert!(
-            revision >= REVISION_SEED_RANGE.start,
-            "revision {revision} looks like an unseeded counter"
-        );
-        assert!(
-            revision < u64::MAX / 2,
-            "revision {revision} leaves no headroom"
-        );
-    }
 }
 
 #[cfg(test)]
