@@ -19,11 +19,9 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::SystemTime;
-use tracing::debug;
 
 use crate::db::{DbConnection, DbOp, ZAddr};
 use crate::error::StoreError;
-use crate::logging::targets::DB;
 
 // We keep this whole thing as JSON in node:<ZADDR>
 #[derive(Debug, Serialize, Deserialize)]
@@ -158,17 +156,6 @@ impl NodeRepo {
         Ok(())
     }
 
-    /// Remove the state that an adapter is connected to a node.
-    pub async fn remove_connected_adapter(
-        &self,
-        node_addr: &IpAddr,
-        adapter_addr: &IpAddr,
-    ) -> Result<(), StoreError> {
-        let ops = [Self::undock_op(node_addr, adapter_addr)];
-        self.db.atomic_pipeline(&ops).await?;
-        Ok(())
-    }
-
     /// The op that removes `adapter_addr` from `node_addr`'s connected
     /// adapters, for a caller that commits it in its own transaction.
     pub fn undock_op(node_addr: &IpAddr, adapter_addr: &IpAddr) -> DbOp {
@@ -206,8 +193,7 @@ impl NodeRepo {
     }
 
     /// The ops that delete every key of the node at `node_addr`, for a caller
-    /// that commits them in its own transaction ([Self::remove_node] commits
-    /// them alone).
+    /// that commits them in its own transaction.
     pub fn removal_ops(node_addr: &IpAddr) -> Vec<DbOp> {
         vec![
             DbOp::Del(connections_key_for_node(node_addr)),
@@ -245,12 +231,14 @@ impl NodeRepo {
         Ok(adapter_addrs)
     }
 
-    /// Removes all the ancillary node tables.
+    /// Removes all the ancillary node tables. A test fixture: the journal's
+    /// operations and the startup cull commit [Self::removal_ops] together
+    /// with the rest of their change.
+    #[cfg(test)]
     pub async fn remove_node(&self, node_addr: &IpAddr) -> Result<(), StoreError> {
         self.db
             .atomic_pipeline(&Self::removal_ops(node_addr))
             .await?;
-        debug!(target: DB, "removed node state for node at addr {}", node_addr);
         Ok(())
     }
 

@@ -190,12 +190,20 @@ impl ActorMgr {
     /// `main`'s `teardown_culled_nodes` only AFTER the node's docked adapters
     /// have been torn down (PR #46 review) — the connected-adapters set is the
     /// only durable record of those adapters, so deleting it earlier would
-    /// strand them if startup crashed before the teardown. Idempotent: both
-    /// removals are key deletions, so re-running after a partial failure is
-    /// safe.
+    /// strand them if startup crashed before the teardown. Both removals are
+    /// one transaction, and key deletions, so the next start re-culls a node
+    /// whose removal failed. See [db::HeldActorWrites::commit] for a failed
+    /// commit.
     pub async fn finish_cull(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
-        self.remove_actor_by_zpr_addr(node_addr).await?;
-        self.remove_node(node_addr).await?;
+        let held = self.actor_db.hold().await;
+        let removal = held.plan_removal(std::slice::from_ref(node_addr));
+        held.commit(
+            removal,
+            db::NodeRepo::removal_ops(node_addr),
+            &self.counters,
+        )
+        .await?;
+        self.forget_node(node_addr);
         Ok(())
     }
 
@@ -262,16 +270,15 @@ impl ActorMgr {
         policy_service_names: &HashSet<String>,
     ) -> Result<(), ServiceError> {
         self.actor_db
-            .update_actor_then(actor, policy_service_names, &self.counters, |_| {})
+            .update_actor(actor, policy_service_names, &self.counters)
             .await?;
         Ok(())
     }
 
     /// Rebuild the `host:<NAME>` hostname-claim index from persisted actor
-    /// attributes against `policy_service_names` (zipline#53, PR #24 review).
-    /// Called at startup (backfill for actors persisted before the index
-    /// existed) and on policy install (a new policy service name evicts a
-    /// matching held hostname).
+    /// attributes against `policy_service_names` (zipline#53, PR #24 review),
+    /// at startup: a backfill for actors persisted before the index existed
+    /// (see [db::ActorRepo::reconcile_hostname_claims]).
     pub async fn reconcile_hostname_claims(
         &self,
         policy_service_names: &HashSet<String>,
@@ -282,10 +289,11 @@ impl ActorMgr {
         Ok(())
     }
 
-    /// Use [ActorMgr::remove_actor_by_zpr_addr] to remove actor records which apply to both nodes and adapters.
-    /// Use this function here in addition to remove node state.
-    ///
-    /// Also updates our internal connection table.
+    /// Remove the node record of the node at `node_addr` and forget its
+    /// in-memory state ([Self::forget_node]). A test fixture: the journal's
+    /// operations and the startup cull ([Self::finish_cull]) remove a node
+    /// together with its actor record.
+    #[cfg(test)]
     pub async fn remove_node(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
         self.node_db.remove_node(node_addr).await?;
         self.forget_node(node_addr);
@@ -485,9 +493,9 @@ impl ActorMgr {
         Ok(())
     }
 
-    /// A read-only handle on the actor store: for a caller that must settle
-    /// actor writes in flight ([db::ActorReader::settle]), and for tests that
-    /// build a replacement policy manager over an existing assembly.
+    /// A read-only handle on the actor store: for readers of the image, and
+    /// for tests that build a replacement policy manager over an existing
+    /// assembly.
     pub fn actor_reader(&self) -> db::ActorReader {
         self.actor_db.reader()
     }
@@ -522,44 +530,24 @@ impl ActorMgr {
         Ok(self.actor_db.get_a2a_dh_pubkey_by_zpr_addr(zpra)?)
     }
 
-    /// Remove actor state from the database. If removing a node, also call [ActorMgr::remove_node].
-    ///
-    /// An adapter is also dropped from its docking node's persisted connections set, so
-    /// that set lists only adapters still docked there. A stale entry would let a later
-    /// teardown of that node (a Reset or a disconnect cascade) remove whichever actor
-    /// holds the address next, even one docked at another node (PR #45 review).
+    /// Remove the actor at `zpra` outside the journal, in one transaction:
+    /// its actor records and, for an adapter, its entry in its docking node's
+    /// persisted connections set, so that set lists only adapters still
+    /// docked there. A stale entry would let a later teardown of that node (a
+    /// Reset or a disconnect cascade) remove whichever actor holds the address
+    /// next, even one docked at another node (PR #45 review). For a node, use
+    /// [Self::finish_cull]. The startup cull's adapter teardown and test
+    /// fixtures use this; a running service removes actors through the
+    /// journal. See [db::HeldActorWrites::commit] for a failed commit.
     pub async fn remove_actor_by_zpr_addr(&self, zpra: &IpAddr) -> Result<(), ServiceError> {
-        self.remove_actor_by_zpr_addr_then(zpra, |_| {}).await
-    }
-
-    /// As [Self::remove_actor_by_zpr_addr], with the post-commit step `after`,
-    /// which runs in the detached removal task whatever the outcome and is
-    /// told whether the removal committed, so a cancelled caller cannot skip
-    /// it (zl-zipline#327). It must be synchronous and in-memory only; see
-    /// [db::ActorRepo::rm_actor_by_zpr_addr].
-    pub async fn remove_actor_by_zpr_addr_then(
-        &self,
-        zpra: &IpAddr,
-        after: impl FnOnce(bool) + Send + 'static,
-    ) -> Result<(), ServiceError> {
-        self.actor_db.rm_actor_by_zpr_addr(zpra, after).await?;
-        if let Some((
-            _,
-            Docking {
-                node: node_addr, ..
-            },
-        )) = self.connection_table.remove(zpra)
-        {
-            // The actor record is already gone, so report success either way; a
-            // leftover entry is logged rather than failing the removal.
-            if let Err(e) = self
-                .node_db
-                .remove_connected_adapter(&node_addr, zpra)
-                .await
-            {
-                warn!(target: ACTOR, "failed to drop adapter {zpra} from connections of node {node_addr}: {e}");
-            }
-        }
+        let undock = self
+            .docking_of(zpra)
+            .map(|docking| db::NodeRepo::undock_op(&docking.node, zpra));
+        let held = self.actor_db.hold().await;
+        let removal = held.plan_removal(std::slice::from_ref(zpra));
+        held.commit(removal, undock.into_iter().collect(), &self.counters)
+            .await?;
+        self.connection_table.remove(zpra);
         Ok(())
     }
 
@@ -1399,10 +1387,7 @@ mod test {
         .unwrap();
 
         // Losing the node's actor record makes the reconnect's update fail.
-        mgr.actor_db
-            .rm_actor_by_zpr_addr(&node_addr, |_| {})
-            .await
-            .unwrap();
+        mgr.actor_db.rm_actor_by_zpr_addr(&node_addr).await.unwrap();
         assert!(
             mgr.add_node(&node_actor, true, &Default::default())
                 .await

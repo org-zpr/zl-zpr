@@ -2286,18 +2286,22 @@ impl ConnectionControl {
     /// it the same way.
     ///
     /// Returns the addresses whose actor records were removed, for the caller to pass
-    /// to [crate::visa_mgr::VisaMgr::remove_visas_for_actors]. Failures are logged and
-    /// skipped so one bad adapter cannot strand the rest.
+    /// to [crate::visa_mgr::VisaMgr::remove_visas_for_actors].
     ///
-    /// Used by a node's fresh (`ctype=Reset`) connect, whose previously docked
-    /// adapters are gone with the node's state (zipline#138), and by the startup
-    /// cull's teardown (`teardown_culled_nodes`, zipline#145). A disconnect removes
-    /// a departing node's adapters in its own commit (`journal::disconnect`).
+    /// Used by the startup cull's teardown (`teardown_culled_nodes`, zipline#145). A
+    /// running service removes a departing node's adapters in the commit of the
+    /// operation that removes the node (`journal::join`, `journal::disconnect`).
+    ///
+    /// ## Errors
+    /// The first adapter whose removal fails: the caller fails the start. That
+    /// adapter's address stays allocated, as its actor record may have survived and a
+    /// recycled address would collide with it (PR #45 review); the next start culls
+    /// the node again.
     pub async fn remove_departed_adapters(
         &self,
         asm: &Assembly,
         adapter_addrs: &[IpAddr],
-    ) -> Vec<IpAddr> {
+    ) -> Result<Vec<IpAddr>, ServiceError> {
         let vs_addr = asm.config.get_vs_addr();
         let mut removed = Vec::with_capacity(adapter_addrs.len());
         for &adapter_addr in adapter_addrs {
@@ -2305,19 +2309,15 @@ impl ConnectionControl {
                 debug!(target: CC, "sparing the visa service's own adapter {adapter_addr} in departed-adapter teardown");
                 continue;
             }
-            if let Err(e) = asm.actor_mgr.remove_actor_by_zpr_addr(&adapter_addr).await {
-                // Caller can't do anything with this. So just log and continue. The
-                // address stays allocated: the actor record may have survived, and a
-                // recycled address would collide with it (PR #45 review).
-                error!(target: CC, "failed to remove docked adapter with addr {adapter_addr} from actor db: {e}");
-                continue;
-            }
+            asm.actor_mgr
+                .remove_actor_by_zpr_addr(&adapter_addr)
+                .await?;
             removed.push(adapter_addr);
             if let Err(s) = asm.net_mgr.release_assigned(adapter_addr) {
                 error!(target: CC, "failed to release ZPR addr {adapter_addr} for orphaned adapter: {s}");
             }
         }
-        removed
+        Ok(removed)
     }
 }
 
@@ -4099,7 +4099,7 @@ pub(crate) mod tests {
             for _ in 0..50 {
                 tokio::task::yield_now().await;
             }
-            asm.actor_mgr.actor_reader().settle().await.unwrap();
+            drop(asm.actor_mgr.actor_reader().hold_writes().await);
             let parts = node_parts(&asm, &db, addr).await;
             if parts.iter().any(|p| *p) && !parts.iter().all(|p| *p) {
                 partial.push(format!("cancelled after {polls} poll(s): {parts:?}"));
@@ -4239,7 +4239,7 @@ pub(crate) mod tests {
 
     /// PR #45 review (Codex P2): if an adapter's actor record cannot be removed,
     /// its pool address must stay allocated -- recycling it would collide with the
-    /// surviving record -- and it is not reported as removed.
+    /// surviving record -- and the teardown fails.
     #[tokio::test]
     async fn remove_departed_adapters_keeps_address_when_removal_fails() {
         use crate::db::FaultMode;
@@ -4271,10 +4271,7 @@ pub(crate) mod tests {
         let removed = asm.cc.remove_departed_adapters(&asm, &[pooled]).await;
         db.set_set_ex_fault(FaultMode::None);
 
-        assert!(
-            removed.is_empty(),
-            "a failed removal must not be reported as removed"
-        );
+        assert!(removed.is_err(), "a failed removal must fail the teardown");
         assert!(
             asm.net_mgr.take_zpr_addr(&pooled).is_err(),
             "the address of a surviving actor must stay allocated"

@@ -5,25 +5,23 @@
 //! read, and ValKey is the persistence backing. At startup [ActorRepo::new]
 //! loads the image from ValKey in one pass.
 //!
-//! Every write is one transaction (org-zpr/zl-zipline#327). Under one
-//! `backing` lock a pure planner ([Planner]) decides the write from the image:
-//! the address claim, the role check, service ownership and hostname claims.
-//! Its ops are committed as one MULTI/EXEC, and only on success is the change
-//! applied to the image. On an error nothing is applied, and there is nothing
-//! to roll back. The lock, the plan, the commit and the apply run in a spawned
-//! task that the caller awaits, so a cancelled caller cannot stop a write
-//! between ValKey and memory.
+//! Every write is one transaction (org-zpr/zl-zipline#327), made through
+//! [HeldActorWrites]: holding off every other actor write, a pure planner
+//! ([Planner]) decides the write from the image (the address claim, the role
+//! check, service ownership and hostname claims), the holder commits its ops
+//! in one MULTI/EXEC, and only once that has landed is the change applied to
+//! the image. On an error nothing is applied, and there is nothing to roll
+//! back.
 //!
-//! **Lost reply.** If the transaction applies but its reply is lost, ValKey
-//! holds the new state, memory the old, and the caller gets an error. While the
-//! service runs memory is authoritative: for an OIDC renewal the session
-//! anchor has not advanced, so the same token can renew again. The store
-//! remembers every key the uncertain commit wrote, and the next write, of any
-//! actor, rewrites them from memory as well, which converges the two.
-//! [ActorReader::settle] runs that repair on its own, so a reconciler pass
-//! does not judge memory while ValKey holds something else. After a restart
-//! before any repair, ValKey's newer state loads, and the same token is
-//! refused as a replay, which fails closed.
+//! **Who writes.** The journal's applier makes every actor write while the
+//! service runs, in the transaction of the operation it carries out; its
+//! commit resolves a lost reply by reading the store back, and it stops
+//! rather than apply a commit it cannot resolve (`docs/VS_CONTROL_JOURNAL.md`).
+//! The only other writers are the startup steps, before the service takes
+//! requests, and test fixtures, which commit a change alone
+//! ([HeldActorWrites::commit]). A startup write that
+//! fails, or whose reply is lost, fails the start, so memory and ValKey never
+//! run apart: the next start loads whatever landed.
 //!
 //! This is sound only because a single visa service instance is active at a
 //! time: it holds the exclusive DB instance lock (`lock:vsinstance`, kept by
@@ -153,20 +151,13 @@ struct ActorImage {
 /// State shared by every [ActorRepo] and [ActorReader] handle.
 struct ActorRepoInner {
     db: Arc<dyn DbConnection>,
-    /// Serializes every write. Held from the plan through the commit and the
-    /// apply, so writes reach ValKey and then the image in one global order.
-    /// Readers never take it.
-    ///
-    /// INVARIANT: every public write takes `backing` before it touches ValKey
-    /// or the image. A write takes it in its caller, before it detaches, and
-    /// holds it until the write is applied, so [ActorReader::settle] waits for
-    /// every write already started, also one whose caller was cancelled.
+    /// The image's guard for a write: [HeldActorWrites] holds it from the
+    /// plan through the commit and the apply, so the image a write was
+    /// planned from is still the image when it is applied. The applier makes
+    /// one write at a time, but a startup step (the visa service's own
+    /// adapter) can write while the applier runs, and the two must not plan
+    /// from the same image. Readers never take it.
     backing: Arc<Mutex<()>>,
-    /// The keys a commit that failed may have written anyway (a lost reply):
-    /// ValKey may hold them ahead of memory. Every write also rewrites them
-    /// from memory, until one commits ([Change::repair]). Only touched under
-    /// `backing`.
-    unsure: std::sync::Mutex<Keys>,
     /// The image. A `std::sync::RwLock`, taken briefly and never held across an
     /// `.await` (its guard is `!Send`, so doing so does not compile in a spawned
     /// task).
@@ -372,87 +363,13 @@ impl ActorReader {
             .collect()
     }
 
-    /// Wait until every actor write already started has been applied to the
-    /// image, or has failed, then bring ValKey back in line with memory
-    /// (zl-zipline#327). A write runs detached from its caller, so a caller
-    /// that is cancelled mid-write releases its own locks while the write is
-    /// still in flight. A holder of a lock that orders actor writes (the node
-    /// commit lock, the revocation barrier) settles once it holds the lock,
-    /// before it reads actor state, so it never reads around such a write.
-    ///
-    /// If a commit lost its reply, ValKey may hold keys ahead of memory.
-    /// Settling re-commits those keys from memory, as an empty write through
-    /// [Self::write] (the same repair every write does, [Change::repair]).
-    /// That write changes no state, it only makes ValKey match memory again,
-    /// which is why a read-only handle may run it. With no such keys it
-    /// commits nothing.
-    ///
-    /// The one key it does not repair is an actor record memory holds as
-    /// undecodable: a write never rewrites a record it could not decode, so
-    /// there is nothing to rewrite it from. Memory keeps it listed (its
-    /// address reserved) and never serves it as an actor, and ValKey's version
-    /// loads at the next restart, as after any lost reply.
-    ///
-    /// ## Errors
-    /// A store error if the repair commit fails. The keys then stay unsure,
-    /// and the next write or settle repairs them again.
-    pub async fn settle(&self) -> Result<(), StoreError> {
-        self.write(&Counters::default(), |_| Ok(()), |_| {}).await
-    }
-
     /// Hold off every actor write until the returned guard drops, as a write
-    /// in flight does. Test-only: lets a test reach the window in which a
-    /// write is in flight.
+    /// in flight does; it is taken once the write in flight, if any, has been
+    /// applied. Test-only: lets a test reach the window in which a write is
+    /// in flight, or wait until one has landed.
     #[cfg(test)]
     pub(crate) async fn hold_writes(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.inner.backing).lock_owned().await
-    }
-
-    /// Run one write (zl-zipline#327): take `backing`, let `plan` decide the
-    /// write from the image ([Planner]), commit the resulting ops to ValKey as
-    /// one MULTI/EXEC transaction, and on success apply the change to the
-    /// image. On any error nothing is applied and there is nothing to roll
-    /// back (see the module doc for a lost reply).
-    ///
-    /// `backing` is taken here, in the caller, and the rest of the write runs
-    /// in a spawned task that holds it and that the caller awaits. A caller
-    /// cancelled while it waits for `backing` writes nothing; once it holds
-    /// it, dropping the caller's future (a cancelled RPC) cannot stop the
-    /// write between ValKey and memory, and [ActorReader::settle] waits for
-    /// it. The hostname claims the write refused are counted on
-    /// `counters` once it has committed; a cancelled caller skips the count,
-    /// which is statistics only.
-    ///
-    /// `after` is the write's post-commit step. It runs in the write task once
-    /// the write is done (planned, committed and applied, or failed), still
-    /// under `backing`, and is told whether the write committed. So a
-    /// cancelled caller cannot skip it. It MUST be synchronous and touch
-    /// memory only: no `.await`, no async lock, no store write. Anything more
-    /// belongs in the caller.
-    ///
-    /// ## Errors
-    /// The error `plan` returns, a store error from the commit, or
-    /// `StoreError::Internal` if the write task panicked.
-    async fn write<F, A>(&self, counters: &Counters, plan: F, after: A) -> Result<(), StoreError>
-    where
-        F: FnOnce(&mut Planner<'_>) -> Result<(), StoreError> + Send + 'static,
-        A: FnOnce(bool) + Send + 'static,
-    {
-        let inner = Arc::clone(&self.inner);
-        let backing = Arc::clone(&inner.backing).lock_owned().await;
-        let task = tokio::spawn(async move {
-            let _backing = backing;
-            let outcome = commit(&inner, plan).await;
-            after(outcome.is_ok());
-            outcome
-        });
-        let rejected_claims = task
-            .await
-            .map_err(|e| StoreError::Internal(format!("actor write task failed: {e}")))??;
-        for _ in 0..rejected_claims {
-            counters.incr(CounterType::HostnameClaimRejected);
-        }
-        Ok(())
     }
 
     /// A copy of the whole image, for tests that compare two stores.
@@ -477,7 +394,6 @@ impl ActorRepo {
                 inner: Arc::new(ActorRepoInner {
                     db: db_handle,
                     backing: Arc::new(Mutex::new(())),
-                    unsure: Default::default(),
                     image: RwLock::new(image),
                     on_auth_expiry: OnceLock::new(),
                 }),
@@ -491,8 +407,7 @@ impl ActorRepo {
     /// [crate::auth_sweep::Wake::wake_if_before], so an earlier expiry wakes
     /// it whichever path wrote it: this is the one point the image changes
     /// ([apply_committed]). The hook runs under `backing`, so it MUST be
-    /// synchronous and touch memory only, as `after` must
-    /// ([ActorReader::write]).
+    /// synchronous and touch memory only.
     ///
     /// ## Panics
     /// If a hook is already installed: one store has one housekeeper.
@@ -556,12 +471,9 @@ impl ActorRepo {
         policy_service_names: &HashSet<String>,
         counters: &Counters,
     ) -> Result<(), StoreError> {
-        let (actor, names) = (actor.clone(), policy_service_names.clone());
-        self.write(
-            counters,
-            move |plan| plan.add_actor(&actor, &names, false),
-            |_| {},
-        )
+        self.write_alone(counters, |held| {
+            held.plan_add(actor, policy_service_names, false)
+        })
         .await
     }
 
@@ -576,12 +488,9 @@ impl ActorRepo {
         policy_service_names: &HashSet<String>,
         counters: &Counters,
     ) -> Result<(), StoreError> {
-        let (actor, names) = (actor.clone(), policy_service_names.clone());
-        self.write(
-            counters,
-            move |plan| plan.add_actor(&actor, &names, true),
-            |_| {},
-        )
+        self.write_alone(counters, |held| {
+            held.plan_add(actor, policy_service_names, true)
+        })
         .await
     }
 
@@ -606,126 +515,63 @@ impl ActorRepo {
         policy_service_names: &HashSet<String>,
         counters: &Counters,
     ) -> Result<(), StoreError> {
-        self.update_actor_then(actor, policy_service_names, counters, |_| {})
-            .await
-    }
-
-    /// As [Self::update_actor], with the post-commit step `after`: it runs in
-    /// the write task once the write is done, committed or not, and is told
-    /// whether it committed. See [ActorReader::write] for the rules it must
-    /// follow (synchronous, memory only).
-    #[cfg(test)]
-    pub async fn update_actor_then(
-        &self,
-        actor: &Actor,
-        policy_service_names: &HashSet<String>,
-        counters: &Counters,
-        after: impl FnOnce(bool) + Send + 'static,
-    ) -> Result<(), StoreError> {
-        let (actor, names) = (actor.clone(), policy_service_names.clone());
-        self.write(
-            counters,
-            move |plan| plan.update_actor(&actor, &names),
-            after,
-        )
+        self.write_alone(counters, |held| {
+            held.plan_update(actor, policy_service_names)
+        })
         .await
     }
 
     /// Rebuild the `host:<NAME>` claim index from persisted actor attributes
-    /// (zipline#53, PR #24 review): run the claim pass over every actor, one
-    /// transaction per actor. Idempotent — re-claiming a held name changes
-    /// nothing — so it serves both callers: startup (backfill for actors
-    /// persisted before the index existed, satisfying the no-migration
-    /// invariant by reconstruction rather than migration) and policy install
-    /// (a new policy service name evicts a matching held hostname, because
-    /// the claim pass treats a policy-name match as a drop). A per-actor
-    /// failure is logged and the pass goes on — one bad record must not abort
-    /// it — and the last such error is returned once the pass is done.
+    /// (zipline#53, PR #24 review): run the claim pass over every actor, in
+    /// one transaction. Idempotent: re-claiming a held name changes nothing.
+    /// Startup runs it, as a backfill for actors persisted before the index
+    /// existed (the no-migration invariant, kept by reconstruction rather than
+    /// migration); a policy install runs the same pass in its own commit
+    /// ([HeldActorWrites::plan_install]).
+    ///
+    /// ## Errors
+    /// A store error from the commit.
     pub async fn reconcile_hostname_claims(
         &self,
         policy_service_names: &HashSet<String>,
         counters: &Counters,
     ) -> Result<(), StoreError> {
-        let mut result = Ok(());
-        for (zpr_addr, _cn) in self.list_actors(None) {
-            let names = policy_service_names.clone();
-            let write = self.write(
-                counters,
-                move |plan| {
-                    plan.reclaim_hostnames(&zpr_addr, &names);
-                    Ok(())
-                },
-                |_| {},
-            );
-            if let Err(e) = write.await {
-                warn!(target: DB, "hostname reconcile: claim pass failed for actor {zpr_addr}: {e}");
-                result = Err(e);
-            }
-        }
-        result
+        self.write_alone(counters, |held| {
+            held.plan_install(&[], &[], policy_service_names, true)
+        })
+        .await
     }
 
-    /// Remove actor from the state database, including all services, then run
-    /// the post-commit step `after`: it runs in the write task once the
-    /// removal is done, committed or not, and is told whether it committed.
-    /// See [ActorReader::write] for the rules it must follow (synchronous,
-    /// memory only).
-    pub async fn rm_actor_by_zpr_addr(
-        &self,
-        zpra: &IpAddr,
-        after: impl FnOnce(bool) + Send + 'static,
-    ) -> Result<(), StoreError> {
-        let zpra = *zpra;
-        self.write(
-            &Counters::default(),
-            move |plan| {
-                plan.remove_actor(&zpra);
-                Ok(())
-            },
-            after,
-        )
-        .await?;
-        debug!(target: DB, "removed actor from DB: addr={zpra}");
-        Ok(())
+    /// Remove the actor at `zpra`, with its services and hostname claims.
+    /// A test fixture: the startup cull and the journal's operations commit
+    /// a removal together with the rest of their change
+    /// ([HeldActorWrites::plan_removal]).
+    #[cfg(test)]
+    pub async fn rm_actor_by_zpr_addr(&self, zpra: &IpAddr) -> Result<(), StoreError> {
+        self.write_alone(&Counters::default(), |held| {
+            Ok(held.plan_removal(std::slice::from_ref(zpra)))
+        })
+        .await
+    }
+
+    /// Hold off every other actor write, plan one change with `plan`, and
+    /// commit it in a transaction of its own ([HeldActorWrites::commit]).
+    ///
+    /// ## Errors
+    /// The error `plan` returns, or a store error from the commit.
+    async fn write_alone<F>(&self, counters: &Counters, plan: F) -> Result<(), StoreError>
+    where
+        F: FnOnce(&HeldActorWrites) -> Result<ActorChange, StoreError>,
+    {
+        let held = self.hold().await;
+        let change = plan(&held)?;
+        held.commit(change, Vec::new(), counters).await
     }
 }
 
-/// The body of one write ([ActorReader::write]), run by its task under
-/// `backing`: plan the write from the image, add the repair of every unsure
-/// key, commit the ops as one transaction, and on success apply the change to
-/// the image. Returns the number of hostname claims the write refused.
-///
-/// ## Errors
-/// The error `plan` returns, or a store error from the commit. On a commit
-/// error every key the commit wrote is remembered as unsure.
-async fn commit<F>(inner: &ActorRepoInner, plan: F) -> Result<usize, StoreError>
-where
-    F: FnOnce(&mut Planner<'_>) -> Result<(), StoreError>,
-{
-    let change = plan_change(inner, plan)?;
-    let ops = change.ops(&gen_timestamp())?;
-    let committed = match ops.is_empty() {
-        true => Ok(()),
-        false => inner.db.atomic_pipeline(&ops).await,
-    };
-    if let Err(e) = committed {
-        // The reply may be lost with the commit applied: remember every key
-        // it wrote, so the next write repairs them.
-        inner
-            .unsure
-            .lock()
-            .expect("actor unsure keys lock poisoned")
-            .add(&change);
-        return Err(e.into());
-    }
-    let rejected_claims = change.rejected_claims;
-    apply_committed(inner, change);
-    Ok(rejected_claims)
-}
-
-/// Plan a write from the image with `plan` ([Planner]) and add the repair of
-/// every unsure key ([Change::repair]). The caller holds `backing`. The image
-/// read guard and the unsure lock are std locks, released before this returns.
+/// Plan a write from the image with `plan` ([Planner]). The caller holds
+/// `backing`. The image read guard is a std lock, released before this
+/// returns.
 ///
 /// ## Errors
 /// The error `plan` returns.
@@ -736,22 +582,14 @@ where
     let image = inner.image.read().expect("actor image lock poisoned");
     let mut planner = Planner::new(&image);
     plan(&mut planner)?;
-    let mut change = planner.change;
-    let unsure = inner
-        .unsure
-        .lock()
-        .expect("actor unsure keys lock poisoned");
-    change.repair(&unsure, &image);
-    Ok(change)
+    Ok(planner.change)
 }
 
-/// Apply `change` to the image once its commit has landed. The commit
-/// rewrote every unsure key from memory, so none is unsure any more. Then
-/// pass the authentication expiry of each actor it set to the store's hook
+/// Apply `change` to the image once its commit has landed. Then pass the
+/// authentication expiry of each actor it set to the store's hook
 /// ([ActorRepo::on_auth_expiry]): after the apply, so a housekeeper it wakes
-/// reads the new expiry. Every write reaches the image here, the journal's
-/// through [HeldActorWrites::apply] and every other through
-/// [ActorReader::write]. The caller holds `backing`.
+/// reads the new expiry. Every write reaches the image here, through
+/// [HeldActorWrites::apply]. The caller holds `backing`.
 fn apply_committed(inner: &ActorRepoInner, change: Change) {
     let expiries: Vec<SystemTime> = change
         .actors
@@ -765,22 +603,18 @@ fn apply_committed(inner: &ActorRepoInner, change: Change) {
         })
         .map(|(expiry, _gate)| expiry)
         .collect();
-    *inner
-        .unsure
-        .lock()
-        .expect("actor unsure keys lock poisoned") = Keys::default();
     change.apply(&mut inner.image.write().expect("actor image lock poisoned"));
     if let Some(hook) = inner.on_auth_expiry.get() {
         expiries.into_iter().for_each(|expiry| hook(expiry));
     }
 }
 
-/// Every actor write held off while another component commits an actor
-/// change in its own transaction: the journal's applier, whose operations
-/// change actors together with other state (`docs/VS_CONTROL_JOURNAL.md`).
-/// It holds `backing` from the plan ([Self::plan_removal]) through the apply
-/// ([Self::apply]), as [ActorReader::write] does, so no other actor write
-/// lands in between and [ActorReader::settle] waits for it.
+/// Every actor write held off while its holder makes one: the one way an
+/// actor is written. The journal's applier plans a change here, commits its
+/// ops in the transaction of its operation, which changes actors together
+/// with other state (`docs/VS_CONTROL_JOURNAL.md`), and then applies it; a
+/// startup step commits a change alone ([Self::commit]). It holds `backing`
+/// from the plan through the apply, so no other actor write lands in between.
 pub struct HeldActorWrites {
     inner: Arc<ActorRepoInner>,
     _backing: tokio::sync::OwnedMutexGuard<()>,
@@ -799,8 +633,8 @@ impl ActorChange {
 }
 
 impl HeldActorWrites {
-    /// Plan the removal of every actor in `addrs`, with the repair of the
-    /// keys an earlier lost reply left unsure. Pure: reads the image only.
+    /// Plan the removal of every actor in `addrs`. Pure: reads the image
+    /// only.
     pub fn plan_removal(&self, addrs: &[IpAddr]) -> ActorChange {
         let planned = plan_change(&self.inner, |planner| {
             for addr in addrs {
@@ -920,6 +754,37 @@ impl HeldActorWrites {
     pub fn apply(&self, change: ActorChange) {
         apply_committed(&self.inner, change.0);
     }
+
+    /// Commit `change`, with the ops `alongside` it, in a transaction of its
+    /// own, apply it once that has landed, and count the hostname claims it
+    /// refused on `counters`. For a writer outside the journal: a startup step
+    /// or a test fixture.
+    ///
+    /// On an error nothing is applied. ValKey may still hold the commit (a
+    /// lost reply), and nothing repairs that while the service runs: the
+    /// caller fails the start, and the next start loads what landed. The same
+    /// holds for a caller dropped between the commit and the apply, so this
+    /// MUST be run to its end; startup never cancels it.
+    ///
+    /// ## Errors
+    /// A serialization error, or a store error from the commit.
+    pub async fn commit(
+        &self,
+        change: ActorChange,
+        alongside: Vec<DbOp>,
+        counters: &Counters,
+    ) -> Result<(), StoreError> {
+        let mut ops = self.ops(&change)?;
+        ops.extend(alongside);
+        if !ops.is_empty() {
+            self.inner.db.atomic_pipeline(&ops).await?;
+        }
+        for _ in 0..change.rejected_claims() {
+            counters.incr(CounterType::HostnameClaimRejected);
+        }
+        self.apply(change);
+        Ok(())
+    }
 }
 
 /// What one planned write changes, built by [Planner] from the image and
@@ -942,56 +807,7 @@ struct Change {
     rejected_claims: usize,
 }
 
-/// The actors and `service:`/`host:` names a commit wrote, by key.
-#[derive(Default)]
-struct Keys {
-    actors: HashSet<IpAddr>,
-    services: HashSet<String>,
-    hosts: HashSet<String>,
-}
-
-impl Keys {
-    /// Add every key `change` writes.
-    fn add(&mut self, change: &Change) {
-        self.actors.extend(change.actors.keys().copied());
-        self.services.extend(change.services.keys().cloned());
-        self.hosts.extend(change.hosts.keys().cloned());
-    }
-}
-
 impl Change {
-    /// Also rewrite every key in `unsure` from `image` (zl-zipline#327): after
-    /// a lost reply ValKey may hold a newer value there, which this write
-    /// overwrites with memory's, so the two converge. A key this change
-    /// already sets is left to it. The repair entries equal the image, so
-    /// applying them changes nothing in memory. An actor record that does not
-    /// decode and an invalid owner entry are never rewritten.
-    fn repair(&mut self, unsure: &Keys, image: &ActorImage) {
-        for addr in &unsure.actors {
-            let entry = image.actors.get(addr);
-            if !self.actors.contains_key(addr) && entry.is_none_or(|e| e.actor.is_some()) {
-                self.actors.insert(*addr, entry.cloned());
-            }
-        }
-        for (names, owners, planned) in [
-            (&unsure.services, &image.service_owner, &mut self.services),
-            (&unsure.hosts, &image.host_owner, &mut self.hosts),
-        ] {
-            for name in names {
-                match owners.get(name) {
-                    _ if planned.contains_key(name) => {}
-                    Some(Owner::Invalid(_)) => {}
-                    Some(Owner::Addr(addr)) => {
-                        planned.insert(name.clone(), Some(*addr));
-                    }
-                    None => {
-                        planned.insert(name.clone(), None);
-                    }
-                }
-            }
-        }
-    }
-
     /// The ValKey ops that make the persisted state match this change. Every
     /// actor it sets has all its keys rewritten, whatever ValKey held before,
     /// so a write after a lost reply converges ValKey on memory.
@@ -1919,7 +1735,7 @@ mod test {
         repo.add_actor(&actor, &Default::default(), &Default::default())
             .await
             .unwrap();
-        repo.rm_actor_by_zpr_addr(&zpr_addr, |_| {}).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&zpr_addr).await.unwrap();
 
         let base_key = actor_key_for(&zpr_addr);
         let attrs_key = attrs_key_for(&zpr_addr);
@@ -2383,7 +2199,7 @@ mod test {
                 repo.update_actor(&changed, &no_services(), &Default::default())
                     .await
             }
-            WritePath::Remove => repo.rm_actor_by_zpr_addr(&seeded, |_| {}).await,
+            WritePath::Remove => repo.rm_actor_by_zpr_addr(&seeded).await,
             // `h1` becomes a policy service name, which evicts the claim.
             WritePath::Reconcile => {
                 let policy: HashSet<String> = ["h1".to_string()].into_iter().collect();
@@ -2417,240 +2233,6 @@ mod test {
                 before,
                 "{path:?}: ValKey unchanged"
             );
-        }
-    }
-
-    /// zl-zipline#327, lost reply: the transaction applies but its reply is
-    /// lost. ValKey holds the new state, memory the old, and the caller gets
-    /// an error. The next write of the actor is planned from memory and
-    /// overwrites its keys, so the two stores converge.
-    #[tokio::test]
-    async fn test_lost_reply_leaves_memory_old_and_next_write_converges() {
-        for path in WRITE_PATHS {
-            let db = Arc::new(FakeDb::new());
-            let repo = seed_for_write(&db).await;
-            let before = repo.snapshot();
-
-            db.set_key_fault("actor:", FaultMode::ApplyThenError);
-            let result = run_write(&repo, path).await;
-            db.set_key_fault("actor:", FaultMode::None);
-
-            assert!(result.is_err(), "{path:?}: the lost reply fails the write");
-            assert_eq!(
-                repo.snapshot(),
-                before,
-                "{path:?}: memory keeps the old state"
-            );
-            assert_ne!(
-                ActorRepo::new(db.clone()).await.unwrap().snapshot(),
-                before,
-                "{path:?}: ValKey holds the new state"
-            );
-
-            run_write(&repo, path).await.unwrap();
-            assert_eq!(
-                repo.snapshot(),
-                ActorRepo::new(db).await.unwrap().snapshot(),
-                "{path:?}: the next write converges"
-            );
-        }
-    }
-
-    /// zl-zipline#327, lost reply followed by a different write: the lost
-    /// update claimed `h2` and `api`, which memory never learned. The next
-    /// write, here the actor's removal, also repairs every key the uncertain
-    /// commit touched, so no orphaned claim is left in ValKey.
-    #[tokio::test]
-    async fn test_next_write_repairs_keys_of_a_lost_reply() {
-        let db = Arc::new(FakeDb::new());
-        let repo = seed_for_write(&db).await;
-        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
-
-        db.set_key_fault("actor:", FaultMode::ApplyThenError);
-        assert!(run_write(&repo, WritePath::Update).await.is_err());
-        db.set_key_fault("actor:", FaultMode::None);
-        repo.rm_actor_by_zpr_addr(&seeded, |_| {}).await.unwrap();
-
-        assert!(!db.exists(&host_key_for("h2")).await.unwrap());
-        assert!(!db.exists(&service_key_for("api")).await.unwrap());
-        assert_eq!(
-            repo.snapshot(),
-            ActorRepo::new(db).await.unwrap().snapshot()
-        );
-    }
-
-    /// As above, when the next write is of another actor: a lost add leaves an
-    /// actor in ValKey that memory does not have, and any next write removes it.
-    #[tokio::test]
-    async fn test_any_next_write_repairs_a_lost_add() {
-        let db = Arc::new(FakeDb::new());
-        let repo = seed_for_write(&db).await;
-
-        db.set_key_fault("actor:", FaultMode::ApplyThenError);
-        assert!(run_write(&repo, WritePath::Add).await.is_err());
-        db.set_key_fault("actor:", FaultMode::None);
-        run_write(&repo, WritePath::Update).await.unwrap();
-
-        assert_eq!(
-            repo.snapshot(),
-            ActorRepo::new(db).await.unwrap().snapshot()
-        );
-    }
-
-    /// zl-zipline#327: a write runs detached from its caller. Dropping the
-    /// caller's future once the write has started (a cancelled RPC) does not
-    /// stop it between ValKey and memory: it lands in both, and [ActorReader::settle]
-    /// returns only once it has.
-    #[tokio::test]
-    async fn test_cancelled_write_still_lands_in_both_stores() {
-        for path in WRITE_PATHS {
-            let db = Arc::new(FakeDb::new());
-            let repo = seed_for_write(&db).await;
-            let before = repo.snapshot();
-
-            poll_once_and_drop(run_write(&repo, path)).await;
-            repo.settle().await.unwrap();
-
-            assert_ne!(
-                repo.snapshot(),
-                before,
-                "{path:?}: the cancelled write lands"
-            );
-            assert_eq!(
-                repo.snapshot(),
-                ActorRepo::new(db).await.unwrap().snapshot(),
-                "{path:?}: memory equals a fresh load"
-            );
-        }
-    }
-
-    /// A write cancelled while it still waits for `backing` (another write is
-    /// in flight) has not started: it writes nothing, in either store.
-    #[tokio::test]
-    async fn test_write_cancelled_before_it_starts_writes_nothing() {
-        let db = Arc::new(FakeDb::new());
-        let repo = seed_for_write(&db).await;
-        let before = repo.snapshot();
-        {
-            let _in_flight = repo.reader.inner.backing.lock().await;
-            poll_once_and_drop(run_write(&repo, WritePath::Update)).await;
-        }
-        repo.settle().await.unwrap();
-        assert_eq!(repo.snapshot(), before);
-        assert_eq!(ActorRepo::new(db).await.unwrap().snapshot(), before);
-    }
-
-    /// `settle` waits for a write in flight, and only for that.
-    #[tokio::test]
-    async fn test_settle_waits_for_a_write_in_flight() {
-        let repo = ActorRepo::new(Arc::new(FakeDb::new())).await.unwrap();
-        repo.settle().await.unwrap();
-        let in_flight = repo.reader.inner.backing.lock().await;
-        let reader = repo.reader();
-        let settle = tokio::spawn(async move { reader.settle().await });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(
-            !settle.is_finished(),
-            "settle waits for the write in flight"
-        );
-        drop(in_flight);
-        settle.await.unwrap().unwrap();
-    }
-
-    /// zl-zipline#327: after a lost reply ValKey may be
-    /// ahead of memory. `settle` re-commits the unsure keys from memory, so a
-    /// restart then loads the state memory holds.
-    #[tokio::test]
-    async fn test_settle_repairs_keys_of_a_lost_reply() {
-        for path in WRITE_PATHS {
-            let db = Arc::new(FakeDb::new());
-            let repo = seed_for_write(&db).await;
-            let before = repo.snapshot();
-
-            db.set_key_fault("actor:", FaultMode::ApplyThenError);
-            assert!(run_write(&repo, path).await.is_err());
-            db.set_key_fault("actor:", FaultMode::None);
-            repo.settle().await.unwrap();
-
-            assert_eq!(repo.snapshot(), before, "{path:?}: memory unchanged");
-            assert_eq!(
-                ActorRepo::new(db).await.unwrap().snapshot(),
-                before,
-                "{path:?}: ValKey repaired to memory"
-            );
-        }
-    }
-
-    /// If the repair commit of `settle` fails too, `settle` reports it and the
-    /// keys stay unsure, so a later `settle` still repairs them.
-    #[tokio::test]
-    async fn test_settle_reports_a_failed_repair() {
-        let db = Arc::new(FakeDb::new());
-        let repo = seed_for_write(&db).await;
-        let before = repo.snapshot();
-
-        db.set_key_fault("actor:", FaultMode::ApplyThenError);
-        assert!(run_write(&repo, WritePath::Update).await.is_err());
-        db.set_key_fault("actor:", FaultMode::Reject);
-        assert!(
-            repo.settle().await.is_err(),
-            "the failed repair is reported"
-        );
-        db.set_key_fault("actor:", FaultMode::None);
-
-        repo.settle().await.unwrap();
-        assert_eq!(ActorRepo::new(db).await.unwrap().snapshot(), before);
-    }
-
-    /// zl-zipline#327: the post-commit step of a write runs
-    /// in the write task once the commit was tried, and is told whether it
-    /// committed.
-    #[tokio::test]
-    async fn test_post_commit_step_sees_the_outcome() {
-        let db = Arc::new(FakeDb::new());
-        let repo = seed_for_write(&db).await;
-        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
-        let actor = repo.get_actor_by_zpr_addr(&seeded).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        let step = {
-            let tx = tx.clone();
-            move |committed| tx.send(committed).unwrap()
-        };
-        repo.update_actor_then(&actor, &no_services(), &Default::default(), step)
-            .await
-            .unwrap();
-        assert_eq!(rx.try_recv(), Ok(true));
-
-        db.set_key_fault("actor:", FaultMode::Reject);
-        let step = move |committed| tx.send(committed).unwrap();
-        assert!(repo.rm_actor_by_zpr_addr(&seeded, step).await.is_err());
-        db.set_key_fault("actor:", FaultMode::None);
-        assert_eq!(rx.try_recv(), Ok(false));
-    }
-
-    /// The post-commit step runs even when the caller is cancelled once the
-    /// write has started: it belongs to the write, not to the caller.
-    #[tokio::test]
-    async fn test_post_commit_step_runs_for_a_cancelled_caller() {
-        let db = Arc::new(FakeDb::new());
-        let repo = seed_for_write(&db).await;
-        let seeded: IpAddr = "fd5a:5052::f4".parse().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        let step = move |committed| tx.send(committed).unwrap();
-        poll_once_and_drop(repo.rm_actor_by_zpr_addr(&seeded, step)).await;
-        repo.settle().await.unwrap();
-        assert_eq!(rx.try_recv(), Ok(true));
-    }
-
-    /// Poll `write` once and drop it, as a cancelled RPC drops its future.
-    async fn poll_once_and_drop(write: impl std::future::Future) {
-        tokio::pin!(write);
-        tokio::select! {
-            biased;
-            _ = &mut write => {}
-            _ = std::future::ready(()) => {}
         }
     }
 
@@ -2749,7 +2331,7 @@ mod test {
         repo.update_actor(&actor, &no_services(), &Default::default())
             .await
             .unwrap();
-        repo.rm_actor_by_zpr_addr(&addr, |_| {}).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&addr).await.unwrap();
 
         let fresh = ActorRepo::new(db.clone()).await.unwrap();
         for store in [&repo, &fresh] {
@@ -3094,7 +2676,7 @@ mod test {
 
         // B departs.
         let addr_b: IpAddr = "fd5a:5052::b4".parse().unwrap();
-        repo.rm_actor_by_zpr_addr(&addr_b, |_| {}).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&addr_b).await.unwrap();
 
         let addr_a: IpAddr = "fd5a:5052::a4".parse().unwrap();
         assert_eq!(
@@ -3232,7 +2814,7 @@ mod test {
             assert_eq!(loaded.get_zpr_addr(), Some(addr));
         }
 
-        repo.rm_actor_by_zpr_addr(&addr_b, |_| {}).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&addr_b).await.unwrap();
         let survivor = repo
             .get_actor_by_zpr_addr(&addr_a)
             .expect("actor_a must stay resolvable after the colliding actor_b disconnected");
@@ -3254,7 +2836,7 @@ mod test {
             .await
             .unwrap();
 
-        repo.rm_actor_by_zpr_addr(&addr_a, |_| {}).await.unwrap();
+        repo.rm_actor_by_zpr_addr(&addr_a).await.unwrap();
         let survivor = repo
             .get_actor_by_zpr_addr(&addr_b)
             .expect("actor_b must stay resolvable after the colliding actor_a disconnected");
@@ -3451,9 +3033,7 @@ mod test {
             .await
             .unwrap();
 
-        repo.rm_actor_by_zpr_addr(&holder_addr, |_| {})
-            .await
-            .unwrap();
+        repo.rm_actor_by_zpr_addr(&holder_addr).await.unwrap();
 
         assert_eq!(
             repo.get_zpr_addr_for_hostname("somename").unwrap(),
@@ -3482,9 +3062,7 @@ mod test {
             .unwrap();
 
         // The non-holder departs.
-        repo.rm_actor_by_zpr_addr(&loser_addr, |_| {})
-            .await
-            .unwrap();
+        repo.rm_actor_by_zpr_addr(&loser_addr).await.unwrap();
 
         assert_eq!(
             repo.get_zpr_addr_for_hostname("somename").unwrap(),

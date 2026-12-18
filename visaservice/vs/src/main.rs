@@ -501,7 +501,14 @@ async fn main() -> std::process::ExitCode {
     // exists: the culled nodes' adapters (records, visas, pool addresses),
     // their visa refs and router entries (zipline#145). Runs before the
     // topology restore below so a culled node's persisted edges are GC'd.
-    teardown_culled_nodes(&asm, &culled_nodes).await;
+    if let Err(e) = teardown_culled_nodes(&asm, &culled_nodes).await {
+        return exit_after_startup_error(
+            &format!("failed to tear down a node culled at startup: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
+    }
 
     // Rebuild the in-memory router topology from persisted state. This runs after
     // synchronize_state/refresh_state (above) has pruned expired nodes, so those nodes
@@ -1099,39 +1106,32 @@ async fn synchronize_state(
 ///   are gone, so a surviving record can never collide with a recycled
 ///   address.
 ///
-/// Failures are logged, not fatal: startup proceeds with whatever teardown
-/// succeeded, same as the disconnect path. Every step is idempotent (key
-/// deletions and logged-and-skipped releases), so a partial run is completed
-/// by the re-cull on the next startup.
-async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::CulledNode]) {
+/// A failure fails the start: these writes run outside the journal, and
+/// nothing repairs one that failed or whose reply was lost while the service
+/// runs ([db::HeldActorWrites::commit]). Every step is idempotent (key
+/// deletions and logged-and-skipped releases), so the next start re-culls the
+/// node and completes the teardown.
+///
+/// ## Errors
+/// The first step that fails.
+async fn teardown_culled_nodes(
+    asm: &Assembly,
+    culled: &[crate::actor_mgr::CulledNode],
+) -> Result<(), ServiceError> {
     for node in culled {
         let removed = asm
             .cc
             .remove_departed_adapters(asm, &node.adapter_addrs)
-            .await;
-        if let Err(e) = asm.visa_mgr.remove_visas_for_actors(&removed).await {
-            error!(target: MAIN, "failed to remove visas for adapters of culled node {}: {e}", node.node_addr);
-        }
-        if let Err(e) = asm.visa_mgr.clear_node_state(&node.node_addr).await {
-            error!(target: MAIN, "failed to clear visa state for culled node {}: {e}", node.node_addr);
-        }
-        {
-            asm.topo_mgr.remove_node(&node.node_addr).await;
-        }
-        match asm.actor_mgr.finish_cull(&node.node_addr).await {
-            Ok(()) => {
-                if let Err(e) = asm.net_mgr.release_assigned(node.node_addr) {
-                    error!(target: MAIN, "failed to release ZPR addr {} for culled node: {e}", node.node_addr);
-                }
-            }
-            Err(e) => {
-                // The records may have survived; keep the address allocated so a
-                // recycled address cannot collide with them (same rationale as
-                // remove_departed_adapters). The next startup re-culls the node.
-                error!(target: MAIN, "failed to remove records of culled node {}: {e}", node.node_addr);
-            }
+            .await?;
+        asm.visa_mgr.remove_visas_for_actors(&removed).await?;
+        asm.visa_mgr.clear_node_state(&node.node_addr).await?;
+        asm.topo_mgr.remove_node(&node.node_addr).await;
+        asm.actor_mgr.finish_cull(&node.node_addr).await?;
+        if let Err(e) = asm.net_mgr.release_assigned(node.node_addr) {
+            error!(target: MAIN, "failed to release ZPR addr {} for culled node: {e}", node.node_addr);
         }
     }
+    Ok(())
 }
 
 /// Rebuild the in-memory router from persisted state, and revoke the restored visas
@@ -1303,7 +1303,7 @@ mod culled_node_teardown_tests {
             node_addr: node_b,
             adapter_addrs: vec![dst, pooled],
         }];
-        teardown_culled_nodes(&asm, &culled).await;
+        teardown_culled_nodes(&asm, &culled).await.unwrap();
 
         for addr in [dst, pooled] {
             assert!(
@@ -1350,6 +1350,46 @@ mod culled_node_teardown_tests {
         );
     }
 
+    /// A culled node's record that the store refuses to remove fails the
+    /// start: nothing outside the journal repairs a write that failed, so
+    /// the service must not run on with memory and the store apart. The
+    /// node's address stays allocated, and its records stay for the next
+    /// start to cull again.
+    #[tokio::test]
+    async fn test_a_refused_cull_write_fails_the_start() {
+        use crate::db::FaultMode;
+        use crate::test_helpers::make_node_actor_defexp;
+
+        let (asm, _rx, db) = crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let node_addr: IpAddr = "fd5a:5052::11".parse().unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp("fd5a:5052::11", "node-1", "[fd5a:5052::100]:1234"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let culled = vec![CulledNode {
+            node_addr,
+            adapter_addrs: vec![],
+        }];
+
+        db.set_key_fault("actor:", FaultMode::Reject);
+        let started = teardown_culled_nodes(&asm, &culled).await;
+        db.set_key_fault("actor:", FaultMode::None);
+
+        assert!(started.is_err(), "a refused cull write must fail the start");
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&node_addr)
+                .await
+                .unwrap()
+                .is_some(),
+            "the refused removal leaves the node's record"
+        );
+    }
+
     /// The visa service's own adapter is spared, mirroring a node's fresh
     /// join (`journal::join`): the VS keeps running across a startup cull of its
     /// docking node's stale record.
@@ -1369,7 +1409,7 @@ mod culled_node_teardown_tests {
             node_addr: node_a,
             adapter_addrs: vec![vs_addr],
         }];
-        teardown_culled_nodes(&asm, &culled).await;
+        teardown_culled_nodes(&asm, &culled).await.unwrap();
 
         assert!(
             asm.actor_mgr

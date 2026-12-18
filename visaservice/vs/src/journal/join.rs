@@ -768,7 +768,7 @@ pub(crate) mod tests {
     /// actor in memory, its actor keys in the store, its node record and its
     /// router node. A join leaves all of them or none.
     async fn joined_parts(asm: &Assembly, db: &crate::db::FakeDb, addr: IpAddr) -> [bool; 4] {
-        asm.actor_mgr.actor_reader().settle().await.unwrap();
+        drop(asm.actor_mgr.actor_reader().hold_writes().await);
         let in_memory = asm
             .actor_mgr
             .get_actor_by_zpr_addr(&addr)

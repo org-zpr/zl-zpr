@@ -3380,7 +3380,7 @@ mod tests {
                         for _ in 0..100 {
                             tokio::task::yield_now().await;
                         }
-                        asm.actor_mgr.actor_reader().settle().await.unwrap();
+                        drop(asm.actor_mgr.actor_reader().hold_writes().await);
                         let parts = adapter_parts(&asm, &db, via.parse().unwrap(), before);
                         if parts.iter().any(|p| *p) && !parts.iter().all(|p| *p) {
                             partial.push(format!("dropped after {polls} poll(s): {parts:?}"));
@@ -3522,7 +3522,7 @@ mod tests {
                     let (asm, db, handle, request) =
                         linked_node_fixture(via, "zode-357n.zpr", pinned, false).await;
                     assert!(connect(&handle, &request).await.is_err());
-                    asm.actor_mgr.actor_reader().settle().await.unwrap();
+                    drop(asm.actor_mgr.actor_reader().hold_writes().await);
                     assert!(
                         asm.actor_mgr
                             .get_actor_by_zpr_addr(&addr)
