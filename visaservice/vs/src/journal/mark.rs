@@ -51,8 +51,9 @@ pub enum Scope {
     /// order ([crate::link_state::pair_key]): the links a link-state report
     /// takes down, or those of a node that is removed.
     Links(HashSet<(IpAddr, IpAddr)>),
-    /// Every visa: a reconciler pass, which can refresh any actor's
-    /// attributes and re-checks every visa against policy.
+    /// Every visa: a policy install, which re-checks every visa against the
+    /// new policy, and a change notice or cache flush that makes what every
+    /// actor holds from a trusted service unknown.
     All,
 }
 
@@ -401,5 +402,20 @@ mod tests {
         }
         assert!(mark.overlapped_endpoints(reading.start(), &visa));
         assert!(!mark.overlapped_endpoints(mark.read().start(), &visa));
+    }
+
+    /// The mark has one writer, the applier: outside the test code, only an
+    /// operation's run under `journal/` raises it.
+    #[test]
+    fn test_the_mark_has_one_writer() {
+        let writers: Vec<String> = crate::test_helpers::production_sources()
+            .into_iter()
+            .filter(|(path, code)| {
+                !path.starts_with("journal/")
+                    && (code.contains("mark.begin(") || code.contains("mark.begin_removal("))
+            })
+            .map(|(path, _)| path)
+            .collect();
+        assert!(writers.is_empty(), "the mark is raised in {writers:?}");
     }
 }

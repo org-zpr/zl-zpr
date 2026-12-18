@@ -2,11 +2,11 @@
 //! whether policy permits the flow and over which route.
 //!
 //! This is deliberately neutral ground. Both the visa-request path
-//! (`visareq_worker`) and the visa sweep (`visa_reconciler`, via
-//! `visa_mgr::recheck_visa_allowed`) run through here so a re-check applies
-//! exactly the same rules as the original decision. Actor *resolution* is not
-//! part of this -- that stays per-caller, since the request path fabricates AAA
-//! actors and denies on missing ones while the sweep does neither.
+//! (`visareq_worker`) and the journal plans that judge live visas (through
+//! `visa_mgr::visa_verdict`) run through here so a re-check applies exactly
+//! the same rules as the original decision. Actor *resolution* is not part of
+//! this -- that stays per-caller, since the request path fabricates AAA actors
+//! and denies on missing ones while a plan does neither.
 
 use std::net::IpAddr;
 use std::sync::Arc;

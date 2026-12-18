@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, info};
 
 use libeval::attribute::{Attribute, AttributeSource};
@@ -16,7 +16,7 @@ use crate::error::ServiceError;
 use crate::logging::targets::TS;
 
 use super::attribute_mapper::{AttrHint, AttributeMapper};
-use super::{AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface, next_revision};
+use super::{Answer, AttributeLookup, MIN_ATTRIBUTE_TTL, TrustedServiceInterface};
 
 /// File-based attributes encoded in JSON.
 #[derive(Debug)]
@@ -30,12 +30,11 @@ pub(super) struct FileAttributeStore {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
-/// Attribute data, expiration, and revision swapped as one consistent unit.
+/// Attribute data and expiration swapped as one consistent unit.
 #[derive(Debug)]
 struct Snapshot {
     attributes: ActorAttributes,
     expires_at: Instant,
-    revision: u64,
 }
 
 impl Snapshot {
@@ -98,7 +97,6 @@ impl FileAttributeStore {
         let snapshot = Snapshot {
             attributes,
             expires_at: Instant::now() + ttl,
-            revision: next_revision(),
         };
         Ok(Self {
             id,
@@ -129,7 +127,6 @@ impl FileAttributeStore {
         let fresh = Arc::new(Snapshot {
             attributes: load_actor_attributes_from_file(&self.fp)?,
             expires_at: Instant::now() + self.ttl,
-            revision: next_revision(),
         });
         self.snapshot.store(fresh.clone());
         Ok(fresh)
@@ -155,7 +152,32 @@ impl AttributeLookup for FileAttributeStore {
         identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError> {
         let snapshot = self.live_snapshot().await?;
+        self.attributes_in(&snapshot, identities)
+    }
 
+    /// An empty answer holds while the snapshot it came from does: once the
+    /// store reloads the file, a record added for the actor may be vended.
+    /// The answer and its lifetime are read from the one snapshot, so a
+    /// reload between the two cannot lend the answer a newer snapshot's.
+    async fn get_answer_for_actor(
+        &self,
+        identities: &[(String, String)],
+        _asked: SystemTime,
+    ) -> Result<Answer, ServiceError> {
+        let snapshot = self.live_snapshot().await?;
+        let attrs = self.attributes_in(&snapshot, identities)?;
+        Ok(Answer::new(attrs, SystemTime::now() + snapshot.remaining()))
+    }
+}
+
+impl FileAttributeStore {
+    /// The attributes `snapshot` holds for the actor identified by
+    /// `identities` ([AttributeLookup::get_attributes_for_actor]).
+    fn attributes_in(
+        &self,
+        snapshot: &Snapshot,
+        identities: &[(String, String)],
+    ) -> Result<Vec<Attribute>, ServiceError> {
         // Union the attribute maps of every matched identity, keyed by the canonical
         // ZPR key so conflicts are detected after mapping collapses aliased
         // service-side names. Unmapped names are filtered out here; they can never
@@ -240,14 +262,8 @@ impl TrustedServiceInterface for FileAttributeStore {
         self.snapshot.store(Arc::new(Snapshot {
             attributes,
             expires_at: Instant::now() + self.ttl,
-            revision: next_revision(),
         }));
         Ok(())
-    }
-
-    /// Return the revision of the current file snapshot.
-    fn current_revision(&self) -> u64 {
-        self.snapshot.load().revision
     }
 
     /// Return the configured trusted-service identifier.
@@ -450,9 +466,9 @@ mod tests {
         fs::remove_file(&fp).unwrap();
     }
 
-    /// A failed flush preserves the current snapshot and revision.
+    /// A failed flush preserves the current snapshot.
     #[tokio::test]
-    async fn test_flush_failure_keeps_snapshot_and_revision() {
+    async fn test_flush_failure_keeps_snapshot() {
         let fp = write_fixture(
             "vs-fas-flush-fail.json",
             r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
@@ -464,11 +480,8 @@ mod tests {
             &fp,
         )
         .unwrap();
-        let revision = store.current_revision();
-
         fs::write(&fp, "not json").unwrap();
         assert!(store.flush().await.is_err());
-        assert_eq!(store.current_revision(), revision);
         assert!(has_cn_entry(&store.snapshot.load(), "alice"));
 
         fs::write(
@@ -477,9 +490,33 @@ mod tests {
         )
         .unwrap();
         store.flush().await.unwrap();
-        assert!(store.current_revision() > revision);
         assert!(has_cn_entry(&store.snapshot.load(), "bob"));
 
+        fs::remove_file(&fp).unwrap();
+    }
+
+    /// An empty answer holds for the lifetime of the snapshot that gave it,
+    /// not of one a reload installed since: the newer one may have a record
+    /// for the actor.
+    #[tokio::test]
+    async fn test_an_empty_answer_holds_for_its_own_snapshot() {
+        let fp = write_fixture(
+            "vs-fas-empty-answer.json",
+            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
+        );
+        let ttl = Duration::from_secs(3600);
+        let store = FileAttributeStore::new("test".to_string(), test_mapper(), ttl, &fp).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asked = std::time::SystemTime::now();
+        let nobody = [(key::CN.to_string(), "nobody".to_string())];
+        let answer = store.get_answer_for_actor(&nobody, asked).await.unwrap();
+        assert!(answer.attrs.is_empty());
+        store.flush().await.unwrap();
+        let valid_until = answer.valid_until;
+        assert!(
+            valid_until <= asked + ttl - Duration::from_millis(200),
+            "the empty answer holds for the reloaded snapshot"
+        );
         fs::remove_file(&fp).unwrap();
     }
 }

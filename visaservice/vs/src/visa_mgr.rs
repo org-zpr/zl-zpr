@@ -283,9 +283,8 @@ fn path_from_ingress(
 }
 
 /// Judge one live visa against `psnap` with the actors as held, and no I/O:
-/// the pure per-visa verdict of a sweep ([VisaMgr::recheck_visa_allowed]) and
-/// of a journal plan that revokes the visas its own change invalidates
-/// (`journal::reauthorize`). `actor_at` gives the actor at an address as the
+/// the per-visa verdict of a journal plan that revokes the visas its own
+/// change invalidates (`journal::reauthorize`, `journal::refresh`). `actor_at` gives the actor at an address as the
 /// caller judges it, so a plan can put the actor it is about to write in
 /// place of the one memory holds; `None` is an address with no actor.
 ///
@@ -1145,6 +1144,16 @@ impl VisaMgr {
         self.repo.list_visa_metadata().await
     }
 
+    /// The actors at either end of a live visa: those a change to what they
+    /// hold can revoke a visa of.
+    pub async fn actors_behind_live_visas(&self) -> HashSet<IpAddr> {
+        self.list_visa_metadata()
+            .await
+            .into_iter()
+            .flat_map(|(_, md)| [md.five_tuple.source_addr, md.five_tuple.dest_addr])
+            .collect()
+    }
+
     /// Mark every node of a visa `PendingRevoke`. Used by the visa sweep. See
     /// [db::VisaRepo::mark_visa_revoked].
     pub async fn mark_visa_revoked(&self, visa_id: u64) -> Result<bool, ServiceError> {
@@ -1214,7 +1223,8 @@ impl VisaMgr {
         }
     }
 
-    /// Re-evaluate an existing visa against the given policy snapshot. Rebuilds
+    /// Re-evaluate an existing visa against the given policy snapshot, with the
+    /// actors as held ([visa_verdict]). Test-only. Rebuilds
     /// the packet from the stored five-tuple, resolves both actors, and
     /// delegates the eval to the shared `evaluate_against_policy` function.
     ///
@@ -1236,6 +1246,7 @@ impl VisaMgr {
     /// `metadata.path` is treated as a revoke: rather than migrate a single visa
     /// id between paths in place, we revoke it and let the next actor comm
     /// install a fresh visa on the current route.
+    #[cfg(test)]
     pub async fn recheck_visa_allowed(
         &self,
         asm: &Assembly,
@@ -1297,28 +1308,6 @@ impl VisaMgr {
             return Ok(0);
         }
         let ids = self.get_visa_ids_for_actors(actor_addrs).await?;
-        Ok(self.revoke_visa_ids(&ids).await)
-    }
-
-    /// As [VisaMgr::remove_visas_for_actors], for actors that have vanished, but leaving
-    /// out bootstrap visas ([BOOTSTRAP_VISA_ZPL]). A joiner's bootstrap visas are minted
-    /// from the relay's peering before the joiner has an actor, so a departed node that
-    /// is rejoining has them while its old actor is gone: revoking them would cut it off
-    /// from the visa service it authenticates with. The sweep re-checks them against
-    /// the peering instead (zl-zipline#290).
-    ///
-    /// Returns the number of visas quarantined, as [VisaMgr::revoke_visa_ids] does.
-    pub async fn remove_visas_for_vanished_actors(
-        &self,
-        actor_addrs: &[IpAddr],
-    ) -> Result<u32, ServiceError> {
-        let mut ids = self.get_visa_ids_for_actors(actor_addrs).await?;
-        ids.retain(|id| {
-            !self
-                .repo
-                .get_visa_metadata_by_id(*id)
-                .is_ok_and(|md| md.zpl == BOOTSTRAP_VISA_ZPL)
-        });
         Ok(self.revoke_visa_ids(&ids).await)
     }
 

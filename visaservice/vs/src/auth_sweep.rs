@@ -13,6 +13,13 @@
 //!   install's generation by its deadline is queued as a disconnect naming
 //!   its session and the generation it owes ([journal::Due::Reauth]).
 //!
+//! - **Attribute change deadlines** ([sweep_change_deadlines]): what an
+//!   actor holds from a trusted service still unknown past the deadline an
+//!   invalidation stored ([crate::freshness]) is queued as an
+//!   [journal::AttributesUnknown], which revokes the visas that relied on it.
+//!
+//! It also runs the attribute refresher ([crate::attr_refresh]) beside them.
+//!
 //! A renewal or a re-authentication that lands before such a disconnect is
 //! applied supersedes it. An adapter's disconnect asks the node it was docked
 //! at to drop its authentication. An actor that still owes a
@@ -29,7 +36,8 @@
 //! committed actor write that leaves an authentication expiry earlier than
 //! that deadline, or that lands while a pass runs, wakes it from the actor
 //! store itself, whichever path wrote the actor; a policy install wakes it
-//! for its re-authentication deadline. Each pass is a plain async fn, so tests drive single
+//! for its re-authentication deadline, and an invalidation for its change
+//! deadlines. Each pass is a plain async fn, so tests drive single
 //! passes directly. Expired nodes are out of scope (operator decision on
 //! zipline#44): they are culled at startup by `actor_mgr::refresh_state`.
 
@@ -173,6 +181,76 @@ pub(crate) struct ReauthSweepStats {
 /// The earlier of two optional times.
 fn earliest(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
     a.into_iter().chain(b).min()
+}
+
+/// Queue an [journal::AttributesUnknown] for each change deadline that has
+/// passed ([crate::freshness::Freshness::due]), naming the actor's session as
+/// read, and wait for each outcome. Its plan supersedes it if the
+/// attributes are fresh by then. Returns the earliest deadline still to
+/// come, or a retry after [RETRY_AFTER] if one passed could not be carried
+/// out (refused, or not queued): it stays stored.
+pub(crate) async fn sweep_change_deadlines(asm: &Arc<Assembly>) -> Option<SystemTime> {
+    let (due, mut next) = asm.freshness.due(SystemTime::now());
+    let reader = asm.actor_mgr.actor_reader();
+    for (actor, deadline) in due {
+        let session = reader
+            .get_actor_by_zpr_addr(&actor)
+            .ok()
+            .and_then(|stored| actor_session(&stored).map(str::to_string));
+        let request = journal::AttributesUnknown {
+            actor,
+            session,
+            deadline,
+        };
+        let failed = match journal::attributes_unknown(asm, request, REQUESTER).await {
+            Ok(Outcome::Rejected(why)) => why,
+            // The session moved between the read and the plan: the deadline
+            // stays, for the new session.
+            Ok(Outcome::Superseded(why)) if why == journal::refresh::SESSION_MOVED => why,
+            Ok(_) => continue,
+            Err(e) => e.to_string(),
+        };
+        // The deadline stays stored: look at it again soon, not at the
+        // cadence.
+        warn!(target: ACTOR, "attribute change deadline of {actor}: not carried out: {failed}; retrying");
+        next = earliest(next, Some(SystemTime::now() + RETRY_AFTER));
+    }
+    next
+}
+
+/// Store the change deadlines a start owes, before the housekeeper runs:
+/// freshness is memory only, so what every actor holds from a trusted
+/// service is unknown at a start. For each trusted service the policy
+/// declares, the actors owed one are those a flush of it would owe
+/// ([journal::notice::owed_deadlines]): for a queryable service every actor
+/// behind a live visa, whatever it holds from it, nothing included (unknown
+/// means no); for any service every actor holding something from it (a
+/// credential-borne one's claims cannot be refreshed, only a renewal makes
+/// them known again, and an actor holding none has no token to judge). The
+/// read is taken under the held visa writes, as every operation that makes
+/// actors unknown takes it, though nothing writes a visa yet at a start.
+pub(crate) async fn start_change_deadlines(asm: &Assembly) {
+    let declared: Vec<(String, bool)> = asm
+        .policy_mgr
+        .get_current_snapshot()
+        .trusted_services()
+        .iter()
+        .map(|service| {
+            let source = service.get_source_id().to_string();
+            let queryable = asm.ts_mgr.source_is_queryable(&source) == Some(true);
+            (source, queryable)
+        })
+        .collect();
+    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
+    let behind = journal::notice::behind_live_visas(&visa_writes);
+    let mut stored = 0;
+    for (source, queryable) in &declared {
+        let owed = journal::notice::owed_deadlines(asm, source, *queryable, &behind);
+        journal::notice::store_change_deadlines(asm, &owed);
+        stored += owed.len();
+    }
+    drop(visa_writes);
+    info!(target: ACTOR, "start: {stored} attribute change deadline(s) stored");
 }
 
 /// Queue the disconnect of the actor at `addr`, ending `session`, for
@@ -571,7 +649,10 @@ fn instant_of(at: SystemTime) -> Instant {
 /// kicks the revocation reconciler (`event_mgr::reconcile_obligations`), the
 /// retry path for obligations a pass left pending (zl-zipline#289).
 pub(crate) fn spawn_housekeeper(asm: Arc<Assembly>, cadence: Duration) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    // The attribute refresher runs in the same task, so aborting the
+    // housekeeper stops it too.
+    let refresher = crate::attr_refresh::run(asm.clone());
+    let deadlines = async move {
         // The first pass is a cadence pass: it asks again for the
         // re-authentications a restart lost.
         let mut next_cadence = Instant::now();
@@ -580,16 +661,14 @@ pub(crate) fn spawn_housekeeper(asm: Arc<Assembly>, cadence: Duration) -> JoinHa
             let expiry = sweep_expired_auths(&asm).await;
             let cadence_due = Instant::now() >= next_cadence;
             let reauth = sweep_reauth_obligations(&asm, cadence_due).await;
+            let changes = sweep_change_deadlines(&asm).await;
             if cadence_due {
-                // Retry any revocation obligation a reconciler pass left
-                // pending (zl-zipline#289): no timer of its own.
-                asm.event_mgr.kick_reconcile();
                 next_cadence = Instant::now() + cadence;
             }
             let cadence_at =
                 SystemTime::now() + next_cadence.saturating_duration_since(Instant::now());
-            let wake_at =
-                earliest(expiry.next, reauth.next).map_or(cadence_at, |next| next.min(cadence_at));
+            let wake_at = earliest(earliest(expiry.next, reauth.next), changes)
+                .map_or(cadence_at, |next| next.min(cadence_at));
             // A write from here on that sets an earlier expiry wakes it; one
             // during the pass already left a wake, which ends this sleep at
             // once.
@@ -599,6 +678,9 @@ pub(crate) fn spawn_housekeeper(asm: Arc<Assembly>, cadence: Duration) -> JoinHa
                 () = asm.housekeeper.notify.notified() => {}
             }
         }
+    };
+    tokio::spawn(async move {
+        tokio::join!(refresher, deadlines);
     })
 }
 
@@ -653,6 +735,24 @@ mod tests {
             .iter()
             .map(|(actor, _)| *actor)
             .collect()
+    }
+
+    /// A change deadline whose operation could not be carried out (here the
+    /// journal has stopped) is looked at again after [RETRY_AFTER], not at
+    /// the next cadence: the pass asks for a prompt retry.
+    #[tokio::test]
+    async fn test_a_change_deadline_not_carried_out_is_retried_promptly() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let adapter: IpAddr = ADAPTER.parse().unwrap();
+        asm.freshness.set_deadline(adapter, SystemTime::now());
+        asm.journal.stop().await;
+        let before = SystemTime::now();
+        let next = sweep_change_deadlines(&asm).await;
+        let retry = next.expect("a retry is asked for");
+        assert!(
+            retry <= SystemTime::now() + RETRY_AFTER && retry >= before,
+            "retried promptly, at {retry:?}"
+        );
     }
 
     /// An adapter past its authentication expiry is disconnected by one
@@ -1643,7 +1743,7 @@ mod tests {
             renewed,
             None,
             false,
-            false,
+            Some(crate::freshness::Enrichment::default()),
             false,
             asm.cc.ident.clone(),
         );

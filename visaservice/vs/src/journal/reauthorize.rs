@@ -30,6 +30,7 @@ use crate::core_visas::is_core_flow;
 use crate::counters::CounterType;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
+use crate::freshness::Enrichment;
 use crate::logging::targets::JOURNAL;
 use crate::login_nonce::Reservation;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
@@ -43,6 +44,11 @@ pub const SESSION_ENDED: &str = "the actor's session ended while it was prepared
 /// actor the policy, changed since the caller prepared it: the node retries
 /// under the new state.
 pub const STATE_MOVED: &str = "the actor or the policy changed while it was prepared";
+
+/// Why a renewal of credential-borne claims is refused when what the actor
+/// holds from that provider is no longer fresh: the endpoint authenticates
+/// again.
+pub const CLAIMS_UNKNOWN: &str = "the session's claims are no longer current";
 
 /// A request to write the actor a `reauthorize` prepared.
 #[derive(Debug, Clone)]
@@ -59,11 +65,12 @@ pub struct Reauthorize {
     /// actor or a moved policy, which would leave the login in place: it
     /// reduces the stored actor instead ([logout_without_reauthorization]).
     pub logout: bool,
-    /// Whether `renewed` is a logout the caller reduced without re-enrichment
-    /// (its policy re-run failed): every live visa of the actor is then
-    /// revoked, and its trusted-service revisions are invalidated, so the
-    /// next refresh fetches every source again.
-    pub without_enrichment: bool,
+    /// What the renewal enriched (`crate::freshness`), or `None` for a logout
+    /// the caller reduced without re-enrichment (its policy re-run failed):
+    /// every live visa of the actor is then revoked, and what it holds from
+    /// every trusted service the policy declares is made unknown, so the
+    /// next refresh fetches it again.
+    pub enrichment: Option<Enrichment>,
     /// Whether the actor's namespace set changes (a login or a logout): its
     /// live visas are judged again. A renewal that keeps it has them judged
     /// only if it loses an attribute value ([attributes_dropped]).
@@ -83,7 +90,7 @@ impl Reauthorize {
         renewed: Actor,
         prepared_vinst: Option<u64>,
         logout: bool,
-        without_enrichment: bool,
+        enrichment: Option<Enrichment>,
         namespace_changed: bool,
         issuer: IdentIssuer,
     ) -> Self {
@@ -92,25 +99,34 @@ impl Reauthorize {
             renewed,
             prepared_vinst,
             logout,
-            without_enrichment,
+            enrichment,
             namespace_changed,
             issuer,
             written: Arc::default(),
         }
     }
 
-    /// Whether it may revoke visas of the actor: a logout, a namespace
-    /// change, an actor written without re-enrichment, or a renewal that
-    /// loses an attribute value ([attributes_dropped]). Decided from the
-    /// request alone, before the mark goes up: one that can revoke nothing
-    /// puts up no mark, so it refuses no overlapping visa request. A login or
-    /// renewal over a moved actor revokes nothing either (it is superseded),
-    /// and a logout over one is a logout.
-    fn may_revoke(&self) -> bool {
+    /// Whether it judges the actor's live visas again ([no_longer_allowed]):
+    /// a logout, a namespace change, an actor written without re-enrichment,
+    /// or a renewal that loses an attribute value ([attributes_dropped]).
+    /// Decided from the request alone, before the mark goes up. A login or
+    /// renewal over a moved actor revokes nothing (it is superseded), and a
+    /// logout over one is a logout.
+    fn judges(&self) -> bool {
         self.logout
             || self.namespace_changed
-            || self.without_enrichment
+            || self.enrichment.is_none()
             || attributes_dropped(&self.loaded, &self.renewed)
+    }
+
+    /// Whether its enrichment may shorten the validity the actor holds, so
+    /// it revokes the live visas that would outlive the new one
+    /// ([super::refresh::shortens]). Decided from memory before the mark
+    /// goes up: only the applier writes freshness.
+    fn shortens(&self, asm: &Assembly) -> bool {
+        self.enrichment
+            .as_ref()
+            .is_some_and(|enrichment| super::refresh::shortens(asm, &self.addr(), enrichment))
     }
 
     /// The actor's address.
@@ -191,8 +207,11 @@ impl Plan {
 /// commit, apply, under the interim locks in the order the disconnect takes
 /// them (`journal::disconnect::run`): the topology operation lock, the node
 /// commit lock, then the actor and visa stores' writes. The mark covers the
-/// actor's address, and goes up only if the reauthorize may revoke
-/// ([Reauthorize::may_revoke]): it can revoke only that actor's visas.
+/// actor's address, and goes up only if the reauthorize may revoke: it
+/// judges the actor's visas again ([Reauthorize::judges]) or may shorten its
+/// validity ([Reauthorize::shortens]). One that can revoke nothing puts up
+/// no mark, so it refuses no overlapping visa request; it can revoke only
+/// that actor's visas.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -204,7 +223,11 @@ pub(super) async fn run(
     let addr = request.addr();
     let _topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    let may_revoke = request.may_revoke();
+    let revisits = Revisits {
+        judges: request.judges(),
+        shortens: request.shortens(asm),
+    };
+    let may_revoke = revisits.judges || revisits.shortens;
     // Only a reauthorize that may revoke judges visas, so only it reads the
     // node's VSS registration.
     let vss_port = if may_revoke {
@@ -217,7 +240,7 @@ pub(super) async fn run(
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let (actors, visas) = (&actor_writes, &visa_writes);
-    let mut plan = plan(asm, request, may_revoke, vss_port, actors, visas);
+    let mut plan = plan(asm, request, revisits, vss_port, actors, visas);
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &addr,
@@ -271,7 +294,14 @@ pub(super) async fn run(
 
     if plan.outcome == Outcome::Applied {
         let revoked = plan.visas.as_ref().map_or(0, |visas| visas.count());
-        let actor = apply(asm, addr, plan, &actor_writes, &visa_writes);
+        let actor = apply(
+            asm,
+            request,
+            plan,
+            committed.position,
+            &actor_writes,
+            &visa_writes,
+        );
         info!(target: JOURNAL, "reauthorized {:?} at {addr}, {revoked} visas revoked (journal position {})", actor.get_cn(), committed.position);
         let _ = request.written.set(actor);
     } else {
@@ -312,16 +342,26 @@ pub(super) async fn registered_vss(asm: &Assembly, addr: IpAddr) -> Option<std::
     }
 }
 
+/// Which of the actor's live visas a reauthorize's plan revokes from: all of
+/// them, judged again, if it `judges` ([Reauthorize::judges]), and those
+/// that would outlive its validity if it `shortens` the one held
+/// ([Reauthorize::shortens]).
+struct Revisits {
+    judges: bool,
+    shortens: bool,
+}
+
 /// Decide the reauthorize from memory, with no I/O: whether it still applies
 /// and, if so, the actor it writes and every store key it changes. The caller
 /// holds the locks and the held writes [run] takes, and the mark over the
-/// actor if `may_revoke` ([Reauthorize::may_revoke]): only then are the
-/// actor's visas judged. `vss_port` is the port the node registered its VSS
-/// at, if any ([no_longer_allowed]).
+/// actor if it may revoke (`revisits`): only then are the actor's visas
+/// judged ([no_longer_allowed]) or checked against its new validity
+/// ([super::refresh::and_outliving]). `vss_port` is the port the node
+/// registered its VSS at, if any ([no_longer_allowed]).
 fn plan(
     asm: &Assembly,
     request: &Reauthorize,
-    may_revoke: bool,
+    revisits: Revisits,
     vss_port: Option<u16>,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
@@ -345,6 +385,20 @@ fn plan(
     if actor_session(&stored) != actor_session(&request.loaded) {
         return Plan::none(Outcome::Superseded(SESSION_ENDED.into()));
     }
+    // A renewal of credential-borne claims (OIDC) renews a session only while
+    // the claims it holds from that provider are fresh: a flush, a rebuilt
+    // store or a restart since ends the session, and the endpoint
+    // authenticates again (zl-zipline#322). Checked again here, on the
+    // applier, since one may have landed after the caller's check.
+    if !request.namespace_changed
+        && let Some(enrichment) = &request.enrichment
+        && enrichment
+            .credentials
+            .iter()
+            .any(|source| !asm.freshness.claims_are_fresh(&addr, source))
+    {
+        return Plan::none(Outcome::Rejected(CLAIMS_UNKNOWN.into()));
+    }
     // A renewal prepares without the locks (zl-zipline#247): another write of
     // the actor, or a policy install, may have landed since. A login or
     // renewal is then retried under the new state; a logout reduces the
@@ -354,11 +408,28 @@ fn plan(
         || request
             .prepared_vinst
             .is_some_and(|vinst| vinst != policy.vinst());
-    let (mut actor, without_enrichment) = match (moved, request.logout) {
-        (false, _) => (request.renewed.clone(), request.without_enrichment),
-        (true, false) => return Plan::none(Outcome::Superseded(STATE_MOVED.into())),
+    // What the renewal enriched is written only if it makes the actor fresh
+    // now, by the predicate every reader applies (`crate::freshness`): an
+    // input invalidated since it began supersedes a renewal, and a logout
+    // is then written without re-enrichment, as when the state moved.
+    let stale = match &request.enrichment {
+        Some(enrichment) if !moved => crate::attr_refresh::admits(
+            asm,
+            &request.renewed,
+            enrichment,
+            std::time::SystemTime::now(),
+        )
+        .err(),
+        _ => None,
+    };
+    let (mut actor, without_enrichment) = match (moved || stale.is_some(), request.logout) {
+        (false, _) => (request.renewed.clone(), request.enrichment.is_none()),
+        (true, false) => {
+            let why = stale.unwrap_or(STATE_MOVED);
+            return Plan::none(Outcome::Superseded(why.into()));
+        }
         (true, true) => {
-            info!(target: JOURNAL, "logout of {addr}: policy or actor changed; writing it without re-enrichment");
+            info!(target: JOURNAL, "logout of {addr}: policy, actor or its enrichment changed; writing it without re-enrichment");
             (
                 logout_without_reauthorization(&stored, policy.policy()),
                 true,
@@ -390,9 +461,34 @@ fn plan(
     // they are now is unknown, and a deny rule on one cannot be judged: it
     // revokes every live visa of the actor instead (unknown means no), and
     // the node asks again. Its core visas and bootstrap visas follow its
-    // join, not its attributes ([no_longer_allowed]).
-    let visas = if may_revoke {
-        let revoked = no_longer_allowed(asm, visa_writes, &actor, vss_port, !without_enrichment);
+    // join, not its attributes ([no_longer_allowed]). An enrichment that
+    // shortens the validity held revokes the visas that would outlive it.
+    let visas = if revisits.judges || revisits.shortens {
+        let mut revoked = if revisits.judges {
+            // The actor as it is written, judged as every end is: the claims
+            // it carries over from a provider it did not renew at their held
+            // validation, those it renewed as of this renewal.
+            let renewed = match &request.enrichment {
+                Some(enrichment) if !without_enrichment => enrichment.credentials.as_slice(),
+                _ => &[],
+            };
+            let judged = crate::attr_refresh::judged_renewing(asm, &actor, renewed);
+            no_longer_allowed(asm, visa_writes, &judged, vss_port, !without_enrichment)
+        } else {
+            Vec::new()
+        };
+        if let Some(enrichment) = request.enrichment.as_ref().filter(|_| !without_enrichment)
+            && revisits.shortens
+        {
+            revoked = super::refresh::and_outliving(
+                asm,
+                visa_writes,
+                revoked,
+                enrichment,
+                addr,
+                vss_port,
+            );
+        }
         match visa_writes.plan_revocation_of(&revoked) {
             Ok(visas) => Some(visas),
             Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
@@ -412,16 +508,24 @@ fn plan(
 }
 
 /// The live visas of `actor` (as its source or destination) that the current
-/// policy no longer allows with `actor` as it is about to be written, and
-/// every other actor as memory holds it. A visa that cannot be judged is
-/// revoked: unknown means no. A visa whose other actor is not stored (an
-/// anonymous AAA actor) is kept, as the sweep keeps it. The node's core
-/// visas (`core_visas::is_core_flow`; its VSS visa only at `vss_port`, the
-/// port it registered, and none if it registered none) are never revoked
-/// here: they follow its join, not its attributes, are revoked only when the
-/// join is over, and nothing renews one revoked. When `actor` was not re-enriched (`enriched`
-/// false), its trusted-service attributes are unknown, so every other visa
-/// is revoked unjudged, except a bootstrap visa, which its peering decides.
+/// policy no longer allows with `actor` as it is about to be written, and as
+/// the caller judged it, and every other actor as memory holds it, judged
+/// through the one predicate of freshness: the shape of every recheck of a
+/// live visa (a reauthorize, a join, a refresh result, a deadline).
+///
+/// - The node's core visas (`core_visas::is_core_flow`; its VSS visa only at
+///   `vss_port`, the port it registered, and none if it registered none) are
+///   never revoked here: they follow its join, not its attributes, are
+///   revoked only when the join is over, and nothing renews one revoked.
+/// - Unknown means no. When `actor` was not re-enriched (`enriched` false),
+///   its trusted-service attributes are unknown; and another stored end that
+///   fails the predicate ([crate::attr_refresh::is_fresh]) is unknown. Each
+///   such visa is revoked unjudged, except a bootstrap visa, which its
+///   peering decides ([revokes]).
+/// - The rest are judged, every other end with its credential-borne claims
+///   that are not fresh marked expired ([crate::attr_refresh::judged]). A
+///   visa that cannot be judged is revoked. A visa whose other actor is not
+///   stored (an anonymous AAA actor) is kept, as the sweep keeps it.
 pub(super) fn no_longer_allowed(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
@@ -434,12 +538,21 @@ pub(super) fn no_longer_allowed(
         .expect("a written actor has an address");
     let policy = asm.policy_mgr.get_current_snapshot();
     let reader = asm.actor_mgr.actor_reader();
+    let now = std::time::SystemTime::now();
+    // Whether the stored actor at `at`, another end of a visa, is unknown.
+    // One that is not stored, or does not decode, is left to the verdict.
+    let unknown = |at: &IpAddr| {
+        *at != addr
+            && reader
+                .get_actor_by_zpr_addr(at)
+                .is_ok_and(|other| !crate::attr_refresh::is_fresh(asm, &other, now))
+    };
     let actor_at = |at: &IpAddr| -> Result<Option<Actor>, ServiceError> {
         if *at == addr {
             return Ok(Some(actor.clone()));
         }
         match reader.get_actor_by_zpr_addr(at) {
-            Ok(actor) => Ok(Some(actor)),
+            Ok(other) => Ok(Some(crate::attr_refresh::judged(asm, &other))),
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -450,7 +563,9 @@ pub(super) fn no_longer_allowed(
         .filter(|(id, metadata)| {
             let bootstrap = metadata.zpl == BOOTSTRAP_VISA_ZPL;
             let core = is_core_flow(asm, &addr, vss_port, &metadata.five_tuple);
-            revokes(bootstrap, core, enriched, || {
+            let ft = &metadata.five_tuple;
+            let known = enriched && !unknown(&ft.source_addr) && !unknown(&ft.dest_addr);
+            revokes(bootstrap, core, known, || {
                 match visa_verdict(asm, metadata, &policy, actor_at) {
                     Ok(verdict) => Some(verdict),
                     Err(e) => {
@@ -464,13 +579,14 @@ pub(super) fn no_longer_allowed(
         .collect()
 }
 
-/// Whether a reauthorize revokes one of its actor's live visas. A core visa
-/// (`core`: on a VS-API or VSS flow) is kept, since it follows the join,
-/// unless it is a bootstrap visa (`bootstrap`), which shares the VS-API flow
-/// and is decided by its verdict (its peering). Any other visa of an actor
-/// written without re-enrichment (`enriched` false) is revoked unjudged:
-/// unknown means no. The rest are decided by `verdict`, called only then;
-/// `None` (it cannot be judged) revokes.
+/// Whether a recheck revokes a live visa. A core visa (`core`: on a VS-API
+/// or VSS flow) is kept, since it follows the join, unless it is a bootstrap
+/// visa (`bootstrap`), which shares the VS-API flow and is decided by its
+/// verdict (its peering). Any other visa with an end that is unknown
+/// (`enriched` false: an actor written without re-enrichment, or an end
+/// that fails the one predicate of freshness) is revoked unjudged: unknown
+/// means no. The rest are decided by `verdict`, called only then; `None`
+/// (it cannot be judged) revokes.
 pub(super) fn revokes(
     bootstrap: bool,
     core: bool,
@@ -494,8 +610,9 @@ pub(super) fn revokes(
 /// and memory.
 fn apply(
     asm: &Assembly,
-    addr: IpAddr,
+    request: &Reauthorize,
     plan: Plan,
+    position: u64,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Actor {
@@ -508,16 +625,30 @@ fn apply(
     if let Some(visas) = plan.visas {
         visa_writes.apply(visas);
     }
-    // A logout written without re-enrichment dropped trusted-service
-    // attributes it could not fetch again, possibly ones a deny rule depends
-    // on. Its commit revoked every visa of the actor; the next refresh
-    // fetches every source, and while one is still down a visa request is
-    // indeterminate and denied, rather than going ahead as if the dropped
-    // attributes were known to be absent (#63 review).
-    if plan.without_enrichment {
-        asm.ts_mgr.invalidate_actor_revisions(&addr);
+    let actor = plan.actor.expect("an applied reauthorize has its actor");
+    let addr = *actor
+        .get_zpr_addr()
+        .expect("a reauthorized actor has an address");
+    match (&request.enrichment, plan.without_enrichment) {
+        // What it holds from the trusted services is the renewal's
+        // enrichment (`crate::freshness`), which settles its deadline.
+        (Some(enrichment), false) => {
+            asm.freshness.accept(addr, enrichment);
+            super::refresh::settle(asm, &actor);
+        }
+        // A logout written without re-enrichment kept what it held from
+        // the trusted services, fetched for the identities it had before the
+        // logout (#63 review). Its commit revoked every visa of the actor;
+        // what it holds from them is unknown from this position on, until a
+        // refresh fetches it again.
+        _ => {
+            for service in asm.policy_mgr.get_current_snapshot().trusted_services() {
+                asm.freshness
+                    .invalidate(addr, service.get_source_id(), position);
+            }
+        }
     }
-    plan.actor.expect("an applied reauthorize has its actor")
+    actor
 }
 
 #[cfg(test)]
@@ -741,10 +872,33 @@ mod tests {
             actor,
             None,
             false,
-            false,
+            Some(Enrichment::default()),
             false,
             asm.cc.ident.clone(),
         )
+    }
+
+    /// A renewal whose enrichment was asked for other lookup identities than
+    /// the actor's anchors give at its apply is refused and writes nothing:
+    /// every operation that writes an enrichment applies the one predicate,
+    /// not only the refresh.
+    #[tokio::test]
+    async fn test_a_renewal_enriched_for_other_identities_is_refused() {
+        let z = LoggedIn::new("zode-g443r.zpr").await;
+        crate::test_helpers::register_ts(&z.asm, &[]);
+        let mut request = renewal_of(&z.asm, z.addr);
+        request.enrichment = Some(crate::test_helpers::enriched_for_another(&z.asm));
+        let outcome = reauthorize(&z.asm, OpId::mint(), request, z.addr, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        assert!(
+            !crate::test_helpers::fresh(&z.asm, &z.addr),
+            "an enrichment for other identities made the actor fresh"
+        );
     }
 
     /// A retry with the same identity gets the first outcome and writes
@@ -936,7 +1090,7 @@ mod tests {
                     &request.loaded,
                     asm.policy_mgr.get_current_snapshot().policy(),
                 );
-                request.without_enrichment = true;
+                request.enrichment = None;
             }
             reauthorize(&asm, OpId::mint(), request, addr, None)
                 .await

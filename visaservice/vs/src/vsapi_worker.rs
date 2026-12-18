@@ -2465,10 +2465,10 @@ mod tests {
 
     /// Behaviour 15 (zl-zipline#322): a node reconnecting at its live address
     /// through `authorize_connect` only gains a link. Its stored actor --
-    /// OIDC claims, their stamp and the session anchors included -- is left
-    /// exactly as it was.
+    /// OIDC claims and the session anchors included -- is left exactly as it
+    /// was, and so is what the visa service holds of its freshness.
     #[tokio::test]
-    async fn link_only_reconnect_changes_no_claims_stamp_or_anchors() {
+    async fn link_only_reconnect_changes_no_claims_or_anchors() {
         use crate::connection_control::tests::{
             oidc_base_claims, pinned_node_connect_request, pinned_oidc_node_fixture,
         };
@@ -2492,12 +2492,7 @@ mod tests {
                         .unwrap()
                 };
                 let before = stored().await;
-                assert!(
-                    before
-                        .get_attribute(&crate::trusted_services::claims_stamp_key("google"))
-                        .is_some(),
-                    "the node's claims are stamped"
-                );
+                let fetched_before = asm.freshness.fetched_at(&addr);
                 assert!(
                     before
                         .get_attribute(&crate::trusted_services::session_iat_key("google"))
@@ -2535,7 +2530,12 @@ mod tests {
                 assert_eq!(
                     stored().await,
                     before,
-                    "the stored node, its claims, stamp and anchors included, is unchanged"
+                    "the stored node, its claims and anchors included, is unchanged"
+                );
+                assert_eq!(
+                    asm.freshness.fetched_at(&addr),
+                    fetched_before,
+                    "a connect that writes no actor records no fetch"
                 );
             })
             .await;
@@ -3888,6 +3888,7 @@ mod tests {
             let approved = crate::connection_control::Approved {
                 actor: newcomer,
                 addr_source: "static",
+                enrichment: Default::default(),
             };
 
             let mut renewed = make_node_actor_defexp(NODE, "node-k3", "[fd5a:5052:3000::101]:1234");
@@ -3934,19 +3935,6 @@ mod tests {
         const NODE_B: &str = "fd5a:5052:3000::2";
         const ADAPTER: &str = "fd5a:5052:4000::a";
         const AAA: &str = "fd5a:5052:5000::1";
-
-        /// The next queued event that is not a reconciler kick: a disconnect kicks
-        /// the reconciler for the revocation obligation it records (zl-zipline#290).
-        fn try_recv_skipping_reconcile(
-            rx: &mut tokio::sync::mpsc::Receiver<VsEvent>,
-        ) -> Result<VsEvent, tokio::sync::mpsc::error::TryRecvError> {
-            loop {
-                match rx.try_recv() {
-                    Ok(VsEvent::Reconcile) => continue,
-                    other => return other,
-                }
-            }
-        }
 
         /// Assembly with event receiver, nodes A and B in the actor db, and
         /// the capnp handle node A holds from its authenticate call.
@@ -4261,7 +4249,7 @@ mod tests {
                             .is_none(),
                         "the self-disconnected node must be removed"
                     );
-                    match try_recv_skipping_reconcile(&mut event_rx) {
+                    match event_rx.try_recv() {
                         Ok(VsEvent::ActorLeaves(addr, _)) => assert_eq!(addr, node_a_addr),
                         other => panic!("expected ActorLeaves for the node, got {other:?}"),
                     }
@@ -4292,7 +4280,7 @@ mod tests {
                             .is_none(),
                         "the self-disconnected node must be removed"
                     );
-                    match try_recv_skipping_reconcile(&mut event_rx) {
+                    match event_rx.try_recv() {
                         Ok(VsEvent::ActorLeaves(addr, _)) => assert_eq!(addr, node_a_addr),
                         other => panic!("expected ActorLeaves for the node, got {other:?}"),
                     }
@@ -4336,7 +4324,7 @@ mod tests {
                         None,
                         "the adapter's docking entry must be gone"
                     );
-                    match try_recv_skipping_reconcile(&mut event_rx) {
+                    match event_rx.try_recv() {
                         Ok(VsEvent::ActorLeaves(addr, _)) => assert_eq!(addr, adapter_addr),
                         other => panic!("expected ActorLeaves for the adapter, got {other:?}"),
                     }
@@ -5957,8 +5945,6 @@ mod tests {
             zode_login(&asm, &cc, addr, &privkey, cn).await;
             let id = create_zode_files_visa(&asm, addr).await;
 
-            crate::event_mgr::reconcile_obligations(&asm).await;
-
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
             crate::journal::join::tests::join_actor(&asm, &fresh, reconnect)
                 .await
@@ -6093,7 +6079,6 @@ mod tests {
             zode_login(&asm, &cc, addr, &privkey, cn).await;
             let id = create_zode_files_visa(&asm, addr).await;
 
-            crate::event_mgr::reconcile_obligations(&asm).await;
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
             let fresh = with_stale_vinst(&asm, fresh);
             let result = crate::journal::join::tests::join_actor(&asm, &fresh, true)
@@ -7443,15 +7428,73 @@ mod tests {
                 .await;
         }
 
-        /// A policy or attribute sweep rechecks a bootstrap visa against what authorised it
-        /// -- the relay's policy peering with the joiner, and the joiner's CN -- never
-        /// against the route (g94 q1). A live peer's rejoin forgets its link reports, so the
-        /// joiner has no route until it reports again: a sweep in that window must keep the
-        /// new pair. Once policy drops the peering, or the joiner's CN, the next sweep
-        /// revokes the pair.
+        /// A change deadline that passes with the joiner's attributes from a queryable
+        /// trusted service unknown revokes its visas unjudged, but a bootstrap pair is
+        /// judged by its peering, never revoked unjudged: the peering holds, so the pair
+        /// is kept.
         #[tokio::test]
-        async fn a_sweep_keeps_a_bootstrap_pair_while_its_peering_holds() {
-            use crate::visa_reconciler::revalidate_visas;
+        async fn a_deadline_keeps_a_bootstrap_pair_its_peering_holds() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, relay, zode) = join_net().await;
+                    let bv = request(&handle_for(&asm, &relay).await, "zode.zpr")
+                        .await
+                        .expect("the bootstrap visas are granted");
+                    crate::test_helpers::register_ts(&asm, &[]);
+                    let deadline = std::time::SystemTime::now();
+                    asm.freshness.set_deadline(zode, deadline);
+                    let stored = asm.actor_mgr.get_actor_by_zpr_addr(&zode).await.unwrap();
+                    let session = stored
+                        .as_ref()
+                        .and_then(|actor| crate::connection_control::actor_session(actor))
+                        .map(str::to_string);
+                    let outcome = crate::journal::attributes_unknown(
+                        &asm,
+                        crate::journal::AttributesUnknown {
+                            actor: zode,
+                            session,
+                            deadline,
+                        },
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(outcome, crate::journal::Outcome::Applied);
+                    for id in ids(&bv.peer).into_iter().chain(ids(&bv.relay)) {
+                        for node in [&relay, &zode] {
+                            assert!(
+                                !revoked_on(&asm, id, node).await,
+                                "bootstrap visa {id} is kept on {node}: its peering holds"
+                            );
+                        }
+                    }
+                })
+                .await;
+        }
+
+        /// An operation that judges live visas rechecks a bootstrap visa against what
+        /// authorised it -- the relay's policy peering with the joiner, and the joiner's
+        /// CN -- never against the route (g94 q1). A live peer's rejoin forgets its link
+        /// reports, so the joiner has no route until it reports again: a verdict in that
+        /// window must keep the new pair. Once policy drops the peering, or the joiner's
+        /// CN, the verdict revokes the pair.
+        #[tokio::test]
+        async fn a_verdict_keeps_a_bootstrap_pair_while_its_peering_holds() {
+            use crate::visa_mgr::VisaRecheck;
+            /// The verdict on each live visa among `wanted` under the current
+            /// policy, with the actors as held.
+            async fn verdicts(asm: &Arc<Assembly>, wanted: &[u64]) -> Vec<(u64, VisaRecheck)> {
+                let psnap = asm.policy_mgr.get_current_snapshot();
+                let mut verdicts = Vec::new();
+                for (id, md) in asm.visa_mgr.list_visa_metadata().await {
+                    if wanted.contains(&id) {
+                        let verdict = asm.visa_mgr.recheck_visa_allowed(asm, &md, &psnap).await;
+                        verdicts.push((id, verdict.unwrap()));
+                    }
+                }
+                assert_eq!(verdicts.len(), wanted.len(), "every visa is live");
+                verdicts
+            }
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let relay: IpAddr = RELAY.parse().unwrap();
@@ -7481,12 +7524,10 @@ mod tests {
                             .expect("a live peer's rejoin is granted");
                         assert!(!asm.topo_mgr.link_up(&relay, &zode));
 
-                        let psnap = asm.policy_mgr.get_current_snapshot();
-                        assert_eq!(revalidate_visas(&asm, &psnap).await, 0);
-                        for id in ids(&bv.peer) {
+                        for (id, verdict) in verdicts(&asm, &ids(&bv.peer)).await {
                             assert!(
-                                !revoked_on(&asm, id, &relay).await,
-                                "the sweep kept bootstrap visa {id}: its peering holds"
+                                matches!(verdict, VisaRecheck::AllowSameRoute),
+                                "bootstrap visa {id} is kept: its peering holds"
                             );
                         }
 
@@ -7494,11 +7535,9 @@ mod tests {
                             .update_policy_from_container_bytes(withdrawn)
                             .await
                             .unwrap();
-                        let psnap = asm.policy_mgr.get_current_snapshot();
-                        assert_eq!(revalidate_visas(&asm, &psnap).await, 0);
-                        for id in ids(&bv.peer) {
+                        for (id, verdict) in verdicts(&asm, &ids(&bv.peer)).await {
                             assert!(
-                                revoked_on(&asm, id, &relay).await,
+                                matches!(verdict, VisaRecheck::Revoke),
                                 "bootstrap visa {id} revoked once policy withdrew it"
                             );
                         }

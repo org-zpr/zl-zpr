@@ -257,6 +257,21 @@ fn plan(asm: &Assembly, request: &Connect, position: u64, actor_writes: &HeldAct
     actor
         .add_attribute(Attribute::builder(key::ZPR_ADDR).value(addr.to_string()))
         .expect("an address attribute is valid");
+    // A connect is admitted on what its approval enriched: only if that
+    // makes the actor fresh now, by the predicate every reader applies
+    // (`crate::freshness`). An input of the enrichment invalidated since it
+    // began, a notice naming an identity of an actor not yet stored
+    // included, supersedes it: the node retries with a new one. A node's
+    // connect over a link writes no actor, but adds a link on that approval,
+    // so it is held to the same predicate.
+    if let Err(why) = crate::attr_refresh::admits(
+        asm,
+        &actor,
+        &request.approved.enrichment,
+        std::time::SystemTime::now(),
+    ) {
+        return Plan::none(Outcome::Superseded(why.into()), drawn);
+    }
     let planned = if actor.is_node() {
         plan_node(asm, request.via, actor)
     } else {
@@ -366,6 +381,17 @@ fn apply(
             asm.counters.incr(CounterType::HostnameClaimRejected);
         }
         actor_writes.apply(actors);
+        // What the adapter holds from its trusted services is what the
+        // connect's approval enriched (`crate::freshness`), which settles
+        // its deadline. A node's connect writes no actor: it keeps what its
+        // join enriched. Unlike a refresh, a reauthorize or a join, a
+        // connect cannot shorten the validity of an actor with live visas
+        // ([super::refresh::and_outliving]): an adapter takes an address no
+        // record holds ([plan_adapter]), and the removal of the actor there
+        // before revoked its visas. The visa service's own adapter, which
+        // replaces its record, is never looked up.
+        asm.freshness.accept(addr, &request.approved.enrichment);
+        super::refresh::settle(asm, &actor);
     }
     if actor.is_node() {
         let snapshot = asm.policy_mgr.get_current_snapshot();
@@ -418,12 +444,64 @@ mod tests {
         let approved = Approved {
             actor,
             addr_source: "static",
+            enrichment: Default::default(),
         };
         (
             asm,
             db,
             Connect::new(approved, via.parse().unwrap(), session),
         )
+    }
+
+    /// A connect whose enrichment was asked for other lookup identities than
+    /// the actor's anchors give at its apply is refused, and records no
+    /// enrichment.
+    #[tokio::test]
+    async fn test_a_connect_enriched_for_other_identities_is_refused() {
+        let (asm, _db, mut request) = fixture("fd5a:5052:c0::43", "fd5a:5052:90de::443").await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        request.approved.enrichment = crate::test_helpers::enriched_for_another(&asm);
+        let outcome = connect(&asm, request).await.unwrap();
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        let adapter: IpAddr = "fd5a:5052:90de::443".parse().unwrap();
+        assert_eq!(
+            asm.freshness.fetched_at(&adapter),
+            None,
+            "a stamp is written"
+        );
+    }
+
+    /// A connect whose enrichment began before a change notice naming its
+    /// lookup identity, and applies after it, is refused and records no
+    /// enrichment: the notice could not name an actor not yet stored, so
+    /// only the order of the two says the answer may be the old one.
+    #[tokio::test]
+    async fn test_a_connect_enriched_before_a_notice_naming_its_identity_is_refused() {
+        let (asm, _db, mut request) = fixture("fd5a:5052:c0::45", "fd5a:5052:90de::445").await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        request.approved.enrichment = crate::test_helpers::enrichment_for(
+            &asm,
+            &request.approved.actor,
+            asm.journal.applied(),
+        );
+        assert_eq!(
+            crate::test_helpers::notice_naming_identity(&asm, key::CN, "adapter-357c").await,
+            Outcome::Applied
+        );
+        let outcome = connect(&asm, request).await.unwrap();
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        let adapter: IpAddr = "fd5a:5052:90de::445".parse().unwrap();
+        assert_eq!(
+            asm.freshness.fetched_at(&adapter),
+            None,
+            "a stamp is written"
+        );
     }
 
     /// Park the connect of `adapter` through `via` at `point` and "crash"
@@ -640,6 +718,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A node's connect through another node is an admission too: one whose
+    /// enrichment began before a change notice naming its lookup identity is
+    /// refused by the predicate before anything else is decided, though it
+    /// writes no actor, so no link is added on an approval that used it.
+    #[tokio::test]
+    async fn test_a_node_connect_enriched_before_a_notice_naming_its_identity_is_refused() {
+        let (asm, db, mut request) = fixture("fd5a:5052:c0::35", "fd5a:5052:90de::35").await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        request.approved.actor =
+            make_node_actor_defexp("fd5a:5052:c0::36", "node-c0-36", "[fd5a:5052::1]:1");
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        request
+            .approved
+            .actor
+            .add_attribute(Attribute::builder(key::VINST).value(vinst.to_string()))
+            .unwrap();
+        request.approved.enrichment = crate::test_helpers::enrichment_for(
+            &asm,
+            &request.approved.actor,
+            asm.journal.applied(),
+        );
+        assert_eq!(
+            crate::test_helpers::notice_naming_identity(&asm, key::CN, "node-c0-36").await,
+            Outcome::Applied
+        );
+        let before = db.dump(&["actor:", "node:", "link"]);
+        let outcome = connect(&asm, request).await.unwrap();
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(db.dump(&["actor:", "node:", "link"]), before);
     }
 
     /// A node connecting through another node must have joined: one that

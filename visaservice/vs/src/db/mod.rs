@@ -9,7 +9,6 @@ mod link;
 mod node;
 mod policy;
 mod reauth;
-mod revocation;
 mod visa;
 
 pub use actor::{ActorChange, ActorReader, ActorRepo, HeldActorWrites, Role, ServiceEntry};
@@ -25,7 +24,6 @@ pub use link::LinkRepo;
 pub use node::{Node, NodeRepo};
 pub use policy::PolicyRepo;
 pub use reauth::{ReauthObligation, ReauthRepo};
-pub use revocation::{Obligation, RevocationRepo};
 pub(crate) use visa::PURGE_MIN_INTERVAL;
 pub use visa::{
     CommitState, HeldVisaWrites, NodeVisaState, VisaMetadata, VisaMint, VisaRepo, VisaRevocation,

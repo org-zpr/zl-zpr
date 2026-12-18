@@ -11,7 +11,6 @@ use crate::deny_log::DenyLog;
 use crate::event_mgr::EventMgr;
 use crate::net_mgr::NetMgr;
 use crate::policy_mgr::PolicyMgr;
-use crate::revocation::RevocationLedger;
 use crate::topology_mgr::TopologyMgr;
 use crate::trusted_services::TrustedServicesMgr;
 use crate::visa_mgr::VisaMgr;
@@ -64,13 +63,17 @@ pub struct Assembly {
     /// holds it too, and wakes it for an earlier authentication expiry at
     /// every actor write. See [crate::auth_sweep::Wake].
     pub housekeeper: Arc<crate::auth_sweep::Wake>,
-    /// Durable visa-revocation obligations and the barrier that orders their writers
-    /// against the reconciler (zl-zipline#289). See [crate::revocation].
-    pub revocations: Arc<RevocationLedger>,
     /// The control journal: the queue and the applier that carry out control
     /// operations, and the in-progress mark the visa path checks. See
     /// [crate::journal].
     pub journal: crate::journal::Journal,
+    /// How fresh every actor's attributes are, by trusted service, and the
+    /// change deadlines. Written only by the journal's applier. See
+    /// [crate::freshness].
+    pub freshness: crate::freshness::Freshness,
+    /// The actors the visa path nudged for an attribute refresh. See
+    /// [crate::attr_refresh].
+    pub refresher: crate::attr_refresh::Refresher,
     /// The bootstrap-key denylist, held in memory: loaded at startup and
     /// changed only by the journal's denylist operations. See
     /// [crate::db::BootstrapDenylist].
@@ -240,7 +243,6 @@ pub mod tests {
             let (tx, _rx) = mpsc::channel(100);
             tx
         };
-        let db_handle_for_tests = db_handle.clone();
 
         // Every assembly holds the instance lock, as the visa service does: a
         // journal commit is fenced on it. One identity for every test assembly,
@@ -273,15 +275,13 @@ pub mod tests {
         let ts_mgr = Arc::new(TrustedServicesMgr::new());
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
-        let mark = Arc::new(crate::journal::mark::InvalidationMark::default());
-        let journal = crate::journal::Journal::load(db_handle.clone(), mark.clone(), instance)
+        let journal = crate::journal::Journal::load(db_handle.clone(), instance)
             .await
             .expect("the journal loads");
         let denylist = crate::db::BootstrapDenylist::load(db_handle.as_ref())
             .await
             .expect("the denylist loads");
         let policy_actor_reader = actor_repo.reader();
-        let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
         let policy_mgr = match initial_policy {
             None => {
@@ -336,12 +336,9 @@ pub mod tests {
             node_topologies: Default::default(),
             auth_requests: Default::default(),
             housekeeper,
-            revocations: Arc::new(RevocationLedger::new(
-                db_handle_for_tests.clone(),
-                ledger_actor_reader,
-                mark,
-            )),
             journal,
+            freshness: Default::default(),
+            refresher: Default::default(),
             denylist,
         };
         (asm, event_rx)

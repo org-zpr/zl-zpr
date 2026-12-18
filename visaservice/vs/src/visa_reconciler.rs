@@ -1,90 +1,13 @@
-//! Visa reconciliation: re-evaluate live visas against a policy snapshot and queue
-//! revocations for the ones that no longer hold.
-//!
-//! Split out of `event_mgr` because this is visa lifecycle policy, not event
-//! coordination -- the operation spans actors, policy, topology, and visa
-//! persistence. `event_mgr` still owns the *ordering* of a reconcile pass (refresh
-//! attributes, then sweep); this module owns the sweep itself.
+//! Visa reconciliation at startup: revoke the live visas whose recorded path
+//! crosses a link that is down, or a node that is no longer transit-capable,
+//! and those the loaded policy no longer allows ([revoke_visa_ids]).
 
 use std::sync::Arc;
 
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::assembly::Assembly;
 use crate::logging::targets::VISA;
-use crate::policy_mgr::PolicySnapshot;
-use crate::visa_mgr::VisaRecheck;
-
-/// Sweep every live visa and re-evaluate it against the given policy snapshot,
-/// with the actors as stored. Denied visas (and visas whose route moved) are marked
-/// `PendingRevoke` on all their nodes ([VisaMgr::mark_visa_revoked]) so VSS
-/// housekeeping revokes them. An allowed visa is left as it is: a revoke an earlier
-/// sweep queued stays queued, and the node simply re-requests to get a fresh
-/// decision. Every visa is checked: whatever changed (policy, attributes), any of
-/// them may no longer hold.
-///
-/// Visas whose actors can't be resolved are skipped (not revoked; the reconciler
-/// revokes those of actors it knows to be gone). A revoke is only applied while
-/// `psnap` is still the live policy generation -- otherwise a newer pass is coming
-/// and it decides.
-///
-/// Returns the number of visas the sweep could not decide or record (a re-check
-/// error, or a failed revoke write). Those are logged either way; the reconciler
-/// keeps its obligations pending while any are left (zl-zipline#289).
-pub(crate) async fn revalidate_visas(asm: &Arc<Assembly>, psnap: &PolicySnapshot) -> u32 {
-    let target_vinst = psnap.vinst();
-    let snapshot = asm.visa_mgr.list_visa_metadata().await;
-
-    // Some numbers for logging purposes.
-    let total = snapshot.len();
-    let mut allowed = 0u32;
-    let mut revoked = 0u32;
-    let mut skipped_stale = 0u32;
-    let mut skipped_unresolved = 0u32;
-    let mut failed = 0u32;
-
-    for (visa_id, metadata) in snapshot {
-        match asm
-            .visa_mgr
-            .recheck_visa_allowed(asm, &metadata, psnap)
-            .await
-        {
-            Ok(VisaRecheck::SkipUnresolvedActor) => {
-                skipped_unresolved += 1;
-                debug!(target: VISA, "visa sweep: visa {visa_id} actor unresolved, skipping");
-            }
-            Ok(VisaRecheck::AllowSameRoute) => allowed += 1,
-            Ok(VisaRecheck::Revoke) => {
-                // Denied, or allowed but rerouted. Only apply while target_vinst
-                // is still the live policy; otherwise a newer sweep is coming and
-                // will make the decision.
-                if asm.policy_mgr.get_current_snapshot().vinst() != target_vinst {
-                    skipped_stale += 1;
-                    continue;
-                }
-                match asm.visa_mgr.mark_visa_revoked(visa_id).await {
-                    Ok(_) => revoked += 1,
-                    Err(e) => {
-                        failed += 1;
-                        warn!(target: VISA, "visa sweep: failed to record deny for visa {visa_id}: {e}")
-                    }
-                }
-            }
-            Err(e) => {
-                failed += 1;
-                warn!(target: VISA, "visa sweep: error re-checking visa {visa_id}: {e}");
-            }
-        }
-    }
-
-    // Note that this sweep just manipulates the desired state of the visas. The
-    // actual revocations happen asynchronously in VSS housekeeping.
-    info!(
-        target: VISA,
-        "visa sweep vinst={target_vinst}: total={total} allowed={allowed} revoked={revoked} skipped_stale={skipped_stale} skipped_unresolved={skipped_unresolved} failed={failed}"
-    );
-    failed
-}
 
 /// Revoke every live visa whose path crosses the link between nodes `a` and `b` (either
 /// direction), because link-state reports say that link is down (zl-zipline#224).
@@ -124,35 +47,45 @@ pub(crate) async fn revoke_visas_through_non_transit(asm: &Arc<Assembly>) -> Res
 }
 
 /// Revoke every live visa whose recorded node path (`VisaMetadata.path`) satisfies
-/// `affected`. `why` names the cause in the logs.
-///
-/// Each such visa is marked `PendingRevoke` on all its nodes through the ungated
-/// [VisaMgr::mark_visa_revoked] -- the same path the attribute sweep uses -- so VSS
-/// housekeeping revokes it and the flow re-requests, getting a route that avoids the
-/// cause. A visa with no recorded path is never affected.
-///
-/// Every affected visa is attempted even if some writes fail. A visa whose write fails
-/// is quarantined ([VisaMgr::quarantine]): withheld from distribution and retried on
-/// every pending-visa read. Returns `Ok(marked)` when every write succeeded, or
-/// `Err(failed)` with the number quarantined.
-///
-/// [VisaMgr::quarantine]: crate::visa_mgr::VisaMgr::quarantine
-///
-/// [VisaMgr::mark_visa_revoked]: crate::visa_mgr::VisaMgr::mark_visa_revoked
+/// `affected` ([revoke_visa_ids]), so the flow re-requests and gets a route that
+/// avoids the cause. A visa with no recorded path is never affected. `why` names the
+/// cause in the logs.
 async fn revoke_visas_on_paths(
     asm: &Arc<Assembly>,
     why: &str,
     affected: impl Fn(&[std::net::IpAddr]) -> bool,
 ) -> Result<usize, usize> {
+    let ids: Vec<u64> = asm
+        .visa_mgr
+        .list_visa_metadata()
+        .await
+        .into_iter()
+        .filter(|(_, metadata)| metadata.path.as_deref().is_some_and(&affected))
+        .map(|(visa_id, _)| visa_id)
+        .collect();
+    revoke_visa_ids(asm, why, &ids).await
+}
+
+/// Revoke the visas `ids`, each marked `PendingRevoke` on all its nodes
+/// through the ungated [VisaMgr::mark_visa_revoked], so VSS housekeeping
+/// revokes it and the flow re-requests. `why` names the cause in the logs.
+///
+/// Every visa is attempted even if some writes fail. A visa whose write
+/// fails is quarantined ([VisaMgr::quarantine]): withheld from distribution
+/// and retried on every pending-visa read. Returns `Ok(marked)` when every
+/// write succeeded, or `Err(failed)` with the number quarantined.
+///
+/// [VisaMgr::quarantine]: crate::visa_mgr::VisaMgr::quarantine
+///
+/// [VisaMgr::mark_visa_revoked]: crate::visa_mgr::VisaMgr::mark_visa_revoked
+pub(crate) async fn revoke_visa_ids(
+    asm: &Arc<Assembly>,
+    why: &str,
+    ids: &[u64],
+) -> Result<usize, usize> {
     let mut revoked = 0;
     let mut failed = 0;
-    for (visa_id, metadata) in asm.visa_mgr.list_visa_metadata().await {
-        let Some(path) = &metadata.path else {
-            continue;
-        };
-        if !affected(path) {
-            continue;
-        }
+    for visa_id in ids.iter().copied() {
         match asm.visa_mgr.mark_visa_revoked(visa_id).await {
             Ok(true) => revoked += 1,
             Ok(false) => {} // already being revoked
@@ -164,7 +97,7 @@ async fn revoke_visas_on_paths(
             }
         }
     }
-    info!(target: VISA, "{why}: revoked {revoked} visa(s) on it, {failed} failed");
+    info!(target: VISA, "{why}: revoked {revoked} visa(s), {failed} failed");
     if failed == 0 {
         Ok(revoked)
     } else {
@@ -176,107 +109,8 @@ async fn revoke_visas_on_paths(
 mod tests {
     use super::*;
 
-    use crate::assembly::tests::{make_policy, new_assembly_for_tests};
     use crate::test_helpers::{build_sweep_asm, create_sweep_visa};
     use std::net::IpAddr;
-
-    /// #63 review: an actor-store read error is a sweep failure, not an
-    /// unresolved actor -- otherwise a logout's sweep could report success and
-    /// stop retrying while a visa it should revoke stays live. Actor reads come
-    /// from memory (zl-zipline#347), so the read error is an undecodable record.
-    #[tokio::test]
-    async fn test_actor_read_error_counts_as_sweep_failure() {
-        let (asm, _event_rx, db) =
-            crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
-        let (asm, node_a) = crate::test_helpers::build_sweep_asm_on(asm, false).await;
-        create_sweep_visa(&asm, &node_a, 0).await;
-        crate::test_helpers::make_actor_records_undecodable(&asm, &db).await;
-
-        let psnap = asm.policy_mgr.get_current_snapshot();
-        let failures = revalidate_visas(&asm, &psnap).await;
-        assert_eq!(failures, 1, "the unreadable actor must count as a failure");
-    }
-
-    /// A denied visa is marked PendingRevoke on its holder node (target policy
-    /// still live). Uses the no-route assembly so eval falls out as a deny.
-    #[tokio::test]
-    async fn test_sweep_denied_visa_marked_pending_revoke() {
-        let (asm, node_a) = build_sweep_asm(false).await;
-        let id = create_sweep_visa(&asm, &node_a, 0).await;
-
-        let psnap = asm.policy_mgr.get_current_snapshot();
-        revalidate_visas(&asm, &psnap).await;
-
-        let revoke_ids = asm
-            .visa_mgr
-            .get_pending_revoke_visa_ids_for_node(&node_a)
-            .await
-            .unwrap();
-        assert_eq!(revoke_ids, vec![id]);
-    }
-
-    /// An unresolvable actor leaves the visa untouched (skipped, not revoked).
-    #[tokio::test]
-    async fn test_sweep_unresolved_actor_leaves_visa_untouched() {
-        let asm = Arc::new(new_assembly_for_tests(None).await);
-        let node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
-        // Five-tuple addrs (::4000::a/b) have no actors in the DB → unresolved.
-        let id = create_sweep_visa(&asm, &node, 0).await;
-
-        let psnap = asm.policy_mgr.get_current_snapshot();
-        revalidate_visas(&asm, &psnap).await;
-
-        // Still held as PendingInstall (untouched); nothing marked for revoke.
-        let pending = asm
-            .visa_mgr
-            .get_pending_visa_ids_for_node(&node)
-            .await
-            .unwrap();
-        assert_eq!(pending, vec![id]);
-        assert!(
-            asm.visa_mgr
-                .get_pending_revoke_visa_ids_for_node(&node)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    /// A deny whose target vinst is no longer the live policy generation is
-    /// skipped (a newer sweep is coming): no revoke is marked.
-    #[tokio::test]
-    async fn test_sweep_denied_but_stale_target_skips() {
-        let (asm, node_a) = build_sweep_asm(false).await;
-        let id = create_sweep_visa(&asm, &node_a, 0).await;
-
-        // Snapshot the current (stale) generation, then bump the live policy so
-        // get_current_snapshot().vinst() moves past the snapshot's vinst.
-        let stale_psnap = asm.policy_mgr.get_current_snapshot();
-        asm.policy_mgr
-            .update_policy_from_container_bytes(make_policy("2024-01-02T00:00:00Z", 2, Some("m")))
-            .await
-            .unwrap();
-        assert!(asm.policy_mgr.get_current_snapshot().vinst() > stale_psnap.vinst());
-
-        revalidate_visas(&asm, &stale_psnap).await;
-
-        // No revoke marked; the visa stays PendingInstall.
-        assert!(
-            asm.visa_mgr
-                .get_pending_revoke_visa_ids_for_node(&node_a)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let pending = asm
-            .visa_mgr
-            .get_pending_visa_ids_for_node(&node_a)
-            .await
-            .unwrap();
-        assert_eq!(pending, vec![id]);
-    }
-
-    // --- Revoke on link down (zl-zipline#224) ---
 
     /// A visa whose path crosses the downed link is marked PendingRevoke; a visa that
     /// does not cross it is left alone.

@@ -29,8 +29,9 @@
 #      user.zpr.authority = google, and the `contractor` visa carries
 #      traffic (zb -> Web on zc).
 #   2. Untargeted notify: `zpr-attr-server --notify` with no identity pairs
-#      posts the "everything changed" `{}` body (zipline#79); reconcile
-#      re-queries with UNCHANGED data and must converge — same attributes,
+#      posts the "everything changed" `{}` body (zipline#79); the visa
+#      service's refresher re-queries with UNCHANGED data and must converge
+#      — same attributes,
 #      no spurious revocation, connectivity intact. This leg runs before
 #      the data edit on purpose: "no spurious revocation" is only provable
 #      while the data still vends the tag.
@@ -38,8 +39,9 @@
 #      restarted on the edited JSON — the reference server loads its data
 #      once at startup), then a TARGETED notify (user.sub=user-a) with a
 #      `Permission::Notify` key bound to the zipline service id (the
-#      zipline#79 V2 surface). The recorded revocation obligation's
-#      reconciler pass re-queries, the tag disappears, the visa is revoked, and a fresh
+#      zipline#79 V2 surface). The notice makes zb's actor due, the
+#      refresher re-queries, and the refresh result's commit drops the tag
+#      and revokes the visa (zl-zipline#360). A fresh
 #      connect attempt (ping) is denied, while the Zodes' device flows to
 #      the visa service still work.
 #   4. SKIP_NOTIFY=1 negative knob: skips ONLY the notify posts (both of
@@ -48,9 +50,9 @@
 #      assertion MUST fail inside its bounded poll window — proving leg 3
 #      depends on the queued change event, not on TTL expiry. A SKIP_NOTIFY
 #      run is therefore EXPECTED to end in FAILURE at "revocation". The
-#      poll window (REVOKE_POLL_SECS) is deliberately far under the
-#      fixture's 90 s attribute TTL so autonomous TTL-driven re-query
-#      cannot fake a pass.
+#      fixture's 300 s attribute TTL keeps the refresher's own refresh,
+#      which runs 45 s ahead of expiry, out of the poll window
+#      (REVOKE_POLL_SECS), so it cannot fake a pass.
 #
 # The vs admin TLS cert is minted at runtime with an IP SAN for the VS ZPR
 # address, signed by the pregen test CA — NOT emit_vs_config's pregen
@@ -85,9 +87,9 @@ ZPDUMP_BIN="${ZPDUMP_BIN:-$ZPR_TARGET_DIR/zpdump}"
 ATTR_PORT=8443
 
 # How long the revocation leg polls for the visa to go. Deliberately far
-# under the fixture's 90 s attribute TTL: in a SKIP_NOTIFY=1 run nothing
-# may revoke inside this window, and a window near the TTL would let an
-# autonomous TTL-driven re-query fake a pass.
+# under the fixture's 300 s attribute TTL, less the 45 s the refresher
+# refreshes ahead of expiry: in a SKIP_NOTIFY=1 run nothing may revoke
+# inside this window, and the refresher's own refresh would fake a pass.
 REVOKE_POLL_SECS=25
 
 if [ ! -e "$ZPR_ATTR_SERVER_BIN" ]; then
@@ -406,13 +408,13 @@ if [[ "$PASS" == 0 ]]; then
   plumbing_test "connect path" || PASS=1
 fi
 
-# The visa service's re-check after an attribute change (VS_SWEEP)
-# revoking a visa (VS_SWEEP_REVOKED), and zb dropping it (REVOKED), as in
-# zode-login-test.sh; the patterns are in lib/zode_funcs.sh. The actor
-# loses the tag first; the sweep that revokes the visa follows.
+# The visa service's re-check after an attribute change (VS_SWEEP: the
+# refresh result's commit) revoking a visa (VS_SWEEP_REVOKED), and zb
+# dropping it (REVOKED); the patterns are in lib/zode_funcs.sh. The commit
+# that drops the tag revokes the visa.
 
 #
-# Leg 2: untargeted notify with UNCHANGED data — reconcile must converge
+# Leg 2: untargeted notify with UNCHANGED data — the refresh must converge
 # with no spurious revocation. Runs before the data edit on purpose (see
 # header). Skipped under SKIP_NOTIFY so the negative run posts no
 # notifications at all.
@@ -423,9 +425,9 @@ if [[ "$PASS" == 0 ]]; then
   else
     echo "== 2. untargeted notify (empty body: everything changed, data unchanged)"
     # zode_ping's warm-up would hide a revoked visa that zb simply asks
-    # for again, so wait for the notify's sweep and count revocations on
-    # both sides too: none may happen. Earlier passes settle first, so their
-    # sweeps are not taken for the notify's.
+    # for again, so wait for the notify's refresh and count revocations on
+    # both sides too: none may happen. Earlier refreshes settle first, so
+    # theirs are not taken for the notify's.
     settle_sweeps vs.log "$VS_SWEEP"
     LEG2_ALL_SWEEPS=$(log_count vs.log "$VS_SWEEP")
     LEG2_SWEEPS=$(log_count vs.log "$VS_SWEEP_REVOKED")
@@ -433,11 +435,11 @@ if [[ "$PASS" == 0 ]]; then
     attr_notify || PASS=1
     if [[ "$PASS" == 0 ]]; then
       wait_log_after 30 vs.log "$VS_SWEEP" "$LEG2_ALL_SWEEPS" \
-        "the untargeted notify starts a visa sweep" || PASS=1
+        "the untargeted notify starts a refresh" || PASS=1
       sleep 2
       assert_user_actor "after untargeted notify" || PASS=1
       assert_log_count vs.log "$VS_SWEEP_REVOKED" "$LEG2_SWEEPS" \
-        "the untargeted notify's sweep revoked no visa" || PASS=1
+        "the untargeted notify's refresh revoked no visa" || PASS=1
       assert_log_count zb.log "$REVOKED" "$LEG2_REVOCATIONS" \
         "zb dropped no visa after the untargeted notify" || PASS=1
       zode_ping zb "$ZC_ZPR_ADDR" "zb still reaches Web after the untargeted notify" || PASS=1
@@ -469,7 +471,7 @@ if [[ "$PASS" == 0 ]]; then
   REVOCATIONS=$(log_count zb.log "$REVOKED")
   if [[ "$SKIP_NOTIFY" == 1 ]]; then
     echo "SKIP_NOTIFY=1: NOT posting the targeted notify — the revocation poll"
-    echo "below must now FAIL inside ${REVOKE_POLL_SECS}s (well under the 90s TTL),"
+    echo "below must now FAIL inside ${REVOKE_POLL_SECS}s (well before the refresh ahead of the 300s TTL),"
     echo "proving revocation rides on the queued change event, not TTL expiry."
   else
     echo "Targeted notify: user.sub=user-a changed"
@@ -489,11 +491,11 @@ if [[ "$PASS" == 0 ]]; then
 fi
 
 if [[ "$PASS" == 0 ]]; then
-  # Once the sweep has revoked the contractor visa and zb has dropped it, a
+  # Once the refresh has revoked the contractor visa and zb has dropped it, a
   # fresh connect attempt is DENIED: zb must ask for a new visa, which the
   # visa service refuses, and no echo is answered. Revoking that visa must
   # not take the fabric down.
-  wait_log_after 30 vs.log "$VS_SWEEP_REVOKED" "$SWEEPS" "the visa service's sweep revokes the contractor visa" || PASS=1
+  wait_log_after 30 vs.log "$VS_SWEEP_REVOKED" "$SWEEPS" "the visa service's refresh revokes the contractor visa" || PASS=1
   wait_log_after 10 zb.log "$REVOKED" "$REVOCATIONS" "zb drops the revoked visa" || PASS=1
   DENIALS=$(log_count vs.log "$EVAL_DENIED")
   zode_no_ping zb "$ZC_ZPR_ADDR" "a fresh zb -> Web connect is not answered (revocation)" || PASS=1

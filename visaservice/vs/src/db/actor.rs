@@ -614,6 +614,7 @@ impl ActorRepo {
     /// the write task once the write is done, committed or not, and is told
     /// whether it committed. See [ActorReader::write] for the rules it must
     /// follow (synchronous, memory only).
+    #[cfg(test)]
     pub async fn update_actor_then(
         &self,
         actor: &Actor,

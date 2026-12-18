@@ -662,7 +662,7 @@ impl Harness {
             asm.clone(),
             event_rx,
         ))];
-        asm.event_mgr.kick_reconcile();
+
         let vs_addr = asm.config.get_vs_addr();
         let me = crate::authenticate_self(asm.clone(), vs_addr)
             .await

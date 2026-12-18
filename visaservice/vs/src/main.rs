@@ -21,6 +21,7 @@ mod admin_apikeys;
 mod admin_service;
 mod apikey;
 mod assembly;
+mod attr_refresh;
 mod auth;
 mod auth_sweep;
 mod config;
@@ -32,6 +33,7 @@ mod db_worker;
 mod deny_log;
 mod error;
 mod event_mgr;
+mod freshness;
 mod http_util;
 mod journal;
 mod lan_candidates;
@@ -49,7 +51,6 @@ mod node_topology;
 mod oidc;
 mod packet;
 mod policy_mgr;
-mod revocation;
 mod router;
 mod signal_worker;
 mod topology_mgr;
@@ -86,7 +87,6 @@ use crate::logging::enable_logging;
 use crate::logging::targets::MAIN;
 use crate::net_mgr::NetMgr;
 use crate::policy_mgr::{PolicyMgr, SystemResolver};
-use crate::revocation::RevocationLedger;
 use crate::topology_mgr::TopologyMgr;
 use crate::trusted_services::TrustedServicesMgr;
 use crate::visa_mgr::VisaMgr;
@@ -447,21 +447,17 @@ async fn main() -> std::process::ExitCode {
             admin_api_keys.get_path().display());
     }
 
-    // The in-progress mark, set by the journal's applier and by the revocation
-    // ledger's passes, and checked by the visa path.
-    let mark = Arc::new(journal::mark::InvalidationMark::default());
-    let journal =
-        match journal::Journal::load(db_handle.clone(), mark.clone(), vslock_desc.clone()).await {
-            Ok(journal) => journal,
-            Err(e) => {
-                return exit_after_startup_error(
-                    &format!("failed to load the control journal: {e}"),
-                    || local_set.run_until(js.shutdown()),
-                    || release_held_locks(db_handle.as_ref()),
-                )
-                .await;
-            }
-        };
+    let journal = match journal::Journal::load(db_handle.clone(), vslock_desc.clone()).await {
+        Ok(journal) => journal,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to load the control journal: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
     let denylist = match db::BootstrapDenylist::load(db_handle.as_ref()).await {
         Ok(denylist) => denylist,
         Err(e) => {
@@ -473,11 +469,6 @@ async fn main() -> std::process::ExitCode {
             .await;
         }
     };
-    let revocations = Arc::new(RevocationLedger::new(
-        db_handle.clone(),
-        actor_repo.reader(),
-        mark,
-    ));
     let asm = Arc::new(Assembly {
         config: cfg.clone(),
         counters,
@@ -500,8 +491,9 @@ async fn main() -> std::process::ExitCode {
         node_topologies: Default::default(),
         auth_requests: Default::default(),
         housekeeper,
-        revocations,
         journal,
+        freshness: Default::default(),
+        refresher: Default::default(),
         denylist,
     });
 
@@ -546,19 +538,12 @@ async fn main() -> std::process::ExitCode {
     }
     js.spawn_local(signal_worker::launch(asm.clone()));
     js.spawn_local(event_mgr::launch(asm.clone(), event_rx));
-    // Freshness state is held in memory only, so a start trusts none of it: record
-    // one attribute obligation over every actor and queue its pass, which also
-    // satisfies the obligations a previous run left pending (a crash, or a sweep that
-    // had not completed) (zl-zipline#289). Fail closed if it cannot be recorded. The
-    // auth-expiry sweeper re-kicks from here on.
-    if let Err(e) = event_mgr::begin_startup_pass(&asm).await {
-        return exit_after_startup_error(
-            &format!("failed to record the startup revocation obligation: {e}"),
-            || local_set.run_until(js.shutdown()),
-            || asm.shutdown(),
-        )
-        .await;
-    }
+    // Attribute freshness is held in memory only, so a start trusts none of it:
+    // what every actor holds from a trusted service is unknown until refreshed,
+    // and the visas that rely on it are judged at a change deadline unless a
+    // refresh lands first (`docs/VS_CONTROL_JOURNAL.md`, "A start trusts no
+    // in-memory freshness").
+    auth_sweep::start_change_deadlines(&asm).await;
 
     // zl-zipline#285: hydration is done. Perform the initial
     // self-authorization, with a time limit, and only then start listening
@@ -1097,8 +1082,7 @@ async fn synchronize_state(
 /// Tear down what a node culled by [ActorMgr::refresh_state] leaves behind,
 /// once the `Assembly` exists (zipline#145). `refresh_state` deleted nothing
 /// (PR #46 review), so this owns the whole removal, adapters first:
-/// - the adapters' actor records, trusted-service revisions and pool
-///   addresses (`ConnectionControl::remove_departed_adapters`); that helper
+/// - the adapters' actor records and pool addresses (`ConnectionControl::remove_departed_adapters`); that helper
 ///   itself spares the VS's own adapter (zipline#167): the VS is running
 ///   right now, and its record is re-created only at startup or when its
 ///   adapter re-docks;
@@ -1162,6 +1146,9 @@ async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::Culle
 /// - zl-zipline#255: the visas whose path passes through a node that is no longer
 ///   transit-capable are revoked. A policy install revokes them in its own commit;
 ///   this check finds any a commit that stopped the applier left behind.
+/// - The visas the policy the start loaded no longer allows are revoked, judged as an
+///   install judges them (`journal::install::restored_visas_denied`): that policy may
+///   not be the one they were issued under, and no install runs at a start.
 ///
 /// A revocation write that fails quarantines the visa and is retried per visa
 /// (VisaMgr), so it does not fail startup.
@@ -1176,6 +1163,8 @@ async fn restore_topology(asm: &Arc<Assembly>, node_addrs: &[IpAddr]) -> Result<
         let _ = visa_reconciler::revoke_visas_over_link(asm, &a, &b).await;
     }
     let _ = visa_reconciler::revoke_visas_through_non_transit(asm).await;
+    let denied = journal::install::restored_visas_denied(asm).await?;
+    let _ = visa_reconciler::revoke_visa_ids(asm, "restored visa its policy denies", &denied).await;
     Ok(())
 }
 
@@ -1405,17 +1394,16 @@ mod restore_tests {
     /// Review on visaservice#65 (Copilot): the service stopped after installing a policy
     /// that took C's transit flag away and before that policy's pass revoked the visas
     /// through C. At the next start the router is rebuilt with the new transit set, so it
-    /// reports no change; the restore itself must revoke them. A visa that does not pass
-    /// through C is kept.
+    /// reports no change; the restore itself must revoke them. (That a visa not through C
+    /// survives the transit check is `visa_reconciler`'s test: at a start the policy
+    /// judgment revokes this fixture's other visas too, as their flow is not allowed.)
     #[tokio::test]
     async fn test_restore_revokes_restored_visas_through_a_node_that_lost_transit() {
         let (asm, a, b, c) = build_transit_asm().await;
         asm.topo_mgr.set_transit_nodes(&[c]);
         let routes = asm.topo_mgr.get_routes(&a, &b, None);
         let via_c = routes.iter().find(|r| r.links.len() == 2).unwrap();
-        let direct = routes.iter().find(|r| r.links.len() == 1).unwrap();
         let through_c = create_sweep_visa_on_route(&asm, &a, 0, via_c).await;
-        let a_to_b = create_sweep_visa_on_route(&asm, &a, 0, direct).await;
 
         // The install commits; the service stops before the pass runs.
         asm.policy_mgr
@@ -1442,7 +1430,38 @@ mod restore_tests {
             revoked.contains(&through_c),
             "the visa through C is revoked"
         );
-        assert!(!revoked.contains(&a_to_b), "a visa not through C is kept");
+    }
+
+    /// A start judges every visa it restores under the policy it loaded, as
+    /// an install judges them, before it listens: a visa issued under the
+    /// policy the store held, which the loaded one denies, is revoked.
+    #[tokio::test]
+    async fn test_a_start_revokes_restored_visas_its_policy_denies() {
+        use crate::journal::install::tests::{attr_visa_fixture, attrfile_spec, revoked};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(std::sync::Arc::new(crate::db::FakeDb::new()), dir.path()).await;
+        // The start loads a policy that allows only a blue client.
+        asm.policy_mgr
+            .update_policy_from_container_bytes(
+                crate::test_helpers::make_trusted_services_policy_allowing(
+                    &[attrfile_spec(3600)],
+                    &[("svc:web", 80)],
+                    Some(("user.color", "blue")),
+                ),
+            )
+            .await
+            .unwrap();
+        // Restart: the router comes back empty.
+        {
+            let ops = asm.topo_mgr.ops().await;
+            asm.topo_mgr.remove_node(&ops, &node).await;
+        }
+        restore_topology(&asm, &[node]).await.unwrap();
+        assert!(
+            revoked(&asm, node, visa).await,
+            "a restored visa its policy denies is kept"
+        );
     }
 }
 
@@ -1532,6 +1551,19 @@ mod self_authorize_within_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    /// The visa service's own actor is never looked up: its
+    /// self-authorization asks no trusted service, so an outage of one does
+    /// not keep the visa service from starting.
+    #[tokio::test]
+    async fn the_self_authorization_asks_no_trusted_service() {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let svc = crate::test_helpers::register_ts(&asm, &[("user.dept", "eng")]);
+        svc.fail.store(true, Ordering::SeqCst);
+        let me = authenticate_self(asm.clone(), asm.config.get_vs_addr()).await;
+        assert!(me.is_ok(), "{me:?}");
+        assert_eq!(svc.lookups.load(Ordering::SeqCst), 0, "a lookup was made");
+    }
 
     /// A self-authorization that succeeds is `Ok`.
     #[tokio::test]

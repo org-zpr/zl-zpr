@@ -642,8 +642,8 @@ pub(super) fn apply_teardown(
     }
     visa_writes.apply(teardown.visas);
     for removed in &teardown.removed {
-        // A later actor at a recycled address must not inherit these.
-        asm.ts_mgr.forget_actor_revisions(removed);
+        // A later actor at a recycled address must not inherit its freshness.
+        asm.freshness.forget(removed);
         if let Err(e) = asm.net_mgr.release_assigned(*removed) {
             warn!(target: JOURNAL, "failed to release ZPR address {removed}: {e}");
         }

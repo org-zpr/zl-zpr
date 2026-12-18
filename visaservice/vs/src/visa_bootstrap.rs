@@ -114,8 +114,8 @@ fn topology_peer_addr(
 /// the joiner, by the CN policy gives the joiner's address. These are the checks
 /// [request_bootstrap_visas] mints on ([is_relay], [topology_peer_addr]), and nothing else.
 ///
-/// A policy or attribute sweep rechecks a bootstrap visa with this instead of evaluating it
-/// as ordinary traffic (`VisaMgr::recheck_visa_allowed`): the visa was minted from the
+/// An operation that judges live visas rechecks a bootstrap visa with this instead of
+/// evaluating it as ordinary traffic (`visa_mgr::visa_verdict`): the visa was minted from the
 /// peering, not from policy evaluation, so the route and the joiner's link state play no
 /// part. They cannot: a live peer's rejoin forgets the joiner's link reports
 /// (`journal::bootstrap`), so the joiner has no route until it reports again, and a routed

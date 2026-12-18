@@ -13,7 +13,7 @@
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -167,68 +167,6 @@ impl CandidateState {
     }
 }
 
-/// The nodes whose login or renewal of their own actor (a `reauthorize` with
-/// an OIDC blob) is in progress (zl-zipline#247), each under the node session
-/// the renewal was made from; at most one per node session, so a node's
-/// overlapping OIDC renewals are serialized. A visa request's refresh of a
-/// node's attributes reads it under [PolicyMgr::node_commit_lock] and gives
-/// way, writing nothing, while a renewal of the node's current session
-/// prepares: otherwise the refresh could commit a change to the actor (a
-/// trusted-service attribute it re-fetched, say), and the renewal's
-/// commit-time recheck would then find the actor changed and refuse it. A renewal made under a session since
-/// replaced (a reconnect) can no longer commit, so it holds up neither the
-/// refresh nor the new session's renewals. It is a marker, not a lock:
-/// nothing waits on it, policy publication never reads it, and the
-/// reconciler's refreshes ignore it (`actor_attributes::DuringRenewal`).
-#[derive(Default)]
-pub(crate) struct SelfRenewals {
-    in_progress: std::sync::Mutex<HashSet<(IpAddr, String)>>,
-}
-
-impl SelfRenewals {
-    /// Mark a renewal of `node`'s own actor under node session `session` in
-    /// progress until the returned marker is dropped -- also when the
-    /// renewal's future is cancelled. `None` when one is in progress already.
-    pub(crate) fn try_begin(&self, node: IpAddr, session: &str) -> Option<SelfRenewalMarker<'_>> {
-        let key = (node, session.to_string());
-        // Lazily built: a marker dropped here would unmark the node, and its
-        // drop takes the lock this statement still holds.
-        let inserted = self.marked().insert(key.clone());
-        inserted.then(|| SelfRenewalMarker {
-            renewals: self,
-            key,
-        })
-    }
-
-    /// Whether a renewal of `node`'s own actor under node session `session`
-    /// is in progress.
-    pub(crate) fn in_progress(&self, node: IpAddr, session: &str) -> bool {
-        self.marked().contains(&(node, session.to_string()))
-    }
-
-    /// The marked node sessions. A poisoned lock is recovered: the set is only
-    /// changed by single inserts and removes, and a marker's drop must not
-    /// panic.
-    fn marked(&self) -> std::sync::MutexGuard<'_, HashSet<(IpAddr, String)>> {
-        self.in_progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-/// One renewal in progress ([SelfRenewals::try_begin]); dropping it ends it.
-pub(crate) struct SelfRenewalMarker<'a> {
-    renewals: &'a SelfRenewals,
-    key: (IpAddr, String),
-}
-
-impl Drop for SelfRenewalMarker<'_> {
-    /// Unmark the node session; another session's mark is left alone.
-    fn drop(&mut self) {
-        self.renewals.marked().remove(&self.key);
-    }
-}
-
 pub struct PolicyMgr {
     state: ArcSwap<PolicyState>,
     /// The policy record, for a test that sets a policy up outside the
@@ -271,10 +209,6 @@ pub struct PolicyMgr {
     /// store: actor writes run detached (zl-zipline#327), so a holder cancelled
     /// mid-write may have released it with its write still in flight.
     pub(crate) node_commit_lock: tokio::sync::Mutex<()>,
-    /// The nodes whose renewal of their own actor is in progress; a visa
-    /// request's refresh of the node gives way to it (zl-zipline#247). Never
-    /// read by policy publication or the reconciler.
-    pub(crate) self_renewals: SelfRenewals,
     resolver: PolicyResolver,
     ts_mgr: Arc<TrustedServicesMgr>,
     /// Directory holding the `<service-id>.json` files for `api=file` trusted services.
@@ -308,32 +242,9 @@ pub struct PreparedPolicy {
     base_vinst: u64,
     /// The hash of the policy's container, which tells two installs apart.
     phash: String,
-    /// Each queryable store the candidate rebuilds, with how many flushes of
-    /// its trusted service had started before the install began preparing
-    /// ([Self::note_flushes]).
-    flushes: Vec<(Arc<dyn TrustedServiceInterface>, u64)>,
 }
 
 impl PreparedPolicy {
-    /// Record, from `before` (the flush counts taken before the install began
-    /// preparing, [crate::trusted_services::TrustedServicesMgr::flush_counts]),
-    /// those of the queryable trusted services the candidate rebuilds: the
-    /// stores that hold data read before a flush could reach them. A rebuilt
-    /// store whose attributes arrive with a credential (OIDC) is left out: it
-    /// starts at a fresh revision, which invalidates every claim validated
-    /// against the old store just as a flush would.
-    pub fn note_flushes(&mut self, before: &HashMap<String, u64>) {
-        self.flushes = self
-            .changed_stores()
-            .into_iter()
-            .filter(|store| store.lookup().is_some())
-            .map(|store| {
-                let count = before.get(store.get_source_id()).copied().unwrap_or(0);
-                (store, count)
-            })
-            .collect();
-    }
-
     /// The candidate as a snapshot, for a plan to judge against before it is
     /// published. Holding it starts nothing.
     pub fn snapshot(&self) -> PolicySnapshot {
@@ -373,15 +284,66 @@ impl PreparedPolicy {
             .collect()
     }
 
-    /// The ids of the trusted services whose declaration the candidate changes
-    /// against its base: rebuilt ([Self::changed_stores]) or no longer
-    /// declared. An install reads no attributes, so what they vouch for is
-    /// unknown to its plan; a removed service vouches for nothing at all.
-    pub fn changed_sources(&self) -> Vec<String> {
+    /// The ids of the trusted services the candidate rebuilds
+    /// ([Self::changed_stores]). An install reads no attributes, so what they
+    /// vouch for is unknown to its plan until a refresh fetches it again.
+    pub fn rebuilt_sources(&self) -> &[String] {
+        &self.candidate.rebuilt
+    }
+
+    /// The ids of the trusted services the candidate rebuilds
+    /// ([Self::rebuilt_sources]) that are queryable: an install keeps their
+    /// holders unknown until a refresh fetches from the published store.
+    pub fn rebuilt_queryable_sources(&self) -> Vec<String> {
+        self.rebuilt_of_kind(true)
+    }
+
+    /// The ids of the trusted services the candidate rebuilds
+    /// ([Self::rebuilt_sources]) that are credential-borne (OIDC), new ones
+    /// included: nothing refreshes their claims, which the install
+    /// invalidates at its position, so it judges their holders with those
+    /// claims expired.
+    pub fn rebuilt_credential_sources(&self) -> Vec<String> {
+        self.rebuilt_of_kind(false)
+    }
+
+    /// The ids of the rebuilt trusted services whose kind, as the candidate
+    /// declares it, is queryable or not as `queryable` says. A service
+    /// keeps its kind under one id ([PolicyMgr::prepare_install]), so the
+    /// candidate's kind is the published one for a service both declare.
+    fn rebuilt_of_kind(&self, queryable: bool) -> Vec<String> {
         self.candidate
-            .rebuilt
+            .state
+            .ts_definitions
             .iter()
-            .chain(&self.candidate.removed)
+            .filter(|definition| definition.is_queryable() == queryable)
+            .filter(|definition| {
+                self.candidate
+                    .rebuilt
+                    .iter()
+                    .any(|id| id == definition.id())
+            })
+            .map(|definition| definition.id().to_string())
+            .collect()
+    }
+
+    /// The ids of the trusted services the candidate no longer declares
+    /// ([Self::changed_sources]). An install asks the one predicate of
+    /// freshness without them ([crate::attr_refresh::is_fresh_without]).
+    pub fn removed_sources(&self) -> &[String] {
+        &self.candidate.removed
+    }
+
+    /// The ids of the trusted services whose declaration the candidate changes
+    /// against its base: rebuilt ([Self::rebuilt_sources]) or no longer
+    /// declared. A removed service is absent, not unknown: it vouches for
+    /// nothing under the candidate (zl-zipline#366), and nothing will refresh
+    /// it, so an install judges on what it vended. Both kinds are invalidated
+    /// when the install applies.
+    pub fn changed_sources(&self) -> Vec<String> {
+        self.rebuilt_sources()
+            .iter()
+            .chain(self.removed_sources())
             .cloned()
             .collect()
     }
@@ -680,7 +642,8 @@ impl PolicyMgr {
     ///
     /// ### Errors
     /// The container does not decode or validate, a peer hostname does not
-    /// resolve, or a trusted service cannot be configured.
+    /// resolve, a trusted service cannot be configured, or one changes its
+    /// kind (queryable or credential-borne) under the same id.
     pub async fn prepare_install(
         &self,
         policy_container_bytes: Vec<u8>,
@@ -711,7 +674,6 @@ impl PolicyMgr {
             candidate,
             base_vinst,
             phash,
-            flushes: Vec::new(),
         })
     }
 
@@ -719,32 +681,13 @@ impl PolicyMgr {
     /// and spawns ([CandidateState::commit]), then the swap. The caller (the
     /// install's apply) has checked that the policy it was built on is still
     /// the current one, so the carried-over refreshers move from that state.
-    ///
-    /// Returns the stores the candidate rebuilt whose trusted services were
-    /// flushed since the install began preparing ([PreparedPolicy::note_flushes]). Such
-    /// a flush reached the store published then, not the rebuilt one, which
-    /// may hold data from before it: the caller flushes these again, now that
-    /// the rebuilt stores are published. The counts are read after the stores
-    /// are published, and a flush counts itself before it picks its store
-    /// ([TrustedServicesMgr::flush_one]), so a flush is either counted here or
-    /// reaches the published store itself.
-    pub(crate) fn publish_prepared(
-        &self,
-        prepared: PreparedPolicy,
-    ) -> Vec<Arc<dyn TrustedServiceInterface>> {
+    pub(crate) fn publish_prepared(&self, prepared: PreparedPolicy) {
         let previous = self.state.load_full();
-        let noted = prepared.flushes;
         self.publish(
             prepared
                 .candidate
                 .commit(Some(&previous), self.oidc_refresh),
         );
-        let now = self.ts_mgr.flush_counts();
-        noted
-            .into_iter()
-            .filter(|(store, count)| now.get(store.get_source_id()).copied().unwrap_or(0) != *count)
-            .map(|(store, _)| store)
-            .collect()
     }
 
     /// Store and publish the policy in `policy_container_bytes` as the next
@@ -816,12 +759,32 @@ impl PolicyMgr {
         let mut to_spawn = Vec::new();
         let mut rebuilt = Vec::new();
         for definition in &ts_definitions {
-            let reusable = previous.and_then(|prev| {
+            let declared = previous.and_then(|prev| {
                 prev.ts_definitions
                     .iter()
                     .find(|prev_def| prev_def.id() == definition.id())
-                    .filter(|prev_def| *prev_def == definition)
-                    .and_then(|_| {
+            });
+            // A trusted service keeps its kind (queryable or credential-borne)
+            // under one id: the freshness rules of the two kinds differ (a
+            // queryable service's answers are refreshed, a credential-borne
+            // service's claims are validated by a login), and one id would
+            // mix them for the attributes actors already hold from it. So an
+            // install that changes it is refused here, before it is queued.
+            // A change of backend within one kind is a rebuild.
+            if let Some(prev_def) = declared
+                && prev_def.is_queryable() != definition.is_queryable()
+            {
+                return Err(ServiceError::Param(format!(
+                    "trusted service '{}': its kind changes from {} to {}; declare it under a new id",
+                    definition.id(),
+                    prev_def.kind_name(),
+                    definition.kind_name()
+                )));
+            }
+            let reusable = declared.and_then(|prev_def| {
+                previous
+                    .filter(|_| prev_def == definition)
+                    .and_then(|prev| {
                         prev.trusted_services
                             .iter()
                             .find(|store| store.get_source_id() == definition.id())
@@ -926,7 +889,6 @@ impl PolicyMgr {
             #[cfg(test)]
             repo,
             node_commit_lock: tokio::sync::Mutex::new(()),
-            self_renewals: SelfRenewals::default(),
             resolver,
             ts_mgr,
             file_ts_dir,
@@ -1160,34 +1122,6 @@ async fn resolve_netaddr(
 mod tests {
     use super::*;
 
-    /// zl-zipline#247: a node session holds at most one renewal marker; a
-    /// refused second one leaves the first in place, dropping the first
-    /// unmarks it, and another session of the node is marked independently.
-    #[test]
-    fn test_self_renewals_one_marker_per_node_session() {
-        let renewals = SelfRenewals::default();
-        let node: IpAddr = "fd5a:5052::1".parse().unwrap();
-        let first = renewals
-            .try_begin(node, "s1")
-            .expect("the first renewal is marked");
-        assert!(
-            renewals.try_begin(node, "s1").is_none(),
-            "a second one is refused"
-        );
-        assert!(
-            renewals.in_progress(node, "s1"),
-            "the refusal keeps the first mark"
-        );
-        let other = renewals
-            .try_begin(node, "s2")
-            .expect("another session is marked independently");
-        drop(first);
-        assert!(!renewals.in_progress(node, "s1"));
-        assert!(renewals.in_progress(node, "s2"), "its mark is left alone");
-        drop(other);
-        assert!(renewals.try_begin(node, "s1").is_some());
-    }
-
     use crate::test_helpers::{make_peering, make_trusted_service_policy, policy_with_peerings};
     use std::sync::Arc;
     use zpr::policy_types::{NetAddr, Peering};
@@ -1291,10 +1225,9 @@ mod tests {
     }
 
     /// Installing a policy whose trusted-service declarations are unchanged keeps the live
-    /// stores, so actors stay caught up. A changed declaration rebuilds the store and makes
-    /// them stale again.
+    /// store; a changed declaration rebuilds it.
     #[tokio::test]
-    async fn test_policy_update_preserves_revisions_when_ts_config_unchanged() {
+    async fn test_policy_update_keeps_the_store_when_ts_config_unchanged() {
         let dir = std::env::temp_dir().join("vs-pm-ts-rev");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1306,88 +1239,31 @@ mod tests {
         let ts_mgr = Arc::new(TrustedServicesMgr::new());
         let policy = make_trusted_service_policy("attrfile", "file", Some(3600), &[]);
         let mgr = make_policy_mgr_with_ts(policy.clone(), ts_mgr.clone(), &dir).await;
+        let before = ts_mgr.published("attrfile").unwrap();
 
-        // Catch the actor at this address up with the store's current revision.
-        let addr: std::net::IpAddr = "fd5a:5052::a1".parse().unwrap();
-        let stale = ts_mgr.stale_sources_for_actor(&addr);
-        assert_eq!(stale.len(), 1);
-        ts_mgr.record_revision(&addr, &stale[0].0, stale[0].1);
-        assert!(ts_mgr.stale_sources_for_actor(&addr).is_empty());
-
-        // Same trusted-service declarations: the store (and its revision) is carried over.
+        // Same trusted-service declarations: the store is carried over.
         mgr.update_policy_from_container_bytes(policy)
             .await
             .unwrap();
-        assert!(ts_mgr.stale_sources_for_actor(&addr).is_empty());
+        assert!(Arc::ptr_eq(&before, &ts_mgr.published("attrfile").unwrap()));
 
-        // A changed declaration rebuilds the store, so the actor is stale again.
+        // A changed declaration rebuilds the store.
         let changed = make_trusted_service_policy("attrfile", "file", Some(7200), &[]);
         mgr.update_policy_from_container_bytes(changed)
             .await
             .unwrap();
-        assert_eq!(ts_mgr.stale_sources_for_actor(&addr).len(), 1);
+        assert!(!Arc::ptr_eq(
+            &before,
+            &ts_mgr.published("attrfile").unwrap()
+        ));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Publishing an install reports, for a flush again, only the rebuilt
-    /// stores that can hold data from before a flush: a queryable store
-    /// flushed since the install began preparing. A rebuilt OIDC store starts
-    /// at a fresh revision, which already invalidates every claim validated
-    /// against the old one; flushing it again would strip logins made against
-    /// the new store.
-    #[tokio::test]
-    async fn test_publish_reports_only_queryable_rebuilt_stores_flushed_since() {
-        use crate::test_helpers::{
-            TrustedServiceSpec, make_test_oidc_config, make_trusted_services_policy,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("attrfile.json"),
-            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
-        )
-        .unwrap();
-        let oidc_spec = |secs: u32| TrustedServiceSpec {
-            id: "google",
-            api: "oidc",
-            expiration_seconds: Some(secs),
-            mappings: &["sub -> user.oidc-subject"],
-            identity: &["sub"],
-            oidc: Some(make_test_oidc_config()),
-            attr_query: None,
-        };
-        let file_spec = |secs: u32| TrustedServiceSpec {
-            id: "attrfile",
-            api: "file",
-            expiration_seconds: Some(secs),
-            mappings: &[],
-            identity: &[],
-            oidc: None,
-            attr_query: None,
-        };
-        let ts_mgr = Arc::new(TrustedServicesMgr::new());
-        let policy = make_trusted_services_policy(&[oidc_spec(300), file_spec(3600)]);
-        let mgr = make_policy_mgr_with_ts(policy, ts_mgr.clone(), dir.path()).await;
-
-        let before = ts_mgr.flush_counts();
-        let changed = make_trusted_services_policy(&[oidc_spec(600), file_spec(7200)]);
-        let mut prepared = mgr.prepare_install(changed).await.unwrap();
-        prepared.note_flushes(&before);
-        ts_mgr.flush_one("google").await.unwrap();
-        ts_mgr.flush_one("attrfile").await.unwrap();
-
-        let flushed: Vec<String> = mgr
-            .publish_prepared(prepared)
-            .iter()
-            .map(|store| store.get_source_id().to_string())
-            .collect();
-        assert_eq!(flushed, vec!["attrfile".to_string()]);
-    }
-
     /// Per-service store reuse (PR #5 review): changing ONE trusted-service
     /// declaration must rebuild only that store. Unchanged declarations — here
-    /// an OIDC store whose rebuild would move its revision — keep their live
-    /// store and revision, so connected OIDC users are not pruned.
+    /// an OIDC store — keep their live store, so what connected OIDC users
+    /// hold from it is not made unknown.
     #[tokio::test]
     async fn test_policy_update_reuses_unchanged_stores_per_service() {
         use crate::test_helpers::{
@@ -1424,46 +1300,27 @@ mod tests {
         let ts_mgr = Arc::new(TrustedServicesMgr::new());
         let policy = make_trusted_services_policy(&[oidc_spec(), file_spec(3600)]);
         let mgr = make_policy_mgr_with_ts(policy, ts_mgr.clone(), &dir).await;
+        let oidc_before = ts_mgr.published("google").unwrap();
+        let file_before = ts_mgr.published("attrfile").unwrap();
 
-        // Catch an actor up with both stores' current revisions.
-        let addr: std::net::IpAddr = "fd5a:5052::a2".parse().unwrap();
-        for (source, revision) in ts_mgr.stale_sources_for_actor(&addr) {
-            ts_mgr.record_revision(&addr, &source, revision);
-        }
-        assert!(ts_mgr.stale_sources_for_actor(&addr).is_empty());
-        // The OIDC store has no per-actor revision records (its claims carry
-        // their own stamp), so its instance and revision are compared directly.
-        let oidc_before = mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap();
-        let oidc_revision = oidc_before.current_revision();
-
-        // Change only the FILE declaration: the oidc store must be carried
-        // over (same instance, same revision), only attrfile is stale.
+        // Change only the FILE declaration: the OIDC store must be carried
+        // over, only attrfile's is rebuilt.
         let changed = make_trusted_services_policy(&[oidc_spec(), file_spec(7200)]);
-        mgr.update_policy_from_container_bytes(changed)
-            .await
-            .unwrap();
-        let stale: Vec<String> = ts_mgr
-            .stale_sources_for_actor(&addr)
-            .into_iter()
-            .map(|(source, _)| source)
-            .collect();
+        let prepared = mgr.prepare_install(changed).await.unwrap();
         assert_eq!(
-            stale,
+            prepared.changed_sources(),
             vec!["attrfile".to_string()],
             "only the changed declaration's store may be rebuilt"
         );
-        let oidc_after = mgr
-            .get_current_snapshot()
-            .oidc_service_by_id("google")
-            .unwrap();
+        mgr.publish_prepared(prepared);
         assert!(
-            Arc::ptr_eq(&oidc_before, &oidc_after),
+            Arc::ptr_eq(&oidc_before, &ts_mgr.published("google").unwrap()),
             "the unchanged OIDC store is carried over"
         );
-        assert_eq!(oidc_after.current_revision(), oidc_revision);
+        assert!(!Arc::ptr_eq(
+            &file_before,
+            &ts_mgr.published("attrfile").unwrap()
+        ));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

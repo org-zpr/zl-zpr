@@ -28,7 +28,7 @@
 //!
 //! Each kind of operation has its own module that plans, commits and applies
 //! it ([disconnect], [join], [open], [connect], [reauthorize], [denylist],
-//! [install], [register_vss], [topology], [ask_reauth]). After an operation that can change
+//! [install], [register_vss], [topology], [ask_reauth], [refresh], [notice]). After an operation that can change
 //! a node's links, the applier recomputes them ([refresh_topologies]).
 //!
 //! # The interim rule
@@ -55,8 +55,10 @@ pub(crate) mod install;
 pub(crate) mod join;
 pub(crate) mod link_state;
 pub mod mark;
+pub(crate) mod notice;
 pub(crate) mod open;
 pub(crate) mod reauthorize;
+pub(crate) mod refresh;
 pub(crate) mod register_vss;
 pub(crate) mod topology;
 
@@ -87,8 +89,10 @@ pub use disconnect::{Disconnect, Due, disconnect_session};
 pub use install::{Install, install};
 pub use join::{Join, join};
 pub use link_state::{LinkStates, report_link_states};
+pub use notice::{ServiceChanged, service_changed};
 pub use open::{Open, open};
 pub use reauthorize::{Reauthorize, reauthorize};
+pub use refresh::{AttributesUnknown, Refresh, attributes_unknown, refresh};
 pub use register_vss::{RegisterVss, ResumeVss, register_vss, resume_vss};
 pub use topology::{Repropose, TopologyAck, repropose, topology_acked};
 
@@ -165,9 +169,11 @@ impl OpId {
 }
 
 impl OpId {
-    /// The address an operation that names no actor is gated at in a race
-    /// test (`visareq_worker::race_gate`): its identity's bytes as an IPv6
-    /// address, which no test actor has.
+    /// The address an operation is gated at in a race test by its identity
+    /// (`visareq_worker::race_gate`): its identity's bytes as an IPv6
+    /// address, which no test actor has. An operation that names no actor
+    /// is gated there, and so is one whose tests share their actors'
+    /// addresses (a refresh result, a deadline).
     #[cfg(test)]
     pub fn gate_addr(&self) -> IpAddr {
         IpAddr::V6(std::net::Ipv6Addr::from(*self.0.as_bytes()))
@@ -237,6 +243,15 @@ pub enum OpKind {
     /// The housekeeper's ask that a node re-authenticate the actors that
     /// still owe it after a policy install ([ask_reauth]).
     AskReauth(AskReauth),
+    /// What a trusted service vends for an actor now, fetched by the
+    /// housekeeper ([refresh]).
+    Refresh(Refresh),
+    /// A change deadline passed while an actor's attributes from a trusted
+    /// service were still unknown ([refresh]).
+    AttributesUnknown(AttributesUnknown),
+    /// A trusted service's change notice, or a flush of its cache
+    /// ([notice]).
+    ServiceChanged(ServiceChanged),
 }
 
 impl OpKind {
@@ -247,7 +262,11 @@ impl OpKind {
     fn can_change_topology(&self) -> bool {
         !matches!(
             self,
-            OpKind::Connect(_) | OpKind::Reauthorize(_) | OpKind::AskReauth(_)
+            OpKind::Connect(_)
+                | OpKind::Reauthorize(_)
+                | OpKind::AskReauth(_)
+                | OpKind::AttributesUnknown(_)
+                | OpKind::ServiceChanged(_)
         )
     }
 }
@@ -376,8 +395,9 @@ struct View {
 /// One per visa service, in the [Assembly] as `journal`.
 pub struct Journal {
     /// The in-progress mark the applier sets for operations that can
-    /// invalidate visas, and the visa path checks ([mark]).
-    pub mark: Arc<InvalidationMark>,
+    /// invalidate visas, and the visa path checks ([mark]). The applier is
+    /// its only writer.
+    pub mark: InvalidationMark,
     db: Arc<dyn DbConnection>,
     repo: JournalRepo,
     /// The instance lock this process holds: every commit is fenced on its
@@ -405,12 +425,15 @@ pub struct Journal {
     /// holds may be one memory never followed), or by [Journal::stop]. No
     /// submission is answered after.
     halted: std::sync::atomic::AtomicBool,
+    /// The position of the last operation the applier has applied: its
+    /// commit landed and its apply returned. A fetch of attributes is stamped
+    /// with it ([Self::applied]).
+    applied: std::sync::atomic::AtomicU64,
 }
 
 impl Journal {
     /// The journal over `db`, starting from what the store holds: the last
-    /// position and the kept summaries. `mark` is the in-progress mark, which
-    /// the revocation ledger's passes set too. `instance` is the instance lock
+    /// position and the kept summaries. `instance` is the instance lock
     /// this process holds: a commit lands only while it does. Load after the
     /// lock is taken, so what is loaded follows every earlier process's last
     /// commit.
@@ -419,14 +442,13 @@ impl Journal {
     /// A store error, or a journal key that does not decode.
     pub async fn load(
         db: Arc<dyn DbConnection>,
-        mark: Arc<InvalidationMark>,
         instance: LockDescriptor,
     ) -> Result<Self, StoreError> {
         let repo = JournalRepo::new(db.clone());
         let (position, summaries) = repo.load().await?;
         let (tx, rx) = mpsc::channel(QUEUE_BOUND);
         Ok(Journal {
-            mark,
+            mark: InvalidationMark::default(),
             db,
             repo,
             instance,
@@ -436,6 +458,7 @@ impl Journal {
             stopping: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
             halted: false.into(),
+            applied: position.into(),
             view: RwLock::new(View {
                 position,
                 summaries: summaries.into(),
@@ -591,6 +614,17 @@ impl Journal {
             .read()
             .expect("journal view lock poisoned")
             .position
+    }
+
+    /// The position of the last operation the applier has applied. A fetch
+    /// of an actor's attributes reads it before it begins, and the operation
+    /// that writes the result carries it (`crate::freshness`): every
+    /// operation at or below it has changed memory, a published trusted
+    /// service included, so the fetch began after each of them. The last
+    /// committed position ([Self::position]) would not do: an install
+    /// committed and not yet applied has not published its stores.
+    pub fn applied(&self) -> u64 {
+        self.applied.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Up to `limit` summaries (at most [PAGE_MAX]), newest first, of the
@@ -1045,6 +1079,11 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
         {
             refresh_topologies(&asm, committed.position);
         }
+        if let Ok(committed) = &carried_out {
+            asm.journal
+                .applied
+                .fetch_max(committed.position, std::sync::atomic::Ordering::SeqCst);
+        }
         // Latched before the pending entry ends, so a retry never reads the
         // outcome record of an operation that was not applied.
         if carried_out.is_err() {
@@ -1103,6 +1142,11 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Repropose(request) => topology::run_repropose(asm, op, request).await,
         OpKind::LinkStates(report) => link_state::run(asm, op, report).await,
         OpKind::AskReauth(request) => ask_reauth::run(asm, op, request).await,
+        OpKind::Refresh(request) => refresh::run_refresh(asm, op, request).await,
+        OpKind::AttributesUnknown(request) => {
+            refresh::run_attributes_unknown(asm, op, request).await
+        }
+        OpKind::ServiceChanged(request) => notice::run(asm, op, request).await,
     }
 }
 

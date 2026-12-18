@@ -5,14 +5,14 @@
 //! state built against the policy current then
 //! ([crate::policy_mgr::PolicyMgr::prepare_install]). That is network-bound
 //! and writes nothing. The install reads no attributes: what a trusted
-//! service whose declaration the candidate changes vouches for is unknown,
-//! and unknown means no (see [plan]).
+//! service the candidate rebuilds vouches for is unknown, and unknown means
+//! no; what a service it drops vended is unvouched (see [plan]).
 //!
 //! On the applier, one commit writes everything the install changes: the
 //! policy record and its re-authentication deadline, the services each node
-//! is granted under the candidate, the hostname claims
-//! the candidate's service names evict, the teardown of every node the
-//! candidate no longer approves (composed from the disconnect's,
+//! whose attributes are known is granted under the candidate, the hostname
+//! claims the candidate's service names evict, the teardown of every such
+//! node the candidate no longer approves (composed from the disconnect's,
 //! [super::disconnect::plan_teardown]), the router edges, and the revocation
 //! of every live visa the candidate no longer allows. Only then is memory
 //! brought in line and the candidate published, so a caller that goes away,
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use libeval::actor::Actor;
 use libeval::eval::EvalContext;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use zpr::vsapi::v1::DisconnectReason;
 
 use super::disconnect::{
@@ -48,13 +48,19 @@ use crate::logging::targets::JOURNAL;
 use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, PreparedPolicy};
 use crate::topology_mgr::{LinkPlan, TopoOps};
-use crate::trusted_services::TrustedServiceInterface;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::visa_verdict;
 
 /// Why an install is superseded: another landed after its candidate was
 /// built, so it would undo that one's. The caller prepares it again.
 pub const SUPERSEDED: &str = "another policy install landed first; install again";
+
+/// Why an install is superseded: a trusted service whose store it rebuilds
+/// was flushed, or reported everything changed, after it began preparing.
+/// The rebuilt store may hold data from before that, which a refresh would
+/// then take as fresh. The caller prepares it again.
+pub const FLUSHED: &str =
+    "a trusted service the policy rebuilds was flushed while it was prepared; install again";
 
 /// A policy install, prepared before the queue ([install]).
 #[derive(Clone)]
@@ -64,6 +70,10 @@ pub struct Install {
     prepared: Arc<Mutex<Option<PreparedPolicy>>>,
     /// The vinst of the policy the candidate was built on.
     base_vinst: u64,
+    /// The log position the journal had applied when the install began
+    /// preparing ([super::Journal::applied]): its rebuilt stores hold data
+    /// read after it.
+    prepared_at: u64,
     /// The hash of the policy container it installs.
     phash: String,
 }
@@ -72,6 +82,7 @@ impl std::fmt::Debug for Install {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Install")
             .field("base_vinst", &self.base_vinst)
+            .field("prepared_at", &self.prepared_at)
             .field("phash", &self.phash)
             .finish()
     }
@@ -112,28 +123,27 @@ pub async fn install(
 }
 
 /// Prepare the install of `container` before the queue
-/// ([crate::policy_mgr::PolicyMgr::prepare_install]), noting how many flushes
-/// of each trusted service had started before it began, so the apply can
-/// tell which rebuilt stores to flush again once they are published.
+/// ([crate::policy_mgr::PolicyMgr::prepare_install]), with the log position
+/// the journal had applied before it began: a store the candidate rebuilds
+/// holds data read after it.
 ///
 /// ## Errors
 /// See [crate::policy_mgr::PolicyMgr::prepare_install].
-async fn prepare(asm: &Assembly, container: Vec<u8>) -> Result<PreparedPolicy, ServiceError> {
-    // A flush counted here, even one still reloading, was asked for before the
-    // candidate's stores are built below, and a rebuilt store either reads its
-    // data at build or starts at a new revision, so it is already at least as
-    // fresh as that flush would make it: no reflush is owed for it.
-    let before = asm.ts_mgr.flush_counts();
-    let mut prepared = asm.policy_mgr.prepare_install(container).await?;
-    prepared.note_flushes(&before);
-    Ok(prepared)
+async fn prepare(
+    asm: &Assembly,
+    container: Vec<u8>,
+) -> Result<(PreparedPolicy, u64), ServiceError> {
+    let prepared_at = asm.journal.applied();
+    let prepared = asm.policy_mgr.prepare_install(container).await?;
+    Ok((prepared, prepared_at))
 }
 
 /// The install of `prepared` as an operation under the identity `id`, asked
 /// for by `by`.
-fn operation(prepared: PreparedPolicy, id: OpId, by: Requester) -> Operation {
+fn operation((prepared, prepared_at): (PreparedPolicy, u64), id: OpId, by: Requester) -> Operation {
     let request = Install {
         base_vinst: prepared.base_vinst(),
+        prepared_at,
         phash: prepared.phash().to_string(),
         prepared: Arc::new(Mutex::new(Some(prepared))),
     };
@@ -142,6 +152,22 @@ fn operation(prepared: PreparedPolicy, id: OpId, by: Requester) -> Operation {
         by,
         kind: OpKind::Install(request),
     }
+}
+
+/// Why the install of `prepared`, prepared from log position `prepared_at`
+/// on, is superseded, if it is: another install landed after its candidate
+/// was built ([SUPERSEDED]), or a queryable trusted service whose store it
+/// rebuilds was invalidated as a whole since ([FLUSHED]).
+fn superseded(asm: &Assembly, prepared: &PreparedPolicy, prepared_at: u64) -> Option<&'static str> {
+    if asm.policy_mgr.get_current_snapshot().vinst() != prepared.base_vinst() {
+        return Some(SUPERSEDED);
+    }
+    let flushed = prepared
+        .changed_stores()
+        .iter()
+        .filter(|store| store.lookup().is_some())
+        .any(|store| asm.freshness.source_invalidated_at(store.get_source_id()) > prepared_at);
+    flushed.then_some(FLUSHED)
 }
 
 /// What the install reads before its plan, under the applier's locks.
@@ -218,6 +244,9 @@ struct Applied {
     kept: Vec<IpAddr>,
     /// How many visas it revokes, the teardown's included.
     revoked: u64,
+    /// The change deadlines it owes, by trusted service it rebuilds
+    /// ([super::notice::owed_deadlines]).
+    deadlines: Vec<(String, Vec<IpAddr>)>,
     /// Every store key it changes beyond the teardown's.
     ops: Vec<DbOp>,
 }
@@ -246,9 +275,9 @@ pub(super) async fn run(
         .take();
     // The plan checks this again, under the same locks; checked here too, so
     // an overtaken install refuses no visa request and reads nothing.
-    let overtaken = prepared.as_ref().is_some_and(|prepared| {
-        asm.policy_mgr.get_current_snapshot().vinst() != prepared.base_vinst()
-    });
+    let overtaken = prepared
+        .as_ref()
+        .is_some_and(|prepared| superseded(asm, prepared, request.prepared_at).is_some());
     // An install can revoke any visa: the mark goes up over all of them before
     // the plan reads the visa set. From here until the operation ends, every
     // visa request that overlaps it is refused; the timings logged when it
@@ -263,10 +292,21 @@ pub(super) async fn run(
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let mut plan = match (&prepared, &reads) {
-        (_, None) => Plan::none(Outcome::Superseded(SUPERSEDED.into())),
-        (Some(prepared), Some(Ok(reads))) => {
-            plan(asm, &topo, prepared, reads, &actor_writes, &visa_writes)
-        }
+        (Some(prepared), None) => Plan::none(Outcome::Superseded(
+            superseded(asm, prepared, request.prepared_at)
+                .unwrap_or(SUPERSEDED)
+                .into(),
+        )),
+        (None, None) => Plan::none(Outcome::Superseded(SUPERSEDED.into())),
+        (Some(prepared), Some(Ok(reads))) => plan(
+            asm,
+            &topo,
+            prepared,
+            request.prepared_at,
+            reads,
+            &actor_writes,
+            &visa_writes,
+        ),
         // Not expected: the applier carries an operation out once.
         (None, _) => Plan::none(Outcome::Rejected(
             "the prepared policy was already taken".into(),
@@ -365,7 +405,15 @@ pub(super) async fn run(
             for node in &applied.teardown.targets {
                 log_disconnected(node, DisconnectReason::Admin, committed.position);
             }
-            apply(asm, &topo, applied, prepared, &actor_writes, &visa_writes);
+            apply(
+                asm,
+                &topo,
+                applied,
+                prepared,
+                committed.position,
+                &actor_writes,
+                &visa_writes,
+            );
             let applied = started.elapsed();
             info!(target: JOURNAL, "policy installed, vinst={vinst} (journal position {}): plan {planned:?}, commit {:?}, apply {:?}", committed.position, commit_done - planned, applied - commit_done);
         }
@@ -387,29 +435,49 @@ pub(super) async fn run(
 /// mark and the held writes [run] takes.
 ///
 /// - Superseded if the current policy is not the one `prepared` was built on.
-/// - The install reads no attributes. What a trusted service whose
-///   declaration the candidate changes vouches for is unknown, so a stored
-///   actor with a live visa, or a connected node, holding anything from such
-///   a service is unknown; so, for any install, is one whose record does not
-///   decode. No actor's attributes are written.
-/// - The services of each connected node are recalculated under the
-///   candidate, on the attributes it holds.
-/// - Each node is judged under the candidate on the attributes it holds (one
-///   whose record does not decode is kept); one it no longer approves is
-///   torn down.
+/// - The install reads no attributes. What a queryable trusted service the
+///   candidate rebuilds vouches for is unknown, so a stored actor with a live
+///   visa, or a connected node, holding anything from such a service is
+///   unknown; so,
+///   for any install, is one that fails the one predicate of freshness on
+///   the queryable services both policies declare
+///   ([crate::attr_refresh::is_fresh_without]), and one whose record does
+///   not decode. No actor's attributes are written. An end unknown for its
+///   freshness is due for a refresh after the publish, which judges it.
+/// - A trusted service the candidate no longer declares is absent, not
+///   unknown: what it vended is unvouched under the candidate
+///   (zl-zipline#366), and nothing will refresh it, so its holders are
+///   judged on it like any known actor, and owe no change deadline.
+/// - A credential-borne service the candidate rebuilds leaves nothing to
+///   refresh: the apply invalidates its claims at the install's position, so
+///   their holders are judged with them expired.
+/// - A service keeps its kind under one id: an install that changes it is
+///   refused before it is queued
+///   ([crate::policy_mgr::PolicyMgr::prepare_install]).
+/// - The services of each connected node whose attributes are known are
+///   recalculated under the candidate, on the attributes it holds as every
+///   decision judges them ([crate::attr_refresh::judged]).
+/// - Each node whose attributes are known is judged under the candidate on
+///   the same judged attributes; one it no longer approves is torn down. An
+///   unknown node (one whose record does not decode included) is neither
+///   judged nor restamped: it keeps its join, and its next accepted refresh
+///   judges it ([super::refresh]). Unknown means no for its visas, never for
+///   its membership.
 /// - The router links are planned for the nodes it keeps.
 /// - Every other live visa is judged ([judge_visas]): an unknown actor's are
 ///   revoked unjudged, except those that follow the join.
+#[allow(clippy::too_many_arguments)]
 fn plan(
     asm: &Assembly,
     topo: &TopoOps<'_>,
     prepared: &PreparedPolicy,
+    prepared_at: u64,
     reads: &Reads,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) -> Plan {
-    if asm.policy_mgr.get_current_snapshot().vinst() != prepared.base_vinst() {
-        return Plan::none(Outcome::Superseded(SUPERSEDED.into()));
+    if let Some(reason) = superseded(asm, prepared, prepared_at) {
+        return Plan::none(Outcome::Superseded(reason.into()));
     }
     let candidate = prepared.snapshot();
     let policy = candidate.policy_arc();
@@ -423,9 +491,28 @@ fn plan(
     };
 
     // The unknown actors, among the ends of the live visas and the connected
-    // nodes: those holding anything from a trusted service the candidate
-    // changes or no longer declares, and those whose record does not decode.
-    let changed = prepared.changed_sources();
+    // nodes: those holding anything from a queryable trusted service the
+    // candidate rebuilds, those that are not fresh now (every decision asks the one
+    // predicate), and those whose record does not decode. A service the
+    // candidate drops makes no one unknown: what it vended is unvouched under
+    // the candidate and is never refreshed, so it is judged as held. Nor does
+    // a credential-borne service it rebuilds: nothing refreshes its claims,
+    // which the apply invalidates at the install's position, so their holder
+    // is judged with them expired ([judged_of] below).
+    //
+    // The predicate is asked on the queryable services both policies
+    // declare, so a dropped service is not asked about either. Invariant: an
+    // end this leaves unknown holds from a rebuilt queryable service, which
+    // stays queryable because a service keeps its kind under one id
+    // ([crate::policy_mgr::PolicyMgr::prepare_install]), or was not fresh
+    // for a queryable service both policies declare. Either way a queryable
+    // service is still declared after the publish, so it is due for a
+    // refresh ([crate::attr_refresh::due]) and the refresh's
+    // result judges it. The one exception is an actor that cannot be
+    // enriched ([crate::attr_refresh::can_enrich]), which is not due.
+    let rebuilt = prepared.rebuilt_queryable_sources();
+    let dropped = prepared.removed_sources();
+    let now = SystemTime::now();
     let mut unknown: HashSet<IpAddr> = HashSet::new();
     let live = visa_writes.live_visas();
     let ends = live
@@ -442,9 +529,10 @@ fn plan(
         match read_actor(&addr) {
             Ok(None) => {}
             Ok(Some(actor)) => {
-                if changed
+                if rebuilt
                     .iter()
                     .any(|source| holds_attributes_from(&actor, source))
+                    || !crate::attr_refresh::is_fresh_without(asm, &actor, now, dropped)
                 {
                     unknown.insert(addr);
                 }
@@ -456,39 +544,58 @@ fn plan(
         }
     }
     if !unknown.is_empty() {
-        info!(target: JOURNAL, "policy install vinst={}: {} actor(s) with unknown attributes ({} changed trusted service(s)), their visas are revoked unjudged", prepared.vinst(), unknown.len(), changed.len());
+        info!(target: JOURNAL, "policy install vinst={}: {} actor(s) with unknown attributes ({} rebuilt queryable trusted service(s)), their visas are revoked unjudged", prepared.vinst(), unknown.len(), rebuilt.len());
     }
 
-    // Services under the candidate, for every connected node, on the
-    // attributes it holds.
+    // An actor as the install judges it, as every decision judges one
+    // ([crate::attr_refresh::judged]): its credential-borne claims that are
+    // not fresh marked expired, and so are those from a credential-borne
+    // service the candidate rebuilds, which the apply invalidates. Only for
+    // reading: the install writes no attribute, and the marks are derived
+    // from freshness again by every later decision.
+    let invalidated = prepared.rebuilt_credential_sources();
+    let judged_of =
+        |actor: &Actor| crate::attr_refresh::judged_invalidating(asm, actor, &invalidated);
+
+    // Services under the candidate, for every connected node whose
+    // attributes are known, on the attributes it holds as judged: a claim
+    // marked expired grants no service. The stored record is written back
+    // with only its services changed.
     let mut updates: HashMap<IpAddr, Actor> = HashMap::new();
-    for addr in &reads.nodes {
+    for addr in reads.nodes.iter().filter(|addr| !unknown.contains(addr)) {
         let Ok(Some(mut actor)) = read_actor(addr) else {
             continue;
         };
-        if restamp_services(&policy, &mut actor) {
+        let mut judged = judged_of(&actor);
+        if restamp_services(&policy, &mut judged) {
+            actor.set_services(judged.services_iter().map(str::to_string).collect());
             updates.insert(*addr, actor);
         }
     }
 
     // The nodes the candidate no longer approves, with their docked adapters.
     let ectx = EvalContext::new(policy.clone());
-    // An actor whose record does not decode is an error here, never an
-    // absent actor: a visa of it is revoked, not skipped as unresolved.
-    let actor_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
-        match updates.get(addr) {
-            Some(actor) => Ok(Some(actor.clone())),
-            None => Ok(read_actor(addr)?),
-        }
+    // The actor at an address as the install judges it ([judged_of]): its
+    // stored record, with the services restamped above if they changed. The
+    // nodes' approval and the ends of every visa are judged on it alike. An
+    // actor whose record does not decode is an error here, never an absent
+    // actor: a visa of it is revoked, not skipped as unresolved.
+    let judged_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
+        let actor = match updates.get(addr) {
+            Some(actor) => Some(actor.clone()),
+            None => read_actor(addr)?,
+        };
+        Ok(actor.map(|actor| judged_of(&actor)))
     };
-    // A node whose record does not decode cannot be judged, so is kept; its
-    // visas are revoked unjudged (it is unknown).
+    // An unknown node, one whose record does not decode included, is not
+    // judged, so is kept; its visas are revoked unjudged.
     let invalid: Vec<IpAddr> = reads
         .docked
         .keys()
         .copied()
+        .filter(|node| !unknown.contains(node))
         .filter(|node| {
-            actor_at(node)
+            judged_at(node)
                 .ok()
                 .flatten()
                 .is_some_and(|actor| rejected_by(&ectx, &actor))
@@ -539,7 +646,7 @@ fn plan(
         &removed,
         &unknown,
         &reads.vss_ports,
-        &actor_at,
+        &judged_at,
     );
 
     // A removed actor's update is not written.
@@ -581,9 +688,31 @@ fn plan(
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
     ops.append(&mut links.ops);
+
+    // What every actor holds from a service the candidate rebuilds is unknown
+    // from the install's position on, holder or not, and is owed a change
+    // deadline as a flush's is (invariant D), read under the mark and the
+    // held visa writes. A service the candidate drops is owed none: the
+    // candidate cannot name its keys, and every visa is judged under it here.
+    let behind = super::notice::behind_live_visas(visa_writes)
+        .into_iter()
+        .filter(|addr| !removed.contains(addr))
+        .collect();
+    let deadlines = prepared
+        .changed_stores()
+        .iter()
+        .map(|store| {
+            let source = store.get_source_id();
+            let queryable = store.lookup().is_some();
+            let mut owed = super::notice::owed_deadlines(asm, source, queryable, &behind);
+            owed.retain(|addr| !removed.contains(addr)); // the teardown forgets them
+            (source.to_string(), owed)
+        })
+        .collect();
     Plan {
         outcome: Outcome::Applied,
         applied: Some(Applied {
+            deadlines,
             revoked: teardown.revoked(),
             teardown,
             links,
@@ -594,9 +723,9 @@ fn plan(
 }
 
 /// The live visas an install revokes beside its teardown's, judged under the
-/// `candidate` policy with the actors as the install writes them
-/// (`actor_at`). Visas of a `removed` actor are the teardown's. Then, for each
-/// visa:
+/// `candidate` policy with the actors as the install writes them, as the
+/// caller judges them (`actor_at`). Visas of a `removed` actor are the
+/// teardown's. Then, for each visa:
 ///
 /// - one whose recorded path the install's `links` sever is revoked: it
 ///   crosses a link taken down or removed, or a node no longer transit;
@@ -652,6 +781,46 @@ fn judge_visas(
         .collect()
 }
 
+/// The live visas restored from the store that the policy the visa service
+/// started with no longer allows, judged as an install judges them
+/// ([judge_visas]) with that policy as the candidate: the start loads a
+/// policy, which may not be the one the visas were issued under, and runs
+/// no install. Read before the visa service listens, so none is used once
+/// it serves.
+///
+/// The one exception to judging through the predicate of freshness: no
+/// actor is taken as unknown here, and claims are judged as stored. Freshness
+/// is memory only, so at a start every actor is unknown and every claim
+/// unfresh, and judged through it every attribute visa would be revoked at
+/// every restart. The start's change deadlines bound what this keeps
+/// (`auth_sweep::start_change_deadlines`).
+///
+/// ## Errors
+/// A store error waiting cannot clear ([super::recoverable]).
+pub(crate) async fn restored_visas_denied(asm: &Assembly) -> Result<Vec<u64>, StoreError> {
+    let reads = read(asm).await?;
+    let candidate = asm.policy_mgr.get_current_snapshot();
+    let reader = asm.actor_mgr.actor_reader();
+    let actor_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
+        match reader.get_actor_by_zpr_addr(addr) {
+            Ok(actor) => Ok(Some(actor)),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
+    Ok(judge_visas(
+        asm,
+        &candidate,
+        &visa_writes,
+        &LinkPlan::transit_only(&candidate),
+        &HashSet::new(),
+        &HashSet::new(),
+        &reads.vss_ports,
+        &actor_at,
+    ))
+}
+
 /// The store op recording the re-authentication obligation of the install
 /// of `vinst` (zipline#123): every connected actor re-authenticates under it
 /// by the configured deadline, or is revoked (`auth_sweep`). Built for each
@@ -676,7 +845,7 @@ fn reauth_obligation_op(asm: &Assembly, vinst: u64) -> Result<DbOp, StoreError> 
 
 /// Whether the policy in `ectx` affirmatively rejects the connected `actor`.
 /// An evaluation error is logged and keeps the node, as before the journal.
-fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
+pub(super) fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
     match ectx.approve_connected(actor) {
         Ok(approved) => !approved,
         Err(e) => {
@@ -696,11 +865,13 @@ fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
 /// so the install sends a cut-off node nothing of the new policy. The
 /// others are sent the new policy ([push_policy_to_nodes]), neither waiting
 /// on a node.
+#[allow(clippy::too_many_arguments)]
 fn apply(
     asm: &Arc<Assembly>,
     topo: &TopoOps<'_>,
     applied: Applied,
     prepared: PreparedPolicy,
+    position: u64,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
 ) {
@@ -731,59 +902,24 @@ fn apply(
         asm.node_topologies.forget(node);
         false
     });
-    let flushed = asm.policy_mgr.publish_prepared(prepared);
-    reflush(asm, vinst, flushed);
+    // What actors hold from a trusted service the install rebuilds is
+    // unknown from its position on ([crate::freshness]): its plan revoked the
+    // visas that relied on it, and the refreshes that follow fetch from the
+    // published store. The change deadlines it owes are stored with it. A
+    // service it drops is invalidated too, which is harmless: its plan judged
+    // what it vended as unvouched, and the next refresh fetches without it.
+    for source in prepared.changed_sources() {
+        asm.freshness.invalidate_source(&source, position);
+    }
+    for (_, actors) in &applied.deadlines {
+        super::notice::store_change_deadlines(asm, actors);
+    }
+    asm.policy_mgr.publish_prepared(prepared);
     push_policy_to_nodes(asm, reached);
     // The housekeeper keeps the install's re-authentication deadline
     // ([crate::auth_sweep]).
     asm.housekeeper.wake();
 }
-
-/// Flush again, now that they are published, the rebuilt stores in
-/// `flushed`, whose trusted services were flushed while install `vinst` was
-/// prepared or queued ([crate::policy_mgr::PolicyMgr::publish_prepared]), and
-/// queue the reconcile, so a flush always reaches the store that is published
-/// after it returns. Detached: a reload may wait on a remote service, and the
-/// applier does not. A failed flush is retried, backing off, until it succeeds
-/// or the store is no longer published: the flush it carries over has
-/// already returned, so nothing else would reload the store before its data
-/// expires. A later install that replaced the store (with an OIDC provider
-/// under the same id, say) published data no flush carried over to. Each
-/// store is flushed on its own task, so one that keeps failing holds up no
-/// other.
-fn reflush(asm: &Arc<Assembly>, vinst: u64, flushed: Vec<Arc<dyn TrustedServiceInterface>>) {
-    for store in flushed {
-        let asm = asm.clone();
-        tokio::spawn(async move {
-            let source = store.get_source_id();
-            info!(target: JOURNAL, "policy install vinst={vinst}: trusted service {source} was flushed meanwhile, flushing its new store");
-            let mut backoff = REFLUSH_FIRST_BACKOFF;
-            loop {
-                match crate::actor_attributes::flush_and_revalidate(
-                    &asm,
-                    asm.ts_mgr.flush_store(&store),
-                )
-                .await
-                {
-                    Ok(()) => return,
-                    Err(ServiceError::TrustedServiceNotFound(_)) => {
-                        info!(target: JOURNAL, "policy install vinst={vinst}: the new store of trusted service {source} is no longer published, not flushing it again");
-                        return;
-                    }
-                    Err(e) => {
-                        error!(target: JOURNAL, "policy install vinst={vinst}: could not flush the new store of trusted service {source}, retrying in {backoff:?}: {e}");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(REFLUSH_MAX_BACKOFF);
-                    }
-                }
-            }
-        });
-    }
-}
-
-/// The first and the longest wait before [reflush] tries a failed flush again.
-const REFLUSH_FIRST_BACKOFF: Duration = Duration::from_secs(1);
-const REFLUSH_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// The connected nodes the visa service can no longer reach: those with no
 /// route from the node it docks on (the relay). Candidates are the ends of
@@ -860,13 +996,12 @@ pub(crate) mod tests {
     use crate::assembly::tests::{
         new_assembly_for_tests, new_assembly_on_db, new_assembly_with_event_rx_and_db,
     };
-    use crate::db::Obligation;
     use crate::db::{FakeDb, FaultMode};
     use crate::event_mgr::tests::make_node_join_policy;
     use crate::journal::join::tests::bootstrap_node;
     use crate::test_helpers::{
-        TrustedServiceSpec, build_sweep_asm, create_sweep_visa, make_actor_with_services_defexp,
-        make_adapter_actor_defexp, make_node_actor_defexp, make_trusted_services_policy_allowing,
+        TrustedServiceSpec, build_sweep_asm, create_sweep_visa, make_adapter_actor_defexp,
+        make_node_actor_defexp, make_trusted_services_policy_allowing,
         policy_with_peerings_and_node_cns, stored_attr,
     };
     use crate::visareq_worker::race_gate;
@@ -1014,14 +1149,6 @@ pub(crate) mod tests {
         let invalidated = entry.invalidated.as_ref().expect("it revoked visas");
         assert_eq!(invalidated.scope, "all");
         assert_eq!(invalidated.visas, 1);
-        assert!(
-            crate::db::RevocationRepo::new(asm.state_db.clone())
-                .list()
-                .await
-                .unwrap()
-                .is_empty(),
-            "no revocation obligation"
-        );
         assert!(reauth_recorded(&asm, vinst).await);
         assert_eq!(
             committed.reply,
@@ -1176,7 +1303,7 @@ pub(crate) mod tests {
 
     /// The trusted service of [attr_policy]: a file store `attrfile` vending
     /// `color` as `user.color`, its records expiring after `secs`.
-    fn attrfile_spec(secs: u32) -> TrustedServiceSpec<'static> {
+    pub(crate) fn attrfile_spec(secs: u32) -> TrustedServiceSpec<'static> {
         TrustedServiceSpec {
             id: "attrfile",
             api: "file",
@@ -1191,7 +1318,7 @@ pub(crate) mod tests {
     /// The policy of [attr_visa_fixture]: [attrfile_spec] with `secs`, and
     /// `svc:web` (TCP 80) open to clients whose `user.color` is red.
     /// Installing it with another `secs` rebuilds the store.
-    fn attr_policy(secs: u32) -> Vec<u8> {
+    pub(crate) fn attr_policy(secs: u32) -> Vec<u8> {
         make_trusted_services_policy_allowing(
             &[attrfile_spec(secs)],
             &[("svc:web", 80)],
@@ -1203,10 +1330,12 @@ pub(crate) mod tests {
     /// `db`, the policy is [attr_policy], and the attribute file in `dir`
     /// gives the sweep's client adapter (cn `src`) the color red. Both sweep
     /// adapters dock at one node, the provider offers `svc:web`, and the
-    /// client's visa to it has been through a pass, which kept it.
+    /// client's visa to it, holding for half an hour (within what the
+    /// store's answer is valid for: a visa cannot outlive it), has been
+    /// through a refresh, which kept it.
     /// Returns the assembly, the attribute file, the visa's requesting node
     /// and the visa.
-    async fn attr_visa_fixture(
+    pub(crate) async fn attr_visa_fixture(
         db: Arc<FakeDb>,
         dir: &Path,
     ) -> (Arc<Assembly>, PathBuf, IpAddr, u64) {
@@ -1234,15 +1363,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         asm.topo_mgr.add_node(node).unwrap();
-        for adapter in [
+        for mut adapter in [
             make_adapter_actor_defexp("fd5a:5052:4000::a", "src"),
-            make_actor_with_services_defexp(
-                libeval::attribute::ROLE_ADAPTER,
-                "fd5a:5052:4000::b",
-                &["svc:web"],
-                "dst",
-            ),
+            make_adapter_actor_defexp("fd5a:5052:4000::b", "dst"),
         ] {
+            // The services the policy grants, as connect stamps them: the
+            // provider offers `svc:web` (and the trusted service ids the
+            // unconditioned join grants every actor).
+            crate::actor_attributes::restamp_services(&asm.policy_mgr.get_current(), &mut adapter);
             asm.actor_mgr
                 .add_adapter_via_node(&adapter, &node, &Default::default())
                 .await
@@ -1250,25 +1378,32 @@ pub(crate) mod tests {
         }
         let asm = Arc::new(asm);
         let vinst = asm.policy_mgr.get_current_snapshot().vinst();
-        let visa = create_sweep_visa(&asm, &node, vinst).await;
-        drop(
-            asm.revocations
-                .begin(Obligation::attributes(Vec::new()))
-                .await
-                .unwrap(),
-        );
-        crate::event_mgr::reconcile_obligations(&asm).await;
+        let visa = crate::test_helpers::create_sweep_visa_expiring(
+            &asm,
+            &node,
+            vinst,
+            SystemTime::now() + Duration::from_secs(1800),
+        )
+        .await;
+        // The provider first: a recheck judges both ends of a visa through
+        // the one predicate, so the client's refresh would revoke the visa
+        // while the provider is unknown.
+        assert!(crate::test_helpers::refresh_actor(&asm, fixture_provider()).await);
+        assert!(crate::test_helpers::refresh_actor(&asm, fixture_client()).await);
         assert_eq!(
             stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
             Some("red".to_string()),
-            "the pass gave the client its color"
+            "the refresh gave the client its color"
         );
-        assert!(!revoked(&asm, node, visa).await, "the pass kept the visa");
+        assert!(
+            !revoked(&asm, node, visa).await,
+            "the refresh kept the visa"
+        );
         (asm, attrs, node, visa)
     }
 
     /// Whether the visa `visa` held by `node` is revoked.
-    async fn revoked(asm: &Assembly, node: IpAddr, visa: u64) -> bool {
+    pub(crate) async fn revoked(asm: &Assembly, node: IpAddr, visa: u64) -> bool {
         asm.visa_mgr
             .get_pending_revoke_visa_ids_for_node(&node)
             .await
@@ -1287,61 +1422,91 @@ pub(crate) mod tests {
     }
 
     /// A cache flush (or an empty change notice) of a trusted service that
-    /// lands while an install rebuilds that service is not lost: the flush
-    /// reached the store published then, not the install's rebuilt one, but
-    /// once the install publishes, the rebuilt store is flushed too. So an
-    /// attribute withdrawn before the flush is gone from the published store,
-    /// against which the visa request that follows the install's revocation
-    /// is refreshed.
-    /// Checked for a flush while the install prepares and for one between its
-    /// plan and its apply.
+    /// lands after an install began preparing, while it rebuilds that
+    /// service's store, supersedes the install: the rebuilt store may hold
+    /// data read before the flush, which a refresh would then take as fresh.
+    /// Prepared again, the install rebuilds the store from the data the
+    /// flush withdrew.
+    #[tokio::test]
+    async fn test_a_flush_after_an_install_began_preparing_supersedes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, attrs, node, visa) = attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let before = asm.policy_mgr.get_current_snapshot().vinst();
+
+        // The install rebuilds the store, which reads the client's color;
+        // then the color is withdrawn and the service flushed.
+        let op = prepared_op(&asm, attr_policy(7200), OpId::mint()).await;
+        std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"src": {}}}"#).unwrap();
+        let flushed = crate::journal::notice::flush(&asm, "attrfile", Requester::Service("test"))
+            .await
+            .unwrap();
+        assert_eq!(flushed, Outcome::Applied);
+        let committed = asm.journal.submit(&asm, op).await.unwrap();
+        assert_eq!(committed.outcome, Outcome::Superseded(FLUSHED.into()));
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), before);
+
+        let committed = install_policy(&asm, attr_policy(7200)).await;
+        assert_eq!(committed.outcome, Outcome::Applied);
+        assert!(
+            revoked(&asm, node, visa).await,
+            "the install revokes, unjudged"
+        );
+        assert!(
+            color_withdrawn(&asm).await,
+            "the rebuilt store holds no withdrawn attribute"
+        );
+    }
+
+    /// A cache flush of a trusted service that lands while an install parked
+    /// after its plan rebuilds that service's store is not lost: it reloaded
+    /// the store published then, so once the install publishes its rebuilt
+    /// one, the flush reloads that one too and marks the service again.
     #[tokio::test]
     async fn test_a_flush_during_an_install_reaches_the_published_store() {
-        for park in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let (asm, attrs, node, visa) =
-                attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
-            let before = asm.policy_mgr.get_current_snapshot().vinst();
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, attrs, node, visa) = attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let before = asm.policy_mgr.get_current_snapshot().vinst();
 
-            // The install rebuilds the store, which reads the client's color;
-            // then the color is withdrawn and the service flushed.
-            let id = OpId::mint();
-            let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
-            if !park {
-                race_gate::disarm(&id.gate_addr());
-            }
-            let op = prepared_op(&asm, attr_policy(7200), id).await;
-            std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"src": {}}}"#).unwrap();
-            let installing = tokio::spawn({
-                let asm = asm.clone();
-                async move { asm.journal.submit(&asm, op).await }
-            });
-            if park {
-                tokio::time::timeout(Duration::from_secs(5), parked.notified())
-                    .await
-                    .expect("the install must reach its plan");
-                race_gate::disarm(&id.gate_addr());
-            }
-            asm.ts_mgr.flush_one("attrfile").await.unwrap();
-            resume.notify_one();
-            let committed = installing.await.unwrap().unwrap();
-            assert_eq!(committed.outcome, Outcome::Applied, "park={park}");
-            assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), before + 1);
-            assert!(
-                revoked(&asm, node, visa).await,
-                "the install revokes, unjudged, the visa relying on the store it rebuilds, park={park}"
-            );
-
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !color_withdrawn(&asm).await {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
+        let id = OpId::mint();
+        let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
+        let op = prepared_op(&asm, attr_policy(7200), id.clone()).await;
+        let installing = tokio::spawn({
+            let asm = asm.clone();
+            async move { asm.journal.submit(&asm, op).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
             .await
-            .unwrap_or_else(|_| {
-                panic!("the published store keeps a withdrawn attribute, park={park}")
-            });
-        }
+            .expect("the install must reach its plan");
+        race_gate::disarm(&id.gate_addr());
+        std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"src": {}}}"#).unwrap();
+        let flushing = tokio::spawn({
+            let asm = asm.clone();
+            async move {
+                crate::journal::notice::flush(&asm, "attrfile", Requester::Service("test")).await
+            }
+        });
+        resume.notify_one();
+        let committed = installing.await.unwrap().unwrap();
+        assert_eq!(committed.outcome, Outcome::Applied);
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), before + 1);
+        assert!(
+            revoked(&asm, node, visa).await,
+            "the install revokes, unjudged, the visa relying on the store it rebuilds"
+        );
+        let flushed = tokio::time::timeout(Duration::from_secs(5), flushing)
+            .await
+            .expect("the flush completes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(flushed, Outcome::Applied);
+        assert!(
+            color_withdrawn(&asm).await,
+            "the published store keeps no withdrawn attribute"
+        );
+        assert!(
+            asm.freshness.source_invalidated_at("attrfile") > committed.position,
+            "the flush marked the service after the install"
+        );
     }
 
     /// A live visa whose actor's record does not decode cannot be judged:
@@ -1364,22 +1529,19 @@ pub(crate) mod tests {
     }
 
     /// The client adapter of [attr_visa_fixture].
-    fn fixture_client() -> IpAddr {
+    pub(crate) fn fixture_client() -> IpAddr {
         "fd5a:5052:4000::a".parse().unwrap()
     }
 
-    /// Whether the actor at `addr` is stale for the `attrfile` store: no
-    /// lookup of it has been recorded against the published store.
-    fn stale_for_attrfile(asm: &Assembly, addr: &IpAddr) -> bool {
-        asm.ts_mgr
-            .stale_sources_for_actor(addr)
-            .iter()
-            .any(|(source, _)| source == "attrfile")
+    /// The provider of [attr_visa_fixture]'s visa, which holds nothing from
+    /// the `attrfile` store.
+    pub(crate) fn fixture_provider() -> IpAddr {
+        "fd5a:5052:4000::b".parse().unwrap()
     }
 
     /// Give the stored actor at `addr` an attribute from the `attrfile`
     /// trusted service, as if a lookup had vended it.
-    async fn give_attrfile_attr(asm: &Assembly, addr: IpAddr) {
+    pub(crate) async fn give_attrfile_attr(asm: &Assembly, addr: IpAddr) {
         let mut actor = asm
             .actor_mgr
             .get_actor_by_zpr_addr(&addr)
@@ -1404,8 +1566,8 @@ pub(crate) mod tests {
     /// service's declaration leaves what that service vouches for unknown.
     /// It revokes, unjudged, the visa of an actor holding an attribute from
     /// that service, though the candidate would still allow it, writes the
-    /// actor as it held it, and asks the rebuilt store nothing: the actor is
-    /// still stale for it.
+    /// actor as it held it, and asks the rebuilt store nothing: what the
+    /// actor holds from it stays unknown.
     #[tokio::test]
     async fn test_an_install_changing_a_trusted_service_revokes_its_actors_visas_unjudged() {
         let dir = tempfile::tempdir().unwrap();
@@ -1419,45 +1581,61 @@ pub(crate) mod tests {
             "the actor is not refreshed"
         );
         assert!(
-            stale_for_attrfile(&asm, &fixture_client()),
+            !crate::test_helpers::fresh(&asm, &fixture_client()),
             "the rebuilt store is asked nothing"
         );
     }
 
-    /// After such an install, the actor's next visa request refreshes it
-    /// against the rebuilt store, whose new revision makes it stale, and is
-    /// granted as the policy allows: the re-grant path, end to end.
+    /// After such an install, the actor's next visa request finds what it
+    /// holds from the rebuilt store unknown, so it is denied and the actor is
+    /// nudged for a refresh; once the refreshes of both ends have applied,
+    /// the request is granted as the policy allows: the re-grant path, end
+    /// to end.
     #[tokio::test]
-    async fn test_a_visa_request_after_an_install_refreshes_and_is_granted() {
+    async fn test_a_visa_request_after_an_install_is_granted_once_refreshed() {
         use crate::visareq_worker::{VisaDecision, process_visa_request_for_test};
         let dir = tempfile::tempdir().unwrap();
         let (asm, _attrs, node, _visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         install_policy(&asm, attr_policy(7200)).await;
         let client = fixture_client();
-        assert!(stale_for_attrfile(&asm, &client), "stale after the install");
-
-        let pkt = zpr::vsapi_types::PacketDesc::new_tcp(
-            "fd5a:5052:4000::a",
-            "fd5a:5052:4000::b",
-            1234,
-            80,
-        )
-        .unwrap();
-        let decision = process_visa_request_for_test(asm.clone(), node, pkt)
-            .await
-            .unwrap();
-        assert!(matches!(decision, VisaDecision::Allow(..)), "granted again");
         assert!(
-            !stale_for_attrfile(&asm, &client),
-            "refreshed by the request"
+            !crate::test_helpers::fresh(&asm, &client),
+            "unknown after the install"
+        );
+
+        let request = || {
+            let pkt = zpr::vsapi_types::PacketDesc::new_tcp(
+                "fd5a:5052:4000::a",
+                "fd5a:5052:4000::b",
+                1234,
+                80,
+            )
+            .unwrap();
+            process_visa_request_for_test(asm.clone(), node, pkt)
+        };
+        assert!(
+            !matches!(request().await, Ok(VisaDecision::Allow(..))),
+            "denied while the attribute is unknown"
+        );
+        assert!(crate::test_helpers::refresh_actor(&asm, client).await);
+        assert!(crate::test_helpers::fresh(&asm, &client), "refreshed");
+        assert!(
+            !matches!(request().await, Ok(VisaDecision::Allow(..))),
+            "denied while the provider's attributes are unknown"
+        );
+        let provider: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
+        assert!(crate::test_helpers::refresh_actor(&asm, provider).await);
+        assert!(
+            matches!(request().await, Ok(VisaDecision::Allow(..))),
+            "granted again"
         );
     }
 
     /// The core and bootstrap visas of [attr_visa_fixture]'s node, beside one
     /// that is neither, with its VSS registered at a port. Returns the visas:
     /// VS-API, VSS, bootstrap, other.
-    async fn node_visas(asm: &Arc<Assembly>, node: IpAddr) -> [u64; 4] {
+    pub(crate) async fn node_visas(asm: &Arc<Assembly>, node: IpAddr) -> [u64; 4] {
         use crate::connection_control::tests::create_zode_visa_read_at;
         let vss_port = 9877;
         asm.state_db
@@ -1511,13 +1689,15 @@ pub(crate) mod tests {
             revoked.contains(&bootstrap),
             "no peering keeps the bootstrap visa"
         );
+        crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
     }
 
     /// A node holding an attribute from a trusted service the install changes
-    /// is judged and has its services recalculated on the attributes it
-    /// holds, which the install leaves as they are.
+    /// has unknown attributes: the install neither judges it nor
+    /// recalculates its services. It keeps its join and is written as it
+    /// held it; its next accepted refresh judges it.
     #[tokio::test]
-    async fn test_an_install_judges_a_node_on_its_held_attributes() {
+    async fn test_an_install_leaves_a_node_with_unknown_attributes_as_held() {
         let dir = tempfile::tempdir().unwrap();
         let (asm, _attrs, node, _visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
@@ -1542,47 +1722,76 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            held.get_attribute("user.color").is_some(),
-            "its attributes are not refreshed"
-        );
-        let mut expected = held.clone();
-        restamp_services(
-            &asm.policy_mgr.get_current_snapshot().policy_arc(),
-            &mut expected,
-        );
-        assert_eq!(held, expected, "its services are recalculated");
-        assert!(!stored_services(&asm, &node).await.contains("svc-gone"));
+        assert_eq!(held, stale, "it is written as it held it");
+        assert!(stored_services(&asm, &node).await.contains("svc-gone"));
+        crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
     }
 
     /// A policy like [attr_policy] that no longer declares `attrfile`: another
-    /// file store, `otherfile`, vends `user.color` instead, and `svc:web` is
-    /// still open to clients whose `user.color` is red. Writes `otherfile`'s
-    /// (empty) attribute file into `dir`.
+    /// file store, `otherfile`, vends `user.color` instead, `svc:web` is
+    /// still open to clients whose `user.color` is red, and `svc:mail` (TCP
+    /// 25) is open to every client. Writes `otherfile`'s (empty) attribute
+    /// file into `dir`.
     fn policy_without_attrfile(dir: &Path) -> Vec<u8> {
         std::fs::write(dir.join("otherfile.json"), "{}").unwrap();
-        make_trusted_services_policy_allowing(
+        crate::test_helpers::make_trusted_services_policy_open(
             &[TrustedServiceSpec {
                 id: "otherfile",
                 ..attrfile_spec(3600)
             }],
             &[("svc:web", 80)],
             Some(("user.color", "red")),
+            &[("svc:mail", 25)],
         )
     }
 
-    /// Attributes from a trusted service the policy no longer declares vouch
-    /// for nothing: an install that drops `attrfile` changes it, so it
-    /// revokes, unjudged, the visa of an actor holding an attribute from it.
-    /// The candidate would allow that visa if judged: another declared service
-    /// vends an attribute of the same name, and the rule matches it.
+    /// A trusted service an install drops is absent, not unknown: nothing
+    /// will refresh what it vouched for, and under the candidate that is
+    /// unvouched (zl-zipline#366). So the install judges the visas of an
+    /// actor holding an attribute from it, rather than revoking them
+    /// unjudged: the visa whose allow keys on that attribute is revoked,
+    /// though another declared service vends an attribute of the same name
+    /// and the rule matches it, and one open to every client is kept.
     #[tokio::test]
-    async fn test_an_install_dropping_a_trusted_service_revokes_its_actors_visas_unjudged() {
+    async fn test_an_install_dropping_a_trusted_service_judges_its_actors_visas() {
+        use crate::test_helpers::try_create_visa_on_route;
+        use libeval::route::Route;
         let dir = tempfile::tempdir().unwrap();
-        let (asm, _attrs, node, visa) =
-            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let (asm, _attrs, node, web) = attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        // The provider offers `svc:mail` too, and the client holds a visa to it.
+        let mut provider = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&fixture_provider())
+            .await
+            .unwrap()
+            .unwrap();
+        provider.set_services(service_set(&["svc:web", "svc:mail"]));
+        asm.actor_mgr
+            .update_actor(&provider, &Default::default())
+            .await
+            .unwrap();
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        let pdesc = zpr::vsapi_types::PacketDesc::new_tcp(
+            "fd5a:5052:4000::a",
+            "fd5a:5052:4000::b",
+            1234,
+            25,
+        )
+        .unwrap();
+        let mail =
+            try_create_visa_on_route(&asm, &node, &pdesc, vinst, &Route::new_direct(node.into()))
+                .await
+                .unwrap();
+
         install_policy(&asm, policy_without_attrfile(dir.path())).await;
-        assert!(revoked(&asm, node, visa).await, "the visa is revoked");
+        assert!(
+            revoked(&asm, node, web).await,
+            "the visa that relied on the dropped attribute is revoked"
+        );
+        assert!(
+            !revoked(&asm, node, mail).await,
+            "the visa that did not is kept"
+        );
     }
 
     /// After that install, the actor's next visa request is not granted on the
@@ -1615,9 +1824,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// The same install keeps the core visas of a node holding an attribute
-    /// from the dropped service, and lets its peering decide its bootstrap
-    /// visa (none authorizes it here); its other visas are revoked.
+    /// The same install judges a node holding an attribute from the dropped
+    /// service, whose attributes were never fetched: the only queryable
+    /// service the current policy declares is the one dropped, so on the
+    /// services both policies declare the node is not unknown. It keeps the
+    /// node's core visas, lets its peering decide its bootstrap visa (none
+    /// authorizes it here), and keeps its other visa, which does not rest on
+    /// the dropped attribute (its far end, the visa service's address, is
+    /// not stored).
     #[tokio::test]
     async fn test_an_install_dropping_a_trusted_service_keeps_a_nodes_core_visas() {
         let dir = tempfile::tempdir().unwrap();
@@ -1628,7 +1842,7 @@ pub(crate) mod tests {
         install_policy(&asm, policy_without_attrfile(dir.path())).await;
 
         let revoked = revoked_on(&asm, &node).await;
-        assert!(revoked.contains(&other), "the other visa is revoked");
+        assert!(!revoked.contains(&other), "the other visa is judged, kept");
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
         assert!(
@@ -1645,6 +1859,36 @@ pub(crate) mod tests {
         let (asm, _attrs, node, visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         install_policy(&asm, attr_policy(3600)).await;
+        assert!(!revoked(&asm, node, visa).await, "the visa is kept");
+    }
+
+    /// An install that adds a queryable trusted service makes no actor
+    /// unknown that was fresh before it: the install asks the one predicate
+    /// with the services both policies declare, which here are the published
+    /// ones, so the visa the candidate still allows is kept.
+    #[tokio::test]
+    async fn test_an_install_adding_a_trusted_service_keeps_attribute_visas() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        assert!(
+            crate::test_helpers::fresh(&asm, &fixture_client()),
+            "setup: fresh"
+        );
+        std::fs::write(dir.path().join("otherfile.json"), "{}").unwrap();
+        let candidate = make_trusted_services_policy_allowing(
+            &[
+                attrfile_spec(3600),
+                TrustedServiceSpec {
+                    id: "otherfile",
+                    mappings: &["shape -> user.shape"],
+                    ..attrfile_spec(3600)
+                },
+            ],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+        );
+        install_policy(&asm, candidate).await;
         assert!(!revoked(&asm, node, visa).await, "the visa is kept");
     }
 
@@ -1670,11 +1914,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// A start trusts none of the freshness state a previous run held in
-    /// memory. Here the attribute a live visa relies on is withdrawn from the
-    /// file store's data with no flush or notice, so nothing is pending and
-    /// the visa is still live when the service starts again: the start's own
-    /// pass reloads the store, refreshes the actor and revokes the visa.
+    /// Freshness is held in memory only, so a start trusts none of it. Here
+    /// the attribute a live visa relies on is withdrawn from the file store's
+    /// data with no flush or notice, and the visa is still live when the
+    /// service starts again: the start gives every actor behind a live visa
+    /// holding attributes from a declared service a change deadline, and its
+    /// refresh, which reads the reloaded store, revokes the visa.
     #[tokio::test]
     async fn test_a_start_rechecks_a_live_visa_against_reloaded_stores() {
         let dir = tempfile::tempdir().unwrap();
@@ -1684,185 +1929,37 @@ pub(crate) mod tests {
 
         let (restarted, _event_rx) =
             crate::assembly::tests::new_assembly_on(db, None, None, dir.path().to_path_buf()).await;
-        // Restore the dockings, as a start does, so the pass judges the visa
-        // on its attributes and not on undocked ends.
+        // Restore the dockings, as a start does, so the visa is judged on its
+        // attributes and not on undocked ends.
         restarted.actor_mgr.refresh_state().await.unwrap();
         let restarted = Arc::new(restarted);
-        assert!(
-            crate::db::RevocationRepo::new(restarted.state_db.clone())
-                .list()
-                .await
-                .unwrap()
-                .is_empty(),
-            "nothing is left pending"
-        );
         assert!(
             !revoked(&restarted, node, visa).await,
             "the visa is live when the service starts"
         );
-        crate::event_mgr::begin_startup_pass(&restarted)
-            .await
-            .unwrap();
-        crate::event_mgr::reconcile_obligations(&restarted).await;
+        crate::auth_sweep::start_change_deadlines(&restarted).await;
+        let client = fixture_client();
+        assert!(
+            restarted.freshness.deadline(&client).is_some(),
+            "the start gives the client a change deadline"
+        );
+        assert!(!crate::test_helpers::fresh(&restarted, &client));
+
+        assert!(crate::test_helpers::refresh_actor(&restarted, client).await);
         assert!(
             revoked(&restarted, node, visa).await,
-            "the start's pass revokes the visa the withdrawn attribute allowed"
+            "the refresh revokes the visa the withdrawn attribute allowed"
         );
         assert_eq!(
             stored_attr(&restarted, "fd5a:5052:4000::a", "user.color").await,
             None,
-            "the start's pass refreshed the actor"
+            "the refresh wrote the actor"
         );
-    }
-
-    /// The retry of a failed flush of a rebuilt store flushes that store
-    /// only: once a later install has replaced it, the retry stops. Here the
-    /// later install declares an OIDC provider under the same id, whose flush
-    /// would strip every login made against it.
-    #[tokio::test]
-    async fn test_a_flush_retry_leaves_a_store_published_after_it_alone() {
-        use crate::test_helpers::make_test_oidc_config;
-        let dir = tempfile::tempdir().unwrap();
-        let attrs = dir.path().join("attrfile.json");
-        std::fs::write(
-            &attrs,
-            r#"{"device.zpr.adapter.cn": {"src": {"color": ["red"]}}}"#,
-        )
-        .unwrap();
-        let (asm, event_rx) = crate::assembly::tests::new_assembly_on(
-            Arc::new(FakeDb::new()),
-            None,
-            Some(make_trusted_services_policy_allowing(
-                &[attrfile_spec(3600)],
-                &[],
-                None,
-            )),
-            dir.path().to_path_buf(),
-        )
-        .await;
-        std::mem::forget(event_rx);
-        let asm = Arc::new(asm);
-
-        // The rebuilt store's flush fails, so its retry backs off.
-        let op = prepared_op(
-            &asm,
-            make_trusted_services_policy_allowing(&[attrfile_spec(7200)], &[], None),
-            OpId::mint(),
-        )
-        .await;
-        std::fs::write(&attrs, "not json").unwrap();
-        assert!(asm.ts_mgr.flush_one("attrfile").await.is_err());
-        let committed = asm.journal.submit(&asm, op).await.unwrap();
-        assert_eq!(committed.outcome, Outcome::Applied);
-
-        // A later install declares an OIDC provider under the same id.
-        let oidc = TrustedServiceSpec {
-            id: "attrfile",
-            api: "oidc",
-            expiration_seconds: Some(300),
-            mappings: &["sub -> user.oidc-subject"],
-            identity: &["sub"],
-            oidc: Some(make_test_oidc_config()),
-            attr_query: None,
-        };
-        install_policy(
-            &asm,
-            make_trusted_services_policy_allowing(&[oidc], &[], None),
-        )
-        .await;
-        let revision = || {
-            asm.ts_mgr
-                .credential_sources()
-                .into_iter()
-                .find(|(id, _)| id == "attrfile")
-                .map(|(_, revision)| revision)
-                .expect("the OIDC provider is published")
-        };
-        let published = revision();
-
-        // Past the retry's first backoff.
-        tokio::time::sleep(REFLUSH_FIRST_BACKOFF * 3).await;
         assert_eq!(
-            revision(),
-            published,
-            "the old retry must not flush the OIDC provider"
-        );
-    }
-
-    /// A flush again of a rebuilt store that fails is retried until it
-    /// succeeds: the flush it carries over already returned, so nothing else
-    /// would reload the store before its data expires. Here the attribute file
-    /// is unreadable when the flush lands, and is fixed only once the rebuilt
-    /// store's flush has failed: a later attempt must then succeed.
-    #[tokio::test]
-    async fn test_a_failed_flush_of_a_rebuilt_store_is_retried() {
-        use crate::test_helpers::{TrustedServiceSpec, make_trusted_services_policy};
-        let dir = tempfile::tempdir().unwrap();
-        let attrs = dir.path().join("attrfile.json");
-        std::fs::write(
-            &attrs,
-            r#"{"device.zpr.adapter.cn": {"alice": {"color": ["red"]}}}"#,
-        )
-        .unwrap();
-        let file_spec = |secs: u32| TrustedServiceSpec {
-            id: "attrfile",
-            api: "file",
-            expiration_seconds: Some(secs),
-            mappings: &["color -> user.color"],
-            identity: &[],
-            oidc: None,
-            attr_query: None,
-        };
-        let (asm, event_rx) = crate::assembly::tests::new_assembly_on(
-            Arc::new(FakeDb::new()),
+            restarted.freshness.deadline(&client),
             None,
-            Some(make_trusted_services_policy(&[file_spec(3600)])),
-            dir.path().to_path_buf(),
-        )
-        .await;
-        std::mem::forget(event_rx);
-        let asm = Arc::new(asm);
-
-        let op = prepared_op(
-            &asm,
-            make_trusted_services_policy(&[file_spec(7200)]),
-            OpId::mint(),
-        )
-        .await;
-        std::fs::write(&attrs, "not json").unwrap();
-        assert!(asm.ts_mgr.flush_one("attrfile").await.is_err());
-        let flushes = || asm.ts_mgr.flush_counts()["attrfile"];
-        let failed_once = flushes();
-        let committed = asm.journal.submit(&asm, op).await.unwrap();
-        assert_eq!(committed.outcome, Outcome::Applied);
-
-        // The rebuilt store's flush is the next one to start, and a second
-        // starts only after it failed: wait for that second one before fixing
-        // the file, so the flush is seen failing on the rebuilt store first.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while flushes() < failed_once + 2 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the rebuilt store's flush fails and is tried again");
-        std::fs::write(&attrs, r#"{"device.zpr.adapter.cn": {"alice": {}}}"#).unwrap();
-
-        let alice = [("device.zpr.adapter.cn".to_string(), "alice".to_string())];
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let found = asm
-                    .ts_mgr
-                    .get_attributes_from_source_for_actor("attrfile", &alice)
-                    .await;
-                if found.iter().all(|r| r.as_ref().is_ok_and(|a| a.is_empty())) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the failed flush of the rebuilt store is retried");
+            "the refresh met the deadline"
+        );
     }
 
     /// Two installs prepared against the same policy: the first lands, and
@@ -2518,7 +2615,7 @@ pub(crate) mod tests {
     }
 
     /// The visas revoked on `node`.
-    async fn revoked_on(asm: &Assembly, node: &IpAddr) -> Vec<u64> {
+    pub(crate) async fn revoked_on(asm: &Assembly, node: &IpAddr) -> Vec<u64> {
         asm.visa_mgr
             .get_pending_revoke_visa_ids_for_node(node)
             .await
