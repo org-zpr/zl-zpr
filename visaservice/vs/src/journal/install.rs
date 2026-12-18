@@ -5,8 +5,8 @@
 //! state built against the policy current then
 //! ([crate::policy_mgr::PolicyMgr::prepare_install]). That is network-bound
 //! and writes nothing. The install reads no attributes: what a trusted
-//! service whose declaration the candidate changes vouches for is unknown,
-//! and unknown means no (see [plan]).
+//! service the candidate rebuilds vouches for is unknown, and unknown means
+//! no; what a service it drops vended is unvouched (see [plan]).
 //!
 //! On the applier, one commit writes everything the install changes: the
 //! policy record and its re-authentication deadline, the services each node
@@ -435,12 +435,16 @@ pub(super) async fn run(
 /// mark and the held writes [run] takes.
 ///
 /// - Superseded if the current policy is not the one `prepared` was built on.
-/// - The install reads no attributes. What a trusted service whose
-///   declaration the candidate changes vouches for is unknown, so a stored
-///   actor with a live visa, or a connected node, holding anything from such
-///   a service is unknown; so, for any install, is one that fails the one
-///   predicate of freshness ([crate::attr_refresh::is_fresh]), and one whose
-///   record does not decode. No actor's attributes are written.
+/// - The install reads no attributes. What a trusted service the candidate
+///   rebuilds vouches for is unknown, so a stored actor with a live visa, or
+///   a connected node, holding anything from such a service is unknown; so,
+///   for any install, is one that fails the one predicate of freshness
+///   ([crate::attr_refresh::is_fresh]), and one whose record does not
+///   decode. No actor's attributes are written.
+/// - A trusted service the candidate no longer declares is absent, not
+///   unknown: what it vended is unvouched under the candidate
+///   (zl-zipline#366), and nothing will refresh it, so its holders are
+///   judged on it like any known actor, and owe no change deadline.
 /// - The services of each connected node whose attributes are known are
 ///   recalculated under the candidate, on the attributes it holds.
 /// - Each node whose attributes are known is judged under the candidate on
@@ -478,10 +482,11 @@ fn plan(
 
     // The unknown actors, among the ends of the live visas and the connected
     // nodes: those holding anything from a trusted service the candidate
-    // changes or no longer declares, those that are not fresh now (every
-    // decision asks the one predicate), and those whose record does not
-    // decode.
-    let changed = prepared.changed_sources();
+    // rebuilds, those that are not fresh now (every decision asks the one
+    // predicate), and those whose record does not decode. A service the
+    // candidate drops makes no one unknown: what it vended is unvouched under
+    // the candidate and is never refreshed, so it is judged as held.
+    let rebuilt = prepared.rebuilt_sources();
     let now = SystemTime::now();
     let mut unknown: HashSet<IpAddr> = HashSet::new();
     let live = visa_writes.live_visas();
@@ -499,7 +504,7 @@ fn plan(
         match read_actor(&addr) {
             Ok(None) => {}
             Ok(Some(actor)) => {
-                if changed
+                if rebuilt
                     .iter()
                     .any(|source| holds_attributes_from(&actor, source))
                     || !crate::attr_refresh::is_fresh(asm, &actor, now)
@@ -514,7 +519,7 @@ fn plan(
         }
     }
     if !unknown.is_empty() {
-        info!(target: JOURNAL, "policy install vinst={}: {} actor(s) with unknown attributes ({} changed trusted service(s)), their visas are revoked unjudged", prepared.vinst(), unknown.len(), changed.len());
+        info!(target: JOURNAL, "policy install vinst={}: {} actor(s) with unknown attributes ({} rebuilt trusted service(s)), their visas are revoked unjudged", prepared.vinst(), unknown.len(), rebuilt.len());
     }
 
     // Services under the candidate, for every connected node whose
@@ -859,10 +864,12 @@ fn apply(
         asm.node_topologies.forget(node);
         false
     });
-    // What actors hold from a trusted service the install rebuilds or drops
-    // is unknown from its position on ([crate::freshness]): its plan revoked
-    // the visas that relied on it, and the refreshes that follow fetch from
-    // the published store. The change deadlines it owes are stored with it.
+    // What actors hold from a trusted service the install rebuilds is
+    // unknown from its position on ([crate::freshness]): its plan revoked the
+    // visas that relied on it, and the refreshes that follow fetch from the
+    // published store. The change deadlines it owes are stored with it. A
+    // service it drops is invalidated too, which is harmless: its plan judged
+    // what it vended as unvouched, and the next refresh fetches without it.
     for source in prepared.changed_sources() {
         asm.freshness.invalidate_source(&source, position);
     }
@@ -1682,33 +1689,70 @@ pub(crate) mod tests {
     }
 
     /// A policy like [attr_policy] that no longer declares `attrfile`: another
-    /// file store, `otherfile`, vends `user.color` instead, and `svc:web` is
-    /// still open to clients whose `user.color` is red. Writes `otherfile`'s
-    /// (empty) attribute file into `dir`.
+    /// file store, `otherfile`, vends `user.color` instead, `svc:web` is
+    /// still open to clients whose `user.color` is red, and `svc:mail` (TCP
+    /// 25) is open to every client. Writes `otherfile`'s (empty) attribute
+    /// file into `dir`.
     fn policy_without_attrfile(dir: &Path) -> Vec<u8> {
         std::fs::write(dir.join("otherfile.json"), "{}").unwrap();
-        make_trusted_services_policy_allowing(
+        crate::test_helpers::make_trusted_services_policy_open(
             &[TrustedServiceSpec {
                 id: "otherfile",
                 ..attrfile_spec(3600)
             }],
             &[("svc:web", 80)],
             Some(("user.color", "red")),
+            &[("svc:mail", 25)],
         )
     }
 
-    /// Attributes from a trusted service the policy no longer declares vouch
-    /// for nothing: an install that drops `attrfile` changes it, so it
-    /// revokes, unjudged, the visa of an actor holding an attribute from it.
-    /// The candidate would allow that visa if judged: another declared service
-    /// vends an attribute of the same name, and the rule matches it.
+    /// A trusted service an install drops is absent, not unknown: nothing
+    /// will refresh what it vouched for, and under the candidate that is
+    /// unvouched (zl-zipline#366). So the install judges the visas of an
+    /// actor holding an attribute from it, rather than revoking them
+    /// unjudged: the visa whose allow keys on that attribute is revoked,
+    /// though another declared service vends an attribute of the same name
+    /// and the rule matches it, and one open to every client is kept.
     #[tokio::test]
-    async fn test_an_install_dropping_a_trusted_service_revokes_its_actors_visas_unjudged() {
+    async fn test_an_install_dropping_a_trusted_service_judges_its_actors_visas() {
+        use crate::test_helpers::try_create_visa_on_route;
+        use libeval::route::Route;
         let dir = tempfile::tempdir().unwrap();
-        let (asm, _attrs, node, visa) =
-            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let (asm, _attrs, node, web) = attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        // The provider offers `svc:mail` too, and the client holds a visa to it.
+        let mut provider = asm
+            .actor_mgr
+            .get_actor_by_zpr_addr(&fixture_provider())
+            .await
+            .unwrap()
+            .unwrap();
+        provider.set_services(service_set(&["svc:web", "svc:mail"]));
+        asm.actor_mgr
+            .update_actor(&provider, &Default::default())
+            .await
+            .unwrap();
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        let pdesc = zpr::vsapi_types::PacketDesc::new_tcp(
+            "fd5a:5052:4000::a",
+            "fd5a:5052:4000::b",
+            1234,
+            25,
+        )
+        .unwrap();
+        let mail =
+            try_create_visa_on_route(&asm, &node, &pdesc, vinst, &Route::new_direct(node.into()))
+                .await
+                .unwrap();
+
         install_policy(&asm, policy_without_attrfile(dir.path())).await;
-        assert!(revoked(&asm, node, visa).await, "the visa is revoked");
+        assert!(
+            revoked(&asm, node, web).await,
+            "the visa that relied on the dropped attribute is revoked"
+        );
+        assert!(
+            !revoked(&asm, node, mail).await,
+            "the visa that did not is kept"
+        );
     }
 
     /// After that install, the actor's next visa request is not granted on the

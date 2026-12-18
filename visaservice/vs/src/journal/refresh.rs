@@ -1316,6 +1316,62 @@ mod tests {
         assert!(!asm.topo_mgr.has_node(&node));
     }
 
+    /// Whether the node at `node` and its actor are gone.
+    async fn torn_down(asm: &Assembly, node: &IpAddr) -> bool {
+        let actor = asm.actor_mgr.get_actor_by_zpr_addr(node).await.unwrap();
+        actor.is_none() && !asm.topo_mgr.has_node(node)
+    }
+
+    /// A trusted service an install drops is absent, not unknown: what it
+    /// vouched for is unvouched under the candidate (zl-zipline#366), and
+    /// nothing will refresh it. So the install judges a node whose join
+    /// rested on it, here under a candidate that declares no queryable
+    /// service at all, which no refresh would ever reach, and admits only a
+    /// blue node. It tears the red node down.
+    #[tokio::test]
+    async fn test_an_install_dropping_every_queryable_service_judges_its_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_to(&asm, node, "red");
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+
+        let candidate = crate::test_helpers::make_trusted_services_policy_joining(
+            &[],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+            Some(("user.color", "blue")),
+        );
+        install_policy(&asm, candidate).await;
+        assert!(torn_down(&asm, &node).await, "the install tears it down");
+    }
+
+    /// As above, with another queryable service still declared that the node
+    /// holds nothing from, and vending `user.color` too, and a candidate that
+    /// still admits a red node: only a red the declared service vends itself
+    /// could, so the red the node holds from the dropped service does not
+    /// (zl-zipline#366). The install tears the node down rather than leave
+    /// it until its answer's validity ends.
+    #[tokio::test]
+    async fn test_an_install_dropping_a_nodes_service_judges_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_to(&asm, node, "red");
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+
+        std::fs::write(dir.path().join("otherfile.json"), "{}").unwrap();
+        let candidate = crate::test_helpers::make_trusted_services_policy_joining(
+            &[crate::test_helpers::TrustedServiceSpec {
+                id: "otherfile",
+                ..attrfile_spec(3600)
+            }],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+            Some(("user.color", "red")),
+        );
+        install_policy(&asm, candidate).await;
+        assert!(torn_down(&asm, &node).await, "the install tears it down");
+    }
+
     /// A deadline the attributes were refreshed before is superseded and
     /// revokes nothing; one met by nothing revokes the visa they allowed
     /// (rows 1 and 11).

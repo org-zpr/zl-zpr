@@ -423,7 +423,20 @@ pub fn make_trusted_services_policy_joining(
     client_cond: Option<(&str, &str)>,
     node_cond: Option<(&str, &str)>,
 ) -> Vec<u8> {
-    trusted_services_policy(specs, services, client_cond, node_cond, None)
+    trusted_services_policy(specs, services, &[], client_cond, node_cond, None)
+}
+
+/// As [make_trusted_services_policy_allowing], plus each `(service_id, port)`
+/// of `open` (TCP): provided by the join policy too, and open to every
+/// client, whatever `client_cond` says. A policy with one flow that depends
+/// on a vended attribute and one that does not.
+pub fn make_trusted_services_policy_open(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    open: &[(&str, u16)],
+) -> Vec<u8> {
+    trusted_services_policy(specs, services, open, client_cond, None, None)
 }
 
 /// As [make_trusted_services_policy_allowing] with no client condition, plus
@@ -435,15 +448,18 @@ pub fn make_trusted_services_policy_never(
     services: &[(&str, u16)],
     never: (&str, &str),
 ) -> Vec<u8> {
-    trusted_services_policy(specs, services, None, None, Some(never))
+    trusted_services_policy(specs, services, &[], None, None, Some(never))
 }
 
-/// The builder behind [make_trusted_services_policy_joining] and
-/// [make_trusted_services_policy_never]: `client_cond` conditions every
-/// allow, and `never`, if given, adds a deny per service on that condition.
+/// The builder behind [make_trusted_services_policy_joining],
+/// [make_trusted_services_policy_open] and
+/// [make_trusted_services_policy_never]: `client_cond` conditions the allow
+/// of every service in `services`, never those in `open`, and `never`, if
+/// given, adds a deny per service on that condition.
 fn trusted_services_policy(
     specs: &[TrustedServiceSpec],
     services: &[(&str, u16)],
+    open: &[(&str, u16)],
     client_cond: Option<(&str, &str)>,
     node_cond: Option<(&str, &str)>,
     never: Option<(&str, &str)>,
@@ -453,7 +469,10 @@ fn trusted_services_policy(
         endpoints: Vec::new(),
         kind: ServiceType::Trusted(spec.api.to_string()),
     });
-    let allowed = services.iter().map(|(service_id, port)| Service {
+    // The conditioned services first: [set_client_cond] conditions the first
+    // `services.len()` allows.
+    let all: Vec<(&str, u16)> = services.iter().chain(open).copied().collect();
+    let allowed = all.iter().map(|(service_id, port)| Service {
         id: service_id.to_string(),
         endpoints: vec![Scope {
             protocol: 6, // TCP
@@ -470,7 +489,7 @@ fn trusted_services_policy(
     };
     // A node join policy too, once flows are allowed: the flows run between
     // adapters docked at nodes, which an install of this policy must keep.
-    let node_jp = (!services.is_empty()).then(|| JoinPolicy {
+    let node_jp = (!all.is_empty()).then(|| JoinPolicy {
         conditions: node_cond
             .map(|(key, value)| {
                 zpr::policy_types::Attribute::tuple(key)
@@ -497,8 +516,8 @@ fn trusted_services_policy(
         if let Some(node_jp) = &node_jp {
             node_jp.write_to(&mut jps.reborrow().get(1));
         }
-        init_tcp_com_policies(&mut policy_bldr, services, never);
-        set_client_cond(&mut policy_bldr, client_cond);
+        init_tcp_com_policies(&mut policy_bldr, &all, never);
+        set_client_cond(&mut policy_bldr, client_cond, services.len());
 
         let records: Vec<TrustedService> = specs
             .iter()
@@ -628,12 +647,13 @@ pub fn make_allow_policy_for_tcp_services(services: &[(&str, u16)]) -> Vec<u8> {
     )
 }
 
-/// Condition the client of every ALLOW communication policy in `policy_bldr`
-/// on its `(key, value)` attribute from `client_cond`. Does nothing for
-/// `None`.
+/// Condition the client of each of the first `count` communication policies
+/// in `policy_bldr` that is an ALLOW on its `(key, value)` attribute from
+/// `client_cond`. Does nothing for `None`.
 fn set_client_cond(
     policy_bldr: &mut capnp_policy::policy::Builder<'_>,
     client_cond: Option<(&str, &str)>,
+    count: usize,
 ) {
     let Some((cond_key, cond_value)) = client_cond else {
         return;
@@ -642,7 +662,7 @@ fn set_client_cond(
         return;
     }
     let mut coms = policy_bldr.reborrow().get_com_policies().unwrap();
-    for i in 0..coms.len() {
+    for i in 0..coms.len().min(count as u32) {
         if !coms.reborrow().get(i).get_allow() {
             continue;
         }

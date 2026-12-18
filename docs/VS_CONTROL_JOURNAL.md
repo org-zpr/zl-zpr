@@ -1040,29 +1040,33 @@ to the control path keeps them passing:
   deadline and it never fires early. It is stamped for each commit attempt,
   so the window starts when the install lands, however long the store held
   the commit back.
-- **A policy install reads no attributes (J3b).** An install that changes
-  a trusted service's declaration (new, or declared differently, so its
-  store is rebuilt; or no longer declared at all) does not refresh what
-  that service vouches for: to its
-  plan, those attributes are unknown, and unknown means no. Every stored
-  actor behind a live visa, and every connected node, that holds an
-  attribute from such a service, or its claims stamp, has its visas revoked
+- **A policy install reads no attributes (J3b).** An install that
+  rebuilds a trusted service's store (the service is new, or declared
+  differently) does not refresh what that service vouches for: to its
+  plan, those attributes are unknown, and unknown means no. The unknown
+  actors are those holding from a service it rebuilds: every stored actor
+  behind a live visa, and every connected node, that holds an attribute
+  from such a service, or its claims stamp, has its visas revoked
   unjudged in the install's commit, except those that follow its join: its
   core visas are kept and its bootstrap visas are decided by their peering,
   the rule of a logout written without re-enrichment, through the same
   decision function. No actor's attributes are written. The rebuilt store
   starts at a new revision, so the actor's next visa request refreshes it
   against the new store and is decided on what that store says (from J5,
-  the housekeeper refreshes it). A removed service has no store: what an
-  actor holds from it stays on its record until it expires, and the
-  evaluator treats it as expired meanwhile, so it grants nothing. A connected node is judged, and its
-  services recalculated, on the attributes it holds (interim, until J5
-  decides how nodes are refreshed). For any install, a stored actor whose
+  the housekeeper refreshes it). A service the install no longer declares
+  is absent, not unknown: it has no store, what an actor holds from it
+  stays on its record until it expires, and under the candidate the
+  evaluator treats it as unvouched (zl-zipline#366), so it matches no
+  allow and no join policy. Nothing will refresh it, so the install judges
+  its holders on it, their visas and, for a node, its membership, like any
+  actor whose attributes are known. A connected node whose attributes are
+  known is judged, and its services recalculated, on the attributes it
+  holds; an unknown node is neither (J5b). For any install, a stored actor whose
   record does not decode is unknown too: it is never taken for an absent
   one. A denylist add likewise tears down an actor listed under its CN
   whose record does not decode. An install that changes no trusted service
   revokes nothing on attribute grounds. The cost: every flow that relies on
-  a changed trusted service drops at such an install until its node asks
+  a rebuilt trusted service drops at such an install until its node asks
   again, which is one re-request and one refresh. Rejected: refreshing those
   attributes before the queue and having the plan write the results, the
   earlier choice. The plan then has to validate an I/O result, read outside
@@ -1685,8 +1689,8 @@ to the control path keeps them passing:
   names; the others for every actor holding something from the service
   and, for a queryable service, every actor behind a live visa, holder or
   not. An install also revokes, unjudged in its own commit, the visas of
-  the actors holding something from a service it rebuilds or drops, and a
-  service it drops is owed no deadline. A join, a connect or a
+  the actors holding something from a service it rebuilds; it judges the
+  holders of a service it drops, which is owed no deadline. A join, a connect or a
   reauthorize whose enrichment leaves the actor fresh meets the deadline,
   as a refresh result does. The housekeeper queues `AttributesUnknown` for
   each deadline that passes (and retries one it could not carry out a
@@ -1717,7 +1721,14 @@ to the control path keeps them passing:
   visas, and revokes only its other visas; only a refresh result its
   approval rejects disconnects it. An install keeps an unknown node
   unjudged; its next accepted refresh judges it under the current policy,
-  whether or not its values changed. Rejected: disconnecting a node whose
+  whether or not its values changed. A service the install drops is
+  absent, not unknown: its attributes are unvouched under the candidate,
+  and nothing will refresh them, so the install judges on them. What an
+  install leaves unjudged is bounded: a holder of a service it rebuilds is
+  due as soon as the install applies, and its refresh judges it; a node
+  that fails the predicate is due while a queryable service is declared
+  (with none declared every node is fresh); a node whose record does not
+  decode is kept unjudged, as before J5b. Rejected: disconnecting a node whose
   attribute service is down, which would turn an outage of one service
   into the loss of every node that relies on it.
 - **A login over unknown credential claims is a gain (J5b).** A node's
@@ -1781,8 +1792,9 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
 - Policy installs are on the applier (J3b): one operation, one commit, no
   reconciler pass (Design decisions, "A policy install is one operation").
   An install reads no attributes: a connected node holding attributes from
-  a trusted service the install changes keeps its membership, and the
-  refresh that follows decides it (J5b).
+  a trusted service the install rebuilds keeps its membership, and the
+  refresh that follows decides it (J5b). One holding from a service the
+  install drops is judged by the install.
 - `SelfRenewals` is gone (J5b).
 - Node messages are on the applier (J4a, org-zpr/zl-zipline#359):
   link-state reports, topology acks and link re-proposals are operations;

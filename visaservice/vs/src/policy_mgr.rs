@@ -284,10 +284,19 @@ impl PreparedPolicy {
             .collect()
     }
 
+    /// The ids of the trusted services the candidate rebuilds
+    /// ([Self::changed_stores]). An install reads no attributes, so what they
+    /// vouch for is unknown to its plan until a refresh fetches it again.
+    pub fn rebuilt_sources(&self) -> &[String] {
+        &self.candidate.rebuilt
+    }
+
     /// The ids of the trusted services whose declaration the candidate changes
-    /// against its base: rebuilt ([Self::changed_stores]) or no longer
-    /// declared. An install reads no attributes, so what they vouch for is
-    /// unknown to its plan; a removed service vouches for nothing at all.
+    /// against its base: rebuilt ([Self::rebuilt_sources]) or no longer
+    /// declared. A removed service is absent, not unknown: it vouches for
+    /// nothing under the candidate (zl-zipline#366), and nothing will refresh
+    /// it, so an install judges on what it vended. Both kinds are invalidated
+    /// when the install applies.
     pub fn changed_sources(&self) -> Vec<String> {
         self.candidate
             .rebuilt
