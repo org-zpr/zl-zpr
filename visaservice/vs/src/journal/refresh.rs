@@ -2139,6 +2139,88 @@ mod tests {
             .unwrap()
     }
 
+    /// The per-writer proof of the mark (J6) for an operation that `run`
+    /// queues, parked after its plan at `gate`: a visa of `client` decided
+    /// before the plan and stored across it is refused at its commit check.
+    /// The operation must apply.
+    async fn assert_refused_across<F>(asm: &Arc<Assembly>, client: IpAddr, gate: IpAddr, run: F)
+    where
+        F: std::future::Future<Output = Outcome> + Send + 'static,
+    {
+        let reading = asm.journal.mark.read();
+        let (parked, resume) = race_gate::arm(gate, race_gate::Point::AfterPlan);
+        let running = tokio::spawn(run);
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the operation must reach its plan");
+        race_gate::disarm(&gate);
+        let stored = crate::test_helpers::store_across(asm, client, reading);
+        resume.notify_one();
+        assert_eq!(running.await.unwrap(), Outcome::Applied);
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
+    }
+
+    /// A change notice naming the client, and a flush of its service, each
+    /// refuse a visa of the client stored across them.
+    #[tokio::test]
+    async fn test_a_visa_stored_across_a_notice_or_a_flush_is_refused() {
+        for flush in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (asm, _attrs, _node, _visa) =
+                attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+            let client = fixture_client();
+            let request = crate::journal::ServiceChanged {
+                source: SOURCE.to_string(),
+                identities: (!flush).then(|| {
+                    vec![std::collections::HashMap::from([(
+                        key::ZPR_ADDR.to_string(),
+                        client.to_string(),
+                    )])]
+                }),
+                flushed: flush.then(|| asm.ts_mgr.published(SOURCE)).flatten(),
+            };
+            let id = OpId::mint();
+            let gate = id.gate_addr();
+            let run = {
+                let asm = asm.clone();
+                async move {
+                    crate::journal::service_changed(&asm, id, request, Requester::Service("test"))
+                        .await
+                        .unwrap()
+                }
+            };
+            assert_refused_across(&asm, client, gate, run).await;
+        }
+    }
+
+    /// A change deadline that passes with the client unknown refuses a visa
+    /// of the client stored across it.
+    #[tokio::test]
+    async fn test_a_visa_stored_across_a_deadline_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let client = fixture_client();
+        let deadline = notice_naming(&asm, client).await;
+        let request = AttributesUnknown {
+            actor: client,
+            session: actor_session(&stored(&asm, &client)).map(str::to_string),
+            deadline,
+        };
+        let id = OpId::mint();
+        let gate = id.gate_addr();
+        let op = Operation::named(
+            id,
+            OpKind::AttributesUnknown(request),
+            Requester::Service("test"),
+        );
+        let run = {
+            let asm = asm.clone();
+            async move { submit(&asm, op).await }
+        };
+        assert_refused_across(&asm, client, gate, run).await;
+    }
+
     /// Unknown means no, for a holder: once a notice names the client, what
     /// it holds from a queryable service is unknown, and its visa request
     /// is refused, though the red it holds fires no never: the change may

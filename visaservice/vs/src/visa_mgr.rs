@@ -32,6 +32,11 @@ use zpr::vsapi_types::{
 
 use tracing::info;
 
+/// Why [VisaMgr::check_commit_overlap] refuses a visa: an operation that can invalidate it
+/// overlapped its request ([crate::journal::mark]).
+pub(crate) const OVERLAPPED_AT_COMMIT: &str =
+    "an operation that can revoke it ran while it was issued";
+
 #[derive(Clone)]
 pub struct VisaMgr {
     repo: db::VisaRepo,
@@ -792,10 +797,7 @@ impl VisaMgr {
             return Ok(());
         }
         Err(self
-            .refuse_at_commit(
-                vwmd.visa.issuer_id,
-                "an operation that can revoke it ran while it was issued",
-            )
+            .refuse_at_commit(vwmd.visa.issuer_id, OVERLAPPED_AT_COMMIT)
             .await)
     }
 

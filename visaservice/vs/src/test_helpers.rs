@@ -1263,6 +1263,27 @@ pub async fn try_create_visa_on_route(
     vinst: u64,
     route: &Route,
 ) -> Result<u64, crate::error::ServiceError> {
+    try_create_visa_on_route_read_at(
+        asm,
+        req,
+        pdesc,
+        vinst,
+        route,
+        asm.journal.mark.read().start(),
+    )
+    .await
+}
+
+/// As [try_create_visa_on_route], for a visa request that read the in-progress mark at
+/// `start`.
+pub async fn try_create_visa_on_route_read_at(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    pdesc: &PacketDesc,
+    vinst: u64,
+    route: &Route,
+    start: u64,
+) -> Result<u64, crate::error::ServiceError> {
     try_create_visa_expiring(
         asm,
         req,
@@ -1270,6 +1291,7 @@ pub async fn try_create_visa_on_route(
         vinst,
         route,
         SystemTime::now() + DEFAULT_EXPIRES,
+        start,
     )
     .await
 }
@@ -1285,12 +1307,21 @@ pub async fn create_sweep_visa_expiring(
 ) -> u64 {
     let pdesc = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
     let route = Route::new_direct((*req).into());
-    try_create_visa_expiring(asm, req, &pdesc, vinst, &route, expires)
-        .await
-        .unwrap()
+    try_create_visa_expiring(
+        asm,
+        req,
+        &pdesc,
+        vinst,
+        &route,
+        expires,
+        asm.journal.mark.read().start(),
+    )
+    .await
+    .unwrap()
 }
 
-/// As [try_create_visa_on_route], expiring at `expires`.
+/// As [try_create_visa_on_route], expiring at `expires`, for a visa request that read the
+/// in-progress mark at `start`.
 async fn try_create_visa_expiring(
     asm: &Arc<Assembly>,
     req: &IpAddr,
@@ -1298,22 +1329,12 @@ async fn try_create_visa_expiring(
     vinst: u64,
     route: &Route,
     expires: SystemTime,
+    start: u64,
 ) -> Result<u64, crate::error::ServiceError> {
     let hit = Hit::new_no_signal(0, Direction::Forward);
     let vwmd = asm
         .visa_mgr
-        .create_visa(
-            asm,
-            req,
-            pdesc,
-            &hit,
-            route,
-            "",
-            0,
-            vinst,
-            expires,
-            asm.journal.mark.read().start(),
-        )
+        .create_visa(asm, req, pdesc, &hit, route, "", 0, vinst, expires, start)
         .await?;
     Ok(vwmd.visa.issuer_id)
 }
@@ -1714,4 +1735,38 @@ pub(crate) async fn notice_naming_identity(
     )
     .await
     .unwrap()
+}
+
+// ---- the per-writer proof of the in-progress mark (J6) ----
+
+/// Store, in a task of its own, a visa held by the Zode at `addr` (to the files service),
+/// decided by a visa request that took `reading` before an operation's plan: the visa a
+/// writer's plan did not see. The task holds the reading until the visa's commit check, as
+/// a visa request does, and returns the visa's id or the error `create_visa` answered. It
+/// may wait on the visa writes the applier holds across the operation.
+pub(crate) fn store_across(
+    asm: &Arc<Assembly>,
+    addr: IpAddr,
+    reading: crate::journal::mark::Reading,
+) -> tokio::task::JoinHandle<Result<u64, ServiceError>> {
+    let asm = asm.clone();
+    tokio::spawn(async move {
+        crate::connection_control::tests::create_zode_files_visa_read_at(
+            &asm,
+            addr,
+            reading.start(),
+        )
+        .await
+        .map(|vwm| vwm.visa.issuer_id)
+    })
+}
+
+/// Panic unless `stored`, a visa store's outcome ([store_across]), is a refusal by the
+/// visa path's commit check against the in-progress mark, and not for another reason.
+pub(crate) fn assert_refused_by_the_mark(stored: Result<u64, ServiceError>) {
+    match stored {
+        Err(ServiceError::Internal(why)) if why.contains(crate::visa_mgr::OVERLAPPED_AT_COMMIT) => {
+        }
+        other => panic!("the visa escaped the operation's revocation: {other:?}"),
+    }
 }

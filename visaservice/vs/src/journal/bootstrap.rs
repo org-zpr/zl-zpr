@@ -620,7 +620,8 @@ mod tests {
         local(async {
             let (h, nodes) = joined(8).await;
             let (relay, zode) = (nodes[0].addr, nodes[1].addr);
-            let start = h.asm.journal.mark.read().start();
+            let reading = h.asm.journal.mark.read();
+            let start = reading.start();
             let (parked, resume) = race_gate::arm(zode, race_gate::Point::AfterPlan);
             let bootstrapping = tokio::task::spawn_local({
                 let asm = h.asm.clone();
@@ -633,8 +634,10 @@ mod tests {
             race_gate::disarm(&zode);
             assert!(h.asm.journal.mark.overlapped_endpoints(start, &[zode]));
             assert!(!h.asm.journal.mark.overlapped_endpoints(start, &[relay]));
+            let stored = crate::test_helpers::store_across(&h.asm, zode, reading);
             resume.notify_one();
             assert!(bootstrapping.await.unwrap().unwrap().is_ok());
+            crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
         })
         .await;
     }

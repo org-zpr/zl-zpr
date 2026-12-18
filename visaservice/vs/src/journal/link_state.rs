@@ -761,6 +761,57 @@ mod tests {
         .await;
     }
 
+    /// A visa over a link, decided before the plan of a report that revokes
+    /// the visas over the link and stored across it, is refused by the mark.
+    /// The report is an `up` naming a loss: it leaves the link up, so the
+    /// visa's route check passes and only the mark ([Scope::Links]) can
+    /// refuse it. (Across a `down`, the route check refuses it first.)
+    #[tokio::test]
+    async fn test_a_visa_stored_across_a_report_revoking_its_link_is_refused() {
+        local(async {
+            let (h, _net, nodes) = settled(30).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            report(&h.asm, a, next_report_seq(), a_sees_b(LinkState::Up, 0)).await;
+            let route = h.asm.topo_mgr.get_best_route(&a, &b).unwrap();
+            let flow =
+                zpr::vsapi_types::PacketDesc::new_tcp(&a.to_string(), &b.to_string(), 1234, 80)
+                    .unwrap();
+            let vinst = h.asm.policy_mgr.get_current_snapshot().vinst();
+            let reading = h.asm.journal.mark.read();
+
+            let mut lost = a_sees_b(LinkState::Up, 0);
+            lost[1].lost = 5;
+            let (parked, resume) = race_gate::arm(a, race_gate::Point::AfterPlan);
+            let caller = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move { report(&asm, a, next_report_seq(), lost).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the report must reach its plan");
+            race_gate::disarm(&a);
+            let stored = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move {
+                    crate::test_helpers::try_create_visa_on_route_read_at(
+                        &asm,
+                        &a,
+                        &flow,
+                        vinst,
+                        &route,
+                        reading.start(),
+                    )
+                    .await
+                }
+            });
+            resume.notify_one();
+            assert_eq!(caller.await.unwrap(), Outcome::Applied);
+            crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
+            assert!(h.asm.topo_mgr.link_up(&a, &b), "the link is up");
+        })
+        .await;
+    }
+
     /// The summary of a link-down report names the reporter, its session
     /// epoch, the report's number and the link by address, with the visas
     /// revoked: no CN.

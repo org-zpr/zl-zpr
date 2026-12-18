@@ -991,7 +991,8 @@ pub(crate) mod tests {
         let other: IpAddr = "fd5a:5052::3578".parse().unwrap();
         let actor = make_node_actor_defexp("fd5a:5052::3577", "node-3577", "[fd5a:5052::1]:1");
         join_actor(&asm, &actor, false).await.unwrap().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
 
         let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let rejoin = tokio::spawn({
@@ -1010,8 +1011,10 @@ pub(crate) mod tests {
             !asm.journal.mark.overlapped_endpoints(start, &[other]),
             "a visa of another actor does not"
         );
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
         resume.notify_one();
         assert!(rejoin.await.unwrap().unwrap().is_ok());
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
     }
 
     /// A fresh rejoin drops the node's copy of every visa routed through it,

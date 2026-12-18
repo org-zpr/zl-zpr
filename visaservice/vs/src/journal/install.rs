@@ -1988,7 +1988,8 @@ pub(crate) mod tests {
     async fn test_a_visa_decided_across_an_install_is_refused() {
         let (asm, _db, node, _visa) = fixture("fd5a:5052:3b::8").await;
         let other: IpAddr = "fd5a:5052:3b::9".parse().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let id = OpId::mint();
         let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
         let op = prepared_op(&asm, make_node_join_policy(None), id).await;
@@ -2002,8 +2003,10 @@ pub(crate) mod tests {
         race_gate::disarm(&id.gate_addr());
         assert!(asm.journal.mark.overlapped_endpoints(start, &[node]));
         assert!(asm.journal.mark.overlapped_endpoints(start, &[other]));
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
         resume.notify_one();
         installing.await.unwrap().unwrap();
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
     }
 
     /// Every connected node the policy approves is kept, and with no node

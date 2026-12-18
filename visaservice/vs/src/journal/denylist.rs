@@ -617,7 +617,8 @@ mod tests {
     async fn test_only_an_add_that_removes_actors_puts_up_the_mark() {
         let (asm, _db, node, _visa) = fixture("fd5a:5052:de::6", "cn-de-6").await;
         let other: IpAddr = "fd5a:5052:de::7".parse().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let adding = tokio::spawn({
             let (asm, op) = (asm.clone(), add("cn-de-6", OpId::mint()));
@@ -629,8 +630,10 @@ mod tests {
         race_gate::disarm(&node);
         assert!(asm.journal.mark.overlapped_endpoints(start, &[node]));
         assert!(!asm.journal.mark.overlapped_endpoints(start, &[other]));
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
         resume.notify_one();
         adding.await.unwrap().unwrap();
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
 
         // Held to the assertion, so the mark keeps its history since `start`.
         let reading = asm.journal.mark.read();

@@ -590,7 +590,8 @@ mod tests {
         let (asm, _db, request) = fixture("fd5a:5052:c0::25", "fd5a:5052:90de::3585").await;
         let via: IpAddr = "fd5a:5052:c0::25".parse().unwrap();
         let adapter: IpAddr = "fd5a:5052:90de::3585".parse().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let (parked, resume) = race_gate::arm(via, race_gate::Point::AfterPlan);
         let connecting = tokio::spawn({
             let asm = asm.clone();
@@ -602,8 +603,10 @@ mod tests {
         race_gate::disarm(&via);
         assert!(asm.journal.mark.overlapped_endpoints(start, &[adapter]));
         assert!(!asm.journal.mark.overlapped_endpoints(start, &[via]));
+        let stored = crate::test_helpers::store_across(&asm, adapter, reading);
         resume.notify_one();
         assert!(connecting.await.unwrap().unwrap().is_ok());
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
     }
 
     /// An adapter whose bootstrap credential is revoked after its approval,

@@ -229,6 +229,28 @@ mod tests {
         assert!(table.accept_session(node, actor_session(&opened.actor)));
     }
 
+    /// An open parked after its plan has the mark up over its node: a visa
+    /// of the node decided before the plan and stored across it is refused
+    /// at its commit check.
+    #[tokio::test]
+    async fn test_a_visa_stored_across_an_open_is_refused() {
+        let (asm, _db, node) = joined("fd5a:5052::35a6").await;
+        let reading = asm.journal.mark.read();
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
+        let opening = tokio::spawn({
+            let asm = asm.clone();
+            async move { open(&asm, Open::new(node, None)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the open must reach its plan");
+        race_gate::disarm(&node);
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
+        resume.notify_one();
+        assert!(opening.await.unwrap().unwrap().is_ok());
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
+    }
+
     /// An open of an address with no actor is refused with [NO_STATE].
     #[tokio::test]
     async fn test_an_open_with_no_state_is_refused() {
