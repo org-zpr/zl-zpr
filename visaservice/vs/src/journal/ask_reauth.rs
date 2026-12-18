@@ -430,7 +430,7 @@ mod tests {
         let field = published.to_string();
         db.hset("reauth:pending", &field, "garbage").await.unwrap();
         let (_, unparseable) = repo.read_obligations().await.unwrap();
-        assert_eq!(unparseable, [field.clone()]);
+        assert_eq!(unparseable, std::slice::from_ref(&field));
         let deadline = std::time::SystemTime::now();
         repo.add_obligation(&ReauthObligation {
             vinst: published,
