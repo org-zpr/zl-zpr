@@ -13,8 +13,9 @@
 //!   second early.
 //!
 //! An install writes its obligation in its own commit, with the policy
-//! (`journal::install`). Entries are pruned when satisfied or enforced (see
-//! `auth_sweep`).
+//! (`journal::install`). An entry every connected actor has met, or one that
+//! does not parse, is removed in the commit of the housekeeper's prune
+//! operation (`journal::PruneReauth`); this module writes nothing itself.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,19 +65,23 @@ impl ReauthRepo {
         Ok(())
     }
 
-    /// All pending obligations, unordered. Unparseable entries are dropped
-    /// with an error rather than wedging every sweep pass on one bad record.
-    pub async fn list_obligations(&self) -> Result<Vec<ReauthObligation>, StoreError> {
+    /// All pending obligations, unordered, and the fields of the entries that
+    /// do not parse, which are logged: the housekeeper has them removed
+    /// rather than wedge every pass on one bad record.
+    pub async fn read_obligations(
+        &self,
+    ) -> Result<(Vec<ReauthObligation>, Vec<String>), StoreError> {
         let map = self.db.hgetall(KEY_REAUTH_PENDING.to_string()).await?;
         let mut obligations = Vec::with_capacity(map.len());
+        let mut unparseable = Vec::new();
         for (vinst_str, deadline_str) in map {
             let (Ok(vinst), Ok(deadline_ms)) =
                 (vinst_str.parse::<u64>(), deadline_str.parse::<u64>())
             else {
                 tracing::error!(
-                    "dropping unparseable reauth obligation: vinst={vinst_str} deadline={deadline_str}"
+                    "unparseable reauth obligation, to be removed: vinst={vinst_str} deadline={deadline_str}"
                 );
-                self.db.hdel(KEY_REAUTH_PENDING, &vinst_str).await?;
+                unparseable.push(vinst_str);
                 continue;
             };
             obligations.push(ReauthObligation {
@@ -84,13 +89,33 @@ impl ReauthRepo {
                 deadline: UNIX_EPOCH + Duration::from_millis(deadline_ms),
             });
         }
-        Ok(obligations)
+        Ok((obligations, unparseable))
     }
 
-    /// Remove the obligation for `vinst` (satisfied or enforced). Removing an
-    /// absent entry is a no-op.
+    /// All pending obligations that parse, unordered. Test-only: lets a test
+    /// read what is stored.
+    #[cfg(test)]
+    pub async fn list_obligations(&self) -> Result<Vec<ReauthObligation>, StoreError> {
+        Ok(self.read_obligations().await?.0)
+    }
+
+    /// The store op that removes the entry with field `field` (an
+    /// obligation's vinst, or an unparseable field), for the commit of the
+    /// housekeeper's prune. Removing an absent entry is a no-op.
+    pub fn removal_op(field: &str) -> DbOp {
+        DbOp::HDel {
+            hash_key: KEY_REAUTH_PENDING.to_string(),
+            field: field.to_string(),
+        }
+    }
+
+    /// Remove the obligation for `vinst` outside any operation. Test-only:
+    /// sets the store up for a test.
+    #[cfg(test)]
     pub async fn remove_obligation(&self, vinst: u64) -> Result<(), StoreError> {
-        self.db.hdel(KEY_REAUTH_PENDING, &vinst.to_string()).await?;
+        self.db
+            .atomic_pipeline(&[Self::removal_op(&vinst.to_string())])
+            .await?;
         Ok(())
     }
 }

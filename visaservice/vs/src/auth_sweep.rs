@@ -1,7 +1,8 @@
 //! The housekeeper (`docs/VS_CONTROL_JOURNAL.md`, "The housekeeper";
 //! org-zpr/zl-zipline#360): the control path's background worker. It reads
-//! state and queues operations; its only store write is the pruning of a
-//! re-authentication obligation every connected actor has met.
+//! state and queues operations, and writes nothing itself: even the removal
+//! of a re-authentication obligation every connected actor has met is an
+//! operation ([journal::PruneReauth]).
 //!
 //! It keeps two kinds of deadline:
 //!
@@ -288,15 +289,15 @@ pub(crate) async fn sweep_reauth_obligations(
     let mut stats = ReauthSweepStats::default();
 
     let repo = db::ReauthRepo::new(asm.state_db.clone());
-    let obligations = match repo.list_obligations().await {
-        Ok(o) => o,
+    let (obligations, unparseable) = match repo.read_obligations().await {
+        Ok(read) => read,
         Err(e) => {
             warn!(target: ACTOR, "reauth sweep: failed to list obligations: {e}");
             stats.next = Some(SystemTime::now() + RETRY_AFTER);
             return stats;
         }
     };
-    if obligations.is_empty() {
+    if obligations.is_empty() && unparseable.is_empty() {
         return stats;
     }
     stats.obligations = obligations.len();
@@ -350,20 +351,25 @@ pub(crate) async fn sweep_reauth_obligations(
         });
     }
 
-    // Prune obligations every connected actor already satisfies. With the
-    // stale actors gone (below), the remaining obligations are pruned by a
-    // later pass.
-    let mut unmet = Vec::new();
-    for ob in obligations {
-        if entries.iter().all(|e| e.vinst >= ob.vinst) {
-            info!(target: ACTOR, "reauth sweep: obligation vinst={} satisfied by all connected actors, pruning", ob.vinst);
-            if let Err(e) = repo.remove_obligation(ob.vinst).await {
-                warn!(target: ACTOR, "reauth sweep: failed to prune obligation vinst={}: {e}", ob.vinst);
-            } else {
-                stats.pruned += 1;
+    // Prune obligations every connected actor already satisfies, and the
+    // entries that do not parse, by an operation whose plan checks the first
+    // again against what is held. With the stale actors gone (below), the
+    // remaining obligations are pruned by a later pass.
+    let (satisfied, unmet): (Vec<_>, Vec<_>) = obligations
+        .into_iter()
+        .partition(|ob| entries.iter().all(|e| e.vinst >= ob.vinst));
+    if !satisfied.is_empty() || !unparseable.is_empty() {
+        let request = journal::PruneReauth {
+            satisfied: satisfied.iter().map(|ob| ob.vinst).collect(),
+            unparseable,
+        };
+        info!(target: ACTOR, "reauth sweep: pruning {request:?}");
+        match journal::prune_reauth(asm, request, REQUESTER).await {
+            Ok(Outcome::Applied) => stats.pruned += satisfied.len(),
+            Ok(outcome) => {
+                info!(target: ACTOR, "reauth sweep: prune not applied: {outcome:?}")
             }
-        } else {
-            unmet.push(ob);
+            Err(e) => warn!(target: ACTOR, "reauth sweep: failed to prune obligations: {e}"),
         }
     }
 
@@ -1030,6 +1036,35 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the obligation must be gone from the store"
+        );
+    }
+
+    /// After a takeover (another process holds the instance lock) the sweep
+    /// removes nothing from the store, neither a satisfied obligation nor an
+    /// unparseable entry: the removal is an operation's commit, fenced on the
+    /// lock as every commit is.
+    #[tokio::test]
+    async fn test_after_a_takeover_the_sweep_removes_no_obligation() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let node: IpAddr = NODE.parse().unwrap();
+        add_adapter_with_vinst(&asm, ADAPTER, &node, 2).await;
+        record_obligation(&asm, 2, -5).await; // Satisfied: pruned before a takeover.
+        asm.state_db
+            .hset("reauth:pending", "not-a-vinst", "not-a-deadline")
+            .await
+            .unwrap();
+        let before = asm.state_db.hgetall("reauth:pending".into()).await.unwrap();
+
+        asm.state_db
+            .set("lock:vsinstance", "another-instance")
+            .await
+            .unwrap();
+        sweep_reauth_obligations(&asm, true).await;
+
+        assert_eq!(
+            asm.state_db.hgetall("reauth:pending".into()).await.unwrap(),
+            before,
+            "nothing is removed after a takeover"
         );
     }
 

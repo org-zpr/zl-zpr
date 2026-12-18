@@ -5,7 +5,9 @@
 //! writes Redis first, then applies to memory, both under the store write lock.
 //! At startup the image is loaded from Redis in one pass. The service holds an
 //! exclusive DB instance lock (see `db_worker`), so nothing else mutates visa
-//! keys.
+//! keys. Every write is fenced on that lock ([VisaRepo::commit_fenced]): it
+//! lands only while this process holds it, so a process that lost the lock to
+//! a takeover writes no visa state, as its journal commits nothing.
 //!
 //! Redis schema (one key per visa):
 //! - `visa:next_visa_id` a counter for the next visa ID (INCR).
@@ -33,7 +35,7 @@ use serde_with::{TimestampSeconds, serde_as};
 use zpr::vsapi_types::{PacketDesc, Visa, VsapiFiveTuple};
 use zpr::write_to::WriteTo;
 
-use crate::db::{DbConnection, DbOp, ZAddr, gen_timestamp};
+use crate::db::{DbConnection, DbOp, Fenced, LockDescriptor, ZAddr, gen_timestamp};
 use crate::error::StoreError;
 use crate::logging::targets::DB;
 
@@ -158,6 +160,9 @@ pub struct VisaRepo {
 
 struct VisaRepoInner {
     db: Arc<dyn DbConnection>,
+    /// The instance lock's key and this process's value in it: every write
+    /// lands only while the lock holds that value ([VisaRepo::commit_fenced]).
+    fence: [(String, Option<String>); 1],
     /// Serializes ALL write paths (store/update/clear/clean_up). Held across the
     /// Redis I/O so writes commit to Redis and then to memory in one global
     /// order. Readers never take this lock. `purge_expired` is the sole writer
@@ -212,7 +217,11 @@ impl VisaMetadata {
 impl VisaRepo {
     /// Set up and initialize the visa store, loading the in-memory image from
     /// Redis. We set `initial_visa_id` only if the key is not already present.
-    pub async fn new(db: Arc<dyn DbConnection>, initial_visa_id: u64) -> Result<Self, StoreError> {
+    pub async fn new(
+        db: Arc<dyn DbConnection>,
+        initial_visa_id: u64,
+        instance: &LockDescriptor,
+    ) -> Result<Self, StoreError> {
         // Only set the initial visa id if the key is not ready present.
         if !db.exists(KEY_NEXT_VISA_ID).await? {
             db.set(KEY_NEXT_VISA_ID, &initial_visa_id.to_string())
@@ -222,11 +231,56 @@ impl VisaRepo {
         Ok(VisaRepo {
             inner: Arc::new(VisaRepoInner {
                 db,
+                fence: [(
+                    instance.key().to_string(),
+                    Some(instance.value().to_string()),
+                )],
                 backing: Mutex::new(()),
                 store: RwLock::new(store),
                 last_purge: std::sync::Mutex::new(None),
             }),
         })
+    }
+
+    /// A store over `db` fenced on an instance lock it takes in `db` first,
+    /// for a test with no assembly: the writes then land, as they do for the
+    /// process holding the lock.
+    #[cfg(test)]
+    pub async fn for_test(
+        db: Arc<dyn DbConnection>,
+        initial_visa_id: u64,
+    ) -> Result<Self, StoreError> {
+        let instance = LockDescriptor::new(
+            crate::db::LockType::VsInstance,
+            "visa-repo-test".to_string(),
+            Duration::from_secs(86400),
+        );
+        db.acquire_lock(&instance).await?;
+        Self::new(db, initial_visa_id, &instance).await
+    }
+
+    /// Commit `ops` in one transaction that lands only while this process
+    /// holds the instance lock: the lock's key is WATCHed and read, compared
+    /// with this process's value, and the ops sent as MULTI/EXEC
+    /// ([DbConnection::fenced_commit]). A renewal of the lock between the
+    /// read and the EXEC aborts the transaction, and it is sent again.
+    ///
+    /// ## Errors
+    /// [StoreError::Fenced] if another process holds the lock (a takeover):
+    /// nothing was written, and the caller fails as any write does. A store
+    /// error, as [DbConnection::fenced_commit].
+    async fn commit_fenced(&self, ops: &[DbOp]) -> Result<(), StoreError> {
+        loop {
+            match self.inner.db.fenced_commit(&self.inner.fence, ops).await? {
+                Fenced::Landed => return Ok(()),
+                Fenced::Aborted => continue,
+                Fenced::Moved => {
+                    return Err(StoreError::Fenced(
+                        "the instance lock is no longer held by this process".into(),
+                    ));
+                }
+            }
+        }
     }
 
     pub async fn get_next_visa_id(&self) -> Result<u64, StoreError> {
@@ -257,7 +311,7 @@ impl VisaRepo {
         let key = visa_key_for_visa(visa_id);
         // Redis first. On an ApplyThenError-style ambiguous DEL we still return
         // the error and keep the memory entry; a later rewrite recreates the key.
-        self.inner.db.del(&key).await?;
+        self.commit_fenced(&[DbOp::Del(key)]).await?;
         // Memory second. `remove_entry` is a no-op on a missing row, so a
         // concurrent `purge_expired` that already dropped the entry is harmless.
         let mut store = self.inner.store.write().unwrap();
@@ -316,16 +370,11 @@ impl VisaRepo {
         let mut ops = Vec::new();
         for (id, json) in &writes {
             if let Some((json, expires)) = json {
-                let key = visa_key_for_visa(*id);
-                ops.push(DbOp::SetBin {
-                    key: key.clone(),
-                    value: json.clone().into_bytes(),
-                });
-                ops.push(DbOp::ExpireAt { key, at: *expires });
+                ops.extend(record_ops(visa_key_for_visa(*id), json.clone(), *expires));
             }
         }
         if !ops.is_empty() {
-            self.inner.db.atomic_pipeline(&ops).await?;
+            self.commit_fenced(&ops).await?;
         }
 
         // Memory second. A concurrent purge may have dropped an entry during the
@@ -395,13 +444,18 @@ impl VisaRepo {
         // INVARIANT A: backing held for the whole write.
         let _backing = self.inner.backing.lock().await;
         // Redis first.
-        if let Err(e) = self.inner.db.set_ex(&key, &json, ttl).await {
+        if let Err(e) = self
+            .commit_fenced(&record_ops(key.clone(), json, visa.expires))
+            .await
+        {
             // The write may have applied but the reply was lost (ambiguous
             // commit) — issue one best-effort DEL so an unknown visa is not left
             // behind. If that also fails the TTL bounds the orphan; one restart
-            // may resurrect it (documented residual risk).
+            // may resurrect it (documented residual risk). Not fenced: the id
+            // came from this process's own reservation, so no other process
+            // writes this key, and deleting it cannot touch another's state.
             let _ = self.inner.db.del(&key).await;
-            return Err(e.into());
+            return Err(e);
         }
         // Memory second. Pure insert: the id does not exist until now and purge
         // only removes, so there is nothing to re-check.
@@ -439,23 +493,21 @@ impl VisaRepo {
         // INVARIANT A: backing held for the whole write.
         let _backing = self.inner.backing.lock().await;
 
-        let (json, ttl, new_states) = {
+        let (json, expires, new_states) = {
             let store = self.inner.store.read().unwrap();
             let Some(entry) = live_entry(&store, visa_id) else {
                 return Ok(false);
             };
-            let ttl = remaining_secs(entry.deadline);
+            let expires = entry.visa.expires;
             let mut new_states = entry.node_states.clone();
             for ns in new_states.values_mut() {
                 ns.state = NodeVisaState::PendingRevoke;
             }
             let record = build_record(&entry.visa, &entry.metadata, &new_states, entry.commit)?;
-            (serde_json::to_string(&record)?, ttl, new_states)
+            (serde_json::to_string(&record)?, expires, new_states)
         };
         // Redis first.
-        self.inner
-            .db
-            .set_ex(&visa_key_for_visa(visa_id), &json, ttl)
+        self.commit_fenced(&record_ops(visa_key_for_visa(visa_id), json, expires))
             .await?;
         // Memory second. A purge during the I/O gap means the visa expired;
         // skipping the apply is correct.
@@ -471,7 +523,7 @@ impl VisaRepo {
         // INVARIANT A: backing held for the whole write.
         let _backing = self.inner.backing.lock().await;
 
-        let (json, ttl) = {
+        let (json, expires) = {
             let store = self.inner.store.read().unwrap();
             let Some(entry) = live_entry(&store, visa_id) else {
                 return Ok(false);
@@ -482,15 +534,10 @@ impl VisaRepo {
                 &entry.node_states,
                 CommitState::Committed,
             )?;
-            (
-                serde_json::to_string(&record)?,
-                remaining_secs(entry.deadline),
-            )
+            (serde_json::to_string(&record)?, entry.visa.expires)
         };
         // Redis first.
-        self.inner
-            .db
-            .set_ex(&visa_key_for_visa(visa_id), &json, ttl)
+        self.commit_fenced(&record_ops(visa_key_for_visa(visa_id), json, expires))
             .await?;
         // Memory second. A purge during the I/O gap means the visa expired;
         // skipping the apply is correct.
@@ -532,7 +579,7 @@ impl VisaRepo {
         // Snapshot + CAS-check under a short read guard, then drop it for the
         // Redis I/O. INVARIANT B: backing blocks other writers, so the entry
         // can't change between this check and the apply below.
-        let (json, ttl, new_states) = {
+        let (json, expires, new_states) = {
             let store = self.inner.store.read().unwrap();
             let Some(entry) = live_entry(&store, visa_id) else {
                 return Ok(false);
@@ -544,18 +591,16 @@ impl VisaRepo {
             {
                 return Ok(false);
             }
-            let ttl = remaining_secs(entry.deadline);
+            let expires = entry.visa.expires;
             let mut new_states = entry.node_states.clone();
             new_states.get_mut(&node_addr).unwrap().state = new;
             let record = build_record(&entry.visa, &entry.metadata, &new_states, entry.commit)?;
-            (serde_json::to_string(&record)?, ttl, new_states)
+            (serde_json::to_string(&record)?, expires, new_states)
         };
         // Redis first.
-        self.inner
-            .db
-            .set_ex(&visa_key_for_visa(visa_id), &json, ttl)
+        self.commit_fenced(&record_ops(visa_key_for_visa(visa_id), json, expires))
             .await?;
-        // Memory second. If purge_expired dropped the entry during the set_ex
+        // Memory second. If purge_expired dropped the entry during the write
         // gap the visa expired mid-update; skipping the apply is correct.
         if let Some(entry) = self.inner.store.write().unwrap().visas.get_mut(&visa_id) {
             entry.node_states = new_states;
@@ -578,7 +623,7 @@ impl VisaRepo {
         // Snapshot + check under a short read guard, then drop it for the Redis
         // I/O. INVARIANT B: backing blocks other writers, so the entry can't
         // change between this check and the apply below.
-        let (json, ttl, new_states) = {
+        let (json, expires, new_states) = {
             let store = self.inner.store.read().unwrap();
             let Some(entry) = live_entry(&store, visa_id) else {
                 return Ok(false);
@@ -590,18 +635,16 @@ impl VisaRepo {
             {
                 return Ok(false);
             }
-            let ttl = remaining_secs(entry.deadline);
+            let expires = entry.visa.expires;
             let mut new_states = entry.node_states.clone();
             new_states.remove(&node_addr);
             let record = build_record(&entry.visa, &entry.metadata, &new_states, entry.commit)?;
-            (serde_json::to_string(&record)?, ttl, new_states)
+            (serde_json::to_string(&record)?, expires, new_states)
         };
         // Redis first.
-        self.inner
-            .db
-            .set_ex(&visa_key_for_visa(visa_id), &json, ttl)
+        self.commit_fenced(&record_ops(visa_key_for_visa(visa_id), json, expires))
             .await?;
-        // Memory second. If purge_expired dropped the entry during the set_ex
+        // Memory second. If purge_expired dropped the entry during the write
         // gap the visa expired mid-update; skipping the apply is correct.
         let mut store = self.inner.store.write().unwrap();
         if let Some(entry) = store.visas.get_mut(&visa_id) {
@@ -1018,15 +1061,11 @@ impl HeldVisaWrites<'_> {
     pub fn mint_ops(&self, mint: &VisaMint) -> Vec<DbOp> {
         let mut ops = Vec::new();
         for (visa, _, _, json) in &mint.minted {
-            let key = visa_key_for_visa(visa.issuer_id);
-            ops.push(DbOp::SetBin {
-                key: key.clone(),
-                value: json.clone().into_bytes(),
-            });
-            ops.push(DbOp::ExpireAt {
-                key,
-                at: visa.expires,
-            });
+            ops.extend(record_ops(
+                visa_key_for_visa(visa.issuer_id),
+                json.clone(),
+                visa.expires,
+            ));
         }
         ops
     }
@@ -1135,14 +1174,8 @@ impl HeldVisaWrites<'_> {
             let key = visa_key_for_visa(*id);
             match rewrite {
                 None => ops.push(DbOp::Del(key)),
-                Some((_, json, expires)) => {
-                    ops.push(DbOp::SetBin {
-                        key: key.clone(),
-                        value: json.clone().into_bytes(),
-                    });
-                    // Absolute: a commit sent again does not move it.
-                    ops.push(DbOp::ExpireAt { key, at: *expires });
-                }
+                // The expiry is absolute: a commit sent again does not move it.
+                Some((_, json, expires)) => ops.extend(record_ops(key, json.clone(), *expires)),
             }
         }
         ops
@@ -1422,6 +1455,18 @@ fn remaining_secs(deadline: Instant) -> u64 {
     deadline.saturating_duration_since(Instant::now()).as_secs()
 }
 
+/// The ops that write a visa's record `json` at `key`, expiring with the
+/// visa at `expires`.
+fn record_ops(key: String, json: String, expires: SystemTime) -> Vec<DbOp> {
+    vec![
+        DbOp::SetBin {
+            key: key.clone(),
+            value: json.into_bytes(),
+        },
+        DbOp::ExpireAt { key, at: expires },
+    ]
+}
+
 fn visa_key_for_visa(visa_id: u64) -> String {
     format!("{KEY_VISA}:{visa_id}")
 }
@@ -1451,7 +1496,7 @@ mod test {
     #[tokio::test]
     async fn test_reserved_visa_ids_are_never_handed_out_again() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let first = repo.get_next_visa_id().await.unwrap();
         let reserved = repo.reserve_visa_ids(2).await.unwrap();
         assert_eq!(reserved, vec![first + 1, first + 2]);
@@ -1489,7 +1534,7 @@ mod test {
     #[tokio::test]
     async fn test_a_revocation_keeps_the_visas_expiry() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::1".parse().unwrap();
         let visa = make_visa(43, Duration::from_secs(60));
         let expires = visa.expires;
@@ -1524,7 +1569,7 @@ mod test {
     async fn test_a_revocation_drops_every_departed_nodes_copies() {
         use crate::db::DbConnection;
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let first: IpAddr = "fd5a:5052::81".parse().unwrap();
         let second: IpAddr = "fd5a:5052::82".parse().unwrap();
         let survivor: IpAddr = "fd5a:5052::83".parse().unwrap();
@@ -1587,7 +1632,7 @@ mod test {
         check(&repo);
         assert!(db.get(&visa_key_for_visa(301)).await.unwrap().is_none());
         assert_memory_matches_redis(&repo, &db, 302).await;
-        check(&VisaRepo::new(db.clone(), 1).await.unwrap());
+        check(&VisaRepo::for_test(db.clone(), 1).await.unwrap());
     }
 
     // --- retargeted behavioral tests ---
@@ -1595,7 +1640,7 @@ mod test {
     #[tokio::test]
     async fn test_store_and_get_visas_by_state() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::1".parse().unwrap();
         let visa = make_visa(42, Duration::from_secs(60));
 
@@ -1649,7 +1694,7 @@ mod test {
     #[tokio::test]
     async fn test_clear_node_state_only_removes_node_from_record() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::3".parse().unwrap();
         let visa = make_visa(7, Duration::from_secs(60));
 
@@ -1684,7 +1729,7 @@ mod test {
     #[tokio::test]
     async fn test_clear_node_state_write_failure_stays_consistent() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::30".parse().unwrap();
 
         // One node referenced by two visas.
@@ -1729,7 +1774,7 @@ mod test {
     #[tokio::test]
     async fn test_store_visa_nop_expired() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::4".parse().unwrap();
         let mut visa = make_visa(8, Duration::from_secs(1));
         visa.expires = SystemTime::now() - Duration::from_secs(1);
@@ -1752,7 +1797,7 @@ mod test {
     #[tokio::test]
     async fn test_list_visa_ids_after_store() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::7".parse().unwrap();
 
         for id in [1u64, 5, 42] {
@@ -1775,7 +1820,7 @@ mod test {
     #[tokio::test]
     async fn test_get_visa_by_id() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::8".parse().unwrap();
         let visa = make_visa(77, Duration::from_secs(60));
 
@@ -1803,7 +1848,7 @@ mod test {
     #[tokio::test]
     async fn test_get_visa_by_id_missing() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let err = repo.get_visa_by_id(1234).unwrap_err();
         assert!(matches!(err, StoreError::NotFound(_)));
     }
@@ -1811,7 +1856,7 @@ mod test {
     #[tokio::test]
     async fn test_get_visa_metadata_by_id() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::9".parse().unwrap();
         let visa = make_visa(88, Duration::from_secs(60));
 
@@ -1832,7 +1877,7 @@ mod test {
     #[tokio::test]
     async fn test_get_visa_metadata_by_id_missing() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let err = repo.get_visa_metadata_by_id(999).unwrap_err();
         assert!(matches!(err, StoreError::NotFound(_)));
     }
@@ -1913,7 +1958,7 @@ mod test {
     #[tokio::test]
     async fn test_store_visa_with_path_sets_path_nodes_pending() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let requesting: IpAddr = "fd5a:5052::30".parse().unwrap();
         let node_b: IpAddr = "fd5a:5052::31".parse().unwrap();
         let node_c: IpAddr = "fd5a:5052::32".parse().unwrap();
@@ -1963,7 +2008,7 @@ mod test {
     #[tokio::test]
     async fn test_store_visa_requesting_node_in_path_not_overwritten() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let requesting: IpAddr = "fd5a:5052::40".parse().unwrap();
         let other: IpAddr = "fd5a:5052::41".parse().unwrap();
         let visa = make_visa(101, Duration::from_secs(60));
@@ -2009,7 +2054,7 @@ mod test {
     #[tokio::test]
     async fn test_store_visa_path_nodes_queryable_by_state() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let requesting: IpAddr = "fd5a:5052::50".parse().unwrap();
         let path_node: IpAddr = "fd5a:5052::51".parse().unwrap();
         let visa = make_visa(102, Duration::from_secs(60));
@@ -2048,7 +2093,7 @@ mod test {
     #[tokio::test]
     async fn test_store_visa_no_path_only_requesting_node_gets_state() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let requesting: IpAddr = "fd5a:5052::60".parse().unwrap();
         let unrelated: IpAddr = "fd5a:5052::61".parse().unwrap();
         let visa = make_visa(103, Duration::from_secs(60));
@@ -2078,7 +2123,7 @@ mod test {
     #[tokio::test]
     async fn test_get_visa_ids_for_node_by_state_filters_correctly() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node_addr: IpAddr = "fd5a:5052::20".parse().unwrap();
 
         let visa_a = make_visa(10, Duration::from_secs(60));
@@ -2123,7 +2168,7 @@ mod test {
     #[tokio::test]
     async fn test_state_load_round_trip() {
         let db = Arc::new(FakeDb::new());
-        let repo1 = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo1 = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let req: IpAddr = "fd5a:5052::70".parse().unwrap();
         let node_b: IpAddr = "fd5a:5052::71".parse().unwrap();
 
@@ -2147,7 +2192,7 @@ mod test {
             .await
             .unwrap();
 
-        let repo2 = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo2 = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let s1 = repo1.inner.store.read().unwrap();
         let s2 = repo2.inner.store.read().unwrap();
         assert_eq!(
@@ -2195,13 +2240,13 @@ mod test {
             .await
             .unwrap();
 
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         assert!(repo.inner.store.read().unwrap().visas.is_empty());
         assert!(!db.exists("visa:900").await.unwrap());
         assert!(!db.exists("visa:901").await.unwrap());
 
         // A second load has nothing to drop.
-        let repo2 = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo2 = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         assert!(repo2.inner.store.read().unwrap().visas.is_empty());
     }
 
@@ -2209,7 +2254,7 @@ mod test {
     #[tokio::test]
     async fn test_write_through_matches_memory() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::90".parse().unwrap();
         let visa = make_visa(300, Duration::from_secs(60));
 
@@ -2240,7 +2285,7 @@ mod test {
     #[tokio::test]
     async fn test_store_visa_reject_mode_leaves_nothing() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::91".parse().unwrap();
         let visa = make_visa(400, Duration::from_secs(60));
 
@@ -2260,16 +2305,16 @@ mod test {
         assert!(repo.inner.store.read().unwrap().visas.is_empty());
     }
 
-    /// Ambiguous store_visa: set_ex applies but errors → the compensating DEL
+    /// Ambiguous store_visa: the write applies but errors → the compensating DEL
     /// removes the orphan key; no memory entry either.
     #[tokio::test]
     async fn test_store_visa_apply_then_error_compensating_del() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::92".parse().unwrap();
         let visa = make_visa(401, Duration::from_secs(60));
 
-        db.set_set_ex_fault(FaultMode::ApplyThenError);
+        db.set_key_fault("visa:", FaultMode::ApplyThenErrorOnce);
         let err = repo
             .store_visa(
                 &visa,
@@ -2290,11 +2335,11 @@ mod test {
     #[tokio::test]
     async fn test_store_visa_apply_then_error_del_also_fails_resurrects() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::93".parse().unwrap();
         let visa = make_visa(402, Duration::from_secs(60));
 
-        db.set_set_ex_fault(FaultMode::ApplyThenError);
+        db.set_key_fault("visa:", FaultMode::ApplyThenErrorOnce);
         db.set_del_fault(FaultMode::Reject);
         repo.store_visa(
             &visa,
@@ -2309,9 +2354,8 @@ mod test {
         assert!(repo.inner.store.read().unwrap().visas.is_empty());
 
         // Reset faults and reload — the orphan comes back.
-        db.set_set_ex_fault(FaultMode::None);
         db.set_del_fault(FaultMode::None);
-        let repo2 = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo2 = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         assert!(repo2.inner.store.read().unwrap().visas.contains_key(&402));
     }
 
@@ -2320,7 +2364,7 @@ mod test {
     #[tokio::test]
     async fn test_record_rewrite_apply_then_error_converges() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::94".parse().unwrap();
         let visa = make_visa(403, Duration::from_secs(60));
         repo.store_visa(
@@ -2332,7 +2376,7 @@ mod test {
         .await
         .unwrap();
 
-        db.set_set_ex_fault(FaultMode::ApplyThenError);
+        db.set_key_fault("visa:", FaultMode::ApplyThenError);
         repo.transition_node_visa_state(
             node,
             403,
@@ -2368,7 +2412,7 @@ mod test {
         );
 
         // A clean mutation converges both.
-        db.set_set_ex_fault(FaultMode::None);
+        db.set_key_fault("visa:", FaultMode::None);
         assert!(
             repo.transition_node_visa_state(
                 node,
@@ -2387,7 +2431,7 @@ mod test {
     #[tokio::test(start_paused = true)]
     async fn test_del_apply_then_error_recreated_with_ttl() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::95".parse().unwrap();
         let visa = make_visa(404, Duration::from_secs(60));
         repo.store_visa(
@@ -2399,14 +2443,14 @@ mod test {
         .await
         .unwrap();
 
-        db.set_del_fault(FaultMode::ApplyThenError);
+        db.set_key_fault("visa:", FaultMode::ApplyThenError);
         repo.remove_visa(404).await.unwrap_err();
         // Redis key gone, memory keeps the entry.
         assert!(!db.exists("visa:404").await.unwrap());
         assert!(repo.inner.store.read().unwrap().visas.contains_key(&404));
 
         // A rewrite recreates the key.
-        db.set_del_fault(FaultMode::None);
+        db.set_key_fault("visa:", FaultMode::None);
         assert!(
             repo.transition_node_visa_state(
                 node,
@@ -2428,7 +2472,7 @@ mod test {
     #[tokio::test]
     async fn test_by_node_index_consistency() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let req: IpAddr = "fd5a:5052::a0".parse().unwrap();
         let node_b: IpAddr = "fd5a:5052::a1".parse().unwrap();
         let node_c: IpAddr = "fd5a:5052::a2".parse().unwrap();
@@ -2479,7 +2523,7 @@ mod test {
     #[tokio::test(start_paused = true)]
     async fn test_expired_invisible_then_purged() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::b0".parse().unwrap();
         let visa = make_visa(600, Duration::from_secs(5));
         repo.store_visa(
@@ -2544,7 +2588,7 @@ mod test {
     #[tokio::test]
     async fn test_transition_cas_and_conditional_teardown() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::e0".parse().unwrap();
         let visa = make_visa(720, Duration::from_secs(60));
         repo.store_visa(
@@ -2595,7 +2639,7 @@ mod test {
     #[tokio::test(start_paused = true)]
     async fn test_phase2_methods_ignore_expired() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::f0".parse().unwrap();
         let visa = make_visa(730, Duration::from_secs(5));
         repo.store_visa(
@@ -2632,7 +2676,7 @@ mod test {
     #[tokio::test]
     async fn test_revoke_write_through_and_hydration() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let req: IpAddr = "fd5a:5052::1a0".parse().unwrap();
         let b: IpAddr = "fd5a:5052::1a1".parse().unwrap();
         let c: IpAddr = "fd5a:5052::1a2".parse().unwrap();
@@ -2643,7 +2687,7 @@ mod test {
         assert!(repo.remove_node_if_pending_revoke(b, 740).await.unwrap());
         assert_memory_matches_redis(&repo, &db, 740).await;
 
-        let repo2 = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo2 = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let store = repo2.inner.store.read().unwrap();
         let e = store.visas.get(&740).unwrap();
         assert!(e.node_states.get(&b).is_none());
@@ -2657,7 +2701,7 @@ mod test {
     #[tokio::test]
     async fn test_revoke_reject_fault_leaves_memory() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::1b0".parse().unwrap();
         let visa = make_visa(750, Duration::from_secs(60));
         repo.store_visa(
@@ -2694,7 +2738,7 @@ mod test {
     #[tokio::test]
     async fn test_get_visa_ids_for_actors_shared_endpoint() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::100".parse().unwrap();
         // md() five-tuple endpoints are ::10 (src) and ::20 (dst).
         let src: IpAddr = "fd5a:5052::10".parse().unwrap();
@@ -2727,7 +2771,7 @@ mod test {
     #[tokio::test(start_paused = true)]
     async fn test_get_visa_ids_for_actors_filters_expired() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::101".parse().unwrap();
         let src: IpAddr = "fd5a:5052::10".parse().unwrap();
         let visa = make_visa(210, Duration::from_secs(60));
@@ -2752,7 +2796,7 @@ mod test {
     #[tokio::test]
     async fn test_get_visa_ids_for_actors_dedup() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db, 1).await.unwrap();
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
         let node: IpAddr = "fd5a:5052::102".parse().unwrap();
         let actor: IpAddr = "fd5a:5052::10".parse().unwrap();
         let visa = make_visa(220, Duration::from_secs(60));
@@ -2777,7 +2821,7 @@ mod test {
     #[tokio::test]
     async fn test_mark_visa_revoked_write_through() {
         let db = Arc::new(FakeDb::new());
-        let repo = VisaRepo::new(db.clone(), 1).await.unwrap();
+        let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
         let req: IpAddr = "fd5a:5052::f0".parse().unwrap();
         let b: IpAddr = "fd5a:5052::f1".parse().unwrap();
         let c: IpAddr = "fd5a:5052::f2".parse().unwrap();

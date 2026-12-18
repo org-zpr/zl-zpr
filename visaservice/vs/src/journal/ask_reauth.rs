@@ -13,6 +13,11 @@
 //! commit holds the outcome record and the summary and nothing else, and a
 //! restart, which loses the pending requests, needs nothing replayed: the
 //! housekeeper's first pass asks again.
+//!
+//! The housekeeper's prune ([PruneReauth]) is the other operation it
+//! queues: it removes from the store the obligations every connected actor
+//! has met and the entries that do not parse, in its commit, so the removal
+//! is fenced on the instance lock as every commit is.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -23,6 +28,7 @@ use super::{About, Committed, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
 use crate::auth_sweep::actor_vinst;
 use crate::connection_control::actor_session;
+use crate::db::ReauthRepo;
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use crate::node_auth::AuthRequest;
@@ -148,6 +154,91 @@ fn plan(asm: &Assembly, request: &AskReauth) -> Result<Vec<IpAddr>, Outcome> {
     Ok(actors)
 }
 
+/// Remove re-authentication obligations from the store: `satisfied`, the
+/// generations every connected actor had reached as the housekeeper read
+/// them, and `unparseable`, the fields of entries that do not parse.
+#[derive(Debug, Clone)]
+pub struct PruneReauth {
+    pub satisfied: Vec<u64>,
+    pub unparseable: Vec<String>,
+}
+
+/// Why a prune removes nothing, for the operation's outcome.
+pub const NONE_MET: &str = "no obligation is met by every connected actor";
+
+/// Queue `request`, asked for by `by` (the housekeeper), and wait for its
+/// outcome. The prune is carried out once queued, whether or not the caller
+/// still waits.
+///
+/// ## Errors
+/// See [super::Journal::submit].
+pub async fn prune_reauth(
+    asm: &Arc<Assembly>,
+    request: PruneReauth,
+    by: Requester,
+) -> Result<Outcome, ServiceError> {
+    let op = Operation::new(OpKind::PruneReauth(request), by);
+    Ok(asm.journal.submit(asm, op).await?.outcome)
+}
+
+/// Carry out the prune `op` asks for on the applier: commit the removal of
+/// every unparseable entry named, and of every obligation named that every
+/// connected actor still meets, as held now ([met_by_all]). It supersedes
+/// itself if that leaves nothing to remove. Nothing is applied in memory:
+/// the obligations live in the store only.
+///
+/// ## Errors
+/// A store error the commit cannot wait out ([super::Journal::commit]).
+pub(super) async fn run_prune(
+    asm: &Arc<Assembly>,
+    op: &Operation,
+    request: &PruneReauth,
+) -> Result<Committed, StoreError> {
+    let met: Vec<u64> = request
+        .satisfied
+        .iter()
+        .copied()
+        .filter(|vinst| met_by_all(asm, *vinst))
+        .collect();
+    let fields: Vec<String> = met
+        .iter()
+        .map(u64::to_string)
+        .chain(request.unparseable.iter().cloned())
+        .collect();
+    let outcome = match fields.is_empty() {
+        true => Outcome::Superseded(NONE_MET.into()),
+        false => Outcome::Applied,
+    };
+    let about = About {
+        kind: "reauthPrune",
+        actors: Vec::new(),
+        epoch: None,
+        cause: Some(format!("removes {}", fields.join(", "))),
+        invalidated: None,
+    };
+    let ops = fields.iter().map(|f| ReauthRepo::removal_op(f)).collect();
+    let committed = asm.journal.commit(op, outcome, about, ops).await?;
+    debug!(target: JOURNAL, "re-authentication prune of {fields:?} at position {}: {:?}", committed.position, committed.outcome);
+    Ok(committed)
+}
+
+/// Whether every connected actor is authenticated under generation `vinst`
+/// or later, as held now, but for the visa service's own adapter, which a
+/// node cannot re-authenticate (see [crate::auth_sweep]).
+fn met_by_all(asm: &Assembly, vinst: u64) -> bool {
+    let reader = asm.actor_mgr.actor_reader();
+    let vs = asm.config.get_vs_addr();
+    reader
+        .list_actors(None)
+        .into_iter()
+        .filter(|(addr, _)| *addr != vs)
+        .all(|(addr, _)| {
+            reader
+                .get_actor_by_zpr_addr(&addr)
+                .is_ok_and(|actor| actor_vinst(&actor) >= vinst)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     //! The re-authentication ask on the applier: what its plan supersedes,
@@ -249,6 +340,47 @@ mod tests {
         assert_eq!(entry.epoch, Some(5));
         assert_eq!(entry.cause, Some(format!("owes vinst {published}")));
         assert_eq!(entry.requested_by, "service housekeeper");
+    }
+
+    /// A prune removes an obligation only if every connected actor meets it
+    /// as held on the applier, and an unparseable entry always; the summary
+    /// names what it removes.
+    #[tokio::test]
+    async fn test_a_prune_removes_only_what_every_actor_meets() {
+        use crate::db::{DbConnection, ReauthObligation};
+        let (asm, db, _node, published) = owing_node("fd5a:5052:3000::5c4").await;
+        let repo = ReauthRepo::new(db.clone());
+        let deadline = std::time::SystemTime::now();
+        for vinst in [published - 1, published] {
+            repo.add_obligation(&ReauthObligation { vinst, deadline })
+                .await
+                .unwrap();
+        }
+        db.hset("reauth:pending", "bad", "entry").await.unwrap();
+        let by = || Requester::Service("test");
+
+        let owed = PruneReauth {
+            satisfied: vec![published],
+            unparseable: Vec::new(),
+        };
+        let outcome = prune_reauth(&asm, owed, by()).await.unwrap();
+        assert_eq!(outcome, Outcome::Superseded(NONE_MET.into()));
+
+        let met = PruneReauth {
+            satisfied: vec![published - 1, published],
+            unparseable: vec!["bad".into()],
+        };
+        let outcome = prune_reauth(&asm, met, by()).await.unwrap();
+        assert_eq!(outcome, Outcome::Applied);
+        let (left, unparseable) = repo.read_obligations().await.unwrap();
+        assert_eq!(
+            left.iter().map(|ob| ob.vinst).collect::<Vec<_>>(),
+            [published]
+        );
+        assert!(unparseable.is_empty(), "{unparseable:?}");
+        let entry = &asm.journal.page(10, None).operations[0];
+        assert_eq!(entry.kind, "reauthPrune");
+        assert_eq!(entry.cause, Some(format!("removes {}, bad", published - 1)));
     }
 
     /// An ask whose commit reply is lost is recorded once.

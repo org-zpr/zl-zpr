@@ -79,7 +79,7 @@ use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use mark::InvalidationMark;
 
-pub use ask_reauth::{AskReauth, ask_reauth};
+pub use ask_reauth::{AskReauth, PruneReauth, ask_reauth, prune_reauth};
 pub use bootstrap::{Bootstrap, bootstrap};
 pub use connect::{Connect, connect};
 pub use denylist::{Denylist, change_denylist};
@@ -243,6 +243,10 @@ pub enum OpKind {
     /// The housekeeper's ask that a node re-authenticate the actors that
     /// still owe it after a policy install ([ask_reauth]).
     AskReauth(AskReauth),
+    /// The housekeeper's removal of the re-authentication obligations every
+    /// connected actor has met, and of entries that do not parse
+    /// ([ask_reauth]).
+    PruneReauth(PruneReauth),
     /// What a trusted service vends for an actor now, fetched by the
     /// housekeeper ([refresh]).
     Refresh(Refresh),
@@ -257,14 +261,16 @@ pub enum OpKind {
 impl OpKind {
     /// Whether applying an operation of this kind can change the links the
     /// visa service gives a node ([crate::node_topology]): every kind but
-    /// those that only concern adapters, and the re-authentication ask,
-    /// which records only authentication requests.
+    /// those that only concern adapters, and the housekeeper's
+    /// re-authentication ask and prune, which record only authentication
+    /// requests and remove only obligations.
     fn can_change_topology(&self) -> bool {
         !matches!(
             self,
             OpKind::Connect(_)
                 | OpKind::Reauthorize(_)
                 | OpKind::AskReauth(_)
+                | OpKind::PruneReauth(_)
                 | OpKind::AttributesUnknown(_)
                 | OpKind::ServiceChanged(_)
         )
@@ -1142,6 +1148,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Repropose(request) => topology::run_repropose(asm, op, request).await,
         OpKind::LinkStates(report) => link_state::run(asm, op, report).await,
         OpKind::AskReauth(request) => ask_reauth::run(asm, op, request).await,
+        OpKind::PruneReauth(request) => ask_reauth::run_prune(asm, op, request).await,
         OpKind::Refresh(request) => refresh::run_refresh(asm, op, request).await,
         OpKind::AttributesUnknown(request) => {
             refresh::run_attributes_unknown(asm, op, request).await

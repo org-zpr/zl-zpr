@@ -411,17 +411,18 @@ async fn main() -> std::process::ExitCode {
         }
     }
 
-    let visa_repo = match db::VisaRepo::new(db_handle.clone(), config::INITIAL_VISA_ID).await {
-        Ok(vr) => vr,
-        Err(e) => {
-            return exit_after_startup_error(
-                &format!("failed to instantiate visa repository: {e}"),
-                || local_set.run_until(js.shutdown()),
-                || release_held_locks(db_handle.as_ref()),
-            )
-            .await;
-        }
-    };
+    let visa_repo =
+        match db::VisaRepo::new(db_handle.clone(), config::INITIAL_VISA_ID, &vslock_desc).await {
+            Ok(vr) => vr,
+            Err(e) => {
+                return exit_after_startup_error(
+                    &format!("failed to instantiate visa repository: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
+            }
+        };
 
     let (event_tx, event_rx) = mpsc::channel(config::EVENT_QUEUE_DEPTH);
 

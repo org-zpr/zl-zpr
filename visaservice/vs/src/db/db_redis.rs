@@ -5,8 +5,8 @@ use tokio::sync::Mutex;
 
 use crate::db::{DbConnection, DbOp, DbResult, Fenced, LockAcquired, LockDescriptor};
 
-/// The connection the journal's applier commits on
-/// ([DbConnection::fenced_commit]). Not a `ConnectionManager`: that one
+/// The connection fenced commits go out on ([DbConnection::fenced_commit]):
+/// the journal's applier's and the visa store's. Not a `ConnectionManager`: that one
 /// reconnects by itself, and an EXEC it sent on a new connection would run
 /// with no WATCH, unconditionally.
 pub type ApplierConn = redis::aio::MultiplexedConnection;
@@ -22,14 +22,14 @@ pub struct RedisDb {
     client: redis::Client,
     mgr: redis::aio::ConnectionManager,
     locks: Mutex<HashSet<LockDescriptor>>,
-    /// The applier's own connection, once opened; `None` after an error
-    /// dropped it ([DbConnection::fenced_commit]).
+    /// The fenced commits' own connection ([ApplierConn]), once opened;
+    /// `None` after an error dropped it ([DbConnection::fenced_commit]).
     applier: Mutex<Option<ApplierConn>>,
 }
 
 impl RedisDb {
-    /// The store behind `client`: every command but the journal's commits
-    /// goes through `mgr`, a connection manager over the same client.
+    /// The store behind `client`: every command but the fenced commits goes
+    /// through `mgr`, a connection manager over the same client.
     pub fn new(client: redis::Client, mgr: redis::aio::ConnectionManager) -> Self {
         RedisDb {
             client,
