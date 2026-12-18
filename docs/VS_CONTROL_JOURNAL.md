@@ -1686,7 +1686,8 @@ to the control path keeps them passing:
   operation. Its plan judges the result against held freshness; if the
   values changed it raises the mark for the actor and revokes what the new
   values no longer allow, in its commit; if they did not, it raises nothing
-  and commits only the new fetch. Every accepted refresh of a node re-runs
+  and commits only the new fetch (a change of the services they grant
+  counts as a change of values). Every accepted refresh of a node re-runs
   its approval, whether or not its values changed, and a node the policy no
   longer approves is disconnected with what it docks, under the mark of a
   removal.
@@ -1729,7 +1730,12 @@ to the control path keeps them passing:
   visas, and revokes only its other visas; only a refresh result its
   approval rejects disconnects it. An install keeps an unknown node
   unjudged; its next accepted refresh judges it under the current policy,
-  whether or not its values changed. A service the install drops is
+  whether or not its values changed. A refresh judges a node as the
+  install does: on the node as judged (its credential claims that are not
+  fresh marked expired), it computes the services first and then the
+  node's approval, so a node is never rejected for a service only its old
+  attributes granted. Only the services are persisted, and a change of
+  services judges the node's visas again. A service the install drops is
   absent, not unknown: its attributes are unvouched under the candidate,
   and nothing will refresh them, so the install judges on them. The
   install judges freshness on the queryable services both policies

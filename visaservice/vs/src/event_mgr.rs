@@ -96,7 +96,7 @@ pub(crate) mod tests {
         make_attr_hosted_service_policy, make_container_bytes, make_node_actor_defexp, register_ts,
         seed_source_attr, stored_attr,
     };
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::time::Duration;
     use zpr::policy::v1 as capnp_policy;
     use zpr::policy_types::{JoinPolicy, PFlags, Service};
@@ -494,7 +494,8 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        host.set_services(HashSet::from([HOSTED_SVC.to_string()]));
+        // The services the policy grants, as connect stamps them.
+        crate::actor_attributes::restamp_services(&asm.policy_mgr.get_current(), &mut host);
         asm.actor_mgr
             .update_actor(&host, &Default::default())
             .await

@@ -423,7 +423,36 @@ pub fn make_trusted_services_policy_joining(
     client_cond: Option<(&str, &str)>,
     node_cond: Option<(&str, &str)>,
 ) -> Vec<u8> {
-    trusted_services_policy(specs, services, &[], client_cond, node_cond, None)
+    trusted_services_policy(specs, services, &[], client_cond, node_cond, None, None)
+}
+
+/// A service only one attribute grants: `(condition, (service_id, port))`.
+type Granted<'a> = ((&'a str, &'a str), (&'a str, u16));
+
+/// A deny on one client condition, for each `(service_id, port)` listed:
+/// `(condition, services)`.
+type Never<'a> = ((&'a str, &'a str), &'a [(&'a str, u16)]);
+
+/// As [make_trusted_services_policy_joining], plus the service of `granted`
+/// (TCP, at its port), open to every client, and provided by a join policy
+/// of its own only to an actor holding the `(key, value)` of `granted`: a
+/// service an actor offers only while it holds that attribute.
+pub fn make_trusted_services_policy_granting(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    node_cond: Option<(&str, &str)>,
+    granted: Granted,
+) -> Vec<u8> {
+    trusted_services_policy(
+        specs,
+        services,
+        &[],
+        client_cond,
+        node_cond,
+        None,
+        Some(granted),
+    )
 }
 
 /// As [make_trusted_services_policy_allowing], plus each `(service_id, port)`
@@ -436,7 +465,7 @@ pub fn make_trusted_services_policy_open(
     client_cond: Option<(&str, &str)>,
     open: &[(&str, u16)],
 ) -> Vec<u8> {
-    trusted_services_policy(specs, services, open, client_cond, None, None)
+    trusted_services_policy(specs, services, open, client_cond, None, None, None)
 }
 
 /// As [make_trusted_services_policy_allowing] with no client condition, plus
@@ -448,21 +477,55 @@ pub fn make_trusted_services_policy_never(
     services: &[(&str, u16)],
     never: (&str, &str),
 ) -> Vec<u8> {
-    trusted_services_policy(specs, services, &[], None, None, Some(never))
+    trusted_services_policy(
+        specs,
+        services,
+        &[],
+        None,
+        None,
+        Some((never, services)),
+        None,
+    )
+}
+
+/// As [make_trusted_services_policy_granting] with no conditions on the
+/// client or the node, plus one NEVER (deny) communication policy refusing
+/// the service of `granted` to a client whose `(key, value)` is `never`: a
+/// deny that applies only while the provider holds the attribute granting
+/// that service.
+pub fn make_trusted_services_policy_granting_never(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    granted: Granted,
+    never: (&str, &str),
+) -> Vec<u8> {
+    trusted_services_policy(
+        specs,
+        services,
+        &[],
+        None,
+        None,
+        Some((never, &[granted.1])),
+        Some(granted),
+    )
 }
 
 /// The builder behind [make_trusted_services_policy_joining],
-/// [make_trusted_services_policy_open] and
-/// [make_trusted_services_policy_never]: `client_cond` conditions the allow
-/// of every service in `services`, never those in `open`, and `never`, if
-/// given, adds a deny per service on that condition.
+/// [make_trusted_services_policy_open], [make_trusted_services_policy_never],
+/// [make_trusted_services_policy_granting] and
+/// [make_trusted_services_policy_granting_never]: `client_cond` conditions
+/// the allow of every service in `services`, never those in `open` or
+/// `granted`, `never`, if given, adds a deny on its condition for each
+/// service it lists, and `granted`, if given, adds a join policy providing
+/// its service only on its condition.
 fn trusted_services_policy(
     specs: &[TrustedServiceSpec],
     services: &[(&str, u16)],
     open: &[(&str, u16)],
     client_cond: Option<(&str, &str)>,
     node_cond: Option<(&str, &str)>,
-    never: Option<(&str, &str)>,
+    never: Option<Never>,
+    granted: Option<Granted>,
 ) -> Vec<u8> {
     let trusted = specs.iter().map(|spec| Service {
         id: spec.id.to_string(),
@@ -472,7 +535,7 @@ fn trusted_services_policy(
     // The conditioned services first: [set_client_cond] conditions the first
     // `services.len()` allows.
     let all: Vec<(&str, u16)> = services.iter().chain(open).copied().collect();
-    let allowed = all.iter().map(|(service_id, port)| Service {
+    let regular = |(service_id, port): &(&str, u16)| Service {
         id: service_id.to_string(),
         endpoints: vec![Scope {
             protocol: 6, // TCP
@@ -481,7 +544,8 @@ fn trusted_services_policy(
             port_range: None,
         }],
         kind: ServiceType::Regular,
-    });
+    };
+    let allowed = all.iter().map(regular);
     let jp = JoinPolicy {
         conditions: Vec::new(),
         flags: PFlags::default(),
@@ -502,6 +566,23 @@ fn trusted_services_policy(
         flags: PFlags::node(false),
         provides: None,
     });
+    // The join policy providing `granted`'s service only on its condition.
+    let granted_jp = granted.map(|((key, value), service)| JoinPolicy {
+        conditions: vec![
+            zpr::policy_types::Attribute::tuple(key)
+                .value(value)
+                .build()
+                .unwrap(),
+        ],
+        flags: PFlags::default(),
+        provides: Some(vec![regular(&service)]),
+    });
+    // Every service a communication policy opens: `granted`'s is unconditioned.
+    let com: Vec<(&str, u16)> = all
+        .iter()
+        .copied()
+        .chain(granted.map(|(_, service)| service))
+        .collect();
 
     let mut msg = capnp::message::Builder::new_default();
     {
@@ -509,14 +590,15 @@ fn trusted_services_policy(
         policy_bldr.set_created("2024-01-01T00:00:00Z");
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
+        let extra: Vec<&JoinPolicy> = node_jp.iter().chain(&granted_jp).collect();
         let mut jps = policy_bldr
             .reborrow()
-            .init_join_policies(1 + node_jp.is_some() as u32);
+            .init_join_policies(1 + extra.len() as u32);
         jp.write_to(&mut jps.reborrow().get(0));
-        if let Some(node_jp) = &node_jp {
-            node_jp.write_to(&mut jps.reborrow().get(1));
+        for (i, extra) in extra.iter().enumerate() {
+            extra.write_to(&mut jps.reborrow().get(1 + i as u32));
         }
-        init_tcp_com_policies(&mut policy_bldr, &all, never);
+        init_tcp_com_policies(&mut policy_bldr, &com, never);
         set_client_cond(&mut policy_bldr, client_cond, services.len());
 
         let records: Vec<TrustedService> = specs
@@ -675,24 +757,25 @@ fn set_client_cond(
 
 /// Write one unconditional ALLOW communication policy per `(service_id, port)`
 /// (TCP) into `policy_bldr`, and, if `never` is given, one NEVER (deny)
-/// policy per service after them, refusing it to a client whose
-/// `(key, value)` is `never`. Writes nothing for an empty `services`.
+/// policy after them for each service it lists, refusing it to a client
+/// whose `(key, value)` is its condition. Writes nothing for an empty
+/// `services`.
 fn init_tcp_com_policies(
     policy_bldr: &mut capnp_policy::policy::Builder<'_>,
     services: &[(&str, u16)],
-    never: Option<(&str, &str)>,
+    never: Option<Never>,
 ) {
     if services.is_empty() {
         return;
     }
-    let per_service = 1 + never.is_some() as u32;
+    let denied = never.map_or(0, |(_, denied)| denied.len());
     let mut coms = policy_bldr
         .reborrow()
-        .init_com_policies(services.len() as u32 * per_service);
-    let denies = never.iter().flat_map(|never| {
-        services
+        .init_com_policies((services.len() + denied) as u32);
+    let denies = never.into_iter().flat_map(|(cond, denied)| {
+        denied
             .iter()
-            .map(move |service| (service, false, Some(*never)))
+            .map(move |service| (service, false, Some(cond)))
     });
     let allows = services.iter().map(|service| (service, true, None));
     for (i, ((service_id, port), allow, cond)) in allows.chain(denies).enumerate() {

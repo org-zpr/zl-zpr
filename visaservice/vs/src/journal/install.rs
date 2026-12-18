@@ -1000,8 +1000,8 @@ pub(crate) mod tests {
     use crate::event_mgr::tests::make_node_join_policy;
     use crate::journal::join::tests::bootstrap_node;
     use crate::test_helpers::{
-        TrustedServiceSpec, build_sweep_asm, create_sweep_visa, make_actor_with_services_defexp,
-        make_adapter_actor_defexp, make_node_actor_defexp, make_trusted_services_policy_allowing,
+        TrustedServiceSpec, build_sweep_asm, create_sweep_visa, make_adapter_actor_defexp,
+        make_node_actor_defexp, make_trusted_services_policy_allowing,
         policy_with_peerings_and_node_cns, stored_attr,
     };
     use crate::visareq_worker::race_gate;
@@ -1363,15 +1363,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         asm.topo_mgr.add_node(node).unwrap();
-        for adapter in [
+        for mut adapter in [
             make_adapter_actor_defexp("fd5a:5052:4000::a", "src"),
-            make_actor_with_services_defexp(
-                libeval::attribute::ROLE_ADAPTER,
-                "fd5a:5052:4000::b",
-                &["svc:web"],
-                "dst",
-            ),
+            make_adapter_actor_defexp("fd5a:5052:4000::b", "dst"),
         ] {
+            // The services the policy grants, as connect stamps them: the
+            // provider offers `svc:web` (and the trusted service ids the
+            // unconditioned join grants every actor).
+            crate::actor_attributes::restamp_services(&asm.policy_mgr.get_current(), &mut adapter);
             asm.actor_mgr
                 .add_adapter_via_node(&adapter, &node, &Default::default())
                 .await

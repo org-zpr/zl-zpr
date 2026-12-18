@@ -385,8 +385,9 @@ impl EvalContext {
         //
         // Any services offered by the actor must be allowed by policy.
         // The policy may have more services for the actor. For a node the visa
-        // service's policy install recalculates its services before calling this
-        // (zl-zipline#273); otherwise they are picked up on re-auth. Identity keys are in the same bucket: a policy update does
+        // service's policy install and its refresh results recalculate its
+        // services before calling this (zl-zipline#273); otherwise they are
+        // picked up on re-auth. Identity keys are in the same bucket: a policy update does
         // not retroactively re-key a connected actor; new identity attributes are picked
         // up on re-auth via approve_connection.
 
