@@ -61,8 +61,18 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// `refresher`.
 #[derive(Default)]
 pub struct Refresher {
-    nudged: Mutex<VecDeque<IpAddr>>,
+    nudged: Mutex<Nudged>,
     notify: tokio::sync::Notify,
+}
+
+/// The actors nudged and not yet settled: in the order they were nudged,
+/// and as a set, so a nudge and a removal cost the same however many are
+/// queued (a service-wide invalidation nudges every actor it owes a
+/// deadline, on the applier).
+#[derive(Default)]
+struct Nudged {
+    order: VecDeque<IpAddr>,
+    members: HashSet<IpAddr>,
 }
 
 impl Refresher {
@@ -71,8 +81,8 @@ impl Refresher {
     /// nudge for an actor already nudged is the same nudge.
     pub fn nudge(&self, addr: IpAddr) {
         let mut nudged = self.nudged.lock().expect("refresher lock poisoned");
-        if !nudged.contains(&addr) {
-            nudged.push_back(addr);
+        if nudged.members.insert(addr) {
+            nudged.order.push_back(addr);
         }
         drop(nudged);
         self.notify.notify_one();
@@ -339,9 +349,9 @@ async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
 /// nudged, then the last scan's), while every queryable service has a slot
 /// under its cap. An actor with nothing due (or gone) leaves the queues and
 /// drops its backoff; one held back by a cap, its backoff or a refresh in
-/// flight stays.
-// ponytail: walks every queued actor per wake, O(actors); index the queues if
-// a large scan makes this show.
+/// flight stays. The walk stops at the first service at its cap.
+// ponytail: walks the queued actors per wake until a cap, O(actors); index
+// the queues if a large scan makes this show.
 fn start_due(
     asm: &Arc<Assembly>,
     cap: usize,
@@ -353,6 +363,7 @@ fn start_due(
         .nudged
         .lock()
         .expect("refresher lock poisoned")
+        .order
         .iter()
         .copied()
         .collect();
@@ -374,6 +385,14 @@ fn start_due(
         .collect();
     let mut settled = HashSet::new();
     for addr in nudged.iter().chain(dispatch.scanned.iter()) {
+        // Every refresh takes a slot in every queryable service, so once
+        // one is at its cap none can start: the rest wait for a slot.
+        if sources
+            .iter()
+            .any(|source| dispatch.per_source.get(source).copied().unwrap_or(0) >= cap)
+        {
+            break;
+        }
         if dispatch.in_flight.contains(addr) || settled.contains(addr) {
             continue;
         }
@@ -386,15 +405,12 @@ fn start_due(
             continue;
         }
         // An actor backing off stays queued: the loop wakes when its backoff
-        // ends. One that finds a service at its cap waits for a slot.
-        let backing_off = dispatch
+        // ends.
+        if dispatch
             .backoff
             .get(addr)
-            .is_some_and(|backoff| backoff.until > Instant::now());
-        let full = sources
-            .iter()
-            .any(|source| dispatch.per_source.get(source).copied().unwrap_or(0) >= cap);
-        if backing_off || full {
+            .is_some_and(|backoff| backoff.until > Instant::now())
+        {
             continue;
         }
         dispatch.in_flight.insert(*addr);
@@ -408,11 +424,14 @@ fn start_due(
             (addr, sources, ok)
         });
     }
-    asm.refresher
+    let mut queued = asm
+        .refresher
         .nudged
         .lock()
-        .expect("refresher lock poisoned")
-        .retain(|addr| !settled.contains(addr));
+        .expect("refresher lock poisoned");
+    queued.order.retain(|addr| !settled.contains(addr));
+    queued.members.retain(|addr| !settled.contains(addr));
+    drop(queued);
     dispatch.scanned.retain(|addr| !settled.contains(addr));
     dispatch.backoff.retain(|addr, _| !settled.contains(addr));
 }
