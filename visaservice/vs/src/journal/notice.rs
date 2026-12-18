@@ -17,7 +17,8 @@
 //! the change invalidates, and a deadline that passes first revokes what
 //! relied on it ([super::refresh]).
 //!
-//! A flush reloads the store before the operation is queued. The operation
+//! A flush reloads the store before the operation is queued, both in one
+//! task its caller cannot cancel ([flush]). The operation
 //! names the store it reloaded, and is superseded if a policy install has
 //! published another since: the caller flushes the new one and queues again.
 
@@ -98,31 +99,46 @@ pub const FLUSH_ATTEMPTS: usize = 3;
 /// identity of its own: the reload before it is not part of the operation,
 /// so a retry by name could not tell which store it reloaded.
 ///
+/// The reloads, the operations and the retries run in one spawned task that
+/// the caller only awaits: a caller that goes away (an admin client that
+/// disconnects) must not split a reload from its invalidation, or actors
+/// would keep answers from the old store as fresh. Dropping the task's
+/// handle does not cancel it. A crash between the two needs nothing here:
+/// freshness lives only in memory, and at the start every actor is unknown
+/// and owed a deadline.
+///
 /// ## Errors
 /// [ServiceError::TrustedServiceNotFound] if the policy does not declare the
-/// service; the reload's own error; see also [super::Journal::submit].
+/// service; the reload's own error; an internal error if the task panicked;
+/// see also [super::Journal::submit].
 pub async fn flush(
     asm: &Arc<Assembly>,
     source: &str,
     by: Requester,
 ) -> Result<Outcome, ServiceError> {
-    let mut outcome = Outcome::Superseded(STORE_REPLACED.into());
-    for _ in 0..FLUSH_ATTEMPTS {
-        let Some(store) = asm.ts_mgr.published(source) else {
-            return Err(ServiceError::TrustedServiceNotFound(source.to_string()));
-        };
-        store.flush().await?;
-        let request = ServiceChanged {
-            source: source.to_string(),
-            identities: None,
-            flushed: Some(store),
-        };
-        outcome = service_changed(asm, OpId::mint(), request, by.clone()).await?;
-        if outcome != Outcome::Superseded(STORE_REPLACED.into()) {
-            break;
+    let asm = asm.clone();
+    let source = source.to_string();
+    tokio::spawn(async move {
+        let mut outcome = Outcome::Superseded(STORE_REPLACED.into());
+        for _ in 0..FLUSH_ATTEMPTS {
+            let Some(store) = asm.ts_mgr.published(&source) else {
+                return Err(ServiceError::TrustedServiceNotFound(source));
+            };
+            store.flush().await?;
+            let request = ServiceChanged {
+                source: source.clone(),
+                identities: None,
+                flushed: Some(store),
+            };
+            outcome = service_changed(&asm, OpId::mint(), request, by.clone()).await?;
+            if outcome != Outcome::Superseded(STORE_REPLACED.into()) {
+                break;
+            }
         }
-    }
-    Ok(outcome)
+        Ok(outcome)
+    })
+    .await
+    .map_err(|e| ServiceError::Internal(format!("the flush task failed: {e}")))?
 }
 
 /// Whether `actor` carries one of `identities`: an attribute holding one of
@@ -375,5 +391,96 @@ mod tests {
             .unwrap();
         assert!(matches!(outcome, Outcome::Superseded(_)), "{outcome:?}");
         assert_eq!(asm.freshness.deadline(&alice_addr), None);
+    }
+
+    /// A store whose reload is recorded and then parks until released, so a
+    /// test can cancel a flush between its reload and its operation.
+    struct GatedStore {
+        /// The store it stands for: its lookups and its reload.
+        inner: Arc<dyn TrustedServiceInterface>,
+        /// Notified once the reload has run.
+        reloaded: tokio::sync::Notify,
+        /// Released by the test to let the reload return.
+        gate: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl TrustedServiceInterface for GatedStore {
+        async fn flush(&self) -> Result<(), ServiceError> {
+            self.inner.flush().await?;
+            self.reloaded.notify_one();
+            self.gate.notified().await;
+            Ok(())
+        }
+
+        fn get_source_id(&self) -> &str {
+            self.inner.get_source_id()
+        }
+
+        fn lookup(&self) -> Option<&dyn crate::trusted_services::AttributeLookup> {
+            self.inner.lookup()
+        }
+    }
+
+    /// A flush whose caller goes away after the store reloaded, before the
+    /// operation is queued (an admin client that disconnects), still
+    /// invalidates what every actor holds from the store: the reload and its
+    /// invalidation are never split, or actors would keep answers from the
+    /// old store as fresh (org-zpr/zl-zipline#289).
+    #[tokio::test]
+    async fn test_a_cancelled_flush_still_invalidates_what_it_reloaded() {
+        use crate::db::FakeDb;
+        use crate::journal::install::tests::{attr_visa_fixture, fixture_client};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let gated = Arc::new(GatedStore {
+            inner: asm.ts_mgr.published("attrfile").unwrap(),
+            reloaded: tokio::sync::Notify::new(),
+            gate: tokio::sync::Notify::new(),
+        });
+        let mut services: Vec<Arc<dyn TrustedServiceInterface>> = asm
+            .ts_mgr
+            .services()
+            .iter()
+            .filter(|service| service.get_source_id() != "attrfile")
+            .cloned()
+            .collect();
+        services.push(gated.clone());
+        asm.ts_mgr.update_services(services);
+        let client = fixture_client();
+        assert!(crate::test_helpers::fresh(&asm, &client), "fresh before");
+
+        let flushing = tokio::spawn({
+            let asm = asm.clone();
+            async move { flush(&asm, "attrfile", Requester::Service("test")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gated.reloaded.notified())
+            .await
+            .expect("the flush must reload the store");
+        flushing.abort();
+        let _ = flushing.await;
+        gated.gate.notify_one();
+
+        let flushed = || {
+            asm.journal
+                .page(10, None)
+                .operations
+                .iter()
+                .any(|entry| entry.kind == "serviceFlushed" && entry.outcome == "applied")
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !flushed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the flush's operation must apply though its caller went away");
+        assert!(
+            !crate::test_helpers::fresh(&asm, &client),
+            "what the client holds from the reloaded store is unknown"
+        );
     }
 }
