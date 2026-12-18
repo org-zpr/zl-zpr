@@ -204,9 +204,7 @@ impl Plan {
 }
 
 /// Carry out the reauthorize `op` asks for (`request`) on the applier: plan,
-/// commit, apply, under the interim locks in the order the disconnect takes
-/// them (`journal::disconnect::run`): the topology operation lock, the node
-/// commit lock, then the actor and visa stores' writes. The mark covers the
+/// commit, apply, holding the actor and visa stores' writes. The mark covers the
 /// actor's address, and goes up only if the reauthorize may revoke: it
 /// judges the actor's visas again ([Reauthorize::judges]) or may shorten its
 /// validity ([Reauthorize::shortens]). One that can revoke nothing puts up
@@ -221,8 +219,6 @@ pub(super) async fn run(
     request: &Reauthorize,
 ) -> Result<Committed, StoreError> {
     let addr = request.addr();
-    let _topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let revisits = Revisits {
         judges: request.judges(),
         shortens: request.shortens(asm),

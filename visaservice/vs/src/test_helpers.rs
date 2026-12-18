@@ -1196,13 +1196,8 @@ pub fn report_transit_asm_links(asm: &Assembly, direct_up: bool) {
         (up(&["nc"]), up(&["nc"]))
     };
     for (reporter, peers) in [(c, up(&["na", "nb"])), (a, a_peers), (b, b_peers)] {
-        asm.topo_mgr.record_link_states_with_cns(
-            &asm.topo_mgr.ops_now(),
-            &reporter,
-            None,
-            peers,
-            &cn_of,
-        );
+        asm.topo_mgr
+            .record_link_states_with_cns(&reporter, None, peers, &cn_of);
     }
     assert_eq!(asm.topo_mgr.link_up(&a, &b), direct_up);
     assert!(asm.topo_mgr.link_up(&a, &c) && asm.topo_mgr.link_up(&c, &b));

@@ -1116,8 +1116,7 @@ async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::Culle
             error!(target: MAIN, "failed to clear visa state for culled node {}: {e}", node.node_addr);
         }
         {
-            let ops = asm.topo_mgr.ops().await;
-            asm.topo_mgr.remove_node(&ops, &node.node_addr).await;
+            asm.topo_mgr.remove_node(&node.node_addr).await;
         }
         match asm.actor_mgr.finish_cull(&node.node_addr).await {
             Ok(()) => {
@@ -1136,7 +1135,8 @@ async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::Culle
 }
 
 /// Rebuild the in-memory router from persisted state, and revoke the restored visas
-/// it can no longer carry, all in one [crate::topology_mgr::TopoOps] section.
+/// it can no longer carry. Startup runs before the journal's applier starts, so
+/// nothing else writes topology meanwhile.
 ///
 /// One policy snapshot is captured for the whole restore, so every edge is validated
 /// against the same policy and links. Then:
@@ -1153,12 +1153,8 @@ async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::Culle
 /// A revocation write that fails quarantines the visa and is retried per visa
 /// (VisaMgr), so it does not fail startup.
 async fn restore_topology(asm: &Arc<Assembly>, node_addrs: &[IpAddr]) -> Result<(), ServiceError> {
-    let ops = asm.topo_mgr.ops().await;
     let psnap = asm.policy_mgr.get_current_snapshot();
-    let down_links = asm
-        .topo_mgr
-        .restore_from_state(&ops, &psnap, node_addrs)
-        .await?;
+    let down_links = asm.topo_mgr.restore_from_state(&psnap, node_addrs).await?;
     for (a, b) in down_links {
         let _ = visa_reconciler::revoke_visas_over_link(asm, &a, &b).await;
     }
@@ -1412,9 +1408,8 @@ mod restore_tests {
             .unwrap();
         // Restart: the router comes back empty, with no transit flags.
         {
-            let ops = asm.topo_mgr.ops().await;
             for n in [a, b, c] {
-                asm.topo_mgr.remove_node(&ops, &n).await;
+                asm.topo_mgr.remove_node(&n).await;
             }
         }
         asm.topo_mgr.set_transit_nodes(&[]);
@@ -1454,8 +1449,7 @@ mod restore_tests {
             .unwrap();
         // Restart: the router comes back empty.
         {
-            let ops = asm.topo_mgr.ops().await;
-            asm.topo_mgr.remove_node(&ops, &node).await;
+            asm.topo_mgr.remove_node(&node).await;
         }
         restore_topology(&asm, &[node]).await.unwrap();
         assert!(

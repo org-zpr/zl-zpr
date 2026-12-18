@@ -902,7 +902,7 @@ impl VisaMgr {
 
     /// Whether `visa_id` may still be granted to `node_addr`: staged there as
     /// `PendingInstall` or `Installed`, and not withheld ([VisaMgr::is_withheld]). For visas prepared before
-    /// a caller took the topology lock (`register_vss`): one revoked, acknowledged or
+    /// the operation that hands them out (`register_vss`): one revoked, acknowledged or
     /// quarantined meanwhile must not be granted again.
     ///
     /// The hold is checked before the state is read (see

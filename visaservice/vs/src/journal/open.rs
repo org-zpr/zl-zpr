@@ -87,8 +87,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Open,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let in_progress = asm.journal.mark.begin(Scope::Actors([request.addr].into()));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
 
@@ -132,7 +130,7 @@ pub(super) async fn run(
         // A session reconnect is a pair change (failed pairs cleared, R13a;
         // pair keys rotated; the LAN candidate recorded). The refresh after
         // the open tells the peers.
-        crate::vsapi_worker::session_start_pair_change(asm, &topo, &request.addr, request.lan_addr);
+        crate::vsapi_worker::session_start_pair_change(asm, &request.addr, request.lan_addr);
         info!(target: JOURNAL, "node {} resumed its session (journal position {})", request.addr, committed.position);
         let _ = request.opened.set(Joined { actor });
     } else {

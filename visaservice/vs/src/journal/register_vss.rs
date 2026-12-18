@@ -121,10 +121,9 @@ pub(crate) async fn submit_resume_vss(
 }
 
 /// Carry out the registration `op` asks for (`request`) on the applier:
-/// plan, commit, apply. Under the topology operation lock, as the old path
-/// was, so no join or disconnect of the node comes between its session check
-/// and its worker start. It revokes no visa and ends no session, so it sets
-/// no mark.
+/// plan, commit, apply. On the applier, so no join or disconnect of the node
+/// comes between its session check and its worker start. It revokes no visa
+/// and ends no session, so it sets no mark.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -133,7 +132,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &RegisterVss,
 ) -> Result<Committed, StoreError> {
-    let _topo = asm.topo_mgr.ops().await;
     let (outcome, ops) = match plan(asm, request) {
         Ok(ops) => (Outcome::Applied, ops),
         Err(outcome) => (outcome, Vec::new()),
@@ -233,7 +231,6 @@ pub(super) async fn run_resume(
     op: &Operation,
     request: &ResumeVss,
 ) -> Result<Committed, StoreError> {
-    let _topo = asm.topo_mgr.ops().await;
     // Read on the applier: every registerVss that committed before this
     // operation was queued, or after, is ordered before it or after it whole.
     let vss = super::reauthorize::registered_vss(asm, request.addr).await;

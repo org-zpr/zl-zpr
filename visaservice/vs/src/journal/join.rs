@@ -34,7 +34,7 @@ use crate::db::{
 };
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
-use crate::topology_mgr::TopoOps;
+
 use libeval::policy::LinkDescription;
 
 /// A request to join the node policy approved (`authenticate`).
@@ -182,9 +182,7 @@ impl Plan {
 }
 
 /// Carry out the join `op` asks for (`request`) on the applier: plan,
-/// commit, apply. Takes the interim locks in the order the disconnect takes
-/// them (`journal::disconnect::run`): the topology operation lock, the node
-/// commit lock, then the actor and visa stores' writes.
+/// commit, apply, holding the actor and visa stores' writes.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -193,8 +191,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Join,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let reads = read(asm, request).await;
     let preset = request.preset();
     let scope = preset
@@ -225,7 +221,6 @@ pub(super) async fn run(
     let mut plan = match &reads {
         Ok(reads) => plan(
             asm,
-            &topo,
             request,
             reads,
             vss_port,
@@ -282,7 +277,7 @@ pub(super) async fn run(
     .await;
 
     if plan.outcome == Outcome::Applied {
-        let joined = apply(asm, &topo, request, plan, &actor_writes, &visa_writes);
+        let joined = apply(asm, request, plan, &actor_writes, &visa_writes);
         info!(target: JOURNAL, "node {:?} joined at {} (journal position {})", joined.actor.get_cn(), gate, committed.position);
         let _ = request.joined.set(joined);
     } else {
@@ -446,7 +441,6 @@ pub(super) fn release_drawn(asm: &Assembly, drawn: Option<IpAddr>) {
 /// writes [run] takes.
 fn plan(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Join,
     reads: &Reads,
     vss_port: Option<u16>,
@@ -505,10 +499,10 @@ fn plan(
             ..Plan::none(Outcome::Superseded(why.into()))
         };
     }
-    // The substrate claim, resolved under the topology guard the relay's
-    // bootstrap request also holds when it records an observation, so a
-    // rejoin observed meanwhile is not lost, and a claim nothing vouches for
-    // any more is dropped (zl-zipline#264).
+    // The substrate claim, resolved on the applier, where the relay's
+    // bootstrap request also records an observation, so a rejoin observed
+    // meanwhile is not lost, and a claim nothing vouches for any more is
+    // dropped (zl-zipline#264).
     match crate::connection_control::substrate_addr_given(asm, &addr, holder.as_ref()) {
         Some(substrate) => crate::vsapi_worker::set_substrate_claim(&mut actor, substrate),
         None => {
@@ -526,7 +520,7 @@ fn plan(
         Vec::new()
     } else {
         ops.extend(NodeRepo::removal_ops(&addr));
-        ops.extend(asm.topo_mgr.node_removal_ops(topo, &addr));
+        ops.extend(asm.topo_mgr.node_removal_ops(&addr));
         reads
             .docked
             .iter()
@@ -606,9 +600,7 @@ fn plan(
     }
 
     let snapshot = asm.policy_mgr.get_current_snapshot();
-    let (links, undescribed) = asm
-        .topo_mgr
-        .join_links(topo, &snapshot, &addr, &reads.connected);
+    let (links, undescribed) = asm.topo_mgr.join_links(&snapshot, &addr, &reads.connected);
     ops.extend(
         links
             .iter()
@@ -656,7 +648,6 @@ fn about(plan: &Plan, position: u64, addr: IpAddr) -> About {
 /// joined node. Synchronous: nothing can come between the store and memory.
 fn apply(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Join,
     plan: Plan,
     actor_writes: &HeldActorWrites,
@@ -683,7 +674,7 @@ fn apply(
             }
         }
         asm.actor_mgr.forget_reset_node(&addr, &plan.removed);
-        asm.topo_mgr.forget_node(topo, &addr);
+        asm.topo_mgr.forget_node(&addr);
         // A fresh process holds no topology: until it registers its VSS and
         // acks one, its peers are not told to dial it. Nor does it hold the
         // authentications requests pending for it were about. A reconnect
@@ -705,15 +696,14 @@ fn apply(
         asm.actor_mgr.dock(asm.config.get_vs_addr(), addr, 0);
     }
     let snapshot = asm.policy_mgr.get_current_snapshot();
-    asm.topo_mgr
-        .install_join_links(topo, &snapshot, addr, plan.links);
+    asm.topo_mgr.install_join_links(&snapshot, addr, plan.links);
     for _ in 0..plan.undescribed {
         asm.counters.incr(CounterType::LinkInstallFailed);
     }
     // A new connect, reconnect or reset is a pair change (failed pairs
     // cleared, R13a; pair keys rotated; the LAN candidate recorded). The
     // refresh after the join tells the peers.
-    crate::vsapi_worker::session_start_pair_change(asm, topo, &addr, request.lan_addr);
+    crate::vsapi_worker::session_start_pair_change(asm, &addr, request.lan_addr);
     Joined { actor }
 }
 

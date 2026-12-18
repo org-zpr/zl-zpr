@@ -964,10 +964,10 @@ pub(crate) mod race_gate {
         /// before the policy run, keyed by the connecting node's address.
         BeforeConnectAuthorization,
         /// `reauthorize_actor`, right before it validates an OIDC blob, which
-        /// runs without the node commit lock (zl-zipline#247).
+        /// runs before the operation is queued (zl-zipline#247).
         BeforeReauthValidation,
         /// `reauthorize_actor`, right before its policy re-run (the trusted-service
-        /// fetch), which runs without the node commit lock (zl-zipline#247).
+        /// fetch), which runs before the operation is queued (zl-zipline#247).
         BeforeReauthEnrichment,
         /// `reauthorize_actor`, right after the actor write.
         AfterActorWrite,
@@ -981,6 +981,10 @@ pub(crate) mod race_gate {
         AfterApply,
         /// `VisaMgr::get_pending_visas_for_node`, after the pending rows are read.
         AfterPendingSnapshot,
+        /// The `notifyDisconnect` handler, after it read the caller's authority
+        /// and the target's session and before it queues the disconnect, keyed
+        /// by the caller.
+        BeforeDisconnectQueued,
         /// The `ping` handler, after it found the node's VSS and before it
         /// checks whether the node has a live worker.
         BeforePingRegistration,
@@ -1753,10 +1757,8 @@ mod tests {
             .update_policy_from_container_bytes(transit_policy(&[]))
             .await
             .unwrap();
-        asm.topo_mgr.apply_transit_nodes(
-            &asm.topo_mgr.ops().await,
-            &asm.policy_mgr.get_current_snapshot(),
-        );
+        asm.topo_mgr
+            .apply_transit_nodes(&asm.policy_mgr.get_current_snapshot());
         report_transit_asm_links(&asm, false);
 
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
@@ -1781,10 +1783,8 @@ mod tests {
             .update_policy_from_container_bytes(transit_policy(&[c]))
             .await
             .unwrap();
-        asm.topo_mgr.apply_transit_nodes(
-            &asm.topo_mgr.ops().await,
-            &asm.policy_mgr.get_current_snapshot(),
-        );
+        asm.topo_mgr
+            .apply_transit_nodes(&asm.policy_mgr.get_current_snapshot());
         report_transit_asm_links(&asm, false);
         assert_eq!(
             asm.topo_mgr.get_best_route(&a, &b).unwrap().links,

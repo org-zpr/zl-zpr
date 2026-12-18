@@ -65,8 +65,7 @@ pub async fn repropose(asm: &Arc<Assembly>, request: Repropose) -> Result<Outcom
     Ok(asm.journal.submit(asm, op).await?.outcome)
 }
 
-/// Carry out the ack `op` asks for on the applier: plan, commit, apply. Under
-/// the topology operation lock, which the clear of failed pairs needs.
+/// Carry out the ack `op` asks for on the applier: plan, commit, apply.
 ///
 /// The plan supersedes an ack under a registration that is not the node's
 /// current one (a replaced worker's, #323 race 3) and one at or below the
@@ -82,7 +81,6 @@ pub(super) async fn run_ack(
     op: &Operation,
     ack: &TopologyAck,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
     let outcome = match asm
         .node_topologies
         .check_ack(&ack.node, ack.registration, ack.version)
@@ -115,7 +113,7 @@ pub(super) async fn run_ack(
             .node_topologies
             .record_ack(&ack.node, ack.registration, ack.version)
     {
-        let cleared = asm.topo_mgr.clear_failed_pairs_for(&topo, &ack.node);
+        let cleared = asm.topo_mgr.clear_failed_pairs_for(&ack.node);
         info!(target: JOURNAL, "node {} holds its first topology (version {}); failed pairs cleared with {cleared:?}", ack.node, ack.version);
     } else {
         debug!(target: JOURNAL, "topology ack of {} version {} at position {}: {:?}", ack.node, ack.version, committed.position, committed.outcome);
@@ -132,8 +130,8 @@ pub const PROPOSED_SINCE: &str = "the link was proposed again since the down rep
 pub const OWNER_UNREGISTERED: &str = "the link's owner has no registered VSS";
 
 /// Carry out the re-proposal `op` asks for on the applier: plan, commit,
-/// apply. Under the topology operation lock, so no link-state report comes
-/// between the plan's reads and the bump.
+/// apply. On the applier, so no link-state report comes between the plan's
+/// reads and the bump.
 ///
 /// The plan supersedes it if policy no longer declares the link, an end is
 /// the relay, the pair was reported failed or is up, the pair was proposed to
@@ -150,7 +148,6 @@ pub(super) async fn run_repropose(
     op: &Operation,
     request: &Repropose,
 ) -> Result<Committed, StoreError> {
-    let _topo = asm.topo_mgr.ops().await;
     let (outcome, pair) = match plan_repropose(asm, request) {
         Ok(pair) => (Outcome::Applied, Some(pair)),
         Err(why) => (Outcome::Superseded(why.into()), None),
@@ -465,8 +462,7 @@ pub(crate) mod tests {
             assert!(!names(&h.asm, b, a), "the failed pair leaves b's topology");
 
             {
-                let topo = h.asm.topo_mgr.ops().await;
-                h.asm.topo_mgr.clear_failed_pairs_for(&topo, &a);
+                h.asm.topo_mgr.clear_failed_pairs_for(&a);
             }
             h.asm
                 .node_topologies
@@ -500,8 +496,7 @@ pub(crate) mod tests {
             assert!(topologies.record_ack(&b, ack.registration, ack.version));
 
             {
-                let topo = h.asm.topo_mgr.ops().await;
-                h.asm.topo_mgr.clear_failed_pairs_for(&topo, &a);
+                h.asm.topo_mgr.clear_failed_pairs_for(&a);
             }
             topologies.refresh(&h.asm, h.asm.journal.position());
             assert!(names(&h.asm, b, a), "the link is back in b's topology");

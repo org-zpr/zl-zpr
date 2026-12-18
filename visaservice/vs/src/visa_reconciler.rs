@@ -36,8 +36,8 @@ pub(crate) async fn revoke_visas_over_link(
 /// transit flag left behind however that loss was missed: startup runs it after the
 /// topology restore, as the restored router already has the current policy's transit
 /// set and reports no change. (A policy install revokes such visas in its own commit,
-/// `journal::install`.) The caller holds [crate::topology_mgr::TopoOps], so the transit
-/// set cannot change while the paths are checked. See [revoke_visas_on_paths] for how
+/// `journal::install`.) Startup runs it before the journal's applier starts, so the
+/// transit set cannot change while the paths are checked. See [revoke_visas_on_paths] for how
 /// each visa is revoked and what is returned.
 pub(crate) async fn revoke_visas_through_non_transit(asm: &Arc<Assembly>) -> Result<usize, usize> {
     revoke_visas_on_paths(asm, "route through a non-transit node", |path| {
@@ -235,13 +235,9 @@ mod tests {
         let route = asm.topo_mgr.get_best_route(&node_a, &node_b).unwrap();
 
         // The link goes down between route selection and commit.
-        let down = asm.topo_mgr.record_link_states_with_cns(
-            &asm.topo_mgr.ops_now(),
-            &node_a,
-            None,
-            vec![],
-            &|_: &IpAddr| None,
-        );
+        let down =
+            asm.topo_mgr
+                .record_link_states_with_cns(&node_a, None, vec![], &|_: &IpAddr| None);
         assert_eq!(down.went_down, vec![(node_a, node_b)]);
         assert!(
             try_create_sweep_visa_on_route(&asm, &node_a, 0, &route)
@@ -306,13 +302,8 @@ mod tests {
 
         // The link goes down; the commit-time check runs and its revocation fails.
         // (Same for a route link that was removed outright: no endpoints needed.)
-        asm.topo_mgr.record_link_states_with_cns(
-            &asm.topo_mgr.ops_now(),
-            &node_a,
-            None,
-            vec![],
-            &|_: &IpAddr| None,
-        );
+        asm.topo_mgr
+            .record_link_states_with_cns(&node_a, None, vec![], &|_: &IpAddr| None);
         db.set_set_ex_fault(FaultMode::Reject);
         assert!(
             asm.visa_mgr

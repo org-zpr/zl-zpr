@@ -30,7 +30,6 @@ use crate::counters::CounterType;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, LinkRepo, NodeRepo};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
-use crate::topology_mgr::TopoOps;
 
 /// Why a connect is superseded when the node that asked for it is no longer
 /// connected in the session it asked in: it re-authenticates.
@@ -129,10 +128,8 @@ impl Plan {
 }
 
 /// Carry out the connect `op` asks for (`request`) on the applier: plan,
-/// commit, apply, under the interim locks `authorizeConnect` took and in the
-/// order the disconnect takes them (`journal::disconnect::run`): the
-/// topology operation lock, the node commit lock, then the actor store's
-/// writes. A connect revokes nothing, but its mark covers the address the
+/// commit, apply, holding the actor store's writes. A connect revokes
+/// nothing, but its mark covers the address the
 /// actor carries, whose holder's record it can replace (the visa service's
 /// own adapter).
 ///
@@ -143,8 +140,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Connect,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let preset = request.approved.actor.get_zpr_addr().copied();
     let in_progress = asm
         .journal
@@ -201,7 +196,7 @@ pub(super) async fn run(
     .await;
 
     if plan.outcome == Outcome::Applied {
-        let actor = apply(asm, &topo, request, plan, position, &actor_writes);
+        let actor = apply(asm, request, plan, position, &actor_writes);
         info!(target: JOURNAL, "{} {:?} connected through {} at {:?} (journal position {})", if actor.is_node() { "node" } else { "adapter" }, actor.get_cn(), request.via, addr, committed.position);
         let _ = request.connected.set(actor);
     } else {
@@ -366,7 +361,6 @@ fn plan_node(asm: &Assembly, via: IpAddr, actor: Actor) -> Result<Plan, String> 
 /// which keeps its authentication expiry ([crate::auth_sweep]).
 fn apply(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Connect,
     plan: Plan,
     position: u64,
@@ -400,8 +394,7 @@ fn apply(
             .map(|link| (request.via, link))
             .into_iter()
             .collect();
-        asm.topo_mgr
-            .install_join_links(topo, &snapshot, addr, links);
+        asm.topo_mgr.install_join_links(&snapshot, addr, links);
     } else {
         asm.actor_mgr.dock(addr, request.via, position);
     }

@@ -28,7 +28,7 @@ use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaMint, Vi
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use crate::policy_mgr::PolicySnapshot;
-use crate::topology_mgr::TopoOps;
+
 use crate::visa_bootstrap::Refusal;
 use crate::visa_mgr::VisaMgr;
 
@@ -159,9 +159,8 @@ impl Plan {
 }
 
 /// Carry out the bootstrap `op` asks for (`request`) on the applier: plan,
-/// commit, apply. Takes the interim locks the old path took, in their order:
-/// the topology operation lock and the node commit lock, then the actor and
-/// visa stores' writes. It takes nothing core-visa issuance holds: an
+/// commit, apply, holding the actor and visa stores' writes. It waits on
+/// nothing core-visa issuance holds: an
 /// issuance for the session it ends overlaps its mark over the joiner, and
 /// the visa request's commit check refuses the visa (`core_visas`).
 ///
@@ -172,11 +171,9 @@ pub(super) async fn run(
     op: &Operation,
     request: &Bootstrap,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let node_commit = asm.policy_mgr.lock_node_commit().await;
-    // Policy installs commit under the topology lock, so this snapshot stays
-    // current until the commit; the visas record the generation the peering
-    // was read from.
+    // Policy installs are operations on the applier too, so this snapshot
+    // stays current until the commit; the visas record the generation the
+    // peering was read from.
     let psnap = asm.policy_mgr.get_current_snapshot();
     let admitted = crate::visa_bootstrap::admit(
         asm,
@@ -208,7 +205,6 @@ pub(super) async fn run(
         Err(refusal) => Plan::refused(refusal),
         Ok((target, ids)) => plan(
             asm,
-            &topo,
             &psnap,
             request,
             target,
@@ -269,9 +265,9 @@ pub(super) async fn run(
         }
         return Ok(committed);
     };
-    let minted = apply(asm, &topo, peer, plan, &actor_writes, &visa_writes);
+    let minted = apply(asm, peer, plan, &actor_writes, &visa_writes);
     info!(target: JOURNAL, "relay {}: joiner {peer} rejoins (journal position {})", request.relay, committed.position);
-    drop((actor_writes, visa_writes, node_commit, topo));
+    drop((actor_writes, visa_writes));
     request.decide(Ok(minted));
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -290,7 +286,6 @@ pub(super) async fn run(
 #[allow(clippy::too_many_arguments)]
 fn plan(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     psnap: &PolicySnapshot,
     request: &Bootstrap,
     (peer, observed): (IpAddr, SocketAddr),
@@ -340,7 +335,7 @@ fn plan(
     // and the visas crossing those go with them, as a link-down report would
     // revoke them. A peer with no session has no reports to forget.
     let down = match &session {
-        Some(_) => asm.topo_mgr.links_up(topo, &peer),
+        Some(_) => asm.topo_mgr.links_up(&peer),
         None => Vec::new(),
     };
     let visas =
@@ -380,7 +375,6 @@ fn plan(
 /// memory.
 fn apply(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     peer: IpAddr,
     plan: Plan,
     actor_writes: &HeldActorWrites,
@@ -395,11 +389,11 @@ fn apply(
         // meanwhile (builds take no guard) must never pair the old site's
         // candidate with the new address (ZBOLT v1.1).
         actor_writes.apply(change);
-        crate::vsapi_worker::session_end_pair_change(asm, topo, &peer);
+        crate::vsapi_worker::session_end_pair_change(asm, &peer);
         // Its link reports go, so its links are down until it reports again;
         // the plan revoked the visas crossing those that were up.
         asm.topo_mgr
-            .forget_link_states(topo, &peer, &|| asm.policy_mgr.get_current_snapshot());
+            .forget_link_states(&peer, &|| asm.policy_mgr.get_current_snapshot());
     }
     asm.observed_substrate.insert(peer, observed);
     if let Some(visas) = plan.visas {

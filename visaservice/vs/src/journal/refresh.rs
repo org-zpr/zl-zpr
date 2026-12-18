@@ -57,7 +57,7 @@ use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocati
 use crate::error::{ServiceError, StoreError};
 use crate::freshness::Enrichment;
 use crate::logging::targets::JOURNAL;
-use crate::topology_mgr::TopoOps;
+
 use crate::trusted_services::is_anchor;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::visa_verdict;
@@ -323,8 +323,6 @@ pub(super) async fn run_refresh(
     request: &Refresh,
 ) -> Result<Committed, StoreError> {
     let addr = request.actor;
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     // Decided from memory before the mark: whether it applies, whether it
     // changes a value or the services granted, and whether the policy
     // rejects the node. Nothing else writes the actor or the policy
@@ -386,7 +384,6 @@ pub(super) async fn run_refresh(
         }
         (Ok(Decided { held, written, .. }), Ok(docked)) => plan_refresh(
             asm,
-            &topo,
             request,
             &held,
             written,
@@ -443,7 +440,7 @@ pub(super) async fn run_refresh(
 
     if outcome == Outcome::Applied {
         if let Some(teardown) = plan.teardown {
-            apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
+            apply_teardown(asm, teardown, &actor_writes, &visa_writes);
             info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy, disconnected it, {revoked} visas revoked (journal position {})", committed.position);
         } else {
             if let Some(actors) = plan.actors {
@@ -562,7 +559,6 @@ struct Revisits {
 #[allow(clippy::too_many_arguments)]
 fn plan_refresh(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Refresh,
     held: &Actor,
     written: Actor,
@@ -580,7 +576,6 @@ fn plan_refresh(
         info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy");
         return match plan_teardown(
             asm,
-            topo,
             &[(addr, Some(docked))],
             actor_writes,
             visa_writes,
@@ -721,8 +716,6 @@ pub(super) async fn run_attributes_unknown(
     request: &AttributesUnknown,
 ) -> Result<Committed, StoreError> {
     let addr = request.actor;
-    let _topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let decided = decide_unknown(asm, request);
     let vss_port = match decided {
         Ok(_) => registered_vss_port(asm, addr).await,

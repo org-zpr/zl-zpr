@@ -71,9 +71,8 @@ struct Plan {
 /// Carry out the report `op` asks for (`report`) on the applier: plan,
 /// commit, apply.
 ///
-/// Interim rule (`docs/plans/2026-12-11-vs-control-journal.md`): under the
-/// topology operation lock, so no join, disconnect or install changes the
-/// router between the plan's preview of the links the report takes down and
+/// On the applier, so no join, disconnect or install changes the router
+/// between the plan's preview of the links the report takes down and
 /// the apply that takes them down. The mark over those links goes up before
 /// the visa set is read, and the visa store's writes are held from then
 /// through the apply.
@@ -85,7 +84,6 @@ pub(super) async fn run(
     op: &Operation,
     report: &LinkStates,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
     let epoch = session_epoch(report.session.as_deref());
     let current_policy = || asm.policy_mgr.get_current_snapshot();
     let checked = check(asm, report, epoch);
@@ -96,7 +94,7 @@ pub(super) async fn run(
             let entries = current_attempts(asm, report);
             let went_down: HashSet<(IpAddr, IpAddr)> = asm
                 .topo_mgr
-                .links_a_report_takes_down(&topo, &report.reporter, &entries, &current_policy)
+                .links_a_report_takes_down(&report.reporter, &entries, &current_policy)
                 .into_iter()
                 .map(|(a, b)| pair_key(a, b))
                 .collect();
@@ -158,7 +156,7 @@ pub(super) async fn run(
 
     match plan {
         Some(plan) if committed.outcome == Outcome::Applied => {
-            apply(asm, &topo, report, epoch, plan, &visa_writes);
+            apply(asm, report, epoch, plan, &visa_writes);
         }
         _ => {
             debug!(target: JOURNAL, "link-state report {} of {} at position {}: {:?}", report.seq, report.reporter, committed.position, committed.outcome);
@@ -283,7 +281,6 @@ fn about(report: &LinkStates, epoch: u64, plan: Option<&Plan>) -> About {
 /// reported `down` (org-zpr/zl-zipline#284).
 fn apply(
     asm: &Arc<Assembly>,
-    topo: &crate::topology_mgr::TopoOps<'_>,
     report: &LinkStates,
     epoch: u64,
     plan: Plan,
@@ -293,14 +290,13 @@ fn apply(
     visa_writes.apply(plan.revocation);
     let current_policy = || asm.policy_mgr.get_current_snapshot();
     let changes = asm.topo_mgr.record_link_states(
-        topo,
         &report.reporter,
         report.session.as_deref(),
         plan.entries,
         &current_policy,
     );
     asm.topo_mgr
-        .record_report(topo, report.reporter, epoch, report.seq);
+        .record_report(report.reporter, epoch, report.seq);
     if !plan.went_down.is_empty() {
         debug!(target: JOURNAL, "link-state report {} of {}: links {:?} down, {revoked} visa(s) revoked", report.seq, report.reporter, plan.went_down);
     }
@@ -309,7 +305,7 @@ fn apply(
     }
     let lost = changes.went_down.iter().flat_map(|(a, b)| [*a, *b]);
     for node in lost.chain(changes.newly_down.iter().copied()) {
-        crate::vsapi_worker::schedule_departure_check(asm, topo, node);
+        crate::vsapi_worker::schedule_departure_check(asm, node);
     }
 }
 
@@ -443,8 +439,7 @@ mod tests {
             assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
 
             {
-                let topo = h.asm.topo_mgr.ops().await;
-                h.asm.topo_mgr.clear_failed_pairs_for(&topo, &a);
+                h.asm.topo_mgr.clear_failed_pairs_for(&a);
             }
             h.asm
                 .node_topologies

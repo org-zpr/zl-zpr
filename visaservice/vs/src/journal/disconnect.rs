@@ -29,7 +29,6 @@ use crate::connection_control::actor_session;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, NodeRepo, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
-use crate::topology_mgr::TopoOps;
 
 /// A request to end the session `session` of the actor at `addr`.
 #[derive(Debug, Clone)]
@@ -46,10 +45,9 @@ pub struct Disconnect {
     /// (no link of the node came up since it was scheduled) and no router link
     /// of the node is up.
     pub departure: Option<u64>,
-    /// The node that asked (`notifyDisconnect`), as its handler found it
-    /// under the topology guard. The applier checks that it still holds under
-    /// its own guard before it plans ([AskedBy::still_holds]), and the
-    /// disconnect is superseded if not. `None` for the visa service's own
+    /// The node that asked (`notifyDisconnect`), as its handler found it.
+    /// The applier checks that it still holds in its plan
+    /// ([AskedBy::still_holds]), and the disconnect is superseded if not. `None` for the visa service's own
     /// disconnects.
     pub asked_by: Option<AskedBy>,
     /// The deadline the housekeeper found the actor past
@@ -115,7 +113,7 @@ impl AskedBy {
     }
 
     /// Whether the node asking still could, in the same session, for the
-    /// actor at `target`. The caller holds the topology guard.
+    /// actor at `target`, judged by the applier in its plan.
     fn still_holds(&self, asm: &Assembly, target: IpAddr) -> bool {
         AskedBy::now(asm, self.node, target).as_ref() == Some(self)
     }
@@ -144,9 +142,8 @@ pub enum Authority {
 }
 
 /// The authority the node at `caller` has over the actor at `target` now, if
-/// any. The caller holds the topology guard, so the answer stands while it
-/// holds it; a request that carries it past the guard is checked again by the
-/// applier ([Disconnect::asked_by]).
+/// any, read from the memory the applier writes. A handler's answer is
+/// checked again by the applier in its plan ([Disconnect::asked_by]).
 fn authority_over(asm: &Assembly, caller: IpAddr, target: IpAddr) -> Option<Authority> {
     if target == caller {
         return Some(Authority::Itself);
@@ -190,8 +187,7 @@ pub async fn disconnect(
 
 /// Queue `request`, asked for by `by`, and wait for its outcome. The
 /// disconnect is carried out once queued, whether or not the caller still
-/// waits. The caller must hold none of the locks the applier takes (the
-/// topology operation lock, the node commit lock).
+/// waits.
 ///
 /// ## Errors
 /// See [super::Journal::submit].
@@ -272,11 +268,8 @@ impl Teardown {
 /// Carry out the disconnect `op` asks for (`request`) on the applier: plan,
 /// commit, apply.
 ///
-/// Interim rule (`docs/plans/2026-12-11-vs-control-journal.md`): the paths
-/// that have not moved onto the applier keep their locks, so this takes the
-/// ones they need kept apart from a disconnect, in their order -- the topology
-/// operation lock, then the node commit lock -- and then holds the actor and
-/// visa stores' writes, across the plan, the commit and the apply.
+/// It holds the actor and visa stores' writes across the plan, the commit and
+/// the apply.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -285,8 +278,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Disconnect,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let docked = docked_adapters(asm, &request.addr).await;
     // The mark goes up before the plan reads the visa set, for every actor the
     // disconnect can remove and, for a node, the links visas through it cross
@@ -300,14 +291,7 @@ pub(super) async fn run(
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let mut plan = match &docked {
-        Ok(docked) => plan(
-            asm,
-            &topo,
-            request,
-            docked.as_deref(),
-            &actor_writes,
-            &visa_writes,
-        ),
+        Ok(docked) => plan(asm, request, docked.as_deref(), &actor_writes, &visa_writes),
         // The reason is published (`GET /admin/journal`): the store's error,
         // which can quote what the store holds, goes to the log only.
         Err(e) => {
@@ -358,15 +342,23 @@ pub(super) async fn run(
 
     if let Some(teardown) = plan.teardown {
         if let Some(token) = request.departure {
-            asm.topo_mgr.take_departure(&topo, &request.addr, token);
+            asm.topo_mgr.take_departure(&request.addr, token);
         }
         if request.due.is_some() {
-            revoke_undocked_auths(asm, &topo, teardown, &actor_writes, &visa_writes);
+            revoke_undocked_auths(asm, teardown, &actor_writes, &visa_writes);
         } else {
-            apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
+            apply_teardown(asm, teardown, &actor_writes, &visa_writes);
         }
         log_disconnected(&request.addr, request.reason, committed.position);
     } else {
+        // A departure check refused without a removal is over: its token goes,
+        // so the next link report that finds every link down schedules a new
+        // one (a token left pending kept every later check of the session
+        // off). A superseded one leaves it: a link came up, which took it, or
+        // the session it was for has ended.
+        if let (Some(token), Outcome::Rejected(_)) = (request.departure, &committed.outcome) {
+            asm.topo_mgr.take_departure(&request.addr, token);
+        }
         debug!(target: JOURNAL, "disconnect of {} at position {}: {:?}", request.addr, committed.position, committed.outcome);
     }
     #[cfg(test)]
@@ -413,7 +405,6 @@ pub(super) async fn docked_adapters(
 /// caller holds the locks and the held writes [run] takes.
 fn plan(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Disconnect,
     docked: Option<&[IpAddr]>,
     actor_writes: &HeldActorWrites,
@@ -451,8 +442,7 @@ fn plan(
         ));
     }
     if let Some(token) = request.departure
-        && (!asm.topo_mgr.departure_pending(topo, &addr, token)
-            || asm.topo_mgr.has_a_link_up(&addr))
+        && (!asm.topo_mgr.departure_pending(&addr, token) || asm.topo_mgr.has_a_link_up(&addr))
     {
         return Plan::none(Outcome::Superseded(
             "a link of the node came up since its departure check".into(),
@@ -468,7 +458,6 @@ fn plan(
     }
     match plan_teardown(
         asm,
-        topo,
         &[(addr, docked)],
         actor_writes,
         visa_writes,
@@ -514,7 +503,6 @@ pub(super) struct Alongside<'a> {
 /// Why it is refused: a record cannot be written.
 pub(super) fn plan_teardown(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     targets: &[(IpAddr, Option<&[IpAddr]>)],
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
@@ -530,7 +518,7 @@ pub(super) fn plan_teardown(
         if let Some(docked) = docked {
             removed.extend(docked.iter().filter(|adapter| **adapter != vs_addr));
             ops.extend(NodeRepo::removal_ops(addr));
-            ops.extend(asm.topo_mgr.node_removal_ops(topo, addr));
+            ops.extend(asm.topo_mgr.node_removal_ops(addr));
             nodes.push(*addr);
         } else if let Some(node) = asm.actor_mgr.get_docking_node_for_adapter(addr) {
             ops.push(NodeRepo::undock_op(&node, addr));
@@ -632,7 +620,6 @@ pub(super) fn log_disconnected(addr: &IpAddr, reason: vsapi::DisconnectReason, p
 /// memory.
 pub(super) fn apply_teardown(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     teardown: Teardown,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
@@ -653,10 +640,10 @@ pub(super) fn apply_teardown(
     // too (ZBOLT v1.1).
     for target in &teardown.targets {
         asm.observed_substrate.remove(target);
-        crate::vsapi_worker::session_end_pair_change(asm, topo, target);
+        crate::vsapi_worker::session_end_pair_change(asm, target);
     }
     for node in &teardown.nodes {
-        asm.topo_mgr.forget_node(topo, node);
+        asm.topo_mgr.forget_node(node);
         asm.actor_mgr.forget_node(node);
         asm.node_topologies.forget(node);
     }
@@ -673,7 +660,6 @@ pub(super) fn apply_teardown(
 /// and a disconnect the housekeeper queued for a deadline.
 pub(super) fn revoke_undocked_auths(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     teardown: Teardown,
     actor_writes: &HeldActorWrites,
     visa_writes: &HeldVisaWrites<'_>,
@@ -689,7 +675,7 @@ pub(super) fn revoke_undocked_auths(
             by_node.entry(node).or_default().push(*adapter);
         }
     }
-    apply_teardown(asm, topo, teardown, actor_writes, visa_writes);
+    apply_teardown(asm, teardown, actor_writes, visa_writes);
     for (node, adapters) in by_node {
         asm.auth_requests
             .add(crate::node_auth::AuthRequest::Revoke, node, &adapters);

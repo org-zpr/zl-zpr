@@ -131,10 +131,8 @@ struct AddReads {
 }
 
 /// Carry out the denylist change `op` asks for (`change`) on the applier:
-/// plan, commit, apply. Takes the interim locks in the order the disconnect
-/// takes them (`journal::disconnect::run`): the topology operation lock and
-/// the node commit lock, and for an add that removes actors, the actor and
-/// visa stores' writes, with the mark over those actors up first.
+/// plan, commit, apply. For an add that removes actors, it holds the actor
+/// and visa stores' writes, with the mark over those actors up first.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -143,8 +141,6 @@ pub(super) async fn run(
     op: &Operation,
     change: &Denylist,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let reads = match change {
         Denylist::Add { cn } => Some(read_add(asm, cn).await),
         Denylist::Remove { .. } | Denylist::Clear => None,
@@ -179,7 +175,6 @@ pub(super) async fn run(
                 .collect();
             match plan_teardown(
                 asm,
-                &topo,
                 &targets,
                 &actor_writes,
                 &visa_writes,
@@ -259,7 +254,7 @@ pub(super) async fn run(
     .await;
 
     if plan.outcome == Outcome::Applied {
-        apply(asm, &topo, plan, &actor_writes, &visa_writes);
+        apply(asm, plan, &actor_writes, &visa_writes);
         info!(target: JOURNAL, "denylist changed: {} (journal position {})", about_change(change), committed.position);
     } else {
         debug!(target: JOURNAL, "denylist change at position {}: {:?}", committed.position, committed.outcome);
@@ -417,7 +412,6 @@ fn about_change(change: &Denylist) -> String {
 /// waits on a node.
 fn apply(
     asm: &Assembly,
-    topo: &crate::topology_mgr::TopoOps<'_>,
     plan: Plan,
     actor_writes: &crate::db::HeldActorWrites,
     visa_writes: &crate::db::HeldVisaWrites<'_>,
@@ -434,7 +428,7 @@ fn apply(
     let Some(teardown) = plan.teardown else {
         return;
     };
-    revoke_undocked_auths(asm, topo, teardown, actor_writes, visa_writes);
+    revoke_undocked_auths(asm, teardown, actor_writes, visa_writes);
 }
 
 #[cfg(test)]

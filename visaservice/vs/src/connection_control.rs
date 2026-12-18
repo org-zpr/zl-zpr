@@ -151,7 +151,7 @@ pub(crate) fn policy_moved_error() -> ServiceError {
 }
 
 /// Whether a policy install has superseded `psnap` since it was taken. A
-/// reauthorize prepares without the node commit lock (zl-zipline#247), so a
+/// reauthorize prepares before its operation is queued (zl-zipline#247), so a
 /// failure it meets may be the superseded policy's -- a trusted service or an
 /// identity provider the install replaced -- and is retried under the new
 /// policy ([policy_moved_error]) rather than reported.
@@ -1439,14 +1439,12 @@ impl ConnectionControl {
         }
 
         // The preparation -- classifying the request, validating the blobs
-        // and the policy re-run with its trusted-service fetch -- runs WITHOUT
-        // the node commit lock, so a policy install never waits on an
-        // attribute service (zl-zipline#247). A node renewing its own actor
-        // takes the lock only for two local steps: loading its actor (every
-        // writer of a node's own actor writes under the lock, and an actor's
-        // attributes and identity keys are stored separately, so an unlocked
-        // read could see a write half done), and the commit, whose recheck
-        // refuses to commit over an actor that changed meanwhile -- so the
+        // and the policy re-run with its trusted-service fetch -- reads the
+        // actor from the image, which only the journal's applier writes, a
+        // whole actor at a time, and takes no lock, so a policy install never
+        // waits on an attribute service (zl-zipline#247). The operation's
+        // plan rechecks that the actor is still the one prepared from and
+        // refuses to commit over one that changed meanwhile, so the
         // classification below still describes the actor that gets replaced.
         // A refresh result that lands on the actor meanwhile makes the recheck
         // refuse a login or renewal, which the node retries; a logout never
@@ -1457,14 +1455,7 @@ impl ConnectionControl {
         // renewal carries over from a provider it does not renew are judged
         // at them (`crate::freshness::Enrichment::vouched`).
         let vouched = asm.freshness.validations(&zpr_addr);
-        let loaded = {
-            let _load_guard = if zpr_addr == *connect_via {
-                Some(asm.policy_mgr.lock_node_commit().await)
-            } else {
-                None
-            };
-            asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?
-        };
+        let loaded = asm.actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await?;
 
         // The renewal target must be a live actor admitted through the
         // calling node. An unknown address or one behind a different node is
@@ -2247,10 +2238,8 @@ impl ConnectionControl {
         } = approved;
         // The holder of a pre-set address, read here so that the decision below
         // is pure. A proven renewal does not read the holder again: the caller
-        // loaded it under the node commit lock, and its commit-time recheck
-        // proves under that lock that it is still there and unchanged. A read
-        // here would run without the lock and could see another writer's update
-        // half done (zl-zipline#247).
+        // loaded it, and its operation's plan rechecks that it is still there
+        // and unchanged (zl-zipline#247).
         let holder = match authd_actor.get_zpr_addr() {
             Some(addr) if renewal_of != Some(*addr) => {
                 asm.actor_mgr.get_actor_by_zpr_addr(addr).await?
@@ -4022,59 +4011,6 @@ pub(crate) mod tests {
             ["hr".to_string()],
             "exactly the user-vending source names the authority"
         );
-    }
-
-    /// Disconnect removes the node from the router under the topology operation lock
-    /// (TopoOps), so it cannot interleave with a link-state report or policy install.
-    #[tokio::test]
-    async fn disconnect_waits_for_the_topology_operation_lock() {
-        use crate::test_helpers::make_node_actor_defexp;
-
-        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
-        let node_addr: IpAddr = "fd5a:5052::10".parse().unwrap();
-        let node = make_node_actor_defexp("fd5a:5052::10", "node-1", "[fd5a:5052::100]:1234");
-        asm.actor_mgr
-            .add_node(&node, false, &Default::default())
-            .await
-            .unwrap();
-        asm.topo_mgr.add_node(node_addr).unwrap();
-
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let held = asm.topo_mgr.ops().await;
-                let dc = tokio::task::spawn_local({
-                    let asm = asm.clone();
-                    async move {
-                        crate::journal::disconnect(
-                            &asm,
-                            node_addr,
-                            vsapi::DisconnectReason::Admin,
-                            crate::journal::Requester::Service("test"),
-                        )
-                        .await
-                    }
-                });
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                assert!(!dc.is_finished(), "disconnect must wait for the lock");
-                assert!(
-                    asm.topo_mgr.has_node(&node_addr),
-                    "router untouched while held"
-                );
-                // The whole local teardown is under the guard (round 13, Copilot):
-                // a disconnect that has not started cannot have removed the actor.
-                assert!(
-                    asm.actor_mgr
-                        .get_actor_by_zpr_addr(&node_addr)
-                        .await
-                        .unwrap()
-                        .is_some(),
-                    "actor untouched while held"
-                );
-                drop(held);
-                dc.await.unwrap().unwrap();
-                assert!(!asm.topo_mgr.has_node(&node_addr));
-            })
-            .await;
     }
 
     /// A node at a pool address with its actor, node record and router node, for the
@@ -9790,33 +9726,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Review fix (#63, Codex P1), deterministic half: a node's
-    /// self-renewal does not go ahead while another one holds the node commit
-    /// lock, and completes once it is released. Its load and its commit wait
-    /// for the lock; the preparation between them (blob validation, the
-    /// policy re-run) does not hold it (zl-zipline#247).
-    #[tokio::test]
-    async fn test_self_reauth_waits_for_serialization_lock() {
-        let cn = "zode-s.zpr";
-        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
-        let cc = Arc::new(cc);
-        let guard = asm.policy_mgr.lock_node_commit().await;
-        let task = tokio::spawn({
-            let (asm, cc) = (asm.clone(), cc.clone());
-            let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
-            async move {
-                cc.reauthorize_actor(asm, addr, blobs, &addr, Some(ZODE_SESSION))
-                    .await
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!task.is_finished(), "a self-renewal must wait for the lock");
-        drop(guard);
-        task.await
-            .unwrap()
-            .expect("the renewal completes once the lock is free");
-    }
-
     /// Review fix (#63, Copilot): once a request is classified as a login,
     /// the nonce is spent before the device proof is checked, so a login that
     /// fails on its device blob cannot retry the same nonce.
@@ -9981,50 +9890,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Review fix (#63 round 6, Codex P1): a disconnect removes the actor
-    /// record under the self-renewal lock, so it cannot land between a
-    /// self-renewal's session check and its write (which would recreate the
-    /// removed actor).
-    #[tokio::test]
-    async fn test_disconnect_waits_for_self_renewal_lock() {
-        let cn = "zode-z.zpr";
-        let (asm, _cc, addr, _privkey) = zode_fixture(cn).await;
-        let guard = asm.policy_mgr.lock_node_commit().await;
-        let task = tokio::spawn({
-            let asm = asm.clone();
-            async move {
-                crate::journal::disconnect(
-                    &asm,
-                    addr,
-                    vsapi::DisconnectReason::Admin,
-                    crate::journal::Requester::Service("test"),
-                )
-                .await
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!task.is_finished(), "the disconnect must wait for the lock");
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&addr)
-                .await
-                .unwrap()
-                .is_some(),
-            "the actor record must still be there while the lock is held"
-        );
-        drop(guard);
-        task.await
-            .unwrap()
-            .expect("the disconnect completes once the lock is free");
-        assert!(
-            asm.actor_mgr
-                .get_actor_by_zpr_addr(&addr)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
     /// Review fix (#63 round 8, Codex P1): a logout persists even when the
     /// policy re-run fails (a trusted service is down): the stored actor loses
     /// every `user.*` attribute and keeps its node role.
@@ -10106,9 +9971,9 @@ pub(crate) mod tests {
     /// A trusted service that runs a policy install (re-installing the Zode
     /// policy, which advances the generation) to completion the first time it
     /// is queried -- i.e. in the middle of a reauthorize's enrichment -- and
-    /// vends `device.clearance` from its own source. A reauthorize does not
-    /// hold the node commit lock while it enriches, so the install does not
-    /// wait for it (zl-zipline#247); if it did, the timeout fails the test.
+    /// vends `device.clearance` from its own source. A reauthorize enriches
+    /// before its operation is queued, so the install does not wait for it
+    /// (zl-zipline#247); if it did, the timeout fails the test.
     struct PolicyInstallingTs {
         asm: std::sync::Mutex<Option<Arc<Assembly>>>,
         next_policy: Vec<u8>,
@@ -10338,7 +10203,7 @@ pub(crate) mod tests {
         assert!(!has_user_attrs(&stored_actor(&asm, addr).await));
     }
 
-    // ---- reauthorize prepares without the node commit lock (zl-zipline#247) ----
+    // ---- reauthorize prepares before its operation is queued (zl-zipline#247) ----
 
     /// The actor stored at `addr`; it must exist.
     async fn stored_actor(asm: &Arc<Assembly>, addr: IpAddr) -> Actor {
@@ -10418,43 +10283,6 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(5), op)
             .await
             .expect("must not wait for a reauthorize's trusted-service fetch")
-    }
-
-    /// zl-zipline#247 (local Codex review, P2): a self-renewal loads the node's
-    /// actor under the node commit lock -- every writer of a node's own actor
-    /// writes under it, and an actor's attributes and identity keys are stored
-    /// separately, so an unlocked load could read a write half done. Only the
-    /// preparation after the load runs without the lock.
-    #[tokio::test]
-    async fn test_self_renewal_loads_actor_under_node_commit_lock() {
-        use crate::visareq_worker::race_gate;
-        let cn = "zode-247e.zpr";
-        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
-        let cc = Arc::new(cc);
-        let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthEnrichment);
-        let guard = asm.policy_mgr.lock_node_commit().await;
-        let renewal = tokio::spawn({
-            let (asm, cc) = (asm.clone(), cc.clone());
-            let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
-            async move {
-                cc.reauthorize_actor(asm, addr, blobs, &addr, Some(ZODE_SESSION))
-                    .await
-            }
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), parked.notified())
-                .await
-                .is_err(),
-            "the renewal must not load the actor while the lock is held"
-        );
-        drop(guard);
-        completes_promptly(parked.notified()).await;
-        race_gate::disarm(&addr);
-        resume.notify_one();
-        completes_promptly(renewal)
-            .await
-            .unwrap()
-            .expect("the renewal completes");
     }
 
     /// zl-zipline#247 (local Codex review, P2): an OIDC token that fails
@@ -10646,8 +10474,8 @@ pub(crate) mod tests {
     }
 
     /// zl-zipline#247: a renewal prepared before a logout committed must not put
-    /// the user back. The renewal, parked before its fetch, does not hold the
-    /// node commit lock, so the logout commits; the resumed renewal finds the
+    /// the user back. The renewal, parked before its fetch, holds nothing the
+    /// logout waits on, so the logout commits; the resumed renewal finds the
     /// stored actor changed and is refused with a retry.
     #[tokio::test]
     async fn test_renewal_refused_when_logout_committed_meanwhile() {
@@ -10706,41 +10534,6 @@ pub(crate) mod tests {
             !has_google_anchors(&stored),
             "the logout drops the renewed login's session anchors"
         );
-    }
-
-    /// #63 review (operator decision): a policy install blocks while a node
-    /// commit holds the node commit lock, and publishes once it is released.
-    #[tokio::test]
-    async fn test_policy_install_blocks_until_node_commit_finishes() {
-        let cn = "zode-aj.zpr";
-        let (asm, _cc, _addr, privkey) = zode_fixture(cn).await;
-        let before = asm.policy_mgr.get_current_snapshot().vinst();
-        let pubkey_der = privkey.public_key_to_der().unwrap();
-        let guard = asm.policy_mgr.lock_node_commit().await;
-        let task = tokio::spawn({
-            let asm = asm.clone();
-            let bytes = make_zode_oidc_policy(cn, &pubkey_der);
-            async move {
-                crate::journal::install(
-                    &asm,
-                    bytes,
-                    crate::journal::OpId::mint(),
-                    crate::journal::Requester::Service("test"),
-                )
-                .await
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !task.is_finished(),
-            "the install must wait for the node commit"
-        );
-        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), before);
-        drop(guard);
-        task.await
-            .unwrap()
-            .expect("the install publishes once the lock is free");
-        assert!(asm.policy_mgr.get_current_snapshot().vinst() > before);
     }
 
     /// Review fix (#63 round 10, Copilot): a fallback logout (enrichment
@@ -11006,70 +10799,6 @@ pub(crate) mod tests {
             !crate::test_helpers::fresh(&asm, &addr),
             "the cancelled logout still made the service unknown"
         );
-    }
-
-    /// zl-zipline#327: an actor write runs detached from its caller, so a commit
-    /// cancelled mid-write releases the node commit lock while its write is in
-    /// flight. The next holder of the lock must see that write before it
-    /// rechecks the stored actor, or it could commit over it (say, a refresh
-    /// read before a logout undoing that logout).
-    #[tokio::test]
-    async fn test_node_commit_lock_waits_for_an_actor_write_in_flight() {
-        let cn = "zode-327s.zpr";
-        let (asm, _cc, addr, _privkey) = zode_fixture(cn).await;
-        let mut changed = stored_actor(&asm, addr).await;
-        changed
-            .add_attribute(Attribute::builder("device.color").value("blue"))
-            .unwrap();
-        {
-            let no_services = std::collections::HashSet::new();
-            let write = asm.actor_mgr.update_actor(&changed, &no_services);
-            tokio::pin!(write);
-            tokio::select! {
-                biased;
-                _ = &mut write => {}
-                _ = std::future::ready(()) => {}
-            }
-        }
-        let _commit = asm.policy_mgr.lock_node_commit().await;
-        assert!(
-            stored_actor(&asm, addr)
-                .await
-                .get_attribute("device.color")
-                .is_some(),
-            "the write in flight landed before the lock was granted"
-        );
-    }
-
-    /// #224 merge: a node's refresh waits for the node commit lock (inside
-    /// the topology guard), so it cannot land between a self-renewal's
-    /// recheck and its write.
-    #[tokio::test]
-    async fn test_node_refresh_waits_for_node_commit_lock() {
-        let cn = "zode-ao.zpr";
-        let (asm, _cc, addr, _privkey) = zode_fixture(cn).await;
-        crate::test_helpers::register_ts(&asm, &[]);
-        let guard = asm.policy_mgr.lock_node_commit().await;
-        let task = tokio::spawn({
-            let asm = asm.clone();
-            async move {
-                queue_refresh(
-                    &asm,
-                    addr,
-                    Some(ZODE_SESSION),
-                    asm.journal.applied(),
-                    &[("device.clearance", "secret")],
-                )
-                .await
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !task.is_finished(),
-            "the refresh must wait for the node commit lock"
-        );
-        drop(guard);
-        assert_eq!(task.await.unwrap(), crate::journal::Outcome::Applied);
     }
 
     /// The namespace-change decision table (vs.capnp "Re-Authorization").
