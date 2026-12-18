@@ -397,7 +397,7 @@ pub struct Journal {
     /// The in-progress mark the applier sets for operations that can
     /// invalidate visas, and the visa path checks ([mark]). The applier is
     /// its only writer.
-    pub mark: InvalidationMark,
+    pub mark: Arc<InvalidationMark>,
     db: Arc<dyn DbConnection>,
     repo: JournalRepo,
     /// The instance lock this process holds: every commit is fenced on its
@@ -448,7 +448,7 @@ impl Journal {
         let (position, summaries) = repo.load().await?;
         let (tx, rx) = mpsc::channel(QUEUE_BOUND);
         Ok(Journal {
-            mark: InvalidationMark::default(),
+            mark: Arc::new(InvalidationMark::default()),
             db,
             repo,
             instance,

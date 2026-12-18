@@ -865,6 +865,148 @@ mod tests {
         .await;
     }
 
+    /// As above, with a reconnect as the session end: an `open` between the
+    /// session check and the VS-API mint starts a new session, and the
+    /// handler of the old one mints nothing that stays live.
+    #[tokio::test]
+    async fn test_an_open_between_the_session_check_and_the_vsapi_mint_leaves_no_core_visa() {
+        local(async {
+            let (h, net, nodes) = joined_shared(16).await;
+            let zode = nodes[1].addr;
+            let old = session_of(&h.asm, zode).await;
+            let issue = {
+                let asm = h.asm.clone();
+                async move {
+                    crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref())
+                        .await
+                        .map(Vec::from)
+                }
+            };
+            let reopen = {
+                let (h, net) = (h.clone(), net.clone());
+                async move { h.open(net.n("zode")).await.unwrap() }
+            };
+            let live = minted_across(&h.asm, zode, issue, reopen).await;
+            assert!(
+                live.is_empty(),
+                "the ended session kept core visas {live:?}"
+            );
+        })
+        .await;
+    }
+
+    /// The visas `asm` holds for `node` that it may still be granted, other
+    /// than its bootstrap visas.
+    async fn live_core_visas(asm: &Assembly, node: IpAddr) -> Vec<u64> {
+        let mut out = Vec::new();
+        for id in asm.visa_mgr.get_visa_ids_for_actors(&[node]).await.unwrap() {
+            let Some(vwm) = asm.visa_mgr.get_visa_with_metadata_by_id(id).await.unwrap() else {
+                continue;
+            };
+            if vwm.metadata.zpl != BOOTSTRAP_VISA_ZPL && asm.visa_mgr.still_grantable(id, &node) {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// An abandoned caller: an issuance passes its session check and queues
+    /// its mint, and its caller goes away (a capnp call cancelled, or a
+    /// response timeout) while the visa request is still queued for a
+    /// worker. A rejoin then ends the session and completes. The request,
+    /// decided after that, leaves no live core visa of the ended session.
+    #[tokio::test]
+    async fn test_an_abandoned_issuance_leaves_no_core_visa_after_a_rejoin() {
+        local(async {
+            let (h, net, nodes) = joined_shared(17).await;
+            let zode = nodes[1].addr;
+            let old = session_of(&h.asm, zode).await;
+
+            // The forward mint is requested by the Zode itself (its ingress):
+            // park its request before the worker reads anything.
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeRequest);
+            let issuing = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move { crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref()).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the issuance must queue its mint");
+            race_gate::disarm(&zode);
+            issuing.abort();
+            assert!(issuing.await.unwrap_err().is_cancelled());
+
+            tokio::time::timeout(Duration::from_secs(10), rejoin(&h, &net, &nodes[0]))
+                .await
+                .expect("the rejoin must complete while the abandoned request waits");
+            // The new session's pair is issued by its own retry once the link
+            // is up again; wait for it, so what is live before the abandoned
+            // request goes on is the new session's.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let before = loop {
+                let live = live_core_visas(&h.asm, zode).await;
+                if live.len() >= 2 {
+                    break live;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the new session's pair is issued"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+
+            let (decided, finish) = race_gate::arm(zode, race_gate::Point::AfterDecision);
+            resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), decided.notified())
+                .await
+                .expect("the abandoned request must be decided");
+            race_gate::disarm(&zode);
+            let after = live_core_visas(&h.asm, zode).await;
+            finish.notify_one();
+            assert_eq!(
+                after, before,
+                "the abandoned request of the ended session left a live core visa"
+            );
+        })
+        .await;
+    }
+
+    /// A bootstrap queued while a handler's core-visa mint is parked in the
+    /// visa path is applied without waiting for it: the applier never waits
+    /// on a handler that is waiting on the store.
+    #[tokio::test]
+    async fn test_a_bootstrap_does_not_wait_for_a_parked_core_visa_mint() {
+        local(async {
+            let (h, _net, nodes) = joined_shared(18).await;
+            let (relay, zode) = (nodes[0].addr, nodes[1].addr);
+            let old = session_of(&h.asm, zode).await;
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeRequest);
+            let issuing = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move { crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref()).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the issuance must queue its mint");
+            race_gate::disarm(&zode);
+            // Well within the mint's own response timeout, after which a caller
+            // holding a lock across the mint would let it go anyway.
+            let applied = tokio::time::timeout(
+                crate::config::DEFAULT_VISA_REQ_TIMEOUT / 2,
+                bootstrap(&h.asm, request(&h.asm, relay)),
+            )
+            .await;
+            resume.notify_one();
+            let _ = issuing.await;
+            assert!(
+                applied.expect("the bootstrap must not wait for the mint").is_ok(),
+                "the bootstrap is applied"
+            );
+        })
+        .await;
+    }
+
     /// Local review (Codex P1): a newer bootstrap that lands after this one
     /// applied, but before its caller handed the pair over, withdraws the
     /// pair; the older caller then hands nothing over and is refused.

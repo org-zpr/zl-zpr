@@ -41,6 +41,7 @@ use crate::assembly::Assembly;
 use crate::counters::CounterType;
 use crate::deny_log::deny_code_name;
 use crate::error::ServiceError;
+use crate::journal::mark::Reading;
 use crate::logging::targets::VREQ;
 use crate::packet::describe_five_tuple;
 use crate::visa_mgr::VisaWithMetadata;
@@ -62,6 +63,11 @@ pub type VisaRequestResult = Result<VisaDecision, ServiceError>;
 pub struct VisaRequestJob {
     pub requesting_node: IpAddr,
     pub packet_desc: PacketDesc,
+    /// The in-progress mark as the request's caller read it, before it read
+    /// the first input the decision depends on ([crate::journal::mark]). The
+    /// job holds it until its commit check, so a caller that goes away while
+    /// the job runs does not take the request's history with it.
+    reading: Reading,
     // A channel to send the result back to the requester.
     response_chan: oneshot::Sender<VisaRequestResult>,
 }
@@ -86,6 +92,10 @@ pub async fn launch_arena(
 /// All visa request jobs should run through this so that visa request related counters
 /// are properly updated.
 ///
+/// `reading` is the in-progress mark as the caller read it, before the first read its
+/// decision depends on (the node's session, which visas are due, the request itself):
+/// the job carries it to the commit check ([crate::journal::mark]).
+///
 /// ### Errors
 /// - [ServiceError::Timeout] if the request times out.
 /// - [ServiceError::InternalError] if there is an internal error enqueuing the request or receiving the response.
@@ -93,13 +103,14 @@ pub async fn request_visa_wait_response(
     asm: &Assembly,
     requesting_node: &IpAddr,
     pkt_data: PacketDesc,
+    reading: Reading,
     timeout: Duration,
 ) -> Result<VisaDecision, ServiceError> {
     let deadline = tokio::time::Instant::now() + timeout;
     // Copied out before the job takes ownership of pkt_data; needed for the deny log
     // and its DEBUG line below.
     let five_tuple = pkt_data.five_tuple;
-    let (job, response_rx) = VisaRequestJob::new(requesting_node.clone(), pkt_data);
+    let (job, response_rx) = VisaRequestJob::new(*requesting_node, pkt_data, reading);
 
     asm.counters.incr(CounterType::VisaRequests);
     asm.counters
@@ -177,15 +188,20 @@ pub async fn request_visa_wait_response(
 }
 
 impl VisaRequestJob {
+    /// A job for the request of `requesting_node` for `packet_desc`, decided against
+    /// `reading`, the in-progress mark as its caller read it; and the receiver of its
+    /// result.
     pub fn new(
         requesting_node: IpAddr,
         packet_desc: PacketDesc,
+        reading: Reading,
     ) -> (Self, oneshot::Receiver<VisaRequestResult>) {
         let (tx, rx) = oneshot::channel();
         (
             VisaRequestJob {
                 requesting_node,
                 packet_desc,
+                reading,
                 response_chan: tx,
             },
             rx,
@@ -212,6 +228,8 @@ impl VisaRequestJob {
 async fn process_visa_request_job(asm: Arc<Assembly>, job: VisaRequestJob) {
     // Run the job, send the result back over the job response channel.
     let vrr = process_visa_request(asm.clone(), &job).await;
+    #[cfg(test)]
+    race_gate::pause_if_gated(&job.requesting_node, race_gate::Point::AfterDecision).await;
     job.complete(vrr);
 }
 
@@ -276,11 +294,13 @@ pub(crate) fn judged_for_visa(
 
 /// Run visa request.
 async fn process_visa_request(asm: Arc<Assembly>, job: &VisaRequestJob) -> VisaRequestResult {
-    // The in-progress mark, read before anything the decision rests on (actors,
-    // policy, docking): the commit check after the store compares against it
-    // (zl-zipline#248, see VisaMgr::check_commit_overlap).
-    let reading = asm.journal.mark.read();
-    let commit_generation = reading.start();
+    #[cfg(test)]
+    race_gate::pause_if_gated(&job.requesting_node, race_gate::Point::BeforeRequest).await;
+    // The in-progress mark, read by the caller before anything the decision rests
+    // on (actors, policy, docking, and the caller's own reads): the commit check
+    // after the store compares against it (zl-zipline#248, see
+    // VisaMgr::check_commit_overlap).
+    let commit_generation = job.reading.start();
     let (source_actor, dest_actor) = get_actors(&asm, job).await?;
     // Which ends are stored actors: the other is a fabricated AAA actor.
     let stored = (source_actor.is_some(), dest_actor.is_some());
@@ -444,7 +464,7 @@ pub(crate) async fn process_visa_request_for_test(
     requesting_node: IpAddr,
     pkt: PacketDesc,
 ) -> VisaRequestResult {
-    let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+    let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
     process_visa_request(asm, &job).await
 }
 
@@ -914,6 +934,11 @@ pub(crate) mod race_gate {
     /// Where a gated request or write parks.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Point {
+        /// `process_visa_request`, first thing, before it reads anything.
+        BeforeRequest,
+        /// `process_visa_request_job`, once the request is decided and before
+        /// its result is sent to the caller.
+        AfterDecision,
         /// `process_visa_request`, after the actors are read and refreshed.
         AfterRefresh,
         /// `process_visa_request`, after the policy evaluation allowed the flow.
@@ -1138,10 +1163,15 @@ mod tests {
         let pkt_data =
             PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 12345, 80).unwrap();
 
-        let result =
-            request_visa_wait_response(&asm, &requestor_ip, pkt_data, Duration::from_secs(1))
-                .await
-                .unwrap();
+        let result = request_visa_wait_response(
+            &asm,
+            &requestor_ip,
+            pkt_data,
+            asm.journal.mark.read(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
 
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
 
@@ -1166,7 +1196,7 @@ mod tests {
         let requesting_node: IpAddr = "fd5a:5052:3000::ff".parse().unwrap();
         let pkt_data =
             PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt_data);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt_data, asm.journal.mark.read());
 
         let hits = vec![Hit::new_no_signal(0, Direction::Forward)];
         let mut policy = make_policy_with_com_conditions(&[], &[]);
@@ -1211,7 +1241,7 @@ mod tests {
         let requesting_node: IpAddr = "fd5a:5052:3000::ff".parse().unwrap();
         let pkt_data =
             PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt_data);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt_data, asm.journal.mark.read());
 
         let hits = vec![Hit::new_no_signal(0, Direction::Forward)];
         let policy = make_policy_with_com_conditions(&[], &[]);
@@ -1417,7 +1447,7 @@ mod tests {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let requesting_node: IpAddr = "fd5a:5052:3000::ff".parse().unwrap();
         let pkt = PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
 
         let result = resolve_actors_or_deny(&asm, &job, None, None).await;
         assert!(matches!(
@@ -1432,7 +1462,7 @@ mod tests {
         let asm = Arc::new(new_assembly_for_tests(None).await);
         let requesting_node: IpAddr = "fd5a:5052:3000::ff".parse().unwrap();
         let pkt = PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
 
         let src = make_node_actor_defexp("fd5a:5052:3000::1", "src", "10.0.0.1:1001");
         let dst = make_node_actor_defexp("fd5a:5052:3000::2", "dst", "10.0.0.2:1002");
@@ -1455,7 +1485,7 @@ mod tests {
         // source addr is a normal ZPR address, outside any node AAA subnet
         let pkt =
             PacketDesc::new_tcp("fd5a:5052:3000::99", "fd5a:5052:3000::2", 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
 
         let dst = make_node_actor_defexp("fd5a:5052:3000::2", "dst", "10.0.0.2:1002");
         let result = resolve_actors_or_deny(&asm, &job, None, Some(dst)).await;
@@ -1474,7 +1504,7 @@ mod tests {
         // AAA subnet for node ::ff is fd5a:5052:0:aaa:0:ff00::/88; pick an address inside it.
         let aaa_src = "fd5a:5052:0:aaa:0:ff00::1";
         let pkt = PacketDesc::new_tcp(aaa_src, "fd5a:5052:3000::2", 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
 
         // No actor with auth services in the DB at the dest addr.
         let dst = make_node_actor_defexp("fd5a:5052:3000::2", "dst", "10.0.0.2:1002");
@@ -1510,7 +1540,7 @@ mod tests {
         let requesting_node: IpAddr = "fd5a:5052:3000::ff".parse().unwrap();
         let aaa_src = "fd5a:5052:0:aaa:0:ff00::1";
         let pkt = PacketDesc::new_tcp(aaa_src, dest_zpr, 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
 
         let dst = make_node_actor_defexp(dest_zpr, "dst", "10.0.0.2:1002");
         let (aaa_src_actor, resolved_dst) = resolve_actors_or_deny(&asm, &job, None, Some(dst))
@@ -1539,7 +1569,7 @@ mod tests {
         // dest addr is a normal ZPR address, outside any node AAA subnet
         let pkt =
             PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::99", 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
 
         let src = make_node_actor_defexp("fd5a:5052:3000::1", "src", "10.0.0.1:1001");
         let result = resolve_actors_or_deny(&asm, &job, Some(src), None).await;
@@ -1582,7 +1612,7 @@ mod tests {
         );
 
         let pkt = PacketDesc::new_tcp(src_zpr, aaa_dst, 12345, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
 
         let src = make_node_actor_defexp(src_zpr, "src", "10.0.0.1:1001");
         let (resolved_src, aaa_dst_actor) = resolve_actors_or_deny(&asm, &job, Some(src), None)
@@ -1670,7 +1700,7 @@ mod tests {
             4000,
         )
         .unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
         let result = process_visa_request(asm, &job).await.unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
     }
@@ -1689,7 +1719,7 @@ mod tests {
             4000,
         )
         .unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
         let result = process_visa_request(asm, &job).await.unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
     }
@@ -1707,7 +1737,7 @@ mod tests {
             4000,
         )
         .unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
         let result = process_visa_request(asm, &job).await.unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoRoute)));
     }
@@ -1731,7 +1761,7 @@ mod tests {
 
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
         let pkt = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
         let result = process_visa_request(asm, &job).await.unwrap();
         assert!(
             matches!(result, VisaDecision::Deny(DenyCode::NoRoute)),
@@ -1762,7 +1792,7 @@ mod tests {
         );
 
         let pkt = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
-        let (job, _rx) = VisaRequestJob::new(a, pkt);
+        let (job, _rx) = VisaRequestJob::new(a, pkt, asm.journal.mark.read());
         let result = process_visa_request(asm, &job).await.unwrap();
         assert!(
             matches!(result, VisaDecision::Deny(DenyCode::NoMatch)),
@@ -1793,7 +1823,7 @@ mod tests {
             12345,
         )
         .unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
         let result = process_visa_request(asm, &job).await.unwrap();
         assert!(matches!(result, VisaDecision::Deny(DenyCode::NoMatch)));
     }
@@ -1817,7 +1847,7 @@ mod tests {
             4000,
         )
         .unwrap();
-        let (fwd_job, _rx) = VisaRequestJob::new(node_a_addr, fwd_pkt);
+        let (fwd_job, _rx) = VisaRequestJob::new(node_a_addr, fwd_pkt, asm.journal.mark.read());
         let _ = process_visa_request(asm.clone(), &fwd_job).await.unwrap();
 
         // Confirm the AAA table now maps the address to node A.
@@ -1837,7 +1867,7 @@ mod tests {
             12345,
         )
         .unwrap();
-        let (ret_job, _rx) = VisaRequestJob::new(node_b_addr, ret_pkt);
+        let (ret_job, _rx) = VisaRequestJob::new(node_b_addr, ret_pkt, asm.journal.mark.read());
         let result = process_visa_request(asm, &ret_job).await.unwrap();
 
         // Deny(NoMatch) means routing resolved correctly; the request reached policy eval.
@@ -1953,7 +1983,7 @@ mod tests {
         pkt: PacketDesc,
     ) -> String {
         let requesting_node: IpAddr = requester.parse().unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt);
+        let (job, _rx) = VisaRequestJob::new(requesting_node, pkt, asm.journal.mark.read());
         match process_visa_request(asm, &job).await {
             Ok(VisaDecision::Deny(code)) => format!("Deny({code:?})"),
             Ok(VisaDecision::Allow(..)) => "Allow".to_string(),
@@ -2072,7 +2102,7 @@ mod tests {
         let (parked, resume) = race_gate::arm(n1, race_gate::Point::AfterRefresh);
         let asm_task = asm.clone();
         let request = tokio::spawn(async move {
-            let (job, _rx) = VisaRequestJob::new(n1, pkt);
+            let (job, _rx) = VisaRequestJob::new(n1, pkt, asm_task.journal.mark.read());
             process_visa_request(asm_task, &job).await
         });
         parked.notified().await;
@@ -2116,7 +2146,7 @@ mod tests {
         // policy-allowed flow.
         let asm_task = asm.clone();
         let request = tokio::spawn(async move {
-            let (job, _rx) = VisaRequestJob::new(n1, pkt);
+            let (job, _rx) = VisaRequestJob::new(n1, pkt, asm_task.journal.mark.read());
             process_visa_request(asm_task, &job).await
         });
 
@@ -2234,7 +2264,11 @@ mod tests {
         assert!(crate::test_helpers::refresh_actor(&asm, provider).await);
 
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, binding_allowed_pkt());
+        let (job, _rx) = VisaRequestJob::new(
+            requesting_node,
+            binding_allowed_pkt(),
+            asm.journal.mark.read(),
+        );
         let floor = SystemTime::now() + config::MIN_VISA_LIFETIME;
         match process_visa_request(asm, &job).await {
             Ok(VisaDecision::Allow(visa, _)) => assert!(
@@ -2286,7 +2320,11 @@ mod tests {
             .unwrap();
 
         let requesting_node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
-        let (job, _rx) = VisaRequestJob::new(requesting_node, binding_allowed_pkt());
+        let (job, _rx) = VisaRequestJob::new(
+            requesting_node,
+            binding_allowed_pkt(),
+            asm.journal.mark.read(),
+        );
         match process_visa_request(asm.clone(), &job).await {
             Ok(VisaDecision::Deny(_)) => {}
             Ok(VisaDecision::Allow(..)) => panic!("expected Deny, got Allow"),

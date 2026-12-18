@@ -383,10 +383,13 @@ impl VSHandleImpl {
         }
     }
 
-    // Helper to process a visa request and either return an API error or a visa decision.
+    /// Process a visa request and either return an API error or a visa decision.
+    /// `reading` is the in-progress mark as the handler read it, first thing: the
+    /// request carries it to its commit check ([crate::journal::mark]).
     async fn do_visa_request(
         &self,
         args: vsapi::v_s_handle::VisaRequestParams,
+        reading: crate::journal::mark::Reading,
         timeout: Duration,
     ) -> Result<VisaDecision, (vsapi::ErrorCode, String)> {
         let Some(requestor_ip) = self.node.get_zpr_addr() else {
@@ -450,7 +453,7 @@ impl VSHandleImpl {
         debug!(target: API, "preparing visa request from node {} for packet {}", requestor_ip, describe_five_tuple(&pdesc.five_tuple));
 
         // Note that we assume that everything above this has taken no time.
-        match request_visa_wait_response(&self.asm, requestor_ip, pdesc, timeout).await {
+        match request_visa_wait_response(&self.asm, requestor_ip, pdesc, reading, timeout).await {
             Ok(vd) => Ok(vd),
             Err(e) => {
                 error!(target: API, "error processing visa request: {}", e);
@@ -1949,6 +1952,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         args: vsapi::v_s_handle::VisaRequestParams,
         mut response: vsapi::v_s_handle::VisaRequestResults,
     ) -> Result<(), capnp::Error> {
+        // The in-progress mark, read before anything the decision rests on, the
+        // node's liveness and the request itself included ([crate::journal::mark]).
+        let reading = self.asm.journal.mark.read();
         debug!(target: API, "visa_request from {:?}", self.node.get_cn());
         if !self.node_is_live() {
             warn!(target: API, "visa_request from disconnected node {:?}: refused", self.node.get_cn());
@@ -1972,7 +1978,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         self.update_last_seen_time(requestor_addr).await;
 
         match self
-            .do_visa_request(args, config::DEFAULT_VISA_REQ_TIMEOUT)
+            .do_visa_request(args, reading, config::DEFAULT_VISA_REQ_TIMEOUT)
             .await
         {
             Ok(decision) => match decision {
@@ -7338,6 +7344,7 @@ mod tests {
                             VSS_PORT,
                         )
                         .unwrap(),
+                        asm.journal.mark.read(),
                         config::DEFAULT_VISA_REQ_TIMEOUT,
                     )
                     .await

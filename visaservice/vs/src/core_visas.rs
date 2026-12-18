@@ -49,6 +49,7 @@ use zpr::vsapi_types::{CommFlag, PacketDesc, VsapiFiveTuple};
 use crate::assembly::Assembly;
 use crate::config;
 use crate::error::ServiceError;
+use crate::journal::mark::Reading;
 use crate::logging::targets::VISA;
 use crate::packet::make_fivetuple_tcp;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
@@ -168,20 +169,13 @@ pub(crate) async fn issue_vsapi_visas(
     session: Option<&str>,
 ) -> Result<[u64; 2], ServiceError> {
     let _issuing = ISSUE_LOCK.lock().await;
-    require_current_session(asm, node, session).await?;
-    #[cfg(test)]
-    crate::visareq_worker::race_gate::pause_if_gated(
-        node,
-        crate::visareq_worker::race_gate::Point::BeforeCoreMint,
-    )
-    .await;
     let fts = vsapi_five_tuples(asm, node)?;
     // The forward packet's ports as a client sends them (wildcard source port); the reverse
     // is the same packet seen from the server, which policy evaluates as the reply. Both
     // directions store the wildcard on the node's side, matching `fts`.
     let [fwd_ft, rev_ft] = &fts;
-    let fwd = mint_core_visa(asm, packet_for(fwd_ft)).await?;
-    let rev = mint_core_visa(asm, packet_for(rev_ft)).await?;
+    let fwd = mint_for_session(asm, node, session, fwd_ft).await?;
+    let rev = mint_for_session(asm, node, session, rev_ft).await?;
     info!(target: VISA, "node {node}: new VSAPI visas {fwd} (forward) and {rev} (reverse) for its session (J5a)");
     Ok([fwd, rev])
 }
@@ -200,6 +194,27 @@ pub(crate) async fn issue_vss_visa(
     session: Option<&str>,
 ) -> Result<u64, ServiceError> {
     let _issuing = ISSUE_LOCK.lock().await;
+    let ft = vss_five_tuple(asm, node, vss_port)?;
+    let id = mint_for_session(asm, node, session, &ft).await?;
+    info!(target: VISA, "node {node}: new VSS visa {id} (J5b)");
+    Ok(id)
+}
+
+/// Mint one core visa of `node`, for the five-tuple `ft`, for its VS-API session `session`
+/// ([issue_vsapi_visas], [issue_vss_visa]). In this order: read the in-progress mark, check
+/// that `session` is still the node's current session ([require_current_session]), then
+/// mint with that reading. Every session end (an `open`, a bootstrap, a join, a disconnect)
+/// marks the node in progress ([crate::journal::mark::Scope::Actors]), and a core visa has
+/// the node as an endpoint: so a session end that the check did not see overlaps the visa
+/// request, whose commit check refuses the visa ([crate::journal::mark]). One reading per
+/// mint, each taken before its own check.
+async fn mint_for_session(
+    asm: &Assembly,
+    node: &IpAddr,
+    session: Option<&str>,
+    ft: &VsapiFiveTuple,
+) -> Result<u64, ServiceError> {
+    let reading = asm.journal.mark.read();
     require_current_session(asm, node, session).await?;
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -207,10 +222,7 @@ pub(crate) async fn issue_vss_visa(
         crate::visareq_worker::race_gate::Point::BeforeCoreMint,
     )
     .await;
-    let ft = vss_five_tuple(asm, node, vss_port)?;
-    let id = mint_core_visa(asm, packet_for(&ft)).await?;
-    info!(target: VISA, "node {node}: new VSS visa {id} (J5b)");
-    Ok(id)
+    mint_core_visa(asm, packet_for(ft), reading).await
 }
 
 /// J9 threshold (gate g89 q3): a core visa is renewed once this fraction of its lifetime,
@@ -260,6 +272,9 @@ pub(crate) async fn renew_core_visas(
         return Ok(Vec::new());
     }
     let _issuing = ISSUE_LOCK.lock().await;
+    // The mark is read before what is due, so a session end after that read overlaps
+    // each renewal's visa request ([mint_for_session]).
+    let reading = asm.journal.mark.read();
     let due = due_renewals(asm, node, vss_port, now).await?;
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -269,7 +284,7 @@ pub(crate) async fn renew_core_visas(
     .await;
     let mut renewed = Vec::new();
     for (ft, current) in due {
-        let id = mint_core_visa(asm, packet_for(&ft)).await?;
+        let id = mint_core_visa(asm, packet_for(&ft), reading.clone()).await?;
         info!(target: VISA, "node {node}: core visa {current} renewed as {id} (J9)");
         renewed.push(id);
     }
@@ -326,7 +341,8 @@ fn packet_for(ft: &VsapiFiveTuple) -> PacketDesc {
 }
 
 /// Mint one core visa for `pkt` through the visa-request pipeline, so policy evaluates it,
-/// and return its ID.
+/// and return its ID. `reading` is the in-progress mark as the caller read it, before the
+/// reads its decision to mint rests on; the visa request carries it to its commit check.
 ///
 /// The request is made as if by the flow's ingress node: the docking node of its source,
 /// which is how the pipeline orients the visa's path (`path_for_flow`), so it is the
@@ -334,14 +350,26 @@ fn packet_for(ft: &VsapiFiveTuple) -> PacketDesc {
 /// leave the ingress copy pending, for the VSS worker to push once the others have
 /// acknowledged (module docs, "Delivery order"). The copy the pipeline hands back is the
 /// ingress copy, and it is dropped here on purpose: delivering it now would skip the order.
-async fn mint_core_visa(asm: &Assembly, pkt: PacketDesc) -> Result<u64, ServiceError> {
+async fn mint_core_visa(
+    asm: &Assembly,
+    pkt: PacketDesc,
+    reading: Reading,
+) -> Result<u64, ServiceError> {
     let source = pkt.five_tuple.source_addr;
     let Some(ingress) = docking_node_for_addr(asm, &source).await else {
         return Err(ServiceError::Internal(format!(
             "cannot mint core visa: source {source} is not docked to any node"
         )));
     };
-    match request_visa_wait_response(asm, &ingress, pkt, config::DEFAULT_VISA_REQ_TIMEOUT).await? {
+    match request_visa_wait_response(
+        asm,
+        &ingress,
+        pkt,
+        reading,
+        config::DEFAULT_VISA_REQ_TIMEOUT,
+    )
+    .await?
+    {
         VisaDecision::Allow(visa, _route) => Ok(visa.issuer_id),
         VisaDecision::Deny(code) => Err(ServiceError::VisaDenied(code.to_string())),
     }
@@ -671,7 +699,9 @@ pub(crate) mod tests {
         register_a2a_dh_keys(&asm, &[relay, zode, asm.config.get_vs_addr()]).await;
 
         let ft = make_fivetuple_tcp(relay, zode, 0, VSS_PORT).unwrap();
-        let id = mint_core_visa(&asm, packet_for(&ft)).await.unwrap();
+        let id = mint_core_visa(&asm, packet_for(&ft), asm.journal.mark.read())
+            .await
+            .unwrap();
 
         let keys = stored(&asm, id).await.dock_pep.unwrap().session_key;
         assert_eq!(keys.ingress_key, vec![1u8; 32], "the relay's key");
