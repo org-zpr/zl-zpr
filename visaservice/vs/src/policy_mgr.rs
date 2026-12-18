@@ -291,6 +291,42 @@ impl PreparedPolicy {
         &self.candidate.rebuilt
     }
 
+    /// The ids of the trusted services the candidate rebuilds
+    /// ([Self::rebuilt_sources]) that are queryable: an install keeps their
+    /// holders unknown until a refresh fetches from the published store.
+    pub fn rebuilt_queryable_sources(&self) -> Vec<String> {
+        self.rebuilt_of_kind(true)
+    }
+
+    /// The ids of the trusted services the candidate rebuilds
+    /// ([Self::rebuilt_sources]) that are credential-borne (OIDC), new ones
+    /// included: nothing refreshes their claims, which the install
+    /// invalidates at its position, so it judges their holders with those
+    /// claims expired.
+    pub fn rebuilt_credential_sources(&self) -> Vec<String> {
+        self.rebuilt_of_kind(false)
+    }
+
+    /// The ids of the rebuilt trusted services whose kind, as the candidate
+    /// declares it, is queryable or not as `queryable` says. A service
+    /// keeps its kind under one id ([PolicyMgr::prepare_install]), so the
+    /// candidate's kind is the published one for a service both declare.
+    fn rebuilt_of_kind(&self, queryable: bool) -> Vec<String> {
+        self.candidate
+            .state
+            .ts_definitions
+            .iter()
+            .filter(|definition| definition.is_queryable() == queryable)
+            .filter(|definition| {
+                self.candidate
+                    .rebuilt
+                    .iter()
+                    .any(|id| id == definition.id())
+            })
+            .map(|definition| definition.id().to_string())
+            .collect()
+    }
+
     /// The ids of the trusted services the candidate no longer declares
     /// ([Self::changed_sources]). An install asks the one predicate of
     /// freshness without them ([crate::attr_refresh::is_fresh_without]).
@@ -606,7 +642,8 @@ impl PolicyMgr {
     ///
     /// ### Errors
     /// The container does not decode or validate, a peer hostname does not
-    /// resolve, or a trusted service cannot be configured.
+    /// resolve, a trusted service cannot be configured, or one changes its
+    /// kind (queryable or credential-borne) under the same id.
     pub async fn prepare_install(
         &self,
         policy_container_bytes: Vec<u8>,
@@ -722,12 +759,32 @@ impl PolicyMgr {
         let mut to_spawn = Vec::new();
         let mut rebuilt = Vec::new();
         for definition in &ts_definitions {
-            let reusable = previous.and_then(|prev| {
+            let declared = previous.and_then(|prev| {
                 prev.ts_definitions
                     .iter()
                     .find(|prev_def| prev_def.id() == definition.id())
-                    .filter(|prev_def| *prev_def == definition)
-                    .and_then(|_| {
+            });
+            // A trusted service keeps its kind (queryable or credential-borne)
+            // under one id: the freshness rules of the two kinds differ (a
+            // queryable service's answers are refreshed, a credential-borne
+            // service's claims are validated by a login), and one id would
+            // mix them for the attributes actors already hold from it. So an
+            // install that changes it is refused here, before it is queued.
+            // A change of backend within one kind is a rebuild.
+            if let Some(prev_def) = declared
+                && prev_def.is_queryable() != definition.is_queryable()
+            {
+                return Err(ServiceError::Param(format!(
+                    "trusted service '{}': its kind changes from {} to {}; declare it under a new id",
+                    definition.id(),
+                    prev_def.kind_name(),
+                    definition.kind_name()
+                )));
+            }
+            let reusable = declared.and_then(|prev_def| {
+                previous
+                    .filter(|_| prev_def == definition)
+                    .and_then(|prev| {
                         prev.trusted_services
                             .iter()
                             .find(|store| store.get_source_id() == definition.id())

@@ -435,9 +435,10 @@ pub(super) async fn run(
 /// mark and the held writes [run] takes.
 ///
 /// - Superseded if the current policy is not the one `prepared` was built on.
-/// - The install reads no attributes. What a trusted service the candidate
-///   rebuilds vouches for is unknown, so a stored actor with a live visa, or
-///   a connected node, holding anything from such a service is unknown; so,
+/// - The install reads no attributes. What a queryable trusted service the
+///   candidate rebuilds vouches for is unknown, so a stored actor with a live
+///   visa, or a connected node, holding anything from such a service is
+///   unknown; so,
 ///   for any install, is one that fails the one predicate of freshness on
 ///   the queryable services both policies declare
 ///   ([crate::attr_refresh::is_fresh_without]), and one whose record does
@@ -447,10 +448,17 @@ pub(super) async fn run(
 ///   unknown: what it vended is unvouched under the candidate
 ///   (zl-zipline#366), and nothing will refresh it, so its holders are
 ///   judged on it like any known actor, and owe no change deadline.
+/// - A credential-borne service the candidate rebuilds leaves nothing to
+///   refresh: the apply invalidates its claims at the install's position, so
+///   their holders are judged with them expired.
+/// - A service keeps its kind under one id: an install that changes it is
+///   refused before it is queued
+///   ([crate::policy_mgr::PolicyMgr::prepare_install]).
 /// - The services of each connected node whose attributes are known are
-///   recalculated under the candidate, on the attributes it holds.
+///   recalculated under the candidate, on the attributes it holds as every
+///   decision judges them ([crate::attr_refresh::judged]).
 /// - Each node whose attributes are known is judged under the candidate on
-///   the attributes it holds; one it no longer approves is torn down. An
+///   the same judged attributes; one it no longer approves is torn down. An
 ///   unknown node (one whose record does not decode included) is neither
 ///   judged nor restamped: it keeps its join, and its next accepted refresh
 ///   judges it ([super::refresh]). Unknown means no for its visas, never for
@@ -483,20 +491,26 @@ fn plan(
     };
 
     // The unknown actors, among the ends of the live visas and the connected
-    // nodes: those holding anything from a trusted service the candidate
-    // rebuilds, those that are not fresh now (every decision asks the one
+    // nodes: those holding anything from a queryable trusted service the
+    // candidate rebuilds, those that are not fresh now (every decision asks the one
     // predicate), and those whose record does not decode. A service the
     // candidate drops makes no one unknown: what it vended is unvouched under
-    // the candidate and is never refreshed, so it is judged as held.
+    // the candidate and is never refreshed, so it is judged as held. Nor does
+    // a credential-borne service it rebuilds: nothing refreshes its claims,
+    // which the apply invalidates at the install's position, so their holder
+    // is judged with them expired ([judged_of] below).
     //
     // The predicate is asked on the queryable services both policies
     // declare, so a dropped service is not asked about either. Invariant: an
-    // end this leaves unknown for its freshness holds from, or was not
-    // fresh for, a queryable service still declared after the publish, so it
-    // is due for a refresh ([crate::attr_refresh::due]) and the refresh's
+    // end this leaves unknown holds from a rebuilt queryable service, which
+    // stays queryable because a service keeps its kind under one id
+    // ([crate::policy_mgr::PolicyMgr::prepare_install]), or was not fresh
+    // for a queryable service both policies declare. Either way a queryable
+    // service is still declared after the publish, so it is due for a
+    // refresh ([crate::attr_refresh::due]) and the refresh's
     // result judges it. The one exception is an actor that cannot be
     // enriched ([crate::attr_refresh::can_enrich]), which is not due.
-    let rebuilt = prepared.rebuilt_sources();
+    let rebuilt = prepared.rebuilt_queryable_sources();
     let dropped = prepared.removed_sources();
     let now = SystemTime::now();
     let mut unknown: HashSet<IpAddr> = HashSet::new();
@@ -530,30 +544,48 @@ fn plan(
         }
     }
     if !unknown.is_empty() {
-        info!(target: JOURNAL, "policy install vinst={}: {} actor(s) with unknown attributes ({} rebuilt trusted service(s)), their visas are revoked unjudged", prepared.vinst(), unknown.len(), rebuilt.len());
+        info!(target: JOURNAL, "policy install vinst={}: {} actor(s) with unknown attributes ({} rebuilt queryable trusted service(s)), their visas are revoked unjudged", prepared.vinst(), unknown.len(), rebuilt.len());
     }
 
+    // An actor as the install judges it, as every decision judges one
+    // ([crate::attr_refresh::judged]): its credential-borne claims that are
+    // not fresh marked expired, and so are those from a credential-borne
+    // service the candidate rebuilds, which the apply invalidates. Only for
+    // reading: the install writes no attribute, and the marks are derived
+    // from freshness again by every later decision.
+    let invalidated = prepared.rebuilt_credential_sources();
+    let judged_of =
+        |actor: &Actor| crate::attr_refresh::judged_invalidating(asm, actor, &invalidated);
+
     // Services under the candidate, for every connected node whose
-    // attributes are known, on the attributes it holds.
+    // attributes are known, on the attributes it holds as judged: a claim
+    // marked expired grants no service. The stored record is written back
+    // with only its services changed.
     let mut updates: HashMap<IpAddr, Actor> = HashMap::new();
     for addr in reads.nodes.iter().filter(|addr| !unknown.contains(addr)) {
         let Ok(Some(mut actor)) = read_actor(addr) else {
             continue;
         };
-        if restamp_services(&policy, &mut actor) {
+        let mut judged = judged_of(&actor);
+        if restamp_services(&policy, &mut judged) {
+            actor.set_services(judged.services_iter().map(str::to_string).collect());
             updates.insert(*addr, actor);
         }
     }
 
     // The nodes the candidate no longer approves, with their docked adapters.
     let ectx = EvalContext::new(policy.clone());
-    // An actor whose record does not decode is an error here, never an
-    // absent actor: a visa of it is revoked, not skipped as unresolved.
-    let actor_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
-        match updates.get(addr) {
-            Some(actor) => Ok(Some(actor.clone())),
-            None => Ok(read_actor(addr)?),
-        }
+    // The actor at an address as the install judges it ([judged_of]): its
+    // stored record, with the services restamped above if they changed. The
+    // nodes' approval and the ends of every visa are judged on it alike. An
+    // actor whose record does not decode is an error here, never an absent
+    // actor: a visa of it is revoked, not skipped as unresolved.
+    let judged_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
+        let actor = match updates.get(addr) {
+            Some(actor) => Some(actor.clone()),
+            None => read_actor(addr)?,
+        };
+        Ok(actor.map(|actor| judged_of(&actor)))
     };
     // An unknown node, one whose record does not decode included, is not
     // judged, so is kept; its visas are revoked unjudged.
@@ -563,7 +595,7 @@ fn plan(
         .copied()
         .filter(|node| !unknown.contains(node))
         .filter(|node| {
-            actor_at(node)
+            judged_at(node)
                 .ok()
                 .flatten()
                 .is_some_and(|actor| rejected_by(&ectx, &actor))
@@ -606,11 +638,6 @@ fn plan(
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
 
-    // The ends of a visa are judged with their credential-borne claims that
-    // are not fresh marked expired, as every decision judges them.
-    let judged_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
-        Ok(actor_at(addr)?.map(|actor| crate::attr_refresh::judged(asm, &actor)))
-    };
     let revoke = judge_visas(
         asm,
         &candidate,

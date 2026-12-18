@@ -1408,6 +1408,269 @@ mod tests {
         assert!(torn_down(&asm, &node).await, "the install tears it down");
     }
 
+    // ---- A trusted service keeps its kind under one id (zl-zipline#360). ----
+
+    /// The credential-borne (OIDC) trusted service `idp`, vending `team` as
+    /// `user.team`, its records valid for `secs` (another `secs` than the
+    /// current one rebuilds it).
+    fn idp_spec(secs: u32) -> crate::test_helpers::TrustedServiceSpec<'static> {
+        crate::test_helpers::TrustedServiceSpec {
+            id: "idp",
+            api: "oidc",
+            mappings: &["team -> user.team"],
+            oidc: Some(crate::test_helpers::make_test_oidc_config()),
+            ..attrfile_spec(secs)
+        }
+    }
+
+    /// [SOURCE] re-declared as a credential-borne (OIDC) service under its
+    /// own id, with an issuer of its own so it never collides with `idp`'s.
+    fn attrfile_as_oidc() -> crate::test_helpers::TrustedServiceSpec<'static> {
+        crate::test_helpers::TrustedServiceSpec {
+            api: "oidc",
+            oidc: Some(zpr::policy_types::OidcConfig {
+                issuer: "https://attrfile.example".to_string(),
+                ..crate::test_helpers::make_test_oidc_config()
+            }),
+            ..attrfile_spec(3600)
+        }
+    }
+
+    /// A policy declaring `specs`, with `svc:web` open to red clients, whose
+    /// node join admits only a node holding `node_cond`, if given.
+    fn declaring(
+        specs: &[crate::test_helpers::TrustedServiceSpec],
+        node_cond: Option<(&str, &str)>,
+    ) -> Vec<u8> {
+        crate::test_helpers::make_trusted_services_policy_joining(
+            specs,
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+            node_cond,
+        )
+    }
+
+    /// Give the actor at `addr` a `user.team` of blue from `idp`, valid for
+    /// an hour; validated now, as a login does, if `validated`.
+    async fn give_idp_claim(asm: &Assembly, addr: IpAddr, validated: bool) {
+        let mut actor = stored(asm, &addr);
+        actor
+            .add_attribute(
+                AttributeSource::new("idp")
+                    .builder("user.team")
+                    .expires_in(Duration::from_secs(3600))
+                    .value("blue"),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&actor, &Default::default())
+            .await
+            .unwrap();
+        if validated {
+            vouch(asm, addr, "idp", asm.journal.applied());
+        }
+    }
+
+    /// An install that re-declares a queryable service as credential-borne
+    /// under the same id is refused, and changes nothing: the freshness rules
+    /// of the two kinds differ, so one id would mix them.
+    #[tokio::test]
+    async fn test_an_install_changing_a_services_kind_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_to(&asm, node, "red");
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        let [vsapi, vss, bootstrap, other] = node_visas(&asm, node).await;
+        let vinst = asm.policy_mgr.get_current().vinst();
+        let held = stored(&asm, &node);
+
+        let result = crate::journal::install::install(
+            &asm,
+            declaring(&[attrfile_as_oidc()], Some(("user.color", "red"))),
+            OpId::mint(),
+            Requester::Service("test"),
+        )
+        .await;
+        let error = result.expect_err("the install is refused").to_string();
+        for word in [SOURCE, "queryable", "credential-borne", "new id"] {
+            assert!(error.contains(word), "{word:?} not in {error:?}");
+        }
+        assert_eq!(asm.policy_mgr.get_current().vinst(), vinst, "no policy");
+        assert!(!crate::attr_refresh::credential(&asm, SOURCE), "same kind");
+        assert!(asm.topo_mgr.has_node(&node), "the node is kept");
+        assert_eq!(stored(&asm, &node), held, "and its actor");
+        let revoked = revoked_on(&asm, &node).await;
+        for visa in [vsapi, vss, bootstrap, other] {
+            assert!(!revoked.contains(&visa), "no visa is revoked");
+        }
+    }
+
+    /// A rebuilt credential-borne service leaves nothing to refresh: its
+    /// claims are invalidated at the install's position, so the install
+    /// judges their holder with them expired. Here the node's join rests on
+    /// its `idp` claim, which the install's rebuild of `idp` expires: it
+    /// tears the node down.
+    #[tokio::test]
+    async fn test_an_install_rebuilding_a_credential_service_judges_its_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let team = Some(("user.team", "blue"));
+        asm.policy_mgr
+            .update_policy_from_container_bytes(declaring(
+                &[attrfile_spec(3600), idp_spec(3600)],
+                team,
+            ))
+            .await
+            .unwrap();
+        give_idp_claim(&asm, node, true).await;
+        assert!(crate::test_helpers::fresh(&asm, &node), "setup: fresh");
+
+        install_policy(
+            &asm,
+            declaring(&[attrfile_spec(3600), idp_spec(7200)], team),
+        )
+        .await;
+        assert!(torn_down(&asm, &node).await, "the install tears it down");
+    }
+
+    /// The install judges a node's approval as every decision judges an
+    /// actor: with its credential-borne claims that are not fresh marked
+    /// expired. Here the node's join rests on an `idp` claim never
+    /// validated, under a candidate that keeps `idp` as it is: the install
+    /// tears the node down.
+    #[tokio::test]
+    async fn test_an_install_judges_a_node_on_its_judged_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_to(&asm, node, "red");
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        let specs = [attrfile_spec(3600), idp_spec(3600)];
+        let team = Some(("user.team", "blue"));
+        asm.policy_mgr
+            .update_policy_from_container_bytes(declaring(&specs, team))
+            .await
+            .unwrap();
+        give_idp_claim(&asm, node, false).await;
+        assert!(crate::test_helpers::fresh(&asm, &node), "setup: fresh");
+
+        let candidate = crate::test_helpers::make_trusted_services_policy_joining(
+            &specs,
+            &[("svc:web", 80), ("svc:db", 81)],
+            Some(("user.color", "red")),
+            team,
+        );
+        install_policy(&asm, candidate).await;
+        assert!(torn_down(&asm, &node).await, "the install tears it down");
+    }
+
+    /// The invariant of an install's unknown set over each kind of change to
+    /// the trusted services ([crate::test_helpers::assert_kept_unknown_node_is_due]):
+    /// whatever the change, a node the install keeps with unknown attributes
+    /// is due for a refresh after the publish. Each row runs with the node
+    /// fresh, and with its answer past its validity.
+    #[tokio::test]
+    async fn test_a_node_an_install_keeps_unknown_is_due_for_every_change() {
+        let red = Some(("user.color", "red"));
+        let published = [attrfile_spec(3600), idp_spec(3600)];
+        let other = crate::test_helpers::TrustedServiceSpec {
+            id: "otherfile",
+            ..attrfile_spec(3600)
+        };
+        let rows: Vec<(&str, Vec<crate::test_helpers::TrustedServiceSpec>, bool)> = vec![
+            (
+                "add",
+                vec![attrfile_spec(3600), idp_spec(3600), other],
+                true,
+            ),
+            ("drop", vec![idp_spec(3600)], true),
+            (
+                "rebuild queryable",
+                vec![attrfile_spec(7200), idp_spec(3600)],
+                true,
+            ),
+            (
+                "rebuild credential",
+                vec![attrfile_spec(3600), idp_spec(7200)],
+                true,
+            ),
+            (
+                "kind change",
+                vec![attrfile_as_oidc(), idp_spec(3600)],
+                false,
+            ),
+            ("none left", vec![], true),
+        ];
+        for (name, specs, applies) in &rows {
+            for stale in [false, true] {
+                eprintln!("row: {name}, stale: {stale}");
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("otherfile.json"), "{}").unwrap();
+                let (asm, node) = red_node_fixture(dir.path()).await;
+                asm.policy_mgr
+                    .update_policy_from_container_bytes(declaring(&published, red))
+                    .await
+                    .unwrap();
+                // The red answer and the `idp` claim, as a login validates
+                // them, the answer valid for `validity`.
+                give_idp_claim(&asm, node, false).await;
+                let validity = if stale {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_secs(3600)
+                };
+                let enrichment = crate::freshness::Enrichment {
+                    credentials: vec!["idp".to_string()],
+                    valid_until: Some(SystemTime::now() + validity),
+                    ..crate::test_helpers::enrichment_of(&asm, &node, asm.journal.applied())
+                };
+                asm.freshness.accept(node, &enrichment);
+                if stale {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+
+                let result = crate::journal::install::install(
+                    &asm,
+                    declaring(specs, red),
+                    OpId::mint(),
+                    Requester::Service("test"),
+                )
+                .await;
+                assert_eq!(result.is_ok(), *applies, "{result:?}");
+                if asm.topo_mgr.has_node(&node) && !crate::test_helpers::fresh(&asm, &node) {
+                    crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
+                }
+            }
+        }
+    }
+
+    /// A name reused across installs vouches for nothing it vouched for
+    /// before: install 1 drops [SOURCE] (queryable), and its red stays
+    /// stored on the node, which no join of install 1 rests on; install 2
+    /// declares [SOURCE] again as credential-borne and admits only a red
+    /// node. The red was never validated as a claim, so it counts as
+    /// expired, and install 2 tears the node down.
+    #[tokio::test]
+    async fn test_a_reused_name_vouches_for_none_of_its_old_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_to(&asm, node, "red");
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+
+        install_policy(&asm, declaring(&[], None)).await;
+        assert!(asm.topo_mgr.has_node(&node), "install 1 keeps the node");
+        assert!(
+            crate::actor_attributes::holds_attributes_from(&stored(&asm, &node), SOURCE),
+            "and the red it holds from the dropped service"
+        );
+
+        install_policy(
+            &asm,
+            declaring(&[attrfile_as_oidc()], Some(("user.color", "red"))),
+        )
+        .await;
+        assert!(torn_down(&asm, &node).await, "install 2 tears it down");
+    }
+
     /// A deadline the attributes were refreshed before is superseded and
     /// revokes nothing; one met by nothing revokes the visa they allowed
     /// (rows 1 and 11).

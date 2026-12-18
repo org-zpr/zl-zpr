@@ -60,6 +60,27 @@ impl TrustedServiceDefinition {
         self.record.oidc.as_ref()
     }
 
+    /// Whether the declared service is queryable (an attribute file or a
+    /// `zpr-attr/1` service, which the visa service asks) rather than
+    /// credential-borne (`api = "oidc"`, whose claims arrive with a login).
+    /// The definition-side twin of
+    /// [super::manager::TrustedServicesMgr::source_is_queryable]: a service
+    /// keeps its kind under one id across installs
+    /// (`PolicyMgr::prepare_install`).
+    pub fn is_queryable(&self) -> bool {
+        self.api != TS_API_OIDC
+    }
+
+    /// The service's kind as an error names it: "queryable" or
+    /// "credential-borne" ([Self::is_queryable]).
+    pub fn kind_name(&self) -> &'static str {
+        if self.is_queryable() {
+            "queryable"
+        } else {
+            "credential-borne"
+        }
+    }
+
     /// The proxy port captured from the policy's `jwks_proxy_service`
     /// declaration (see the field doc). `PolicyMgr::build_state` hands this
     /// to the proxy resolver so resolver and equality key can never disagree.

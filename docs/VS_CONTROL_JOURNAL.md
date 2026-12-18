@@ -1044,9 +1044,10 @@ to the control path keeps them passing:
   rebuilds a trusted service's store (the service is new, or declared
   differently) does not refresh what that service vouches for: to its
   plan, those attributes are unknown, and unknown means no. The unknown
-  actors are those holding from a service it rebuilds: every stored actor
-  behind a live visa, and every connected node, that holds an attribute
-  from such a service, or its claims stamp, has its visas revoked
+  actors are the holders of a queryable service it rebuilds, and the ends
+  that fail the one predicate of freshness (J5b, below): every stored
+  actor behind a live visa, and every connected node, that holds an
+  attribute from such a service, or fails the predicate, has its visas revoked
   unjudged in the install's commit, except those that follow its join: its
   core visas are kept and its bootstrap visas are decided by their peering,
   the rule of a logout written without re-enrichment, through the same
@@ -1059,9 +1060,14 @@ to the control path keeps them passing:
   evaluator treats it as unvouched (zl-zipline#366), so it matches no
   allow and no join policy. Nothing will refresh it, so the install judges
   its holders on it, their visas and, for a node, its membership, like any
-  actor whose attributes are known. A connected node whose attributes are
-  known is judged, and its services recalculated, on the attributes it
-  holds; an unknown node is neither (J5b). Freshness is asked on the
+  actor whose attributes are known. A credential-borne service the install
+  rebuilds leaves nothing to refresh: the apply invalidates its claims at
+  the install's position, so the install judges their holders with those
+  claims expired (J5b). A connected node whose attributes are known is
+  judged, and its services recalculated, on the attributes it holds as
+  every decision judges them, its credential-borne claims that are not
+  fresh marked expired; only its services are written back. An unknown
+  node is neither (J5b). Freshness is asked on the
   queryable services both policies declare, so a dropped service is not
   asked about either. For any install, a stored actor whose
   record does not decode is unknown too: it is never taken for an absent
@@ -1728,14 +1734,32 @@ to the control path keeps them passing:
   and nothing will refresh them, so the install judges on them. The
   install judges freshness on the queryable services both policies
   declare; an end it leaves unknown is due after the publish, and its
-  refresh judges it. So a holder of a service it rebuilds is due as soon
-  as the install applies, and a node that fails the predicate still has a
-  declared service to be refreshed from. Two gaps remain: a node whose
+  refresh judges it. That holds by construction: an end the install keeps
+  unknown either holds from a queryable service both policies declare (a
+  rebuilt queryable service stays queryable, because a service keeps its
+  kind under one id, below), or fails the predicate on a non-empty set of
+  queryable services both declare. Either way a queryable service is
+  still declared after the publish to refresh it from. A holder of a
+  rebuilt credential-borne service is judged, not kept. Two gaps remain: a node whose
   record does not decode is kept unjudged, as before J5b; and an actor
   that cannot be enriched (`can_enrich`, a lookup identity that is an
   expired credential-borne claim) is not due, owner J6b. Rejected: disconnecting a node whose
   attribute service is down, which would turn an outage of one service
   into the loss of every node that relies on it.
+- **A trusted service keeps its kind under one id (J5b, operator decision
+  2026-12-18).** An install that changes a trusted service's kind under
+  the same id, queryable (an attribute file or a `zpr-attr/1` service) to
+  credential-borne (OIDC) or back, is refused when it is prepared, at the
+  diff of the service definitions, before it is queued. The error names
+  the service and both kinds and says to declare the service under a new
+  id; the admin API answers it like any other invalid policy. The
+  freshness rules of the two kinds differ: a queryable service's answers
+  are refreshed by the housekeeper, a credential-borne service's claims
+  are validated by a login and never refreshed. One id would mix them for
+  the attributes actors already hold from it, and an install that kept a
+  holder unknown could leave it with nothing to refresh it from. A change
+  of backend within one kind is a rebuild, and a rename is a removal plus
+  an addition. A source's identity beyond its name is left to J6.
 - **A login over unknown credential claims is a gain (J5b).** A node's
   renewal that carries an OIDC login while the claims it holds are unknown
   (a provider flush, a start) is classified as a login, so it is checked
@@ -1797,9 +1821,11 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
 - Policy installs are on the applier (J3b): one operation, one commit, no
   reconciler pass (Design decisions, "A policy install is one operation").
   An install reads no attributes: a connected node holding attributes from
-  a trusted service the install rebuilds keeps its membership, and the
-  refresh that follows decides it (J5b). One holding from a service the
-  install drops is judged by the install.
+  a queryable trusted service the install rebuilds keeps its membership,
+  and the refresh that follows decides it (J5b). One holding from a
+  service the install drops, or a credential-borne service it rebuilds,
+  is judged by the install. An install that changes a service's kind
+  under one id is refused.
 - `SelfRenewals` is gone (J5b).
 - Node messages are on the applier (J4a, org-zpr/zl-zipline#359):
   link-state reports, topology acks and link re-proposals are operations;

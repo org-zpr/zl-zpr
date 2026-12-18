@@ -205,6 +205,16 @@ pub(crate) fn judged(asm: &Assembly, actor: &Actor) -> Actor {
     judged_renewing(asm, actor, &[])
 }
 
+/// [judged] for an install, which invalidates what actors hold from the
+/// credential-borne services in `invalidated` (those its candidate rebuilds)
+/// at its own position, which the state does not hold yet: their claims are
+/// marked expired too, as every decision after the publish judges them.
+pub(crate) fn judged_invalidating(asm: &Assembly, actor: &Actor, invalidated: &[String]) -> Actor {
+    crate::freshness::expired(&judged(asm, actor), |source| {
+        invalidated.iter().any(|own| own == source)
+    })
+}
+
 /// [judged] for an actor an operation is about to write, whose claims from
 /// the credential-borne services `renewed` it validated itself
 /// ([crate::freshness::Enrichment::credentials]): those are fresh as of its

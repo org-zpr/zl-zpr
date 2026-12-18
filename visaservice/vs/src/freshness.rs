@@ -514,27 +514,35 @@ impl Freshness {
     /// fresh claims.
     pub fn judged(&self, actor: &Actor, credential: impl Fn(&str) -> bool) -> Actor {
         let addr = actor.get_zpr_addr().copied();
-        let stale: Vec<Attribute> = actor
-            .attrs_iter()
-            .filter(|attr| credential(attr.get_source()))
-            .filter(|attr| addr.is_none_or(|addr| !self.claims_are_fresh(&addr, attr.get_source())))
-            .map(|attr| {
-                Attribute::new(
-                    attr.get_key().to_string(),
-                    attr.get_value(),
-                    UNIX_EPOCH,
-                    attr.get_source().to_string(),
-                )
-            })
-            .collect();
-        let mut judged = actor.clone();
-        for attr in stale {
-            // Replacing an attribute with a copy of itself cannot fail: its
-            // key and value passed the same checks when it was added.
-            let _ = judged.add_attribute(attr);
-        }
-        judged
+        expired(actor, |source| {
+            credential(source) && addr.is_none_or(|addr| !self.claims_are_fresh(&addr, source))
+        })
     }
+}
+
+/// `actor` with every attribute it holds from a source `stale` names marked
+/// expired, so it satisfies no allow and fails a deny closed; everything else
+/// is left as it is. A copy: nothing is written.
+pub fn expired(actor: &Actor, stale: impl Fn(&str) -> bool) -> Actor {
+    let stale: Vec<Attribute> = actor
+        .attrs_iter()
+        .filter(|attr| stale(attr.get_source()))
+        .map(|attr| {
+            Attribute::new(
+                attr.get_key().to_string(),
+                attr.get_value(),
+                UNIX_EPOCH,
+                attr.get_source().to_string(),
+            )
+        })
+        .collect();
+    let mut judged = actor.clone();
+    for attr in stale {
+        // Replacing an attribute with a copy of itself cannot fail: its key
+        // and value passed the same checks when it was added.
+        let _ = judged.add_attribute(attr);
+    }
+    judged
 }
 
 #[cfg(test)]
