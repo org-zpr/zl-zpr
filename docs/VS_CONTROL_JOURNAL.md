@@ -493,7 +493,9 @@ generation survives, as the applier's in-progress mark.
 The housekeeper is the control path's background worker. It reads state and
 queues operations, and writes nothing itself: even the removal of a
 re-authentication obligation every connected actor has met is an operation,
-whose plan checks it again against what is held. It extends today's
+whose plan checks it again against what is held (and removes an entry that
+did not parse only if it still does not, so an install's obligation that
+replaced it stays). It extends today's
 authentication-expiry sweeper (`auth_sweep.rs`), which already visits every
 connected actor every 30 seconds, and takes over its sweeps and the
 reconciler's timer:

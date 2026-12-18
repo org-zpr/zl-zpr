@@ -359,11 +359,13 @@ pub(crate) async fn sweep_reauth_obligations(
         .into_iter()
         .partition(|ob| entries.iter().all(|e| e.vinst >= ob.vinst));
     if !satisfied.is_empty() || !unparseable.is_empty() {
+        for ob in &satisfied {
+            info!(target: ACTOR, "reauth sweep: obligation vinst={} satisfied by all connected actors, pruning", ob.vinst);
+        }
         let request = journal::PruneReauth {
             satisfied: satisfied.iter().map(|ob| ob.vinst).collect(),
             unparseable,
         };
-        info!(target: ACTOR, "reauth sweep: pruning {request:?}");
         match journal::prune_reauth(asm, request, REQUESTER).await {
             Ok(Outcome::Applied) => stats.pruned += satisfied.len(),
             Ok(outcome) => {

@@ -182,28 +182,45 @@ pub async fn prune_reauth(
 }
 
 /// Carry out the prune `op` asks for on the applier: commit the removal of
-/// every unparseable entry named, and of every obligation named that every
-/// connected actor still meets, as held now ([met_by_all]). It supersedes
-/// itself if that leaves nothing to remove. Nothing is applied in memory:
-/// the obligations live in the store only.
+/// every obligation named that every connected actor still meets, as held
+/// now ([least_vinst]), and of every unparseable entry named that still does
+/// not parse as read now (an install may have replaced it with a valid
+/// obligation since the housekeeper read it). It supersedes itself if that
+/// leaves nothing to remove. Nothing is applied in memory: the obligations
+/// live in the store only.
 ///
 /// ## Errors
-/// A store error the commit cannot wait out ([super::Journal::commit]).
+/// A store error the read or the commit cannot wait out
+/// ([super::until_answered], [super::Journal::commit]).
 pub(super) async fn run_prune(
     asm: &Arc<Assembly>,
     op: &Operation,
     request: &PruneReauth,
 ) -> Result<Committed, StoreError> {
-    let met: Vec<u64> = request
+    let still_unparseable = match request.unparseable.is_empty() {
+        true => Vec::new(),
+        false => {
+            let repo = ReauthRepo::new(asm.state_db.clone());
+            super::until_answered("the re-authentication obligations", || {
+                repo.read_obligations()
+            })
+            .await?
+            .1
+        }
+    };
+    let least = least_vinst(asm);
+    let fields: Vec<String> = request
         .satisfied
         .iter()
-        .copied()
-        .filter(|vinst| met_by_all(asm, *vinst))
-        .collect();
-    let fields: Vec<String> = met
-        .iter()
+        .filter(|vinst| **vinst <= least)
         .map(u64::to_string)
-        .chain(request.unparseable.iter().cloned())
+        .chain(
+            request
+                .unparseable
+                .iter()
+                .filter(|field| still_unparseable.contains(field))
+                .cloned(),
+        )
         .collect();
     let outcome = match fields.is_empty() {
         true => Outcome::Superseded(NONE_MET.into()),
@@ -222,21 +239,25 @@ pub(super) async fn run_prune(
     Ok(committed)
 }
 
-/// Whether every connected actor is authenticated under generation `vinst`
-/// or later, as held now, but for the visa service's own adapter, which a
-/// node cannot re-authenticate (see [crate::auth_sweep]).
-fn met_by_all(asm: &Assembly, vinst: u64) -> bool {
+/// The least generation any connected actor is authenticated under, as held
+/// now, but for the visa service's own adapter, which a node cannot
+/// re-authenticate (see [crate::auth_sweep]). An actor whose record does not
+/// decode counts as generation 0, so it meets no obligation; with no actor
+/// every obligation is met (`u64::MAX`). Each actor is read once.
+fn least_vinst(asm: &Assembly) -> u64 {
     let reader = asm.actor_mgr.actor_reader();
     let vs = asm.config.get_vs_addr();
     reader
         .list_actors(None)
         .into_iter()
         .filter(|(addr, _)| *addr != vs)
-        .all(|(addr, _)| {
+        .map(|(addr, _)| {
             reader
                 .get_actor_by_zpr_addr(&addr)
-                .is_ok_and(|actor| actor_vinst(&actor) >= vinst)
+                .map_or(0, |actor| actor_vinst(&actor))
         })
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -381,6 +402,41 @@ mod tests {
         let entry = &asm.journal.page(10, None).operations[0];
         assert_eq!(entry.kind, "reauthPrune");
         assert_eq!(entry.cause, Some(format!("removes {}, bad", published - 1)));
+    }
+
+    /// An entry the housekeeper read as unparseable, then replaced by a
+    /// valid obligation (an install's) before the prune runs, is not removed:
+    /// the plan removes only entries that still do not parse.
+    #[tokio::test]
+    async fn test_a_prune_keeps_an_obligation_that_replaced_an_unparseable_entry() {
+        use crate::db::{DbConnection, ReauthObligation};
+        let (asm, db, _node, published) = owing_node("fd5a:5052:3000::5c5").await;
+        let repo = ReauthRepo::new(db.clone());
+        let field = published.to_string();
+        db.hset("reauth:pending", &field, "garbage").await.unwrap();
+        let (_, unparseable) = repo.read_obligations().await.unwrap();
+        assert_eq!(unparseable, [field.clone()]);
+        let deadline = std::time::SystemTime::now();
+        repo.add_obligation(&ReauthObligation {
+            vinst: published,
+            deadline,
+        })
+        .await
+        .unwrap();
+
+        let stale = PruneReauth {
+            satisfied: Vec::new(),
+            unparseable,
+        };
+        let outcome = prune_reauth(&asm, stale, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Superseded(NONE_MET.into()));
+        let (left, _) = repo.read_obligations().await.unwrap();
+        assert_eq!(
+            left.iter().map(|ob| ob.vinst).collect::<Vec<_>>(),
+            [published]
+        );
     }
 
     /// An ask whose commit reply is lost is recorded once.
