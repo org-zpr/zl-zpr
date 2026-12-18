@@ -22,7 +22,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use tracing::debug;
+use tracing::{debug, error};
 
 use super::{About, Committed, OpKind, Operation, Outcome, Requester};
 use crate::assembly::Assembly;
@@ -166,6 +166,10 @@ pub struct PruneReauth {
 /// Why a prune removes nothing, for the operation's outcome.
 pub const NONE_MET: &str = "no obligation is met by every connected actor";
 
+/// Why a prune whose read of the obligations failed for good is rejected,
+/// for the operation's outcome (the error itself goes to the log).
+const PRUNE_UNREADABLE: &str = "the obligations cannot be read";
+
 /// Queue `request`, asked for by `by` (the housekeeper), and wait for its
 /// outcome. The prune is carried out once queued, whether or not the caller
 /// still waits.
@@ -209,10 +213,10 @@ pub(super) async fn run_prune(
     };
     let (outcome, fields) = match still_unparseable {
         // A read that fails for good rejects the prune, and only it.
-        Err(e) => (
-            Outcome::Rejected(format!("cannot read the obligations: {e}")),
-            Vec::new(),
-        ),
+        Err(e) => {
+            error!(target: JOURNAL, "a re-authentication prune cannot read the obligations: {e}");
+            (Outcome::Rejected(PRUNE_UNREADABLE.into()), Vec::new())
+        }
         Ok(still_unparseable) => {
             let least = least_vinst(asm);
             let fields: Vec<String> = request
@@ -239,7 +243,9 @@ pub(super) async fn run_prune(
         kind: "reauthPrune",
         actors: Vec::new(),
         epoch: None,
-        cause: (!fields.is_empty()).then(|| format!("removes {}", fields.join(", "))),
+        // The summary is published: it counts what goes, and names no field,
+        // as a field that does not parse is whatever the store held.
+        cause: (!fields.is_empty()).then(|| format!("removes {} entries", fields.len())),
         invalidated: None,
     };
     let ops = fields.iter().map(|f| ReauthRepo::removal_op(f)).collect();
@@ -410,7 +416,7 @@ mod tests {
         assert!(unparseable.is_empty(), "{unparseable:?}");
         let entry = &asm.journal.page(10, None).operations[0];
         assert_eq!(entry.kind, "reauthPrune");
-        assert_eq!(entry.cause, Some(format!("removes {}, bad", published - 1)));
+        assert_eq!(entry.cause, Some("removes 2 entries".into()));
     }
 
     /// An entry the housekeeper read as unparseable, then replaced by a
@@ -462,7 +468,7 @@ mod tests {
         let outcome = prune_reauth(&asm, prune, Requester::Service("test"))
             .await
             .unwrap();
-        assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}");
+        assert_eq!(outcome, Outcome::Rejected(PRUNE_UNREADABLE.into()));
         let outcome = ask_reauth(&asm, ask(node, published), Requester::Service("test"))
             .await
             .unwrap();

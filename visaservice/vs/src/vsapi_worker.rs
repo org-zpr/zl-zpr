@@ -628,7 +628,8 @@ pub(crate) fn schedule_departure_check(asm: &Arc<Assembly>, node: IpAddr) {
 /// All three checks are the disconnect's own: it names the session and the check's token,
 /// and the applier judges them in the removal's plan, so they are atomic against a
 /// rejoin, a link coming up, `notify_disconnect` and a policy install. The applier takes
-/// the check when it removes the node, or when it refuses the removal.
+/// the check when it removes the node, or when it refuses the removal; a removal that
+/// fails before the applier judges it takes its own check.
 async fn remove_if_departed(
     asm: Arc<Assembly>,
     node: IpAddr,
@@ -656,8 +657,15 @@ async fn remove_if_departed(
         }
         // The applier dropped the check's token if it refused the removal, so the
         // next link report that finds every link down schedules a new one.
-        failed => {
-            warn!(target: API, "Zode {node}: removal after its departure failed: {failed:?}");
+        Ok(rejected) => {
+            warn!(target: API, "Zode {node}: removal after its departure failed: {rejected:?}");
+        }
+        // A removal that failed before the applier judged it drops its own check
+        // here, for the same reason. Only this check's token is taken: a newer
+        // check, or one a link coming up already dropped, is left alone.
+        Err(e) => {
+            warn!(target: API, "Zode {node}: removal after its departure failed: {e}");
+            asm.topo_mgr.take_departure(&node, token);
         }
     }
 }
@@ -4470,6 +4478,23 @@ mod tests {
 
             assert!(!asm.topo_mgr.departure_pending(&node, token));
             assert!(asm.topo_mgr.mark_departure(&node, None).is_some());
+        }
+
+        /// A departure removal that never reaches the applier (here: the
+        /// journal has stopped) drops its own check too, so a later outage can
+        /// schedule another.
+        #[tokio::test]
+        async fn a_removal_that_is_never_queued_drops_its_check() {
+            let (asm, event_rx, _db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let asm = Arc::new(asm);
+            let node: IpAddr = "fd5a:5052:3561::5".parse().unwrap();
+            let token = asm.topo_mgr.mark_departure(&node, None).unwrap();
+            asm.journal.stop().await;
+
+            remove_if_departed(asm.clone(), node, None, token, Duration::ZERO).await;
+
+            assert!(!asm.topo_mgr.departure_pending(&node, token));
         }
     }
 
