@@ -413,8 +413,7 @@ impl VisaRepo {
         commit: CommitState,
     ) -> Result<(), StoreError> {
         let visa_id = visa.issuer_id;
-        let ttl = seconds_until(visa.expires);
-        if ttl == 0 {
+        if seconds_until(visa.expires) == 0 {
             // already expired.
             return Ok(());
         }
@@ -458,18 +457,27 @@ impl VisaRepo {
             return Err(e);
         }
         // Memory second. Pure insert: the id does not exist until now and purge
-        // only removes, so there is nothing to re-check.
+        // only removes, so there is nothing to re-check. The deadline is taken
+        // after the write, as the record expires at `visa.expires`: a visa that
+        // expired while the write waited is gone from the store, and is not kept.
+        let left = visa
+            .expires
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO);
+        if left.is_zero() {
+            return Ok(());
+        }
         let entry = VisaEntry {
             visa: visa.clone(),
             metadata,
-            deadline: Instant::now() + Duration::from_secs(ttl),
+            deadline: Instant::now() + left,
             node_states,
             commit,
         };
         let mut store = self.inner.store.write().unwrap();
         insert_entry(&mut store, visa_id, entry);
 
-        debug!(target: DB, "stored visa {visa_id} expires in {ttl} seconds");
+        debug!(target: DB, "stored visa {visa_id} expires in {} seconds", left.as_secs());
         Ok(())
     }
 
@@ -1792,6 +1800,35 @@ mod test {
         // Not written
         let store = repo.inner.store.read().unwrap();
         assert!(!store.visas.contains_key(&8));
+    }
+
+    /// A visa that expires while its store waits for the write guard is not
+    /// kept in memory: its record expired in the store at the same moment.
+    #[tokio::test]
+    async fn test_a_visa_that_expires_while_its_store_waits_is_not_kept() {
+        let db = Arc::new(FakeDb::new());
+        let repo = VisaRepo::for_test(db, 1).await.unwrap();
+        let node_addr: IpAddr = "fd5a:5052::4".parse().unwrap();
+        let mut visa = make_visa(9, Duration::from_secs(1));
+        visa.expires = SystemTime::now() + Duration::from_millis(1500);
+
+        let held = repo.hold().await;
+        let (stored, ()) = tokio::join!(
+            repo.store_visa(
+                &visa,
+                md(node_addr),
+                NodeVisaState::PendingInstall,
+                CommitState::Committed,
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+                drop(held);
+            }
+        );
+        stored.unwrap();
+
+        let store = repo.inner.store.read().unwrap();
+        assert!(!store.visas.contains_key(&9));
     }
 
     #[tokio::test]
