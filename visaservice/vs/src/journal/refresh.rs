@@ -2448,6 +2448,64 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A recheck judges the actor it writes as it judges every end: a
+    /// renewal that drops an attribute of the client and renews nothing
+    /// from `idp` carries over the client's `idp` claim, which a provider
+    /// flush left unknown. That claim satisfies no allow, so the visa it
+    /// alone allowed is revoked.
+    #[tokio::test]
+    async fn test_a_renewal_judges_the_claims_it_carries_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let idp = crate::test_helpers::TrustedServiceSpec {
+            id: "idp",
+            api: "oidc",
+            mappings: &["team -> user.team"],
+            oidc: Some(crate::test_helpers::make_test_oidc_config()),
+            ..attrfile_spec(3600)
+        };
+        asm.policy_mgr
+            .update_policy_from_container_bytes(
+                crate::test_helpers::make_trusted_services_policy_allowing(
+                    &[attrfile_spec(3600), idp],
+                    &[("svc:web", 80)],
+                    Some(("user.team", "blue")),
+                ),
+            )
+            .await
+            .unwrap();
+        let client = fixture_client();
+        let mut actor = stored(&asm, &client);
+        actor
+            .add_attribute(
+                AttributeSource::new("idp")
+                    .builder("user.team")
+                    .expires_in(Duration::from_secs(3600))
+                    .value("blue"),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&actor, &Default::default())
+            .await
+            .unwrap();
+        vouch(&asm, client, "idp", asm.journal.applied());
+        assert!(granted(&asm, node).await, "allowed on the client's claim");
+        crate::journal::notice::flush(&asm, "idp", Requester::Service("test"))
+            .await
+            .unwrap();
+        let mut renewed = stored(&asm, &client);
+        renewed.remove_attribute("user.color");
+        let enrichment = crate::test_helpers::enrichment_of(&asm, &client, asm.journal.applied());
+        reauthorize_node(&asm, client, renewed, enrichment)
+            .await
+            .expect("the renewal applies");
+        assert!(
+            revoked(&asm, node, visa).await,
+            "the carried-over unknown claim kept the visa"
+        );
+    }
+
     /// Time is checked after the plan's waits: a refresh that changes the
     /// node's value to one its approval rejects, whose validity passes while
     /// it waits for the visa store (held here, after its decision raised the

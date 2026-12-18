@@ -465,7 +465,15 @@ fn plan(
     // shortens the validity held revokes the visas that would outlive it.
     let visas = if revisits.judges || revisits.shortens {
         let mut revoked = if revisits.judges {
-            no_longer_allowed(asm, visa_writes, &actor, vss_port, !without_enrichment)
+            // The actor as it is written, judged as every end is: the claims
+            // it carries over from a provider it did not renew at their held
+            // validation, those it renewed as of this renewal.
+            let renewed = match &request.enrichment {
+                Some(enrichment) if !without_enrichment => enrichment.credentials.as_slice(),
+                _ => &[],
+            };
+            let judged = crate::attr_refresh::judged_renewing(asm, &actor, renewed);
+            no_longer_allowed(asm, visa_writes, &judged, vss_port, !without_enrichment)
         } else {
             Vec::new()
         };

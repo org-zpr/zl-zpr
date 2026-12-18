@@ -257,19 +257,19 @@ fn plan(asm: &Assembly, request: &Connect, position: u64, actor_writes: &HeldAct
     actor
         .add_attribute(Attribute::builder(key::ZPR_ADDR).value(addr.to_string()))
         .expect("an address attribute is valid");
-    // An adapter's connect writes what its approval enriched: only if that
-    // makes it fresh now, by the predicate every reader applies
+    // A connect is admitted on what its approval enriched: only if that
+    // makes the actor fresh now, by the predicate every reader applies
     // (`crate::freshness`). An input of the enrichment invalidated since it
     // began, a notice naming an identity of an actor not yet stored
-    // included, supersedes it: the node retries with a new one.
-    if !actor.is_node()
-        && let Err(why) = crate::attr_refresh::admits(
-            asm,
-            &actor,
-            &request.approved.enrichment,
-            std::time::SystemTime::now(),
-        )
-    {
+    // included, supersedes it: the node retries with a new one. A node's
+    // connect over a link writes no actor, but adds a link on that approval,
+    // so it is held to the same predicate.
+    if let Err(why) = crate::attr_refresh::admits(
+        asm,
+        &actor,
+        &request.approved.enrichment,
+        std::time::SystemTime::now(),
+    ) {
         return Plan::none(Outcome::Superseded(why.into()), drawn);
     }
     let planned = if actor.is_node() {
@@ -718,6 +718,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A node's connect through another node is an admission too: one whose
+    /// enrichment began before a change notice naming its lookup identity is
+    /// refused by the predicate before anything else is decided, though it
+    /// writes no actor, so no link is added on an approval that used it.
+    #[tokio::test]
+    async fn test_a_node_connect_enriched_before_a_notice_naming_its_identity_is_refused() {
+        let (asm, db, mut request) = fixture("fd5a:5052:c0::35", "fd5a:5052:90de::35").await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        request.approved.actor =
+            make_node_actor_defexp("fd5a:5052:c0::36", "node-c0-36", "[fd5a:5052::1]:1");
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+        request
+            .approved
+            .actor
+            .add_attribute(Attribute::builder(key::VINST).value(vinst.to_string()))
+            .unwrap();
+        request.approved.enrichment = crate::test_helpers::enrichment_for(
+            &asm,
+            &request.approved.actor,
+            asm.journal.applied(),
+        );
+        assert_eq!(
+            crate::test_helpers::notice_naming_identity(&asm, key::CN, "node-c0-36").await,
+            Outcome::Applied
+        );
+        let before = db.dump(&["actor:", "node:", "link"]);
+        let outcome = connect(&asm, request).await.unwrap();
+        assert!(
+            matches!(outcome, Err(Outcome::Superseded(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(db.dump(&["actor:", "node:", "link"]), before);
     }
 
     /// A node connecting through another node must have joined: one that

@@ -547,12 +547,14 @@ fn plan(
         && holder
             .as_ref()
             .is_some_and(|stored| attributes_dropped(stored, &actor));
+    let enrichment = &request.approved.enrichment;
     let mut own: Vec<u64> = if revokes_own {
-        reauthorize::no_longer_allowed(asm, visa_writes, &actor, vss_port, true)
+        // Judged as every end is; the join validated the node's claims itself.
+        let judged = crate::attr_refresh::judged_renewing(asm, &actor, &enrichment.credentials);
+        reauthorize::no_longer_allowed(asm, visa_writes, &judged, vss_port, true)
     } else {
         Vec::new()
     };
-    let enrichment = &request.approved.enrichment;
     if rejoins && super::refresh::shortens(asm, &addr, enrichment) {
         own = super::refresh::and_outliving(asm, visa_writes, own, enrichment, addr, vss_port);
     }

@@ -162,8 +162,18 @@ pub(crate) fn is_fresh(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
 /// every recheck of a live visa and the install judge an actor's claims
 /// through this, after the actor passed the one predicate ([known]).
 pub(crate) fn judged(asm: &Assembly, actor: &Actor) -> Actor {
-    asm.freshness
-        .judged(actor, |source| credential(asm, source))
+    judged_renewing(asm, actor, &[])
+}
+
+/// [judged] for an actor an operation is about to write, whose claims from
+/// the credential-borne services `renewed` it validated itself
+/// ([crate::freshness::Enrichment::credentials]): those are fresh as of its
+/// position, which the state does not hold yet; the claims it carries over
+/// are judged at their held validation.
+pub(crate) fn judged_renewing(asm: &Assembly, actor: &Actor, renewed: &[String]) -> Actor {
+    asm.freshness.judged(actor, |source| {
+        credential(asm, source) && !renewed.iter().any(|own| own == source)
+    })
 }
 
 /// Whether `enrichment`, carried by an operation that writes `actor`, makes
