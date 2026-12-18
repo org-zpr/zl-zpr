@@ -1496,7 +1496,8 @@ pub(crate) fn fresh(asm: &Assembly, addr: &IpAddr) -> bool {
 /// Refresh the actor at `addr` as the refresher does; whether the refresh
 /// was queued.
 pub(crate) async fn refresh_actor(asm: &Arc<Assembly>, addr: IpAddr) -> bool {
-    crate::attr_refresh::refresh_one(asm, addr, &asm.ts_mgr.services()).await
+    let fetched_at = asm.journal.applied();
+    crate::attr_refresh::refresh_one(asm, addr, fetched_at, &asm.ts_mgr.services()).await
 }
 
 /// The change deadline stored for the actor at `addr`, if any.

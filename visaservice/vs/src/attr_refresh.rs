@@ -156,6 +156,16 @@ pub(crate) fn is_fresh(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
     known(asm, actor, now).is_ok()
 }
 
+/// `actor` as every decision judges its claims from a credential-borne
+/// service: those that are not fresh marked expired
+/// ([crate::freshness::Freshness::judged]). The visa path, the deadline,
+/// every recheck of a live visa and the install judge an actor's claims
+/// through this, after the actor passed the one predicate ([known]).
+pub(crate) fn judged(asm: &Assembly, actor: &Actor) -> Actor {
+    asm.freshness
+        .judged(actor, |source| credential(asm, source))
+}
+
 /// Whether `enrichment`, carried by an operation that writes `actor`, makes
 /// it fresh at `now`: the predicate [known] applies to the stamp held
 /// ([crate::freshness::Freshness::admits]). An operation whose enrichment it
@@ -325,6 +335,11 @@ fn start_due(
         .collect();
     let reader = asm.actor_mgr.actor_reader();
     let now = SystemTime::now();
+    // The position every refresh started here is stamped with, read before
+    // the snapshot of the published services: an install that rebuilds a
+    // store after this read is after the position, so an answer from the
+    // store it replaced is not admitted.
+    let fetched_at = asm.journal.applied();
     // One snapshot of the published services: a refresh takes its slots in
     // these and asks these, so an install publishing others meanwhile never
     // has a refresh ask a service it holds no slot in.
@@ -366,7 +381,7 @@ fn start_due(
         let (asm, addr, sources, services) =
             (asm.clone(), *addr, sources.clone(), services.clone());
         tasks.spawn(async move {
-            let ok = refresh_one(&asm, addr, &services).await;
+            let ok = refresh_one(&asm, addr, fetched_at, &services).await;
             (addr, sources, ok)
         });
     }
@@ -407,9 +422,11 @@ fn finished(dispatch: &mut Dispatch, addr: IpAddr, sources: &[String], ok: bool)
 
 /// Enrich the actor at `addr` ([enrich]) by `services`, the published
 /// trusted services the refresher took its slots in, and queue the result
-/// ([journal::refresh]). The enrichment is stamped with the position the
-/// journal had applied before it read the policy and the actor
-/// ([crate::journal::Journal::applied]). Returns false if the enrichment or
+/// ([journal::refresh]). The enrichment is stamped with `fetched_at`, the
+/// position the journal had applied before the refresher took that snapshot
+/// ([crate::journal::Journal::applied]), and records the validations of the
+/// actor's credential-borne claims as read before the actor
+/// ([crate::freshness::Enrichment::vouched]). Returns false if the enrichment or
 /// the queueing failed, or the result was past its validity when it applied,
 /// for a retry with backoff; true if the result was queued, whatever else
 /// its outcome, or there is nothing to enrich (the actor is gone, or cannot
@@ -417,10 +434,11 @@ fn finished(dispatch: &mut Dispatch, addr: IpAddr, sources: &[String], ok: bool)
 pub(crate) async fn refresh_one(
     asm: &Arc<Assembly>,
     addr: IpAddr,
+    fetched_at: u64,
     services: &[Arc<dyn TrustedServiceInterface>],
 ) -> bool {
-    let fetched_at = asm.journal.applied();
     let policy = asm.policy_mgr.get_current();
+    let vouched = asm.freshness.validations(&addr);
     let Ok(actor) = asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&addr) else {
         return true;
     };
@@ -441,7 +459,10 @@ pub(crate) async fn refresh_one(
     )
     .await
     {
-        Ok(enrichment) => enrichment,
+        Ok(enrichment) => Enrichment {
+            vouched,
+            ..enrichment
+        },
         Err(e) => {
             warn!(target: VREQ, "attribute refresh of {addr} failed: {e}");
             return false;

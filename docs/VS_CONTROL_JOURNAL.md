@@ -1526,14 +1526,20 @@ to the control path keeps them passing:
     stored actor that carries one, since a notice may name a key that is
     not a lookup identity;
   - a provider flush names a credential-borne service, through the
-    position each actor's claims were last validated at by a login;
+    validation position of the claims the enrichment used;
   - a logout written without re-enrichment names the actor.
 
   An enrichment is fresh (`Freshness::check`) only if:
   1. it asked every queryable service the policy declares;
   2. its identities are the ones the actor's **current** anchors give under
-     the current policy, and each credential-borne identity's claims were
-     validated at or after the latest invalidation of their service. A
+     the current policy, and the claims each credential-borne identity came
+     from were validated, as the enrichment read them, at or after the
+     latest invalidation of their service. The enrichment records that
+     validation position per credential-borne service: its own position
+     for claims its operation validated itself (a connect, a join, a login
+     or renewal), otherwise the one read before the actor (a refresh, the
+     claims a renewal carries over). Never the actor's current one: a
+     re-login's validation must not vouch for an older copy. A
      change to the anchors by any writer (a login, a logout, a renewal, a
      policy that changes the lookup keys) that comes without an accepted
      enrichment leaves the actor unknown, so no inventory of the anchor
@@ -1548,10 +1554,34 @@ to the control path keeps them passing:
   path, the deadline, the refresher, every plan) decide it with this one
   predicate (`attr_refresh::admits` at apply, `attr_refresh::known` and
   `is_fresh` on read). An operation whose enrichment fails it at apply
-  writes nothing: a connect, a join or a reauthorize is refused (the node
-  or adapter retries), a refresh is superseded. So nothing stale is ever
-  stored, and an admission in flight across a notice naming its identity
-  needs no deadline.
+  writes nothing: a connect, a join or a reauthorize is refused with a
+  retry (`temporarilyUnavailable`, as for a moved state; the node or
+  adapter enriches again), a refresh is superseded. So nothing stale is
+  ever stored, and an admission in flight across a notice naming its
+  identity needs no deadline. A refresh asks the predicate again after its
+  plan's waits (the docked adapters, the registration, the holds), with the
+  time read then: time is the one input that can move while it waits, so
+  an answer that expired meanwhile writes nothing and re-runs no node
+  approval. The refresher reads the journal's position before its snapshot
+  of the published stores, so an install that rebuilds a store after the
+  snapshot is after the position, and the replaced store's answer is not
+  admitted.
+
+  Every verdict on a stored end of a live visa goes through the predicate
+  too, in one shape: a recheck (a reauthorize, a join, a refresh result, a
+  deadline; `reauthorize::no_longer_allowed`) and an install take an end
+  that fails it as unknown, so the visa is revoked unjudged but for a core
+  visa, and a bootstrap visa is decided by its peering; an end that passes
+  is judged with its credential claims that are not fresh marked expired
+  (`attr_refresh::judged`). **The start is the one exception:** it judges
+  the visas it restores on the values stored, with nothing unknown
+  (`install::restored_visas_denied`). Freshness is memory only, so at a
+  start every actor is unknown and every claim unfresh, and judged through
+  the predicate every attribute visa would be revoked at every restart;
+  the deadlines the start owes bound what it keeps. Accepted cost
+  (liveness): a recheck or an install soon after a start revokes the
+  visas of ends the refresher has not reached yet, and their nodes ask
+  again once it has.
 
   An actor no queryable service is declared for is fresh. Unknown means
   no, decided per actor whatever it holds, nothing included: the visa path
@@ -1572,10 +1602,13 @@ to the control path keeps them passing:
   A visa's expiry is also capped at both actors' validity, as read by the
   one read its decision used (`visareq_worker::judged_for_visa`), so an
   attribute a deny alone keys on cannot expire under a live visa: validity
-  passing needs no operation. A refresh whose answer is valid for less
-  time than what is held revokes, in its commit, the actor's live visas
-  that would outlive it, as a changed value revokes what it no longer
-  allows.
+  passing needs no operation. An accepted enrichment valid for less time
+  than what is held -- a refresh result, a reauthorize, a join at the
+  address the node carries -- raises the mark over the actor and revokes,
+  in its commit, the actor's live visas that would outlive it, but its
+  core and bootstrap visas, as a changed value revokes what it no longer
+  allows (`refresh::shortens`, `and_outliving`). A connect cannot: an
+  adapter takes an address no record holds.
 
   Rejected: refusing only when the policy names a key of the unknown
   service, which needs a key-to-service map for the same answer in nearly

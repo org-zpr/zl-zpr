@@ -116,12 +116,17 @@ pub(crate) fn actor_session(actor: &Actor) -> Option<&str> {
 }
 
 /// The error a node is answered with for a reauthorize that did not apply,
-/// ending as `outcome`: retry later if the actor or the policy moved while it
-/// was prepared, otherwise a plain authentication refusal.
+/// ending as `outcome`: retry later if it was superseded while the session
+/// lasts -- the actor or the policy moved while it was prepared, or its
+/// enrichment does not make the actor fresh (`crate::freshness`) -- so the
+/// node prepares it again; otherwise a plain authentication refusal. A
+/// session that ended ([crate::journal::reauthorize::SESSION_ENDED]) has
+/// nothing to retry, and a rejection (claims no longer current included,
+/// zl-zipline#322) is a refusal. The outcome record keeps the precise reason.
 pub(crate) fn reauthorize_refusal(outcome: crate::journal::Outcome) -> ServiceError {
     match outcome {
         crate::journal::Outcome::Superseded(reason)
-            if reason == crate::journal::reauthorize::STATE_MOVED =>
+            if reason != crate::journal::reauthorize::SESSION_ENDED =>
         {
             policy_moved_error()
         }
@@ -130,7 +135,8 @@ pub(crate) fn reauthorize_refusal(outcome: crate::journal::Outcome) -> ServiceEr
 }
 
 /// The refusal for a write whose policy generation, or stored actor, moved
-/// before it committed (`journal::reauthorize::STATE_MOVED`):
+/// before it committed (`journal::reauthorize::STATE_MOVED`), or whose
+/// enrichment an invalidation overtook ([reauthorize_refusal]):
 /// `temporarilyUnavailable` with a short
 /// retry, so the node repeats the operation under the new policy and state
 /// (#63 review, zl-zipline#247). A login also needs a fresh nonce, since the
@@ -1445,6 +1451,12 @@ impl ConnectionControl {
         // A refresh result that lands on the actor meanwhile makes the recheck
         // refuse a login or renewal, which the node retries; a logout never
         // refuses on a changed actor.
+        //
+        // The validations of the claims the actor holds from each
+        // credential-borne service are read before the actor: the claims a
+        // renewal carries over from a provider it does not renew are judged
+        // at them (`crate::freshness::Enrichment::vouched`).
+        let vouched = asm.freshness.validations(&zpr_addr);
         let loaded = {
             let _load_guard = if zpr_addr == *connect_via {
                 Some(asm.policy_mgr.lock_node_commit().await)
@@ -1754,6 +1766,7 @@ impl ConnectionControl {
             enrichment
                 .credentials
                 .retain(|source| renewed_sources.contains(source));
+            enrichment.vouched = vouched;
         }
         let request = crate::journal::Reauthorize::new(
             actor,
@@ -10250,6 +10263,43 @@ pub(crate) mod tests {
             cc.reauthorize_actor(asm.clone(), addr, blobs, &addr, Some(ZODE_SESSION))
                 .await,
         );
+        assert!(
+            matches!(api.code, ErrorCode::TemporarilyUnavailable),
+            "the renewal is refused with a retry, got {api:?}"
+        );
+    }
+
+    /// A renewal whose enrichment a flush of a queryable service overtook
+    /// is superseded by the freshness predicate at its apply, and the node
+    /// is answered with a retry, as for a moved state: refused, it would
+    /// re-authenticate and could drop its login.
+    #[tokio::test]
+    async fn test_a_renewal_superseded_by_a_flush_is_retried() {
+        use crate::visareq_worker::race_gate;
+        let cn = "zode-360r7.zpr";
+        let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+        crate::test_helpers::register_ts(&asm, &[]);
+        let cc = Arc::new(cc);
+        let (parked, resume) = race_gate::arm(addr, race_gate::Point::BeforeReauthEnrichment);
+        let renewal = tokio::spawn({
+            let (asm, cc) = (asm.clone(), cc.clone());
+            let blobs = vec![make_fresh_ss_blob(&privkey, cn)];
+            async move {
+                cc.reauthorize_actor(asm, addr, blobs, &addr, Some(ZODE_SESSION))
+                    .await
+            }
+        });
+        completes_promptly(parked.notified()).await;
+        race_gate::disarm(&addr);
+        crate::journal::notice::flush(
+            &asm,
+            crate::test_helpers::TS_SOURCE,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+        resume.notify_one();
+        let api = api_err(completes_promptly(renewal).await.unwrap());
         assert!(
             matches!(api.code, ErrorCode::TemporarilyUnavailable),
             "the renewal is refused with a retry, got {api:?}"

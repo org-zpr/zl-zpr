@@ -384,7 +384,12 @@ fn apply(
         // What the adapter holds from its trusted services is what the
         // connect's approval enriched (`crate::freshness`), which settles
         // its deadline. A node's connect writes no actor: it keeps what its
-        // join enriched.
+        // join enriched. Unlike a refresh, a reauthorize or a join, a
+        // connect cannot shorten the validity of an actor with live visas
+        // ([super::refresh::and_outliving]): an adapter takes an address no
+        // record holds ([plan_adapter]), and the removal of the actor there
+        // before revoked its visas. The visa service's own adapter, which
+        // replaces its record, is never looked up.
         asm.freshness.accept(addr, &request.approved.enrichment);
         super::refresh::settle(asm, &actor);
     }

@@ -269,9 +269,7 @@ pub(crate) fn judged_for_visa(
         ))
     })?;
     Ok(Judged {
-        actor: asm
-            .freshness
-            .judged(actor, |source| crate::attr_refresh::credential(asm, source)),
+        actor: crate::attr_refresh::judged(asm, actor),
         known_until,
     })
 }

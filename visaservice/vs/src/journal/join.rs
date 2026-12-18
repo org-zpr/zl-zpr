@@ -147,7 +147,8 @@ struct Plan {
     actors: Option<ActorChange>,
     visas: Option<VisaRevocation>,
     /// Whether it revokes visas of the node itself: those the attributes it
-    /// drops of the stored actor allowed.
+    /// drops of the stored actor allowed, and those that would outlive the
+    /// validity of its enrichment.
     revokes_own: bool,
     /// Every store key it changes.
     ops: Vec<DbOp>,
@@ -210,7 +211,8 @@ pub(super) async fn run(
     let in_progress = asm.journal.mark.begin_removal(scope.collect(), links);
     // A join at the address it carries can drop attributes of the actor
     // stored there, and then judges that actor's visas
-    // ([reauthorize::no_longer_allowed]), which needs the port the node
+    // ([reauthorize::no_longer_allowed]), or shorten its validity
+    // ([super::refresh::and_outliving]), which needs the port the node
     // registered its VSS at.
     let vss_port = match preset {
         Some(addr) => reauthorize::registered_vss_port(asm, addr).await,
@@ -535,19 +537,25 @@ fn plan(
     // A join at the address it carries that drops attributes of the actor
     // stored there (a fresh, device-only authentication replacing a login,
     // zl-zipline#265) revokes the visas they allowed in its own commit,
-    // judged as a reauthorize judges them: its core visas are kept, its
+    // judged as every recheck judges them: its core visas are kept, its
     // bootstrap visas are decided by their peering. The node was just
-    // authenticated, so what it holds is known. A first join, or one at a
-    // pool address, drops nothing.
-    let revokes_own = drawn.is_none()
+    // authenticated, so what it holds is known. One whose enrichment
+    // shortens the validity held revokes the visas that would outlive it
+    // too. A first join, or one at a pool address, holds no visa.
+    let rejoins = drawn.is_none() && holder.is_some();
+    let revokes_own = rejoins
         && holder
             .as_ref()
             .is_some_and(|stored| attributes_dropped(stored, &actor));
-    let own: Vec<u64> = if revokes_own {
-        reauthorize::no_longer_allowed(asm, visa_writes, &actor, vss_port, true, false)
+    let mut own: Vec<u64> = if revokes_own {
+        reauthorize::no_longer_allowed(asm, visa_writes, &actor, vss_port, true)
     } else {
         Vec::new()
     };
+    let enrichment = &request.approved.enrichment;
+    if rejoins && super::refresh::shortens(asm, &addr, enrichment) {
+        own = super::refresh::and_outliving(asm, visa_writes, own, enrichment, addr, vss_port);
+    }
     let visas = match (request.reconnect, own.is_empty()) {
         (true, true) => None,
         (true, false) => match visa_writes.plan_revocation_of(&own) {

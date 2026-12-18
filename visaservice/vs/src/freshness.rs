@@ -37,8 +37,9 @@
 //!    identities the actor's **current** anchors give under the current
 //!    policy ([Current]): a change to the anchors by any writer that brings
 //!    no accepted enrichment leaves the actor unknown;
-//! 2. the claims each credential-borne identity came from were validated at
-//!    or after every invalidation of their service for the actor;
+//! 2. the claims each credential-borne identity came from, as the
+//!    enrichment read them, were validated at or after every invalidation of
+//!    their service for the actor ([Enrichment::vouched]);
 //! 3. it began at or after every invalidation of each service it asked, of
 //!    each `(service, identity)` it asked by, and of the actor;
 //! 4. `now` is within its validity: the soonest of its answers' expiries
@@ -110,8 +111,35 @@ pub struct Enrichment {
     pub valid_until: Option<SystemTime>,
     /// The credential-borne services whose claims the operation validated
     /// at the same position (a connect's or login's), by source id: none for
-    /// a refresh.
+    /// a refresh. Their claims count as validated at `fetched_at`.
     pub credentials: Vec<String>,
+    /// For each other credential-borne service, by source id, the position
+    /// the claims the actor held from it were validated at when the
+    /// enrichment read the actor ([Freshness::validations], read before the
+    /// actor): those its lookup identities came from.
+    pub vouched: Vec<(String, u64)>,
+}
+
+impl Enrichment {
+    /// For each credential-borne service, the position the claims this
+    /// enrichment used were validated at: its own position for those it
+    /// validated itself ([Self::credentials]), else as it read them
+    /// ([Self::vouched]).
+    fn validations(&self) -> Vec<(String, u64)> {
+        let mut validations: Vec<(String, u64)> = self
+            .vouched
+            .iter()
+            .filter(|(source, _)| !self.credentials.contains(source))
+            .cloned()
+            .chain(
+                self.credentials
+                    .iter()
+                    .map(|source| (source.clone(), self.fetched_at)),
+            )
+            .collect();
+        validations.sort_unstable();
+        validations
+    }
 }
 
 /// An actor's accepted enrichment, as [Freshness] keeps it.
@@ -121,6 +149,9 @@ struct Stamp {
     sources: Vec<String>,
     identities: Vec<(String, String)>,
     valid_until: Option<SystemTime>,
+    /// Per credential-borne service, the position the claims it used were
+    /// validated at ([Enrichment::validations]).
+    validations: Vec<(String, u64)>,
 }
 
 impl Stamp {
@@ -131,6 +162,7 @@ impl Stamp {
             sources: enrichment.sources.clone(),
             identities: enrichment.identities.clone(),
             valid_until: enrichment.valid_until,
+            validations: enrichment.validations(),
         }
     }
 }
@@ -165,8 +197,10 @@ pub const PAST_VALIDITY: &str = "the enrichment is past its validity; enrich aga
 struct State {
     /// Per actor (by ZPR address), its accepted enrichment.
     stamps: HashMap<IpAddr, Stamp>,
-    /// Per actor and credential-borne service, the position its claims were
-    /// last validated at.
+    /// Per actor and credential-borne service, the position the claims it
+    /// holds were last validated at: what judges claims that are not lookup
+    /// identities ([Freshness::claims_are_fresh]), and what a refresh reads
+    /// before the actor ([Freshness::validations]).
     claims: HashMap<IpAddr, HashMap<String, u64>>,
     /// Per actor and service, the position of the latest invalidation naming
     /// the actor.
@@ -213,15 +247,15 @@ impl State {
     }
 
     /// The one predicate of freshness (module doc): whether `stamp`, an
-    /// enrichment of `actor`, makes it fresh at `now` given `current`, with
-    /// `validated` the position the claims of a credential-borne service
-    /// were validated at. Its validity if so (`None` while no queryable
-    /// service is declared), or why not.
+    /// enrichment of `actor`, makes it fresh at `now` given `current`. The
+    /// claims its credential-borne identities came from are judged at the
+    /// validation of the copy it used (`Stamp::validations`), never at that
+    /// of the claims the actor holds now. Its validity if so (`None` while no
+    /// queryable service is declared), or why not.
     fn check(
         &self,
         actor: &IpAddr,
         stamp: &Stamp,
-        validated: impl Fn(&str) -> Option<u64>,
         current: &Current,
         now: SystemTime,
     ) -> Result<Option<SystemTime>, &'static str> {
@@ -236,7 +270,10 @@ impl State {
             return Err(NOT_DECLARED);
         }
         let vouched = current.credentials.iter().all(|source| {
-            validated(source).is_some_and(|at| at >= self.invalidated_at(actor, source))
+            stamp
+                .validations
+                .iter()
+                .any(|(used, at)| used == source && *at >= self.invalidated_at(actor, source))
         });
         if stamp.identities != current.identities || !vouched {
             return Err(IDENTITIES_CHANGED);
@@ -295,9 +332,8 @@ impl Freshness {
 
     /// Whether `enrichment`, carried by an operation that writes `actor`,
     /// makes it fresh at `now` given `current` (`State::check`, the
-    /// predicate [Self::known] applies to the stamp held): the claims it
-    /// validates count as validated at its position. Why not, if not: the
-    /// operation is then refused or superseded and writes nothing.
+    /// predicate [Self::known] applies to the stamp held). Why not, if not:
+    /// the operation is then refused or superseded and writes nothing.
     pub fn admits(
         &self,
         actor: &IpAddr,
@@ -305,17 +341,24 @@ impl Freshness {
         current: &Current,
         now: SystemTime,
     ) -> Result<(), &'static str> {
-        let state = self.read();
-        let validated = |source: &str| {
-            if enrichment.credentials.iter().any(|own| own == source) {
-                Some(enrichment.fetched_at)
-            } else {
-                state.validated_at(actor, source)
-            }
-        };
-        state
-            .check(actor, &Stamp::of(enrichment), validated, current, now)
+        self.read()
+            .check(actor, &Stamp::of(enrichment), current, now)
             .map(|_| ())
+    }
+
+    /// The position the claims `actor` holds from each credential-borne
+    /// service were last validated at, by source id, sorted: what an
+    /// enrichment that reads the actor next used ([Enrichment::vouched]),
+    /// read before the actor so its claims are validated at or after these.
+    pub fn validations(&self, actor: &IpAddr) -> Vec<(String, u64)> {
+        let mut validations: Vec<(String, u64)> = self
+            .read()
+            .claims
+            .get(actor)
+            .map(|claims| claims.iter().map(|(s, at)| (s.clone(), *at)).collect())
+            .unwrap_or_default();
+        validations.sort_unstable();
+        validations
     }
 
     /// The position of the enrichment held for `actor`, if any.
@@ -348,13 +391,7 @@ impl Freshness {
         }
         let state = self.read();
         let stamp = state.stamps.get(actor).ok_or(NOT_ENRICHED)?;
-        state.check(
-            actor,
-            stamp,
-            |source| state.validated_at(actor, source),
-            current,
-            now,
-        )
+        state.check(actor, stamp, current, now)
     }
 
     /// Whether the claims `actor` holds from the credential-borne `source`
@@ -686,6 +723,42 @@ mod tests {
             freshness.known(&a, &current, now),
             Err(IDENTITIES_CHANGED),
             "the provider was flushed"
+        );
+    }
+
+    /// An enrichment is bound to the claims it read: a refresh that read
+    /// the actor while its identity claims were validated as of before a
+    /// provider flush is not admitted after a re-login validated the
+    /// actor's claims again, though the claims the actor holds now are
+    /// fresh and its identities are the same.
+    #[test]
+    fn test_an_enrichment_is_bound_to_the_claims_it_read() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        let hour = now + Duration::from_secs(3600);
+        let current = Current {
+            credentials: vec!["idp".to_string()],
+            ..current(&[HR], "a")
+        };
+        let login = |at| Enrichment {
+            credentials: vec!["idp".to_string()],
+            ..enriched(at, "a", hour)
+        };
+        freshness.accept(a, &login(1));
+        // The refresh reads the actor at 5, its claims validated at 1.
+        let refresh = Enrichment {
+            vouched: vec![("idp".to_string(), 1)],
+            ..enriched(5, "a", hour)
+        };
+        assert!(freshness.admits(&a, &refresh, &current, now).is_ok());
+        freshness.invalidate_source("idp", 6);
+        freshness.accept(a, &login(7));
+        assert!(freshness.known(&a, &current, now).is_ok(), "the re-login");
+        assert_eq!(
+            freshness.admits(&a, &refresh, &current, now),
+            Err(IDENTITIES_CHANGED),
+            "the refresh borrowed the re-login's validation"
         );
     }
 

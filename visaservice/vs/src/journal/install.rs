@@ -438,8 +438,9 @@ pub(super) async fn run(
 /// - The install reads no attributes. What a trusted service whose
 ///   declaration the candidate changes vouches for is unknown, so a stored
 ///   actor with a live visa, or a connected node, holding anything from such
-///   a service is unknown; so, for any install, is one whose record does not
-///   decode. No actor's attributes are written.
+///   a service is unknown; so, for any install, is one that fails the one
+///   predicate of freshness ([crate::attr_refresh::is_fresh]), and one whose
+///   record does not decode. No actor's attributes are written.
 /// - The services of each connected node are recalculated under the
 ///   candidate, on the attributes it holds.
 /// - Each node is judged under the candidate on the attributes it holds (one
@@ -474,8 +475,11 @@ fn plan(
 
     // The unknown actors, among the ends of the live visas and the connected
     // nodes: those holding anything from a trusted service the candidate
-    // changes or no longer declares, and those whose record does not decode.
+    // changes or no longer declares, those that are not fresh now (every
+    // decision asks the one predicate), and those whose record does not
+    // decode.
     let changed = prepared.changed_sources();
+    let now = SystemTime::now();
     let mut unknown: HashSet<IpAddr> = HashSet::new();
     let live = visa_writes.live_visas();
     let ends = live
@@ -495,6 +499,7 @@ fn plan(
                 if changed
                     .iter()
                     .any(|source| holds_attributes_from(&actor, source))
+                    || !crate::attr_refresh::is_fresh(asm, &actor, now)
                 {
                     unknown.insert(addr);
                 }
@@ -581,6 +586,11 @@ fn plan(
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
 
+    // The ends of a visa are judged with their credential-borne claims that
+    // are not fresh marked expired, as every decision judges them.
+    let judged_at = |addr: &IpAddr| -> Result<Option<Actor>, ServiceError> {
+        Ok(actor_at(addr)?.map(|actor| crate::attr_refresh::judged(asm, &actor)))
+    };
     let revoke = judge_visas(
         asm,
         &candidate,
@@ -589,7 +599,7 @@ fn plan(
         &removed,
         &unknown,
         &reads.vss_ports,
-        &actor_at,
+        &judged_at,
     );
 
     // A removed actor's update is not written.
@@ -666,9 +676,9 @@ fn plan(
 }
 
 /// The live visas an install revokes beside its teardown's, judged under the
-/// `candidate` policy with the actors as the install writes them
-/// (`actor_at`). Visas of a `removed` actor are the teardown's. Then, for each
-/// visa:
+/// `candidate` policy with the actors as the install writes them, as the
+/// caller judges them (`actor_at`). Visas of a `removed` actor are the
+/// teardown's. Then, for each visa:
 ///
 /// - one whose recorded path the install's `links` sever is revoked: it
 ///   crosses a link taken down or removed, or a node no longer transit;
@@ -729,8 +739,14 @@ fn judge_visas(
 /// ([judge_visas]) with that policy as the candidate: the start loads a
 /// policy, which may not be the one the visas were issued under, and runs
 /// no install. Read before the visa service listens, so none is used once
-/// it serves. No actor is taken as unknown here: the start's change
-/// deadlines decide what freshness owes (`auth_sweep::start_change_deadlines`).
+/// it serves.
+///
+/// The one exception to judging through the predicate of freshness: no
+/// actor is taken as unknown here, and claims are judged as stored. Freshness
+/// is memory only, so at a start every actor is unknown and every claim
+/// unfresh, and judged through it every attribute visa would be revoked at
+/// every restart. The start's change deadlines bound what this keeps
+/// (`auth_sweep::start_change_deadlines`).
 ///
 /// ## Errors
 /// A store error waiting cannot clear ([super::recoverable]).
@@ -1321,6 +1337,10 @@ pub(crate) mod tests {
             SystemTime::now() + Duration::from_secs(1800),
         )
         .await;
+        // The provider first: a recheck judges both ends of a visa through
+        // the one predicate, so the client's refresh would revoke the visa
+        // while the provider is unknown.
+        assert!(crate::test_helpers::refresh_actor(&asm, fixture_provider()).await);
         assert!(crate::test_helpers::refresh_actor(&asm, fixture_client()).await);
         assert_eq!(
             stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
@@ -1463,6 +1483,12 @@ pub(crate) mod tests {
     /// The client adapter of [attr_visa_fixture].
     pub(crate) fn fixture_client() -> IpAddr {
         "fd5a:5052:4000::a".parse().unwrap()
+    }
+
+    /// The provider of [attr_visa_fixture]'s visa, which holds nothing from
+    /// the `attrfile` store.
+    pub(crate) fn fixture_provider() -> IpAddr {
+        "fd5a:5052:4000::b".parse().unwrap()
     }
 
     /// Give the stored actor at `addr` an attribute from the `attrfile`

@@ -44,7 +44,7 @@ use super::reauthorize::{no_longer_allowed, registered_vss_port, revokes};
 use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::actor_attributes::restamp_services;
 use crate::assembly::Assembly;
-use crate::attr_refresh::{admits, credential, never_looked_up, settled};
+use crate::attr_refresh::{admits, credential, judged, never_looked_up, settled};
 use crate::connection_control::actor_session;
 use crate::core_visas::is_core_flow;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
@@ -195,6 +195,7 @@ pub(crate) fn refresh_for_tests(
             attrs,
             valid_until,
             credentials: Vec::new(),
+            vouched: asm.freshness.validations(&addr),
         },
     }
 }
@@ -324,14 +325,7 @@ pub(super) async fn run_refresh(
         let credential = |source: &str| credential(asm, source);
         vended_values(held, credential) != vended_values(written, credential)
     });
-    // A visa granted on the actor is capped at the validity held then
-    // (`visareq_worker`): one shorter than that, or than none, may leave a
-    // live visa outliving it.
-    let shortens = decided.is_ok()
-        && asm
-            .freshness
-            .valid_until(&addr)
-            .is_none_or(|held| request.enrichment.valid_until.is_none_or(|new| new < held));
+    let shortens = decided.is_ok() && shortens(asm, &addr, &request.enrichment);
     let is_node = decided.as_ref().is_ok_and(|(held, _)| held.is_node());
     let docked = if changes && is_node {
         docked_adapters(asm, &addr).await
@@ -365,10 +359,11 @@ pub(super) async fn run_refresh(
                 "the adapters docked at the node cannot be read".into(),
             ))
         }
-        (Ok((_, written)), Ok(docked)) => plan_refresh(
+        (Ok((held, written)), Ok(docked)) => plan_refresh(
             asm,
             &topo,
             request,
+            &held,
             written,
             Revisits { changes, shortens },
             docked.as_deref(),
@@ -491,21 +486,28 @@ struct Revisits {
     shortens: bool,
 }
 
-/// Plan a refresh result that applies: write `written` with the services
-/// its attributes grant now. If it changes a value: a node the policy no
+/// Plan a refresh result that applies to `held`, the actor as stored: write
+/// `written` with the services its attributes grant now, unless it no longer
+/// makes the actor fresh. Time is the one input that can have moved since
+/// the decision ([decide_refresh]), while the plan waited for the docked
+/// adapters, the registration and the holds (only the applier writes the
+/// rest), so the predicate is asked again with the time read now: an answer
+/// that expired meanwhile is superseded, and no node approval is re-run on
+/// it. If it changes a value: a node the policy no
 /// longer approves is torn down with the adapters `docked` at it; otherwise
 /// the live visas the policy no longer allows with the actor as written are
 /// revoked, judged with the claims it holds from a credential-borne service
 /// that are not fresh marked expired. A node's approval is judged on the
 /// actor as written, as held: only the values the result brings decide its
 /// membership. If it shortens the validity held, the live visas that would
-/// outlive the new one are revoked too ([outliving]). `vss_port` is as for
+/// outlive the new one are revoked too ([and_outliving]). `vss_port` is as for
 /// [no_longer_allowed].
 #[allow(clippy::too_many_arguments)]
 fn plan_refresh(
     asm: &Assembly,
     topo: &TopoOps<'_>,
     request: &Refresh,
+    held: &Actor,
     mut written: Actor,
     Revisits { changes, shortens }: Revisits,
     docked: Option<&[IpAddr]>,
@@ -514,6 +516,9 @@ fn plan_refresh(
     visa_writes: &HeldVisaWrites<'_>,
 ) -> RefreshPlan {
     let addr = request.actor;
+    if let Err(why) = admits(asm, held, &request.enrichment, SystemTime::now()) {
+        return RefreshPlan::none(Outcome::Superseded(why.into()));
+    }
     let policy = asm.policy_mgr.get_current();
     restamp_services(&policy, &mut written);
     if changes
@@ -553,21 +558,18 @@ fn plan_refresh(
         // The visas are judged on the actor as written, with the claims it
         // holds from a credential-borne service that are not fresh marked
         // expired: what the queryable services vend is this enrichment.
-        let judged = asm
-            .freshness
-            .judged(&written, |source| credential(asm, source));
-        revoked = no_longer_allowed(asm, visa_writes, &judged, vss_port, true, false);
+        let judged = judged(asm, &written);
+        revoked = no_longer_allowed(asm, visa_writes, &judged, vss_port, true);
     }
     if shortens {
-        revoked.extend(outliving(
+        revoked = and_outliving(
             asm,
             visa_writes,
+            revoked,
             &request.enrichment,
             addr,
             vss_port,
-        ));
-        revoked.sort_unstable();
-        revoked.dedup();
+        );
     }
     let visas = if changes || shortens {
         match visa_writes.plan_revocation_of(&revoked) {
@@ -588,30 +590,53 @@ fn plan_refresh(
     }
 }
 
-/// The live visas of the actor at `addr` that expire after the validity of
-/// `enrichment`: a visa cannot outlive what its actors are known for. Its
-/// core visas (`vss_port` as for [no_longer_allowed]) and bootstrap visas
-/// are kept: they follow its join and its peering, not its attributes, and
-/// the visa path never issued them.
-fn outliving(
+/// Whether accepting `enrichment` for the actor at `addr` may shorten what
+/// it is known for: it has a validity (it asked a queryable service), and
+/// that is sooner than the one held, or none is held. A visa granted on the
+/// actor is capped at the validity held then
+/// (`visareq_worker`), so a live visa may then outlive the new one
+/// ([and_outliving]). Read from memory before the mark goes up: only the
+/// applier writes freshness. Every operation that accepts an enrichment over
+/// an actor that can hold live visas asks it (a refresh result, a
+/// reauthorize, a join at the address the node carries).
+pub(super) fn shortens(asm: &Assembly, addr: &IpAddr, enrichment: &Enrichment) -> bool {
+    enrichment.valid_until.is_some_and(|new| {
+        asm.freshness
+            .valid_until(addr)
+            .is_none_or(|held| new < held)
+    })
+}
+
+/// `revoked`, the live visas of the actor at `addr` an operation revokes,
+/// with those that expire after the validity of `enrichment`, which it
+/// accepts, each once: a visa cannot outlive what its actors are known for.
+/// Its core visas (`vss_port` as for [no_longer_allowed]) and bootstrap
+/// visas are kept: they follow its join and its peering, not its
+/// attributes, and the visa path never issued them. Asked by every
+/// operation whose enrichment [shortens] the validity held.
+pub(super) fn and_outliving(
     asm: &Assembly,
     visa_writes: &HeldVisaWrites<'_>,
+    mut revoked: Vec<u64>,
     enrichment: &Enrichment,
     addr: IpAddr,
     vss_port: Option<u16>,
 ) -> Vec<u64> {
-    let Some(valid_until) = enrichment.valid_until else {
-        return Vec::new();
-    };
-    visa_writes
-        .live_visas_of_expiring_after(&addr, valid_until)
-        .into_iter()
-        .filter(|(_, metadata)| {
-            metadata.zpl != BOOTSTRAP_VISA_ZPL
-                && !is_core_flow(asm, &addr, vss_port, &metadata.five_tuple)
-        })
-        .map(|(id, _)| id)
-        .collect()
+    if let Some(valid_until) = enrichment.valid_until {
+        revoked.extend(
+            visa_writes
+                .live_visas_of_expiring_after(&addr, valid_until)
+                .into_iter()
+                .filter(|(_, metadata)| {
+                    metadata.zpl != BOOTSTRAP_VISA_ZPL
+                        && !is_core_flow(asm, &addr, vss_port, &metadata.five_tuple)
+                })
+                .map(|(id, _)| id),
+        );
+    }
+    revoked.sort_unstable();
+    revoked.dedup();
+    revoked
 }
 
 /// Carry out the deadline `op` asks for on the applier: plan, commit, apply,
@@ -627,11 +652,11 @@ fn outliving(
 /// actor is not fresh the plan revokes its live visas unjudged, whatever it
 /// holds, nothing included ([revoked_unjudged]), as it does for an actor
 /// whose record does not decode. If only claims of a credential-borne
-/// service (OIDC) are unknown, it revokes those the policy no longer allows
-/// with both ends judged as a visa request judges them
-/// ([crate::visareq_worker::judged_for_visa]): claims that are not fresh
-/// marked expired, and an end that is unknown making its visa unjudgeable,
-/// so revoked. Either way its core visas are
+/// service (OIDC) are unknown, it revokes those the policy no longer allows,
+/// judged as every recheck judges ([no_longer_allowed]): its claims that are
+/// not fresh marked expired ([crate::visareq_worker::judged_for_visa]), and
+/// a visa whose other end fails the one predicate revoked unjudged. Either
+/// way its core visas are
 /// kept and its bootstrap visas are judged by their peering ([revokes]); a
 /// node keeps its join (its membership is decided only by a refresh
 /// result). The apply clears the deadline.
@@ -664,7 +689,7 @@ pub(super) async fn run_attributes_unknown(
                 .map(|actor| judged_for_visa(asm, actor, true));
             let revoked = match judged {
                 Some(Ok(judged)) => {
-                    no_longer_allowed(asm, &visa_writes, &judged.actor, vss_port, true, true)
+                    no_longer_allowed(asm, &visa_writes, &judged.actor, vss_port, true)
                 }
                 _ => revoked_unjudged(asm, &visa_writes, addr, vss_port),
             };
@@ -821,8 +846,8 @@ mod tests {
     use super::*;
     use crate::db::FakeDb;
     use crate::journal::install::tests::{
-        attr_visa_fixture, attrfile_spec, fixture_client, give_attrfile_attr, node_visas, revoked,
-        revoked_on,
+        attr_visa_fixture, attrfile_spec, fixture_client, fixture_provider, give_attrfile_attr,
+        node_visas, revoked, revoked_on,
     };
     use crate::journal::{OpId, Outcome};
     use crate::test_helpers::stored_attr;
@@ -1238,12 +1263,6 @@ mod tests {
     }
 
     // ---- Unknown means no, per (actor, queryable source). ----
-
-    /// The provider of [attr_visa_fixture]'s visa, which holds nothing from
-    /// [SOURCE].
-    fn fixture_provider() -> IpAddr {
-        "fd5a:5052:4000::b".parse().unwrap()
-    }
 
     /// [attr_visa_fixture] under a policy whose allow keys on nothing and
     /// whose never refuses `svc:web` to a client holding blue from
@@ -2224,6 +2243,281 @@ mod tests {
         assert!(
             revoked(&asm, node, visa).await,
             "the visa outlives what its client is known for"
+        );
+    }
+
+    // ---- Every reader decides through the one predicate. ----
+
+    /// The fixture's node with a visa of its own that only stored values
+    /// allow: the node holds red and a `user.dept` from [SOURCE], and asks
+    /// for `svc:web` at the provider, which the policy allows to red. The
+    /// provider is fresh. Beside it the node's VS-API, VSS, bootstrap and
+    /// other visas ([node_visas]). Returns the assembly, the node, its visa
+    /// to the provider, and those four.
+    async fn node_end_fixture(dir: &std::path::Path) -> (Arc<Assembly>, IpAddr, u64, [u64; 4]) {
+        use crate::connection_control::tests::create_zode_visa_read_at;
+        let (asm, _attrs, node, _visa) = attr_visa_fixture(Arc::new(FakeDb::new()), dir).await;
+        let mut actor = stored(&asm, &node);
+        for (key, value) in [("user.color", "red"), ("user.dept", "eng")] {
+            actor
+                .add_attribute(
+                    AttributeSource::new(SOURCE)
+                        .builder(key)
+                        .expires_in(Duration::from_secs(3600))
+                        .value(value),
+                )
+                .unwrap();
+        }
+        asm.actor_mgr
+            .update_actor(&actor, &Default::default())
+            .await
+            .unwrap();
+        // The provider first: its refresh would revoke a visa that outlives
+        // what the store's empty answer holds for.
+        assert!(crate::test_helpers::refresh_actor(&asm, fixture_provider()).await);
+        let others = node_visas(&asm, node).await;
+        let generation = asm.journal.mark.read().start();
+        let to_provider = create_zode_visa_read_at(
+            &asm,
+            node,
+            (node, 1234),
+            (fixture_provider(), 80),
+            "",
+            generation,
+        )
+        .await
+        .expect("the visa is stored")
+        .visa
+        .issuer_id;
+        assert!(crate::test_helpers::fresh(&asm, &fixture_provider()));
+        assert!(!revoked(&asm, node, to_provider).await, "the visa is live");
+        (asm, node, to_provider, others)
+    }
+
+    /// A reauthorize of the stored node rewriting it as `renewed` with
+    /// `enrichment`, as a node's renewal queues it; its outcome.
+    async fn reauthorize_node(
+        asm: &Arc<Assembly>,
+        node: IpAddr,
+        renewed: Actor,
+        enrichment: Enrichment,
+    ) -> Result<Actor, Outcome> {
+        let request = crate::journal::Reauthorize::new(
+            stored(asm, &node),
+            renewed,
+            None,
+            false,
+            Some(enrichment),
+            false,
+            asm.cc.ident.clone(),
+        );
+        crate::journal::reauthorize(asm, OpId::mint(), request, node, None)
+            .await
+            .unwrap()
+    }
+
+    /// A reconnecting join of the stored node as `approved`, enriched by
+    /// `enrichment`; its outcome.
+    async fn rejoin_node(
+        asm: &Arc<Assembly>,
+        approved: &Actor,
+        enrichment: Enrichment,
+    ) -> Result<super::super::join::Joined, Outcome> {
+        let mut request = super::super::join::tests::approved_join(asm, approved, true);
+        request.approved.enrichment = enrichment;
+        crate::journal::join(asm, request, Requester::Service("test"))
+            .await
+            .unwrap()
+    }
+
+    /// A recheck judges the other end of each visa through the one
+    /// predicate: a notice made the provider unknown, and a reauthorize
+    /// dropping an attribute of the node, a join dropping one, and a refresh
+    /// changing a value each revoke the node's visa to it unjudged, though
+    /// the provider's stored record still allows it. The node's core visas
+    /// are kept.
+    #[tokio::test]
+    async fn test_a_recheck_revokes_a_visa_whose_other_end_is_unknown() {
+        let mut wrong = Vec::new();
+        for case in ["reauthorize", "join", "refresh"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (asm, node, to_provider, [vsapi, vss, _bootstrap, _other]) =
+                node_end_fixture(dir.path()).await;
+            notice_naming(&asm, fixture_provider()).await;
+            let mut dropped = stored(&asm, &node);
+            dropped.remove_attribute("user.dept");
+            let enrichment = crate::test_helpers::enrichment_of(&asm, &node, asm.journal.applied());
+            match case {
+                "reauthorize" => {
+                    reauthorize_node(&asm, node, dropped, enrichment)
+                        .await
+                        .expect("the reauthorize applies");
+                }
+                "join" => {
+                    rejoin_node(&asm, &dropped, enrichment)
+                        .await
+                        .expect("the join applies");
+                }
+                _ => {
+                    // Red kept, `user.dept` gone, `user.shape` new.
+                    let vended = [("user.color", "red"), ("user.shape", "round")]
+                        .into_iter()
+                        .map(|(key, value)| {
+                            AttributeSource::new(SOURCE)
+                                .builder(key)
+                                .expires_in(Duration::from_secs(3600))
+                                .value(value)
+                        })
+                        .collect();
+                    let request = refresh_vending(&asm, node, vended);
+                    assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+                }
+            }
+            let revoked = revoked_on(&asm, &node).await;
+            if !revoked.contains(&to_provider) {
+                wrong.push(format!("{case}: the visa to the unknown provider is kept"));
+            }
+            if revoked.contains(&vsapi) || revoked.contains(&vss) {
+                wrong.push(format!("{case}: a core visa is revoked"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An install judges every end of a live visa through the one
+    /// predicate: one that changes no trusted service revokes, unjudged, the
+    /// visas of the node a notice made unknown before it, though its stored
+    /// red still allows them, and keeps its core visas.
+    #[tokio::test]
+    async fn test_an_install_revokes_the_visas_of_an_end_a_notice_made_unknown() {
+        use crate::journal::install::tests::{attr_policy, install_policy};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, to_provider, [vsapi, vss, _bootstrap, _other]) =
+            node_end_fixture(dir.path()).await;
+        notice_naming(&asm, node).await;
+        install_policy(&asm, attr_policy(3600)).await;
+        let revoked = revoked_on(&asm, &node).await;
+        assert!(
+            revoked.contains(&to_provider),
+            "the visa of the unknown node is kept"
+        );
+        assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
+        assert!(!revoked.contains(&vss), "the VSS visa is kept");
+    }
+
+    /// A visa cannot outlive its actors' validity, whatever accepts the
+    /// enrichment that shortens it: a reauthorize, and a join, with the
+    /// node's values and an enrichment valid for two minutes revoke its live
+    /// visas that expire after that (they hold for an hour), and keep its
+    /// core and bootstrap visas.
+    #[tokio::test]
+    async fn test_an_admission_with_a_shorter_validity_revokes_what_outlives_it() {
+        let mut wrong = Vec::new();
+        for case in ["reauthorize", "join"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (asm, node, to_provider, [vsapi, vss, bootstrap, other]) =
+                node_end_fixture(dir.path()).await;
+            let enrichment = Enrichment {
+                valid_until: Some(SystemTime::now() + Duration::from_secs(120)),
+                ..crate::test_helpers::enrichment_of(&asm, &node, asm.journal.applied())
+            };
+            let same = stored(&asm, &node);
+            if case == "reauthorize" {
+                reauthorize_node(&asm, node, same, enrichment)
+                    .await
+                    .expect("the reauthorize applies");
+            } else {
+                rejoin_node(&asm, &same, enrichment)
+                    .await
+                    .expect("the join applies");
+            }
+            let revoked = revoked_on(&asm, &node).await;
+            for (visa, what) in [(to_provider, "to the provider"), (other, "other")] {
+                if !revoked.contains(&visa) {
+                    wrong.push(format!(
+                        "{case}: the visa {what} outlives the node's validity"
+                    ));
+                }
+            }
+            for (visa, what) in [(vsapi, "VS-API"), (vss, "VSS"), (bootstrap, "bootstrap")] {
+                if revoked.contains(&visa) {
+                    wrong.push(format!("{case}: the {what} visa is revoked"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Time is checked after the plan's waits: a refresh that changes the
+    /// node's value to one its approval rejects, whose validity passes while
+    /// it waits for the visa store (held here, after its decision raised the
+    /// mark), is superseded as past its validity, and the node is not torn
+    /// down on it.
+    #[tokio::test]
+    async fn test_a_refresh_whose_validity_passes_before_its_plan_is_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let valid_until = SystemTime::now() + Duration::from_secs(2);
+        let request = refresh_vending(
+            &asm,
+            node,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires(valid_until)
+                    .value("blue"),
+            ],
+        );
+        let start = asm.journal.mark.read().start();
+        let held = asm.visa_mgr.hold_visa_writes().await;
+        let refreshing = tokio::spawn({
+            let asm = asm.clone();
+            async move { carry_out(&asm, request).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !asm.journal.mark.overlapped_endpoints(start, &[node]) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refresh decided and raised its mark");
+        let wait = valid_until
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        tokio::time::sleep(wait + Duration::from_millis(100)).await;
+        drop(held);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), refreshing)
+            .await
+            .expect("the refresh ends")
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Superseded(crate::freshness::PAST_VALIDITY.into())
+        );
+        assert!(
+            asm.topo_mgr.has_node(&node),
+            "the node approval ran on an expired enrichment"
+        );
+    }
+
+    /// The refresher reads the journal's position before it takes its
+    /// snapshot of the published stores: an install that rebuilds a store
+    /// between the snapshot and the refresh's reads is after the refresh's
+    /// position, so the old store's answer does not make the client fresh.
+    #[tokio::test]
+    async fn test_an_answer_from_a_store_an_install_rebuilt_is_not_admitted() {
+        use crate::journal::install::tests::{attr_policy, install_policy};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let client = fixture_client();
+        let fetched_at = asm.journal.applied();
+        let services = asm.ts_mgr.services();
+        install_policy(&asm, attr_policy(7200)).await;
+        crate::attr_refresh::refresh_one(&asm, client, fetched_at, &services).await;
+        assert!(
+            !crate::test_helpers::fresh(&asm, &client),
+            "the rebuilt store's predecessor made the client fresh"
         );
     }
 }
