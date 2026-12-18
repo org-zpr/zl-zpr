@@ -184,8 +184,14 @@ pub(super) async fn run(
         request.observed,
     );
     // The pair's ids, reserved before the plan: INCR never enters a commit.
+    // A store error that passes is waited out, as the applier's reads are; a
+    // lost reply leaves a harmless gap of ids.
     let reserved = match admitted {
-        Ok(target) => match asm.visa_mgr.reserve_visa_ids(PAIR).await {
+        Ok(target) => match super::until_answered("the bootstrap's visa ids", || {
+            asm.visa_mgr.reserve_visa_ids(PAIR)
+        })
+        .await
+        {
             Ok(ids) => Ok((target, ids)),
             Err(e) => Err(Refusal::Failed(e.into())),
         },
@@ -554,6 +560,27 @@ mod tests {
             let ids: Vec<u64> = minted.visas.iter().map(|visa| visa.issuer_id).collect();
             let (restarted, _rx) = new_assembly_on_db(h.db.clone()).await;
             assert_eq!(bootstrap_visas(&restarted, zode).await, ids);
+        })
+        .await;
+    }
+
+    /// A bootstrap whose id reservation loses its reply waits it out, as
+    /// the applier's other store reads do, and lands: a store error that
+    /// passes does not refuse it. The lost ids are a harmless gap.
+    #[tokio::test]
+    async fn test_a_bootstrap_waits_out_a_lost_reservation_reply() {
+        local(async {
+            let (h, nodes) = joined(20).await;
+            let (relay, zode) = (nodes[0].addr, nodes[1].addr);
+            h.db.set_key_fault("visa:next_visa_id", FaultMode::ApplyThenErrorOnce);
+            let minted = bootstrap(&h.asm, request(&h.asm, relay)).await.unwrap();
+            let ids: Vec<u64> = minted
+                .expect("the bootstrap lands")
+                .visas
+                .iter()
+                .map(|visa| visa.issuer_id)
+                .collect();
+            assert_eq!(bootstrap_visas(&h.asm, zode).await, ids);
         })
         .await;
     }

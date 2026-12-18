@@ -129,9 +129,9 @@ impl Plan {
 
 /// Carry out the connect `op` asks for (`request`) on the applier: plan,
 /// commit, apply, holding the actor store's writes. A connect revokes
-/// nothing, but its mark covers the address the
-/// actor carries, whose holder's record it can replace (the visa service's
-/// own adapter).
+/// nothing, but if it writes, its mark covers the address the actor
+/// carries, whose holder's record it can replace (the visa service's own
+/// adapter).
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -140,15 +140,19 @@ pub(super) async fn run(
     op: &Operation,
     request: &Connect,
 ) -> Result<Committed, StoreError> {
-    let preset = request.approved.actor.get_zpr_addr().copied();
-    let in_progress = asm
-        .journal
-        .mark
-        .begin(Scope::Actors(preset.into_iter().collect()));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
 
     let position = asm.journal.position() + 1;
     let mut plan = plan(asm, request, position, &actor_writes);
+    // The mark goes up once the plan has decided to write, before the
+    // commit: a connect that writes nothing refuses no visa. The plan reads
+    // memory only, which nothing but the applier changes.
+    let preset = request.approved.actor.get_zpr_addr().copied();
+    let in_progress = (plan.outcome == Outcome::Applied).then(|| {
+        asm.journal
+            .mark
+            .begin(Scope::Actors(preset.into_iter().collect()))
+    });
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &request.via,
@@ -633,6 +637,24 @@ mod tests {
         let outcome = connect(&asm, request).await.unwrap().unwrap_err();
         assert_eq!(outcome, Outcome::Superseded(CALLER_GONE.into()));
         assert_eq!(db.dump(&["actor:", "node:"]), before);
+    }
+
+    /// A connect that writes nothing raises no mark: a visa request that read
+    /// the mark before it is not refused for it.
+    #[tokio::test]
+    async fn test_a_connect_that_writes_nothing_raises_no_mark() {
+        let (asm, _db, mut request) = fixture("fd5a:5052:c0::27", "fd5a:5052:90de::3587").await;
+        let adapter: IpAddr = "fd5a:5052:90de::3587".parse().unwrap();
+        request.via_session = Some("an ended session".into());
+        let reading = asm.journal.mark.read();
+        let outcome = connect(&asm, request).await.unwrap().unwrap_err();
+        assert_eq!(outcome, Outcome::Superseded(CALLER_GONE.into()));
+        assert!(
+            !asm.journal
+                .mark
+                .overlapped_endpoints(reading.start(), &[adapter]),
+            "the superseded connect left a mark over its address"
+        );
     }
 
     /// [fixture], with the adapter admitted by its bootstrap key under CN

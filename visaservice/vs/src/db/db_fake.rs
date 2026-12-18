@@ -128,7 +128,8 @@ impl FakeDb {
     /// `atomic_pipeline` when any of its ops touches a matching key (`Reject` fails
     /// the whole pipeline before any op applies, `ApplyThenError` applies all of
     /// it, then errors, and `ApplyThenErrorOnce` does so once and then clears
-    /// the key fault) and by `hget` and `get` (`Reject` only, a failed read). So a
+    /// the key fault), by `incr` (`ApplyThenErrorOnce` only, a lost reply) and
+    /// by `hget` and `get` (`Reject` only, a failed read). So a
     /// test can fail one kind of write -- the visa records, the policy -- while
     /// the rest of the store keeps working.
     #[allow(dead_code)]
@@ -752,6 +753,10 @@ impl DbConnection for FakeDb {
                 })?;
                 num += by;
                 entry.value = FakeDbValue::Str(num.to_string());
+                if self.key_fault_for(key) == FaultMode::ApplyThenErrorOnce {
+                    self.key_fault.lock().unwrap().take();
+                    return Err(injected_fault_err());
+                }
                 Ok(num)
             }
             _ => Err(wrong_type_err()),

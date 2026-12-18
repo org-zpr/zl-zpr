@@ -233,9 +233,15 @@ pub(super) async fn run(
     };
     let in_progress = may_revoke.then(|| asm.journal.mark.begin(Scope::Actors([addr].into())));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
-    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
+    // Only a reauthorize that may revoke writes visas, so only it holds the
+    // visa writes across its commit: one that cannot leaves the visa path
+    // free meanwhile.
+    let visa_writes = match may_revoke {
+        true => Some(asm.visa_mgr.hold_visa_writes().await),
+        false => None,
+    };
 
-    let (actors, visas) = (&actor_writes, &visa_writes);
+    let (actors, visas) = (&actor_writes, visa_writes.as_ref());
     let mut plan = plan(asm, request, revisits, vss_port, actors, visas);
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -296,7 +302,7 @@ pub(super) async fn run(
             plan,
             committed.position,
             &actor_writes,
-            &visa_writes,
+            visa_writes.as_ref(),
         );
         info!(target: JOURNAL, "reauthorized {:?} at {addr}, {revoked} visas revoked (journal position {})", actor.get_cn(), committed.position);
         let _ = request.written.set(actor);
@@ -349,9 +355,9 @@ struct Revisits {
 
 /// Decide the reauthorize from memory, with no I/O: whether it still applies
 /// and, if so, the actor it writes and every store key it changes. The caller
-/// holds the locks and the held writes [run] takes, and the mark over the
-/// actor if it may revoke (`revisits`): only then are the actor's visas
-/// judged ([no_longer_allowed]) or checked against its new validity
+/// holds the held writes [run] takes, and, if it may revoke (`revisits`),
+/// the visa writes and the mark over the actor: only then are the actor's
+/// visas judged ([no_longer_allowed]) or checked against its new validity
 /// ([super::refresh::and_outliving]). `vss_port` is the port the node
 /// registered its VSS at, if any ([no_longer_allowed]).
 fn plan(
@@ -360,7 +366,7 @@ fn plan(
     revisits: Revisits,
     vss_port: Option<u16>,
     actor_writes: &HeldActorWrites,
-    visa_writes: &HeldVisaWrites<'_>,
+    visa_writes: Option<&HeldVisaWrites<'_>>,
 ) -> Plan {
     let addr = request.addr();
     // The denylist, in memory, on the applier: an add queued before this
@@ -459,7 +465,8 @@ fn plan(
     // the node asks again. Its core visas and bootstrap visas follow its
     // join, not its attributes ([no_longer_allowed]). An enrichment that
     // shortens the validity held revokes the visas that would outlive it.
-    let visas = if revisits.judges || revisits.shortens {
+    let revoking = visa_writes.filter(|_| revisits.judges || revisits.shortens);
+    let visas = if let Some(visa_writes) = revoking {
         let mut revoked = if revisits.judges {
             // The actor as it is written, judged as every end is: the claims
             // it carries over from a provider it did not renew at their held
@@ -492,7 +499,9 @@ fn plan(
     } else {
         None
     };
-    ops.extend(visas.iter().flat_map(|visas| visa_writes.ops(visas)));
+    if let (Some(visa_writes), Some(visas)) = (revoking, &visas) {
+        ops.extend(visa_writes.ops(visas));
+    }
     Plan {
         outcome: Outcome::Applied,
         actor: Some(actor),
@@ -610,7 +619,7 @@ fn apply(
     plan: Plan,
     position: u64,
     actor_writes: &HeldActorWrites,
-    visa_writes: &HeldVisaWrites<'_>,
+    visa_writes: Option<&HeldVisaWrites<'_>>,
 ) -> Actor {
     if let Some(actors) = plan.actors {
         for _ in 0..actors.rejected_claims() {
@@ -618,7 +627,7 @@ fn apply(
         }
         actor_writes.apply(actors);
     }
-    if let Some(visas) = plan.visas {
+    if let (Some(visa_writes), Some(visas)) = (visa_writes, plan.visas) {
         visa_writes.apply(visas);
     }
     let actor = plan.actor.expect("an applied reauthorize has its actor");
@@ -1134,6 +1143,32 @@ mod tests {
             "the renewal refused an overlapping visa request"
         );
         drop(reading);
+    }
+
+    /// A renewal that can revoke nothing holds no visa write across its
+    /// commit: a visa write waits for no such renewal.
+    #[tokio::test]
+    async fn test_a_renewal_that_can_revoke_nothing_holds_no_visa_write() {
+        let z = LoggedIn::new("zode-357r15.zpr").await;
+        let renewal = renewal_of(&z.asm, z.addr);
+        let (parked, resume) = race_gate::arm(z.addr, race_gate::Point::AfterPlan);
+        let renewing = tokio::spawn({
+            let (asm, addr) = (z.asm.clone(), z.addr);
+            async move { reauthorize(&asm, OpId::mint(), renewal, addr, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the renewal must reach its plan");
+        race_gate::disarm(&z.addr);
+        let free = tokio::time::timeout(Duration::from_secs(1), z.asm.visa_mgr.hold_visa_writes())
+            .await
+            .is_ok();
+        resume.notify_one();
+        assert!(renewing.await.unwrap().unwrap().is_ok());
+        assert!(
+            free,
+            "a visa write waited for a renewal that can revoke nothing"
+        );
     }
 
     /// A bootstrap visa has the same flow as the VS-API pair. It is not kept

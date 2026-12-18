@@ -710,9 +710,18 @@ impl ActorMgr {
         }
     }
 
-    /// Whether the node at `node_addr` has a node record.
-    pub async fn has_node_record(&self, node_addr: &IpAddr) -> Result<bool, StoreError> {
-        self.node_db.has_node(node_addr).await
+    /// The nodes of `node_addrs` that have a node record, in order, read in
+    /// one round trip.
+    pub async fn with_node_records(
+        &self,
+        node_addrs: &[IpAddr],
+    ) -> Result<Vec<IpAddr>, StoreError> {
+        let have = self.node_db.have_nodes(node_addrs).await?;
+        Ok(node_addrs
+            .iter()
+            .zip(have)
+            .filter_map(|(addr, has)| has.then_some(*addr))
+            .collect())
     }
 
     /// The addresses of the nodes with a node record.

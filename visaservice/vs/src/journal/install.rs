@@ -255,7 +255,8 @@ struct Applied {
 /// commit, apply. It puts up the mark over every visa, reads what the
 /// plan needs, and holds the actor and visa stores' writes. An install
 /// another one overtook since it was prepared is answered Superseded before
-/// the mark goes up or anything is read: it changes no visa.
+/// the mark goes up or anything is read, and holds no write: it changes no
+/// visa.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -280,12 +281,16 @@ pub(super) async fn run(
     // is applied measure that window.
     let in_progress = (!overtaken).then(|| asm.journal.mark.begin(Scope::All));
     let started = Instant::now();
+    // An overtaken install writes nothing but its outcome: it reads nothing
+    // and holds no write across its commit.
     let reads = match overtaken {
         true => None,
-        false => Some(read(asm).await),
+        false => Some((
+            read(asm).await,
+            asm.actor_mgr.hold_actor_writes().await,
+            asm.visa_mgr.hold_visa_writes().await,
+        )),
     };
-    let actor_writes = asm.actor_mgr.hold_actor_writes().await;
-    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let mut plan = match (&prepared, &reads) {
         (Some(prepared), None) => Plan::none(Outcome::Superseded(
@@ -294,13 +299,13 @@ pub(super) async fn run(
                 .into(),
         )),
         (None, None) => Plan::none(Outcome::Superseded(SUPERSEDED.into())),
-        (Some(prepared), Some(Ok(reads))) => plan(
+        (Some(prepared), Some((Ok(reads), actor_writes, visa_writes))) => plan(
             asm,
             prepared,
             request.prepared_at,
             reads,
-            &actor_writes,
-            &visa_writes,
+            actor_writes,
+            visa_writes,
         ),
         // Not expected: the applier carries an operation out once.
         (None, _) => Plan::none(Outcome::Rejected(
@@ -308,7 +313,7 @@ pub(super) async fn run(
         )),
         // The reason is published (`GET /admin/journal`): the store's error
         // goes to the log only.
-        (Some(_), Some(Err(e))) => {
+        (Some(_), Some((Err(e), _, _))) => {
             warn!(target: JOURNAL, "cannot read what a policy install needs: {e}");
             Plan::none(Outcome::Rejected(
                 "the state the policy install needs cannot be read".into(),
@@ -394,8 +399,8 @@ pub(super) async fn run(
     )
     .await;
 
-    match (plan.applied, prepared) {
-        (Some(applied), Some(prepared)) => {
+    match (plan.applied, prepared, &reads) {
+        (Some(applied), Some(prepared), Some((_, actor_writes, visa_writes))) => {
             let vinst = prepared.vinst();
             for node in &applied.teardown.targets {
                 log_disconnected(node, DisconnectReason::Admin, committed.position);
@@ -405,8 +410,8 @@ pub(super) async fn run(
                 applied,
                 prepared,
                 committed.position,
-                &actor_writes,
-                &visa_writes,
+                actor_writes,
+                visa_writes,
             );
             let applied = started.elapsed();
             info!(target: JOURNAL, "policy installed, vinst={vinst} (journal position {}): plan {planned:?}, commit {:?}, apply {:?}", committed.position, commit_done - planned, applied - commit_done);
@@ -1903,6 +1908,43 @@ pub(crate) mod tests {
                 .overlapped_endpoints(reading.start(), &[node]),
             "a superseded install marks nothing"
         );
+    }
+
+    /// An install another one overtook holds no write across its commit: a
+    /// visa write and an actor write wait for no such install.
+    #[tokio::test]
+    async fn test_a_superseded_install_holds_no_write() {
+        let (asm, _db, _node, _visa) = fixture("fd5a:5052:3b::42").await;
+        let first = prepared_op(&asm, make_node_join_policy(None), OpId::mint()).await;
+        let id = OpId::mint();
+        let second = prepared_op(&asm, make_node_join_policy(None), id).await;
+        assert_eq!(
+            asm.journal.submit(&asm, first).await.unwrap().outcome,
+            Outcome::Applied
+        );
+        let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
+        let superseded = tokio::spawn({
+            let asm = asm.clone();
+            async move { asm.journal.submit(&asm, second).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the install must reach its plan");
+        race_gate::disarm(&id.gate_addr());
+        let wait = Duration::from_secs(1);
+        let visa_free = tokio::time::timeout(wait, asm.visa_mgr.hold_visa_writes())
+            .await
+            .is_ok();
+        let actor_free = tokio::time::timeout(wait, asm.actor_mgr.hold_actor_writes())
+            .await
+            .is_ok();
+        resume.notify_one();
+        assert_eq!(
+            superseded.await.unwrap().unwrap().outcome,
+            Outcome::Superseded(SUPERSEDED.into())
+        );
+        assert!(visa_free, "a visa write waited for a superseded install");
+        assert!(actor_free, "an actor write waited for a superseded install");
     }
 
     /// Freshness is held in memory only, so a start trusts none of it. Here

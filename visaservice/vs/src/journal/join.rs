@@ -330,16 +330,10 @@ async fn read(asm: &Arc<Assembly>, request: &Join) -> Result<Reads, StoreError> 
         .iter()
         .map(|peer| peer.remote_zpr_addr)
         .collect();
-    let mut connected = Vec::new();
-    for peer in peers {
-        if super::until_answered("a peer's node record", || {
-            asm.actor_mgr.has_node_record(&peer)
-        })
-        .await?
-        {
-            connected.push(peer);
-        }
-    }
+    let connected = super::until_answered("the peers' node records", || {
+        asm.actor_mgr.with_node_records(&peers)
+    })
+    .await?;
     Ok(Reads { docked, connected })
 }
 

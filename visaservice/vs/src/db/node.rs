@@ -71,9 +71,15 @@ impl NodeRepo {
         Ok(())
     }
 
-    /// Whether the node at `node_addr` has a node record.
-    pub async fn has_node(&self, node_addr: &IpAddr) -> Result<bool, StoreError> {
-        Ok(self.db.exists(&node_key_for_node(node_addr)).await?)
+    /// Whether each node at `node_addrs` has a node record, in order, read
+    /// in one round trip.
+    pub async fn have_nodes(&self, node_addrs: &[IpAddr]) -> Result<Vec<bool>, StoreError> {
+        if node_addrs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<String> = node_addrs.iter().map(node_key_for_node).collect();
+        let kinds = self.db.key_types(&keys).await?;
+        Ok(kinds.iter().map(|kind| kind != "none").collect())
     }
 
     /// The op that records `vss_addr` as the VSS address of the node at
