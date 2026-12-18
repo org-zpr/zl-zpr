@@ -302,12 +302,19 @@ For the J4 and J5 plans to take in before they start:
 
 #### What J5b found (checkpoint note for J6)
 
-- **Freshness is the applier's.** Per actor and source, the fetch's and
-  the last invalidation's journal positions, held in memory (`freshness.rs`);
-  only the applier's apply writes them, and the start's change deadlines,
-  stored before any operation runs (`auth_sweep::start_change_deadlines`),
-  are the one write outside it. A test reads the source to keep it so, as
-  one does for the mark.
+- **Freshness is per actor, and the applier's.** The unit is the actor's
+  enrichment: one ask of every queryable trusted service, keyed only on
+  the actor's anchors (what no queryable service vended), made by one
+  function (`trusted_services::enrich`) that connect, join, reauthorize and
+  the refresher all call. One stamp per actor holds its position, the
+  services it asked, the identities it asked by and its validity, held in
+  memory (`freshness.rs`); only the applier's apply writes it
+  (`Freshness::accept`), and the start's change deadlines, stored before
+  any operation runs (`auth_sweep::start_change_deadlines`), are the one
+  write outside it. Tests read the source to keep both so, as one does for
+  the mark. Per (actor, service) freshness was tried first and kept
+  finding classes: one service's answer keyed another's lookup, and four
+  writers stamped it of which one checked identities.
 - **The mark has one writer.** With the revocation ledger gone, only an
   operation raises the in-progress mark. J6 can rely on it.
 - **Refresh results are judged on held state.** A result is applied only if
@@ -319,17 +326,39 @@ For the J4 and J5 plans to take in before they start:
   that carries an OIDC login over claims the service no longer knows (a
   provider flush, a start) is classified as a login, so it is checked like
   one, with its nonce. A plain renewal of unknown claims is still refused.
-- **Unknown means no, per actor and queryable source.** Whatever the
-  actor holds from a queryable service, nothing included: the visa path
-  refuses while it is unknown, and its deadline revokes unjudged. A
-  credential-borne service keeps the marking of held claims as expired.
-  The start and a flush store deadlines for non-holders behind a live
-  visa. The start's deadlines cover credential sources too, which only a
-  renewal or a login makes known again.
-- **Open, for the planner.** A policy install that rebuilds or drops a
-  queryable service revokes only its holders' visas, unjudged, and stores
-  no deadline, so a non-holder behind a live visa keeps it while the
-  service is unknown for it, until a refresh brings a changed value.
+- **Unknown means no, per actor.** Whatever the actor holds, nothing
+  included: the visa path refuses while it is unknown, and its deadline,
+  one per actor, revokes unjudged. Every invalidation is recorded against
+  the inputs it names: a service (flush, install, start), a
+  `(service, identity)` (targeted notice), a credential-borne service's
+  claims (provider flush), the actor (logout without re-enrichment). An
+  enrichment is fresh only if it began after the latest invalidation of
+  each of its inputs, is within its validity (its answers' and its
+  credential identities' expiry) and was asked by its current anchors'
+  identities, so an anchor change without an enrichment leaves it unknown.
+  A credential identity counts at the validation position of the claims
+  the enrichment used, never the actor's current one. The apply and every
+  reader decide it with one predicate (`Freshness::check`): an admission
+  enriched before an invalidation is refused at apply (with a retry) and
+  stores nothing, a refresh asks it again after its plan's waits, and
+  every recheck of a live visa and the install take an end that fails it
+  as unknown, revoking its visas unjudged but for core and peered
+  bootstrap visas. A credential-borne service keeps the marking of held
+  claims as expired. The start, a flush and an install that rebuilds a
+  service store deadlines for non-holders behind a live visa too. A visa's
+  expiry is capped at both actors' validity, and a refresh, a reauthorize
+  or a join valid for less time revokes the visas that would outlive it.
+  A start judges the visas it restores under the policy it loaded,
+  through the install's judgment, before it listens: on stored values, the
+  one exception to the predicate, since every actor is unknown at a start.
+  The cost is liveness: a recheck or install soon after a start revokes
+  the visas of ends not yet refreshed, and their nodes ask again.
+- **Open, for J6.** An actor whose answer is shorter-lived than
+  `ATTRIBUTE_REFRESH_AHEAD` is refreshed again at once (liveness only). The
+  start's deadlines cover credential sources too, which only a renewal or
+  a login makes known again. An empty answer from a store that states no
+  lifetime for it holds for `MIN_ATTRIBUTE_TTL`, a default still to be
+  decided.
 
 ### Interim rule while paths move
 
@@ -439,7 +468,7 @@ that must make it pass in its row; J0 found none.
 | 13. Revocation obligations are durable (#289) | Changed (J1 to J3) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes`; J1: `journal::tests::test_a_crash_after_the_{plan,commit,apply}_*`, `test_a_lost_commit_reply_is_applied_once` | The tests cover what stays: a write that invalidates visas returns, and the visas are revoked after it. The obligations go; surviving a crash is the J1 crash harness's to test. J1 moves the generation into the journal's in-progress mark (`event_mgr` test `test_disconnect_parked_after_its_plan_sets_the_mark_for_its_actor`). J2a: a join's obligation is written in the join's own commit, so it exists if and only if the join landed (`vsapi_worker` tests `test_a_join_its_plan_refuses_records_no_obligation`, `test_a_join_the_fence_stops_records_no_obligation`). J2b: a login, renewal or logout records no obligation and revokes in its own commit (`journal/reauthorize.rs` tests); `e13_a_logout_revokes_after_it_returns` runs unchanged. J3b: a policy install records no obligation: its commit holds the revocations and the deadline, and the visas of an actor holding attributes from a trusted service it changes are revoked unjudged (`journal/install.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, a superseded install, the mark, unknown attributes and the re-grant). A join that drops attributes revokes in its own commit and records no obligation (`vsapi_worker` tests `test_session_replacement_revokes_user_visas_on_{reconnect,reset}`, `test_a_join_that_drops_the_login_keeps_the_core_visas`); the two J2a obligation tests went with it. J5b: administrative trusted-service changes and the start record none either, and the revocation ledger is gone: a flush or a notice is an operation with a deadline, and a refresh result or a deadline revokes in its own commit (`e13_a_store_flush_that_drops_an_attribute_revokes`; `journal/refresh.rs` tests: a crash at each step, a lost reply, a cancel). The mark has one writer, the applier (`journal::mark` test `test_the_mark_has_one_writer`). |
 | 14. A disconnect's revocation is durable (#290) | Changed (J1 to J3) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas`; J1: `event_mgr` tests `test_disconnect_with_a_failing_store_waits_then_commits_whole`, `test_policy_pass_disconnect_revokes_in_its_commit` | As entry 13: the tests cover the revocation, not its obligation. `DELETE /admin/actors/{addr}` is still a placeholder, so the admin path tested is `/admin/authrevoke`. J1 puts the disconnect's revocation in its commit: no obligation is recorded, and a store failure makes the disconnect wait and then commit whole. J2a: a fresh connect's teardown and a bootstrap's revoke in their own commits too. J3a: `/admin/authrevoke` is an operation; the add tears down every actor its CN admitted in its own commit, composed from the disconnect's teardown (`journal/denylist.rs` tests: whole or absent across a crash at each step, a lost reply, a cancelled caller, one landing for a retried identity, the mark over what it removes; the race tests on the join, connect and renewal paths in `journal/join.rs`, `connect.rs`, `reauthorize.rs`). J3b: a policy install tears down every node it no longer approves in its own commit, composed from the disconnect's teardown (`journal/install.rs` tests); the policy pass's separate disconnects are gone. Both `e14` tests run unchanged. |
 | 15. A grant is atomic against revocation (#248) | Kept | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | A revoked copy is no longer handed out, and a revoke sent inside the grant horizon is sent again after it. J4 keeps the resend (approval gate, question 6): grants also leave in VS-API replies and by-id fetches, which no deliverer can order, and revocation acknowledgements stay visa state. J4b: unchanged; the pushed installs and the revocations stay on one worker per node, which now sends only under the node's current registration. The races themselves keep their unit tests (the entry lists them). `DELETE /admin/visas/{id}` is still a placeholder, so a logout revokes. |
-| 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. J5b: the refresh moves off the visa path to the housekeeper (`visareq_worker` test `visa_request_after_a_refresh_ahead_of_expiry_outlives_the_minimum`; `attr_refresh` tests `test_a_burst_of_nudges_gives_one_refresh`, `test_the_cap_per_service_is_never_exceeded`). |
+| 16. Attributes are refreshed ahead of expiry (#275) | Changed (J5) | `e16_a_visa_does_not_outlive_its_attributes` | The test covers what stays. J5b: the refresh moves off the visa path to the housekeeper (`visareq_worker` test `visa_request_after_a_refresh_ahead_of_expiry_outlives_the_minimum`; `attr_refresh` tests `test_a_burst_of_nudges_gives_one_refresh`, `test_the_cap_per_service_is_never_exceeded`). A refresh is one enrichment of the actor, and a visa ends at both actors' validity (`journal/refresh.rs` tests `test_a_visa_is_capped_at_its_actors_validity`, `test_a_shorter_validity_revokes_the_visas_that_would_outlive_it`, `test_an_admission_with_a_shorter_validity_revokes_what_outlives_it`; `visareq_worker` test `test_a_visa_is_capped_at_the_validity_its_decision_read`). |
 | 17. Admin listener deadlines and connection cap (#267) | Kept | none | The listener's TLS and HTTP deadlines and its cap are below the admin router the harness drives; tests in `listeners.rs` and `admin_service.rs` cover them. The journal does not touch the listener. |
 | 18. OIDC claims live on the actor (#322) | Kept | `e18_claims_live_on_the_actor`, `e18_a_renewal_needs_a_newer_token`, `e18_a_provider_flush_strips_the_claims`, `e18_a_targeted_change_notice_on_oidc_is_refused` | That a restart strips claims needs a restart; `actor_attributes` test `test_claims_stamp_from_another_seed_is_stale` covers it. |
 | 19. Actor state is write-through (#347) | Kept | none | Loading the image from a seeded store needs a restart over that store; the `db/actor.rs` tests cover the load and malformed records. |

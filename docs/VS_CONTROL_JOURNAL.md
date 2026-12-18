@@ -553,7 +553,11 @@ it misses lose those visas until their refresh lands. That fails closed, by
 design.
 
 An administrator's cache flush is the same operation as an "everything
-changed" notice.
+changed" notice. The flush reloads the store and then queues the operation,
+both in one task the caller cannot cancel: a client that disconnects between
+the two would leave the reloaded store published with nothing invalidated,
+and a crash between them needs nothing, since at the start every actor is
+unknown and owed a deadline.
 
 ## Protocol change
 

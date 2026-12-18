@@ -81,8 +81,8 @@ background work.
 | `lan_candidates` | Each Zode's LAN candidate for its current VS-API session, and the change history that limits it (ZBOLT v1.1, see "LAN candidates and pair keys" below). In memory; not a claim. |
 | `login_nonce` | Visa-service-minted OIDC login nonces for a Zode's own login (`getLoginNonce`): bound to actor and VS-API session, single-use, short-lived. In memory. |
 | `event_mgr` | High-level events with system-wide consequences, such as actor joins and leaves. Fire-and-forget: it cannot report success back to a caller. |
-| `freshness` | Whether what an actor holds from each trusted service is fresh: the journal positions of its fetch and of its last invalidation, held in memory and written by the control journal's applier; the visa path judges what is not fresh as expired (zl-zipline#360, on the `feature/vs-control-journal` branch). |
-| `attr_refresh` | The housekeeper's attribute refresher: actors the visa path nudged first, then those behind live visas, then idle ones, at most `refresh_cap` in flight per trusted service and one per actor; each result is a journal operation (zl-zipline#360). |
+| `freshness` | Whether an actor's attributes are fresh: one stamp per actor for its last enrichment (journal position, services asked, identities asked by, the validation position of the credential claims it used, validity) and the latest position at which each of its inputs (a service, a `(service, identity)`, a credential-borne service's claims, the actor) was invalidated, held in memory and written by the control journal's applier; the visa path refuses an actor that is not fresh (zl-zipline#360, on the `feature/vs-control-journal` branch). |
+| `attr_refresh` | The housekeeper's attribute refresher: actors the visa path nudged first, then those behind live visas, then idle ones, at most `refresh_cap` in flight per trusted service and one per actor; a refresh is one enrichment of the actor (`trusted_services::enrich`), and each result is a journal operation (zl-zipline#360). |
 | `journal` | The control journal (`docs/VS_CONTROL_JOURNAL.md`): one queue and one applier for control operations, each planned, committed in one transaction with its outcome record and summary, then applied; the in-progress mark (`journal/mark.rs`); the disconnect operation (`journal/disconnect.rs`). Store in `db/journal.rs`. |
 | `visa_reconciler` | Re-evaluates live visas against a policy snapshot and queues revocations for those that no longer hold. |
 | `visareq_worker` | "The beating heart" — one worker per visa request. |
@@ -545,9 +545,8 @@ first (see *Attributes are refreshed ahead of expiry (#275)* below). An
 expired authentication token is a denial. On the `feature/vs-control-journal`
 branch the visa path no longer refreshes: it nudges the housekeeper's
 refresher and answers from what is held. A request is refused while either
-actor's attributes from a queryable trusted service are unknown, whatever it
-holds from it; credential-borne (OIDC) claims whose freshness is unknown are
-marked expired (zl-zipline#360).
+actor's attributes are unknown, whatever it holds; credential-borne (OIDC)
+claims whose freshness is unknown are marked expired (zl-zipline#360).
 
 The evaluator receives the current policy, both actors with their attributes,
 and a description of the attempt: source and destination ZPR addresses, ports
@@ -771,12 +770,22 @@ always counts as declared): a service the policy no longer declares vouches
 for nothing. So after an install drops a trusted service, what actors still
 hold from it grants nothing, though it stays on their records until it
 expires (zl-zipline#366). On the `feature/vs-control-journal` branch,
-attributes the visa service no longer knows to be current (a change notice,
-a flush, an install or a start invalidated them, and no refresh has landed
-since) are never evaluated as held or as absent: from a queryable trusted
-service they refuse the request, and claims from a credential-borne one
+an actor whose attributes the visa service no longer knows to be current (a
+change notice, a flush, an install or a start invalidated them, their
+validity passed, or its anchors changed, and no enrichment has landed
+since) is never evaluated as holding or lacking them: its request is
+refused, whatever it holds, and claims from a credential-borne service
 (OIDC) are marked expired for the evaluator the same way
-(`Freshness::judged`, zl-zipline#360).
+(`Freshness::judged`, zl-zipline#360). Every invalidation is recorded
+against the inputs it names (a service, an identity at a service, a
+credential-borne service's claims, the actor), so a connect, join or
+reauthorize enriched before an invalidation of one of its inputs is refused
+at apply, with a retry, and stores nothing. Every later decision on a
+stored actor asks the same predicate: a visa that an operation judges again
+is revoked unjudged if an end is not fresh (the start, which judges restored
+visas on stored values, is the one exception). A visa's expiry is also
+capped at both actors' validity, and an enrichment that shortens it revokes
+the actor's visas that would outlive it.
 
 ### Service-centric matching
 
@@ -994,7 +1003,11 @@ store keyed on `user.sub` answers on both the connect and refresh paths. Keying
 on a non-identity attribute such as `user.email` is rejected on the merits
 (mutable, reusable addresses would transfer a departed user's access) and is
 impossible anyway, because the lookup set is fixed before any store is queried.
-([zipline#22](https://github.com/org-zpr/zl-zipline/issues/22))
+([zipline#22](https://github.com/org-zpr/zl-zipline/issues/22)) On the
+`feature/vs-control-journal` branch the refresh is held to the same set: every
+lookup, at connect or on refresh, is keyed only on the actor's anchors (the
+visa service's own attributes and credential-borne claims), never on what a
+queryable store vended (zl-zipline#360).
 
 **The authenticating service keeps `user.zpr.authority`.** A decorating store
 vending any `user.*` attribute used to derive a competing authority, and the
@@ -2019,9 +2032,12 @@ approach A):
   refreshes ahead of expiry under a cap per trusted service (`refresh_cap`,
   default 8), so its cost is bounded by the cap rather than by the actor
   count, and idle actors get only what active ones leave. One refresh per
-  actor at a time coalesces concurrent lookups, and a failing source is
-  retried with backoff from 1 to 30 s. `ATTRIBUTE_REFRESH_AHEAD` is
-  unchanged. See "Attribute refresh" in `docs/VS_CONTROL_JOURNAL.md`.
+  actor at a time coalesces concurrent lookups, and a failing refresh is
+  retried with backoff from 1 to 30 s. A refresh is one enrichment of the
+  actor: every queryable service is asked by the identities of the
+  actor's anchors, and what it answers replaces everything those services
+  vended, so an attribute no longer vended is dropped whatever its expiry.
+  `ATTRIBUTE_REFRESH_AHEAD` is unchanged. See "Attribute refresh" in `docs/VS_CONTROL_JOURNAL.md`.
 
 ### Admin listener deadlines and connection cap (#267)
 
