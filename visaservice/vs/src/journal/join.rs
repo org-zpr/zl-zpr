@@ -1090,20 +1090,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The join takes no core-visa issuance lock (`core_visas::ISSUE_LOCK`), so
-    /// it completes while issuance holds it, and a holder that waited on the
-    /// applier could not deadlock it (J1's lesson; g391).
-    #[tokio::test]
-    async fn test_a_join_completes_while_issuance_holds_its_lock() {
-        let asm = Arc::new(new_assembly_for_tests(None).await);
-        let actor = make_node_actor_defexp("fd5a:5052::357a", "node-357a", "[fd5a:5052::1]:1");
-        let _issuing = crate::core_visas::lock_issuance().await;
-        let joined = tokio::time::timeout(Duration::from_secs(5), join_actor(&asm, &actor, false))
-            .await
-            .expect("the join does not wait for the issuance lock");
-        assert!(joined.unwrap().is_ok());
-    }
-
     /// A join whose enrichment began before a change notice naming its
     /// lookup identity, and applies after it, is refused and records no
     /// enrichment: the node retries with a new one.

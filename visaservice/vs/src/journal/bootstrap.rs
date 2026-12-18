@@ -160,9 +160,10 @@ impl Plan {
 
 /// Carry out the bootstrap `op` asks for (`request`) on the applier: plan,
 /// commit, apply. Takes the interim locks the old path took, in their order:
-/// the core-visa issuance lock, so no issuance for the session it ends runs
-/// alongside (`core_visas::lock_issuance`), the topology operation lock and
-/// the node commit lock, then the actor and visa stores' writes.
+/// the topology operation lock and the node commit lock, then the actor and
+/// visa stores' writes. It takes nothing core-visa issuance holds: an
+/// issuance for the session it ends overlaps its mark over the joiner, and
+/// the visa request's commit check refuses the visa (`core_visas`).
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -171,7 +172,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Bootstrap,
 ) -> Result<Committed, StoreError> {
-    let issuing = crate::core_visas::lock_issuance().await;
     let topo = asm.topo_mgr.ops().await;
     let node_commit = asm.policy_mgr.lock_node_commit().await;
     // Policy installs commit under the topology lock, so this snapshot stays
@@ -271,7 +271,7 @@ pub(super) async fn run(
     };
     let minted = apply(asm, &topo, peer, plan, &actor_writes, &visa_writes);
     info!(target: JOURNAL, "relay {}: joiner {peer} rejoins (journal position {})", request.relay, committed.position);
-    drop((actor_writes, visa_writes, node_commit, topo, issuing));
+    drop((actor_writes, visa_writes, node_commit, topo));
     request.decide(Ok(minted));
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -534,8 +534,8 @@ mod tests {
                     assert!(visas.is_empty(), "{point:?}");
                     assert_eq!(session, before, "{point:?}");
                 }
-                // The crashed service's applier holds the process-wide issuance
-                // lock while parked: let it finish, so the next one can take it.
+                // Let the crashed service's parked applier finish, so its task
+                // ends with this round.
                 resume.notify_one();
                 let _ = parked_bootstrap.await;
             }
@@ -700,10 +700,10 @@ mod tests {
 
     /// Run `issue`, a core-visa issuance or renewal of `zode`, parked after
     /// its session check, while `end` ends the session it read; return the
-    /// visas it minted that `zode` may still be granted. The session end is
-    /// given time to land while the issuance waits, as a handler's mint can
-    /// wait on the visa path; then the issuance goes on. What `end` returns
-    /// (a new connection, say) is kept until then.
+    /// visas it minted that `zode` may still be granted. The session end
+    /// lands while the issuance waits, as a handler's mint can wait on the
+    /// visa path, and never waits on the issuance; then the issuance goes on.
+    /// What `end` returns (a new connection, say) is kept until then.
     async fn minted_across<I, E, T>(asm: &Arc<Assembly>, zode: IpAddr, issue: I, end: E) -> Vec<u64>
     where
         I: std::future::Future<Output = Result<Vec<u64>, ServiceError>> + 'static,
@@ -716,14 +716,11 @@ mod tests {
             .await
             .expect("the issuance must pass its session check");
         race_gate::disarm(&zode);
-        let mut ending = tokio::task::spawn_local(end);
-        let ended = tokio::time::timeout(Duration::from_secs(2), &mut ending).await;
+        let _kept = tokio::time::timeout(Duration::from_secs(10), end)
+            .await
+            .expect("the session end must not wait on the issuance");
         resume.notify_one();
         let minted = issuing.await.unwrap().unwrap_or_default();
-        let _kept = match ended {
-            Ok(kept) => kept.unwrap(),
-            Err(_) => ending.await.unwrap(),
-        };
         minted
             .into_iter()
             .filter(|id| asm.visa_mgr.still_grantable(*id, &zode))

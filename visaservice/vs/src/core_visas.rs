@@ -102,30 +102,6 @@ pub(crate) fn is_core_flow(
     vsapi.iter().flatten().chain(vss.iter()).any(same)
 }
 
-/// Serializes core-visa issuance, so the session check and the mint run as one step: a call
-/// for a session that has been replaced in the meantime fails its session check and mints
-/// nothing. The rejoin teardown takes it too ([lock_issuance]), so it never interleaves with
-/// an issuance for the session it ends.
-///
-/// ponytail: one global lock, held across a visa request (milliseconds, bounded by
-/// `config::DEFAULT_VISA_REQ_TIMEOUT`). Issuance happens once per session start,
-/// `registerVss` and renewal; switch to per-node locks if that ever becomes a hot path.
-static ISSUE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Proof that the caller holds [ISSUE_LOCK]; see [lock_issuance].
-pub(crate) type IssueGuard = tokio::sync::MutexGuard<'static, ()>;
-
-/// Take [ISSUE_LOCK] for a step outside this module that must not interleave with core-visa
-/// issuance: the rejoin teardown (`journal::bootstrap`).
-///
-/// Lock order: this lock first, then the topology lock, then the node commit lock. Issuance
-/// mints through the visa-request pipeline while holding it, and the pipeline can take the
-/// topology lock (an attribute refresh commits under it), so never wait for this lock while
-/// holding the topology lock.
-pub(crate) async fn lock_issuance() -> IssueGuard {
-    ISSUE_LOCK.lock().await
-}
-
 /// Err unless `session` is `node`'s current VS-API session: the `zpr.session` of its stored
 /// node actor (two `None`s match, as in the VS-API handle's liveness check). A node with no
 /// stored node actor has no session at all.
@@ -161,14 +137,13 @@ pub(crate) async fn require_current_session(
 /// then expire (J5c, module docs).
 ///
 /// `session` is the VS-API session (`zpr.session`) this is issued for. If it is no longer
-/// the node's current session, nothing is minted and an error is returned: see
-/// [ISSUE_LOCK].
+/// the node's current session, nothing is minted and an error is returned; a session end
+/// after the check is caught by the visa request's commit check ([mint_for_session]).
 pub(crate) async fn issue_vsapi_visas(
     asm: &Assembly,
     node: &IpAddr,
     session: Option<&str>,
 ) -> Result<[u64; 2], ServiceError> {
-    let _issuing = ISSUE_LOCK.lock().await;
     let fts = vsapi_five_tuples(asm, node)?;
     // The forward packet's ports as a client sends them (wildcard source port); the reverse
     // is the same packet seen from the server, which policy evaluates as the reply. Both
@@ -193,7 +168,6 @@ pub(crate) async fn issue_vss_visa(
     vss_port: u16,
     session: Option<&str>,
 ) -> Result<u64, ServiceError> {
-    let _issuing = ISSUE_LOCK.lock().await;
     let ft = vss_five_tuple(asm, node, vss_port)?;
     let id = mint_for_session(asm, node, session, &ft).await?;
     info!(target: VISA, "node {node}: new VSS visa {id} (J5b)");
@@ -258,22 +232,15 @@ fn renewal_due(created: SystemTime, expires: SystemTime, now: SystemTime) -> boo
 /// nothing: it comes back through a rejoin (J10). A five-tuple with no core visa at all is
 /// skipped; issuing them is J5a/J5b's job.
 ///
-/// The issuance lock is global and every heartbeat of every node calls this, so it is taken
-/// only once something is due (g94 q2): a beat with nothing due never waits on another
-/// node's issuance. What is due is then read again under the lock, because an issuance or a
-/// rejoin may have run in between (see [ISSUE_LOCK]).
+/// The in-progress mark is read before what is due, and each renewal's visa request carries
+/// that reading, so a rejoin or a disconnect that ends the session after the read overlaps
+/// the request, whose commit check refuses the visa ([mint_for_session]).
 pub(crate) async fn renew_core_visas(
     asm: &Assembly,
     node: &IpAddr,
     vss_port: u16,
     now: SystemTime,
 ) -> Result<Vec<u64>, ServiceError> {
-    if due_renewals(asm, node, vss_port, now).await?.is_empty() {
-        return Ok(Vec::new());
-    }
-    let _issuing = ISSUE_LOCK.lock().await;
-    // The mark is read before what is due, so a session end after that read overlaps
-    // each renewal's visa request ([mint_for_session]).
     let reading = asm.journal.mark.read();
     let due = due_renewals(asm, node, vss_port, now).await?;
     #[cfg(test)]
@@ -1092,26 +1059,6 @@ pub(crate) mod tests {
         assert!(renewed.is_empty());
         let after = asm.visa_mgr.get_visa_ids_for_actors(&[zode]).await.unwrap();
         assert_eq!(after.len(), before.len());
-    }
-
-    /// The heartbeat never waits on the issuance lock when nothing is due (g94 q2): every
-    /// VSS heartbeat calls [renew_core_visas], and the lock is global, so a beat with no
-    /// renewal due must return at once even while another issuance holds it.
-    #[tokio::test]
-    async fn nothing_due_does_not_wait_for_the_issuance_lock() {
-        let (asm, _relay, zode) = build_net().await;
-        let ids = issue_all(&asm, &zode).await;
-        let at = renew_point(&asm, &ids).await - Duration::from_secs(5);
-
-        let _held = lock_issuance().await;
-        let renewed = tokio::time::timeout(
-            Duration::from_secs(2),
-            renew_core_visas(&asm, &zode, VSS_PORT, at),
-        )
-        .await
-        .expect("a beat with nothing due must not wait for the issuance lock")
-        .unwrap();
-        assert!(renewed.is_empty());
     }
 
     /// At RENEW_AT three NEW visas appear for the identical five-tuples, and the old ones are
