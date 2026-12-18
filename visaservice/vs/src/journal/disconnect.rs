@@ -91,8 +91,8 @@ impl Due {
 pub struct AskedBy {
     /// The node's ZPR address.
     pub node: IpAddr,
-    /// The node's session (its `zpr.session`) when it asked: a session of
-    /// the node that started since did not ask.
+    /// The session (`zpr.session`) the asking handle is bound to: a session
+    /// of the node that started since did not ask.
     pub session: Option<String>,
     /// Its authority over the actor ([authority_over]): an adapter that
     /// docked again since, at another node or the same one, is a new
@@ -101,13 +101,19 @@ pub struct AskedBy {
 }
 
 impl AskedBy {
-    /// The node at `node` asking now to disconnect the actor at `target`, or
-    /// `None` if it has no authority over it. The caller holds the topology
-    /// guard.
-    pub(crate) fn now(asm: &Assembly, node: IpAddr, target: IpAddr) -> Option<AskedBy> {
+    /// The node at `node`, in its session `session`, asking now to disconnect
+    /// the actor at `target`, or `None` if it has no authority over it. The
+    /// session is the one the asking handle is bound to, never the one stored
+    /// now: a handle whose node reconnected must not name the new session.
+    pub(crate) fn now(
+        asm: &Assembly,
+        node: IpAddr,
+        session: Option<String>,
+        target: IpAddr,
+    ) -> Option<AskedBy> {
         Some(AskedBy {
             node,
-            session: session_of(asm, &node),
+            session,
             authority: authority_over(asm, node, target)?,
         })
     }
@@ -115,12 +121,12 @@ impl AskedBy {
     /// Whether the node asking still could, in the same session, for the
     /// actor at `target`, judged by the applier in its plan.
     fn still_holds(&self, asm: &Assembly, target: IpAddr) -> bool {
-        AskedBy::now(asm, self.node, target).as_ref() == Some(self)
+        AskedBy::now(asm, self.node, session_of(asm, &self.node), target).as_ref() == Some(self)
     }
 }
 
 /// The session of the actor at `addr` (its `zpr.session`), if it has one.
-fn session_of(asm: &Assembly, addr: &IpAddr) -> Option<String> {
+pub(super) fn session_of(asm: &Assembly, addr: &IpAddr) -> Option<String> {
     asm.actor_mgr
         .actor_reader()
         .get_actor_by_zpr_addr(addr)

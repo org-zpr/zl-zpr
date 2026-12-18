@@ -1731,13 +1731,28 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // the safe default. Mirrors the session bindings `reauthorize` has.
         //
         // This is the handler's early check, on the memory the applier writes. The
-        // disconnect names the caller's authority and the target's session as read
-        // here, and the applier judges both again in its plan: a handle whose node
+        // disconnect names the session this handle is bound to (never the one
+        // stored now, which may be a reconnect's), the caller's authority and the
+        // target's session as read here, and the applier judges all three again
+        // in its plan: a handle whose node
         // reconnected meanwhile, or a target that rejoined or re-docked, finds the
         // disconnect superseded, and nothing of the new session is torn down.
         // A caller with no ZPR address cannot own anything; refuse.
+        #[cfg(test)]
+        if let Some(caller) = self.node.get_zpr_addr() {
+            crate::visareq_worker::race_gate::pause_if_gated(
+                caller,
+                crate::visareq_worker::race_gate::Point::BeforeDisconnectQueued,
+            )
+            .await;
+        }
         let Some(asked_by) = self.node.get_zpr_addr().and_then(|caller| {
-            crate::journal::disconnect::AskedBy::now(&self.asm, *caller, zpr_addr)
+            crate::journal::disconnect::AskedBy::now(
+                &self.asm,
+                *caller,
+                self.session.clone(),
+                zpr_addr,
+            )
         }) else {
             warn!(
                 target: API,
@@ -1772,12 +1787,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             .get_actor_by_zpr_addr(&zpr_addr)
             .ok()
             .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
-        #[cfg(test)]
-        crate::visareq_worker::race_gate::pause_if_gated(
-            &asked_by.node,
-            crate::visareq_worker::race_gate::Point::BeforeDisconnectQueued,
-        )
-        .await;
         let by = crate::journal::Requester::Node(asked_by.node);
         let request = crate::journal::Disconnect {
             asked_by: Some(asked_by),
@@ -4086,10 +4095,12 @@ mod tests {
                 .await;
         }
 
-        /// Round 14, on the journal (J6): a handle whose node reconnected between
-        /// the `notifyDisconnect` handler's reads and the disconnect's plan is
-        /// refused with `authRequired`: the plan finds the session it named ended
-        /// and supersedes the disconnect, so nothing of the new session is torn
+        /// Round 14, on the journal (J6): a handle whose node reconnected after
+        /// the `notifyDisconnect` handler's liveness gate, before it reads the
+        /// caller's authority, is refused with `authRequired`: the disconnect
+        /// names the session the handle is bound to, not the one stored when
+        /// the handler reads, so the plan finds that session ended and
+        /// supersedes the disconnect, and nothing of the new session is torn
         /// down.
         #[tokio::test]
         async fn notify_disconnect_from_a_superseded_handle_is_refused() {

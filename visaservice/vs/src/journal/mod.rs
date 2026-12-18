@@ -1959,7 +1959,15 @@ mod tests {
     /// what `notifyDisconnect` reads before it queues the disconnect.
     fn node_asks_to_disconnect(asm: &Assembly, caller: IpAddr, adapter: IpAddr) -> Disconnect {
         Disconnect {
-            asked_by: Some(disconnect::AskedBy::now(asm, caller, adapter).expect("in scope")),
+            asked_by: Some(
+                disconnect::AskedBy::now(
+                    asm,
+                    caller,
+                    disconnect::session_of(asm, &caller),
+                    adapter,
+                )
+                .expect("in scope"),
+            ),
             ..Disconnect::of(adapter, None, DisconnectReason::Admin)
         }
     }

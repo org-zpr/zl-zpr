@@ -981,9 +981,9 @@ pub(crate) mod race_gate {
         AfterApply,
         /// `VisaMgr::get_pending_visas_for_node`, after the pending rows are read.
         AfterPendingSnapshot,
-        /// The `notifyDisconnect` handler, after it read the caller's authority
-        /// and the target's session and before it queues the disconnect, keyed
-        /// by the caller.
+        /// The `notifyDisconnect` handler, after its liveness gate and before it
+        /// reads the caller's authority and the target's session, keyed by the
+        /// caller.
         BeforeDisconnectQueued,
         /// The `ping` handler, after it found the node's VSS and before it
         /// checks whether the node has a live worker.
