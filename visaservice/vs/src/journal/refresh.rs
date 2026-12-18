@@ -1567,7 +1567,9 @@ mod tests {
     /// the trusted services ([crate::test_helpers::assert_kept_unknown_node_is_due]):
     /// whatever the change, a node the install keeps with unknown attributes
     /// is due for a refresh after the publish. Each row runs with the node
-    /// fresh, and with its answer past its validity.
+    /// fresh, and with its answer past its validity, and states what the
+    /// install does with the node, so a node wrongly judged or wrongly kept
+    /// fails the row as well.
     #[tokio::test]
     async fn test_a_node_an_install_keeps_unknown_is_due_for_every_change() {
         let red = Some(("user.color", "red"));
@@ -1576,31 +1578,66 @@ mod tests {
             id: "otherfile",
             ..attrfile_spec(3600)
         };
-        let rows: Vec<(&str, Vec<crate::test_helpers::TrustedServiceSpec>, bool)> = vec![
-            (
+        /// One kind of change: the candidate's trusted services, whether the
+        /// install applies, whether it keeps the node, and whether a node it
+        /// keeps is unknown after the publish when it was fresh before the
+        /// install (every node it keeps is unknown when it was stale). After
+        /// an add the node is unknown though the install judged it: it has
+        /// not asked the added service yet.
+        struct Row<'a> {
+            name: &'a str,
+            specs: Vec<crate::test_helpers::TrustedServiceSpec<'a>>,
+            applies: bool,
+            keeps: bool,
+            unknown_after: bool,
+        }
+        let row = |name, specs, applies, keeps, unknown_after| Row {
+            name,
+            specs,
+            applies,
+            keeps,
+            unknown_after,
+        };
+        let rows = [
+            row(
                 "add",
                 vec![attrfile_spec(3600), idp_spec(3600), other],
                 true,
+                true,
+                true,
             ),
-            ("drop", vec![idp_spec(3600)], true),
-            (
+            row("drop", vec![idp_spec(3600)], true, false, false),
+            row(
                 "rebuild queryable",
                 vec![attrfile_spec(7200), idp_spec(3600)],
                 true,
+                true,
+                true,
             ),
-            (
+            row(
                 "rebuild credential",
                 vec![attrfile_spec(3600), idp_spec(7200)],
                 true,
+                true,
+                false,
             ),
-            (
+            row(
                 "kind change",
                 vec![attrfile_as_oidc(), idp_spec(3600)],
                 false,
+                true,
+                false,
             ),
-            ("none left", vec![], true),
+            row("none left", vec![], true, false, false),
         ];
-        for (name, specs, applies) in &rows {
+        for Row {
+            name,
+            specs,
+            applies,
+            keeps,
+            unknown_after,
+        } in &rows
+        {
             for stale in [false, true] {
                 eprintln!("row: {name}, stale: {stale}");
                 let dir = tempfile::tempdir().unwrap();
@@ -1636,8 +1673,13 @@ mod tests {
                 )
                 .await;
                 assert_eq!(result.is_ok(), *applies, "{result:?}");
-                if asm.topo_mgr.has_node(&node) && !crate::test_helpers::fresh(&asm, &node) {
+                if !*keeps {
+                    assert!(torn_down(&asm, &node).await, "the install tears it down");
+                } else if stale || *unknown_after {
                     crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
+                } else {
+                    assert!(asm.topo_mgr.has_node(&node), "the install keeps it");
+                    assert!(crate::test_helpers::fresh(&asm, &node), "known");
                 }
             }
         }
