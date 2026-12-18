@@ -360,20 +360,53 @@ For the J4 and J5 plans to take in before they start:
   lifetime for it holds for `MIN_ATTRIBUTE_TTL`, a default still to be
   decided.
 
+#### What J6a found (checkpoint note for J6b and J6c)
+
+- **A visa request's mark reading travels with it.** Core-visa issuance
+  read its session, or what was due, before the visa path read the mark,
+  so the issuance lock alone kept a bootstrap from letting a stale core
+  visa through, and nothing did for an `open` or a caller that gave up.
+  The reading is now taken by whoever reads the first input and held to
+  the commit check; the lock is gone. J6b and J6c can rely on it: no
+  writer outside the applier is left, and every operation that can
+  invalidate a visa has a test storing one across it.
+- **Removing the node commit lock needed one change in memory.** A login
+  nonce minted by a handle of an ended session could sweep the nonces of
+  the new one; a mint for an older session than one the actor holds
+  nonces for is now refused. Node session state did not change.
+- **A refused departure check is dropped on the applier.** The handler's
+  write of a failed removal moved into the disconnect's apply.
+- **Startup is the one writer outside the applier,** and a failed startup
+  write fails the start: nothing repairs a store write outside the
+  journal any more (the actor store's unsure-key repair is gone).
+- **The fence covers the visa store and the housekeeper.** Visa store
+  writes go out fenced on the applier's connection, one call at a time.
+  J6c's measurements should include visa issuance under a busy applier.
+- **For J6c's docs pass:** `docs/VISA_SERVICE.md`, `docs/ROUTING.md` and
+  `docs/ZODE_LINKS.md` still cite the removed locks (`TopoOps`, the node
+  commit lock, `ISSUE_LOCK`, `settle`).
+
 ### Interim rule while paths move
 
-Between J1 and J6, some control paths run on the applier and others still
-run in their request handlers under the old locks. Until a path moves, the
-applier takes whichever old locks that path still needs to keep the two
-apart, in the existing lock order. J6 deletes them. No step adds a new lock.
+Between J1 and J6, some control paths ran on the applier and others still
+ran in their request handlers under the old locks. Until a path moved, the
+applier took whichever old locks that path still needed to keep the two
+apart, in the existing lock order. No step added a new lock.
 
-What each step left, so far:
+**Nothing is left (J6a).** Every control path is on the applier, and J6a
+deleted the old locks: the topology operation lock, the node commit lock
+and the core-visa issuance lock. Each operation holds only the actor and
+visa stores' write guards, from its plan to its apply, and only those it
+writes through (a reauthorize that can revoke nothing holds no visa
+write; an install another one overtook holds neither). Callers hold none
+of them while they queue. The entries below record what each step left
+before that.
 
-- **Every operation on the applier** takes, in this order, the topology
+- **J2:** every operation on the applier took, in this order, the topology
   operation lock, the node commit lock, then the actor and visa stores'
   write locks (`backing`), across its plan, commit and apply; a bootstrap
-  request takes the core-visa issuance lock before them (J2). Callers
-  release every one of them before they queue.
+  request took the core-visa issuance lock before them. Callers released
+  every one of them before they queued.
 - **J3a:** the denylist's add, removal and clear take the same locks as the
   disconnect, and no other. The applier's apply is the denylist's only
   writer, and every admission decides against it in its plan, so no

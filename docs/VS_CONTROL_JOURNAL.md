@@ -462,6 +462,27 @@ must not outlive the change. The rule:
   most frequent control operation, so a global check would refuse every
   visa request in flight on each one.
 
+- **The reading travels with the request.** Whoever reads the first input
+  of a visa decision takes the reading, and the request holds it until its
+  commit check: the VS-API handler for a node's request, the issuance of a
+  node's core visas before its session check. A reading keeps the record
+  of every operation that ended after it began, so a caller that gives up
+  while the visa path still works does not lose the operations that
+  overlapped it.
+- **Every writer is covered.** The applier is the one writer of what a
+  visa decision reads, and each operation that can make a visa
+  unacceptable raises the mark over what it can invalidate: a join, an
+  `open`, a bootstrap request and a disconnect over the node or actor
+  whose session they end (and a bootstrap and a disconnect over its
+  links), a connect that writes over the address its actor carries, a
+  reauthorize that may revoke over its actor, a denylist add that removes
+  actors over them, a link-state report over the links it revokes visas
+  on, a refresh result, an attribute deadline and a change notice over the
+  actors they make unknown, a flush and a policy install over every visa.
+  For each, a test stores a visa across the operation, with the request's
+  reading taken before its plan, and checks that the commit check refuses
+  it for the mark and for no other reason.
+
 Today's revocation ledger, its obligations and its reconciler exist to
 connect a state write to its later revocation sweep. With the revocation in
 the same commit as its cause, that connection is the commit itself. Only the
@@ -588,23 +609,27 @@ wire. The exact fields are left to the builder.
 
 These mechanisms exist to coordinate concurrent control paths or to repair
 interrupted ones. The journal makes each unnecessary, and none survives the
-change:
+change. The step that removed each is in brackets:
 
-- the policy install lock (`PolicyMgr::update_lock`), the topology operation
-  lock (`TopoOps`), the node commit lock with `recheck_before_commit`, and the
-  lock order among them;
-- the actor store's `backing` lock as a coordination point, `settle`, and the
-  post-commit step;
-- the renewal marker (`SelfRenewals`);
-- undo records (`AuthenticateUndo`) and best-effort cleanups;
+- the policy install lock (`PolicyMgr::update_lock`) [J3b], the topology
+  operation lock (`TopoOps`) and the node commit lock [J6a], with
+  `recheck_before_commit` [J2b], and the lock order among them [J6a];
+- the core-visa issuance lock (`ISSUE_LOCK`) [J6a]: a visa request's mark
+  reading, taken before its first read, covers issuance across a session
+  end;
+- the actor store's `backing` lock as a coordination point, `settle`, the
+  unsure-key repair and the post-commit step [J6a]. `backing` stays as the
+  image's guard from a write's plan to its apply;
+- the renewal marker (`SelfRenewals`) [J5b];
+- undo records (`AuthenticateUndo`) and best-effort cleanups [J2a];
 - the revocation ledger, its obligations, its read/write barrier and its
-  reconciler (`VsEvent::Reconcile`). Its generation counter stays, as the
-  applier's in-progress mark (see "Keeping the two paths consistent");
-- worker generations for VSS workers;
+  reconciler (`VsEvent::Reconcile`) [J5b]. Its generation counter stays, as
+  the applier's in-progress mark (see "Keeping the two paths consistent");
+- worker generations for VSS workers [J4b];
 - attribute refresh during a visa request (`refresh_expired_attributes` on
-  the request path). This reverses the current design: a visa request that
-  today would wait for a refresh and then answer yes will instead answer no
-  and nudge the housekeeper.
+  the request path) [J5b]. This reverses the earlier design: a visa request
+  that would have waited for a refresh and then answered yes now answers no
+  and nudges the housekeeper.
 
 ## Testing
 
@@ -747,7 +772,7 @@ to the control path keeps them passing:
   retried later. Anything else answers the same way every time. A read the
   plan needs that fails so (a docking record that does not decode) rejects
   the operation; it is committed as rejected rather than retried forever
-  under the interim locks.
+  while every operation behind it waits.
 - **A commit the store answers with an error stops the applier (J1, PR
   review).** MULTI/EXEC does not roll back: a command that fails inside the
   transaction (a key of the wrong type) leaves the others applied, so the
@@ -922,9 +947,10 @@ to the control path keeps them passing:
   joiner's other installed copies back to pending install, gives a joiner
   that still has a session a new one with its substrate claim from the
   observation, and mints the pair; one commit writes all of it, and the
-  observation, the pair state and the link reports follow at apply. Until
-  core-visa issuance moves off its global lock, the applier takes that lock
-  for the bootstrap, as the old path did (interim rule).
+  observation, the pair state and the link reports follow at apply. It
+  waits on nothing core-visa issuance holds: an issuance for the session it
+  ends overlaps its mark, and the commit check refuses the visa (J6a; the
+  global issuance lock it took until then is gone).
 - **`registerVss` is one operation (J2).** The handler prepares the VSS visa
   on the visa path first, so a registration whose visa cannot be issued
   changes nothing; the operation checks the session, records
@@ -1848,15 +1874,15 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   only writer. The commit check refuses an overlapped visa request (Design
   decisions, above). The revocation ledger is gone (J5b): every operation
   that invalidates visas revokes in its own commit.
-- Interim rule: the applier takes the topology operation lock, the node
-  commit lock and the actor and visa stores' write locks around each
-  operation, in that order, and the core-visa issuance lock before them for
-  a bootstrap request. A caller never waits for the applier while it holds
-  one of them: the departure check, `notifyDisconnect`, the VS-API
-  handlers and the admin handlers release their guards before they queue.
-- Known gaps, left to later steps: a re-registration that fails to get its VSS
-  visa has already replaced the node's VSS worker, and the node registers
-  again; a join reads its peers' node records one round trip each.
+- No lock is left between control paths (J6a, org-zpr/zl-zipline#361): the
+  applier is the one writer of control state, and it holds only the actor
+  and visa stores' write guards from a plan to its apply. The visa
+  store's writes and every journal commit are fenced on the instance lock
+  (Design decisions, "The takeover window is closed"); the housekeeper
+  writes nothing itself; a startup write that fails fails the start.
+- Known gap, left to a later step: a re-registration that fails to get its
+  VSS visa has already replaced the node's VSS worker, and the node
+  registers again.
 - The denylist is on the applier (J3a, org-zpr/zl-zipline#358): held in
   memory, changed by three admin operations, checked in every admission
   plan; an add removes what its CN admitted in its own commit (Design
