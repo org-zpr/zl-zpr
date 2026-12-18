@@ -47,7 +47,7 @@ use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, PreparedPolicy};
-use crate::topology_mgr::{LinkPlan, TopoOps};
+use crate::topology_mgr::LinkPlan;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::visa_verdict;
 
@@ -252,12 +252,11 @@ struct Applied {
 }
 
 /// Carry out the install `op` asks for (`request`) on the applier: plan,
-/// commit, apply. Takes the interim locks in the order the disconnect takes
-/// them (`journal::disconnect::run`): the topology operation lock and the
-/// node commit lock, then puts up the mark over every visa, reads what the
+/// commit, apply. It puts up the mark over every visa, reads what the
 /// plan needs, and holds the actor and visa stores' writes. An install
 /// another one overtook since it was prepared is answered Superseded before
-/// the mark goes up or anything is read: it changes no visa.
+/// the mark goes up or anything is read, and holds no write: it changes no
+/// visa.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -266,8 +265,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Install,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let prepared = request
         .prepared
         .lock()
@@ -284,12 +281,16 @@ pub(super) async fn run(
     // is applied measure that window.
     let in_progress = (!overtaken).then(|| asm.journal.mark.begin(Scope::All));
     let started = Instant::now();
+    // An overtaken install writes nothing but its outcome: it reads nothing
+    // and holds no write across its commit.
     let reads = match overtaken {
         true => None,
-        false => Some(read(asm).await),
+        false => Some((
+            read(asm).await,
+            asm.actor_mgr.hold_actor_writes().await,
+            asm.visa_mgr.hold_visa_writes().await,
+        )),
     };
-    let actor_writes = asm.actor_mgr.hold_actor_writes().await;
-    let visa_writes = asm.visa_mgr.hold_visa_writes().await;
 
     let mut plan = match (&prepared, &reads) {
         (Some(prepared), None) => Plan::none(Outcome::Superseded(
@@ -298,14 +299,13 @@ pub(super) async fn run(
                 .into(),
         )),
         (None, None) => Plan::none(Outcome::Superseded(SUPERSEDED.into())),
-        (Some(prepared), Some(Ok(reads))) => plan(
+        (Some(prepared), Some((Ok(reads), actor_writes, visa_writes))) => plan(
             asm,
-            &topo,
             prepared,
             request.prepared_at,
             reads,
-            &actor_writes,
-            &visa_writes,
+            actor_writes,
+            visa_writes,
         ),
         // Not expected: the applier carries an operation out once.
         (None, _) => Plan::none(Outcome::Rejected(
@@ -313,7 +313,7 @@ pub(super) async fn run(
         )),
         // The reason is published (`GET /admin/journal`): the store's error
         // goes to the log only.
-        (Some(_), Some(Err(e))) => {
+        (Some(_), Some((Err(e), _, _))) => {
             warn!(target: JOURNAL, "cannot read what a policy install needs: {e}");
             Plan::none(Outcome::Rejected(
                 "the state the policy install needs cannot be read".into(),
@@ -399,20 +399,19 @@ pub(super) async fn run(
     )
     .await;
 
-    match (plan.applied, prepared) {
-        (Some(applied), Some(prepared)) => {
+    match (plan.applied, prepared, &reads) {
+        (Some(applied), Some(prepared), Some((_, actor_writes, visa_writes))) => {
             let vinst = prepared.vinst();
             for node in &applied.teardown.targets {
                 log_disconnected(node, DisconnectReason::Admin, committed.position);
             }
             apply(
                 asm,
-                &topo,
                 applied,
                 prepared,
                 committed.position,
-                &actor_writes,
-                &visa_writes,
+                actor_writes,
+                visa_writes,
             );
             let applied = started.elapsed();
             info!(target: JOURNAL, "policy installed, vinst={vinst} (journal position {}): plan {planned:?}, commit {:?}, apply {:?}", committed.position, commit_done - planned, applied - commit_done);
@@ -469,7 +468,6 @@ pub(super) async fn run(
 #[allow(clippy::too_many_arguments)]
 fn plan(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     prepared: &PreparedPolicy,
     prepared_at: u64,
     reads: &Reads,
@@ -631,7 +629,7 @@ fn plan(
         Ok(LinkPlan::transit_only(&candidate))
     } else {
         asm.topo_mgr
-            .plan_policy_links(topo, &candidate, &kept, &reads.edges)
+            .plan_policy_links(&candidate, &kept, &reads.edges)
     };
     let mut links = match links {
         Ok(links) => links,
@@ -669,7 +667,6 @@ fn plan(
         .collect();
     let teardown = match plan_teardown(
         asm,
-        topo,
         &targets,
         actor_writes,
         visa_writes,
@@ -868,7 +865,6 @@ pub(super) fn rejected_by(ectx: &EvalContext, actor: &Actor) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn apply(
     asm: &Arc<Assembly>,
-    topo: &TopoOps<'_>,
     applied: Applied,
     prepared: PreparedPolicy,
     position: u64,
@@ -880,9 +876,9 @@ fn apply(
     for _ in 0..rejected {
         asm.counters.incr(CounterType::HostnameClaimRejected);
     }
-    apply_teardown(asm, topo, applied.teardown, actor_writes, visa_writes);
+    apply_teardown(asm, applied.teardown, actor_writes, visa_writes);
     let links_down = applied.links.links_down.clone();
-    let report = asm.topo_mgr.apply_policy_links(topo, applied.links);
+    let report = asm.topo_mgr.apply_policy_links(applied.links);
     info!(target: JOURNAL, "policy install vinst={vinst}: links removed={} updated={} repaired={} orphaned={}, {} visa(s) revoked", report.links_removed, report.links_updated, report.links_repaired, report.orphaned_nodes.len(), applied.revoked);
     // A node the new links cut off from the visa service gets nothing more
     // over them (zl-zipline#252): every call would wait out its RPC timeout. Its
@@ -1914,6 +1910,43 @@ pub(crate) mod tests {
         );
     }
 
+    /// An install another one overtook holds no write across its commit: a
+    /// visa write and an actor write wait for no such install.
+    #[tokio::test]
+    async fn test_a_superseded_install_holds_no_write() {
+        let (asm, _db, _node, _visa) = fixture("fd5a:5052:3b::42").await;
+        let first = prepared_op(&asm, make_node_join_policy(None), OpId::mint()).await;
+        let id = OpId::mint();
+        let second = prepared_op(&asm, make_node_join_policy(None), id).await;
+        assert_eq!(
+            asm.journal.submit(&asm, first).await.unwrap().outcome,
+            Outcome::Applied
+        );
+        let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
+        let superseded = tokio::spawn({
+            let asm = asm.clone();
+            async move { asm.journal.submit(&asm, second).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the install must reach its plan");
+        race_gate::disarm(&id.gate_addr());
+        let wait = Duration::from_secs(1);
+        let visa_free = tokio::time::timeout(wait, asm.visa_mgr.hold_visa_writes())
+            .await
+            .is_ok();
+        let actor_free = tokio::time::timeout(wait, asm.actor_mgr.hold_actor_writes())
+            .await
+            .is_ok();
+        resume.notify_one();
+        assert_eq!(
+            superseded.await.unwrap().unwrap().outcome,
+            Outcome::Superseded(SUPERSEDED.into())
+        );
+        assert!(visa_free, "a visa write waited for a superseded install");
+        assert!(actor_free, "an actor write waited for a superseded install");
+    }
+
     /// Freshness is held in memory only, so a start trusts none of it. Here
     /// the attribute a live visa relies on is withdrawn from the file store's
     /// data with no flush or notice, and the visa is still live when the
@@ -1988,7 +2021,8 @@ pub(crate) mod tests {
     async fn test_a_visa_decided_across_an_install_is_refused() {
         let (asm, _db, node, _visa) = fixture("fd5a:5052:3b::8").await;
         let other: IpAddr = "fd5a:5052:3b::9".parse().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let id = OpId::mint();
         let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
         let op = prepared_op(&asm, make_node_join_policy(None), id).await;
@@ -2002,8 +2036,10 @@ pub(crate) mod tests {
         race_gate::disarm(&id.gate_addr());
         assert!(asm.journal.mark.overlapped_endpoints(start, &[node]));
         assert!(asm.journal.mark.overlapped_endpoints(start, &[other]));
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
         resume.notify_one();
         installing.await.unwrap().unwrap();
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
     }
 
     /// Every connected node the policy approves is kept, and with no node
@@ -2529,13 +2565,8 @@ pub(crate) mod tests {
                     lost: 0,
                 })
                 .collect();
-            asm.topo_mgr.record_link_states_with_cns(
-                &asm.topo_mgr.ops_now(),
-                reporter,
-                None,
-                peers,
-                &cn_of,
-            );
+            asm.topo_mgr
+                .record_link_states_with_cns(reporter, None, peers, &cn_of);
         }
         let (zode_tx, zode_rx) = mpsc::channel::<crate::vss::VssCmd>(16);
         asm.node_topologies.serve_for_test(&asm, nodes[1], zode_tx);

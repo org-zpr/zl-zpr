@@ -52,8 +52,9 @@ pub(crate) enum MintError {
     QuotaExceeded,
     /// The OS random source failed; no nonce was issued.
     Random(String),
-    /// The calling handle's session is no longer the node's current one (set
-    /// by the `getLoginNonce` handler, never by the store itself).
+    /// The calling handle's session is no longer the node's current one: the
+    /// `getLoginNonce` handler's check found another session stored, or the
+    /// store holds nonces of the node under a later session.
     StaleSession,
 }
 
@@ -103,7 +104,10 @@ impl LoginNonceStore {
     /// seconds so the `LoginNonce.expiresAt` the caller sends (unix seconds)
     /// names exactly the instant the store enforces. Fails with
     /// [MintError::QuotaExceeded] when this actor session already holds
-    /// `max_per_actor` unexpired nonces.
+    /// `max_per_actor` unexpired nonces, and with [MintError::StaleSession] when
+    /// `actor` holds nonces under a later session (session epochs are log
+    /// positions, so they only go up): the caller's handle was superseded by a
+    /// reconnect, and its mint sweeps nothing of the new session's.
     pub(crate) fn mint(
         &self,
         actor: IpAddr,
@@ -112,6 +116,13 @@ impl LoginNonceStore {
     ) -> Result<(String, SystemTime), MintError> {
         let mut entries = self.lock();
         Self::sweep(&mut entries, now);
+        let epoch = crate::link_state::session_epoch(Some(session));
+        if entries
+            .values()
+            .any(|e| e.actor == actor && crate::link_state::session_epoch(Some(&e.session)) > epoch)
+        {
+            return Err(MintError::StaleSession);
+        }
         // Entries this actor holds under an older session can never be used
         // again (consume checks the session), so drop them rather than let
         // them count against the new session's quota.
@@ -253,6 +264,20 @@ mod tests {
         s.consume(nonce, actor, session, now)
             .map(Reservation::spend)
             .is_some()
+    }
+
+    /// A mint for a session older than one the actor already holds nonces
+    /// under -- from a handle a reconnect superseded after its session check --
+    /// is refused and sweeps nothing: the new session's nonces stay usable.
+    #[test]
+    fn a_mint_for_an_older_session_is_refused_and_keeps_the_newer_nonces() {
+        let s = store();
+        let (newer, _) = s.mint(A, "8", t0()).unwrap();
+        assert_eq!(s.mint(A, "7", t0()), Err(MintError::StaleSession));
+        assert!(
+            spend(&s, &newer, A, "8", t0()),
+            "the new session's nonce survives"
+        );
     }
 
     #[test]

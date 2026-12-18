@@ -173,42 +173,6 @@ pub struct PolicyMgr {
     /// journal (an install writes it in its own commit).
     #[cfg(test)]
     repo: db::PolicyRepo,
-    /// The node commit lock (zl-zipline#232, #63 review): every writer of a
-    /// node's own actor -- `reauthorize` of its own actor, the node
-    /// `authenticate` persist, `open`, the login-nonce mint, a node's
-    /// attribute-refresh write and a disconnect's actor removal -- holds it
-    /// through its write, and checks just before committing that the actor
-    /// it prepared from is still the one stored (for the operations on the
-    /// journal's applier, such as `reauthorize`, in the operation's plan). So do the two writes of any actor computed from
-    /// an earlier read of it (zl-zipline#322): a docked actor's `reauthorize`
-    /// and every attribute-refresh write, which commit only over the actor
-    /// they read. `open`, the mint and a disconnect also hold it
-    /// from the read their write is based on; the others prepare without it
-    /// (authentication, blob validation, the trusted-service fetch) and take it
-    /// to commit, where the recheck rejects a preparation that went stale
-    /// (zl-zipline#247) -- `reauthorize` also takes it briefly to load the
-    /// actor, so it never reads a write half done. No holder does network work
-    /// under it. A policy install
-    /// (`journal::install`) takes it too, on the journal's applier, so an install
-    /// is serialized with that recheck and write: it lands either before the
-    /// recheck (which then sees the new generation) or after the write (which
-    /// the install's plan then sees).
-    ///
-    /// **Lock order (with #224's topology operation lock, [crate::topology_mgr::TopoOps]):**
-    /// topology lock -> `node_commit_lock`. A path that holds
-    /// the topology guard may take this lock (a policy install, the node
-    /// `authenticate` persist, `open`, a disconnect's actor removal, a node's
-    /// refresh commit); a path that holds this lock must never wait for the
-    /// topology guard -- so `reauthorize`, which holds it from its recheck
-    /// through its write, releases it before any disconnect -- otherwise each
-    /// could wait for the other forever.
-    /// ponytail: one global lock; per-address locks if node commits become
-    /// frequent (today: Zode logins/logouts, node authentications, refreshes).
-    ///
-    /// Take it with [PolicyMgr::lock_node_commit], which also settles the actor
-    /// store: actor writes run detached (zl-zipline#327), so a holder cancelled
-    /// mid-write may have released it with its write still in flight.
-    pub(crate) node_commit_lock: tokio::sync::Mutex<()>,
     resolver: PolicyResolver,
     ts_mgr: Arc<TrustedServicesMgr>,
     /// Directory holding the `<service-id>.json` files for `api=file` trusted services.
@@ -888,7 +852,6 @@ impl PolicyMgr {
             state: ArcSwap::new(state),
             #[cfg(test)]
             repo,
-            node_commit_lock: tokio::sync::Mutex::new(()),
             resolver,
             ts_mgr,
             file_ts_dir,
@@ -905,20 +868,6 @@ impl PolicyMgr {
         self.ts_mgr
             .update_services_with_oidc(state.trusted_services.clone(), state.oidc_services.clone());
         self.state.store(state);
-    }
-
-    /// Take the node commit lock ([PolicyMgr::node_commit_lock]), then wait
-    /// for every actor write already in flight to land ([db::ActorReader::settle]),
-    /// so the holder's recheck reads the actor a cancelled holder's detached
-    /// write left behind (zl-zipline#327). A failed settle repair is logged and
-    /// the lock is granted anyway: memory is authoritative for the recheck, and
-    /// the holder's own write repairs the unsure keys too.
-    pub(crate) async fn lock_node_commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        let guard = self.node_commit_lock.lock().await;
-        if let Err(e) = self.actor_reader.settle().await {
-            warn!(target: MAIN, "actor store repair failed under the node commit lock: {e}");
-        }
-        guard
     }
 
     /// A consistent snapshot of policy, container, and resolved links taken in

@@ -71,9 +71,8 @@ struct Plan {
 /// Carry out the report `op` asks for (`report`) on the applier: plan,
 /// commit, apply.
 ///
-/// Interim rule (`docs/plans/2026-12-11-vs-control-journal.md`): under the
-/// topology operation lock, so no join, disconnect or install changes the
-/// router between the plan's preview of the links the report takes down and
+/// On the applier, so no join, disconnect or install changes the router
+/// between the plan's preview of the links the report takes down and
 /// the apply that takes them down. The mark over those links goes up before
 /// the visa set is read, and the visa store's writes are held from then
 /// through the apply.
@@ -85,7 +84,6 @@ pub(super) async fn run(
     op: &Operation,
     report: &LinkStates,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
     let epoch = session_epoch(report.session.as_deref());
     let current_policy = || asm.policy_mgr.get_current_snapshot();
     let checked = check(asm, report, epoch);
@@ -96,7 +94,7 @@ pub(super) async fn run(
             let entries = current_attempts(asm, report);
             let went_down: HashSet<(IpAddr, IpAddr)> = asm
                 .topo_mgr
-                .links_a_report_takes_down(&topo, &report.reporter, &entries, &current_policy)
+                .links_a_report_takes_down(&report.reporter, &entries, &current_policy)
                 .into_iter()
                 .map(|(a, b)| pair_key(a, b))
                 .collect();
@@ -158,7 +156,7 @@ pub(super) async fn run(
 
     match plan {
         Some(plan) if committed.outcome == Outcome::Applied => {
-            apply(asm, &topo, report, epoch, plan, &visa_writes);
+            apply(asm, report, epoch, plan, &visa_writes);
         }
         _ => {
             debug!(target: JOURNAL, "link-state report {} of {} at position {}: {:?}", report.seq, report.reporter, committed.position, committed.outcome);
@@ -283,7 +281,6 @@ fn about(report: &LinkStates, epoch: u64, plan: Option<&Plan>) -> About {
 /// reported `down` (org-zpr/zl-zipline#284).
 fn apply(
     asm: &Arc<Assembly>,
-    topo: &crate::topology_mgr::TopoOps<'_>,
     report: &LinkStates,
     epoch: u64,
     plan: Plan,
@@ -293,14 +290,13 @@ fn apply(
     visa_writes.apply(plan.revocation);
     let current_policy = || asm.policy_mgr.get_current_snapshot();
     let changes = asm.topo_mgr.record_link_states(
-        topo,
         &report.reporter,
         report.session.as_deref(),
         plan.entries,
         &current_policy,
     );
     asm.topo_mgr
-        .record_report(topo, report.reporter, epoch, report.seq);
+        .record_report(report.reporter, epoch, report.seq);
     if !plan.went_down.is_empty() {
         debug!(target: JOURNAL, "link-state report {} of {}: links {:?} down, {revoked} visa(s) revoked", report.seq, report.reporter, plan.went_down);
     }
@@ -309,7 +305,7 @@ fn apply(
     }
     let lost = changes.went_down.iter().flat_map(|(a, b)| [*a, *b]);
     for node in lost.chain(changes.newly_down.iter().copied()) {
-        crate::vsapi_worker::schedule_departure_check(asm, topo, node);
+        crate::vsapi_worker::schedule_departure_check(asm, node);
     }
 }
 
@@ -443,8 +439,7 @@ mod tests {
             assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
 
             {
-                let topo = h.asm.topo_mgr.ops().await;
-                h.asm.topo_mgr.clear_failed_pairs_for(&topo, &a);
+                h.asm.topo_mgr.clear_failed_pairs_for(&a);
             }
             h.asm
                 .node_topologies
@@ -756,6 +751,57 @@ mod tests {
                 .await
                 .unwrap();
             assert!(pending.contains(&visa));
+            assert!(h.asm.topo_mgr.link_up(&a, &b), "the link is up");
+        })
+        .await;
+    }
+
+    /// A visa over a link, decided before the plan of a report that revokes
+    /// the visas over the link and stored across it, is refused by the mark.
+    /// The report is an `up` naming a loss: it leaves the link up, so the
+    /// visa's route check passes and only the mark ([Scope::Links]) can
+    /// refuse it. (Across a `down`, the route check refuses it first.)
+    #[tokio::test]
+    async fn test_a_visa_stored_across_a_report_revoking_its_link_is_refused() {
+        local(async {
+            let (h, _net, nodes) = settled(30).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            report(&h.asm, a, next_report_seq(), a_sees_b(LinkState::Up, 0)).await;
+            let route = h.asm.topo_mgr.get_best_route(&a, &b).unwrap();
+            let flow =
+                zpr::vsapi_types::PacketDesc::new_tcp(&a.to_string(), &b.to_string(), 1234, 80)
+                    .unwrap();
+            let vinst = h.asm.policy_mgr.get_current_snapshot().vinst();
+            let reading = h.asm.journal.mark.read();
+
+            let mut lost = a_sees_b(LinkState::Up, 0);
+            lost[1].lost = 5;
+            let (parked, resume) = race_gate::arm(a, race_gate::Point::AfterPlan);
+            let caller = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move { report(&asm, a, next_report_seq(), lost).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the report must reach its plan");
+            race_gate::disarm(&a);
+            let stored = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move {
+                    crate::test_helpers::try_create_visa_on_route_read_at(
+                        &asm,
+                        &a,
+                        &flow,
+                        vinst,
+                        &route,
+                        reading.start(),
+                    )
+                    .await
+                }
+            });
+            resume.notify_one();
+            assert_eq!(caller.await.unwrap(), Outcome::Applied);
+            crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
             assert!(h.asm.topo_mgr.link_up(&a, &b), "the link is up");
         })
         .await;

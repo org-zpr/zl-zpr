@@ -87,8 +87,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Open,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let in_progress = asm.journal.mark.begin(Scope::Actors([request.addr].into()));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
 
@@ -132,7 +130,7 @@ pub(super) async fn run(
         // A session reconnect is a pair change (failed pairs cleared, R13a;
         // pair keys rotated; the LAN candidate recorded). The refresh after
         // the open tells the peers.
-        crate::vsapi_worker::session_start_pair_change(asm, &topo, &request.addr, request.lan_addr);
+        crate::vsapi_worker::session_start_pair_change(asm, &request.addr, request.lan_addr);
         info!(target: JOURNAL, "node {} resumed its session (journal position {})", request.addr, committed.position);
         let _ = request.opened.set(Joined { actor });
     } else {
@@ -227,6 +225,28 @@ mod tests {
         let mut table = crate::link_state::LinkStateTable::default();
         assert!(table.accept_session(node, Some(&joined_epoch.to_string())));
         assert!(table.accept_session(node, actor_session(&opened.actor)));
+    }
+
+    /// An open parked after its plan has the mark up over its node: a visa
+    /// of the node decided before the plan and stored across it is refused
+    /// at its commit check.
+    #[tokio::test]
+    async fn test_a_visa_stored_across_an_open_is_refused() {
+        let (asm, _db, node) = joined("fd5a:5052::35a6").await;
+        let reading = asm.journal.mark.read();
+        let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
+        let opening = tokio::spawn({
+            let asm = asm.clone();
+            async move { open(&asm, Open::new(node, None)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the open must reach its plan");
+        race_gate::disarm(&node);
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
+        resume.notify_one();
+        assert!(opening.await.unwrap().unwrap().is_ok());
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
     }
 
     /// An open of an address with no actor is refused with [NO_STATE].

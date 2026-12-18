@@ -507,7 +507,6 @@ mod tests {
 
         // The relay reports its link to A failed.
         asm.topo_mgr.record_link_states(
-            &asm.topo_mgr.ops().await,
             &relay,
             None,
             vec![LinkStateReport {
@@ -529,11 +528,7 @@ mod tests {
         );
 
         // A (re)connects: the pair is cleared and proposed again.
-        assert_eq!(
-            asm.topo_mgr
-                .clear_failed_pairs_for(&asm.topo_mgr.ops().await, &a),
-            vec![relay]
-        );
+        assert_eq!(asm.topo_mgr.clear_failed_pairs_for(&a), vec![relay]);
         assert_eq!(peers_of(relay).await, vec![a, b]);
         assert_eq!(peers_of(a).await, vec![relay]);
     }

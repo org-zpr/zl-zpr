@@ -236,7 +236,7 @@ impl Router {
     /// - If link id already exists then this returns [TopologyError::LinkExists]
     ///
     /// Test helper: production code adds links through [Self::add_link_with_state] or
-    /// [Self::apply_link_batch] under the topology operation lock.
+    /// [Self::apply_link_batch], on the journal's applier.
     #[cfg(test)]
     pub fn add_link(
         &self,

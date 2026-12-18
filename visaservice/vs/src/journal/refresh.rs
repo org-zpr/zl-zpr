@@ -57,7 +57,7 @@ use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocati
 use crate::error::{ServiceError, StoreError};
 use crate::freshness::Enrichment;
 use crate::logging::targets::JOURNAL;
-use crate::topology_mgr::TopoOps;
+
 use crate::trusted_services::is_anchor;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::visa_verdict;
@@ -323,8 +323,6 @@ pub(super) async fn run_refresh(
     request: &Refresh,
 ) -> Result<Committed, StoreError> {
     let addr = request.actor;
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     // Decided from memory before the mark: whether it applies, whether it
     // changes a value or the services granted, and whether the policy
     // rejects the node. Nothing else writes the actor or the policy
@@ -386,7 +384,6 @@ pub(super) async fn run_refresh(
         }
         (Ok(Decided { held, written, .. }), Ok(docked)) => plan_refresh(
             asm,
-            &topo,
             request,
             &held,
             written,
@@ -443,7 +440,7 @@ pub(super) async fn run_refresh(
 
     if outcome == Outcome::Applied {
         if let Some(teardown) = plan.teardown {
-            apply_teardown(asm, &topo, teardown, &actor_writes, &visa_writes);
+            apply_teardown(asm, teardown, &actor_writes, &visa_writes);
             info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy, disconnected it, {revoked} visas revoked (journal position {})", committed.position);
         } else {
             if let Some(actors) = plan.actors {
@@ -562,7 +559,6 @@ struct Revisits {
 #[allow(clippy::too_many_arguments)]
 fn plan_refresh(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Refresh,
     held: &Actor,
     written: Actor,
@@ -580,7 +576,6 @@ fn plan_refresh(
         info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy");
         return match plan_teardown(
             asm,
-            topo,
             &[(addr, Some(docked))],
             actor_writes,
             visa_writes,
@@ -721,8 +716,6 @@ pub(super) async fn run_attributes_unknown(
     request: &AttributesUnknown,
 ) -> Result<Committed, StoreError> {
     let addr = request.actor;
-    let _topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let decided = decide_unknown(asm, request);
     let vss_port = match decided {
         Ok(_) => registered_vss_port(asm, addr).await,
@@ -2137,6 +2130,88 @@ mod tests {
         attributes_unknown(asm, request, Requester::Service("test"))
             .await
             .unwrap()
+    }
+
+    /// The per-writer proof of the mark (J6) for an operation that `run`
+    /// queues, parked after its plan at `gate`: a visa of `client` decided
+    /// before the plan and stored across it is refused at its commit check.
+    /// The operation must apply.
+    async fn assert_refused_across<F>(asm: &Arc<Assembly>, client: IpAddr, gate: IpAddr, run: F)
+    where
+        F: std::future::Future<Output = Outcome> + Send + 'static,
+    {
+        let reading = asm.journal.mark.read();
+        let (parked, resume) = race_gate::arm(gate, race_gate::Point::AfterPlan);
+        let running = tokio::spawn(run);
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the operation must reach its plan");
+        race_gate::disarm(&gate);
+        let stored = crate::test_helpers::store_across(asm, client, reading);
+        resume.notify_one();
+        assert_eq!(running.await.unwrap(), Outcome::Applied);
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
+    }
+
+    /// A change notice naming the client, and a flush of its service, each
+    /// refuse a visa of the client stored across them.
+    #[tokio::test]
+    async fn test_a_visa_stored_across_a_notice_or_a_flush_is_refused() {
+        for flush in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (asm, _attrs, _node, _visa) =
+                attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+            let client = fixture_client();
+            let request = crate::journal::ServiceChanged {
+                source: SOURCE.to_string(),
+                identities: (!flush).then(|| {
+                    vec![std::collections::HashMap::from([(
+                        key::ZPR_ADDR.to_string(),
+                        client.to_string(),
+                    )])]
+                }),
+                flushed: flush.then(|| asm.ts_mgr.published(SOURCE)).flatten(),
+            };
+            let id = OpId::mint();
+            let gate = id.gate_addr();
+            let run = {
+                let asm = asm.clone();
+                async move {
+                    crate::journal::service_changed(&asm, id, request, Requester::Service("test"))
+                        .await
+                        .unwrap()
+                }
+            };
+            assert_refused_across(&asm, client, gate, run).await;
+        }
+    }
+
+    /// A change deadline that passes with the client unknown refuses a visa
+    /// of the client stored across it.
+    #[tokio::test]
+    async fn test_a_visa_stored_across_a_deadline_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let client = fixture_client();
+        let deadline = notice_naming(&asm, client).await;
+        let request = AttributesUnknown {
+            actor: client,
+            session: actor_session(&stored(&asm, &client)).map(str::to_string),
+            deadline,
+        };
+        let id = OpId::mint();
+        let gate = id.gate_addr();
+        let op = Operation::named(
+            id,
+            OpKind::AttributesUnknown(request),
+            Requester::Service("test"),
+        );
+        let run = {
+            let asm = asm.clone();
+            async move { submit(&asm, op).await }
+        };
+        assert_refused_across(&asm, client, gate, run).await;
     }
 
     /// Unknown means no, for a holder: once a notice names the client, what
