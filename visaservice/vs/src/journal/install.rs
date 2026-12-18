@@ -438,9 +438,11 @@ pub(super) async fn run(
 /// - The install reads no attributes. What a trusted service the candidate
 ///   rebuilds vouches for is unknown, so a stored actor with a live visa, or
 ///   a connected node, holding anything from such a service is unknown; so,
-///   for any install, is one that fails the one predicate of freshness
-///   ([crate::attr_refresh::is_fresh]), and one whose record does not
-///   decode. No actor's attributes are written.
+///   for any install, is one that fails the one predicate of freshness on
+///   the queryable services both policies declare
+///   ([crate::attr_refresh::is_fresh_without]), and one whose record does
+///   not decode. No actor's attributes are written. An end unknown for its
+///   freshness is due for a refresh after the publish, which judges it.
 /// - A trusted service the candidate no longer declares is absent, not
 ///   unknown: what it vended is unvouched under the candidate
 ///   (zl-zipline#366), and nothing will refresh it, so its holders are
@@ -486,7 +488,16 @@ fn plan(
     // predicate), and those whose record does not decode. A service the
     // candidate drops makes no one unknown: what it vended is unvouched under
     // the candidate and is never refreshed, so it is judged as held.
+    //
+    // The predicate is asked on the queryable services both policies
+    // declare, so a dropped service is not asked about either. Invariant: an
+    // end this leaves unknown for its freshness holds from, or was not
+    // fresh for, a queryable service still declared after the publish, so it
+    // is due for a refresh ([crate::attr_refresh::due]) and the refresh's
+    // result judges it. The one exception is an actor that cannot be
+    // enriched ([crate::attr_refresh::can_enrich]), which is not due.
     let rebuilt = prepared.rebuilt_sources();
+    let dropped = prepared.removed_sources();
     let now = SystemTime::now();
     let mut unknown: HashSet<IpAddr> = HashSet::new();
     let live = visa_writes.live_visas();
@@ -507,7 +518,7 @@ fn plan(
                 if rebuilt
                     .iter()
                     .any(|source| holds_attributes_from(&actor, source))
-                    || !crate::attr_refresh::is_fresh(asm, &actor, now)
+                    || !crate::attr_refresh::is_fresh_without(asm, &actor, now, dropped)
                 {
                     unknown.insert(addr);
                 }
@@ -1652,6 +1663,7 @@ pub(crate) mod tests {
             revoked.contains(&bootstrap),
             "no peering keeps the bootstrap visa"
         );
+        crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
     }
 
     /// A node holding an attribute from a trusted service the install changes
@@ -1686,6 +1698,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(held, stale, "it is written as it held it");
         assert!(stored_services(&asm, &node).await.contains("svc-gone"));
+        crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
     }
 
     /// A policy like [attr_policy] that no longer declares `attrfile`: another
@@ -1785,9 +1798,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// The same install keeps the core visas of a node holding an attribute
-    /// from the dropped service, and lets its peering decide its bootstrap
-    /// visa (none authorizes it here); its other visas are revoked.
+    /// The same install judges a node holding an attribute from the dropped
+    /// service, whose attributes were never fetched: the only queryable
+    /// service the current policy declares is the one dropped, so on the
+    /// services both policies declare the node is not unknown. It keeps the
+    /// node's core visas, lets its peering decide its bootstrap visa (none
+    /// authorizes it here), and keeps its other visa, which does not rest on
+    /// the dropped attribute (its far end, the visa service's address, is
+    /// not stored).
     #[tokio::test]
     async fn test_an_install_dropping_a_trusted_service_keeps_a_nodes_core_visas() {
         let dir = tempfile::tempdir().unwrap();
@@ -1798,7 +1816,7 @@ pub(crate) mod tests {
         install_policy(&asm, policy_without_attrfile(dir.path())).await;
 
         let revoked = revoked_on(&asm, &node).await;
-        assert!(revoked.contains(&other), "the other visa is revoked");
+        assert!(!revoked.contains(&other), "the other visa is judged, kept");
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
         assert!(
@@ -1815,6 +1833,36 @@ pub(crate) mod tests {
         let (asm, _attrs, node, visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
         install_policy(&asm, attr_policy(3600)).await;
+        assert!(!revoked(&asm, node, visa).await, "the visa is kept");
+    }
+
+    /// An install that adds a queryable trusted service makes no actor
+    /// unknown that was fresh before it: the install asks the one predicate
+    /// with the services both policies declare, which here are the published
+    /// ones, so the visa the candidate still allows is kept.
+    #[tokio::test]
+    async fn test_an_install_adding_a_trusted_service_keeps_attribute_visas() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        assert!(
+            crate::test_helpers::fresh(&asm, &fixture_client()),
+            "setup: fresh"
+        );
+        std::fs::write(dir.path().join("otherfile.json"), "{}").unwrap();
+        let candidate = make_trusted_services_policy_allowing(
+            &[
+                attrfile_spec(3600),
+                TrustedServiceSpec {
+                    id: "otherfile",
+                    mappings: &["shape -> user.shape"],
+                    ..attrfile_spec(3600)
+                },
+            ],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+        );
+        install_policy(&asm, candidate).await;
         assert!(!revoked(&asm, node, visa).await, "the visa is kept");
     }
 

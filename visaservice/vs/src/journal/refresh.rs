@@ -1286,6 +1286,7 @@ mod tests {
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
         assert!(revoked.contains(&other), "the other visa is revoked");
+        crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
     }
 
     /// A node an install kept unjudged, its attributes unknown, is judged by
@@ -1301,7 +1302,7 @@ mod tests {
         assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
 
         install_policy(&asm, joining(7200, "blue")).await;
-        assert!(asm.topo_mgr.has_node(&node), "kept after the install");
+        crate::test_helpers::assert_kept_unknown_node_is_due(&asm, &node);
 
         let request = refresh_to(&asm, node, "red");
         assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
@@ -1367,6 +1368,41 @@ mod tests {
             &[("svc:web", 80)],
             Some(("user.color", "red")),
             Some(("user.color", "red")),
+        );
+        install_policy(&asm, candidate).await;
+        assert!(torn_down(&asm, &node).await, "the install tears it down");
+    }
+
+    /// The install asks the one predicate with the queryable services both
+    /// policies declare. Here the node's answer is past its validity before
+    /// an install that declares no queryable service and admits only a blue
+    /// node: under the published policy the node is unknown, but no service
+    /// is left to refresh it after the publish, so it would never be judged.
+    /// With none in both policies it is fresh to the install, which judges it
+    /// on the red it holds and tears it down.
+    #[tokio::test]
+    async fn test_an_install_dropping_every_queryable_service_judges_a_stale_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_vending(
+            &asm,
+            node,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires_in(Duration::from_millis(200))
+                    .value("red"),
+            ],
+        );
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!crate::test_helpers::fresh(&asm, &node), "setup: expired");
+
+        let candidate = crate::test_helpers::make_trusted_services_policy_joining(
+            &[],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+            Some(("user.color", "blue")),
         );
         install_policy(&asm, candidate).await;
         assert!(torn_down(&asm, &node).await, "the install tears it down");

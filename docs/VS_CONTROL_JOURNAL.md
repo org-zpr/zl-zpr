@@ -1061,7 +1061,9 @@ to the control path keeps them passing:
   its holders on it, their visas and, for a node, its membership, like any
   actor whose attributes are known. A connected node whose attributes are
   known is judged, and its services recalculated, on the attributes it
-  holds; an unknown node is neither (J5b). For any install, a stored actor whose
+  holds; an unknown node is neither (J5b). Freshness is asked on the
+  queryable services both policies declare, so a dropped service is not
+  asked about either. For any install, a stored actor whose
   record does not decode is unknown too: it is never taken for an absent
   one. A denylist add likewise tears down an actor listed under its CN
   whose record does not decode. An install that changes no trusted service
@@ -1723,12 +1725,15 @@ to the control path keeps them passing:
   unjudged; its next accepted refresh judges it under the current policy,
   whether or not its values changed. A service the install drops is
   absent, not unknown: its attributes are unvouched under the candidate,
-  and nothing will refresh them, so the install judges on them. What an
-  install leaves unjudged is bounded: a holder of a service it rebuilds is
-  due as soon as the install applies, and its refresh judges it; a node
-  that fails the predicate is due while a queryable service is declared
-  (with none declared every node is fresh); a node whose record does not
-  decode is kept unjudged, as before J5b. Rejected: disconnecting a node whose
+  and nothing will refresh them, so the install judges on them. The
+  install judges freshness on the queryable services both policies
+  declare; an end it leaves unknown is due after the publish, and its
+  refresh judges it. So a holder of a service it rebuilds is due as soon
+  as the install applies, and a node that fails the predicate still has a
+  declared service to be refreshed from. Two gaps remain: a node whose
+  record does not decode is kept unjudged, as before J5b; and an actor
+  that cannot be enriched (`can_enrich`, a lookup identity that is an
+  expired credential-borne claim) is not due, owner J6b. Rejected: disconnecting a node whose
   attribute service is down, which would turn an outage of one service
   into the loss of every node that relies on it.
 - **A login over unknown credential claims is a gain (J5b).** A node's

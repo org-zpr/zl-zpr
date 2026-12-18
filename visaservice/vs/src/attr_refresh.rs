@@ -152,18 +152,48 @@ pub(crate) fn known(
     actor: &Actor,
     now: SystemTime,
 ) -> Result<Option<SystemTime>, &'static str> {
+    known_without(asm, actor, now, &[])
+}
+
+/// [known], with the queryable services in `dropped` left out of what the
+/// enrichment must have used ([Current::queryable]); identities and
+/// credential-borne services are as [current] reads them.
+fn known_without(
+    asm: &Assembly,
+    actor: &Actor,
+    now: SystemTime,
+    dropped: &[String],
+) -> Result<Option<SystemTime>, &'static str> {
     let Some(addr) = actor.get_zpr_addr() else {
         return Err("the actor has no address");
     };
     if never_looked_up(asm, addr) {
         return Ok(None);
     }
-    asm.freshness.known(addr, &current(asm, actor), now)
+    let mut current = current(asm, actor);
+    current.queryable.retain(|source| !dropped.contains(source));
+    asm.freshness.known(addr, &current, now)
 }
 
 /// Whether `actor` is fresh at `now` ([known]).
 pub(crate) fn is_fresh(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
     known(asm, actor, now).is_ok()
+}
+
+/// Whether `actor` is fresh at `now` on the queryable services both the
+/// current policy and an install's candidate declare: the current ones but
+/// those the candidate drops (`dropped`). An install asks this, not
+/// [is_fresh]: a service it drops is absent after the publish, so it is not
+/// asked about, and an actor this finds not fresh has a service still
+/// declared after the publish, so it is due ([due]) and its refresh judges
+/// it.
+pub(crate) fn is_fresh_without(
+    asm: &Assembly,
+    actor: &Actor,
+    now: SystemTime,
+    dropped: &[String],
+) -> bool {
+    known_without(asm, actor, now, dropped).is_ok()
 }
 
 /// `actor` as every decision judges its claims from a credential-borne

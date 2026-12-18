@@ -1513,6 +1513,31 @@ pub(crate) fn fresh(asm: &Assembly, addr: &IpAddr) -> bool {
     crate::attr_refresh::is_fresh(asm, &actor, SystemTime::now())
 }
 
+/// The invariant of an install's unknown set, for the install tests to
+/// assert once the install has published: a connected node it kept with
+/// unknown attributes is due for a refresh ([crate::attr_refresh::due]), so
+/// the refresh's result judges it. The install asks the one predicate with
+/// the queryable services both policies declare, so such a node has one
+/// still declared. (A node that cannot be enriched is the one exception, not
+/// built by these tests.)
+pub(crate) fn assert_kept_unknown_node_is_due(asm: &Assembly, node: &IpAddr) {
+    assert!(asm.topo_mgr.has_node(node), "the install kept the node");
+    let actor = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(node)
+        .unwrap();
+    let now = SystemTime::now();
+    assert!(
+        !crate::attr_refresh::is_fresh(asm, &actor, now),
+        "the node's attributes are unknown"
+    );
+    assert!(
+        crate::attr_refresh::due(asm, &actor, now),
+        "a node kept unknown is due for a refresh"
+    );
+}
+
 /// Refresh the actor at `addr` as the refresher does; whether the refresh
 /// was queued.
 pub(crate) async fn refresh_actor(asm: &Arc<Assembly>, addr: IpAddr) -> bool {

@@ -291,6 +291,13 @@ impl PreparedPolicy {
         &self.candidate.rebuilt
     }
 
+    /// The ids of the trusted services the candidate no longer declares
+    /// ([Self::changed_sources]). An install asks the one predicate of
+    /// freshness without them ([crate::attr_refresh::is_fresh_without]).
+    pub fn removed_sources(&self) -> &[String] {
+        &self.candidate.removed
+    }
+
     /// The ids of the trusted services whose declaration the candidate changes
     /// against its base: rebuilt ([Self::rebuilt_sources]) or no longer
     /// declared. A removed service is absent, not unknown: it vouches for
@@ -298,10 +305,9 @@ impl PreparedPolicy {
     /// it, so an install judges on what it vended. Both kinds are invalidated
     /// when the install applies.
     pub fn changed_sources(&self) -> Vec<String> {
-        self.candidate
-            .rebuilt
+        self.rebuilt_sources()
             .iter()
-            .chain(&self.candidate.removed)
+            .chain(self.removed_sources())
             .cloned()
             .collect()
     }
