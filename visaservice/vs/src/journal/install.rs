@@ -10,9 +10,9 @@
 //!
 //! On the applier, one commit writes everything the install changes: the
 //! policy record and its re-authentication deadline, the services each node
-//! is granted under the candidate, the hostname claims
-//! the candidate's service names evict, the teardown of every node the
-//! candidate no longer approves (composed from the disconnect's,
+//! whose attributes are known is granted under the candidate, the hostname
+//! claims the candidate's service names evict, the teardown of every such
+//! node the candidate no longer approves (composed from the disconnect's,
 //! [super::disconnect::plan_teardown]), the router edges, and the revocation
 //! of every live visa the candidate no longer allows. Only then is memory
 //! brought in line and the candidate published, so a caller that goes away,
@@ -441,11 +441,14 @@ pub(super) async fn run(
 ///   a service is unknown; so, for any install, is one that fails the one
 ///   predicate of freshness ([crate::attr_refresh::is_fresh]), and one whose
 ///   record does not decode. No actor's attributes are written.
-/// - The services of each connected node are recalculated under the
-///   candidate, on the attributes it holds.
-/// - Each node is judged under the candidate on the attributes it holds (one
-///   whose record does not decode is kept); one it no longer approves is
-///   torn down.
+/// - The services of each connected node whose attributes are known are
+///   recalculated under the candidate, on the attributes it holds.
+/// - Each node whose attributes are known is judged under the candidate on
+///   the attributes it holds; one it no longer approves is torn down. An
+///   unknown node (one whose record does not decode included) is neither
+///   judged nor restamped: it keeps its join, and its next accepted refresh
+///   judges it ([super::refresh]). Unknown means no for its visas, never for
+///   its membership.
 /// - The router links are planned for the nodes it keeps.
 /// - Every other live visa is judged ([judge_visas]): an unknown actor's are
 ///   revoked unjudged, except those that follow the join.
@@ -514,10 +517,10 @@ fn plan(
         info!(target: JOURNAL, "policy install vinst={}: {} actor(s) with unknown attributes ({} changed trusted service(s)), their visas are revoked unjudged", prepared.vinst(), unknown.len(), changed.len());
     }
 
-    // Services under the candidate, for every connected node, on the
-    // attributes it holds.
+    // Services under the candidate, for every connected node whose
+    // attributes are known, on the attributes it holds.
     let mut updates: HashMap<IpAddr, Actor> = HashMap::new();
-    for addr in &reads.nodes {
+    for addr in reads.nodes.iter().filter(|addr| !unknown.contains(addr)) {
         let Ok(Some(mut actor)) = read_actor(addr) else {
             continue;
         };
@@ -536,12 +539,13 @@ fn plan(
             None => Ok(read_actor(addr)?),
         }
     };
-    // A node whose record does not decode cannot be judged, so is kept; its
-    // visas are revoked unjudged (it is unknown).
+    // An unknown node, one whose record does not decode included, is not
+    // judged, so is kept; its visas are revoked unjudged.
     let invalid: Vec<IpAddr> = reads
         .docked
         .keys()
         .copied()
+        .filter(|node| !unknown.contains(node))
         .filter(|node| {
             actor_at(node)
                 .ok()
@@ -1644,10 +1648,11 @@ pub(crate) mod tests {
     }
 
     /// A node holding an attribute from a trusted service the install changes
-    /// is judged and has its services recalculated on the attributes it
-    /// holds, which the install leaves as they are.
+    /// has unknown attributes: the install neither judges it nor
+    /// recalculates its services. It keeps its join and is written as it
+    /// held it; its next accepted refresh judges it.
     #[tokio::test]
-    async fn test_an_install_judges_a_node_on_its_held_attributes() {
+    async fn test_an_install_leaves_a_node_with_unknown_attributes_as_held() {
         let dir = tempfile::tempdir().unwrap();
         let (asm, _attrs, node, _visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
@@ -1672,17 +1677,8 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            held.get_attribute("user.color").is_some(),
-            "its attributes are not refreshed"
-        );
-        let mut expected = held.clone();
-        restamp_services(
-            &asm.policy_mgr.get_current_snapshot().policy_arc(),
-            &mut expected,
-        );
-        assert_eq!(held, expected, "its services are recalculated");
-        assert!(!stored_services(&asm, &node).await.contains("svc-gone"));
+        assert_eq!(held, stale, "it is written as it held it");
+        assert!(stored_services(&asm, &node).await.contains("svc-gone"));
     }
 
     /// A policy like [attr_policy] that no longer declares `attrfile`: another

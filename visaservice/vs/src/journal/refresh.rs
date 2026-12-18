@@ -22,10 +22,16 @@
 //! credential-borne service are unknown, it judges them as a visa request
 //! would, both ends). Neither operation fetches anything.
 //!
+//! Every accepted refresh of a node judges its approval under the current
+//! policy, whether or not its values changed: an install keeps a node whose
+//! attributes are unknown unjudged, so this is where its membership is
+//! decided.
+//!
 //! Either one raises the in-progress mark over the actor only when it can
 //! revoke a visa, decided before the mark goes up: a refresh whose values
-//! are what the actor holds, and whose validity is no shorter than the one
-//! held, revokes nothing.
+//! are what the actor holds, whose validity is no shorter than the one
+//! held, and whose node (if it is one) the policy still approves, revokes
+//! nothing.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -300,12 +306,13 @@ impl RefreshPlan {
 /// Carry out the refresh result `op` asks for on the applier: plan, commit,
 /// apply, under the interim locks in the order the disconnect takes them.
 ///
-/// Whether it can revoke is decided first, from the actor as stored: only a
-/// result whose values from the service differ from what the actor holds
-/// (one changed, went or came) can. Only then does the mark go up over the
-/// actor (over its docked adapters and its links too for a node, which the
-/// policy may no longer approve), and the plan judges its live visas against
-/// the actor it writes, and a node's approval.
+/// Whether it can revoke is decided first, from memory ([decide_refresh]):
+/// a result whose values from the service differ from what the actor holds
+/// (one changed, went or came) can, and so can one whose node the policy no
+/// longer approves on it. Only then does the mark go up over the actor (over
+/// its docked adapters and its links too for a node the policy rejects), and
+/// the plan judges its live visas against the actor it writes, or tears the
+/// node down.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -317,17 +324,19 @@ pub(super) async fn run_refresh(
     let addr = request.actor;
     let topo = asm.topo_mgr.ops().await;
     let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    // Decided from memory before the mark: whether it applies, and whether
-    // it changes a value. Nothing else writes the actor meanwhile: only the
-    // applier does.
+    // Decided from memory before the mark: whether it applies, whether it
+    // changes a value, and whether the policy rejects the node. Nothing else
+    // writes the actor or the policy meanwhile: only the applier does.
     let decided = decide_refresh(asm, request);
-    let changes = decided.as_ref().is_ok_and(|(held, written)| {
+    let changes = decided.as_ref().is_ok_and(|decided| {
         let credential = |source: &str| credential(asm, source);
-        vended_values(held, credential) != vended_values(written, credential)
+        vended_values(&decided.held, credential) != vended_values(&decided.written, credential)
     });
     let shortens = decided.is_ok() && shortens(asm, &addr, &request.enrichment);
-    let is_node = decided.as_ref().is_ok_and(|(held, _)| held.is_node());
-    let docked = if changes && is_node {
+    let rejected = decided.as_ref().is_ok_and(|decided| decided.rejected);
+    // The adapters docked at a node the policy rejects, which its teardown
+    // takes; read for no other refresh.
+    let docked = if rejected {
         docked_adapters(asm, &addr).await
     } else {
         Ok(None)
@@ -337,16 +346,15 @@ pub(super) async fn run_refresh(
     } else {
         None
     };
-    let _in_progress = match (&docked, changes) {
-        (_, false) if shortens => vec![asm.journal.mark.begin(Scope::Actors([addr].into()))],
-        (_, false) => Vec::new(),
-        (Ok(Some(docked)), true) => asm.journal.mark.begin_removal(
+    let _in_progress = match &docked {
+        Ok(Some(docked)) => asm.journal.mark.begin_removal(
             std::iter::once(addr)
                 .chain(docked.iter().copied())
                 .collect(),
             asm.topo_mgr.link_pairs_of([&addr]),
         ),
-        (_, true) => vec![asm.journal.mark.begin(Scope::Actors([addr].into()))],
+        _ if changes || shortens => vec![asm.journal.mark.begin(Scope::Actors([addr].into()))],
+        _ => Vec::new(),
     };
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
     let visa_writes = asm.visa_mgr.hold_visa_writes().await;
@@ -359,7 +367,7 @@ pub(super) async fn run_refresh(
                 "the adapters docked at the node cannot be read".into(),
             ))
         }
-        (Ok((held, written)), Ok(docked)) => plan_refresh(
+        (Ok(Decided { held, written, .. }), Ok(docked)) => plan_refresh(
             asm,
             &topo,
             request,
@@ -387,7 +395,8 @@ pub(super) async fn run_refresh(
         actors: vec![addr],
         epoch: None,
         cause: None,
-        invalidated: (changes || shortens).then(|| Invalidated::Actors(vec![addr], revoked)),
+        invalidated: (changes || shortens || rejected)
+            .then(|| Invalidated::Actors(vec![addr], revoked)),
     };
     let mut ops = std::mem::take(&mut plan.ops);
     if let Some(teardown) = plan.teardown.as_mut() {
@@ -444,8 +453,23 @@ pub(super) async fn run_refresh(
     Ok(committed)
 }
 
-/// Whether the refresh result applies, from memory, and if so the actor as
-/// stored and the actor it writes (services not yet recomputed). It does not
+/// What [decide_refresh] decided for a refresh result that applies.
+struct Decided {
+    /// The actor as stored.
+    held: Actor,
+    /// The actor the result writes (services not yet recomputed).
+    written: Actor,
+    /// Whether the actor is a node the current policy does not approve as
+    /// written: the result tears it down.
+    rejected: bool,
+}
+
+/// Whether the refresh result applies, from memory, and if so what it
+/// decides ([Decided]). A node's approval is judged under the current policy
+/// on the actor as written, whether or not its values changed: an install
+/// kept it unjudged if its attributes were unknown then, and the policy
+/// cannot move before the plan, as installs are applier operations too. It
+/// does not
 /// apply if it asked other services than the policy declares as queryable
 /// now (it would write what an undeclared one vended), if an enrichment at
 /// least as recent is held, or if it does not make the stored actor fresh
@@ -456,7 +480,7 @@ pub(super) async fn run_refresh(
 /// fresh, or it is past its validity. Either way it writes nothing, so no
 /// node approval is re-run on it, the actor stays unknown, and the refresher
 /// enriches it again.
-fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<(Actor, Actor), Outcome> {
+fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<Decided, Outcome> {
     let held = stored_in_session(asm, &request.actor, request.session.as_deref())?;
     let enrichment = &request.enrichment;
     let mut queryable = asm.ts_mgr.queryable_sources();
@@ -475,7 +499,13 @@ fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<(Actor, Actor), O
         .map_err(|why| Outcome::Superseded(why.into()))?;
     let credential = |source: &str| credential(asm, source);
     let written = refreshed_actor(&held, &enrichment.attrs, credential);
-    Ok((held, written))
+    let rejected =
+        held.is_node() && rejected_by(&EvalContext::new(asm.policy_mgr.get_current()), &written);
+    Ok(Decided {
+        held,
+        written,
+        rejected,
+    })
 }
 
 /// Which of the actor's live visas a refresh result's plan judges again:
@@ -492,14 +522,13 @@ struct Revisits {
 /// the decision ([decide_refresh]), while the plan waited for the docked
 /// adapters, the registration and the holds (only the applier writes the
 /// rest), so the predicate is asked again with the time read now: an answer
-/// that expired meanwhile is superseded, and no node approval is re-run on
-/// it. If it changes a value: a node the policy no
-/// longer approves is torn down with the adapters `docked` at it; otherwise
-/// the live visas the policy no longer allows with the actor as written are
-/// revoked, judged with the claims it holds from a credential-borne service
-/// that are not fresh marked expired. A node's approval is judged on the
-/// actor as written, as held: only the values the result brings decide its
-/// membership. If it shortens the validity held, the live visas that would
+/// that expired meanwhile is superseded, and no node is torn down on it. A
+/// node the policy no longer approves on the actor as written
+/// ([decide_refresh]) is torn down with the adapters `docked` at it, read
+/// only for such a node. Otherwise, if it changes a value, the live visas
+/// the policy no longer allows with the actor as written are revoked,
+/// judged with the claims it holds from a credential-borne service that are
+/// not fresh marked expired. If it shortens the validity held, the live visas that would
 /// outlive the new one are revoked too ([and_outliving]). `vss_port` is as for
 /// [no_longer_allowed].
 #[allow(clippy::too_many_arguments)]
@@ -521,10 +550,7 @@ fn plan_refresh(
     }
     let policy = asm.policy_mgr.get_current();
     restamp_services(&policy, &mut written);
-    if changes
-        && let Some(docked) = docked
-        && rejected_by(&EvalContext::new(policy.clone()), &written)
-    {
+    if let Some(docked) = docked {
         info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy");
         return match plan_teardown(
             asm,
@@ -847,7 +873,7 @@ mod tests {
     use crate::db::FakeDb;
     use crate::journal::install::tests::{
         attr_visa_fixture, attrfile_spec, fixture_client, fixture_provider, give_attrfile_attr,
-        node_visas, revoked, revoked_on,
+        install_policy, node_visas, revoked, revoked_on,
     };
     use crate::journal::{OpId, Outcome};
     use crate::test_helpers::stored_attr;
@@ -1103,20 +1129,25 @@ mod tests {
         assert!(live.is_empty() && installed.is_empty(), "no copy is live");
     }
 
+    /// A policy declaring [SOURCE] with answers valid for `secs` (another
+    /// `secs` than the current one rebuilds the store), whose node join
+    /// admits only a node whose `user.color` is `color`.
+    fn joining(secs: u32, color: &str) -> Vec<u8> {
+        crate::test_helpers::make_trusted_services_policy_joining(
+            &[attrfile_spec(secs)],
+            &[("svc:web", 80)],
+            Some(("user.color", "red")),
+            Some(("user.color", color)),
+        )
+    }
+
     /// The fixture's node, holding red from [SOURCE], under a policy whose
     /// node join admits only a red node.
     async fn red_node_fixture(dir: &std::path::Path) -> (Arc<Assembly>, IpAddr) {
         let (asm, _attrs, node, _visa) = attr_visa_fixture(Arc::new(FakeDb::new()), dir).await;
         give_attrfile_attr(&asm, node).await;
         asm.policy_mgr
-            .update_policy_from_container_bytes(
-                crate::test_helpers::make_trusted_services_policy_joining(
-                    &[attrfile_spec(3600)],
-                    &[("svc:web", 80)],
-                    Some(("user.color", "red")),
-                    Some(("user.color", "red")),
-                ),
-            )
+            .update_policy_from_container_bytes(joining(3600, "red"))
             .await
             .unwrap();
         (asm, node)
@@ -1212,6 +1243,77 @@ mod tests {
         assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
         assert!(!revoked.contains(&vss), "the VSS visa is kept");
         assert_eq!(asm.freshness.deadline(&node), None, "the deadline is met");
+    }
+
+    /// An install keeps a node whose attributes are unknown, unjudged: here
+    /// its store's answer is past its validity, and no refresh replaced it
+    /// (the store is down). The expired value matches no join policy, yet
+    /// an install the node's next refresh may well pass keeps it: it keeps
+    /// its join, its core visas and the services it holds, and its other
+    /// visas are revoked unjudged. Only a refresh result decides its
+    /// membership (zl-zipline#360).
+    #[tokio::test]
+    async fn test_an_install_keeps_a_node_whose_answer_expired_unjudged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_vending(
+            &asm,
+            node,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires_in(Duration::from_millis(200))
+                    .value("red"),
+            ],
+        );
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        let [vsapi, vss, _bootstrap, other] = node_visas(&asm, node).await;
+        // Services the install would recalculate if it judged the node.
+        let mut held = stored(&asm, &node);
+        held.set_services(["svc-gone".to_string()].into());
+        asm.actor_mgr
+            .update_actor(&held, &Default::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!crate::test_helpers::fresh(&asm, &node), "setup: expired");
+
+        install_policy(&asm, joining(3600, "red")).await;
+
+        assert!(asm.topo_mgr.has_node(&node), "the node keeps its join");
+        assert_eq!(stored(&asm, &node), held, "and its actor, as held");
+        let revoked = revoked_on(&asm, &node).await;
+        assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
+        assert!(!revoked.contains(&vss), "the VSS visa is kept");
+        assert!(revoked.contains(&other), "the other visa is revoked");
+    }
+
+    /// A node an install kept unjudged, its attributes unknown, is judged by
+    /// its next accepted refresh under the current policy, whether or not
+    /// the values changed: here the install rebuilds the node's store and
+    /// admits only a blue node, and the refresh returns the red the node
+    /// held. It tears the node down.
+    #[tokio::test]
+    async fn test_a_refresh_judges_a_node_an_install_kept_unjudged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let request = refresh_to(&asm, node, "red");
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+
+        install_policy(&asm, joining(7200, "blue")).await;
+        assert!(asm.topo_mgr.has_node(&node), "kept after the install");
+
+        let request = refresh_to(&asm, node, "red");
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .is_none(),
+            "the refresh tears the node down"
+        );
+        assert!(!asm.topo_mgr.has_node(&node));
     }
 
     /// A deadline the attributes were refreshed before is superseded and
@@ -2390,7 +2492,7 @@ mod tests {
     /// red still allows them, and keeps its core visas.
     #[tokio::test]
     async fn test_an_install_revokes_the_visas_of_an_end_a_notice_made_unknown() {
-        use crate::journal::install::tests::{attr_policy, install_policy};
+        use crate::journal::install::tests::attr_policy;
         let dir = tempfile::tempdir().unwrap();
         let (asm, node, to_provider, [vsapi, vss, _bootstrap, _other]) =
             node_end_fixture(dir.path()).await;
@@ -2564,7 +2666,7 @@ mod tests {
     /// position, so the old store's answer does not make the client fresh.
     #[tokio::test]
     async fn test_an_answer_from_a_store_an_install_rebuilt_is_not_admitted() {
-        use crate::journal::install::tests::{attr_policy, install_policy};
+        use crate::journal::install::tests::attr_policy;
         let dir = tempfile::tempdir().unwrap();
         let (asm, _attrs, _node, _visa) =
             attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;

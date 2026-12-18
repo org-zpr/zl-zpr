@@ -1014,9 +1014,11 @@ to the control path keeps them passing:
   and builds its candidate state against the policy current then
   (`PolicyMgr::prepare_install`); it reads no attributes (the next entry).
   One commit then writes the policy record and its re-authentication
-  deadline, each node's services under the candidate, the hostname claims the
-  candidate's service names evict, the teardown of every node the candidate
-  no longer approves (composed from the disconnect's), the router edges, and
+  deadline, each node's services under the candidate (a node whose
+  attributes are unknown keeps those it holds), the hostname claims the
+  candidate's service names evict, the teardown of every node whose
+  attributes are known that the candidate no longer approves (composed from
+  the disconnect's), the router edges, and
   a revoke record for every live visa the candidate no longer allows. The
   candidate is published in the apply; the pushes to the nodes (policy,
   services, re-authentication requests) and the stop of the VSS workers of
@@ -1672,8 +1674,10 @@ to the control path keeps them passing:
   operation. Its plan judges the result against held freshness; if the
   values changed it raises the mark for the actor and revokes what the new
   values no longer allow, in its commit; if they did not, it raises nothing
-  and commits only the new fetch. A node's refresh re-runs its approval, and
-  a node the policy no longer approves is disconnected with what it docks.
+  and commits only the new fetch. Every accepted refresh of a node re-runs
+  its approval, whether or not its values changed, and a node the policy no
+  longer approves is disconnected with what it docks, under the mark of a
+  removal.
   A notice, a flush, an install that rebuilds a service and a start make
   actors unknown and store a change deadline
   (`freshness::CHANGE_DEADLINE`, 10 seconds), in the order of invariant D
@@ -1711,7 +1715,9 @@ to the control path keeps them passing:
 - **A connected node with unknown attributes keeps its membership (J5b,
   gate answer).** A deadline keeps a node's join, core and bootstrap
   visas, and revokes only its other visas; only a refresh result its
-  approval rejects disconnects it. Rejected: disconnecting a node whose
+  approval rejects disconnects it. An install keeps an unknown node
+  unjudged; its next accepted refresh judges it under the current policy,
+  whether or not its values changed. Rejected: disconnecting a node whose
   attribute service is down, which would turn an outage of one service
   into the loss of every node that relies on it.
 - **A login over unknown credential claims is a gain (J5b).** A node's
