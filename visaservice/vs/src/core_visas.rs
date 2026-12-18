@@ -169,6 +169,12 @@ pub(crate) async fn issue_vsapi_visas(
 ) -> Result<[u64; 2], ServiceError> {
     let _issuing = ISSUE_LOCK.lock().await;
     require_current_session(asm, node, session).await?;
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        node,
+        crate::visareq_worker::race_gate::Point::BeforeCoreMint,
+    )
+    .await;
     let fts = vsapi_five_tuples(asm, node)?;
     // The forward packet's ports as a client sends them (wildcard source port); the reverse
     // is the same packet seen from the server, which policy evaluates as the reply. Both
@@ -195,6 +201,12 @@ pub(crate) async fn issue_vss_visa(
 ) -> Result<u64, ServiceError> {
     let _issuing = ISSUE_LOCK.lock().await;
     require_current_session(asm, node, session).await?;
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        node,
+        crate::visareq_worker::race_gate::Point::BeforeCoreMint,
+    )
+    .await;
     let ft = vss_five_tuple(asm, node, vss_port)?;
     let id = mint_core_visa(asm, packet_for(&ft)).await?;
     info!(target: VISA, "node {node}: new VSS visa {id} (J5b)");
@@ -248,8 +260,15 @@ pub(crate) async fn renew_core_visas(
         return Ok(Vec::new());
     }
     let _issuing = ISSUE_LOCK.lock().await;
+    let due = due_renewals(asm, node, vss_port, now).await?;
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        node,
+        crate::visareq_worker::race_gate::Point::BeforeCoreMint,
+    )
+    .await;
     let mut renewed = Vec::new();
-    for (ft, current) in due_renewals(asm, node, vss_port, now).await? {
+    for (ft, current) in due {
         let id = mint_core_visa(asm, packet_for(&ft)).await?;
         info!(target: VISA, "node {node}: core visa {current} renewed as {id} (J9)");
         renewed.push(id);
