@@ -279,7 +279,7 @@ pub(crate) async fn run(asm: Arc<Assembly>) {
     let mut next_scan = Instant::now();
     loop {
         if Instant::now() >= next_scan {
-            dispatch.scanned = scan(&asm).await;
+            rescan(&asm, &mut dispatch).await;
             next_scan = Instant::now() + SCAN_PERIOD;
         }
         start_due(&asm, cap, &mut dispatch, &mut tasks);
@@ -300,6 +300,18 @@ pub(crate) async fn run(asm: Arc<Assembly>) {
             () = tokio::time::sleep_until(wake) => {}
         }
     }
+}
+
+/// Replace the queue of the last scan with a new [scan], and drop the
+/// backoff of every actor neither in it nor in flight: one no longer due
+/// needs no retry, so actors churning through an outage leave no entries
+/// behind.
+async fn rescan(asm: &Assembly, dispatch: &mut Dispatch) {
+    dispatch.scanned = scan(asm).await;
+    let queued: HashSet<IpAddr> = dispatch.scanned.iter().copied().collect();
+    dispatch
+        .backoff
+        .retain(|addr, _| queued.contains(addr) || dispatch.in_flight.contains(addr));
 }
 
 /// The actors with a refresh due, those with a live visa first, each in
@@ -325,8 +337,9 @@ async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
 
 /// Start a refresh for each actor that is due one, in priority order (the
 /// nudged, then the last scan's), while every queryable service has a slot
-/// under its cap. An actor with nothing due leaves the queues; one held back
-/// by a cap, its backoff or a refresh in flight stays.
+/// under its cap. An actor with nothing due (or gone) leaves the queues and
+/// drops its backoff; one held back by a cap, its backoff or a refresh in
+/// flight stays.
 // ponytail: walks every queued actor per wake, O(actors); index the queues if
 // a large scan makes this show.
 fn start_due(
@@ -401,6 +414,7 @@ fn start_due(
         .expect("refresher lock poisoned")
         .retain(|addr| !settled.contains(addr));
     dispatch.scanned.retain(|addr| !settled.contains(addr));
+    dispatch.backoff.retain(|addr, _| !settled.contains(addr));
 }
 
 /// Record that the refresh of `addr`, which took a slot in each of
@@ -602,6 +616,43 @@ mod tests {
             waited < SCAN_PERIOD - BACKOFF_MIN,
             "retried after {waited:?}, not at its backoff"
         );
+    }
+
+    /// The backoff of an actor that left the queues (gone, or no longer due)
+    /// is dropped with it, so actors churning through an outage leave no
+    /// entries behind; a backoff for an actor still queued is kept.
+    #[tokio::test]
+    async fn test_an_actor_leaving_the_queues_drops_its_backoff() {
+        let (asm, _node) = build_sweep_asm(false).await;
+        let svc = register_ts(&asm, &[("user.dept", "eng")]);
+        svc.fail.store(true, Ordering::SeqCst);
+        let client: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
+        let gone: IpAddr = "fd5a:5052:4000::99".parse().unwrap();
+        let fresh: IpAddr = "fd5a:5052:4000::b".parse().unwrap();
+        // Only the client is due.
+        fetched_but(&asm, Some(client));
+        let backing_off = || Backoff {
+            until: Instant::now() + BACKOFF_MAX,
+            delay: BACKOFF_MAX,
+        };
+        let mut dispatch = Dispatch {
+            scanned: [client, gone, fresh].into(),
+            ..Dispatch::default()
+        };
+        for addr in [client, gone, fresh] {
+            dispatch.backoff.insert(addr, backing_off());
+        }
+        let mut tasks = JoinSet::new();
+        start_due(&asm, 8, &mut dispatch, &mut tasks);
+        assert!(tasks.is_empty(), "the client is still backing off");
+        let mut kept: Vec<IpAddr> = dispatch.backoff.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![client]);
+
+        // A scan that no longer finds the client due drops its backoff too.
+        crate::test_helpers::stamp_fresh(&asm, client, 0);
+        rescan(&asm, &mut dispatch).await;
+        assert!(dispatch.backoff.is_empty());
     }
 
     /// A trusted service whose lookups take a while, counting how many are
