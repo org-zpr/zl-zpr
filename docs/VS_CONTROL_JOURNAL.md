@@ -1625,10 +1625,15 @@ to the control path keeps them passing:
   - a flush, an install that rebuilds a service, and the start name a
     service;
   - a targeted notice names each `(service, key, value)` identity it
-    carries, kept as the latest position per identity (memory only,
-    bounded by the identities the stores name). It also invalidates each
-    stored actor that carries one, since a notice may name a key that is
-    not a lookup identity;
+    carries, kept as the latest position per identity (memory only). It
+    also invalidates each stored actor that carries one, since a notice
+    may name a key that is not a lookup identity. At each notice the
+    entries at or below the position the oldest held enrichment began at
+    are dropped, since they change no held verdict, and the latest of them
+    becomes a floor every identity counts as invalidated at, so an
+    enrichment in flight that began before a dropped entry is still
+    refused and asked again (J6b). The map holds only the notices since
+    the oldest held enrichment, with no new map or per-writer state;
   - a provider flush names a credential-borne service, through the
     validation position of the claims the enrichment used;
   - a logout written without re-enrichment names the actor.
@@ -1642,7 +1647,10 @@ to the control path keeps them passing:
      sources are then exactly the services dropped since it was accepted,
      whose answers the policy no longer vouches for, so it stays fresh;
   2. its identities are the ones the actor's **current** anchors give under
-     the current policy, and the claims each credential-borne identity came
+     the current policy, each compared with the source that issued it
+     (the visa service's own attributes or a credential-borne service; J6b
+     hardening: the same key and value from another issuer is another
+     input, although no path produced one), and the claims each credential-borne identity came
      from were validated, as the enrichment read them, at or after the
      latest invalidation of their service. The enrichment records that
      validation position per credential-borne service: its own position
@@ -1979,6 +1987,18 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
 - Known gap, left to a later step: a re-registration that fails to get its
   VSS visa has already replaced the node's VSS worker, and the node
   registers again.
+- Known gap, left open by J6a (liveness): with the core-visa issuance lock
+  gone, a VSS worker that replaces another while the old one's heartbeat
+  renews core visas can renew the same generation again, minting a
+  redundant visa per five-tuple until it expires. No visa of an ended
+  session gets through, since each renewal carries its mark reading.
+  Keeping one renewal per node would need a new per-node lock.
+- Known gap, left open by J6b (liveness): a `registerVss` the applier
+  refuses is retried by a joining node, but a node that is not joining
+  answers any error by disconnecting and dialling again. Correct, but it
+  costs the node its session. The retry is the node's VS-API session
+  handling in `ph`, a change to node session state that is not in J6b's
+  scope.
 - The denylist is on the applier (J3a, org-zpr/zl-zipline#358): held in
   memory, changed by three admin operations, checked in every admission
   plan; an add removes what its CN admitted in its own commit (Design
