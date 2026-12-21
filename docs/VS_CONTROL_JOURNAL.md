@@ -606,6 +606,14 @@ The VS-API between nodes and the visa service changes, and the visa service
 and the nodes are upgraded together. There is no compatibility with nodes
 built before the change.
 
+The first versions that speak it are the visa service `vs` 0.24.0 and the
+node `ph` 0.9.0, built against `zpr` (`common/`, which holds the shared
+VS-API types) 0.33.0; `libeval` moved to 0.23.0 for its own API change. A
+`vs` before 0.24.0 and a `ph` before 0.9.0 speak the old VS-API, and a
+mixed pair does not work. Nothing checks the version at run time: it is
+there for people to tell which builds go together. The compiler's version,
+and so the policy container format, is unchanged.
+
 What the wire must carry is what the service cannot infer:
 
 - `setTopology` carries the topology version, and its acknowledgement echoes
