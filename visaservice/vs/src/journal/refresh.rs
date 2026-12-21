@@ -47,7 +47,7 @@ use super::disconnect::{Alongside, Teardown, apply_teardown, docked_adapters, pl
 use super::install::rejected_by;
 use super::mark::Scope;
 use super::reauthorize::{no_longer_allowed, registered_vss_port, revokes};
-use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
+use super::{About, Bound, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::actor_attributes::restamp_services;
 use crate::assembly::Assembly;
 use crate::attr_refresh::{admits, credential, judged, never_looked_up, settled};
@@ -55,7 +55,7 @@ use crate::connection_control::actor_session;
 use crate::core_visas::is_core_flow;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
-use crate::freshness::Enrichment;
+use crate::freshness::{Enrichment, PAST_VALIDITY};
 use crate::logging::targets::JOURNAL;
 
 use crate::trusted_services::is_anchor;
@@ -85,8 +85,6 @@ pub struct AttributesUnknown {
 /// outcome.
 pub const ACTOR_GONE: &str = "the actor is gone";
 pub const SESSION_MOVED: &str = "the actor's session has moved on";
-pub const NOT_DECLARED: &str =
-    "the policy does not declare as queryable the trusted services the enrichment asked";
 pub const NOT_NEWER: &str = "an enrichment at least as recent is held";
 pub const NEVER_LOOKED_UP: &str = "the actor is never looked up from a trusted service";
 pub const DEADLINE_MOVED: &str = "the deadline is no longer stored";
@@ -416,7 +414,20 @@ pub(super) async fn run_refresh(
     if let Some(teardown) = plan.teardown.as_mut() {
         ops.append(&mut teardown.ops);
     }
-    let committed = match asm.journal.commit(op, outcome.clone(), about, ops).await {
+    // A plan that applies is decided on the answer, which holds only until
+    // its validity: an attempt after that commits the supersession instead.
+    let committed = match match request.enrichment.valid_until {
+        Some(until) if outcome == Outcome::Applied => {
+            let bound = Bound {
+                until,
+                past: Outcome::Superseded(PAST_VALIDITY.into()),
+            };
+            asm.journal
+                .commit_bounded(op, outcome.clone(), about, ops, bound)
+                .await
+        }
+        _ => asm.journal.commit(op, outcome.clone(), about, ops).await,
+    } {
         Ok(committed) => committed,
         Err(e) => {
             // As for a disconnect: the store may hold part of the commit, so
@@ -438,7 +449,7 @@ pub(super) async fn run_refresh(
     )
     .await;
 
-    if outcome == Outcome::Applied {
+    if committed.outcome == Outcome::Applied {
         if let Some(teardown) = plan.teardown {
             apply_teardown(asm, teardown, &actor_writes, &visa_writes);
             info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy, disconnected it, {revoked} visas revoked (journal position {})", committed.position);
@@ -489,10 +500,10 @@ struct Decided {
 /// decision. A node is judged whether or not its values changed: an install
 /// kept it unjudged if its attributes were unknown then. The policy cannot
 /// move before the plan, as installs are applier operations too. It does
-/// not apply if it asked other services than the policy declares as queryable
-/// now (it would write what an undeclared one vended), if an enrichment at
-/// least as recent is held, or if it does not make the stored actor fresh
-/// now ([crate::attr_refresh::admits]): an input it used was invalidated
+/// not apply if an enrichment at least as recent is held, or if it does not
+/// make the stored actor fresh now ([crate::attr_refresh::admits]): it
+/// asked other queryable services than the policy declares now (it would
+/// write what an undeclared one vended), an input it used was invalidated
 /// after it began, it was asked by other lookup identities than the actor's
 /// anchors give under the current policy (an in-place login or logout
 /// changes them without a new session) or by a claim that is no longer
@@ -502,11 +513,6 @@ struct Decided {
 fn decide_refresh(asm: &Assembly, request: &Refresh) -> Result<Decided, Outcome> {
     let held = stored_in_session(asm, &request.actor, request.session.as_deref())?;
     let enrichment = &request.enrichment;
-    let mut queryable = asm.ts_mgr.queryable_sources();
-    queryable.sort_unstable();
-    if queryable != enrichment.sources {
-        return Err(Outcome::Superseded(NOT_DECLARED.into()));
-    }
     if asm
         .freshness
         .fetched_at(&request.actor)
@@ -2465,6 +2471,60 @@ mod tests {
         assert!(!granted(&asm, node).await, "refused past its validity");
     }
 
+    /// Refresh the client of [never_fixture] with an answer valid for
+    /// `lifetime`, shorter than the refresh-ahead window: it is not due
+    /// right after its refresh, and is due from `due_from` after it, while
+    /// still fresh.
+    async fn assert_refreshed_from(lifetime: Duration, due_from: Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _node, _visa) = never_fixture(dir.path(), true).await;
+        let client = fixture_client();
+        assert!(lifetime < crate::config::ATTRIBUTE_REFRESH_AHEAD);
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires_in(lifetime)
+                    .value("blue"),
+            ],
+        );
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        let held = stored(&asm, &client);
+        let now = SystemTime::now();
+        assert!(
+            !crate::attr_refresh::due(&asm, &held, now),
+            "not due again right after its refresh"
+        );
+        assert!(
+            crate::attr_refresh::due(&asm, &held, now + due_from + Duration::from_secs(1)),
+            "due from {due_from:?}"
+        );
+    }
+
+    /// An answer shorter-lived than the refresh-ahead window, and no longer
+    /// than the minimum visa lifetime, is refreshed at half its validity,
+    /// not again at once.
+    #[tokio::test]
+    async fn test_a_short_lived_answer_is_refreshed_at_half_its_validity() {
+        let lifetime = Duration::from_secs(20);
+        assert!(lifetime <= crate::config::MIN_VISA_LIFETIME);
+        assert_refreshed_from(lifetime, lifetime / 2).await;
+    }
+
+    /// An answer shorter-lived than the refresh-ahead window but longer than
+    /// the minimum visa lifetime is refreshed by the time a visa granted on
+    /// it could no longer live that minimum, before half its validity: from
+    /// then on a visa request on it is denied.
+    #[tokio::test]
+    async fn test_a_short_lived_answer_is_refreshed_while_a_visa_can_use_it() {
+        let lifetime = Duration::from_secs(35);
+        let floor = crate::config::MIN_VISA_LIFETIME;
+        assert!(lifetime > floor && lifetime - floor < lifetime / 2);
+        assert_refreshed_from(lifetime, lifetime - floor).await;
+    }
+
     /// F3: an empty answer is valid for the store's answer lifetime (a file
     /// store's snapshot): past it the actor is due, and a record added for
     /// the actor since takes effect at that refresh.
@@ -3382,6 +3442,106 @@ mod tests {
         );
     }
 
+    /// Time is checked at every commit attempt: a refresh whose commit the
+    /// store refuses until after the answer's validity has passed records
+    /// its supersession as past its validity, and writes nothing.
+    #[tokio::test]
+    async fn test_a_refresh_whose_commit_is_retried_past_its_validity_is_superseded() {
+        use crate::db::FaultMode;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(FakeDb::new());
+        let (asm, _attrs, _node, _visa) = attr_visa_fixture(db.clone(), dir.path()).await;
+        let client = fixture_client();
+        let valid_until = SystemTime::now() + Duration::from_millis(1500);
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires(valid_until)
+                    .value("green"),
+            ],
+        );
+        db.set_key_fault("journal:summaries", FaultMode::Reject); // fails each commit
+        let refreshing = tokio::spawn({
+            let asm = asm.clone();
+            async move { carry_out(&asm, request).await }
+        });
+        let wait = valid_until
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        tokio::time::sleep(wait + Duration::from_millis(200)).await;
+        assert!(!refreshing.is_finished(), "the commit waits for the store");
+        db.set_key_fault("journal:summaries", FaultMode::None);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), refreshing)
+            .await
+            .expect("the refresh commits once the store recovers")
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Superseded(crate::freshness::PAST_VALIDITY.into())
+        );
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("red".to_string()),
+            "the expired answer was written"
+        );
+    }
+
+    /// An attempt whose reply was lost can land after the read back found it
+    /// had not, while later attempts retry. If the answer's validity passes
+    /// meanwhile and a later attempt carries the supersession, the attempt
+    /// that landed is still the refresh's own commit: it is found and
+    /// applied, and the applier does not stop as if another writer had
+    /// moved the position.
+    #[tokio::test]
+    async fn test_a_bounded_commit_that_lands_late_is_its_own() {
+        use crate::db::FaultMode;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(FakeDb::new());
+        let (asm, _attrs, _node, _visa) = attr_visa_fixture(db.clone(), dir.path()).await;
+        let client = fixture_client();
+        let valid_until = SystemTime::now() + Duration::from_millis(1500);
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires(valid_until)
+                    .value("green"),
+            ],
+        );
+        db.hold_next_commit(); // the first attempt stays in flight
+        db.set_key_fault("journal:summaries", FaultMode::Reject); // the rest fail
+        let refreshing = tokio::spawn({
+            let asm = asm.clone();
+            async move { refresh(&asm, request, Requester::Service("test")).await }
+        });
+        let wait = valid_until
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        tokio::time::sleep(wait + Duration::from_millis(200)).await;
+        assert!(!refreshing.is_finished(), "the commit waits for the store");
+        assert_eq!(db.land_held().await.unwrap(), crate::db::Fenced::Landed);
+        db.set_key_fault("journal:summaries", FaultMode::None);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), refreshing)
+            .await
+            .expect("the refresh ends once the store recovers")
+            .unwrap();
+        assert_eq!(
+            outcome.unwrap(),
+            Outcome::Applied,
+            "the attempt that landed"
+        );
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("green".to_string()),
+        );
+        assert!(!asm.journal.halted(), "the applier stopped");
+    }
+
     /// The refresher reads the journal's position before it takes its
     /// snapshot of the published stores: an install that rebuilds a store
     /// between the snapshot and the refresh's reads is after the refresh's
@@ -3401,5 +3561,436 @@ mod tests {
             !crate::test_helpers::fresh(&asm, &client),
             "the rebuilt store's predecessor made the client fresh"
         );
+    }
+
+    // ---- An install's inputs under the candidate (zl-zipline#361). ----
+
+    /// A credential-borne (OIDC) trusted service `id` with an issuer of its
+    /// own, vending `badge` as `user.badge`, which it declares a lookup
+    /// identity if `identity`.
+    fn badge_idp(
+        id: &'static str,
+        identity: bool,
+    ) -> crate::test_helpers::TrustedServiceSpec<'static> {
+        crate::test_helpers::TrustedServiceSpec {
+            id,
+            api: "oidc",
+            mappings: &["badge -> user.badge"],
+            identity: if identity { &["badge"] } else { &[] },
+            oidc: Some(zpr::policy_types::OidcConfig {
+                issuer: format!("https://{id}.example"),
+                ..crate::test_helpers::make_test_oidc_config()
+            }),
+            ..attrfile_spec(3600)
+        }
+    }
+
+    /// Give the stored actor at `addr` the `user.badge` claim `b-1` from the
+    /// credential-borne `source`, valid for `valid_for`.
+    async fn give_badge(asm: &Assembly, addr: IpAddr, source: &str, valid_for: Duration) {
+        let mut actor = stored(asm, &addr);
+        actor
+            .add_attribute(
+                AttributeSource::new(source)
+                    .builder("user.badge")
+                    .expires_in(valid_for)
+                    .value("b-1"),
+            )
+            .unwrap();
+        asm.actor_mgr
+            .update_actor(&actor, &Default::default())
+            .await
+            .unwrap();
+    }
+
+    /// The fixture's visa over a published policy declaring `specs`, the
+    /// client holding the `user.badge` claim of `badge_from`, validated now
+    /// as a login does, and both ends fresh. Returns the assembly, the
+    /// visa's node and the visa.
+    async fn badge_fixture(
+        dir: &std::path::Path,
+        specs: &[crate::test_helpers::TrustedServiceSpec<'_>],
+        badge_from: &str,
+    ) -> (Arc<Assembly>, IpAddr, u64) {
+        let (asm, _attrs, node, visa) = attr_visa_fixture(Arc::new(FakeDb::new()), dir).await;
+        asm.policy_mgr
+            .update_policy_from_container_bytes(declaring(specs, None))
+            .await
+            .unwrap();
+        let client = fixture_client();
+        give_badge(&asm, client, badge_from, Duration::from_secs(3600)).await;
+        vouch(&asm, client, badge_from, asm.journal.applied());
+        for end in [client, fixture_provider()] {
+            assert!(crate::test_helpers::fresh(&asm, &end), "setup: {end} fresh");
+        }
+        (asm, node, visa)
+    }
+
+    /// F3, a dropped lookup key: `idp2` declares `user.badge` a lookup
+    /// identity, and the client's anchor is that claim from `idp`. An
+    /// install dropping `idp2` changes the client's lookup identities, so
+    /// after the publish its held answer is not for its inputs: the install
+    /// judges it on what it holds and keeps the visa, and owes it, and only
+    /// it, a change deadline. Once that passes with the client still
+    /// unknown, the visa is revoked.
+    #[tokio::test]
+    async fn test_an_install_dropping_a_lookup_key_owes_its_holders_a_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, visa) = badge_fixture(
+            dir.path(),
+            &[
+                attrfile_spec(3600),
+                badge_idp("idp", false),
+                badge_idp("idp2", true),
+            ],
+            "idp",
+        )
+        .await;
+        let (client, provider) = (fixture_client(), fixture_provider());
+
+        install_policy(
+            &asm,
+            declaring(&[attrfile_spec(3600), badge_idp("idp", false)], None),
+        )
+        .await;
+        assert!(
+            !revoked(&asm, node, visa).await,
+            "judged on what it holds, kept"
+        );
+        let deadline = crate::test_helpers::deadline_of(&asm, &client)
+            .expect("the client is owed a change deadline");
+        assert_eq!(
+            crate::test_helpers::deadline_of(&asm, &provider),
+            None,
+            "the provider's inputs did not change"
+        );
+        assert!(
+            !crate::test_helpers::fresh(&asm, &client),
+            "unknown after the publish"
+        );
+        assert_eq!(
+            deadline_passes(&asm, client, deadline).await,
+            Outcome::Applied
+        );
+        assert!(revoked(&asm, node, visa).await, "revoked at the deadline");
+    }
+
+    /// F3, a credential-borne rebuild that reaches a non-holder: `google`
+    /// is rebuilt to declare `user.badge` a lookup identity, which makes the
+    /// client's `okta` claim one of its lookup identities. The client holds
+    /// nothing from `google`, and is owed a change deadline all the same.
+    #[tokio::test]
+    async fn test_an_install_adding_a_lookup_key_owes_a_non_holder_a_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node, visa) = badge_fixture(
+            dir.path(),
+            &[
+                attrfile_spec(3600),
+                badge_idp("google", false),
+                badge_idp("okta", false),
+            ],
+            "okta",
+        )
+        .await;
+
+        install_policy(
+            &asm,
+            declaring(
+                &[
+                    attrfile_spec(3600),
+                    badge_idp("google", true),
+                    badge_idp("okta", false),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            !revoked(&asm, node, visa).await,
+            "judged on what it holds, kept"
+        );
+        assert!(
+            crate::test_helpers::deadline_of(&asm, &fixture_client()).is_some(),
+            "the client is owed a change deadline"
+        );
+        assert_eq!(
+            crate::test_helpers::deadline_of(&asm, &fixture_provider()),
+            None,
+            "the provider's inputs did not change"
+        );
+    }
+
+    /// A file store `otherfile` declared like [SOURCE], vending nothing.
+    fn otherfile_spec() -> crate::test_helpers::TrustedServiceSpec<'static> {
+        crate::test_helpers::TrustedServiceSpec {
+            id: "otherfile",
+            ..attrfile_spec(3600)
+        }
+    }
+
+    /// Publish a policy declaring [SOURCE] and [otherfile_spec], whose
+    /// (empty) attribute file is written into `dir`.
+    async fn declare_otherfile(asm: &Assembly, dir: &std::path::Path) {
+        std::fs::write(dir.join("otherfile.json"), "{}").unwrap();
+        asm.policy_mgr
+            .update_policy_from_container_bytes(declaring(
+                &[attrfile_spec(3600), otherfile_spec()],
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+
+    /// F7, a lookup identity's issuer is an input: the client's lookup
+    /// identity `user.badge` b-1 came from `idpa`, and both providers' claims
+    /// were validated when it was enriched. A write that replaces the claim
+    /// with the same key and value from `idpb`, with no enrichment, leaves
+    /// the client unknown: its enrichment was not asked by `idpb`'s claim.
+    #[tokio::test]
+    async fn test_a_lookup_identity_from_another_issuer_is_another_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _node, _visa) = badge_fixture(
+            dir.path(),
+            &[
+                attrfile_spec(3600),
+                badge_idp("idpa", true),
+                badge_idp("idpb", false),
+            ],
+            "idpa",
+        )
+        .await;
+        let client = fixture_client();
+        let both = Enrichment {
+            credentials: vec!["idpa".to_string(), "idpb".to_string()],
+            ..crate::test_helpers::enrichment_of(&asm, &client, asm.journal.applied())
+        };
+        asm.freshness.accept(client, &both);
+        assert!(crate::test_helpers::fresh(&asm, &client), "setup: fresh");
+
+        let mut reissued = stored(&asm, &client);
+        reissued.remove_attribute("user.badge");
+        asm.actor_mgr
+            .update_actor(&reissued, &Default::default())
+            .await
+            .unwrap();
+        give_badge(&asm, client, "idpb", Duration::from_secs(3600)).await;
+        assert!(
+            !crate::test_helpers::fresh(&asm, &client),
+            "an identity from another issuer kept the client fresh"
+        );
+    }
+
+    /// The fixture's client renewing its attributes: its stored actor with
+    /// `user.color` green from [SOURCE], and an enrichment of it from the
+    /// published queryable services, begun now.
+    fn green_renewal(asm: &Assembly) -> (Actor, Enrichment) {
+        let client = fixture_client();
+        let mut renewed = stored(asm, &client);
+        renewed
+            .add_attribute(
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires_in(Duration::from_secs(3600))
+                    .value("green"),
+            )
+            .unwrap();
+        let enrichment = crate::test_helpers::enrichment_of(asm, &client, asm.journal.applied());
+        (renewed, enrichment)
+    }
+
+    /// F5: an adapter's renewal that asked [SOURCE] before an install
+    /// dropped it, applied after, is superseded and writes nothing: its
+    /// answer from the dropped store is not written. `otherfile` stays
+    /// declared.
+    #[tokio::test]
+    async fn test_a_renewal_that_asked_a_dropped_store_is_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        declare_otherfile(&asm, dir.path()).await;
+        let (renewed, enrichment) = green_renewal(&asm);
+        assert_eq!(enrichment.sources, ["attrfile", "otherfile"], "setup");
+
+        install_policy(&asm, declaring(&[otherfile_spec()], None)).await;
+        let client = fixture_client();
+        let outcome = reauthorize_node(&asm, client, renewed, enrichment).await;
+        assert_eq!(
+            outcome.err(),
+            Some(Outcome::Superseded(crate::freshness::NOT_DECLARED.into()))
+        );
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("red".to_string()),
+            "the dropped store's answer was written"
+        );
+    }
+
+    /// F5, the last queryable store: as above, with an install that leaves
+    /// no queryable service declared. The one predicate holds for every
+    /// actor then, so the renewal's sources are checked apart from it.
+    #[tokio::test]
+    async fn test_a_renewal_that_asked_the_last_dropped_store_is_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        let (renewed, enrichment) = green_renewal(&asm);
+        assert_eq!(enrichment.sources, ["attrfile"], "setup");
+
+        install_policy(&asm, declaring(&[], None)).await;
+        let client = fixture_client();
+        let outcome = reauthorize_node(&asm, client, renewed, enrichment).await;
+        assert_eq!(
+            outcome.err(),
+            Some(Outcome::Superseded(crate::freshness::NOT_DECLARED.into()))
+        );
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("red".to_string()),
+            "the dropped store's answer was written"
+        );
+    }
+
+    /// F5, credential-borne: an adapter's login that validated `okta`
+    /// claims before an install dropped `okta`, applied after, is
+    /// superseded: it would record claims of a service the policy no longer
+    /// declares as validated.
+    #[tokio::test]
+    async fn test_a_login_that_validated_a_dropped_providers_claims_is_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _node, _visa) = badge_fixture(
+            dir.path(),
+            &[attrfile_spec(3600), badge_idp("okta", false)],
+            "okta",
+        )
+        .await;
+        let client = fixture_client();
+        let renewed = stored(&asm, &client);
+        let enrichment = Enrichment {
+            credentials: vec!["okta".to_string()],
+            ..crate::test_helpers::enrichment_of(&asm, &client, asm.journal.applied())
+        };
+
+        install_policy(&asm, declaring(&[attrfile_spec(3600)], None)).await;
+        let request = crate::journal::Reauthorize::new(
+            stored(&asm, &client),
+            renewed,
+            None,
+            false,
+            Some(enrichment),
+            true,
+            asm.cc.ident.clone(),
+        );
+        let outcome = crate::journal::reauthorize(&asm, OpId::mint(), request, client, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.err(),
+            Some(Outcome::Superseded(
+                crate::freshness::UNDECLARED_CREDENTIALS.into()
+            ))
+        );
+    }
+
+    /// Guard, adding a store: an install that adds a queryable service
+    /// revokes no visa unjudged; it judges them, keeps what the candidate
+    /// allows, and owes every actor behind a live visa a change deadline.
+    #[tokio::test]
+    async fn test_an_install_adding_a_store_owes_every_actor_behind_a_visa_a_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        std::fs::write(dir.path().join("otherfile.json"), "{}").unwrap();
+        install_policy(
+            &asm,
+            declaring(&[attrfile_spec(3600), otherfile_spec()], None),
+        )
+        .await;
+        assert!(!revoked(&asm, node, visa).await, "judged, kept");
+        for end in [fixture_client(), fixture_provider()] {
+            assert!(
+                crate::test_helpers::deadline_of(&asm, &end).is_some(),
+                "{end} is owed a change deadline"
+            );
+        }
+    }
+
+    /// Guard, a dropped store at a reader: after an install drops
+    /// [SOURCE], an actor whose held enrichment asked it and `otherfile` is
+    /// still fresh, and owed no deadline.
+    #[tokio::test]
+    async fn test_a_held_enrichment_that_asked_a_dropped_store_stays_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        declare_otherfile(&asm, dir.path()).await;
+        let client = fixture_client();
+        crate::test_helpers::stamp_fresh(&asm, client, asm.journal.applied());
+
+        install_policy(&asm, declaring(&[otherfile_spec()], None)).await;
+        assert!(crate::test_helpers::fresh(&asm, &client), "fresh");
+        assert_eq!(crate::test_helpers::deadline_of(&asm, &client), None);
+    }
+
+    /// Guard, the never-due node (an unknown node that cannot be enriched):
+    /// its lookup identity is an `idp` claim that has expired, and an
+    /// install rebuilding [SOURCE], which it holds from, keeps it unknown.
+    /// No refresh will judge it, but the install's re-authentication
+    /// obligation does: once its deadline passes with the node not
+    /// re-authenticated under the new policy, it is disconnected.
+    #[tokio::test]
+    async fn test_an_unknown_node_that_cannot_be_enriched_is_judged_by_reauthentication() {
+        use crate::db::{ReauthObligation, ReauthRepo};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, node) = red_node_fixture(dir.path()).await;
+        let specs = |secs| [attrfile_spec(secs), badge_idp("idp", true)];
+        asm.policy_mgr
+            .update_policy_from_container_bytes(declaring(&specs(3600), None))
+            .await
+            .unwrap();
+        give_badge(&asm, node, "idp", Duration::from_millis(200)).await;
+        vouch(&asm, node, "idp", asm.journal.applied());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        install_policy(&asm, declaring(&specs(7200), None)).await;
+        let held = stored(&asm, &node);
+        let now = SystemTime::now();
+        assert!(asm.topo_mgr.has_node(&node), "the install keeps the node");
+        assert!(!crate::attr_refresh::is_fresh(&asm, &held, now), "unknown");
+        assert!(!crate::attr_refresh::due(&asm, &held, now), "and never due");
+
+        let vinst = asm.policy_mgr.get_current().vinst();
+        let repo = ReauthRepo::new(asm.state_db.clone());
+        repo.remove_obligation(vinst).await.unwrap();
+        repo.add_obligation(&ReauthObligation {
+            vinst,
+            deadline: SystemTime::now() - Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+        crate::auth_sweep::sweep_reauth_obligations(&asm, false).await;
+        assert!(torn_down(&asm, &node).await, "disconnected at the deadline");
+    }
+
+    /// Guard: an install that changes no input of any actor (a new
+    /// communication rule only) owes no deadline to a fresh actor behind a
+    /// live visa.
+    #[tokio::test]
+    async fn test_an_install_changing_no_input_owes_no_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, _node, _visa) =
+            attr_visa_fixture(Arc::new(FakeDb::new()), dir.path()).await;
+        install_policy(
+            &asm,
+            crate::test_helpers::make_trusted_services_policy_allowing(
+                &[attrfile_spec(3600)],
+                &[("svc:web", 80), ("svc:mail", 25)],
+                Some(("user.color", "red")),
+            ),
+        )
+        .await;
+        for end in [fixture_client(), fixture_provider()] {
+            assert!(crate::test_helpers::fresh(&asm, &end), "{end} fresh");
+            assert_eq!(crate::test_helpers::deadline_of(&asm, &end), None);
+        }
     }
 }

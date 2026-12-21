@@ -57,12 +57,31 @@ fn configures(msgs: &[NodeMsg]) -> usize {
 }
 
 /// Start a visa service for `net` and join the relay, `a` and `b`; wait
-/// until `a` and `b` hold their first configuration, services and topology.
+/// until `a` and `b` hold their first configuration, services and topology,
+/// and every node holds each visa issued for it so far (its sessions'
+/// VS-API visas). A test then changes how a node answers with nothing of
+/// the join still on its way: a visa push still to come would otherwise
+/// meet a stub told to hang, and hold the worker for its RPC timeout
+/// before the send the test waits for.
 async fn joined(net: &Net) -> (Harness, Vec<NodeConn>) {
     let h = Harness::start(net).await;
     let nodes = h.join_all(net, &["relay", "a", "b"]).await;
     for conn in &nodes[1..] {
         wait_delivered(&conn.vss).await;
+    }
+    for conn in &nodes {
+        crate::test_harness::eventually(
+            &format!("{} holds every visa issued for it", conn.addr),
+            || async {
+                h.asm
+                    .visa_mgr
+                    .get_pending_visas_for_node(&conn.addr)
+                    .await
+                    .is_ok_and(|pending| pending.is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
     }
     (h, nodes)
 }
@@ -477,6 +496,61 @@ async fn test_a_hanging_auth_request_does_not_delay_visa_delivery() {
             },
         )
         .await;
+    })
+    .await;
+}
+
+/// A node's hanging revocations do not hold its re-authentication
+/// requests: while `b` holds a full send's worth of
+/// `revokeAuthentication` calls unanswered, a re-authentication request
+/// recorded for it is still sent and acked.
+#[tokio::test]
+async fn test_hanging_revocations_do_not_hold_a_reauth_request() {
+    local(async {
+        let (h, nodes) = joined(&net(26)).await;
+        let b = &nodes[2];
+        let adapters: Vec<IpAddr> = (1..=super::AUTH_CALLS_IN_FLIGHT)
+            .map(|i| format!("fd5a:5052:e4:1a::{i:x}").parse().unwrap())
+            .collect();
+
+        b.vss.set_reply(Reply::HangRevokes);
+        h.asm
+            .auth_requests
+            .add(AuthRequest::Revoke, b.addr, &adapters);
+        b.vss
+            .wait_for("every revocation call, held", |msgs| {
+                let held = msgs
+                    .iter()
+                    .filter(|m| matches!(m, NodeMsg::RevokeAuth(_)))
+                    .count();
+                (held == super::AUTH_CALLS_IN_FLIGHT).then_some(())
+            })
+            .await;
+
+        h.asm
+            .auth_requests
+            .add(AuthRequest::Reauthenticate, b.addr, &[b.addr]);
+        crate::test_harness::eventually_within(
+            "b acked the re-authentication request while its revocations hang",
+            HEARTBEATS,
+            || async {
+                h.asm
+                    .auth_requests
+                    .pending(AuthRequest::Reauthenticate, &b.addr)
+                    .is_empty()
+                    .then_some(())
+            },
+        )
+        .await;
+        assert_eq!(
+            h.asm
+                .auth_requests
+                .pending(AuthRequest::Revoke, &b.addr)
+                .len(),
+            adapters.len(),
+            "the revocations are still held"
+        );
+        b.vss.set_reply(Reply::Ack);
     })
     .await;
 }

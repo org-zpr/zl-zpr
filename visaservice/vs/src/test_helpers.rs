@@ -913,6 +913,34 @@ pub fn make_peering(node_a: IpAddr, node_b: IpAddr, link_id: &str, attrs: Vec<At
     }
 }
 
+/// The policy container `container` with its policy's topology replaced by
+/// the one link `peering`: a policy built for other ends that also describes
+/// a link.
+pub fn with_peering(container: &[u8], peering: &Peering) -> Vec<u8> {
+    let options = capnp::message::ReaderOptions::new();
+    let held = capnp::serialize::read_message(container, options).unwrap();
+    let held = held
+        .get_root::<capnp_policy::policy_container::Reader>()
+        .unwrap();
+    let policy = capnp::serialize::read_message(held.get_policy().unwrap(), options).unwrap();
+    let mut msg = capnp::message::Builder::new_default();
+    msg.set_root(policy.get_root::<capnp_policy::policy::Reader>().unwrap())
+        .unwrap();
+    {
+        let policy = msg.get_root::<capnp_policy::policy::Builder>().unwrap();
+        let mut topo = policy.init_topology(1);
+        peering.write_to(&mut topo.reborrow().get(0));
+    }
+    let mut bytes = Vec::new();
+    capnp::serialize::write_message(&mut bytes, &msg).unwrap();
+    make_container_bytes(
+        held.get_zplc_ver_major(),
+        held.get_zplc_ver_minor(),
+        held.get_zplc_ver_patch(),
+        &bytes,
+    )
+}
+
 /// Build the container bytes of a policy whose topology is the given peerings
 /// (an empty slice gives a valid policy with no topology).
 pub fn policy_with_peerings(peerings: &[Peering]) -> Vec<u8> {
@@ -1617,8 +1645,10 @@ pub(crate) fn fresh(asm: &Assembly, addr: &IpAddr) -> bool {
 /// unknown attributes is due for a refresh ([crate::attr_refresh::due]), so
 /// the refresh's result judges it. The install asks the one predicate with
 /// the queryable services both policies declare, so such a node has one
-/// still declared. (A node that cannot be enriched is the one exception, not
-/// built by these tests.)
+/// still declared. (A node that cannot be enriched is the one exception: its
+/// re-authentication judges it, which
+/// `test_an_unknown_node_that_cannot_be_enriched_is_judged_by_reauthentication`
+/// shows.)
 pub(crate) fn assert_kept_unknown_node_is_due(asm: &Assembly, node: &IpAddr) {
     assert!(asm.topo_mgr.has_node(node), "the install kept the node");
     let actor = asm
@@ -1701,7 +1731,11 @@ pub(crate) fn enriched_for_another(asm: &Assembly) -> crate::freshness::Enrichme
     crate::freshness::Enrichment {
         fetched_at: asm.journal.applied(),
         sources: vec![TS_SOURCE.to_string()],
-        identities: vec![(key::CN.to_string(), "another".to_string())],
+        identities: vec![(
+            libeval::attribute::SOURCE_ZPR.to_string(),
+            key::CN.to_string(),
+            "another".to_string(),
+        )],
         valid_until: Some(valid_hour()),
         ..Default::default()
     }

@@ -25,7 +25,7 @@
 //!   stored when it applies: a flush, a notice naming no actor, and a policy
 //!   install that rebuilds or drops the service name a service
 //!   ([Freshness::invalidate_source]); a targeted notice names
-//!   `(service, identity)` ([Freshness::invalidate_identity]), so an
+//!   `(service, identity)` ([Freshness::invalidate_identities]), so an
 //!   enrichment in flight for an actor not yet stored is ordered against it
 //!   too; a provider flush names a credential-borne service, whose claims
 //!   then need a new validation; and a logout written without re-enrichment
@@ -35,8 +35,12 @@
 //!
 //! 1. it asked every queryable service the policy declares, by the lookup
 //!    identities the actor's **current** anchors give under the current
-//!    policy ([Current]): a change to the anchors by any writer that brings
-//!    no accepted enrichment leaves the actor unknown;
+//!    policy ([Current]): a change to the anchors or to the lookup keys by
+//!    any writer that brings no accepted enrichment leaves the actor
+//!    unknown. An enrichment is admitted only if it asked no other
+//!    queryable service ([Freshness::admits]), so a held stamp's extra
+//!    sources are exactly the services dropped since it was accepted, whose
+//!    answers are unvouched under the policy: it stays fresh;
 //! 2. the claims each credential-borne identity came from, as the
 //!    enrichment read them, were validated at or after every invalidation of
 //!    their service for the actor ([Enrichment::vouched]);
@@ -82,7 +86,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libeval::actor::Actor;
 use libeval::attribute::Attribute;
@@ -90,7 +94,12 @@ use libeval::attribute::Attribute;
 /// How long after an invalidation an actor it made unknown may stay so
 /// before the visas that rely on it are judged with it unknown
 /// (`docs/VS_CONTROL_JOURNAL.md`, "Attribute change notices").
-pub const CHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const CHANGE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// A lookup identity with the source that issued it, `(source, key,
+/// value)`: the visa service's own (`zpr`) or a credential-borne service.
+/// The same key and value from another issuer is another input.
+pub type Identity = (String, String, String);
 
 /// One enrichment of an actor: what every queryable trusted service the
 /// policy declares returned for it, asked by the lookup identities of its
@@ -102,8 +111,8 @@ pub struct Enrichment {
     pub fetched_at: u64,
     /// The queryable trusted services it asked, by source id, sorted.
     pub sources: Vec<String>,
-    /// The lookup identities it asked them by, sorted.
-    pub identities: Vec<(String, String)>,
+    /// The lookup identities it asked them by, with their issuers, sorted.
+    pub identities: Vec<Identity>,
     /// What they returned, and the user authority it derives.
     pub attrs: Vec<Attribute>,
     /// Until when the answer holds: the soonest validity of the services'
@@ -147,11 +156,15 @@ impl Enrichment {
 struct Stamp {
     fetched_at: u64,
     sources: Vec<String>,
-    identities: Vec<(String, String)>,
+    identities: Vec<Identity>,
     valid_until: Option<SystemTime>,
     /// Per credential-borne service, the position the claims it used were
     /// validated at ([Enrichment::validations]).
     validations: Vec<(String, u64)>,
+    /// When it was made: the wall clock at its accept (or at the admission
+    /// check of the operation carrying it). It paces the refresh of a
+    /// short-lived answer ([Freshness::paced_until]).
+    made: SystemTime,
 }
 
 impl Stamp {
@@ -163,6 +176,7 @@ impl Stamp {
             identities: enrichment.identities.clone(),
             valid_until: enrichment.valid_until,
             validations: enrichment.validations(),
+            made: SystemTime::now(),
         }
     }
 }
@@ -174,8 +188,9 @@ impl Stamp {
 pub struct Current {
     /// The queryable trusted services the policy declares, sorted.
     pub queryable: Vec<String>,
-    /// The lookup identities of the actor's anchors, sorted.
-    pub identities: Vec<(String, String)>,
+    /// The lookup identities of the actor's anchors, with their issuers,
+    /// sorted.
+    pub identities: Vec<Identity>,
     /// The credential-borne services whose claims among those identities
     /// came from.
     pub credentials: Vec<String>,
@@ -184,13 +199,15 @@ pub struct Current {
 /// Why an enrichment does not make an actor fresh ([Freshness::check]), for
 /// an operation's outcome.
 pub const NOT_ENRICHED: &str = "the actor holds no enrichment";
-pub const NOT_DECLARED: &str =
-    "the enrichment did not ask every queryable trusted service the policy declares";
+pub const NOT_DECLARED: &str = "the enrichment did not ask every queryable trusted service the \
+     policy declares, or asked one it does not declare";
 pub const IDENTITIES_CHANGED: &str = "the actor's lookup identities are not those the enrichment \
      asked by, or one is a claim that is not fresh; enrich again";
 pub const FETCHED_BEFORE_CHANGE: &str =
     "an input of the enrichment was invalidated after it began; enrich again";
 pub const PAST_VALIDITY: &str = "the enrichment is past its validity; enrich again";
+pub const UNDECLARED_CREDENTIALS: &str = "the operation validated claims of a service the policy \
+     does not declare as credential-borne; authenticate again";
 
 /// What [Freshness] holds, under its one lock.
 #[derive(Debug, Default)]
@@ -208,9 +225,15 @@ struct State {
     /// Per service, the position of the latest invalidation of every actor.
     sources: HashMap<String, u64>,
     /// Per `(service, key, value)`, the position of the latest change notice
-    /// naming that identity. Never pruned: it holds at most the store's
-    /// distinct identities, in memory only.
+    /// naming that identity, while some held enrichment that can still be
+    /// fresh may have begun before it ([Freshness::invalidate_identities]
+    /// drops the rest).
     identities: HashMap<(String, String, String), u64>,
+    /// The latest position of an entry dropped from `identities`: every
+    /// identity counts as invalidated at it, so an enrichment that began
+    /// before a dropped entry, in flight when it was dropped, is still not
+    /// admitted. No held enrichment that can still be fresh began before it.
+    identities_floor: u64,
     /// Per actor, the change deadline it is to be fresh by.
     deadlines: HashMap<IpAddr, SystemTime>,
 }
@@ -235,6 +258,7 @@ impl State {
             .get(&(source.to_string(), key.to_string(), value.to_string()))
             .copied()
             .unwrap_or(0)
+            .max(self.identities_floor)
     }
 
     /// The position the claims `actor` holds from the credential-borne
@@ -280,7 +304,7 @@ impl State {
         }
         let unchanged = current.queryable.iter().all(|source| {
             stamp.fetched_at >= self.invalidated_at(actor, source)
-                && stamp.identities.iter().all(|(key, value)| {
+                && stamp.identities.iter().all(|(_, key, value)| {
                     stamp.fetched_at >= self.identity_invalidated_at(source, key, value)
                 })
         });
@@ -332,8 +356,10 @@ impl Freshness {
 
     /// Whether `enrichment`, carried by an operation that writes `actor`,
     /// makes it fresh at `now` given `current` (`State::check`, the
-    /// predicate [Self::known] applies to the stamp held). Why not, if not:
-    /// the operation is then refused or superseded and writes nothing.
+    /// predicate [Self::known] applies to the stamp held), having asked no
+    /// queryable service `current` does not declare (module doc, condition
+    /// 1). Why not, if not: the operation is then refused or superseded and
+    /// writes nothing.
     pub fn admits(
         &self,
         actor: &IpAddr,
@@ -341,6 +367,16 @@ impl Freshness {
         current: &Current,
         now: SystemTime,
     ) -> Result<(), &'static str> {
+        // Checked apart from the predicate, which holds for every stamp
+        // while no queryable service is declared: an install dropping the
+        // last one must still refuse an answer from it.
+        if !enrichment
+            .sources
+            .iter()
+            .all(|source| current.queryable.contains(source))
+        {
+            return Err(NOT_DECLARED);
+        }
         self.read()
             .check(actor, &Stamp::of(enrichment), current, now)
             .map(|_| ())
@@ -373,6 +409,32 @@ impl Freshness {
             .stamps
             .get(actor)
             .and_then(|stamp| stamp.valid_until)
+    }
+
+    /// When a refresh of the enrichment held for `actor` is due again, if
+    /// the validity it was accepted with was shorter than `window`: an
+    /// answer that short is refreshed from there, not again at once
+    /// ([crate::attr_refresh::due]). That is the middle of its validity, or,
+    /// for an answer that a visa of `floor` could use, the point from which
+    /// a visa granted on it could no longer live `floor`, if that comes
+    /// first.
+    pub fn paced_until(
+        &self,
+        actor: &IpAddr,
+        window: Duration,
+        floor: Duration,
+    ) -> Option<SystemTime> {
+        let state = self.read();
+        let stamp = state.stamps.get(actor)?;
+        let held = stamp
+            .valid_until?
+            .duration_since(stamp.made)
+            .unwrap_or_default();
+        let paced = match held.checked_sub(floor) {
+            Some(usable) if !usable.is_zero() => usable.min(held / 2),
+            _ => held / 2,
+        };
+        (held < window).then(|| stamp.made + paced)
     }
 
     /// Whether the enrichment held for `actor` makes it fresh at `now`
@@ -418,18 +480,63 @@ impl Freshness {
         *held = (*held).max(at);
     }
 
-    /// Invalidate what `source` answers for the identity `(key, value)` at
-    /// log position `at`: a change notice naming it. Every enrichment that
-    /// asked `source` by it and began before `at` is not fresh, whether its
-    /// actor was stored when the notice applied or not. Only the applier
-    /// calls this, at an apply.
-    pub fn invalidate_identity(&self, source: &str, key: &str, value: &str, at: u64) {
+    /// Invalidate what `source` answers for each identity `(key, value)` of
+    /// `identities` at log position `at`: a change notice naming them. Every
+    /// enrichment that asked `source` by one and began before `at` is not
+    /// fresh, whether its actor was stored when the notice applied or not.
+    /// Only the applier calls this, at an apply.
+    ///
+    /// Then, once per notice, the entries at or below the lowest position a
+    /// held enrichment that can still be fresh began at are dropped: they
+    /// change no held stamp's verdict. A stamp past its validity at `now`, or
+    /// with none, can never be fresh again ([State::check] ends in
+    /// [PAST_VALIDITY] whatever the invalidations), and nothing extends one,
+    /// so it holds nothing. The dropped entries' latest position becomes the
+    /// floor every identity is invalidated at, so an enrichment in flight
+    /// that began before one is still refused (and enriched again); a stale
+    /// stamp's verdict can move from [PAST_VALIDITY] to
+    /// [FETCHED_BEFORE_CHANGE], and both say "enrich again".
+    ///
+    /// The map then holds only the notices since the oldest held enrichment
+    /// that can still be fresh, and none while there is none. An actor that
+    /// cannot be refreshed (an expired credential identity) holds the map
+    /// for at most its stamp's remaining validity.
+    // ponytail: scans every stamp and entry per notice, O(actors); a notice
+    // already reads every stored actor for its deadlines.
+    pub fn invalidate_identities<'a>(
+        &self,
+        source: &str,
+        identities: impl IntoIterator<Item = (&'a String, &'a String)>,
+        at: u64,
+        now: SystemTime,
+    ) {
         let mut state = self.write();
-        let held = state
+        for (key, value) in identities {
+            let held = state
+                .identities
+                .entry((source.to_string(), key.clone(), value.clone()))
+                .or_default();
+            *held = (*held).max(at);
+        }
+        // With no enrichment held that can still be fresh, no entry changes
+        // a verdict: all of them go.
+        let lowest = state
+            .stamps
+            .values()
+            .filter(|stamp| stamp.valid_until.is_some_and(|until| now < until))
+            .map(|stamp| stamp.fetched_at)
+            .min()
+            .unwrap_or(u64::MAX);
+        let dropped = state
             .identities
-            .entry((source.to_string(), key.to_string(), value.to_string()))
-            .or_default();
-        *held = (*held).max(at);
+            .values()
+            .filter(|at| **at <= lowest)
+            .max()
+            .copied();
+        if let Some(dropped) = dropped {
+            state.identities.retain(|_, at| *at > lowest);
+            state.identities_floor = state.identities_floor.max(dropped);
+        }
     }
 
     /// Invalidate what every actor holds from `source` at log position `at`.
@@ -558,8 +665,12 @@ mod tests {
     }
 
     /// The lookup identities of an actor whose CN is `cn`.
-    fn ids(cn: &str) -> Vec<(String, String)> {
-        vec![("device.zpr.adapter.cn".to_string(), cn.to_string())]
+    fn ids(cn: &str) -> Vec<Identity> {
+        vec![(
+            libeval::attribute::SOURCE_ZPR.to_string(),
+            "device.zpr.adapter.cn".to_string(),
+            cn.to_string(),
+        )]
     }
 
     /// An enrichment that asked [HR] at log position `at` by the identities
@@ -632,7 +743,7 @@ mod tests {
         // asked by it, stored or in flight, that began before it is
         // unknown, and no other is.
         let identity = &ids("b")[0];
-        freshness.invalidate_identity(HR, &identity.0, &identity.1, 15);
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 15, now);
         assert!(!fresh(&b, "b"));
         let c = addr(3);
         assert_eq!(
@@ -950,6 +1061,92 @@ mod tests {
             basic_verdict(&["user.zpr.tag.red"], true),
             PartialEvalResult::AllowWithoutRoute(..) | PartialEvalResult::NeedsRoute(..)
         ));
+    }
+
+    /// The invalidations of identities do not pile up: over repeated
+    /// notices while the actors' enrichments move on, an entry no live
+    /// enrichment began before is dropped. An enrichment in flight that
+    /// began before a dropped entry is still refused.
+    #[test]
+    fn test_identity_invalidations_do_not_pile_up() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        let hour = now + Duration::from_secs(3600);
+        let identity = &ids("a")[0];
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 2, now);
+        freshness.accept(a, &enriched(3, "a", hour));
+        for round in 2..=100u64 {
+            let at = 2 * round;
+            let badge = ("user.badge".to_string(), format!("b-{round}"));
+            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], at, now);
+            freshness.accept(a, &enriched(at + 1, "a", hour));
+        }
+        let held = freshness.read().identities.len();
+        assert!(held <= 2, "{held} identity invalidations held");
+        assert!(freshness.known(&a, &current(&[HR], "a"), now).is_ok());
+        assert_eq!(
+            freshness.admits(&a, &enriched(1, "a", hour), &current(&[HR], "a"), now),
+            Err(FETCHED_BEFORE_CHANGE),
+            "an enrichment that began before a dropped invalidation"
+        );
+    }
+
+    /// The invalidations of identities do not pile up while no enrichment is
+    /// held either (before any is accepted, or once every actor is gone):
+    /// every entry is dropped into the floor, and an enrichment in flight
+    /// that began before the last notice is still refused.
+    #[test]
+    fn test_identity_invalidations_do_not_pile_up_with_no_enrichment() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        let hour = now + Duration::from_secs(3600);
+        for round in 1..=100u64 {
+            let badge = ("user.badge".to_string(), format!("b-{round}"));
+            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], 2 * round, now);
+        }
+        let held = freshness.read().identities.len();
+        assert!(held <= 1, "{held} identity invalidations held");
+        assert_eq!(
+            freshness.admits(&a, &enriched(199, "a", hour), &current(&[HR], "a"), now),
+            Err(FETCHED_BEFORE_CHANGE),
+            "an enrichment that began before the last notice"
+        );
+    }
+
+    /// A stamp past its validity can never be fresh again, whatever the
+    /// invalidations, so it does not hold the identity invalidations: with
+    /// it the only stamp held, a notice's entry is dropped into the floor.
+    #[test]
+    fn test_a_stale_stamp_does_not_hold_identity_invalidations() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        freshness.accept(a, &enriched(3, "a", now - Duration::from_secs(1)));
+        let badge = ("user.badge".to_string(), "b-1".to_string());
+        freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], 10, now);
+        let state = freshness.read();
+        assert!(state.identities.is_empty(), "{:?}", state.identities);
+        assert!(state.identities_floor >= 10, "{}", state.identities_floor);
+    }
+
+    /// Guard: a stamp still valid holds the identity invalidations made
+    /// after it began, and its enrichment is not fresh after one naming its
+    /// identity.
+    #[test]
+    fn test_a_valid_stamp_holds_identity_invalidations() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        freshness.accept(a, &enriched(3, "a", now + Duration::from_secs(3600)));
+        let identity = &ids("a")[0];
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 10, now);
+        assert_eq!(freshness.read().identities.len(), 1);
+        assert_eq!(
+            freshness.known(&a, &current(&[HR], "a"), now),
+            Err(FETCHED_BEFORE_CHANGE)
+        );
     }
 
     /// One enrichment path: outside the tests, a queryable trusted service

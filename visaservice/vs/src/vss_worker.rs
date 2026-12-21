@@ -49,33 +49,44 @@ struct Acked {
     services: Option<Vec<ServiceDescriptor>>,
 }
 
-/// The worker's send of pending authentication requests, while it runs
-/// ([send_auth_requests]). It runs beside the worker, not in it, so a node
-/// that lets those calls time out holds up nothing else the worker sends:
-/// its configuration, services and topology, its core-visa renewal, and its
-/// visa queues. At most one runs at a time, and the worker aborts it when it
-/// exits.
+/// The worker's sends of pending authentication requests, one slot per
+/// kind, each holding its send while it runs ([send_auth_requests]). They
+/// run beside the worker, not in it, so a node that lets those calls time
+/// out holds up nothing else the worker sends: its configuration, services
+/// and topology, its core-visa renewal, and its visa queues. Nor does one
+/// kind hold up the other: a node's hanging revocations do not delay its
+/// re-authentication requests. At most one send of each kind runs at a
+/// time, and the worker aborts them when it exits.
 #[derive(Default)]
-struct AuthSend(Option<tokio::task::JoinHandle<()>>);
+struct AuthSend {
+    revoke: Option<tokio::task::JoinHandle<()>>,
+    reauthenticate: Option<tokio::task::JoinHandle<()>>,
+}
 
 impl AuthSend {
-    /// Whether a send is still running.
-    fn running(&self) -> bool {
-        self.0.as_ref().is_some_and(|send| !send.is_finished())
+    /// The slot of the send of `kind`.
+    fn slot(&mut self, kind: AuthRequest) -> &mut Option<tokio::task::JoinHandle<()>> {
+        match kind {
+            AuthRequest::Revoke => &mut self.revoke,
+            AuthRequest::Reauthenticate => &mut self.reauthenticate,
+        }
     }
 }
 
 impl Drop for AuthSend {
-    /// Abort a send still running: its worker is gone.
+    /// Abort the sends still running: their worker is gone.
     fn drop(&mut self) {
-        if let Some(send) = self.0.take() {
+        for send in [self.revoke.take(), self.reauthenticate.take()]
+            .into_iter()
+            .flatten()
+        {
             send.abort();
         }
     }
 }
 
 /// How many authentication calls one send keeps in flight at once
-/// ([send_auth_requests]).
+/// ([send_auth_requests]), per kind.
 const AUTH_CALLS_IN_FLIGHT: usize = 8;
 
 /// The first wait before a worker tries a failed connect again, and the
@@ -451,8 +462,8 @@ async fn do_housekeeping(
 /// policy read after it or an older one: the node is never asked to
 /// re-authenticate ahead of the services list. A node that has not acked
 /// the list keeps the requests pending for the next push. Revocations do not
-/// depend on the list. While an earlier send is still running, the requests
-/// stay pending for the push after it ends.
+/// depend on the list. While an earlier send of a kind is still running, the
+/// requests of that kind stay pending for the push after it ends.
 async fn push_desired(
     acked: &mut Acked,
     auth: &mut AuthSend,
@@ -483,27 +494,28 @@ async fn push_desired(
     if let Some((version, links)) = deliverable.topology {
         send_topology(asm, node_addr, registration, version, &links, vss_handle).await;
     }
-    if auth.running() {
-        return;
-    }
-    let mut batches = vec![(AuthRequest::Revoke, revokes)];
+    let mut sends = vec![(AuthRequest::Revoke, revokes)];
     if holds_services {
-        batches.push((AuthRequest::Reauthenticate, reauths));
+        sends.push((AuthRequest::Reauthenticate, reauths));
     }
-    batches.retain(|(_, sent)| !sent.is_empty());
-    if batches.is_empty() {
-        return;
+    for (kind, pending) in sends {
+        let slot = auth.slot(kind);
+        let running = slot.as_ref().is_some_and(|send| !send.is_finished());
+        if running || pending.is_empty() {
+            continue;
+        }
+        *slot = Some(tokio::task::spawn_local(send_auth_requests(
+            asm.clone(),
+            *node_addr,
+            registration,
+            kind,
+            pending,
+            vss_handle.clone(),
+        )));
     }
-    auth.0 = Some(tokio::task::spawn_local(send_auth_requests(
-        asm.clone(),
-        *node_addr,
-        registration,
-        batches,
-        vss_handle.clone(),
-    )));
 }
 
-/// Send `node` each entry of `batches`, the requests of a kind pending for
+/// Send `node` each entry of `pending`, the requests of `kind` pending for
 /// it ([crate::node_auth::AuthRequests::pending]), each in a call of its own
 /// ([send_auth_request]), up to [AUTH_CALLS_IN_FLIGHT] at once: a node that
 /// lets the calls time out costs the send one RPC timeout per that many
@@ -513,13 +525,13 @@ async fn send_auth_requests(
     asm: Arc<Assembly>,
     node: IpAddr,
     registration: u64,
-    batches: Vec<(AuthRequest, crate::node_auth::Pending)>,
+    kind: AuthRequest,
+    pending: crate::node_auth::Pending,
     vss_handle: v1::v_s_s_handle::Client,
 ) {
-    let sends = batches
+    let sends = pending
         .iter()
-        .flat_map(|(kind, sent)| sent.iter().map(move |entry| (*kind, *entry)))
-        .map(|(kind, entry)| send_auth_request(&asm, node, registration, kind, entry, &vss_handle));
+        .map(|entry| send_auth_request(&asm, node, registration, kind, *entry, &vss_handle));
     futures::stream::iter(sends)
         .buffer_unordered(AUTH_CALLS_IN_FLIGHT)
         .collect::<Vec<()>>()

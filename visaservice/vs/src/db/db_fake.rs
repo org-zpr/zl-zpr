@@ -47,7 +47,15 @@ pub struct FakeDb {
     /// How many of the next fenced commits find a watched key written
     /// between their read and their EXEC ([FakeDb::fire_watch]).
     watch_fires: std::sync::atomic::AtomicU32,
+    /// Set by [FakeDb::hold_next_commit]: the next fenced commit is held.
+    hold_next: std::sync::atomic::AtomicBool,
+    /// A fenced commit held in flight, its fence and ops, until
+    /// [FakeDb::land_held] sends it.
+    held: std::sync::Mutex<Option<HeldCommit>>,
 }
+
+/// A fenced commit's fence and ops, held in flight ([FakeDb::hold_next_commit]).
+type HeldCommit = (Vec<(String, Option<String>)>, Vec<DbOp>);
 
 #[allow(dead_code)]
 struct Entry {
@@ -77,7 +85,31 @@ impl FakeDb {
             key_fault: std::sync::Mutex::new(None),
             once_fault_hit: std::sync::Mutex::new(None),
             watch_fires: 0.into(),
+            hold_next: false.into(),
+            held: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Hold the next fenced commit in flight, as a real store's EXEC can be
+    /// on a connection whose reply the caller gave up on: it answers with an
+    /// error and applies nothing until [FakeDb::land_held] sends it.
+    #[allow(dead_code)]
+    pub fn hold_next_commit(&self) {
+        self.hold_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Land the commit [FakeDb::hold_next_commit] held: it is checked against
+    /// its fence and applied now, as a late EXEC would be, past any fault
+    /// injected since.
+    ///
+    /// ## Panics
+    /// No commit is held.
+    #[allow(dead_code)]
+    pub async fn land_held(&self) -> DbResult<Fenced> {
+        let (fence, ops) = self.held.lock().unwrap().take().expect("a held commit");
+        self.exec_past_faults(&ops, Some(&fence), FaultMode::None)
+            .await
     }
 
     /// Make the next `times` fenced commits abort as a real store's do when a
@@ -238,6 +270,18 @@ impl Entry {
 
 #[allow(dead_code)]
 impl FakeDb {
+    /// As [DbConnection::exists], under the caller's lock, with its injected
+    /// fault: a read checks existence through this, never through `exists`,
+    /// which takes the lock again. The lock is fair, so a second read waits
+    /// behind a writer queued after the first, which waits for the first:
+    /// both hang.
+    async fn checked_exists_with_lock(&self, key: &str) -> DbResult<bool> {
+        if *self.exists_fault.lock().unwrap() != FaultMode::None {
+            return Err(injected_fault_err());
+        }
+        self.exists_with_lock(key).await
+    }
+
     async fn exists_with_lock(&self, key: &str) -> DbResult<bool> {
         if let Some(entry) = self.store.get(key) {
             if Instant::now() > entry.exp {
@@ -290,7 +334,6 @@ impl FakeDb {
         ops: &[DbOp],
         fence: Option<&[(String, Option<String>)]>,
     ) -> DbResult<Fenced> {
-        use std::sync::atomic::Ordering::SeqCst;
         // Models Redis MULTI/EXEC atomicity: a Reject fails the whole pipeline
         // before any op applies, so callers can test the all-or-nothing contract.
         let keyed = ops
@@ -301,6 +344,19 @@ impl FakeDb {
         if keyed == FaultMode::Reject || *self.set_ex_fault.lock().unwrap() == FaultMode::Reject {
             return Err(injected_fault_err());
         }
+        self.exec_past_faults(ops, fence, keyed).await
+    }
+
+    /// [Self::exec] once its `Reject` faults are passed: check the fence and
+    /// apply `ops` under one write lock, then answer as the `keyed` fault
+    /// says.
+    async fn exec_past_faults(
+        &self,
+        ops: &[DbOp],
+        fence: Option<&[(String, Option<String>)]>,
+        keyed: FaultMode,
+    ) -> DbResult<Fenced> {
+        use std::sync::atomic::Ordering::SeqCst;
         let _wlock = self.lock.write().await;
         if let Some(fence) = fence {
             let fired = self
@@ -492,11 +548,8 @@ impl DbConnection for FakeDb {
     /// True if the key exists (and not expired).  As a side effect this removes the
     /// key if it is expired before returning false.
     async fn exists(&self, key: &str) -> DbResult<bool> {
-        if *self.exists_fault.lock().unwrap() != FaultMode::None {
-            return Err(injected_fault_err());
-        }
         let _rlock = self.lock.read().await;
-        self.exists_with_lock(key).await
+        self.checked_exists_with_lock(key).await
     }
 
     /// Set a string value.
@@ -534,7 +587,7 @@ impl DbConnection for FakeDb {
             return Err(injected_fault_err());
         }
         let _rlock = self.lock.read().await;
-        if !self.exists(key).await? {
+        if !self.checked_exists_with_lock(key).await? {
             return Ok(None);
         }
         if let Some(entry) = self.store.get(key) {
@@ -568,7 +621,7 @@ impl DbConnection for FakeDb {
     /// TODO: What does rust redis return when key is not found?
     async fn get_bin(&self, key: &str) -> DbResult<Vec<u8>> {
         let _rlock = self.lock.read().await;
-        if !self.exists(key).await? {
+        if !self.checked_exists_with_lock(key).await? {
             return Err(redis::RedisError::from((
                 redis::ErrorKind::UnexpectedReturnType,
                 "key not found",
@@ -605,7 +658,7 @@ impl DbConnection for FakeDb {
     /// Get all members of a set.  Returns empty set if key does not exist.
     async fn smembers(&self, key: &str) -> DbResult<HashSet<String>> {
         let _rlock = self.lock.read().await;
-        if !self.exists(key).await? {
+        if !self.checked_exists_with_lock(key).await? {
             return Ok(HashSet::new());
         }
         if let Some(entry) = self.store.get(key) {
@@ -626,7 +679,7 @@ impl DbConnection for FakeDb {
 
     async fn sismember(&self, key: &str, member: &str) -> DbResult<bool> {
         let _rlock = self.lock.read().await;
-        if !self.exists(key).await? {
+        if !self.checked_exists_with_lock(key).await? {
             return Ok(false);
         }
         if let Some(entry) = self.store.get(key) {
@@ -645,7 +698,7 @@ impl DbConnection for FakeDb {
             return Err(injected_fault_err());
         }
         let _rlock = self.lock.read().await;
-        if !self.exists(key).await? {
+        if !self.checked_exists_with_lock(key).await? {
             return Ok(None);
         }
         if let Some(entry) = self.store.get(key) {
@@ -661,7 +714,7 @@ impl DbConnection for FakeDb {
     /// Get all fields and values from a hash. Returns empty map if key does not exist.
     async fn hgetall(&self, key: String) -> DbResult<HashMap<String, String>> {
         let _rlock = self.lock.read().await;
-        if !self.exists(&key).await? {
+        if !self.checked_exists_with_lock(&key).await? {
             return Ok(HashMap::new());
         }
         if let Some(entry) = self.store.get(&key) {
@@ -783,6 +836,13 @@ impl DbConnection for FakeDb {
         fence: &[(String, Option<String>)],
         ops: &[DbOp],
     ) -> DbResult<Fenced> {
+        if self
+            .hold_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.held.lock().unwrap() = Some((fence.to_vec(), ops.to_vec()));
+            return Err(injected_fault_err());
+        }
         self.exec(ops, Some(fence)).await
     }
 
@@ -902,6 +962,47 @@ impl FakeDb {
 mod test {
     use super::*;
     use std::time::Duration;
+
+    /// A read never waits on a writer queued behind its own read lock: the
+    /// lock is fair, so a read that took it twice (once itself, once for an
+    /// existence check) waited behind a writer that waited for the first,
+    /// and both hung (the flaky VSS delivery tests: the visa store's write
+    /// from the VSS workers' thread met a read on the test's). Reads and
+    /// fenced commits from two threads must all finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reads_and_writes_from_two_threads_never_hang() {
+        let db = std::sync::Arc::new(FakeDb::new());
+        db.set("k", "v").await.unwrap();
+        db.hset("h", "f", "v").await.unwrap();
+        db.sadd("s", "m").await.unwrap();
+        let writer = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                for _ in 0..20_000 {
+                    let op = DbOp::SetBin {
+                        key: "w".to_string(),
+                        value: b"v".to_vec(),
+                    };
+                    db.atomic_pipeline(&[op]).await.unwrap();
+                }
+            })
+        };
+        let reads = async {
+            for _ in 0..20_000 {
+                db.get("k").await.unwrap();
+                db.hget("h", "f").await.unwrap();
+                db.hgetall("h".to_string()).await.unwrap();
+                db.smembers("s").await.unwrap();
+                db.sismember("s", "m").await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            reads.await;
+            writer.await.unwrap();
+        })
+        .await
+        .expect("no read or write hung");
+    }
 
     #[tokio::test]
     async fn test_fake_db_set_get() {

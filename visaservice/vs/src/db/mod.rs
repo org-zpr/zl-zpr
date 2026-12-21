@@ -232,7 +232,7 @@ impl PartialEq for LockDescriptor {
 impl Eq for LockDescriptor {}
 
 #[allow(dead_code)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum DbOp {
     Del(String),
     /// Set a binary value at `key`. Lets binary blobs join an atomic pipeline.

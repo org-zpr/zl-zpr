@@ -521,6 +521,23 @@ It refreshes in priority order:
 2. actors with a live visa;
 3. idle actors, with whatever capacity is left.
 
+Within the last two, the actor whose answer runs out first goes first (one
+never enriched before any), then by address. A periodic scan rebuilds the
+queue, and in address order alone an actor at a high address waiting for a
+slot could be overtaken at every scan by lower ones coming due
+(org-zpr/zl-zipline#375). An answer that runs out sooner came due sooner,
+so the waiting actor keeps its place.
+
+An answer is refreshed ahead of expiry by a fixed window, so that a visa
+granted on it can still reach its minimum lifetime. A store may vend an
+expiry shorter than that window (an attribute service's own `expires_at`),
+and such an answer would be due again the moment it is accepted, asking the
+service in a loop. So an answer accepted with less than the window to live
+is refreshed from half its validity, at the scan's granularity, or, if it
+outlives the minimum visa lifetime, from when a visa granted on it could no
+longer reach that minimum, if that comes first: past that point a visa
+request on it is denied until it is refreshed.
+
 **Each attribute service has a cap** on refreshes in flight. The cost of a
 refresh falls on the attribute service, not on the visa service, so "not
 busy" is measured against that cap. This answers the objection that led the
@@ -892,7 +909,10 @@ to the control path keeps them passing:
     that key;
   - startup, before the service takes requests: the loads and their
     clean-ups, the culled nodes' teardown, the visa service's own adapter
-    and the hostname backfill. A failed startup write fails the start.
+    and the hostname backfill, and the policy record on a fresh store. A
+    policy file that differs from the stored policy, the start's fallback
+    included, is written by its install's commit ("A policy change at
+    start is an install"). A failed startup write fails the start.
   The old process stops at its first fenced write and exits at its next
   lock renewal (30 s), or at the lock's timeout (90 s) if its renewals fail
   with errors. Making the new process wait one renewal period before it
@@ -1541,8 +1561,10 @@ to the control path keeps them passing:
   re-authentication) covers every request. The ask changes memory only, so
   its commit holds its outcome record and summary, and a restart, which
   loses the pending requests, replays nothing: the first pass asks again. The worker sends the
-  pending requests in a task beside it, one such send at a time, aborted
-  when the worker exits: a node that lets these calls time out no longer
+  pending requests in tasks beside it, one send per kind (revocations,
+  re-authentication requests) at a time, aborted when the worker exits,
+  so a node's hanging revocations do not hold its re-authentication
+  requests (J6b): a node that lets these calls time out no longer
   holds up its core-visa renewal and visa queues, which waited up to the
   RPC timeout per batch at every heartbeat. The send reads its entries
   where the push did, before the policy, and starts only once the node
@@ -1606,18 +1628,39 @@ to the control path keeps them passing:
   - a flush, an install that rebuilds a service, and the start name a
     service;
   - a targeted notice names each `(service, key, value)` identity it
-    carries, kept as the latest position per identity (memory only,
-    bounded by the identities the stores name). It also invalidates each
-    stored actor that carries one, since a notice may name a key that is
-    not a lookup identity;
+    carries, kept as the latest position per identity (memory only). It
+    also invalidates each stored actor that carries one, since a notice
+    may name a key that is not a lookup identity. At each notice the
+    entries at or below the position the oldest held enrichment that can
+    still be fresh began at are dropped, since they change no held
+    verdict, and the latest of them becomes a floor every identity counts
+    as invalidated at, so an enrichment in flight that began before a
+    dropped entry is still refused and asked again (J6b). An enrichment
+    past its validity, or with none, can never be fresh again (its verdict
+    is "past validity" whatever the invalidations, and nothing extends
+    it), so it holds nothing; its verdict may become "fetched before a
+    change", and both mean "enrich again". The map holds only the notices
+    since the oldest held enrichment that can still be fresh, none while
+    there is none, with no new map or per-writer state. An actor that
+    cannot be refreshed (an expired credential identity) holds it for at
+    most its enrichment's remaining validity;
   - a provider flush names a credential-borne service, through the
     validation position of the claims the enrichment used;
   - a logout written without re-enrichment names the actor.
 
   An enrichment is fresh (`Freshness::check`) only if:
-  1. it asked every queryable service the policy declares;
+  1. it asked every queryable service the policy declares. At apply it is
+     also refused if it asked one the policy does not declare, or validated
+     claims of a credential-borne service the policy does not declare, so
+     an answer or a login raced across an install that drops the service is
+     never written (`attr_refresh::admits`). A held enrichment's extra
+     sources are then exactly the services dropped since it was accepted,
+     whose answers the policy no longer vouches for, so it stays fresh;
   2. its identities are the ones the actor's **current** anchors give under
-     the current policy, and the claims each credential-borne identity came
+     the current policy, each compared with the source that issued it
+     (the visa service's own attributes or a credential-borne service; J6b
+     hardening: the same key and value from another issuer is another
+     input, although no path produced one), and the claims each credential-borne identity came
      from were validated, as the enrichment read them, at or after the
      latest invalidation of their service. The enrichment records that
      validation position per credential-borne service: its own position
@@ -1647,7 +1690,10 @@ to the control path keeps them passing:
   plan's waits (the docked adapters, the registration, the holds), with the
   time read then: time is the one input that can move while it waits, so
   an answer that expired meanwhile writes nothing and re-runs no node
-  approval. The refresher reads the journal's position before its snapshot
+  approval. Its commit reads the time again at every attempt: one made
+  after the answer's validity, while the store refused the earlier ones,
+  commits the refresh's supersession instead (`Journal::commit_bounded`;
+  J6b). The refresher reads the journal's position before its snapshot
   of the published stores, so an install that rebuilds a store after the
   snapshot is after the position, and the replaced store's answer is not
   admitted.
@@ -1660,10 +1706,13 @@ to the control path keeps them passing:
   is judged with its credential claims that are not fresh marked expired
   (`attr_refresh::judged`). **The start is the one exception:** it judges
   the visas it restores on the values stored, with nothing unknown
-  (`install::restored_visas_denied`). Freshness is memory only, so at a
-  start every actor is unknown and every claim unfresh, and judged through
-  the predicate every attribute visa would be revoked at every restart;
-  the deadlines the start owes bound what it keeps. Accepted cost
+  (`install::restored_visas_denied`), under the policy it came up on: the
+  stored one they were issued under, or the policy file's under the
+  fallback ("A policy change at start is an install"). Freshness is
+  memory only, so at a start every actor is unknown and every claim
+  unfresh, and judged through the predicate every attribute visa would be
+  revoked at every restart; the deadlines the start owes bound what it
+  keeps. Accepted cost
   (liveness): a recheck or an install soon after a start revokes the
   visas of ends the refresher has not reached yet, and their nodes ask
   again once it has.
@@ -1710,7 +1759,11 @@ to the control path keeps them passing:
   re-asked at each backoff retry; a connect has always asked them all.
   After a start or a provider flush, an actor whose lookup identity is an
   OIDC claim stays unknown until its next login, as the node's own renewal
-  already does ("A login over unknown credential claims is a gain").
+  already does ("A login over unknown credential claims is a gain"). Such
+  an actor is never due for a refresh. If it is a node an install keeps
+  unknown, the install's re-authentication obligation judges it: it
+  re-authenticates under the new policy by the deadline, and that renewal
+  judges it, or it is disconnected.
 
   **D, the write side: who gets a change deadline.** At most one deadline
   per actor. An operation that makes actors unknown -- a notice, a flush,
@@ -1723,7 +1776,14 @@ to the control path keeps them passing:
   `store_change_deadlines`). A visa planned before the invalidation and
   stored after it is refused by the mark check; one stored before the hold
   is in the read. A service an install drops is owed none: the new policy
-  cannot name its keys, and the install judges every visa under it. A
+  cannot name its keys, and the install judges every visa under it. An
+  install also owes one to every actor behind a live visa that it judged on
+  what it holds and that the one predicate finds not fresh under the
+  candidate's inputs (`attr_refresh::known_under`, the candidate's policy
+  and trusted services read from one snapshot): a queryable service it
+  adds, or lookup keys or credential-borne services that change the actor's
+  lookup identities. So a change to any input owes a deadline by the
+  predicate that meets it, not by a second rule per cause. A
   logout written without re-enrichment also makes the actor unknown, and
   stores no deadline: under the mark over the actor and the visa-writes
   hold, it revokes in its own commit every visa of the actor but its core
@@ -1813,10 +1873,14 @@ to the control path keeps them passing:
   kind under one id, below), or fails the predicate on a non-empty set of
   queryable services both declare. Either way a queryable service is
   still declared after the publish to refresh it from. A holder of a
-  rebuilt credential-borne service is judged, not kept. Two gaps remain: a node whose
-  record does not decode is kept unjudged, as before J5b; and an actor
-  that cannot be enriched (`can_enrich`, a lookup identity that is an
-  expired credential-borne claim) is not due, owner J6b. Rejected: disconnecting a node whose
+  rebuilt credential-borne service is judged, not kept. A node whose
+  record does not decode is kept unjudged, as before J5b. An actor that
+  cannot be enriched (`can_enrich`, a lookup identity that is an expired
+  or unfresh credential-borne claim) is not due, and is judged by the
+  install's re-authentication obligation instead (J6b): it renews under
+  the new policy by the deadline, and its renewal judges it, or it is
+  disconnected. Until then it holds what any unknown node holds, its join
+  and core visas. Rejected: disconnecting a node whose
   attribute service is down, which would turn an outage of one service
   into the loss of every node that relies on it.
 - **A trusted service keeps its kind under one id (J5b, operator decision
@@ -1833,6 +1897,101 @@ to the control path keeps them passing:
   holder unknown could leave it with nothing to refresh it from. A change
   of backend within one kind is a rebuild, and a rename is a removal plus
   an addition. A source's identity beyond its name is left to J6.
+- **A policy change at start is an install (J6b, operator decision
+  2026-12-21).** `vs --policy <file>` over a store that holds a policy
+  comes up on the stored policy, as a plain restart does, judges the
+  visas it restores under it, and then installs the file's container, if
+  it differs, through the install operation, before its change deadlines
+  and before it listens (`PolicyMgr::start`, `install::install_at_start`;
+  the applier starts on that first submit). So the definition diff, the
+  kind refusal, the unknown set, the change deadlines, the
+  re-authentication obligation, the judge of live visas and the policy
+  record's write in the install's own commit apply to it from their one
+  path. An install the start cannot carry out fails the start, and the
+  stored policy stays current. A fresh store starts on the file; a plain
+  restart, or the stored container, installs nothing.
+
+  **The start refuses before it writes.** On a policy change at start,
+  every refusal the install makes from its inputs comes before the start
+  writes anything: the kind refusal, a container that does not validate,
+  and a candidate that cannot be built (a trusted service, a peer).
+  `PolicyMgr::start` prepares the install, under the stored policy or the
+  fallback alike, before it returns, so before the state
+  synchronization, the topology restore and every other start write;
+  `install_at_start` only submits the prepared install. Its log position
+  is read at the submit: before the applier's first submit nothing has
+  been applied and no source invalidated, so it equals the position at
+  the prepare. A refusal fails the start with the store as it was.
+  Accepted after this rule:
+  - store failures after the restore (the install's plan cannot read its
+    inputs, or its commit errors). Under the fallback the restore has then
+    already run under the file's policy: restored visas it denies are
+    revoked and the edges it does not describe are deleted. That is
+    liveness: a revoked visa is requested again, edges come back from
+    link-state reports, and link-state drift is liveness under the
+    settled rule;
+  - hostname claims, which the state synchronization reconciles under
+    the running policy's service names. It rebuilds them from scratch at
+    every start, so the next start redoes it.
+  Doing the restore's edge deletion and its judgment in the install's
+  commit instead would have to tell the install's plan it is a fallback,
+  and would reshape the restore; it would add only the store-failure
+  case, which is liveness.
+
+  Before this the
+  start built the file's policy with no previous state: no diff, no kind
+  refusal, and restored visas judged on claims a reused name no longer
+  vouched for, until the start's change deadlines.
+
+  **The fallback.** If the stored policy's state cannot be built on this
+  host (a trusted service cannot be configured, a peer does not resolve)
+  and a policy file is given, the start comes up on the file's policy at
+  the next vinst, unrecorded, with a warning naming the failure, judges
+  the restored visas under it as any start does, and then installs the
+  file through the install operation over the stored policy's
+  trusted-service declarations, with every service rebuilt: the
+  declarations are read from the stored policy without building it, and
+  no store is carried over. Everything else is the install's, from its
+  one path: the kind refusal, the unknown set (every holder of a rebuilt
+  queryable service), the judge (every claim of a rebuilt
+  credential-borne service judged expired), the teardown of a node or
+  adapter the file's policy rejects, the change deadlines, the
+  re-authentication obligation and the policy record, written in the
+  install's commit. So a start that stops before that commit repeats the
+  fallback, and a revocation the store refuses holds the commit back as
+  it holds any. Consequences: a kind change across the fallback fails the
+  start, and the stored policy stays current (clear the state, or declare
+  the service under a new id); the vinst advances by 2, as the start
+  comes up at the stored one + 1, never recorded and under which nothing
+  is issued before it listens, and installs at + 2; the file's trusted
+  services are built twice. An error reading the stored policy, or its
+  trusted-service declarations, fails the start. An earlier design judged
+  the restored visas by a fallback rule of its own and wrote the record
+  outside the journal; a second judge of one policy change missed the
+  re-authentication obligation, the teardown and the kind refusal, one
+  review at a time, so it was replaced by the install.
+
+  **Why not a richer source id.** Two other designs put the service's
+  identity into the source id that stored attributes carry: its kind, or
+  a hash of its declaration. Both add an epoch beside log positions, which
+  are already freshness's one epoch: within a process, a rebuilt or
+  reused name is invalidated at the install's position. The start was the
+  one policy change without a position. Making it an install closes that,
+  removes the start's second writer of the policy record, and changes no
+  stored format.
+
+  Left open, each bounded:
+  - a backend that changes under an unchanged declaration (an endpoint's
+    name resolving elsewhere, an attribute file replaced, a provider's keys
+    signing for someone else) is out of the visa service's sight in any
+    design. Bounded by each answer's validity, flushes and notices;
+  - two hosts that share the state store with different local
+    configuration (attribute file or secrets directory) give one
+    declaration two services across a takeover. Bounded as any start is:
+    every actor starts unknown, and owes the start's change deadlines;
+  - a change notice for a service id applies to whatever service holds
+    that id when it lands. It can only make answers less fresh, so it is
+    liveness only.
 - **A login over unknown credential claims is a gain (J5b).** A node's
   renewal that carries an OIDC login while the claims it holds are unknown
   (a provider flush, a start) is classified as a login, so it is checked
@@ -1885,6 +2044,18 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
 - Known gap, left to a later step: a re-registration that fails to get its
   VSS visa has already replaced the node's VSS worker, and the node
   registers again.
+- Known gap, left open by J6a (liveness): with the core-visa issuance lock
+  gone, a VSS worker that replaces another while the old one's heartbeat
+  renews core visas can renew the same generation again, minting a
+  redundant visa per five-tuple until it expires. No visa of an ended
+  session gets through, since each renewal carries its mark reading.
+  Keeping one renewal per node would need a new per-node lock.
+- Known gap, left open by J6b (liveness): a `registerVss` the applier
+  refuses is retried by a joining node, but a node that is not joining
+  answers any error by disconnecting and dialling again. Correct, but it
+  costs the node its session. The retry is the node's VS-API session
+  handling in `ph`, a change to node session state that is not in J6b's
+  scope.
 - The denylist is on the applier (J3a, org-zpr/zl-zipline#358): held in
   memory, changed by three admin operations, checked in every admission
   plan; an add removes what its CN admitted in its own commit (Design
@@ -1942,10 +2113,17 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   deadlines it owes through one helper (Design decisions, "Freshness is
   log positions", invariants F and D). A start judges every visa it
   restores under the policy it loaded, as an install does, before it
-  listens. Open, owner J6: an actor whose answer is shorter-lived than
-  `ATTRIBUTE_REFRESH_AHEAD` is refreshed again at once (liveness only); the
-  start stores a deadline for every actor holding claims of a
-  credential-borne service as well; and an empty answer from a store that
-  states no lifetime for it holds for `MIN_ATTRIBUTE_TTL`, a default still
-  to be decided.
+  listens. Closed in J6b (org-zpr/zl-zipline#361): an answer
+  shorter-lived than `ATTRIBUTE_REFRESH_AHEAD` is refreshed from half its
+  validity, not again at once, and the refresh queue goes by validity
+  before address (org-zpr/zl-zipline#375, "Attribute refresh"). Two items
+  stay as they are, each with its reason. The start stores a deadline for
+  every actor holding claims of a credential-borne service, not only those
+  behind a live visa: such a deadline revokes visas and nothing else (it
+  writes no actor), and an actor with no live visa gets none before it
+  fires, since its claims are unknown and the visa path refuses it, so the
+  deadline costs a journal entry and changes nothing. An empty answer from
+  a store that states no lifetime for it holds for `MIN_ATTRIBUTE_TTL`:
+  an answer needs a lifetime to be fresh, and no declaration may configure
+  a shorter one, so the store is asked again too early, never too late.
 - Everything else in this document is still to come.

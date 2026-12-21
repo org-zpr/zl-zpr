@@ -2200,10 +2200,10 @@ mod tests {
 
     // zl-zipline#275 end to end: the client's com-policy condition attribute comes
     // from a trusted service whose answer has 20 s left, under MIN_VISA_LIFETIME
-    // (30 s). It is due for a refresh ahead of expiry, so the actor is refreshed (here
-    // as the refresher would, after the request nudged it) and the next request is allowed
-    // with a visa that outlives MIN_VISA_LIFETIME, instead of being capped at 20 s by
-    // the stale copy.
+    // (30 s). It is due for a refresh ahead of expiry (accepted with less than the
+    // refresh-ahead window to live, from half of it), so the actor is refreshed (here
+    // as the refresher would) and the next request is allowed with a visa that
+    // outlives MIN_VISA_LIFETIME, instead of being capped at 20 s by the stale copy.
     #[tokio::test]
     async fn visa_request_after_a_refresh_ahead_of_expiry_outlives_the_minimum() {
         use crate::test_helpers::{
@@ -2254,7 +2254,7 @@ mod tests {
             .get_actor_by_zpr_addr(&client)
             .unwrap();
         assert!(
-            crate::attr_refresh::due(&asm, &stored, SystemTime::now()),
+            crate::attr_refresh::due(&asm, &stored, SystemTime::now() + Duration::from_secs(11)),
             "the attribute is due ahead of its expiry"
         );
         assert!(crate::test_helpers::refresh_actor(&asm, client).await);

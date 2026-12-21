@@ -655,7 +655,7 @@ impl Harness {
             .list_node_addrs()
             .await
             .expect("the stored nodes are listed");
-        crate::restore_topology(&asm, &nodes)
+        crate::visa_reconciler::restore_topology(&asm, &nodes)
             .await
             .expect("the router starts from the store and the policy");
         let mut tasks = vec![tokio::task::spawn_local(crate::event_mgr::launch(
@@ -1370,6 +1370,9 @@ pub(crate) enum Reply {
     /// `requestAuthentication`) as [Reply::Hang] does, and acknowledge every
     /// other call.
     HangAuth,
+    /// Hold every `revokeAuthentication` call as [Reply::Hang] does, and
+    /// acknowledge every other call.
+    HangRevokes,
 }
 
 /// What a [StubVss] shares between the test and the service's VSS worker thread.
@@ -1567,15 +1570,20 @@ impl StubVssHandle {
         let auth = msgs
             .iter()
             .any(|m| matches!(m, NodeMsg::RevokeAuth(_) | NodeMsg::RequestAuth(_)));
+        let revoke = msgs.iter().any(|m| matches!(m, NodeMsg::RevokeAuth(_)));
         self.state
             .received
             .lock()
             .unwrap()
             .extend(msgs.into_iter().map(|msg| (now, msg)));
         let mut reply = self.state.reply.subscribe();
-        let held = |r: &Reply| *r == Reply::Hang || (auth && *r == Reply::HangAuth);
+        let held = |r: &Reply| {
+            *r == Reply::Hang
+                || (auth && *r == Reply::HangAuth)
+                || (revoke && *r == Reply::HangRevokes)
+        };
         match reply.wait_for(|r| !held(r)).await {
-            Ok(answer) if *answer == Reply::HangAuth => Reply::Ack,
+            Ok(answer) if matches!(*answer, Reply::HangAuth | Reply::HangRevokes) => Reply::Ack,
             Ok(answer) => *answer,
             // The stub is gone: never answer.
             Err(_) => std::future::pending().await,
@@ -1604,7 +1612,7 @@ impl StubVssHandle {
                 return;
             }
             Reply::Partial => count.saturating_sub(1),
-            Reply::Refuse | Reply::Hang | Reply::HangAuth => 0,
+            Reply::Refuse | Reply::Hang | Reply::HangAuth | Reply::HangRevokes => 0,
         };
         Self::refuse_from(ack, processed);
     }

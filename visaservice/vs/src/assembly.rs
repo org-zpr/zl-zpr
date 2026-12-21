@@ -237,6 +237,60 @@ pub mod tests {
         initial_policy: Option<Vec<u8>>,
         ts_dir: PathBuf,
     ) -> (Assembly, mpsc::Receiver<VsEvent>) {
+        let (asm, event_rx, _) = assemble(
+            db_handle,
+            vreq_tx_chan,
+            PolicyFrom::Given(initial_policy),
+            ts_dir,
+        )
+        .await
+        .expect("failed to initialize PolicyMgr");
+        (asm, event_rx)
+    }
+
+    /// A new assembly over `db_handle` that comes up as a visa service start
+    /// does ([PolicyMgr::start]), with `policy_file` if given, reading its
+    /// trusted services' files from `ts_dir`; and what the start does about
+    /// the policy next; or the error that fails the start there.
+    pub(crate) async fn new_assembly_starting(
+        db_handle: Arc<dyn crate::db::DbConnection>,
+        policy_file: Option<Vec<u8>>,
+        ts_dir: PathBuf,
+    ) -> Result<
+        (
+            Assembly,
+            mpsc::Receiver<VsEvent>,
+            crate::policy_mgr::StartPolicy,
+        ),
+        crate::error::ServiceError,
+    > {
+        assemble(db_handle, None, PolicyFrom::Start(policy_file), ts_dir).await
+    }
+
+    /// Where a test assembly's policy manager comes from.
+    enum PolicyFrom {
+        /// The policy given (the stored one if none), as [new_assembly_on]
+        /// takes it.
+        Given(Option<Vec<u8>>),
+        /// As a start takes the policy file ([PolicyMgr::start]).
+        Start(Option<Vec<u8>>),
+    }
+
+    /// The body of [new_assembly_on] and [new_assembly_starting]; fails as
+    /// its policy manager fails to come up.
+    async fn assemble(
+        db_handle: Arc<dyn crate::db::DbConnection>,
+        vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
+        policy_from: PolicyFrom,
+        ts_dir: PathBuf,
+    ) -> Result<
+        (
+            Assembly,
+            mpsc::Receiver<VsEvent>,
+            crate::policy_mgr::StartPolicy,
+        ),
+        crate::error::ServiceError,
+    > {
         let vreq_tx = if let Some(tx) = vreq_tx_chan {
             tx
         } else {
@@ -285,9 +339,10 @@ pub mod tests {
             .expect("the denylist loads");
         let policy_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
-        let policy_mgr = match initial_policy {
-            None => {
-                PolicyMgr::new_from_state(
+        let (policy_mgr, start) = match policy_from {
+            PolicyFrom::Start(policy_file) => {
+                PolicyMgr::start(
+                    policy_file,
                     policy_repo,
                     resolver,
                     ts_mgr.clone(),
@@ -299,22 +354,32 @@ pub mod tests {
                 )
                 .await
             }
-            Some(policy_container_bytes) => {
-                PolicyMgr::new_with_initial_policy(
-                    policy_container_bytes,
-                    policy_repo,
-                    resolver,
-                    ts_mgr.clone(),
-                    ts_dir.clone(),
-                    ts_dir,
-                    policy_actor_reader,
-                    None,
-                    vs_addr,
-                )
-                .await
-            }
-        }
-        .expect("failed to initialize PolicyMgr");
+            PolicyFrom::Given(None) => PolicyMgr::new_from_state(
+                policy_repo,
+                resolver,
+                ts_mgr.clone(),
+                ts_dir.clone(),
+                ts_dir,
+                policy_actor_reader,
+                None,
+                vs_addr,
+            )
+            .await
+            .map(|mgr| (mgr, crate::policy_mgr::StartPolicy::Current)),
+            PolicyFrom::Given(Some(policy_container_bytes)) => PolicyMgr::new_with_initial_policy(
+                policy_container_bytes,
+                policy_repo,
+                resolver,
+                ts_mgr.clone(),
+                ts_dir.clone(),
+                ts_dir,
+                policy_actor_reader,
+                None,
+                vs_addr,
+            )
+            .await
+            .map(|mgr| (mgr, crate::policy_mgr::StartPolicy::Current)),
+        }?;
 
         let asm = Assembly {
             config: VSConfig::default(),
@@ -343,6 +408,6 @@ pub mod tests {
             refresher: Default::default(),
             denylist,
         };
-        (asm, event_rx)
+        Ok((asm, event_rx, start))
     }
 }
