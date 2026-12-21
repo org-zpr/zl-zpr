@@ -521,6 +521,20 @@ It refreshes in priority order:
 2. actors with a live visa;
 3. idle actors, with whatever capacity is left.
 
+Within the last two, the actor whose answer runs out first goes first (one
+never enriched before any), then by address. A periodic scan rebuilds the
+queue, and in address order alone an actor at a high address waiting for a
+slot could be overtaken at every scan by lower ones coming due
+(org-zpr/zl-zipline#375). An answer that runs out sooner came due sooner,
+so the waiting actor keeps its place.
+
+An answer is refreshed ahead of expiry by a fixed window, so that a visa
+granted on it can still reach its minimum lifetime. A store may vend an
+expiry shorter than that window (an attribute service's own `expires_at`),
+and such an answer would be due again the moment it is accepted, asking the
+service in a loop. So an answer accepted with less than the window to live
+is refreshed from half its validity, at the scan's granularity.
+
 **Each attribute service has a cap** on refreshes in flight. The cost of a
 refresh falls on the attribute service, not on the visa service, so "not
 busy" is measured against that cap. This answers the objection that led the
@@ -1544,8 +1558,10 @@ to the control path keeps them passing:
   re-authentication) covers every request. The ask changes memory only, so
   its commit holds its outcome record and summary, and a restart, which
   loses the pending requests, replays nothing: the first pass asks again. The worker sends the
-  pending requests in a task beside it, one such send at a time, aborted
-  when the worker exits: a node that lets these calls time out no longer
+  pending requests in tasks beside it, one send per kind (revocations,
+  re-authentication requests) at a time, aborted when the worker exits,
+  so a node's hanging revocations do not hold its re-authentication
+  requests (J6b): a node that lets these calls time out no longer
   holds up its core-visa renewal and visa queues, which waited up to the
   RPC timeout per batch at every heartbeat. The send reads its entries
   where the push did, before the policy, and starts only once the node
@@ -2020,10 +2036,17 @@ On the branch, after J1 (org-zpr/zl-zipline#356), J2
   deadlines it owes through one helper (Design decisions, "Freshness is
   log positions", invariants F and D). A start judges every visa it
   restores under the policy it loaded, as an install does, before it
-  listens. Open, owner J6: an actor whose answer is shorter-lived than
-  `ATTRIBUTE_REFRESH_AHEAD` is refreshed again at once (liveness only); the
-  start stores a deadline for every actor holding claims of a
-  credential-borne service as well; and an empty answer from a store that
-  states no lifetime for it holds for `MIN_ATTRIBUTE_TTL`, a default still
-  to be decided.
+  listens. Closed in J6b (org-zpr/zl-zipline#361): an answer
+  shorter-lived than `ATTRIBUTE_REFRESH_AHEAD` is refreshed from half its
+  validity, not again at once, and the refresh queue goes by validity
+  before address (org-zpr/zl-zipline#375, "Attribute refresh"). Two items
+  stay as they are, each with its reason. The start stores a deadline for
+  every actor holding claims of a credential-borne service, not only those
+  behind a live visa: such a deadline revokes visas and nothing else (it
+  writes no actor), and an actor with no live visa gets none before it
+  fires, since its claims are unknown and the visa path refuses it, so the
+  deadline costs a journal entry and changes nothing. An empty answer from
+  a store that states no lifetime for it holds for `MIN_ATTRIBUTE_TTL`:
+  an answer needs a lifetime to be fresh, and no declaration may configure
+  a shorter one, so the store is asked again too early, never too late.
 - Everything else in this document is still to come.
