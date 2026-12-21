@@ -943,6 +943,15 @@ No lock is held across a VSS call. Two passes' pushes for one node may
 interleave, which is harmless: a `setTopology` or `setServices` makes the
 worker re-send the current state at its next heartbeat.
 
+*History.* The policy pass and its detached pushes are gone since the
+control journal (org-zpr/zl-zipline#354). The promise stands, kept another
+way: a policy install is one operation on the journal's applier, which
+records what each node should hold and nudges its VSS worker; the worker
+builds every push from current state when it sends and sends until acked,
+and a cut-off node's registration is forgotten and its worker stopped
+before the new policy is published (docs/VS_CONTROL_JOURNAL.md, "A push is
+built when it is sent", "One delivery record per node").
+
 **A Zode binds a `Stream ID Request` only from the visa's previous hop**
 (gap 7, #253, pd plan p34, gate g106). Decided:
 
@@ -1746,8 +1755,8 @@ merge set C, which merges together with this document.
 | J11 rebind at the ingress (`rebind_stream`, counted `RebindFailed`), started by `visa_mgmt.rs::insert_visa`; the in-place PFT swap | `core/adapter/ph/src/mgmt/node.rs`, `forwarding_tables.rs` |
 | `requestBootstrapVisas`: the handler, the rule (`request_bootstrap_visas`), the rejoin teardown (`journal::bootstrap`), the sweep recheck (`bootstrap_visa_authorized`) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/visa_bootstrap.rs` |
 | The bootstrap mint (`VisaMgr::bootstrap_visa`, stored in the bootstrap operation's commit), ingress-last delivery (`deliverable_visas_for_node`), the by-ID fetch (`visas_for_node_by_ids`), no keys on node-to-VS flows (`session_key_for`, `is_node_vs_flow`), a rejoin's re-push (`forget_installs_on_node`) | `visaservice/vs/src/visa_mgr.rs` |
-| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); the issuance lock and its lock order (`lock_issuance`) | `visaservice/vs/src/core_visas.rs`; a join's core-visa revocation is in the bootstrap operation's plan (`HeldVisaWrites::plan_rejoin`, `vs/src/db/visa.rs`) |
-| The policy pass's pushes (`push_policy_to_nodes`) and the cut-off rule (`nodes_cut_off`); stopping a VSS worker without waiting (`ConnectionControl::stop_vss_worker`) | `visaservice/vs/src/event_mgr.rs`, `vs/src/connection_control.rs` |
+| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); a session end between a caller's first read and the mint is caught by the visa request's mark reading (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths consistent") | `visaservice/vs/src/core_visas.rs`; a join's core-visa revocation is in the bootstrap operation's plan (`HeldVisaWrites::plan_rejoin`, `vs/src/db/visa.rs`) |
+| A policy install's pushes (`push_policy_to_nodes`) and the cut-off rule (`nodes_cut_off`); forgetting a cut-off node's registration and stopping its VSS worker without waiting (`NodeTopologies::forget`) | `visaservice/vs/src/journal/install.rs`, `vs/src/node_topology.rs` |
 | Topology without visas (`topology_links`) | `visaservice/vs/src/vss_worker.rs` |
 
 **Constants**, each with a comment:
@@ -2205,8 +2214,8 @@ scheduled only for a Zode that:
 
 The check records the actor's `zpr.session` and a token
 (`LinkStateTable::mark_departure`), then `remove_if_departed` sleeps
-`ZODE_DEPARTURE_GRACE`. After the sleep, under one topology guard
-(`TopoOps`), it removes the Zode only if all three of these hold:
+`ZODE_DEPARTURE_GRACE`. After the sleep it queues the Zode's removal, which
+the control journal's applier makes only if all three of these hold:
 
 1. Its token is still pending (`departure_pending`).
 2. Its session is unchanged (the disconnect names it). A
@@ -2221,8 +2230,8 @@ The check records the actor's `zpr.session` and a token
 In practice it queues a disconnect on the control journal
 (`journal::disconnect_session`, `DisconnectReason::Timeout`) that carries the
 check's token and the session it was scheduled for, and the applier makes
-all three checks under the topology guard it holds for the removal, so they
-stay atomic with it; it takes the check when it removes the node. It logs
+all three checks in the removal's plan, so they stay atomic with it
+(docs/VS_CONTROL_JOURNAL.md); it takes the check when it removes the node. It logs
 `Zode <addr>: every link down for 10s; removed it` once it is applied. This is the teardown `notify_disconnect`
 queues, so no removal code is new.
 
@@ -2230,7 +2239,7 @@ Three behaviours came out of the review of visaservice#72:
 
 - **A link coming up cancels the pending check**, whichever way it comes up:
   a report's refresh (`refresh_link`), an install (`install_router_link`) or a
-  policy pass (`revalidate_against_policy`) all call
+  policy install (`apply_policy_links`) all call
   `LinkStateTable::link_is_up`. So a link that recovers and drops again
   starts a new, full grace.
 - **Checks are coalesced per session.** A further loss in the same session

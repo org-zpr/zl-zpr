@@ -347,11 +347,13 @@ would let an attribute service outage block a policy fix.
 
 STREAM is delivered by inverting the direction: the attribute service tells the
 visa service that something changed, and the visa service does what it already
-does when a store is flushed — re-query the affected actors, re-evaluate their
-live visas, revoke the ones that no longer hold (a durable revocation
-obligation and the reconciler pass, `reconcile_obligations` in
-`vs/src/event_mgr.rs`; zl-zipline#289). No standing connection, no replay protocol, no new
-worker.
+does when a store is flushed: the notice is an operation on the control
+journal (`journal::notice`) that makes what it names unknown and stores a
+change deadline per affected actor; the housekeeper re-queries those actors,
+each refresh result re-judges the actor's live visas and revokes the ones
+that no longer hold in its own commit, and a deadline no refresh met revokes
+what relied on the attributes (docs/VS_CONTROL_JOURNAL.md, "Attribute change
+notices"). No standing connection, no replay protocol, no new worker.
 
 The service calls the visa service's admin API:
 
@@ -364,11 +366,11 @@ with one of two bodies:
 
 | Body | Effect |
 |---|---|
-| `{}` | **Everything changed.** Equivalent to today's `DELETE /admin/services/{id}/cache`: the store's revision is bumped, so every actor is stale for this source and is re-queried on its next visa request; actors behind live visas are re-queried now. |
-| `{"identities": [{"user.sub": "…"}, {"device.zpr.adapter.cn": "…"}]}` | **These actors changed.** Each entry is one identity pair. Every connected actor carrying that pair has its recorded revision for this source forgotten, which makes the source stale for that actor alone; the same reconcile pass follows. Other actors are untouched. |
+| `{}` | **Everything changed.** Equivalent to `DELETE /admin/services/{id}/cache`: what every actor holds from this source is unknown from the notice's log position on, so the visa path refuses those actors until the housekeeper has re-queried them; actors behind live visas get a change deadline. |
+| `{"identities": [{"user.sub": "…"}, {"device.zpr.adapter.cn": "…"}]}` | **These actors changed.** Each entry is one identity pair. What this source answers for that identity, and what every connected actor carrying the pair holds from it, is unknown from the notice on, for those actors alone, each with a change deadline. Other actors are untouched. |
 
-Responses: `202` accepted (reconcile queued; the outcome is logged, as for the
-cache flush), `400` malformed, `403` key lacks permission, `404` no such
+Responses: `202` accepted (the operation is queued; the outcome is logged, as
+for the cache flush), `400` malformed, `403` key lacks permission, `404` no such
 trusted service. A trusted service that cannot be queried (an OIDC provider,
 whose claims arrive with a credential) can only be invalidated as a whole: it
 answers `400` to an `identities` body, changing nothing
@@ -387,8 +389,8 @@ can today with the cache flush.
 Since the key is per visa service and per declaration, a multi-tenant
 attribute service holds one `notify` key per (ZPRnet, declaration) it serves
 and posts to that ZPRnet's visa service. There is no rate limiting in
-`zpr-attr/1`; a chatty notifier costs a reconcile pass per call against its
-own store, the same cost an administrator flushing that cache would incur.
+`zpr-attr/1`; a chatty notifier costs one journal operation and the
+refreshes of the actors it names per call against its own store, the same cost an administrator flushing that cache would incur.
 
 ### Reserved
 
@@ -400,7 +402,7 @@ calls them.
   pushes `changed` notifications to the visa service instead of requiring the
   service to hold a visa-service credential. Worth building when an attribute
   service must sit somewhere it cannot reach the admin API from, or when the
-  reconcile-everything cost of the webhook is too coarse.
+  refresh-everything cost of an `{}` notice is too coarse.
 - **`POST {url}/satisfies`** — an attribute expression in, a list of identity
   pairs out. Needed by policy assertions ("no consultant in Finland may reach
   Payroll") and by editors that want to preview who a rule matches. Waits on
@@ -424,16 +426,16 @@ map directly:
 | Method | Behaviour |
 |---|---|
 | `AttributeLookup::get_attributes_for_actor(identities)` | One `POST {url}/query`; map, validate and clamp the response as described above. |
-| `flush()` | Bump the store's revision counter (an `AtomicU64`, as the OIDC store does). There is no cache to drop. |
-| `current_revision()` | The counter. |
+| `flush()` | Nothing: the store is stateless. The flush's operation makes what every actor holds from it unknown (`journal::notice`). |
+| `empty_answer_lifetime()` | How long an empty answer holds: the declaration's `expiration_seconds`, as for an attribute without its own expiry. |
 | `get_source_id()` | The trusted-service id. |
 | `lookup()` | `Some(self)`: the store can be queried. (The OIDC store returns `None`: its attributes arrive with a credential, zl-zipline#322.) |
 
 **The store holds no attribute cache.** The actor's own attribute expiry is the
-cache: `refresh_expired_attributes` (`vs/src/actor_attributes.rs`) re-queries a
-source only when one of its attributes has expired or is within 45 s of
-expiry (`ATTRIBUTE_REFRESH_AHEAD`, [#275](https://github.com/org-zpr/zl-zipline/issues/275)),
-or its revision moved, and the visa request path consults it only then. A snapshot cache in the store
+cache: the housekeeper's refresher (`vs/src/attr_refresh.rs`) re-queries an
+actor whose answers are within 45 s of expiry (`ATTRIBUTE_REFRESH_AHEAD`,
+[#275](https://github.com/org-zpr/zl-zipline/issues/275)), or that a notice,
+a flush or an install made unknown; the visa request path never queries. A snapshot cache in the store
 would be a second TTL to reason about with nothing to buy.
 
 One `reqwest::Client` per store, built the way `KeySource` in
@@ -480,19 +482,18 @@ two move together when the time comes.
 
 ### Refresh, pruning and revocation
 
-Nothing changes. An attribute service's attributes carry its id as their
-source and the clamped expiry, so:
+An attribute service's attributes carry its id as their source and the
+clamped expiry. The visa service's housekeeper refreshes them, not the visa
+path (docs/VS_CONTROL_JOURNAL.md, "Attribute refresh"):
 
-- on expiry the actor is re-queried on its next visa request, and anything the
-  service no longer returns is pruned (`prune_from_source`);
-- on a revision bump — a `changed` notification or a cache flush — every actor
-  is re-queried, and the reconcile pass re-checks and revokes live visas;
-- on error the actor is indeterminate and denied, and the source stays stale
-  so the next request tries again (`REVISION_NEVER`).
-
-The new `changed` endpoint with identities adds one manager method,
-`TrustedServicesMgr::forget_source_revision(zpr_addr, source)`, the per-source
-sibling of `forget_actor_revisions`.
+- ahead of expiry the actor is re-queried, as one enrichment of every
+  queryable service, and what the services no longer return is dropped;
+- after a `changed` notification or a cache flush the actors it names are
+  unknown until a refresh lands; each refresh result re-checks and revokes
+  live visas in its own commit, and a change deadline revokes what no
+  refresh met;
+- on error the actor stays unknown and is denied, and the refresher tries
+  again with backoff.
 
 ---
 
@@ -518,7 +519,7 @@ denies rather than permits.
 - **Callback authentication.** The `changed` endpoint requires a visa-service
   API key with the `notify` permission, which cannot read or change anything
   and is bound to one trusted-service id, so the blast radius of a leaked key
-  is one store's reconcile passes.
+  is invalidating one store's answers, which costs re-queries.
 - **Bounded work.** Every call has a timeout (≤ 30 s) and a body cap (1 MiB).
   A slow or verbose service can deny its own actors' visas — the fail-closed
   outcome — but cannot hold a request worker indefinitely.
@@ -617,6 +618,11 @@ these version floors:
   connection cap ([#267](https://github.com/org-zpr/zl-zipline/issues/267)).
 - Netns end-to-end test `core/integration-test/attr-query-test.sh`
   ([#81](https://github.com/org-zpr/zl-zipline/issues/81)).
+- Refresh off the visa path: the housekeeper refreshes ahead of expiry
+  under a cap per trusted service (`refresh_cap`), and a `changed` notice or
+  a flush is an operation on the control journal with a change deadline
+  ([org-zpr/zl-zipline#360](https://github.com/org-zpr/zl-zipline/issues/360),
+  docs/VS_CONTROL_JOURNAL.md).
 
 Why it was built this way is under *Design decisions*; this document and the
 code are current.
@@ -627,11 +633,15 @@ Already in place and relied on, unchanged:
   `TrustedServicesMgr` (`vs/src/trusted_services/mod.rs`, `manager.rs`).
 - Identity-keyed lookups (`lookup_identities`) and the authority ownership
   rule (`derive_user_authority`), both in `vs/src/trusted_services/mod.rs`.
-- Expiry- and revision-driven refresh with pruning and the indeterminate
-  outcome (`vs/src/actor_attributes.rs`).
-- Flush-triggered reconcile and visa revocation
-  (`DELETE /admin/services/{id}/cache` in `vs/src/admin_service.rs`,
-  `reconcile_obligations` in `vs/src/event_mgr.rs`).
+- Refresh ahead of expiry and after an invalidation, and the unknown
+  outcome (`vs/src/attr_refresh.rs`, `freshness.rs`; since the control
+  journal, org-zpr/zl-zipline#354, by the housekeeper rather than on the
+  visa path).
+- Flush- and notice-triggered invalidation with a change deadline, and visa
+  revocation in each refresh result's commit
+  (`DELETE /admin/services/{id}/cache` and `POST /admin/services/{id}/changed`
+  in `vs/src/admin_service.rs`, `vs/src/journal/notice.rs`,
+  `journal/refresh.rs`).
 - The `OidcConfig` pattern for threading a per-kind configuration through
   `policy.capnp`, `common/`, the compiler and the factory.
 
