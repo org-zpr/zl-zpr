@@ -362,7 +362,7 @@ mechanics (wire, tags, budget, answering, runs and verification) are
   the run tasks live in a `RunSet`, the per-CN task registry the Puncher
   uses too.
   - **A2, the triggered check** (L3a, a coordinator call). The owner may
-    learn a link up to about 4 s before the non-owner (gate g123), so its
+    learn a link up to about 4 s before the non-owner (operator decision, 2026-11-14), so its
     run can end before anyone answers. When the owner answers an
     authenticated Probe (`Probes::incoming`) whose source is exactly its
     `lanPeer`, in its link-up window, with nothing verified in that window,
@@ -370,7 +370,7 @@ mechanics (wire, tags, budget, answering, runs and verification) are
     verified yet, at most once per window (`triggered_check`,
     `probe_received`, `ProbeRuns::start_unless_verified`, as in ICE, RFC
     8445 section 7.3.1.4). It does not wait for a run in progress to end
-    (planner g366): the peer's probe shows that the peer now holds the pair
+    (planner ruling, 2026-12-09): the peer's probe shows that the peer now holds the pair
     key, so fresh probes will be answered, while the old run's may all have
     gone out before that. An authenticated packet starts only metered
     probes, never a dial; a verification from this run picks the next rule
@@ -691,7 +691,7 @@ already up through a hairpin is left there.
 [zl-zipline#341](https://github.com/org-zpr/zl-zipline/issues/341)
 [zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)
 
-**The triggered run replaces a run in progress** (planner g366). The
+**The triggered run replaces a run in progress** (planner ruling, 2026-12-09). The
 owner may learn a link before the non-owner, so its first run can end
 before anyone holds the key to answer. An authenticated probe from exactly
 the owner's `lanPeer` shows the peer now holds the key, so it starts one more
@@ -702,7 +702,7 @@ the run set's reply lock (`ProbeRuns::start_unless_verified`), so a reply
 that verifies the old run while the new one starts is not lost.
 [zl-zipline#343](https://github.com/org-zpr/zl-zipline/issues/343)
 
-**Two known limits, accepted** (planner g366). A verified LAN candidate
+**Two known limits, accepted** (planner ruling, 2026-12-09). A verified LAN candidate
 whose ZDP handshake then fails keeps the window's redials on the LAN
 address; rule 13a still reaches the relay. The non-owner does not re-probe
 on an unchanged re-proposal; A1's reopened answering window and the owner's
@@ -818,7 +818,7 @@ run brought the link up (the ordinary path; A2 covers the opposite order).
   The test found that A2's triggered check was refused while the owner's
   own run waited for a reply, which left an owner that learned the link
   first on the relay; the triggered run now replaces a run in progress
-  (planner g366).
+  (planner ruling, 2026-12-09).
 - **Same-site check (org-zpr/zl-zipline#344, 2026-12-09):** a Linux and a
   Windows Zode behind one emulated, non-hairpinning site NAT (libvirt's
   Linux masquerade, one flat subnet, the relay on a routed network of the

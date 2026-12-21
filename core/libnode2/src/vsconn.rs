@@ -2936,7 +2936,7 @@ mod tests {
             .await;
     }
 
-    /// zl-zipline#252 (t205), #264: `request_bootstrap_visas` sends the CN
+    /// zl-zipline#252, #264: `request_bootstrap_visas` sends the CN
     /// and the observed address as given, and returns the visa service's
     /// answer, both lists in order.
     #[tokio::test]
@@ -3052,7 +3052,7 @@ mod tests {
             .await;
     }
 
-    /// zl-zipline#252 (t205): a visa-service refusal comes back as the coded
+    /// zl-zipline#252: a visa-service refusal comes back as the coded
     /// error, so the relay can log the code and close the link (J7).
     #[tokio::test]
     async fn request_bootstrap_visas_maps_a_refusal_to_its_code() {
@@ -3078,7 +3078,7 @@ mod tests {
             .await;
     }
 
-    /// zl-zipline#252 (t205): with no VS-API session the run loop refuses a
+    /// zl-zipline#252: with no VS-API session the run loop refuses a
     /// bootstrap-visa request locally and sends nothing.
     #[tokio::test]
     async fn request_bootstrap_visas_without_session_is_refused_locally() {

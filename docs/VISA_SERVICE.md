@@ -1310,7 +1310,7 @@ but never read by the visa service.
 ### Outbound VSS connections bind `vs_addr`
 
 From the Zodes epic ([zl-zipline#216](https://github.com/org-zpr/zl-zipline/issues/216)),
-pd plan p13, [zl-zipline#228](https://github.com/org-zpr/zl-zipline/issues/228).
+[zl-zipline#228](https://github.com/org-zpr/zl-zipline/issues/228).
 
 **Bind the source address, not `preferred_lft 0`.** With the relay's address
 and `vs.zpr` on one TUN, RFC 6724 source selection has nothing that prefers
@@ -1360,7 +1360,7 @@ and denied. The rules:
   neighbour of an unconnected node never gets bootstrap visas, so an endpoint
   never relays a joiner's traffic.
 - **Only the joiner's VS-API flow**, one visa per direction, with a 5-minute
-  lifetime (`BOOTSTRAP_VISA_LIFETIME`, gate g89 q3) and no session keys, even
+  lifetime (`BOOTSTRAP_VISA_LIFETIME`, operator decision, 2026-11-13) and no session keys, even
   if the joiner's A2A key is still stored from an earlier join: it may have
   restarted with a new one. The path is stitched from the peering,
   `[joiner, relay]`, not routed. Each visa is recorded installed on both Zodes
@@ -1377,7 +1377,7 @@ and denied. The rules:
   reports again, and the visas crossing a link that went down are revoked.
   Every other visa installed on the joiner is marked not installed, so a
   `reconnect` gets it pushed again. The node actor stays, so
-  `reconnect` still works (gate g89 q5).
+  `reconnect` still works (operator decision, 2026-11-13).
 - **A rejoin defeats a pending departure check.** The new session that the
   rejoin stamps is what keeps a Zode that comes back within
   `ZODE_DEPARTURE_GRACE` (#284): the departure check removes only the session
@@ -1400,7 +1400,7 @@ for it is `notFound`.
 [#252](https://github.com/org-zpr/zl-zipline/issues/252))
 
 **A sweep rechecks a bootstrap visa against its peering, not its route**
-(gate g94 q1). A policy or attribute sweep asks what the mint asked: the visa's
+(operator decision, 2026-11-13). A policy or attribute sweep asks what the mint asked: the visa's
 holder is still the relay, and the relay's topology still names the joiner by
 the CN policy gives the joiner's address. It does not route the visa. A rejoin
 forgets the joiner's link reports, so a routed recheck in that window would
@@ -1408,7 +1408,7 @@ revoke the very pair the rejoin needs. A policy that drops the peering or the
 joiner's CN revokes the pair. Known limit: the visa does not record its CN, so
 a policy that only renames the joiner keeps the pair for at most its 5 minutes.
 
-**A node's core visas carry no session keys** (gate g100). Every visa between
+**A node's core visas carry no session keys** (operator decision, 2026-11-13). Every visa between
 the visa service and a node actor, in either direction, is minted with an empty
 `KeySet` (`VisaMgr::session_key_for`). The bootstrap visas cannot carry keys,
 because the joiner has not authenticated and so has no A2A key registered, and
@@ -1423,7 +1423,7 @@ decisions"; [#335](https://github.com/org-zpr/zl-zipline/issues/335)).
 ### The relay hosts the visa service, with no adapter
 
 From the Zodes epic ([zl-zipline#216](https://github.com/org-zpr/zl-zipline/issues/216)),
-pd plan p41, [zl-zipline#229](https://github.com/org-zpr/zl-zipline/issues/229).
+[zl-zipline#229](https://github.com/org-zpr/zl-zipline/issues/229).
 
 **No visa-service change.** The visa service runs beside the relay's `ph zode`
 on the relay's TUN, and `vs.zpr` is a local actor of the relay (ZODE_LINKS.md,
@@ -1453,8 +1453,8 @@ delays the next policy install. Until #252 it waited for each node's
 a joiner's link to the relay cuts the joiner off, and each call to it then
 waited out the 10 s RPC timeout: the next install, even one restoring the link,
 was applied 21–50 s later, or in some runs not for minutes. #252 made this
-reachable, because a joiner now has a VSS connection. The invariant now (gate
-g101; `vs/src/event_mgr.rs`):
+reachable, because a joiner now has a VSS connection. The invariant now (operator
+decision, 2026-11-13; `vs/src/event_mgr.rs`):
 
 - **Each node's pushes run in a detached task of their own**, in order:
   topology, then the services list, then (once the obligation is recorded) the
@@ -1495,7 +1495,7 @@ for a stream before that push can reach it. It fetches the visa by ID, and
 `visaRequestById` returned only copies already recorded `Installed`, so the
 answer was empty and the Zode refused the request. The schema already said
 that an empty answer means the visa does not exist for that node; only the
-filter disagreed. The decisions (gate g121):
+filter disagreed. The decisions (operator, 2026-11-13):
 
 - **The fetch returns every copy the push would deliver now, or already has**
   (`VisaMgr::visas_for_node_by_ids`): the node's own copy, still grantable,
@@ -1505,7 +1505,7 @@ filter disagreed. The decisions (gate g121):
   delivers it. An `Installed` copy has already been delivered, so it is
   returned whatever the other hops' state. A quarantined copy, even an
   `Installed` one, is no longer returned.
-- **The fetch is read-only** (q3). It does not mark the copy `Installed`. The
+- **The fetch is read-only.** It does not mark the copy `Installed`. The
   VSS push stays the only acknowledged delivery, so ingress-last waits on real
   acks. The cost is one redundant push per fetched copy, a no-op on the node
   (`insert_visa` of a held ID).
@@ -1519,13 +1519,13 @@ filter disagreed. The decisions (gate g121):
 
 ### A departed Zode is removed after a grace (#284)
 
-From the Zodes epic, pd plan p55,
+From the Zodes epic,
 [zl-zipline#284](https://github.com/org-zpr/zl-zipline/issues/284),
 org-zpr/zl-zpr-visaservice#72 and org-zpr/zl-zpr-core#138. Before #284
 nothing removed a Zode's actor when the Zode went away: a link-down report
 only revoked the visas over that link. So a crashed Zode, and the services
 it provided, stayed registered for good, and CoreDNS kept resolving them.
-The decisions (gates g191, g193, g195):
+The decisions (operator, 2026-11-19):
 
 - **The visa service removes any Zode except the relay once every link of it
   has been down for `ZODE_DEPARTURE_GRACE` (10 s)** (`vs/src/config.rs`).
@@ -1555,8 +1555,8 @@ The decisions (gates g191, g193, g195):
   30 s, so a crashed service stops resolving within about 52 s. A grace that
   is too short costs only a rejoin as `reset`, which drops what any node
   `authenticate` drops.
-- **Known limits.** These are accepted, and the operator declined the first
-  and third at g195 q2:
+- **Known limits.** These are accepted, and the operator declined to fix the first
+  and third (2026-11-19):
   - an actor-store error while scheduling or checking drops that check;
   - a Zode that leaves while the visa service is down is never removed, since
     a restart schedules no checks;
@@ -1571,13 +1571,13 @@ tests.
 
 ### A lost attribute re-checks the live visas (#265)
 
-From the Zodes epic, pd plan p61,
+From the Zodes epic,
 [zl-zipline#265](https://github.com/org-zpr/zl-zipline/issues/265). Before
 it, only a namespace change (a node's login or logout) re-checked live visas.
 A session replacement, which persists a fresh device-only node actor and so
 drops a logged-in user's login, and a renewal that kept the login but carried
 fewer claims, ran no re-check: visas granted on the lost attributes stayed
-valid until they expired. The decisions (gate g221, approach A):
+valid until they expired. The decisions (operator, 2026-11-20, approach A):
 
 - **One check, at both writers of a node's actor.** `attributes_dropped(old,
   new)` (`vs/src/connection_control.rs`) is true when an attribute that does
@@ -1620,7 +1620,7 @@ valid until they expired. The decisions (gate g221, approach A):
 
 ### A policy install recalculates a node's services (#273)
 
-From the Zodes epic, pd plan p60,
+From the Zodes epic,
 [zl-zipline#273](https://github.com/org-zpr/zl-zipline/issues/273), shipped by
 [zl-zpr-visaservice#76](https://github.com/org-zpr/zl-zpr-visaservice/pull/76);
 visa-service builds before it still disconnect the Zode. A node's
@@ -1693,7 +1693,7 @@ consistent"). The promise, that a write which invalidates visas returns and
 the visas are revoked after it, stands. The rest of this entry records the
 design that ran before.
 
-From the Zodes epic, pd plan p66,
+From the Zodes epic,
 [zl-zipline#289](https://github.com/org-zpr/zl-zipline/issues/289), shipped by
 [zl-zpr-visaservice#79](https://github.com/org-zpr/zl-zpr-visaservice/pull/79).
 Before it, every state write that can make live visas unacceptable was
@@ -1702,7 +1702,7 @@ replacement swept from the RPC handler with a bounded retry, a policy install
 and a trusted-service change queued an event. A cancelled RPC, a full event
 queue, a failed policy pass or a visa-service crash between the write and its
 sweep lost the revocation, and the visas lived until they expired. The
-decisions (gate g234):
+decisions (operator, 2026-11-20):
 
 - **One invariant.** A write that can make live visas unacceptable records a
   revocation obligation durably before it writes, and one reconciler
@@ -1797,7 +1797,7 @@ store after an install (see the "Changed by the control journal" bullet
 below, and `docs/VS_CONTROL_JOURNAL.md`, "A policy install is one
 operation").
 
-From the Zodes epic, pd plan p68,
+From the Zodes epic,
 [zl-zipline#290](https://github.com/org-zpr/zl-zipline/issues/290), shipped by
 [zl-zpr-visaservice#80](https://github.com/org-zpr/zl-zpr-visaservice/pull/80).
 Two holes in #289's invariant, both older than it. A disconnect revoked the
@@ -1807,7 +1807,7 @@ of an actor that was gone. And a policy install whose write landed in the
 store but never returned (a lost reply, a cancelled admin request) never
 published the policy, so the next pass ran the policy step under the old one
 and deleted the obligation; a restart then loaded the new policy with
-nothing left to run its pass. The decisions (gate g240, all defaults):
+nothing left to run its pass. The decisions (operator, 2026-11-23):
 
 - **Changed by the control journal** (zl-zipline#356): the first bullet and the last are
   replaced. A disconnect runs on the journal's applier
@@ -1862,7 +1862,7 @@ nothing left to run its pass. The decisions (gate g240, all defaults):
   `vinst` land together. The redis backend's `atomic_pipeline` now sends its
   ops as one MULTI/EXEC transaction; before, it sent plain pipelined
   commands, although every caller assumed atomicity.
-- **Not done** (gate q6). A failed revoke of a visa that only passed through
+- **Not done.** A failed revoke of a visa that only passed through
   the departed node is logged, as the link-down quarantine is. The node
   teardown's revocation of adapters docked through the node is not made
   durable: since #234 no adapter docks on a Zode. If an actor holds the
@@ -1874,7 +1874,7 @@ nothing left to run its pass. The decisions (gate g240, all defaults):
 
 ### A grant is atomic against revocation; the visa service keeps the revoke record (#248)
 
-From the Zodes epic, pd plan p67,
+From the Zodes epic,
 [zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248). A visa
 could be granted after it, or the state behind it, was revoked, and then stayed
 in force until it expired. There were three windows: the VS-API handlers
@@ -1890,7 +1890,7 @@ comment on the issue, the visa service keeps the record and the Zode keeps
 nothing: "the visa service should not send visas it does not intend -- and if
 it happens (with an ordering hiccup) the VS should realize it and immediately
 send a revoke." The fix is in `visaservice/` only, with no protocol and no
-core change. The decisions (gate g235, all defaults):
+core change. The decisions (operator, 2026-11-20):
 
 - **The atomic grant.** One store step decides whether a copy is handed out:
   `VisaMgr::grant_copy`, the `PendingInstall -> Installed` compare-and-swap,
@@ -1898,11 +1898,11 @@ core change. The decisions (gate g235, all defaults):
   delivered it first) is granted too. The `visaRequest` handler hands the visa
   out only if it is granted; if not (the copy was revoked, or the visa is
   withheld) the reply is the internal error a visa revoked at commit gets,
-  and the node re-requests (q5). `registerVss` grants every prepared visa
+  and the node re-requests. `registerVss` grants every prepared visa
   under the topology lock the same way, and fails the call with an internal
   error if one is refused, so the node calls it again and gets a new VSS visa
   (J5b) rather than a reply with no VSS visa. `visaRequestById` stays
-  read-only (gate g121 q3). The hold is checked again after the swap: a
+  read-only (#262, above). The hold is checked again after the swap: a
   revocation whose write failed while the grant waited for the store
   quarantines the visa but leaves the copy `PendingInstall`, so the swap still
   applies; the copy is then not handed out, and the quarantine retry revokes
@@ -1954,7 +1954,7 @@ core change. The decisions (gate g235, all defaults):
   topology lock from the peering check through the mint, and policy installs
   commit under that lock. A link-down is caught by the existing commit-time
   route check (#224).
-- **The grant horizon** (q2, q3). Every delivery path builds a node's copy in
+- **The grant horizon.** Every delivery path builds a node's copy in
   `actualize_visa_for_target_node`, which records, in memory, until when that
   copy may still land: now plus `GRANT_HORIZON` (30 s, `vs/src/config.rs`).
   The fetch by ID decides whether a copy goes out before it builds it, so it
@@ -1980,7 +1980,7 @@ core change. The decisions (gate g235, all defaults):
   so the VSS worker drops any copy no longer grantable when it dispatches the
   command; the same worker task sends the node's revokes, so a revoke marked
   after that check goes out after the push.
-- **The node contract** (q4). The horizon is sound only while a node discards
+- **The node contract.** The horizon is sound only while a node discards
   a VS-API reply that arrives after its RPC timeout and that timeout stays
   under `GRANT_HORIZON`. Core wraps every grant-carrying call in
   `rpc_with_timeout` (`libnode2/src/vsconn.rs`): `visa_request`,
@@ -1992,7 +1992,7 @@ core change. The decisions (gate g235, all defaults):
   copies travel in ZDP message 146, and it can only receive VSS revokes after
   it used them to register. **Raising a node's RPC timeout to `GRANT_HORIZON`
   or more breaks the guarantee; raise `GRANT_HORIZON` with it.**
-- **Tests** (q6). The issue asked for a node test showing a late grant is
+- **Tests.** The issue asked for a node test showing a late grant is
   refused; with the record in the visa service, the visa service's fake-node
   tests replace it: `visa_request_revoked_before_the_grant_carries_no_visa`,
   `register_vss_revoked_before_the_grant_carries_no_visa`,
@@ -2017,9 +2017,9 @@ core change. The decisions (gate g235, all defaults):
   `test_revoke_sent_inside_the_horizon_is_held_however_late_its_ack`;
   `test_a_revoke_acked_while_a_fetched_copy_is_built_is_held` (hosted
   review).
-- **Not done.** No Zode-side record of revoked IDs and no protocol change
-  (q2). The horizon is in memory, with the startup floor in place of
-  persistence (q3). Two limits found by the local review are left open
+- **Not done.** No Zode-side record of revoked IDs and no protocol change.
+  The horizon is in memory, with the startup floor in place of
+  persistence. Two limits found by the local review are left open
   (operator decision):
   - *A slow batch of revoke acks.* The VSS worker judges each acked ID of a
     batch against the horizons only when its turn comes, after the earlier
@@ -2047,14 +2047,14 @@ horizon and the resend after it are unchanged (`docs/VS_CONTROL_JOURNAL.md`,
 
 ### Attributes are refreshed ahead of expiry (#275)
 
-From the Zodes epic, pd plan p63,
+From the Zodes epic,
 [zl-zipline#275](https://github.com/org-zpr/zl-zipline/issues/275). Before
 it, the visa service re-queried a trusted service only once one of its
 attributes had expired. A visa cannot outlive the attributes it is granted
 on, and one that would live under `MIN_VISA_LIFETIME` (30 s) is denied, so
 every visa request that needed an attribute was denied in that attribute's
-last 30 s, with the cause logged only at DEBUG. The decisions (gate g225,
-approach A):
+last 30 s, with the cause logged only at DEBUG. The decisions (operator,
+2026-11-20, approach A):
 
 - **Refresh-ahead inside the request-path refresh.** `refresh_expired_attributes`
   (`vs/src/actor_attributes.rs`) treats a source as due once one of its
@@ -2108,7 +2108,7 @@ approach A):
 
 ### Admin listener deadlines and connection cap (#267)
 
-From pd plan p94,
+From
 [zl-zipline#267](https://github.com/org-zpr/zl-zipline/issues/267). Before
 it, an admin connection had no time limit at any stage and there was no cap
 on how many could be open, so idle connections could hold file descriptors
@@ -2135,7 +2135,7 @@ that the VS-API, in the same process, needs. The decisions:
 
 ### OIDC claims live on the actor (#322)
 
-From pd plan p96,
+From
 [zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322), a
 follow-up of zl-zipline#247. A file or `zpr-attr/1` store holds per-identity
 data the visa service can ask for at any time; an OIDC provider cannot be
@@ -2232,7 +2232,7 @@ the same lookup as a queryable store. The decisions (operator, 2026-12-04):
 
 ### Actor state is write-through (#347)
 
-From pd plan p116,
+From
 [zl-zipline#347](https://github.com/org-zpr/zl-zipline/issues/347), step 1 of
 umbrella [zl-zipline#349](https://github.com/org-zpr/zl-zipline/issues/349).
 Before it, `ActorRepo` (`db/actor.rs`) read ValKey on every call: every read
@@ -2269,7 +2269,7 @@ interleaved with writes that nothing serialized. The decisions:
 
 ### Actor writes are one transaction (#327)
 
-From pd plan p117,
+From
 [zl-zipline#327](https://github.com/org-zpr/zl-zipline/issues/327), step 2 of
 umbrella [zl-zipline#349](https://github.com/org-zpr/zl-zipline/issues/349).
 Before it, an actor write ran several ValKey commands in turn, so a failure

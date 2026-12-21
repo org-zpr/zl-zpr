@@ -47,7 +47,7 @@ pub fn dispatch_mgmt_packet_with_addr(
                 .unwrap_or_zero();
 
             // A same-address Zode handshake whose established link has gone
-            // keeps reaching its own link (gate g78 q5).
+            // keeps reaching its own link (operator decision, 2026-11-12).
             if ingress_link_id == LINK_ID_UNKNOWN {
                 ingress_link_id =
                     keying_zode_link_at(asm, &peer_sa, &interface_addr, None).unwrap_or_zero();
@@ -153,7 +153,7 @@ impl FirstMessage {
 ///   [config::MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE] answering links keying.
 ///   Otherwise the check is taken off and the Noise message starts an
 ///   answering link: alongside `on_link` if there is one (a redial from the
-///   address of an established link, ZODE_LINKS.md rule 5, gate g78 q5),
+///   address of an established link, ZODE_LINKS.md rule 5, operator decision, 2026-11-12),
 ///   or a new link.
 fn answer_first_message(
     asm: &Arc<Assembly>,
@@ -217,7 +217,7 @@ fn answer_first_message(
 }
 
 /// The link a key-management message `pkt` that arrived on `link_id`
-/// belongs to (ZODE_LINKS.md rule 5, gate g78 q5), after a first Zode
+/// belongs to (ZODE_LINKS.md rule 5, operator decision, 2026-11-12), after a first Zode
 /// handshake message has been answered ([answer_first_message]).
 ///
 /// An established Zode link never re-keys, so a handshake from its address
@@ -236,7 +236,7 @@ fn zode_handshake_link(
 
 /// A Zode link still keying at substrate address `sa` on interface `iface`,
 /// other than `except`: a same-address handshake keyed alongside an
-/// established link (gate g78 q5).
+/// established link (operator decision, 2026-11-12).
 fn keying_zode_link_at(
     asm: &Assembly,
     sa: &SubstrateAddr,
@@ -758,7 +758,7 @@ mod test {
         dispatch_mgmt_packet_with_link(asm, &mut pkt);
     }
 
-    /// p90 (zl-zipline#291): the first handshake message `msg0` as a dialer
+    /// (zl-zipline#291): the first handshake message `msg0` as a dialer
     /// sends it from `sa` after a check reply from `asm` on `iface`, with
     /// the valid check in front (ZDP base header first).
     fn checked_first_message(
@@ -790,7 +790,7 @@ mod test {
         ids
     }
 
-    /// Gate g78 q5 (ZODE_LINKS.md rule 5): the owner restarted on its fixed
+    /// Operator decision, 2026-11-12 (ZODE_LINKS.md rule 5): the owner restarted on its fixed
     /// address and dials again. The new handshake keys on a link of its own
     /// while the established link stays untouched; once the new peer's CN
     /// is verified, the new link takes over the address and the old one is
@@ -927,7 +927,7 @@ mod test {
             .await
     }
 
-    /// Gate g78 q5: a same-address handshake whose CN fails the acceptance
+    /// Operator decision, 2026-11-12: a same-address handshake whose CN fails the acceptance
     /// check is closed, and the established link keeps the address.
     #[tokio::test(start_paused = true)]
     async fn test_same_address_refused_handshake_leaves_established_link() {
@@ -1138,7 +1138,7 @@ mod test {
         pkts
     }
 
-    /// p90 (zl-zipline#291, #286): a marked first message from an unknown
+    /// (zl-zipline#291, #286): a marked first message from an unknown
     /// address, without a check, creates no link and no key-management
     /// state. Its only answer is a check reply no larger than itself.
     #[tokio::test(start_paused = true)]
@@ -1163,7 +1163,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): a check reply counts as sent only when it is
+    /// (zl-zipline#291): a check reply counts as sent only when it is
     /// queued; one that finds the egress queue full counts as backpressure.
     #[tokio::test(start_paused = true)]
     async fn test_check_reply_counts_only_when_queued() {
@@ -1190,7 +1190,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): marked first messages without a check, each
+    /// (zl-zipline#291): marked first messages without a check, each
     /// from its own address, leave the peer table unchanged, and a dial
     /// still completes afterwards.
     #[tokio::test(start_paused = true)]
@@ -1213,7 +1213,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): a marked first message from a peer's own
+    /// (zl-zipline#291): a marked first message from a peer's own
     /// substrate address that the peer did not send, arriving again every
     /// second, does not stop the peer's dial from completing.
     #[tokio::test(start_paused = true)]
@@ -1239,7 +1239,7 @@ mod test {
         asm.counters.management[counter].get_count()
     }
 
-    /// p90 (zl-zipline#291): a dial completes through the check round trip.
+    /// (zl-zipline#291): a dial completes through the check round trip.
     /// The answerer answers the first message with one check reply and
     /// starts its link only for the first message sent again with the
     /// check.
@@ -1257,7 +1257,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): handshake messages that cannot be read,
+    /// (zl-zipline#291): handshake messages that cannot be read,
     /// arriving from the peer's own substrate address at both ends
     /// throughout a dial, are dropped and counted, and the dial completes.
     #[tokio::test(start_paused = true)]
@@ -1280,7 +1280,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291, #286): a first message whose check was made
+    /// (zl-zipline#291, #286): a first message whose check was made
     /// for another source port (or is otherwise not valid here) starts
     /// nothing and gets a fresh check reply, no larger than itself.
     #[tokio::test(start_paused = true)]
@@ -1315,7 +1315,7 @@ mod test {
         leading_handshake_check(&pkt.body()[size_of::<zdp::ZdpBaseHeader>()..])
     }
 
-    /// p90 (zl-zipline#291): a first message from the address of an
+    /// (zl-zipline#291): a first message from the address of an
     /// established Zode link (a redial) needs the check too. Without one it
     /// gets a check reply, starts no link, and the established link keeps
     /// its address.
@@ -1344,7 +1344,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): a checked first message from an address whose
+    /// (zl-zipline#291): a checked first message from an address whose
     /// handshake is already keying is dropped, never fed to that link.
     #[tokio::test(start_paused = true)]
     async fn test_checked_first_message_to_a_keying_address_is_dropped() {
@@ -1376,7 +1376,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): a checked first message under another key
+    /// (zl-zipline#291): a checked first message under another key
     /// management type than this Zode's (`--km-impl`) starts no link, so it
     /// takes no slot under the per-source cap.
     #[tokio::test(start_paused = true)]
@@ -1400,7 +1400,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): a checked first message whose Noise message is
+    /// (zl-zipline#291): a checked first message whose Noise message is
     /// shorter than its header declares starts no link, so the message
     /// sent again whole from the same address still does.
     #[tokio::test(start_paused = true)]
@@ -1455,7 +1455,7 @@ mod test {
         started
     }
 
-    /// p90 (zl-zipline#291): one IPv4 source keeps at most
+    /// (zl-zipline#291): one IPv4 source keeps at most
     /// MAX_HALF_OPEN_ZODE_LINKS_PER_SOURCE answering links keying, whatever
     /// its ports; one more is refused. Another source is unaffected, and a
     /// slot frees when one of the links leaves `Keying`.
@@ -1489,7 +1489,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): one IPv6 /64 is one source, whatever the
+    /// (zl-zipline#291): one IPv6 /64 is one source, whatever the
     /// addresses in it.
     #[tokio::test(start_paused = true)]
     async fn test_half_open_links_per_ipv6_64_are_capped() {
@@ -1511,7 +1511,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): a dialer's checked first message that finds
+    /// (zl-zipline#291): a dialer's checked first message that finds
     /// its egress queue full counts as backpressure.
     #[tokio::test(start_paused = true)]
     async fn test_checked_first_message_dropped_by_a_full_queue_is_counted() {
@@ -1551,7 +1551,7 @@ mod test {
             .await
     }
 
-    /// p90 (zl-zipline#291): a dialer answers a check reply for its first
+    /// (zl-zipline#291): a dialer answers a check reply for its first
     /// message by sending that message again, unchanged, with the check in
     /// front. A reply whose echo is not its own is ignored and counted.
     #[tokio::test(start_paused = true)]
@@ -1610,7 +1610,7 @@ mod test {
             .await
     }
 
-    /// Gate g120 (ZODE_LINKS.md rules 3 and 6): the owner b.zpr dials
+    /// Operator decision, 2026-11-13 (ZODE_LINKS.md rules 3 and 6): the owner b.zpr dials
     /// before this Zode's topology names the link, so the link is refused
     /// at KeyingDone. The refused link stays Closing until its Terminate
     /// ack wait ends, and its cleanup clears its SA before its peer entry

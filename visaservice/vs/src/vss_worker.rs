@@ -586,7 +586,7 @@ async fn send_pending_visas(
     node_addr: &IpAddr,
     vss_handle: &v1::v_s_s_handle::Client,
 ) {
-    // Ingress copies wait for the other hops' acks (gate g89 q4): see
+    // Ingress copies wait for the other hops' acks (operator decision, 2026-11-13): see
     // `VisaMgr::deliverable_visas_for_node`.
     match asm.visa_mgr.deliverable_visas_for_node(node_addr).await {
         Ok(pending_visas) => {
@@ -1228,7 +1228,7 @@ fn has_policy_addr(psnap: &PolicySnapshot, node: &IpAddr) -> bool {
         .is_some_and(|peers| peers.iter().any(|peer| peer.local_substrate.is_some()))
 }
 
-/// The known substrate address of `node` (plan p37 rule 3): `policy_addr`, its
+/// The known substrate address of `node` (zl-zipline#255): `policy_addr`, its
 /// DNS-resolved policy address, if policy declares one; else the `SUBSTRATE_ADDR` claim
 /// on its stored node actor ([crate::connection_control::substrate_claim]), that is
 /// while the node is registered. Nothing else: `None` means unknown.
@@ -1242,7 +1242,7 @@ fn has_policy_addr(psnap: &PolicySnapshot, node: &IpAddr) -> bool {
 ///
 /// "Registered" means a stored node actor, the same notion of a live session as the
 /// departure check and `core_visas::require_current_session` use. The node's VSS worker
-/// plays no part (zl-zipline#287, pd plan p89): it exits on its own after missed VSS
+/// plays no part (zl-zipline#287): it exits on its own after missed VSS
 /// pings while the VS-API session stays up, and gating on it dropped healthy direct
 /// links from every topology built in that window.
 ///
@@ -1311,7 +1311,7 @@ pub(crate) fn topology_links(
             continue;
         }
         // The CN the peer's link certificate must carry (zl-zipline#221). A peer policy does
-        // not name is left out (operator, pd g44 q2): its node would refuse an unnamed peer
+        // not name is left out (operator decision, 2026-11-11): its node would refuse an unnamed peer
         // (zl-zipline#220), and a relay could not ask for its bootstrap visas by CN (J2).
         let Some(peer_cn) = policy.node_cn_for_addr(&peer.remote_zpr_addr) else {
             warn!(target: VSS, "no CN in policy for peer {} of node {node_addr} (link {link_id}); skipping the link", peer.remote_zpr_addr);

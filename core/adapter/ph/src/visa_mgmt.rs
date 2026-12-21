@@ -107,7 +107,7 @@ pub fn handle_revocation(
 
 /// The expiry sweep (zl-zipline#274), if it is due: at most once every
 /// [config::VISA_EXPIRY_SWEEP_INTERVAL], whoever calls. The link
-/// keep-alive calls it on every tick of every Zode link (operator, g184 q7:
+/// keep-alive calls it on every tick of every Zode link (operator decision, 2026-11-19:
 /// no timer of its own). Every stream crosses a Zode link, so whenever
 /// there is something to sweep, a keep-alive is ticking.
 pub fn sweep_expired_visas_if_due(asm: &Assembly) {

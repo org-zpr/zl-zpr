@@ -1800,7 +1800,7 @@ mod test {
         (msg1, msg2)
     }
 
-    /// p90 (zl-zipline#291): a dialer waiting for the answerer's reply
+    /// (zl-zipline#291): a dialer waiting for the answerer's reply
     /// drops a reply it cannot read, among them a well-formed one carrying
     /// a different ephemeral key, and the real reply still completes the
     /// handshake with working transport keys.
@@ -1834,7 +1834,7 @@ mod test {
         assert_transport_interoperates(&initiator, &responder);
     }
 
-    /// p90 (zl-zipline#291): an answerer waiting for the dialer's final
+    /// (zl-zipline#291): an answerer waiting for the dialer's final
     /// message drops one it cannot read, among them a well-formed final
     /// message of another handshake, and the real one still completes the
     /// handshake with working transport keys.
@@ -1868,7 +1868,7 @@ mod test {
         assert_transport_interoperates(&initiator, &responder);
     }
 
-    /// p90 (zl-zipline#291): the dialer keeps its first message only while
+    /// (zl-zipline#291): the dialer keeps its first message only while
     /// it may need to send it again, and then only its own bytes.
     #[test]
     fn test_initiator_keeps_its_first_message_only_until_the_reply() {
@@ -1899,7 +1899,7 @@ mod test {
         );
     }
 
-    /// p90 (zl-zipline#291): a dropped message leaves the dialer's
+    /// (zl-zipline#291): a dropped message leaves the dialer's
     /// handshake timeout running, so it still ends the attempt.
     #[test]
     fn test_dropped_message_keeps_the_handshake_timeout() {
@@ -1914,7 +1914,7 @@ mod test {
         assert_eq!(initiator.get_state(), KmSMState::Error);
     }
 
-    /// p90 (zl-zipline#291): a dialer answers a check reply for its own
+    /// (zl-zipline#291): a dialer answers a check reply for its own
     /// first message with that message, unchanged, at most
     /// MAX_CHECK_REPLIES_PER_ATTEMPT times per attempt. It ignores a reply
     /// whose echo is not its own, and any reply once it has the answerer's
@@ -1949,7 +1949,7 @@ mod test {
         assert_eq!(initiator.answer_handshake_check(&echo), Some(msg0));
     }
 
-    /// p90 (zl-zipline#291): a dialer reads the answerer's reply only after
+    /// (zl-zipline#291): a dialer reads the answerer's reply only after
     /// it has sent its first message with a check. One that comes straight
     /// after the unchecked first message is dropped, leaving the handshake
     /// as it was, and the reply after the check round trip completes it.

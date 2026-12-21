@@ -455,7 +455,7 @@ fn plan(
         Ok(ops) => ops,
         Err(e) => return Plan::none(Outcome::Rejected(format!("{e}"))),
     };
-    // Visas follow a namespace change (g27 q4): a logout revokes those that
+    // Visas follow a namespace change (operator decision, 2026-11-11): a logout revokes those that
     // needed user attributes, and a login can invalidate some through a
     // `never allow` on a user attribute. So does a renewal that lost an
     // attribute value (zl-zipline#265). A logout written without

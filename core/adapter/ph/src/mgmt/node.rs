@@ -759,8 +759,8 @@ fn send_next_hop_bind(
 /// supersedes the visa `old`, which has the live stream `ingress` here.
 /// Rebind it onto `new` if this Zode is its ingress (the stream arrives
 /// from an adapter or the local actor). Otherwise do nothing: the stream's
-/// own ingress rebinds it, and this Zode binds `new` when asked (gate
-/// question 10).
+/// own ingress rebinds it, and this Zode binds `new` when asked
+/// (operator decision, 2026-11-13).
 ///
 /// The rebind asks the next hop for a stream for `new`, exactly as a bind
 /// does (F2, guards included); every hop down the path binds `new` the same
@@ -835,7 +835,7 @@ pub fn rebind_stream(asm: &Assembly, old: VisaId, new: VisaId, ingress: Forwardi
 ///
 /// Returns whether the grant was used, that is, the commit was made.
 ///
-/// One refusal is no failure (zl-zipline#271, gate q5): a visa newer than
+/// One refusal is no failure (zl-zipline#271, operator decision, 2026-11-18): a visa newer than
 /// `new` superseded it while the rebind was in flight. That newer visa's
 /// own rebind, started when it arrived, moves the stream, so this is
 /// logged at INFO and not counted as `Rebind Failed`.
@@ -1093,7 +1093,7 @@ fn response_classifier(
 ///
 /// Every refused `Stream ID Request` (a Zode requestor) ends here, so this
 /// is where `StreamIdRequestRejected` is counted, once per refusal,
-/// whatever the reason (gate g106 q3). The refusal is logged with
+/// whatever the reason (operator decision, 2026-11-13). The refusal is logged with
 /// `reason`; where the bind was refused, the site also logs why in detail.
 /// The link stays open: a refusal is an answer, not a link error.
 ///
@@ -1283,7 +1283,7 @@ pub enum InstallTetherError {
 ///
 /// A grant that is not used (its bind was abandoned or refused, or its
 /// rebind's commit was refused) is released: if this Zode's own adapter
-/// granted it, its DLT entry is unbound (zl-zipline#283, gate g214 q4). A
+/// granted it, its DLT entry is unbound (zl-zipline#283, operator decision, 2026-11-20). A
 /// grant from a Zode is left alone (F5): it goes when its visa does there.
 ///
 /// Returns an error only if the transaction is invalid.
@@ -2106,7 +2106,7 @@ mod tests {
         assert_eq!(rejected(&asm), 1);
     }
 
-    /// F3 for a bind that has not finished (core#110 review, g93): when a
+    /// F3 for a bind that has not finished (core#110 review): when a
     /// pending bind is refused because its next hop B was lost, its visa is
     /// revoked locally too, as a finished binding's would be. The visa had
     /// no binding yet, so `revoke_for_link` alone left it cached, and every
@@ -2662,7 +2662,7 @@ mod tests {
         assert!(hairpin_rx.try_recv().is_err(), "nothing is withdrawn");
     }
 
-    /// J5a meets J11 on the joiner (zl-zipline#252 t207): the visa service
+    /// J5a meets J11 on the joiner (zl-zipline#252, the joiner's session over its initial link): the visa service
     /// delivers the new VS-API visa by VSS push, and that push alone starts
     /// the rebind of the live stream. The VS worker needs no extra call.
     #[tokio::test(flavor = "local")]
@@ -2830,7 +2830,7 @@ mod tests {
     /// J11: a Zode that is not the ingress of the old visa's stream sends
     /// nothing when the successor arrives. The upstream ingress's rebind
     /// binds the new visa here under F2, and the old binding stays until the
-    /// old visa goes (gate question 10).
+    /// old visa goes (operator decision, 2026-11-13).
     #[tokio::test]
     async fn test_a_hop_that_is_not_the_ingress_does_not_rebind() {
         let (asm, mut egress_rx, link_a, link_b, a_stream) = middle_node_with_successor();
@@ -2955,7 +2955,7 @@ mod tests {
     /// included, is rebound onto C, and stream 2's late A -> B grant is
     /// refused, so no stream is left on a superseded visa.
     ///
-    /// That refusal is not a failure (zl-zipline#271, gate q5): C's own
+    /// That refusal is not a failure (zl-zipline#271, operator decision, 2026-11-18): C's own
     /// rebind moves stream 2, so `Rebind Failed` stays at zero.
     #[tokio::test(flavor = "local")]
     async fn test_a_newer_successor_takes_over_every_stream_still_moving() {
@@ -2997,7 +2997,7 @@ mod tests {
         while try_recv_packet(&mut egress_rx).is_some() {}
     }
 
-    /// J11 (zl-zipline#271, gate q5): a refused commit is still a failure
+    /// J11 (zl-zipline#271, operator decision, 2026-11-18): a refused commit is still a failure
     /// when no newer visa took the rebind over. Here the successor is
     /// revoked while its rebind is in flight, so the late grant finds no
     /// successor at all: the stream really stays on the old visa, which
@@ -3306,7 +3306,7 @@ mod tests {
             .await
     }
 
-    /// zl-zipline#274 (g184 q7): the sweep hangs off the link keep-alive,
+    /// zl-zipline#274 (operator decision, 2026-11-19): the sweep hangs off the link keep-alive,
     /// which fires every few seconds on every Zode link, but sweeps at most
     /// once every `VISA_EXPIRY_SWEEP_INTERVAL`. The first call sweeps; one
     /// straight after it leaves an expired visa for the next interval.
@@ -3556,7 +3556,7 @@ mod tests {
         vec![(zdp::ZdpPacketType::UnbindEgressStreamIndication, dlt_id)]
     }
 
-    /// zl-zipline#283 (gate g214 q4): the adapter grants a DLT entry for a
+    /// zl-zipline#283 (operator decision, 2026-11-20): the adapter grants a DLT entry for a
     /// next-hop bind whose requestor's link was lost meanwhile (rule 9
     /// abandons it). The grant is ignored, and its DLT entry unbound.
     #[tokio::test(flavor = "local")]
@@ -3569,7 +3569,7 @@ mod tests {
         assert_eq!(hairpin_messages(&mut hairpin_rx), unbind_of(42));
     }
 
-    /// zl-zipline#283 (gate g214 q4): the adapter grants a DLT entry, but
+    /// zl-zipline#283 (operator decision, 2026-11-20): the adapter grants a DLT entry, but
     /// the visa was revoked meanwhile, so the bind is refused. The
     /// requestor gets the refusal, and the DLT entry is unbound.
     #[tokio::test(flavor = "local")]
@@ -3663,7 +3663,7 @@ mod tests {
         assert_eq!(hairpin_messages(&mut hairpin_rx), unbind_of(42));
     }
 
-    /// zl-zipline#283 (gate g214 q4) with J11: a refused commit leaves the
+    /// zl-zipline#283 (operator decision, 2026-11-20) with J11: a refused commit leaves the
     /// stream on its old egress, so the DLT entry granted for the rebind
     /// is unbound, and only that one.
     #[tokio::test(flavor = "local")]

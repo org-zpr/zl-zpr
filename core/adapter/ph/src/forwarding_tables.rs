@@ -351,7 +351,7 @@ mod tests {
         assert_eq!(pep.target().0, 2_000_000);
     }
 
-    /// Local Codex review (t320 and t321, P2): a J11 rebind races the fast
+    /// Local Codex review (zl-zipline#274, P2): a J11 rebind races the fast
     /// path, which must read the expiry and the next hop of one and the
     /// same binding. A new expiry with the old next hop lets a packet of
     /// an expired visa pass on its successor's expiry; the old expiry with

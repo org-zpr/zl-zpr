@@ -192,7 +192,7 @@ fn dial_target(record: &LinkRecord, lan: Option<&LanPath>) -> Option<SocketAddr>
 /// probes may all have gone out before the non-owner held the pair key,
 /// and the non-owner's late probe tells it the path may now answer. A run
 /// still in progress (in its reply wait, say) does not hold the check
-/// back: the new run replaces it (planner g366), since its probes will be
+/// back: the new run replaces it (planner ruling, 2026-12-09), since its probes will be
 /// answered and the old run's may never be. [probe_received] keeps a run
 /// that a reply has already verified.
 fn triggered_check(record: &LinkRecord, lan: &LanPath, src: SocketAddr) -> bool {
@@ -273,8 +273,8 @@ pub fn check_keyed_peer(
 /// Rule 5: the inbound link `link_id`, just accepted from the peer with
 /// certificate CN `peer_cn`, replaces every other link to that peer. Each old
 /// link is dropped with all its state, and `link_id` takes over the peer's
-/// substrate address if an old link held it (a same-address redial, gate g78
-/// q5). Leaves exactly one link to the peer.
+/// substrate address if an old link held it (a same-address redial,
+/// operator decision, 2026-11-12). Leaves exactly one link to the peer.
 pub fn replace_established_links(asm: &Arc<Assembly>, link_id: LinkId, peer_cn: &str) {
     let mut replaced = Vec::new();
     asm.peer_table.for_each(|(id, peer)| {
@@ -990,7 +990,7 @@ fn apply_topology(asm: &Arc<Assembly>, version: u64) {
         stop_probing(asm, cn);
         // L3: a peer that left the topology takes its pair key with it,
         // and a retired key never returns, so its window and replay cache
-        // go (planner gate g362). A record replaced because its owner
+        // go (planner ruling, 2026-12-08). A record replaced because its owner
         // changed keeps its key, and its window.
         if !wanted.contains_key(cn) {
             asm.probes.answering.retire(cn);
@@ -1854,7 +1854,7 @@ pub(crate) mod tests {
     /// A2 (L3a): the owner starts one more run when, in its window, with
     /// nothing verified there, it answers an authenticated probe from
     /// exactly its LAN candidate; once per window. A run in progress does
-    /// not matter (planner g366): the owner's run in its reply wait is the
+    /// not matter (planner ruling, 2026-12-09): the owner's run in its reply wait is the
     /// first case below, and
     /// [test_a_peer_probe_during_the_owner_s_reply_wait_triggers_a_run]
     /// drives it end to end.
@@ -3327,7 +3327,7 @@ pub(crate) mod tests {
             .await
     }
 
-    /// A2 (L3a), the g123 order: the owner's first run ends unanswered and
+    /// A2 (L3a), the order of the operator decision of 2026-11-14: the owner's first run ends unanswered and
     /// it dials `Link.peer`. When the late non-owner's probe reaches it,
     /// it runs exactly once more in that window; a reply to that run makes
     /// its next redial go to the LAN address. A probe from another source,
@@ -3419,7 +3419,7 @@ pub(crate) mod tests {
         (a, egress_a, b, egress_b, lan_a, lan_b)
     }
 
-    /// A2 (L3a, planner g366): a probe from the LAN candidate that reaches
+    /// A2 (L3a, planner ruling, 2026-12-09): a probe from the LAN candidate that reaches
     /// the owner while its own run still waits for a reply starts a new run
     /// toward the candidate, replacing the waiting one, and marks the
     /// window triggered. A second such probe in the window starts nothing.
@@ -3446,7 +3446,7 @@ pub(crate) mod tests {
             .await
     }
 
-    /// A2, L5 (planner g366): when the run that a probe in the owner's
+    /// A2, L5 (planner ruling, 2026-12-09): when the run that a probe in the owner's
     /// reply wait triggered verifies while the public attempt is still in
     /// flight, nothing dials at once, but the rule 6 redial after that
     /// attempt fails goes to the LAN candidate, not `Link.peer`.

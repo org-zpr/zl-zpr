@@ -46,6 +46,12 @@ commit message or comment before the fix is released. Stop and ask the
 operator. The fix goes through a GitHub private security advisory on
 `org-zpr/zl-zpr`.
 
+Documentation and code comments don't cite pd plan, task or gate ids (or
+pd URLs): those resolve for one logged-in user only. State the decision,
+with who made it and when where that matters ("operator decision,
+2026-12-14"), and cite a tracker issue (`org-zpr/zl-zipline#N`) where the
+history is needed.
+
 When unsure whether something is safe to publish, leave it out and ask.
 
 

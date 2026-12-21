@@ -578,7 +578,7 @@ On policy install, the install's plan re-checks each live visa
 path differs from the stored one → **revoke**. Routes are never edited in place.
 A bootstrap visa is the exception: its path was stitched from the peering,
 not routed, so it is rechecked against the peering, not the route, and kept
-while the relay's topology still names the joiner (gate g94; see "Bootstrap
+while the relay's topology still names the joiner (operator decision, 2026-11-13; see "Bootstrap
 routing").
 
 ---
@@ -759,7 +759,7 @@ circularity, on demand
   than one hop is deferred until the visa service runs on its own Zode.
 - **The peering is the authorization.** Minting bypasses policy evaluation,
   and a policy install rechecks the visas against the peering, not the route
-  (gate g94).
+  (operator decision, 2026-11-13).
 - **Short-lived.** They live 5 minutes. Once the joiner has authenticated, the
   visa service issues the joiner its own VS-API visas, which are routed like
   any visa and supersede the bootstrap pair (ZODE_LINKS.md J5a, J11). The
@@ -976,8 +976,8 @@ ZODE_LINKS.md "Reporting contract"), and a newer one revokes as a `down` does.
 [#268](https://github.com/org-zpr/zl-zipline/issues/268))
 
 **An unreported link counts as down.** #224 let an end that had never reported
-agree, so that links kept working until nodes reported (operator decision on
-pd gate g43). Once Zodes report
+agree, so that links kept working until nodes reported (operator decision,
+2026-11-11). Once Zodes report
 ([#250](https://github.com/org-zpr/zl-zipline/issues/250)), that rule only
 lets a link be routed before anyone has seen it come up, so it is gone: an end
 with no report agrees to none of its links (ZODE_LINKS.md rule 14). After a

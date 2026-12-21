@@ -477,7 +477,7 @@ impl VisaMgr {
     /// That copy has to ride in the reply: it is what lets the visa service open the VSS
     /// connection, so it cannot be pushed over it. Everything else pending for the node --
     /// its J5a VSAPI pair included -- is pushed over VSS once that connection is up, in
-    /// ingress-last order (gate g89 q4, see [VisaMgr::deliverable_visas_for_node]).
+    /// ingress-last order (operator decision, 2026-11-13, see [VisaMgr::deliverable_visas_for_node]).
     pub async fn post_register_vss_visas_for_node(
         &self,
         asm: Arc<Assembly>,
@@ -854,7 +854,7 @@ impl VisaMgr {
     /// path (its first node) while another node on the path has not yet acknowledged its
     /// own copy.
     ///
-    /// This is the "ingress last" rule (gate g89 q4, ZODE_LINKS.md J11). The ingress is
+    /// This is the "ingress last" rule (operator decision, 2026-11-13, ZODE_LINKS.md J11). The ingress is
     /// where a flow enters the fabric, and installing a visa there is what makes the node
     /// use it -- for a visa superseding one with the same five-tuple, it starts the rebind.
     /// Holding the ingress copy back until every other hop holds its copy means the rebind
@@ -925,7 +925,7 @@ impl VisaMgr {
     /// push, which cannot reach it yet (no VSS connection during a join, or a restart).
     /// So the fetch hands out every copy the push would deliver now, or already has.
     ///
-    /// The fetch is read-only (gate g121 q3): it never marks a copy `Installed`. The VSS
+    /// The fetch is read-only (operator decision, 2026-11-13): it never marks a copy `Installed`. The VSS
     /// push stays the only acknowledged delivery, so ingress last waits on real
     /// acknowledgements; the push of a copy already fetched is a no-op on the node.
     pub async fn visas_for_node_by_ids(
@@ -1417,7 +1417,7 @@ impl VisaMgr {
 /// key and the destination actor's as the egress key, or no keys at all unless both actors
 /// sent one.
 ///
-/// A flow between a node and the visa service gets no keys either (gate g100). Those are a
+/// A flow between a node and the visa service gets no keys either (operator decision, 2026-11-13). Those are a
 /// node's core visas -- its VSAPI pair (J5a), its VSS visa (J5b) and their renewals (J9) --
 /// and they must carry exactly the session keys of the visas they supersede, because a node
 /// refuses to rebind a live stream onto a visa whose session keys differ (J11). The first of
@@ -1712,7 +1712,7 @@ mod tests {
         assert_eq!(result.issuer_id, 1);
         assert!(result.fwd_pep.is_none());
         // A single-node visa never arrives by StreamIdRequest, so it names no
-        // previous hop (zl-zipline#245, g65 q2).
+        // previous hop (zl-zipline#245, operator decision, 2026-11-12).
         assert!(
             result.prev_hop.is_none(),
             "single-node visa, no previous hop"
@@ -2723,7 +2723,7 @@ mod tests {
             .unwrap();
     }
 
-    /// Ingress last (gate g89 q4, ZODE_LINKS.md J11): on a three-node path [A, B, C] the
+    /// Ingress last (operator decision, 2026-11-13, ZODE_LINKS.md J11): on a three-node path [A, B, C] the
     /// ingress A's pending copy is held back until B and C have both acknowledged theirs.
     /// B and C are deliverable from the start.
     #[tokio::test]
@@ -2812,7 +2812,7 @@ mod tests {
         );
     }
 
-    /// Ingress last holds for the fetch as for the push (gate g89 q4): on [A, B, C] with
+    /// Ingress last holds for the fetch as for the push (operator decision, 2026-11-13): on [A, B, C] with
     /// every copy pending, the ingress A cannot fetch its copy while B or C has not
     /// acknowledged theirs. B and C can fetch theirs from the start.
     #[tokio::test]
@@ -2876,7 +2876,7 @@ mod tests {
         assert!(fetched_ids(&mgr, &b, &[1122]).await.is_empty());
     }
 
-    /// The fetch is read-only (gate g121 q3): handing out a pending copy does not mark it
+    /// The fetch is read-only (operator decision, 2026-11-13): handing out a pending copy does not mark it
     /// Installed. The VSS push stays the only acknowledged delivery, so ingress last still
     /// waits on real acknowledgements.
     #[tokio::test]

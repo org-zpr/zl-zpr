@@ -686,7 +686,7 @@ mod test {
         );
     }
 
-    /// zl-zipline#229 (gate g117 q2): the relay config contract, with
+    /// zl-zipline#229 (operator decision, 2026-11-13): the relay config contract, with
     /// `relay` from the `[node]` section or from `--relay`, and the
     /// addresses from the config file or from `--zpr-addr`. `--zpr-addr`
     /// replaces the file's `zpr_addr` list (zl-zipline#278).

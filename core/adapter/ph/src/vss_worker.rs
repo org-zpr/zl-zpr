@@ -256,7 +256,7 @@ pub struct RequestAuthOutcome {
 /// Classify each address of a VSS `requestAuthentication` (zipline#121, K1).
 ///
 /// - The node's own address while a user is logged in on this Zode
-///   (zl-zipline#233, g116 q3): answered with a silent renewal of the
+///   (zl-zipline#233, operator decision, 2026-11-13): answered with a silent renewal of the
 ///   login, which [crate::zode_login::answer_policy_reauth] spawns, falling
 ///   back to K2 itself only when no renewal can be had — counted.
 /// - The node's own address: start an in-place self re-auth against the VS —
@@ -282,7 +282,7 @@ pub fn process_request_authentication(
 
     for addr in addrs {
         if local_addrs.contains(addr) {
-            // Our own address with a user logged in (zl-zipline#233, q3):
+            // Our own address with a user logged in (zl-zipline#233, operator decision, 2026-11-13):
             // a silent renewal answers it and keeps the user; K2 would
             // drop the login. Counted: re-authorization is underway.
             if crate::zode_login::answer_policy_reauth(asm) {
@@ -788,7 +788,7 @@ mod tests {
     /// With `forwarding` off, a pushed forward-only visa is refused and
     /// dropped, but the op is still acked so the visa service's push queue
     /// keeps flowing; the next op in the batch is processed
-    /// (zl-zipline#219, g26 q3).
+    /// (zl-zipline#219, operator decision, 2026-11-11).
     #[test]
     fn test_pushed_forward_only_visa_is_dropped_and_acked_when_forwarding_off() {
         use crate::visa_table::tests::{
@@ -814,7 +814,7 @@ mod tests {
         assert!(table.contains(8002), "later ops are still processed");
     }
 
-    /// A visa ID always names the same visa (operator, g88 q4; ZODE_LINKS.md
+    /// A visa ID always names the same visa (operator decision, 2026-11-13; ZODE_LINKS.md
     /// "visas are immutable"). A pushed grant for an ID this Zode already
     /// holds is acked and dropped: the stored visa, its bindings and the
     /// timeout queue stay exactly as they were, and the two visas' contents

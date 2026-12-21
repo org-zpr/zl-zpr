@@ -657,8 +657,8 @@ where deleting the Zode already handles a leaked key); the server generating
 the link key (it would then hold every Zode's private key); keeping the CA key
 in the database, encrypted with a server secret (key management for a key
 that re-provisioning replaces anyway).
-([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), gate
-g113 q3, q6 and q7; the 2026-11-13 entries in zipline's
+([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), operator
+decisions of 2026-11-13; the 2026-11-13 entries in zipline's
 `docs/decisions/adapters.md`)
 
 **On ZIPLINE an endpoint is a node, and the node role gives it nothing an
@@ -731,7 +731,7 @@ service, and ends any session the visa service still holds for the joiner.
 relies on TLS, and that TLS does not authenticate either end.** A node's
 core visas (its VS-API pair and the visa service's VSS visa to it, with their
 renewals) are minted with an empty `KeySet`, like the bootstrap visas they
-supersede (gate g100). The bootstrap visas cannot carry keys, because the
+supersede (operator decision, 2026-11-13). The bootstrap visas cannot carry keys, because the
 joiner has not authenticated, and a Zode refuses to rebind a live stream onto
 a visa whose keys differ, so keys on the core visas would stop the supersede
 and force a rejoin every 5 minutes. The traffic on those flows is the VS-API
@@ -768,8 +768,8 @@ almost no new provisioning: the visa service verifies a node's VSS
 certificate against the registration key it already holds for that node, and
 the node verifies a visa service certificate signed by the per-network CA
 (ZIPLINE registration,
-[org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), gate
-g113 q2) against the CA certificate it already has. Rejected: binding the TLS
+[org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), operator
+decision, 2026-11-13) against the CA certificate it already has. Rejected: binding the TLS
 to the Noise link identity, which is per hop and so authenticates only the
 first link. ([#259](https://github.com/org-zpr/zl-zipline/issues/259),
 [#335](https://github.com/org-zpr/zl-zipline/issues/335))
@@ -803,10 +803,10 @@ clock sample reaches the expiry: the clock is read once per wakeup, so a
 batch that began just before the expiry still passes. The clock is the
 visa service's as the Zode estimates it, never behind it and at most one
 VS-API ping round trip ahead, so a skewed Zode clock no longer moves the
-cutoff ([#281](https://github.com/org-zpr/zl-zipline/issues/281)) (operator, gate g184;
+cutoff ([#281](https://github.com/org-zpr/zl-zipline/issues/281)) (operator decision, 2026-11-19;
 [#274](https://github.com/org-zpr/zl-zipline/issues/274)). The sweep that
 frees expired visas reclaims memory and enforces nothing. Rationale and the
-rejected options: ZODE_LINKS.md, "Design decisions" (pd plan p53).
+rejected options: ZODE_LINKS.md, "Design decisions".
 
 **The visa service mints a Zode's login nonce.** Every endpoint is a node, so
 "a compromised docking node" now includes every laptop; a nonce the endpoint
@@ -920,8 +920,8 @@ the reply; a request that judged state from before a revoking write and stored
 its visa after that write's sweep listed the visas; and a VSS revoke reaching
 the node before its grant, which the node acks as done because it does not hold
 the visa. Each is closed in the visa service, with no protocol change
-([zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248), gate
-g235): the copy is granted by one compare-and-swap before the reply is built
+([zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248), operator
+decision, 2026-11-20): the copy is granted by one compare-and-swap before the reply is built
 (a lost swap replies with an internal error and the node re-requests); a
 request reads the control journal's in-progress mark before it reads any
 state (the revocation generation before the journal) and, if an operation
@@ -948,8 +948,8 @@ on revoking it. See VISA_SERVICE.md, "A grant is atomic against revocation;
 the visa service keeps the revoke record (#248)".
 
 **A Zode answers a handshake only after a return-address check, and caps
-half-open handshakes per source** (pd plan p90,
-[zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291),
+half-open handshakes per source**
+([zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291),
 [zl-zipline#286](https://github.com/org-zpr/zl-zipline/issues/286); the
 mechanism is in ZDP.md, "Keying").
 
@@ -1266,7 +1266,7 @@ not read the RFCs as a description of current guarantees.
   ([#283](https://github.com/org-zpr/zl-zipline/issues/283), core#144): the
   node sends type 13 to its own adapter over the local actor link, never
   on a Zode link (ZODE_LINKS.md F5). A **DLT ID has no quarantine**
-  (operator, gate g214). A packet can still reach a reused DLT slot: the
+  (operator decision, 2026-11-20). A packet can still reach a reused DLT slot: the
   fast path reads the DLT ID out of the PFT entry, and the slot can be
   unbound and granted to another binding before the DLT lookup. That packet
   is expanded with the new binding's classifier and checked with its A2A

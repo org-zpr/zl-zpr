@@ -184,7 +184,7 @@ waits until it accepts the commit. A caller sees its operation wait, until
 the store accepts it or until the caller gives up. An operation whose
 caller gave up may still land, as any queued operation does; nothing of it
 is visible before it lands. A login, for example, waits while the store
-refuses and then lands whole (planner gate g394).
+refuses and then lands whole (planner ruling, 2026-12-14).
 
 Identities come from the caller where the caller can retry (a node's request,
 an administrative request), and are minted by the service for its own

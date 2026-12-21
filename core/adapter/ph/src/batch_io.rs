@@ -3277,7 +3277,7 @@ mod tests {
     }
 
     /// The liveness bound of `test_recv_stress_no_stall` and
-    /// `test_recv_stress_tolerates_slow_call` (gate g107, q2).  It is not a
+    /// `test_recv_stress_tolerates_slow_call` (operator decision, 2026-11-13).  It is not a
     /// latency bound: a stalled call never returns without traffic, so any
     /// value detects a stall; the bound only sets how long the receiver
     /// thread must make no progress before the run fails.

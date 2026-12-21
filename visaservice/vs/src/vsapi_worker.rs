@@ -1288,7 +1288,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     ///
     /// The VS mints a NEW visa for VS->VSS communications every time (J5b) and hands the
     /// node its copy with this call. Everything else pending for the node is pushed over
-    /// VSS once the connection is up (gate g89 q4).
+    /// VSS once the connection is up (operator decision, 2026-11-13).
     ///
     async fn register_vss(
         self: Rc<Self>,
@@ -1375,7 +1375,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // link-down report can revoke one while preparation waits). One store step per
         // visa decides whether it goes out, before the reply is built; it also releases
         // the ingress (relay-side) copy of the VSS visa to the relay's VSS push (ingress
-        // last, gate g89 q4). If any is refused, the call fails with an internal error,
+        // last, operator decision, 2026-11-13). If any is refused, the call fails with an internal error,
         // as a visa revoked at commit does: the node calls register_vss again and gets a
         // new VSS visa (J5b).
         //
@@ -2212,7 +2212,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             return Ok(());
         };
         self.update_last_seen_time(&relay).await;
-        // Handed over undecoded: it is decoded only after the relay check (g94 q3), so a
+        // Handed over undecoded: it is decoded only after the relay check (operator decision, 2026-11-13), so a
         // caller that may not ask gets `invalidOperation` whatever bytes it sent.
         let peer_cn = params.get()?.get_peer_cn()?.as_bytes();
         // For logging only: the decoded CN is never used for a decision here.
@@ -2435,7 +2435,7 @@ mod tests {
 
     /// zl-zipline#248 window 1: a visa revoked between its commit and the grant is
     /// not handed out. The `visaRequest` reply carries no visa: it is the internal
-    /// error a visa revoked at commit gets (gate q5), and the node re-requests.
+    /// error a visa revoked at commit gets (operator decision, 2026-11-20), and the node re-requests.
     #[tokio::test]
     async fn visa_request_revoked_before_the_grant_carries_no_visa() {
         use crate::connection_control::tests::{
@@ -6824,7 +6824,7 @@ mod tests {
                 .await;
         }
 
-        /// The bootstrap visas are short-lived (gate g89 q3): they expire
+        /// The bootstrap visas are short-lived (operator decision, 2026-11-13): they expire
         /// [BOOTSTRAP_VISA_LIFETIME] after they were minted.
         #[tokio::test]
         async fn bootstrap_visas_expire_at_the_short_lifetime() {
@@ -6981,7 +6981,7 @@ mod tests {
         /// J3: the relay check comes before `peerCn` is even decoded. A caller that is not
         /// the relay gets `invalidOperation` whatever its `peerCn` bytes are -- even bytes
         /// that are not valid UTF-8, which the relay itself gets `notFound` for -- so how
-        /// its CN parses tells it nothing (g94 q3).
+        /// its CN parses tells it nothing (operator decision, 2026-11-13).
         #[tokio::test]
         async fn a_caller_that_is_not_the_relay_is_invalid_operation_whatever_its_peer_cn() {
             tokio::task::LocalSet::new()
@@ -7351,7 +7351,7 @@ mod tests {
 
         /// An operation that judges live visas rechecks a bootstrap visa against what
         /// authorised it -- the relay's policy peering with the joiner, and the joiner's
-        /// CN -- never against the route (g94 q1). A live peer's rejoin forgets its link
+        /// CN -- never against the route (operator decision, 2026-11-13). A live peer's rejoin forgets its link
         /// reports, so the joiner has no route until it reports again: a verdict in that
         /// window must keep the new pair. Once policy drops the peering, or the joiner's
         /// CN, the verdict revokes the pair.

@@ -23,7 +23,7 @@
 //! evaluates it (the compiler's built-in "allow node access to visa service" and "allow visa
 //! service to access node visa support" rules). Nothing here hand-builds a visa.
 //!
-//! **Delivery order** (gate g89 q4, "ordered push"). The copies for every node on a core
+//! **Delivery order** (operator decision, 2026-11-13, "ordered push"). The copies for every node on a core
 //! visa's path except its *ingress* node -- the first node on the path, where the flow
 //! enters the fabric -- are pushed over VSS and acknowledged first, and the ingress copy goes
 //! last. The ingress is the node that starts the J11 rebind once its copy is installed, so
@@ -199,7 +199,7 @@ async fn mint_for_session(
     mint_core_visa(asm, packet_for(ft), reading).await
 }
 
-/// J9 threshold (gate g89 q3): a core visa is renewed once this fraction of its lifetime,
+/// J9 threshold (operator decision, 2026-11-13): a core visa is renewed once this fraction of its lifetime,
 /// `(numerator, denominator)`, has passed. 2/3 leaves the last third for the push, the
 /// rebind (J11) and retries on later heartbeats, while the current visas still work.
 const RENEW_AT: (u32, u32) = (2, 3);
@@ -624,7 +624,7 @@ pub(crate) mod tests {
         assert_eq!(path_of(&asm, ids[1]).await, Some(vec![relay, zode]));
     }
 
-    /// g100: a node's core visas -- its J5a VSAPI pair, its J5b VSS visa and their J9
+    /// Operator decision, 2026-11-13: a node's core visas -- its J5a VSAPI pair, its J5b VSS visa and their J9
     /// renewals -- carry no session keys, even though the node and the visa service have
     /// both registered A2A DH keys. The VSAPI pair's dock PEP, keys included, is then
     /// identical to its bootstrap pair's, which is what lets a node rebind the live VS-API
@@ -657,7 +657,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The g100 exception covers only flows between a node and the visa service: an
+    /// The exception of the operator decision of 2026-11-13 covers only flows between a node and the visa service: an
     /// ordinary visa between two keyed actors -- here the relay and the Zode -- still
     /// carries their keys, source as ingress and destination as egress.
     #[tokio::test]
@@ -776,7 +776,7 @@ pub(crate) mod tests {
     }
 
     /// The `registerVss` reply carries only the node's copy of its VSS visa. Everything else
-    /// -- the J5a pair included -- goes by VSS push (gate g89 q4), in order.
+    /// -- the J5a pair included -- goes by VSS push (operator decision, 2026-11-13), in order.
     #[tokio::test]
     async fn register_vss_reply_is_only_the_vss_visa() {
         let (asm, _relay, zode) = build_net().await;

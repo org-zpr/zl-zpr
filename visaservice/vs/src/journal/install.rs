@@ -2498,7 +2498,7 @@ pub(crate) mod tests {
             .flatten()
     }
 
-    /// g101 (zl-zipline#252): a node whose VSS never answers -- a test handle
+    /// Operator decision, 2026-11-13 (zl-zipline#252): a node whose VSS never answers -- a test handle
     /// nobody serves, standing in for a node behind a dead link, whose every
     /// RPC waits out its timeout -- must not hold up an install, nor the next
     /// one queued behind it. Each still sends that node the policy, per node
@@ -2530,7 +2530,7 @@ pub(crate) mod tests {
         assert!(is_policy_push(&Some(first)));
     }
 
-    /// g101 (zl-zipline#252): a policy that removes the only link between the
+    /// Operator decision, 2026-11-13 (zl-zipline#252): a policy that removes the only link between the
     /// node the visa service docks on (the relay) and a Zode cuts the Zode
     /// off from the visa service. The install sends it nothing over the link
     /// it just removed -- no topology, services or re-auth request -- and

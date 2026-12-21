@@ -240,7 +240,7 @@ mod test {
         ScopedIpAddr::V4([192, 0, 2, 1].into())
     }
 
-    /// p90 (zl-zipline#291): a check verifies only for the source IP,
+    /// (zl-zipline#291): a check verifies only for the source IP,
     /// port, interface and ephemeral key it was made for.
     #[test]
     fn test_check_is_bound_to_source_interface_and_key() {
@@ -262,7 +262,7 @@ mod test {
         assert!(!zc.verify_at(at, &src(), &iface(), &EPHEMERAL, &[0; 16]));
     }
 
-    /// p90 (zl-zipline#291): a check made with the previous secret is
+    /// (zl-zipline#291): a check made with the previous secret is
     /// accepted; one made with a secret two rotations old is not. Checks
     /// from another Zode (another secret) are never accepted.
     #[test]
