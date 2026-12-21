@@ -232,10 +232,11 @@ pub(super) async fn run(
                 // its identities, stored or in flight; and the actors
                 // carrying one, which may carry it as an attribute no lookup
                 // was keyed on.
-                for (key, value) in identities.iter().flatten() {
-                    asm.freshness
-                        .invalidate_identity(&request.source, key, value, position);
-                }
+                asm.freshness.invalidate_identities(
+                    &request.source,
+                    identities.iter().flatten(),
+                    position,
+                );
                 for actor in &deadlined {
                     asm.freshness.invalidate(*actor, &request.source, position);
                 }

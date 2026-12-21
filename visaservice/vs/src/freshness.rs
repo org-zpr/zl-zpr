@@ -25,7 +25,7 @@
 //!   stored when it applies: a flush, a notice naming no actor, and a policy
 //!   install that rebuilds or drops the service name a service
 //!   ([Freshness::invalidate_source]); a targeted notice names
-//!   `(service, identity)` ([Freshness::invalidate_identity]), so an
+//!   `(service, identity)` ([Freshness::invalidate_identities]), so an
 //!   enrichment in flight for an actor not yet stored is ordered against it
 //!   too; a provider flush names a credential-borne service, whose claims
 //!   then need a new validation; and a logout written without re-enrichment
@@ -226,7 +226,7 @@ struct State {
     sources: HashMap<String, u64>,
     /// Per `(service, key, value)`, the position of the latest change notice
     /// naming that identity, while some live enrichment may have begun
-    /// before it ([Freshness::invalidate_identity] drops the rest).
+    /// before it ([Freshness::invalidate_identities] drops the rest).
     identities: HashMap<(String, String, String), u64>,
     /// The latest position of an entry dropped from `identities`: every
     /// identity counts as invalidated at it, so an enrichment that began
@@ -467,27 +467,34 @@ impl Freshness {
         *held = (*held).max(at);
     }
 
-    /// Invalidate what `source` answers for the identity `(key, value)` at
-    /// log position `at`: a change notice naming it. Every enrichment that
-    /// asked `source` by it and began before `at` is not fresh, whether its
-    /// actor was stored when the notice applied or not. Only the applier
-    /// calls this, at an apply.
+    /// Invalidate what `source` answers for each identity `(key, value)` of
+    /// `identities` at log position `at`: a change notice naming them. Every
+    /// enrichment that asked `source` by one and began before `at` is not
+    /// fresh, whether its actor was stored when the notice applied or not.
+    /// Only the applier calls this, at an apply.
     ///
-    /// The entries at or below the lowest position a held enrichment began
-    /// at are dropped here: they change no held stamp's verdict. Their
-    /// latest position becomes the floor every identity is invalidated at,
-    /// so an enrichment in flight that began before one is still refused
-    /// (and enriched again). The map then holds only the notices since the
-    /// oldest held enrichment.
+    /// Then, once per notice, the entries at or below the lowest position a
+    /// held enrichment began at are dropped: they change no held stamp's
+    /// verdict. Their latest position becomes the floor every identity is
+    /// invalidated at, so an enrichment in flight that began before one is
+    /// still refused (and enriched again). The map then holds only the
+    /// notices since the oldest held enrichment.
     // ponytail: scans every stamp and entry per notice, O(actors); a notice
     // already reads every stored actor for its deadlines.
-    pub fn invalidate_identity(&self, source: &str, key: &str, value: &str, at: u64) {
+    pub fn invalidate_identities<'a>(
+        &self,
+        source: &str,
+        identities: impl IntoIterator<Item = (&'a String, &'a String)>,
+        at: u64,
+    ) {
         let mut state = self.write();
-        let held = state
-            .identities
-            .entry((source.to_string(), key.to_string(), value.to_string()))
-            .or_default();
-        *held = (*held).max(at);
+        for (key, value) in identities {
+            let held = state
+                .identities
+                .entry((source.to_string(), key.clone(), value.clone()))
+                .or_default();
+            *held = (*held).max(at);
+        }
         let Some(lowest) = state.stamps.values().map(|stamp| stamp.fetched_at).min() else {
             return;
         };
@@ -707,7 +714,7 @@ mod tests {
         // asked by it, stored or in flight, that began before it is
         // unknown, and no other is.
         let identity = &ids("b")[0];
-        freshness.invalidate_identity(HR, &identity.1, &identity.2, 15);
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 15);
         assert!(!fresh(&b, "b"));
         let c = addr(3);
         assert_eq!(
@@ -1038,11 +1045,12 @@ mod tests {
         let now = SystemTime::now();
         let hour = now + Duration::from_secs(3600);
         let identity = &ids("a")[0];
-        freshness.invalidate_identity(HR, &identity.1, &identity.2, 2);
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 2);
         freshness.accept(a, &enriched(3, "a", hour));
         for round in 2..=100u64 {
             let at = 2 * round;
-            freshness.invalidate_identity(HR, "user.badge", &format!("b-{round}"), at);
+            let badge = ("user.badge".to_string(), format!("b-{round}"));
+            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], at);
             freshness.accept(a, &enriched(at + 1, "a", hour));
         }
         let held = freshness.read().identities.len();
