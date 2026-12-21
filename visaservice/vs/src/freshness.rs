@@ -86,7 +86,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libeval::actor::Actor;
 use libeval::attribute::Attribute;
@@ -94,7 +94,7 @@ use libeval::attribute::Attribute;
 /// How long after an invalidation an actor it made unknown may stay so
 /// before the visas that rely on it are judged with it unknown
 /// (`docs/VS_CONTROL_JOURNAL.md`, "Attribute change notices").
-pub const CHANGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub const CHANGE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// A lookup identity with the source that issued it, `(source, key,
 /// value)`: the visa service's own (`zpr`) or a credential-borne service.
@@ -161,6 +161,10 @@ struct Stamp {
     /// Per credential-borne service, the position the claims it used were
     /// validated at ([Enrichment::validations]).
     validations: Vec<(String, u64)>,
+    /// When it was made: the wall clock at its accept (or at the admission
+    /// check of the operation carrying it). It paces the refresh of a
+    /// short-lived answer ([Freshness::halfway]).
+    made: SystemTime,
 }
 
 impl Stamp {
@@ -172,6 +176,7 @@ impl Stamp {
             identities: enrichment.identities.clone(),
             valid_until: enrichment.valid_until,
             validations: enrichment.validations(),
+            made: SystemTime::now(),
         }
     }
 }
@@ -403,6 +408,20 @@ impl Freshness {
             .stamps
             .get(actor)
             .and_then(|stamp| stamp.valid_until)
+    }
+
+    /// The middle of the validity the enrichment held for `actor` was
+    /// accepted with, if that validity was shorter than `window`: an answer
+    /// that short is refreshed from there, not again at once
+    /// ([crate::attr_refresh::due]).
+    pub fn halfway(&self, actor: &IpAddr, window: Duration) -> Option<SystemTime> {
+        let state = self.read();
+        let stamp = state.stamps.get(actor)?;
+        let held = stamp
+            .valid_until?
+            .duration_since(stamp.made)
+            .unwrap_or_default();
+        (held < window).then(|| stamp.made + held / 2)
     }
 
     /// Whether the enrichment held for `actor` makes it fresh at `now`

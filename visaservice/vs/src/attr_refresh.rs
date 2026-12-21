@@ -362,7 +362,10 @@ pub(crate) fn can_enrich(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool
 /// Whether `actor` is due for a refresh at `now`: it is not fresh, or its
 /// enrichment holds no longer than [ATTRIBUTE_REFRESH_AHEAD] (zl-zipline#275)
 /// and a refresh can extend it, so a visa granted on it can still reach
-/// [crate::config::MIN_VISA_LIFETIME]. An actor that cannot be enriched
+/// [crate::config::MIN_VISA_LIFETIME]. An answer accepted with less than
+/// that window to live (a store may vend an expiry that soon) is refreshed
+/// from half its validity ([crate::freshness::Freshness::halfway]), not
+/// again as soon as it is accepted. An actor that cannot be enriched
 /// ([can_enrich]) is not due: a login makes it so, and an install that
 /// keeps it unknown judges it by its re-authentication obligation instead
 /// ([crate::journal::install]). Nor is one whose
@@ -374,11 +377,15 @@ pub fn due(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
         return false;
     };
     let ahead = now + ATTRIBUTE_REFRESH_AHEAD;
+    let paced = asm
+        .freshness
+        .halfway(addr, ATTRIBUTE_REFRESH_AHEAD)
+        .is_some_and(|halfway| now < halfway);
     !never_looked_up(asm, addr)
         && !asm.ts_mgr.queryable_sources().is_empty()
         && can_enrich(asm, actor, now)
         && (!is_fresh(asm, actor, now)
-            || (!is_fresh(asm, actor, ahead) && can_enrich(asm, actor, ahead)))
+            || (!paced && !is_fresh(asm, actor, ahead) && can_enrich(asm, actor, ahead)))
 }
 
 /// A failed refresh's retry: not before `until`, and the delay after it.
@@ -451,12 +458,16 @@ async fn rescan(asm: &Assembly, dispatch: &mut Dispatch) {
 }
 
 /// The actors with a refresh due, those with a live visa first, each in
-/// address order.
+/// the order their answers run out: an actor never enriched first, then by
+/// the validity of the enrichment it holds, then by address. A rescan
+/// rebuilds the queue, so an actor waiting for a slot, whose answer runs
+/// out before one that came due after it, keeps its place ahead of it
+/// whatever its address (org-zpr/zl-zipline#375).
 async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
     let live = asm.visa_mgr.actors_behind_live_visas().await;
     let reader = asm.actor_mgr.actor_reader();
     let now = SystemTime::now();
-    let mut due_now: Vec<(bool, IpAddr)> = reader
+    let mut due_now: Vec<(bool, Option<SystemTime>, IpAddr)> = reader
         .list_actors(None)
         .into_iter()
         .map(|(addr, _)| addr)
@@ -465,10 +476,16 @@ async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
                 .get_actor_by_zpr_addr(addr)
                 .is_ok_and(|actor| due(asm, &actor, now))
         })
-        .map(|addr| (!live.contains(&addr), addr))
+        .map(|addr| {
+            (
+                !live.contains(&addr),
+                asm.freshness.valid_until(&addr),
+                addr,
+            )
+        })
         .collect();
     due_now.sort_unstable();
-    due_now.into_iter().map(|(_, addr)| addr).collect()
+    due_now.into_iter().map(|(_, _, addr)| addr).collect()
 }
 
 /// Start a refresh for each actor that is due one, in priority order (the
@@ -888,6 +905,45 @@ mod tests {
         let most = svc.most.load(Ordering::SeqCst);
         assert!(most <= cap, "{most} in flight, cap {cap}");
         assert!(most > 1, "refreshes run side by side");
+    }
+
+    /// The rescan cannot starve an actor by its address
+    /// (org-zpr/zl-zipline#375): with more actors due than the cap, the one
+    /// whose answer ran out first is started in the first pass, though it
+    /// has the highest address and every other is due too.
+    #[tokio::test]
+    async fn test_the_actor_whose_answer_ran_out_first_is_refreshed_first() {
+        let (asm, node) = build_sweep_asm(false).await;
+        register_ts(&asm, &[("user.dept", "eng")]);
+        fetched_but(&asm, None);
+        let cap = asm.config.refresh_cap();
+        let adapters: Vec<IpAddr> = (0..3 * cap)
+            .map(|i| format!("fd5a:5052:4300::{:x}", i + 1).parse().unwrap())
+            .collect();
+        let highest = *adapters.last().unwrap();
+        let now = SystemTime::now();
+        for (i, addr) in adapters.iter().enumerate() {
+            let actor = make_adapter_actor_defexp(&addr.to_string(), &format!("fair-{i}"));
+            asm.actor_mgr
+                .add_adapter_via_node(&actor, &node, &Default::default())
+                .await
+                .unwrap();
+            // Every answer has run out; the highest address's first.
+            let ran_out = if *addr == highest { 10 } else { 1 };
+            let mut enrichment = crate::test_helpers::enrichment_of(&asm, addr, 0);
+            enrichment.valid_until = Some(now - Duration::from_secs(ran_out));
+            asm.freshness.accept(*addr, &enrichment);
+        }
+        let mut dispatch = Dispatch::default();
+        rescan(&asm, &mut dispatch).await;
+        let mut tasks = JoinSet::new();
+        start_due(&asm, cap, &mut dispatch, &mut tasks);
+        assert_eq!(tasks.len(), cap, "one pass starts the cap");
+        assert!(
+            dispatch.in_flight.contains(&highest),
+            "the actor waiting longest is started first"
+        );
+        tasks.abort_all();
     }
 
     /// A refresh asks the trusted services whose slots it holds: those of the

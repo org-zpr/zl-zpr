@@ -2471,6 +2471,40 @@ mod tests {
         assert!(!granted(&asm, node).await, "refused past its validity");
     }
 
+    /// An answer shorter-lived than the refresh-ahead window is refreshed at
+    /// half its remaining validity, not again at once: the actor is not due
+    /// right after its refresh, and is due from the middle of what it was
+    /// accepted with, while still fresh.
+    #[tokio::test]
+    async fn test_a_short_lived_answer_is_refreshed_at_half_its_validity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _node, _visa) = never_fixture(dir.path(), true).await;
+        let client = fixture_client();
+        let lifetime = Duration::from_secs(20);
+        assert!(lifetime < crate::config::ATTRIBUTE_REFRESH_AHEAD);
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires_in(lifetime)
+                    .value("blue"),
+            ],
+        );
+        assert_eq!(carry_out(&asm, request).await, Outcome::Applied);
+        let held = stored(&asm, &client);
+        let now = SystemTime::now();
+        assert!(
+            !crate::attr_refresh::due(&asm, &held, now),
+            "not due again right after its refresh"
+        );
+        assert!(
+            crate::attr_refresh::due(&asm, &held, now + lifetime / 2 + Duration::from_secs(1)),
+            "due from half its validity"
+        );
+    }
+
     /// F3: an empty answer is valid for the store's answer lifetime (a file
     /// store's snapshot): past it the actor is due, and a record added for
     /// the actor since takes effect at that refresh.
