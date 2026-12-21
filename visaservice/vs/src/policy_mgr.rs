@@ -473,7 +473,10 @@ pub enum StartPolicy {
     Install(Vec<u8>),
     /// The stored policy's state could not be built on this host (the
     /// reason): it came up on the policy file's, and judges the visas it
-    /// restores as if every trusted service it declares were rebuilt.
+    /// restores as if every trusted service it declares were rebuilt. The
+    /// file's policy is recorded as the current one only once that judgment
+    /// is durable (`journal::install::install_at_start`), so a start that
+    /// stops before then repeats the fallback.
     Fallback(String),
 }
 
@@ -494,8 +497,9 @@ impl PolicyMgr {
     /// - the stored policy's state cannot be built on this host (a trusted
     ///   service cannot be configured, a peer does not resolve) and a policy
     ///   file is given: it comes up on the file's policy at the next vinst
-    ///   instead ([StartPolicy::Fallback]). An error reading the stored
-    ///   policy fails the start.
+    ///   instead ([StartPolicy::Fallback]), and records it only after its
+    ///   judgment of the restored visas. An error reading the stored policy
+    ///   fails the start.
     ///
     /// ## Errors
     /// The store cannot be read; no policy is stored and no file given; the
@@ -572,8 +576,12 @@ impl PolicyMgr {
             Err(e) => {
                 let why = format!("the stored policy cannot be built on this host: {e}");
                 warn!(target: MAIN, "{why}; starting on the policy file, judging the restored visas as if every trusted service it declares were rebuilt");
-                let mgr = Self::new_with_initial_policy(
+                // The record is not written here: it marks the fallback as
+                // complete, so it is written after the fallback's judgment of
+                // the restored visas is durable (`install_at_start`).
+                let mgr = Self::on_policy_file(
                     container.clone(),
+                    false,
                     repo,
                     resolver,
                     ts_mgr,
@@ -589,9 +597,10 @@ impl PolicyMgr {
         }
     }
 
-    /// Create a new policy manager, initializing it with the given initial policy:
-    /// a start on a fresh store, or the fallback of a start whose stored policy
-    /// cannot be built ([Self::start]). This stores the policy as the current one.
+    /// Create a new policy manager, initializing it with the given initial
+    /// policy, and store it as the current one: a start on a fresh store
+    /// ([Self::start]), which has no visas to judge, so the record is written
+    /// at once.
     ///
     /// Note that policy is written to DB for backup purposes. It is kept in memory
     /// here for general access by rest of visa service.
@@ -601,6 +610,44 @@ impl PolicyMgr {
     /// later if we decide to eventually pass DNS names down to nodes.
     pub async fn new_with_initial_policy(
         container_bytes: Vec<u8>,
+        repo: db::PolicyRepo,
+        resolver: Arc<dyn DnsResolver>,
+        ts_mgr: Arc<TrustedServicesMgr>,
+        file_ts_dir: PathBuf,
+        ts_secrets_dir: PathBuf,
+        actor_reader: db::ActorReader,
+        oidc_refresh: Option<Duration>,
+        vs_addr: IpAddr,
+    ) -> Result<Self, ServiceError> {
+        Self::on_policy_file(
+            container_bytes,
+            true,
+            repo,
+            resolver,
+            ts_mgr,
+            file_ts_dir,
+            ts_secrets_dir,
+            actor_reader,
+            oidc_refresh,
+            vs_addr,
+        )
+        .await
+    }
+
+    /// A policy manager on the policy in `container_bytes`, at the vinst
+    /// after the one stored in `repo` (1 on a fresh store). With `record`,
+    /// the policy is stored as the current one; the start's fallback
+    /// ([StartPolicy::Fallback]) records it only after its judgment of the
+    /// restored visas is durable (`journal::install::install_at_start`).
+    ///
+    /// ## Errors
+    /// The store cannot be read or written; the container does not decode;
+    /// the policy's state cannot be built (a trusted service cannot be
+    /// configured, a peer does not resolve).
+    #[allow(clippy::too_many_arguments)]
+    async fn on_policy_file(
+        container_bytes: Vec<u8>,
+        record: bool,
         repo: db::PolicyRepo,
         resolver: Arc<dyn DnsResolver>,
         ts_mgr: Arc<TrustedServicesMgr>,
@@ -645,7 +692,9 @@ impl PolicyMgr {
             None,
         )
         .await?;
-        repo.set_current_policy(&loaded, false).await?;
+        if record {
+            repo.set_current_policy(&loaded, false).await?;
+        }
         let state = candidate.commit(None, oidc_refresh);
 
         debug!(target: MAIN, "policy manager initialized successfully");

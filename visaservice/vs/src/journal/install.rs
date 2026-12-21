@@ -818,7 +818,9 @@ fn judge_visas(
 /// The exception is a start whose stored policy could not be built
 /// ([StartPolicy::Fallback]): it came up on the policy file's, so the visas
 /// are judged as an install would judge them if it rebuilt every trusted
-/// service the policy declares. An end holding anything from a declared
+/// service the policy declares. Its policy is not recorded until these
+/// revocations are written ([install_at_start]), so a start that stops
+/// before then judges them again. An end holding anything from a declared
 /// queryable service is unknown, and its visas are revoked unjudged (but
 /// for core and bootstrap visas, [judge_visas]); every claim of a declared
 /// credential-borne service is judged expired
@@ -891,29 +893,54 @@ fn live_ends(visa_writes: &HeldVisaWrites<'_>, nodes: &[IpAddr]) -> HashSet<IpAd
         .collect()
 }
 
-/// Install the policy file a start found different from the stored policy
-/// ([StartPolicy::Install]; [crate::policy_mgr::PolicyMgr::start]) through
-/// the install operation, after the restore and before the start's change
-/// deadlines and listen: the applier starts on this first submit. Any other
-/// start installs nothing.
+/// The start's one policy change, after the restore and its judgment of the
+/// restored visas, and before the start's change deadlines and listen
+/// ([crate::policy_mgr::PolicyMgr::start]):
+/// - [StartPolicy::Install]: the policy file, which differs from the stored
+///   policy, is installed through the install operation; the applier starts
+///   on this first submit;
+/// - [StartPolicy::Fallback]: the file's policy, which the start came up on,
+///   is recorded as the current one. The record marks the fallback complete:
+///   it is written only now, after `restore_topology` has made the fallback's
+///   revocations durable, so a start that stops before this repeats the
+///   fallback, and one that stops after has nothing left to repeat. The
+///   write is unfenced: the applier has not started;
+/// - [StartPolicy::Current] changes nothing.
 ///
 /// ## Errors
 /// The install is refused (the container does not validate, a trusted
-/// service changes its kind, a peer does not resolve) or not applied: the
-/// start fails, and the stored policy stays current.
+/// service changes its kind, a peer does not resolve) or not applied, or
+/// the fallback's record cannot be written: the start fails, and the stored
+/// policy stays current.
 pub(crate) async fn install_at_start(
     asm: &Arc<Assembly>,
     start: StartPolicy,
 ) -> Result<(), ServiceError> {
-    let StartPolicy::Install(container) = start else {
-        return Ok(());
-    };
-    let committed = install(asm, container, OpId::mint(), Requester::Service("start")).await?;
-    match committed.outcome {
-        Outcome::Applied => Ok(()),
-        outcome => Err(ServiceError::Internal(format!(
-            "the policy file's install was not applied: {outcome:?}"
-        ))),
+    match start {
+        StartPolicy::Current => Ok(()),
+        StartPolicy::Fallback(_) => {
+            // The file's policy as the start came up on it, at its vinst.
+            let snapshot = asm.policy_mgr.get_current_snapshot();
+            let mut loaded = crate::loaded_policy::LoadedPolicy::from_container(
+                snapshot.container(),
+                &crate::config::POLICY_MIN_VERSION,
+            )?;
+            loaded.set_vinst(snapshot.vinst());
+            crate::db::PolicyRepo::new(asm.state_db.clone())
+                .set_current_policy(&loaded, false)
+                .await?;
+            Ok(())
+        }
+        StartPolicy::Install(container) => {
+            let committed =
+                install(asm, container, OpId::mint(), Requester::Service("start")).await?;
+            match committed.outcome {
+                Outcome::Applied => Ok(()),
+                outcome => Err(ServiceError::Internal(format!(
+                    "the policy file's install was not applied: {outcome:?}"
+                ))),
+            }
+        }
     }
 }
 
@@ -2926,15 +2953,24 @@ pub(crate) mod tests {
         );
     }
 
-    /// The fallback: the stored policy declares `brokenfile`, whose file is
-    /// gone from this host, so its state cannot be built. A start with a
-    /// policy file comes up on the file's policy and judges the restored
-    /// visas as if every service it declares were rebuilt: a visa resting
-    /// on a queryable service's attribute (`by_claim` false) is revoked
-    /// unjudged, one resting on a claim is revoked, and the node's visa
-    /// resting on no trusted service's attribute is kept. The start says
-    /// which service failed.
-    async fn assert_fallback(by_claim: bool) {
+    /// A store set up for the fallback: the stored policy declares
+    /// `brokenfile`, whose file is then removed from this host, so its state
+    /// cannot be built. The client's visa rests on a queryable service's
+    /// attribute (`by_claim` false) or on an `idp1` claim; the node's `other`
+    /// visa rests on no trusted service's attribute. `file` is the policy
+    /// file a start is given, and `stored` the policy record before it.
+    struct FallbackFixture {
+        dir: tempfile::TempDir,
+        db: Arc<FakeDb>,
+        node: IpAddr,
+        visa: u64,
+        other: u64,
+        file: Vec<u8>,
+        stored: (String, u64),
+    }
+
+    /// Set up a [FallbackFixture].
+    async fn fallback_fixture(by_claim: bool) -> FallbackFixture {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(FakeDb::new());
         let (asm, _attrs, node, visa) = attr_visa_fixture(db.clone(), dir.path()).await;
@@ -2963,16 +2999,169 @@ pub(crate) mod tests {
         give_team_claim(&asm, fixture_client(), !by_claim).await;
         let [_vsapi, _vss, _bootstrap, other] = node_visas(&asm, node).await;
         std::fs::remove_file(&broken).unwrap();
+        let stored = stored_policy(&db).await;
+        FallbackFixture {
+            file: allowing(&[attrfile_spec(3600), idp1()], allow),
+            dir,
+            db,
+            node,
+            visa,
+            other,
+            stored,
+        }
+    }
 
-        let file = allowing(&[attrfile_spec(3600), idp1()], allow);
-        let (restarted, start, installed) = start_again(db, dir.path(), Some(file)).await;
+    /// The policy record in `db`: its hash and vinst.
+    async fn stored_policy(db: &Arc<FakeDb>) -> (String, u64) {
+        let stored = crate::db::PolicyRepo::new(db.clone())
+            .get_current_identifier()
+            .await
+            .unwrap()
+            .expect("a policy is stored");
+        (stored.phash, stored.vinst)
+    }
+
+    /// A start over the fixture's store with its policy file that stops after
+    /// the policy manager comes up, before the restore: it died in between.
+    async fn start_dying_before_the_restore(fixture: &FallbackFixture) -> StartPolicy {
+        let (asm, event_rx, start) = crate::assembly::tests::new_assembly_starting(
+            fixture.db.clone(),
+            Some(fixture.file.clone()),
+            fixture.dir.path().to_path_buf(),
+        )
+        .await;
+        std::mem::forget(event_rx);
+        drop(asm);
+        start
+    }
+
+    /// The fallback: a start with a policy file over a stored policy that
+    /// cannot be built comes up on the file's policy and judges the restored
+    /// visas as if every service it declares were rebuilt: a visa resting on
+    /// a queryable service's attribute (`by_claim` false) is revoked
+    /// unjudged, one resting on a claim is revoked, and the node's visa
+    /// resting on no trusted service's attribute is kept. The start says
+    /// which service failed.
+    async fn assert_fallback(by_claim: bool) {
+        let fixture = fallback_fixture(by_claim).await;
+        let (restarted, start, installed) =
+            start_again(fixture.db, fixture.dir.path(), Some(fixture.file)).await;
         installed.unwrap();
-        assert!(revoked(&restarted, node, visa).await, "the attribute visa");
-        assert!(!revoked(&restarted, node, other).await, "the other visa");
+        assert!(
+            revoked(&restarted, fixture.node, fixture.visa).await,
+            "the attribute visa"
+        );
+        assert!(
+            !revoked(&restarted, fixture.node, fixture.other).await,
+            "the other visa"
+        );
         let StartPolicy::Fallback(why) = start else {
             panic!("not the fallback: {start:?}");
         };
         assert!(why.contains("brokenfile"), "{why}");
+    }
+
+    /// A fallback start that dies before its judgment of the restored visas
+    /// leaves nothing that says the fallback is done, so the next start
+    /// repeats it: it is the fallback again and revokes what the fallback
+    /// denies, for an attribute visa and a claim visa alike.
+    #[tokio::test]
+    async fn test_an_interrupted_fallback_repeats() {
+        for by_claim in [false, true] {
+            let fixture = fallback_fixture(by_claim).await;
+            let first = start_dying_before_the_restore(&fixture).await;
+            assert!(matches!(first, StartPolicy::Fallback(_)), "{first:?}");
+            let (restarted, start, installed) =
+                start_again(fixture.db, fixture.dir.path(), Some(fixture.file)).await;
+            installed.unwrap();
+            assert!(
+                matches!(start, StartPolicy::Fallback(_)),
+                "by_claim {by_claim}: {start:?}"
+            );
+            assert!(
+                revoked(&restarted, fixture.node, fixture.visa).await,
+                "by_claim {by_claim}: the attribute visa"
+            );
+            assert!(
+                !revoked(&restarted, fixture.node, fixture.other).await,
+                "by_claim {by_claim}: the other visa"
+            );
+        }
+    }
+
+    /// The fallback's policy record is written only once its judgment is
+    /// made: after the policy manager comes up on the file's policy, the
+    /// stored record is still the old policy's; after the start completes,
+    /// it is the file's, at the old vinst + 1.
+    #[tokio::test]
+    async fn test_the_fallback_records_its_policy_after_its_judgment() {
+        let fixture = fallback_fixture(false).await;
+        start_dying_before_the_restore(&fixture).await;
+        assert_eq!(
+            stored_policy(&fixture.db).await,
+            fixture.stored,
+            "the old policy"
+        );
+
+        let file_phash = crate::loaded_policy::LoadedPolicy::from_container(
+            fixture.file.clone().into(),
+            &crate::config::POLICY_MIN_VERSION,
+        )
+        .unwrap()
+        .hash_container_bytes()
+        .unwrap();
+        let (_restarted, _start, installed) = start_again(
+            fixture.db.clone(),
+            fixture.dir.path(),
+            Some(fixture.file.clone()),
+        )
+        .await;
+        installed.unwrap();
+        assert_eq!(
+            stored_policy(&fixture.db).await,
+            (file_phash, fixture.stored.1 + 1),
+            "the file's policy"
+        );
+    }
+
+    /// A revocation of the fallback's judgment that cannot be written fails
+    /// the start before the policy record is written, so the record stays
+    /// the old policy's; a later start, with the store accepting, is the
+    /// fallback again and revokes.
+    #[tokio::test]
+    async fn test_a_failed_fallback_revocation_fails_the_start() {
+        let fixture = fallback_fixture(false).await;
+        let (asm, event_rx, start) = crate::assembly::tests::new_assembly_starting(
+            fixture.db.clone(),
+            Some(fixture.file.clone()),
+            fixture.dir.path().to_path_buf(),
+        )
+        .await;
+        std::mem::forget(event_rx);
+        assert!(matches!(start, StartPolicy::Fallback(_)), "{start:?}");
+        asm.actor_mgr.refresh_state().await.unwrap();
+        let asm = Arc::new(asm);
+        let nodes = asm.actor_mgr.list_node_addrs().await.unwrap();
+        fixture.db.set_key_fault("visa:", FaultMode::Reject);
+        let restored = crate::visa_reconciler::restore_topology(&asm, &nodes, &start).await;
+        fixture.db.set_key_fault("visa:", FaultMode::None);
+        let error = restored.expect_err("the start fails").to_string();
+        assert!(error.contains("fallback"), "{error}");
+        assert_eq!(
+            stored_policy(&fixture.db).await,
+            fixture.stored,
+            "the old policy"
+        );
+        drop(asm);
+
+        let (restarted, start, installed) =
+            start_again(fixture.db, fixture.dir.path(), Some(fixture.file)).await;
+        installed.unwrap();
+        assert!(matches!(start, StartPolicy::Fallback(_)), "{start:?}");
+        assert!(
+            revoked(&restarted, fixture.node, fixture.visa).await,
+            "the attribute visa"
+        );
     }
 
     #[tokio::test]

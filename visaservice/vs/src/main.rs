@@ -538,6 +538,8 @@ async fn main() -> std::process::ExitCode {
     // installed now, through the install operation, before the start's change
     // deadlines are computed under it and before the service listens
     // (`docs/VS_CONTROL_JOURNAL.md`, "A policy change at start is an install").
+    // Under the fallback, the file's policy is recorded now, after its
+    // judgment of the restored visas.
     if let Err(e) = journal::install::install_at_start(&asm, start_policy).await {
         return exit_after_startup_error(
             &format!("failed to install the policy file: {e}"),

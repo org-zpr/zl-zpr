@@ -31,7 +31,15 @@ use crate::policy_mgr::StartPolicy;
 ///   as if every trusted service it declares were rebuilt.
 ///
 /// A revocation write that fails quarantines the visa and is retried per visa
-/// (VisaMgr), so it does not fail startup.
+/// (VisaMgr), so it does not fail startup: a later start re-derives it. The
+/// fallback's revocations are the exception. A later start re-derives them
+/// only until the fallback's policy is recorded
+/// (`journal::install::install_at_start`), so one that cannot be written
+/// fails the start before then, and the next start repeats the fallback.
+///
+/// ## Errors
+/// The topology or the restored visas cannot be read, or, under the
+/// fallback, a revocation of its judgment cannot be written.
 pub(crate) async fn restore_topology(
     asm: &Arc<Assembly>,
     node_addrs: &[std::net::IpAddr],
@@ -44,8 +52,14 @@ pub(crate) async fn restore_topology(
     }
     let _ = revoke_visas_through_non_transit(asm).await;
     let denied = crate::journal::install::restored_visas_denied(asm, start).await?;
-    let _ = revoke_visa_ids(asm, "restored visa its policy denies", &denied).await;
-    Ok(())
+    let revoked = revoke_visa_ids(asm, "restored visa its policy denies", &denied).await;
+    match (start, revoked) {
+        (StartPolicy::Fallback(_), Err(failed)) => Err(ServiceError::Internal(format!(
+            "{failed} visa(s) the fallback denies could not be revoked; \
+             the policy file is not recorded, so the next start repeats the fallback"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Revoke every live visa whose path crosses the link between nodes `a` and `b` (either

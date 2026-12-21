@@ -1912,7 +1912,11 @@ to the control path keeps them passing:
   service is unknown, so its visas are revoked unjudged (core and
   bootstrap visas aside), and every claim of a declared credential-borne
   service is judged expired (`attr_refresh::judged_invalidating`). An
-  error reading the stored policy fails the start.
+  error reading the stored policy fails the start. The fallback's policy
+  record is written after its judgment is durable
+  (`install::install_at_start`), so a start that stops before then
+  repeats the fallback; a revocation of that judgment that cannot be
+  written fails the start, as nothing after the record would re-derive it.
 
   **Why not a richer source id.** Two other designs put the service's
   identity into the source id that stored attributes carry: its kind, or
