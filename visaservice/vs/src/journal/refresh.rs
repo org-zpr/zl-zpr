@@ -3634,6 +3634,45 @@ mod tests {
             .unwrap();
     }
 
+    /// F7, a lookup identity's issuer is an input: the client's lookup
+    /// identity `user.badge` b-1 came from `idpa`, and both providers' claims
+    /// were validated when it was enriched. A write that replaces the claim
+    /// with the same key and value from `idpb`, with no enrichment, leaves
+    /// the client unknown: its enrichment was not asked by `idpb`'s claim.
+    #[tokio::test]
+    async fn test_a_lookup_identity_from_another_issuer_is_another_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _node, _visa) = badge_fixture(
+            dir.path(),
+            &[
+                attrfile_spec(3600),
+                badge_idp("idpa", true),
+                badge_idp("idpb", false),
+            ],
+            "idpa",
+        )
+        .await;
+        let client = fixture_client();
+        let both = Enrichment {
+            credentials: vec!["idpa".to_string(), "idpb".to_string()],
+            ..crate::test_helpers::enrichment_of(&asm, &client, asm.journal.applied())
+        };
+        asm.freshness.accept(client, &both);
+        assert!(crate::test_helpers::fresh(&asm, &client), "setup: fresh");
+
+        let mut reissued = stored(&asm, &client);
+        reissued.remove_attribute("user.badge");
+        asm.actor_mgr
+            .update_actor(&reissued, &Default::default())
+            .await
+            .unwrap();
+        give_badge(&asm, client, "idpb", Duration::from_secs(3600)).await;
+        assert!(
+            !crate::test_helpers::fresh(&asm, &client),
+            "an identity from another issuer kept the client fresh"
+        );
+    }
+
     /// The fixture's client renewing its attributes: its stored actor with
     /// `user.color` green from [SOURCE], and an enrichment of it from the
     /// published queryable services, begun now.

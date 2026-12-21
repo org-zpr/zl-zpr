@@ -42,7 +42,7 @@ use tracing::{debug, warn};
 use crate::assembly::Assembly;
 use crate::config::ATTRIBUTE_REFRESH_AHEAD;
 use crate::connection_control::actor_session;
-use crate::freshness::{Current, Enrichment, PAST_VALIDITY, UNDECLARED_CREDENTIALS};
+use crate::freshness::{Current, Enrichment, Identity, PAST_VALIDITY, UNDECLARED_CREDENTIALS};
 use crate::journal::{self, Outcome, Refresh, Requester};
 use crate::logging::targets::VREQ;
 use crate::policy_mgr::PolicySnapshot;
@@ -171,13 +171,17 @@ fn current_of(
 /// names) that are among its lookup `identities`.
 fn identity_claims<'a>(
     actor: &'a Actor,
-    identities: &'a [(String, String)],
+    identities: &'a [Identity],
     credential: impl Fn(&str) -> bool + 'a,
 ) -> impl Iterator<Item = &'a Attribute> {
     actor
         .attrs_iter()
         .filter(move |attr| credential(attr.get_source()))
-        .filter(|attr| identities.iter().any(|(key, _)| key == attr.get_key()))
+        .filter(|attr| {
+            identities
+                .iter()
+                .any(|(source, key, _)| source == attr.get_source() && key == attr.get_key())
+        })
 }
 
 /// Whether `actor` is fresh at `now` ([crate::freshness]), and if so until

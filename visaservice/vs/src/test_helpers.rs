@@ -1703,7 +1703,11 @@ pub(crate) fn enriched_for_another(asm: &Assembly) -> crate::freshness::Enrichme
     crate::freshness::Enrichment {
         fetched_at: asm.journal.applied(),
         sources: vec![TS_SOURCE.to_string()],
-        identities: vec![(key::CN.to_string(), "another".to_string())],
+        identities: vec![(
+            libeval::attribute::SOURCE_ZPR.to_string(),
+            key::CN.to_string(),
+            "another".to_string(),
+        )],
         valid_until: Some(valid_hour()),
         ..Default::default()
     }

@@ -1,6 +1,8 @@
 //! Trusted-service abstractions and implementations.
 
 use async_trait::async_trait;
+
+use crate::freshness::Identity;
 use std::time::{Duration, SystemTime};
 
 use libeval::attribute::{Attribute, AttributeSource, key};
@@ -252,20 +254,33 @@ pub(crate) fn is_credential_borne(
 }
 
 /// The lookup identities of the anchors among `attrs` ([is_anchor]) under
-/// the policy's `lookup_keys` ([lookup_identities]), sorted: what an
-/// enrichment asks by, and what an actor's stamp must have been asked by to
-/// be fresh (`crate::freshness`).
+/// the policy's `lookup_keys` ([lookup_identities]), each with the source
+/// that issued it, sorted: what an enrichment asks by ([asked_by]), and what
+/// an actor's stamp must have been asked by to be fresh (`crate::freshness`).
 pub(crate) fn anchor_identities<'a>(
     lookup_keys: &[&str],
     attrs: impl Iterator<Item = &'a Attribute>,
     credential: impl Fn(&str) -> bool,
-) -> Vec<(String, String)> {
-    let mut identities = lookup_identities(
-        lookup_keys,
-        attrs.filter(|attr| is_anchor(attr, &credential)),
-    );
+) -> Vec<Identity> {
+    let mut identities: Vec<Identity> = attrs
+        .filter(|attr| is_anchor(attr, &credential))
+        .flat_map(|attr| {
+            lookup_identities(lookup_keys, std::iter::once(attr))
+                .into_iter()
+                .map(|(key, value)| (attr.get_source().to_string(), key, value))
+        })
+        .collect();
     identities.sort_unstable();
     identities
+}
+
+/// What a trusted service is asked by for `identities`: each `(key, value)`
+/// pair, without its issuer.
+pub(crate) fn asked_by(identities: &[Identity]) -> Vec<(String, String)> {
+    identities
+        .iter()
+        .map(|(_, key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// Enrich an actor whose anchors are `anchors` (`crate::freshness`): ask
@@ -317,7 +332,10 @@ pub(crate) async fn enrich(
     let identity_claims: Vec<&Attribute> = anchors
         .iter()
         .filter(|attr| {
-            credential(attr.get_source()) && identities.iter().any(|(key, _)| key == attr.get_key())
+            credential(attr.get_source())
+                && identities
+                    .iter()
+                    .any(|(source, key, _)| source == attr.get_source() && key == attr.get_key())
         })
         .collect();
     if let Some(expired) = identity_claims
@@ -340,9 +358,12 @@ pub(crate) async fn enrich(
         identities,
         ..Default::default()
     };
-    for (source, answer) in
-        TrustedServicesMgr::get_attributes_for_actor_from(services, &enrichment.identities, asked)
-            .await
+    for (source, answer) in TrustedServicesMgr::get_attributes_for_actor_from(
+        services,
+        &asked_by(&enrichment.identities),
+        asked,
+    )
+    .await
     {
         let answer = answer.map_err(|e| {
             ServiceError::AttributesIndeterminate(format!(
@@ -590,7 +611,7 @@ mod derive_tests {
             "a vended attribute keys nothing"
         );
         assert_eq!(*badges.asked.lock().unwrap(), by);
-        assert_eq!(enrichment.identities, by);
+        assert_eq!(asked_by(&enrichment.identities), by);
         assert_eq!(enrichment.fetched_at, 7);
         assert_eq!(enrichment.sources, ["badges", "hr"]);
         let authority = enrichment
