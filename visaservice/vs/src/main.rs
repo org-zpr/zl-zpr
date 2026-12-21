@@ -212,8 +212,8 @@ async fn main() -> std::process::ExitCode {
     };
     info!("visa service identity: {}", identity);
 
-    // If a policy path was provided, attempt to load it here. If not provided, we set this None
-    // and then later the policy_mgr will attempt to load the current policy from the database.
+    // The policy file, if one was named. The start comes up on the stored policy if
+    // there is one, and installs the file's if it differs (`PolicyMgr::start`).
     let initial_policy_bytes = if let Some(policy_path) = &cli.policy {
         match std::fs::read(policy_path) {
             Ok(bytes) => Some(bytes),
@@ -335,42 +335,25 @@ async fn main() -> std::process::ExitCode {
         .map(std::time::Duration::from_secs);
 
     // Initialize the policy manager either from provided policy-container or from database.
-    let policy_mgr = {
+    let (policy_mgr, start_policy) = {
         // The policy manager reads actor state only: the JWKS proxy resolver
         // looks up the actor providing a policy-named proxy service on every
         // refresh.
         let actor_reader = actor_repo.reader();
-        let policy_mgr_res = match initial_policy_bytes {
-            Some(p) => {
-                PolicyMgr::new_with_initial_policy(
-                    p,
-                    db::PolicyRepo::new(db_handle.clone()),
-                    Arc::new(SystemResolver),
-                    ts_mgr.clone(),
-                    file_ts_dir,
-                    ts_secrets_dir,
-                    actor_reader,
-                    oidc_refresh,
-                    cfg.get_vs_addr(),
-                )
-                .await
-            }
-            None => {
-                PolicyMgr::new_from_state(
-                    db::PolicyRepo::new(db_handle.clone()),
-                    Arc::new(SystemResolver),
-                    ts_mgr.clone(),
-                    file_ts_dir,
-                    ts_secrets_dir,
-                    actor_reader,
-                    oidc_refresh,
-                    cfg.get_vs_addr(),
-                )
-                .await
-            }
-        };
+        let policy_mgr_res = PolicyMgr::start(
+            initial_policy_bytes,
+            db::PolicyRepo::new(db_handle.clone()),
+            Arc::new(SystemResolver),
+            ts_mgr.clone(),
+            file_ts_dir,
+            ts_secrets_dir,
+            actor_reader,
+            oidc_refresh,
+            cfg.get_vs_addr(),
+        )
+        .await;
         match policy_mgr_res {
-            Ok(pm) => pm,
+            Ok(started) => started,
             Err(e) => {
                 return exit_after_startup_error(
                     &format!("failed to instantiate policy manager: {e}"),
@@ -527,7 +510,7 @@ async fn main() -> std::process::ExitCode {
             .await;
         }
     };
-    if let Err(e) = restore_topology(&asm, &node_addrs).await {
+    if let Err(e) = visa_reconciler::restore_topology(&asm, &node_addrs, &start_policy).await {
         return exit_after_startup_error(
             &format!("failed to restore topology state: {e}"),
             || local_set.run_until(js.shutdown()),
@@ -551,6 +534,18 @@ async fn main() -> std::process::ExitCode {
     // and the visas that rely on it are judged at a change deadline unless a
     // refresh lands first (`docs/VS_CONTROL_JOURNAL.md`, "A start trusts no
     // in-memory freshness").
+    // A policy file whose container differs from the stored policy is
+    // installed now, through the install operation, before the start's change
+    // deadlines are computed under it and before the service listens
+    // (`docs/VS_CONTROL_JOURNAL.md`, "A policy change at start is an install").
+    if let Err(e) = journal::install::install_at_start(&asm, start_policy).await {
+        return exit_after_startup_error(
+            &format!("failed to install the policy file: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
+    }
     auth_sweep::start_change_deadlines(&asm).await;
 
     // zl-zipline#285: hydration is done. Perform the initial
@@ -1054,9 +1049,6 @@ fn initialize_identity(
 /// pool-grab below reserves the culled node's and its orphaned adapters'
 /// addresses first (their actor records are still present); the teardown then
 /// releases them.
-///
-/// TODO: If we have state in the db, and we are loading a policy that differs from
-/// the saved "curent" policy, we may have visas that are not longer valid.
 async fn synchronize_state(
     actor_mgr: &ActorMgr,
     net_mgr: &NetMgr,
@@ -1132,36 +1124,6 @@ async fn teardown_culled_nodes(
             error!(target: MAIN, "failed to release ZPR addr {} for culled node: {e}", node.node_addr);
         }
     }
-    Ok(())
-}
-
-/// Rebuild the in-memory router from persisted state, and revoke the restored visas
-/// it can no longer carry. Startup runs before the journal's applier starts, so
-/// nothing else writes topology meanwhile.
-///
-/// One policy snapshot is captured for the whole restore, so every edge is validated
-/// against the same policy and links. Then:
-/// - R14: no node has reported since the restart, so every restored link is down
-///   until both its ends report it up again. R15: the persisted visas that cross a
-///   down link are revoked, as a link-state report would.
-/// - zl-zipline#255: the visas whose path passes through a node that is no longer
-///   transit-capable are revoked. A policy install revokes them in its own commit;
-///   this check finds any a commit that stopped the applier left behind.
-/// - The visas the policy the start loaded no longer allows are revoked, judged as an
-///   install judges them (`journal::install::restored_visas_denied`): that policy may
-///   not be the one they were issued under, and no install runs at a start.
-///
-/// A revocation write that fails quarantines the visa and is retried per visa
-/// (VisaMgr), so it does not fail startup.
-async fn restore_topology(asm: &Arc<Assembly>, node_addrs: &[IpAddr]) -> Result<(), ServiceError> {
-    let psnap = asm.policy_mgr.get_current_snapshot();
-    let down_links = asm.topo_mgr.restore_from_state(&psnap, node_addrs).await?;
-    for (a, b) in down_links {
-        let _ = visa_reconciler::revoke_visas_over_link(asm, &a, &b).await;
-    }
-    let _ = visa_reconciler::revoke_visas_through_non_transit(asm).await;
-    let denied = journal::install::restored_visas_denied(asm).await?;
-    let _ = visa_reconciler::revoke_visa_ids(asm, "restored visa its policy denies", &denied).await;
     Ok(())
 }
 
@@ -1425,7 +1387,6 @@ mod culled_node_teardown_tests {
 
 #[cfg(test)]
 mod restore_tests {
-    use super::*;
     use crate::test_helpers::{build_transit_asm, create_sweep_visa_on_route, transit_policy};
 
     /// Review on visaservice#65 (Copilot): the service stopped after installing a policy
@@ -1455,7 +1416,13 @@ mod restore_tests {
         }
         asm.topo_mgr.set_transit_nodes(&[]);
 
-        restore_topology(&asm, &[a, b, c]).await.unwrap();
+        crate::visa_reconciler::restore_topology(
+            &asm,
+            &[a, b, c],
+            &crate::policy_mgr::StartPolicy::Current,
+        )
+        .await
+        .unwrap();
 
         let revoked = asm
             .visa_mgr
@@ -1492,7 +1459,13 @@ mod restore_tests {
         {
             asm.topo_mgr.remove_node(&node).await;
         }
-        restore_topology(&asm, &[node]).await.unwrap();
+        crate::visa_reconciler::restore_topology(
+            &asm,
+            &[node],
+            &crate::policy_mgr::StartPolicy::Current,
+        )
+        .await
+        .unwrap();
         assert!(
             revoked(&asm, node, visa).await,
             "a restored visa its policy denies is kept"

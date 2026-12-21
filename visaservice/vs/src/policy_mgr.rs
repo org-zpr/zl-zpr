@@ -461,9 +461,137 @@ impl DnsResolver for SystemResolver {
     }
 }
 
+/// What a start does about the policy once the visa service is assembled
+/// ([PolicyMgr::start]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartPolicy {
+    /// Nothing: it runs the policy it came up on.
+    Current,
+    /// It came up on the stored policy, and installs the policy file's
+    /// container, which differs, through the install operation before it
+    /// listens (`journal::install::install_at_start`).
+    Install(Vec<u8>),
+    /// The stored policy's state could not be built on this host (the
+    /// reason): it came up on the policy file's, and judges the visas it
+    /// restores as if every trusted service it declares were rebuilt.
+    Fallback(String),
+}
+
 impl PolicyMgr {
-    /// Create a new policy manager, initializing it with the given initial policy.
-    /// This will store the initial policy into the database if not already present.
+    /// The policy manager a start comes up with, given the policy file's
+    /// container if `vs --policy` names one, and what the start does about
+    /// the policy once assembled (`docs/VS_CONTROL_JOURNAL.md`, "A policy
+    /// change at start is an install"):
+    ///
+    /// - a fresh store: it comes up on the policy file ([Self::new_with_initial_policy]),
+    ///   or fails with no policy to run;
+    /// - a policy is stored: it comes up on it, as a plain restart does
+    ///   ([Self::new_from_state]); a policy file whose container differs is
+    ///   then installed through the install operation ([StartPolicy::Install]),
+    ///   so the definition diff, the kind refusal, the unknown set, the change
+    ///   deadlines, the re-authentication obligation and the judge of live
+    ///   visas apply to it from their one path;
+    /// - the stored policy's state cannot be built on this host (a trusted
+    ///   service cannot be configured, a peer does not resolve) and a policy
+    ///   file is given: it comes up on the file's policy at the next vinst
+    ///   instead ([StartPolicy::Fallback]). An error reading the stored
+    ///   policy fails the start.
+    ///
+    /// ## Errors
+    /// The store cannot be read; no policy is stored and no file given; the
+    /// policy file does not decode; or the policy the start comes up on
+    /// cannot be built.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        policy_file: Option<Vec<u8>>,
+        repo: db::PolicyRepo,
+        resolver: Arc<dyn DnsResolver>,
+        ts_mgr: Arc<TrustedServicesMgr>,
+        file_ts_dir: PathBuf,
+        ts_secrets_dir: PathBuf,
+        actor_reader: db::ActorReader,
+        oidc_refresh: Option<Duration>,
+        vs_addr: IpAddr,
+    ) -> Result<(Self, StartPolicy), ServiceError> {
+        let stored = repo.get_current_identifier().await?;
+        let (Some(stored), Some(container)) = (&stored, &policy_file) else {
+            // A fresh store with a policy file, or no policy file.
+            let mgr = match policy_file {
+                Some(container) => {
+                    Self::new_with_initial_policy(
+                        container,
+                        repo,
+                        resolver,
+                        ts_mgr,
+                        file_ts_dir,
+                        ts_secrets_dir,
+                        actor_reader,
+                        oidc_refresh,
+                        vs_addr,
+                    )
+                    .await?
+                }
+                None => {
+                    Self::new_from_state(
+                        repo,
+                        resolver,
+                        ts_mgr,
+                        file_ts_dir,
+                        ts_secrets_dir,
+                        actor_reader,
+                        oidc_refresh,
+                        vs_addr,
+                    )
+                    .await?
+                }
+            };
+            return Ok((mgr, StartPolicy::Current));
+        };
+        let differs = LoadedPolicy::from_container(
+            PolicyContainerBytes::from(container.clone()),
+            &config::POLICY_MIN_VERSION,
+        )?
+        .hash_container_bytes()?
+            != stored.phash;
+        let loaded = Self::load_stored(&repo).await?;
+        match Self::from_stored(
+            loaded,
+            repo.clone(),
+            resolver.clone(),
+            ts_mgr.clone(),
+            file_ts_dir.clone(),
+            ts_secrets_dir.clone(),
+            actor_reader.clone(),
+            oidc_refresh,
+            vs_addr,
+        )
+        .await
+        {
+            Ok(mgr) if differs => Ok((mgr, StartPolicy::Install(container.clone()))),
+            Ok(mgr) => Ok((mgr, StartPolicy::Current)),
+            Err(e) => {
+                let why = format!("the stored policy cannot be built on this host: {e}");
+                warn!(target: MAIN, "{why}; starting on the policy file, judging the restored visas as if every trusted service it declares were rebuilt");
+                let mgr = Self::new_with_initial_policy(
+                    container.clone(),
+                    repo,
+                    resolver,
+                    ts_mgr,
+                    file_ts_dir,
+                    ts_secrets_dir,
+                    actor_reader,
+                    oidc_refresh,
+                    vs_addr,
+                )
+                .await?;
+                Ok((mgr, StartPolicy::Fallback(why)))
+            }
+        }
+    }
+
+    /// Create a new policy manager, initializing it with the given initial policy:
+    /// a start on a fresh store, or the fallback of a start whose stored policy
+    /// cannot be built ([Self::start]). This stores the policy as the current one.
     ///
     /// Note that policy is written to DB for backup purposes. It is kept in memory
     /// here for general access by rest of visa service.
@@ -490,13 +618,10 @@ impl PolicyMgr {
             PolicyContainerBytes::from(container_bytes),
             &config::POLICY_MIN_VERSION,
         )?;
-        // Derive the vinst from any persisted identifier so it is monotonic
-        // across restarts. Same container (matching phash) is a plain restart:
-        // reuse its vinst. A different container (or a fresh DB) is a new policy
-        // install and gets the next vinst.
+        // The vinst after any persisted one, so it is monotonic across starts:
+        // 1 on a fresh store, the next one over a stored policy it replaces.
         let ident = repo.get_current_identifier().await?;
         let vinst = match &ident {
-            Some(i) if i.phash == loaded.hash_container_bytes()? => i.vinst,
             Some(i) => i.vinst.checked_add(1).ok_or_else(|| {
                 StoreError::InvalidData("persisted vinst is u64::MAX; cannot advance".into())
             })?,
@@ -555,6 +680,26 @@ impl PolicyMgr {
         oidc_refresh: Option<Duration>,
         vs_addr: IpAddr,
     ) -> Result<Self, ServiceError> {
+        let loaded = Self::load_stored(&repo).await?;
+        Self::from_stored(
+            loaded,
+            repo,
+            resolver,
+            ts_mgr,
+            file_ts_dir,
+            ts_secrets_dir,
+            actor_reader,
+            oidc_refresh,
+            vs_addr,
+        )
+        .await
+    }
+
+    /// The stored policy, with its persisted vinst.
+    ///
+    /// ## Errors
+    /// No policy is stored, or it cannot be read or decoded.
+    async fn load_stored(repo: &db::PolicyRepo) -> Result<LoadedPolicy, ServiceError> {
         debug!(target: MAIN, "initializing policy manager from state");
         let mut loaded = repo
             .get_current_loaded_policy(&config::POLICY_MIN_VERSION)
@@ -567,9 +712,29 @@ impl PolicyMgr {
             info!(target: MAIN, "loaded policy from state version:{}, created:{}", policy.get_version().unwrap_or(0),
                 policy.get_created().unwrap_or("unknown").to_string());
         }
+        Ok(loaded)
+    }
+
+    /// A policy manager running the stored policy `loaded`
+    /// ([Self::load_stored]).
+    ///
+    /// ## Errors
+    /// Its state cannot be built: a trusted service it declares cannot be
+    /// configured (the error names the service and file), or a peer does
+    /// not resolve.
+    #[allow(clippy::too_many_arguments)]
+    async fn from_stored(
+        loaded: LoadedPolicy,
+        repo: db::PolicyRepo,
+        resolver: Arc<dyn DnsResolver>,
+        ts_mgr: Arc<TrustedServicesMgr>,
+        file_ts_dir: PathBuf,
+        ts_secrets_dir: PathBuf,
+        actor_reader: db::ActorReader,
+        oidc_refresh: Option<Duration>,
+        vs_addr: IpAddr,
+    ) -> Result<Self, ServiceError> {
         let resolver = PolicyResolver::new(resolver);
-        // A trusted service the policy declares but that cannot be configured (e.g. its
-        // attribute file is missing) fails startup; the error names the service and file.
         let candidate = Self::build_state(
             &resolver,
             &loaded,
@@ -2140,15 +2305,16 @@ mod tests {
         assert_eq!(restored.get_current().vinst(), 2);
     }
 
-    /// Rebooting with the same container reuses the persisted vinst (plain
-    /// restart); a different container advances it (new install).
+    /// A policy manager started on a policy file takes the vinst after any
+    /// persisted one: 1 on a fresh store, the next one over a stored policy
+    /// (the start's fallback). A plain restart, and a start with the stored
+    /// container, come up on the stored policy instead (`PolicyMgr::start`).
     #[tokio::test]
     async fn test_new_with_initial_policy_vinst_from_persisted_identifier() {
         let db = Arc::new(FakeDb::new());
-        let container = policy_no_topology();
         // First boot: fresh DB → vinst 1.
         let mgr = PolicyMgr::new_with_initial_policy(
-            container.clone(),
+            policy_no_topology(),
             PolicyRepo::new(db.clone()),
             Arc::new(FakeResolver::ip_only()),
             Arc::new(TrustedServicesMgr::new()),
@@ -2162,23 +2328,7 @@ mod tests {
         .unwrap();
         assert_eq!(mgr.get_current().vinst(), 1);
 
-        // Reboot with the same container: same phash → vinst stays 1.
-        let same = PolicyMgr::new_with_initial_policy(
-            container,
-            PolicyRepo::new(db.clone()),
-            Arc::new(FakeResolver::ip_only()),
-            Arc::new(TrustedServicesMgr::new()),
-            PathBuf::from("."),
-            PathBuf::from("."),
-            db::ActorRepo::new(db.clone()).await.unwrap().reader(),
-            None,
-            TEST_VS_ADDR,
-        )
-        .await
-        .unwrap();
-        assert_eq!(same.get_current().vinst(), 1);
-
-        // Reboot with a different container: new phash → vinst advances to 2.
+        // Over the stored policy: the vinst advances to 2.
         let peering = make_peering(ip("fd5a:5052::1"), ip("fd5a:5052::2"), "link-1", vec![]);
         let different = PolicyMgr::new_with_initial_policy(
             policy_with_peerings(&[peering]),

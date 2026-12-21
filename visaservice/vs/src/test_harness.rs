@@ -655,9 +655,13 @@ impl Harness {
             .list_node_addrs()
             .await
             .expect("the stored nodes are listed");
-        crate::restore_topology(&asm, &nodes)
-            .await
-            .expect("the router starts from the store and the policy");
+        crate::visa_reconciler::restore_topology(
+            &asm,
+            &nodes,
+            &crate::policy_mgr::StartPolicy::Current,
+        )
+        .await
+        .expect("the router starts from the store and the policy");
         let mut tasks = vec![tokio::task::spawn_local(crate::event_mgr::launch(
             asm.clone(),
             event_rx,

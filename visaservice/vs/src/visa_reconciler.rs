@@ -7,7 +7,46 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::assembly::Assembly;
+use crate::error::ServiceError;
 use crate::logging::targets::VISA;
+use crate::policy_mgr::StartPolicy;
+
+/// Rebuild the in-memory router from persisted state, and revoke the restored visas
+/// it can no longer carry. Startup runs before the journal's applier starts, so
+/// nothing else writes topology meanwhile.
+///
+/// One policy snapshot is captured for the whole restore, so every edge is validated
+/// against the same policy and links. Then:
+/// - R14: no node has reported since the restart, so every restored link is down
+///   until both its ends report it up again. R15: the persisted visas that cross a
+///   down link are revoked, as a link-state report would.
+/// - zl-zipline#255: the visas whose path passes through a node that is no longer
+///   transit-capable are revoked. A policy install revokes them in its own commit;
+///   this check finds any a commit that stopped the applier left behind.
+/// - The visas the policy the start came up on no longer allows are revoked, judged
+///   as an install judges them (`journal::install::restored_visas_denied`). That is
+///   the stored policy, the one they were issued under; a policy file that differs is
+///   installed afterwards, by the install operation. Under the fallback (`start`, the
+///   stored policy could not be built here) it is the file's, and the visas are judged
+///   as if every trusted service it declares were rebuilt.
+///
+/// A revocation write that fails quarantines the visa and is retried per visa
+/// (VisaMgr), so it does not fail startup.
+pub(crate) async fn restore_topology(
+    asm: &Arc<Assembly>,
+    node_addrs: &[std::net::IpAddr],
+    start: &StartPolicy,
+) -> Result<(), ServiceError> {
+    let psnap = asm.policy_mgr.get_current_snapshot();
+    let down_links = asm.topo_mgr.restore_from_state(&psnap, node_addrs).await?;
+    for (a, b) in down_links {
+        let _ = revoke_visas_over_link(asm, &a, &b).await;
+    }
+    let _ = revoke_visas_through_non_transit(asm).await;
+    let denied = crate::journal::install::restored_visas_denied(asm, start).await?;
+    let _ = revoke_visa_ids(asm, "restored visa its policy denies", &denied).await;
+    Ok(())
+}
 
 /// Revoke every live visa whose path crosses the link between nodes `a` and `b` (either
 /// direction), because link-state reports say that link is down (zl-zipline#224).

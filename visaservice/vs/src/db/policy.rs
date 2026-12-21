@@ -31,6 +31,7 @@ pub struct PolicyIdentifier {
     pub vinst: u64,
 }
 
+#[derive(Clone)]
 pub struct PolicyRepo {
     db: Arc<dyn DbConnection>,
 }

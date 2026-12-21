@@ -892,7 +892,10 @@ to the control path keeps them passing:
     that key;
   - startup, before the service takes requests: the loads and their
     clean-ups, the culled nodes' teardown, the visa service's own adapter
-    and the hostname backfill. A failed startup write fails the start.
+    and the hostname backfill, and the policy record on a fresh store or
+    under the start's fallback. A policy file that differs from the stored
+    policy is written by its install's commit ("A policy change at start
+    is an install"). A failed startup write fails the start.
   The old process stops at its first fenced write and exits at its next
   lock renewal (30 s), or at the lock's timeout (90 s) if its renewals fail
   with errors. Making the new process wait one renewal period before it
@@ -1666,10 +1669,12 @@ to the control path keeps them passing:
   is judged with its credential claims that are not fresh marked expired
   (`attr_refresh::judged`). **The start is the one exception:** it judges
   the visas it restores on the values stored, with nothing unknown
-  (`install::restored_visas_denied`). Freshness is memory only, so at a
-  start every actor is unknown and every claim unfresh, and judged through
-  the predicate every attribute visa would be revoked at every restart;
-  the deadlines the start owes bound what it keeps. Accepted cost
+  (`install::restored_visas_denied`), under the stored policy they were
+  issued under ("A policy change at start is an install"). Freshness is
+  memory only, so at a start every actor is unknown and every claim
+  unfresh, and judged through the predicate every attribute visa would be
+  revoked at every restart; the deadlines the start owes bound what it
+  keeps. Accepted cost
   (liveness): a recheck or an install soon after a start revokes the
   visas of ends the refresher has not reached yet, and their nodes ask
   again once it has.
@@ -1854,6 +1859,55 @@ to the control path keeps them passing:
   holder unknown could leave it with nothing to refresh it from. A change
   of backend within one kind is a rebuild, and a rename is a removal plus
   an addition. A source's identity beyond its name is left to J6.
+- **A policy change at start is an install (J6b, operator decision
+  2026-12-21).** `vs --policy <file>` over a store that holds a policy
+  comes up on the stored policy, as a plain restart does, judges the
+  visas it restores under it, and then installs the file's container, if
+  it differs, through the install operation, before its change deadlines
+  and before it listens (`PolicyMgr::start`, `install::install_at_start`;
+  the applier starts on that first submit). So the definition diff, the
+  kind refusal, the unknown set, the change deadlines, the
+  re-authentication obligation, the judge of live visas and the policy
+  record's write in the install's own commit apply to it from their one
+  path. An install the start cannot carry out fails the start, and the
+  stored policy stays current. A fresh store starts on the file; a plain
+  restart, or the stored container, installs nothing. Before this the
+  start built the file's policy with no previous state: no diff, no kind
+  refusal, and restored visas judged on claims a reused name no longer
+  vouched for, until the start's change deadlines.
+
+  **The fallback.** If the stored policy's state cannot be built on this
+  host (a trusted service cannot be configured, a peer does not resolve)
+  and a policy file is given, the start comes up on the file's policy at
+  the next vinst, with a warning naming the failure, and judges the
+  restored visas as an install would if it rebuilt every trusted service
+  that policy declares: an end holding anything from a declared queryable
+  service is unknown, so its visas are revoked unjudged (core and
+  bootstrap visas aside), and every claim of a declared credential-borne
+  service is judged expired (`attr_refresh::judged_invalidating`). An
+  error reading the stored policy fails the start.
+
+  **Why not a richer source id.** Two other designs put the service's
+  identity into the source id that stored attributes carry: its kind, or
+  a hash of its declaration. Both add an epoch beside log positions, which
+  are already freshness's one epoch: within a process, a rebuilt or
+  reused name is invalidated at the install's position. The start was the
+  one policy change without a position. Making it an install closes that,
+  removes the start's second writer of the policy record, and changes no
+  stored format.
+
+  Left open, each bounded:
+  - a backend that changes under an unchanged declaration (an endpoint's
+    name resolving elsewhere, an attribute file replaced, a provider's keys
+    signing for someone else) is out of the visa service's sight in any
+    design. Bounded by each answer's validity, flushes and notices;
+  - two hosts that share the state store with different local
+    configuration (attribute file or secrets directory) give one
+    declaration two services across a takeover. Bounded as any start is:
+    every actor starts unknown, and owes the start's change deadlines;
+  - a change notice for a service id applies to whatever service holds
+    that id when it lands. It can only make answers less fresh, so it is
+    liveness only.
 - **A login over unknown credential claims is a gain (J5b).** A node's
   renewal that carries an OIDC login while the claims it holds are unknown
   (a provider flush, a start) is classified as a login, so it is checked
