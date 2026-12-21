@@ -478,7 +478,8 @@ impl Freshness {
     /// verdict. Their latest position becomes the floor every identity is
     /// invalidated at, so an enrichment in flight that began before one is
     /// still refused (and enriched again). The map then holds only the
-    /// notices since the oldest held enrichment.
+    /// notices since the oldest held enrichment, and none while no
+    /// enrichment is held.
     // ponytail: scans every stamp and entry per notice, O(actors); a notice
     // already reads every stored actor for its deadlines.
     pub fn invalidate_identities<'a>(
@@ -495,9 +496,13 @@ impl Freshness {
                 .or_default();
             *held = (*held).max(at);
         }
-        let Some(lowest) = state.stamps.values().map(|stamp| stamp.fetched_at).min() else {
-            return;
-        };
+        // With no enrichment held, no entry changes a verdict: all of them go.
+        let lowest = state
+            .stamps
+            .values()
+            .map(|stamp| stamp.fetched_at)
+            .min()
+            .unwrap_or(u64::MAX);
         let dropped = state
             .identities
             .values()
@@ -1060,6 +1065,29 @@ mod tests {
             freshness.admits(&a, &enriched(1, "a", hour), &current(&[HR], "a"), now),
             Err(FETCHED_BEFORE_CHANGE),
             "an enrichment that began before a dropped invalidation"
+        );
+    }
+
+    /// The invalidations of identities do not pile up while no enrichment is
+    /// held either (before any is accepted, or once every actor is gone):
+    /// every entry is dropped into the floor, and an enrichment in flight
+    /// that began before the last notice is still refused.
+    #[test]
+    fn test_identity_invalidations_do_not_pile_up_with_no_enrichment() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        let hour = now + Duration::from_secs(3600);
+        for round in 1..=100u64 {
+            let badge = ("user.badge".to_string(), format!("b-{round}"));
+            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], 2 * round);
+        }
+        let held = freshness.read().identities.len();
+        assert!(held <= 1, "{held} identity invalidations held");
+        assert_eq!(
+            freshness.admits(&a, &enriched(199, "a", hour), &current(&[HR], "a"), now),
+            Err(FETCHED_BEFORE_CHANGE),
+            "an enrichment that began before the last notice"
         );
     }
 

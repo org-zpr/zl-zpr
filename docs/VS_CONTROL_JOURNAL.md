@@ -1633,7 +1633,8 @@ to the control path keeps them passing:
     becomes a floor every identity counts as invalidated at, so an
     enrichment in flight that began before a dropped entry is still
     refused and asked again (J6b). The map holds only the notices since
-    the oldest held enrichment, with no new map or per-writer state;
+    the oldest held enrichment, none while no enrichment is held, with no
+    new map or per-writer state;
   - a provider flush names a credential-borne service, through the
     validation position of the claims the enrichment used;
   - a logout written without re-enrichment names the actor.
