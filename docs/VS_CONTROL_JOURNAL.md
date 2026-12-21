@@ -311,7 +311,9 @@ Each summary is written in its operation's own commit and has these fields:
 - `outcome`: `applied`, `rejected` or `superseded`, with `reason` for the
   last two;
 - `invalidated`: the visas it revoked, if it could invalidate any: `scope`
-  (`actors` or `all`), the `actors` covered and the number of `visas`.
+  (`actors`, `links` or `all`), the `actors` covered, the `links` covered
+  (each `<address> <-> <address>` by node ZPR address, left out when empty)
+  and the number of `visas`.
 
 **A summary never holds secrets or attribute values.** No tokens, keys, visa
 key material, challenge responses or attribute values: an attribute change

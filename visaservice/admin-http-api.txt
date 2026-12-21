@@ -197,9 +197,12 @@ Common Types
 |                 |   the last two.                                          |
 |                 |                                                          |
 | JournalInvalid  | { "scope": string, "actors": string[],                   |
-|                 |   "visas": number }                                      |
-|                 |   scope is "actors" (the visas of the listed actors) or  |
-|                 |   "all"; visas is how many it revoked.                   |
+|                 |   "links"?: string[], "visas": number }                  |
+|                 |   scope is "actors" (the visas of the listed actors),    |
+|                 |   "links" (the visas whose paths cross the listed links) |
+|                 |   or "all". Each link is "<addr> <-> <addr>", by node    |
+|                 |   ZPR address; links is left out when empty (every scope |
+|                 |   but "links"). visas is how many it revoked.            |
 +-----------------+----------------------------------------------------------+
 
   Type name notes:
