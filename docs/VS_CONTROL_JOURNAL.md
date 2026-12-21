@@ -1830,10 +1830,14 @@ to the control path keeps them passing:
   kind under one id, below), or fails the predicate on a non-empty set of
   queryable services both declare. Either way a queryable service is
   still declared after the publish to refresh it from. A holder of a
-  rebuilt credential-borne service is judged, not kept. Two gaps remain: a node whose
-  record does not decode is kept unjudged, as before J5b; and an actor
-  that cannot be enriched (`can_enrich`, a lookup identity that is an
-  expired credential-borne claim) is not due, owner J6b. Rejected: disconnecting a node whose
+  rebuilt credential-borne service is judged, not kept. A node whose
+  record does not decode is kept unjudged, as before J5b. An actor that
+  cannot be enriched (`can_enrich`, a lookup identity that is an expired
+  or unfresh credential-borne claim) is not due, and is judged by the
+  install's re-authentication obligation instead (J6b): it renews under
+  the new policy by the deadline, and its renewal judges it, or it is
+  disconnected. Until then it holds what any unknown node holds, its join
+  and core visas. Rejected: disconnecting a node whose
   attribute service is down, which would turn an outage of one service
   into the loss of every node that relies on it.
 - **A trusted service keeps its kind under one id (J5b, operator decision
