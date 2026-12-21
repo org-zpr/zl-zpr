@@ -2471,16 +2471,14 @@ mod tests {
         assert!(!granted(&asm, node).await, "refused past its validity");
     }
 
-    /// An answer shorter-lived than the refresh-ahead window is refreshed at
-    /// half its remaining validity, not again at once: the actor is not due
-    /// right after its refresh, and is due from the middle of what it was
-    /// accepted with, while still fresh.
-    #[tokio::test]
-    async fn test_a_short_lived_answer_is_refreshed_at_half_its_validity() {
+    /// Refresh the client of [never_fixture] with an answer valid for
+    /// `lifetime`, shorter than the refresh-ahead window: it is not due
+    /// right after its refresh, and is due from `due_from` after it, while
+    /// still fresh.
+    async fn assert_refreshed_from(lifetime: Duration, due_from: Duration) {
         let dir = tempfile::tempdir().unwrap();
         let (asm, _node, _visa) = never_fixture(dir.path(), true).await;
         let client = fixture_client();
-        let lifetime = Duration::from_secs(20);
         assert!(lifetime < crate::config::ATTRIBUTE_REFRESH_AHEAD);
         let request = refresh_vending(
             &asm,
@@ -2500,9 +2498,31 @@ mod tests {
             "not due again right after its refresh"
         );
         assert!(
-            crate::attr_refresh::due(&asm, &held, now + lifetime / 2 + Duration::from_secs(1)),
-            "due from half its validity"
+            crate::attr_refresh::due(&asm, &held, now + due_from + Duration::from_secs(1)),
+            "due from {due_from:?}"
         );
+    }
+
+    /// An answer shorter-lived than the refresh-ahead window, and no longer
+    /// than the minimum visa lifetime, is refreshed at half its validity,
+    /// not again at once.
+    #[tokio::test]
+    async fn test_a_short_lived_answer_is_refreshed_at_half_its_validity() {
+        let lifetime = Duration::from_secs(20);
+        assert!(lifetime <= crate::config::MIN_VISA_LIFETIME);
+        assert_refreshed_from(lifetime, lifetime / 2).await;
+    }
+
+    /// An answer shorter-lived than the refresh-ahead window but longer than
+    /// the minimum visa lifetime is refreshed by the time a visa granted on
+    /// it could no longer live that minimum, before half its validity: from
+    /// then on a visa request on it is denied.
+    #[tokio::test]
+    async fn test_a_short_lived_answer_is_refreshed_while_a_visa_can_use_it() {
+        let lifetime = Duration::from_secs(35);
+        let floor = crate::config::MIN_VISA_LIFETIME;
+        assert!(lifetime > floor && lifetime - floor < lifetime / 2);
+        assert_refreshed_from(lifetime, lifetime - floor).await;
     }
 
     /// F3: an empty answer is valid for the store's answer lifetime (a file

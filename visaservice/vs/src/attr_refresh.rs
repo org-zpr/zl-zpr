@@ -364,8 +364,10 @@ pub(crate) fn can_enrich(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool
 /// and a refresh can extend it, so a visa granted on it can still reach
 /// [crate::config::MIN_VISA_LIFETIME]. An answer accepted with less than
 /// that window to live (a store may vend an expiry that soon) is refreshed
-/// from half its validity ([crate::freshness::Freshness::halfway]), not
-/// again as soon as it is accepted. An actor that cannot be enriched
+/// from half its validity, or from when a visa granted on it could no
+/// longer live that minimum if that comes first
+/// ([crate::freshness::Freshness::paced_until]), not again as soon as it is
+/// accepted. An actor that cannot be enriched
 /// ([can_enrich]) is not due: a login makes it so, and an install that
 /// keeps it unknown judges it by its re-authentication obligation instead
 /// ([crate::journal::install]). Nor is one whose
@@ -379,8 +381,12 @@ pub fn due(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool {
     let ahead = now + ATTRIBUTE_REFRESH_AHEAD;
     let paced = asm
         .freshness
-        .halfway(addr, ATTRIBUTE_REFRESH_AHEAD)
-        .is_some_and(|halfway| now < halfway);
+        .paced_until(
+            addr,
+            ATTRIBUTE_REFRESH_AHEAD,
+            crate::config::MIN_VISA_LIFETIME,
+        )
+        .is_some_and(|until| now < until);
     !never_looked_up(asm, addr)
         && !asm.ts_mgr.queryable_sources().is_empty()
         && can_enrich(asm, actor, now)

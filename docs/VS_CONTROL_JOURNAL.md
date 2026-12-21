@@ -533,7 +533,10 @@ granted on it can still reach its minimum lifetime. A store may vend an
 expiry shorter than that window (an attribute service's own `expires_at`),
 and such an answer would be due again the moment it is accepted, asking the
 service in a loop. So an answer accepted with less than the window to live
-is refreshed from half its validity, at the scan's granularity.
+is refreshed from half its validity, at the scan's granularity, or, if it
+outlives the minimum visa lifetime, from when a visa granted on it could no
+longer reach that minimum, if that comes first: past that point a visa
+request on it is denied until it is refreshed.
 
 **Each attribute service has a cap** on refreshes in flight. The cost of a
 refresh falls on the attribute service, not on the visa service, so "not
