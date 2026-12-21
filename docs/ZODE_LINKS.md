@@ -391,16 +391,17 @@ layer from scratch:
 
 `reportLinkStates` is a snapshot. A topology link that isn't listed counts as not up.
 
-- **Each snapshot is sent until it is acknowledged.** It carries `seq`, which
-  increases with every snapshot in the VS-API session, and each entry carries the
-  `attempt` it reports on (rule 13) and the loss it last saw (`lost`, below). An
-  `ok` answer means the snapshot is committed,
+- **A report is sent until one is acknowledged, and taken when it is sent.** It
+  carries `seq`, which increases with every snapshot in the VS-API session, and
+  each entry carries the `attempt` it reports on (rule 13) and the loss it last saw
+  (`lost`, below). An `ok` answer means the snapshot is committed,
   or was overtaken by a newer one already applied (at or below the last applied
-  `seq`): either way the Zode stops sending it. A send that times out, loses its
+  `seq`): either way the Zode stops sending. A send that times out, loses its
   connection, or is answered `internal` or `temporarilyUnavailable` (the visa service
-  could not record it) is sent again after a pause that grows from 500 ms to 8 s, and the newest
-  snapshot taken meanwhile replaces it. `authRequired` ends it: the next session
-  sends a fresh snapshot.
+  could not record it) is sent again after a pause that grows from 500 ms to 8 s,
+  as a new snapshot under a new `seq`, taken at that send. The Zode stores no
+  snapshot for later: changes made while a send is in flight share the next
+  snapshot. `authRequired` ends it: the next session sends a fresh snapshot.
 
 - The owner lists a link as `failed` **only while that link's attempt has ended
   without the link coming up** (the 10 s window ran out). Once a retry starts after a
@@ -413,22 +414,22 @@ layer from scratch:
   already list as `failed`. A snapshot that repeats an old `failed`, because it was
   sent for some other change before the new topology arrived, does not mark the pair
   again. A retry's failure names a newer attempt, so it is new even when the
-  snapshot between the two failures was replaced before it was sent. That prevents a
+  snapshot between the two failures was never sent. That prevents a
   re-proposed link from being dropped before it is ever tried. *(Agreed between core
   and the visa service while implementing #250, from a Copilot review finding on visaservice#66.)*
 - **A loss is named, not inferred from two snapshots.** Each entry carries `lost`,
   the Zode's loss epoch (a counter of its link losses, F6, that never goes back
   while the Zode runs) at its last loss of that link while up; 0 if it has not lost
-  it. A snapshot may replace an older one before it is sent, so a `down` can be
-  followed by an `up` the visa service sees first. The visa service treats an entry
+  it. A change can share a snapshot with a later one, so a `down` the visa
+  service never sees can be followed by an `up`. The visa service treats an entry
   whose `lost` is above the one it stored for that link as "went down", whatever the
   entry's state: it revokes the visas crossing the pair in the report's commit, as
   for a `down`, and if the entry is `down` it is a new `down` (re-proposed), even
   after a `down`. With no stored entry (the session's first report, or after its
   reports were forgotten) the state alone counts. A restarted Zode starts its epoch
   again at 0, but it also rejoins, which forgets its stored reports. So any snapshot
-  may replace any older one without losing a transition: the queue-cap merge and
-  the resend's replacement are lossless.
+  may replace any older one without losing a transition, and the Zode sends only
+  the newest.
 
 ## Forwarding over Zode links (#251, design approved 2026-11-12, implemented)
 
@@ -1796,14 +1797,14 @@ Decided while building it:
   listed record asks for a report (rule 12), and the fresh snapshot is within
   the count. In the window before the push a visa request can pass the barrier
   without the loss being committed; that costs liveness only, since the Zode
-  revokes visas over a lost link itself (F3). Each send is bounded by the RPC timeout, but snapshots go out one
-  at a time, in order, so the loss report can also wait behind earlier sends
-  still queued (at most `REPORT_QUEUE_MAX`, each bounded the same way). A
+  revokes visas over a lost link itself (F3). Each send is bounded by the RPC timeout, and the loss report
+  waits behind at most the send in flight and its retry: the next snapshot, taken
+  when that send ends, covers the loss. A
   waiting request rechecks the current loss epoch whenever the reported epoch
   moves, so a second loss registered while it waits holds it until that report
   has returned too (core#110 review). Each snapshot carries
-  the loss epoch read just before it was taken; the reporter publishes it once
-  sending that snapshot ends, by any of the three.
+  the loss epoch read just before it was taken; the reporter publishes the epoch
+  of the last snapshot sent once sending ends, by any of the three.
 - **A loss is registered before any revocation.** `drop_peer` registers it
   first, then revokes and withdraws, so a visa request that a withdrawal
   triggers already waits. Only a connection serving an up link record counts as

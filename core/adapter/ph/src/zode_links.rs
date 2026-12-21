@@ -1270,10 +1270,6 @@ fn initial_link_missing_from_topology<'c>(
 /// sends, so a burst of link changes goes out as one snapshot.
 pub const REPORT_COALESCE: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// The most snapshots the reporter queues behind a send that is still in
-/// flight. Past it, the newest snapshot replaces the last queued one.
-pub const REPORT_QUEUE_MAX: usize = 32;
-
 /// The first pause before a report whose send failed is sent again; each
 /// further failure doubles it, up to [REPORT_RETRY_MAX].
 pub const REPORT_RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1333,19 +1329,23 @@ fn send_result(result: &Result<(), VSApiError>) -> SendResult {
 ///
 /// Each snapshot carries the next sequence number, which `send` puts on the
 /// wire: the visa service applies a snapshot only if its number is above the
-/// last one it applied in the session, and acknowledges it either way, so a
-/// snapshot sent twice is applied once.
+/// last one it applied in the session, and acknowledges it either way, so an
+/// older snapshot that arrives late never replaces a newer one.
 ///
-/// Taking snapshots and sending them are two loops joined by a queue, so a
-/// send that waits on the visa service (up to the RPC timeout) never merges
-/// the snapshots taken meanwhile: each one is sent, in order.
+/// One loop: wait for a request, coalesce, then take a snapshot and send
+/// it. The snapshot is taken at each send, so it lists the links as they
+/// are when it goes out, in whatever VS-API session carries it. Changes
+/// made while a send is in flight (up to the RPC timeout) share the next
+/// snapshot. Nothing is lost by that: a snapshot lists every link, names
+/// the attempt of each `failed` and, by its `lost`, the last loss of each
+/// link, so any snapshot may replace any older one (docs/ZODE_LINKS.md,
+/// "Reporting contract").
 ///
 /// A report is never sent once and forgotten (docs/VS_CONTROL_JOURNAL.md,
 /// "Messages from nodes"; org-zpr/zl-zipline#323, "report not retried"). A
 /// send that times out or loses its connection is sent again after a pause
-/// that grows from [REPORT_RETRY_MIN] to [REPORT_RETRY_MAX]; the newest
-/// snapshot queued meanwhile replaces it, since a snapshot lists every link
-/// and, by its `lost`, every loss of one.
+/// that grows from [REPORT_RETRY_MIN] to [REPORT_RETRY_MAX], as a fresh
+/// snapshot under a new sequence number.
 /// A send the visa service answers `internal` or `temporarilyUnavailable`
 /// (it could not record it) is sent again the same way.
 /// It ends when the visa service acknowledges it, when the VS-API session is
@@ -1354,8 +1354,9 @@ fn send_result(result: &Result<(), VSApiError>) -> SendResult {
 /// fresh one).
 ///
 /// Each snapshot carries the loss epoch read just before it was taken. Once
-/// its sending ends, the reporter publishes that epoch, which releases the
-/// visa requests waiting in [ZodeLinkTable::wait_for_loss_reports] (F6): the
+/// sending ends, the reporter publishes the epoch of the last snapshot sent,
+/// which releases the visa requests waiting in
+/// [ZodeLinkTable::wait_for_loss_reports] (F6): the
 /// loss barrier opens on the acknowledgement, when the session is over, or on
 /// a refusal, which waiting would never turn into an acknowledgement
 /// (docs/ZODE_LINKS.md, "The F6 barrier releases when ...").
@@ -1366,106 +1367,69 @@ where
 {
     use std::sync::atomic::Ordering;
 
-    // Both loops run on this one task (`join!` below), so a RefCell is
-    // enough. `queued` wakes the sender; a wake-up sent while it is busy is
-    // kept as a permit, so none is lost.
-    let queue = std::cell::RefCell::new(VecDeque::new());
-    let queued = tokio::sync::Notify::new();
-
     let links = &asm.zode_links;
-    let take_snapshots = async {
-        loop {
-            links.report_wakeup.notified().await;
-            // Coalesce for REPORT_COALESCE, unless a request is urgent: then
-            // snapshot at once, even if the window already started.
-            let deadline = tokio::time::Instant::now() + REPORT_COALESCE;
-            while !links.report_urgent.load(Ordering::Acquire) {
-                if tokio::time::timeout_at(deadline, links.report_wakeup.notified())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+    loop {
+        links.report_wakeup.notified().await;
+        // Coalesce for REPORT_COALESCE, unless a request is urgent: then
+        // snapshot at once, even if the window already started.
+        let deadline = tokio::time::Instant::now() + REPORT_COALESCE;
+        while !links.report_urgent.load(Ordering::Acquire) {
+            if tokio::time::timeout_at(deadline, links.report_wakeup.notified())
+                .await
+                .is_err()
+            {
+                break;
             }
+        }
+        // A wake-up whose request an earlier send already covered.
+        if !links.report_pending.load(Ordering::Acquire) {
+            continue;
+        }
+
+        let mut pause = REPORT_RETRY_MIN;
+        let sent_epoch = loop {
+            // The snapshot is taken here, for this send alone, so it covers
+            // every request made so far. No await separates these lines, so
+            // no link changes between them. The epoch is read before the
+            // snapshot, so the snapshot reflects every loss up to it.
             links.report_urgent.store(false, Ordering::Release);
-            if links.report_pending.swap(false, Ordering::AcqRel) {
-                // Read the epoch before the snapshot, so the snapshot
-                // reflects every loss up to it.
-                let epoch = links.loss_epoch.load(Ordering::Acquire);
-                let seq = links.report_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let snapshot = links.snapshot();
-                let mut queue = queue.borrow_mut();
-                // Past REPORT_QUEUE_MAX the newest snapshot replaces the
-                // last queued one. Nothing is lost: it lists every link,
-                // with the loss epoch of each one's last loss, so a `down`
-                // it replaces still reads as one (vs.capnp
-                // `LinkStateReport.lost`). It carries the newest epoch too,
-                // so the merge stays epoch-correct.
-                if queue.len() >= REPORT_QUEUE_MAX {
-                    queue.pop_back();
+            links.report_pending.store(false, Ordering::Release);
+            let epoch = links.loss_epoch.load(Ordering::Acquire);
+            let seq = links.report_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let snapshot = links.snapshot();
+            let summary: Vec<String> = snapshot
+                .iter()
+                .map(|r| format!("{}={:?}", r.peer_cn, r.state))
+                .collect();
+            let result = send(snapshot, seq).await;
+            match send_result(&result) {
+                // The netns tests match this line
+                // (integration-test/lib/zode_funcs.sh).
+                SendResult::Acked => {
+                    info!(target: LINK_STATE, "reported Zode link states to the visa service: [{}] (seq {seq})", summary.join(", "));
+                    break epoch;
                 }
-                queue.push_back((epoch, seq, snapshot));
-                drop(queue);
-                queued.notify_one();
-            }
-        }
-    };
-
-    let send_snapshots = async {
-        loop {
-            // Take the next snapshot without holding the borrow across the
-            // await below.
-            let next = queue.borrow_mut().pop_front();
-            let Some(mut current) = next else {
-                queued.notified().await;
-                continue;
-            };
-            let mut pause = REPORT_RETRY_MIN;
-            loop {
-                let (_, seq, snapshot) = &current;
-                let summary: Vec<String> = snapshot
-                    .iter()
-                    .map(|r| format!("{}={:?}", r.peer_cn, r.state))
-                    .collect();
-                let result = send(snapshot.clone(), *seq).await;
-                match send_result(&result) {
-                    // The netns tests match this line
-                    // (integration-test/lib/zode_funcs.sh).
-                    SendResult::Acked => {
-                        info!(target: LINK_STATE, "reported Zode link states to the visa service: [{}] (seq {seq})", summary.join(", "));
-                        break;
-                    }
-                    SendResult::SessionOver => {
-                        debug!(target: LINK_STATE, "link-state report seq {seq} not sent, the VS-API session is over: {result:?}");
-                        break;
-                    }
-                    SendResult::Refused => {
-                        warn!(target: LINK_STATE, "link-state report seq {seq} refused: {result:?}; the next change sends a fresh one");
-                        break;
-                    }
-                    SendResult::Retry => {
-                        warn!(target: LINK_STATE, "link-state report seq {seq} failed: {result:?}; sending again in {pause:?}");
-                        tokio::time::sleep(pause).await;
-                        pause = (pause * 2).min(REPORT_RETRY_MAX);
-                        // The newest snapshot replaces the unacknowledged
-                        // one: it lists every link, and its epoch covers
-                        // every loss the older ones did.
-                        if let Some(newer) = queue.borrow_mut().drain(..).last() {
-                            current = newer;
-                        }
-                    }
+                SendResult::SessionOver => {
+                    debug!(target: LINK_STATE, "link-state report seq {seq} not sent, the VS-API session is over: {result:?}");
+                    break epoch;
+                }
+                SendResult::Refused => {
+                    warn!(target: LINK_STATE, "link-state report seq {seq} refused: {result:?}; the next change sends a fresh one");
+                    break epoch;
+                }
+                SendResult::Retry => {
+                    warn!(target: LINK_STATE, "link-state report seq {seq} failed: {result:?}; sending again in {pause:?}");
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(REPORT_RETRY_MAX);
                 }
             }
-            // F6: sending has ended, so visa requests waiting on this epoch
-            // may go.
-            let epoch = current.0;
-            links
-                .reported_epoch
-                .send_modify(|reported| *reported = (*reported).max(epoch));
-        }
-    };
-
-    tokio::join!(take_snapshots, send_snapshots);
+        };
+        // F6: sending has ended, so visa requests waiting on this epoch
+        // may go.
+        links
+            .reported_epoch
+            .send_modify(|reported| *reported = (*reported).max(sent_epoch));
+    }
 }
 
 /// The Zode connection `link_id` went Active with its peer's CN verified
@@ -3971,13 +3935,15 @@ pub(crate) mod tests {
             .await
     }
 
-    /// A send that blocks (the RPC waits up to its timeout) must not merge
-    /// the snapshots taken meanwhile: failed -> retry (not listed) -> failed
-    /// while the first send is in flight still reaches the visa service as
-    /// three snapshots, in order, so it sees the second failure as new
-    /// ("Reporting contract"; core#107 review).
+    /// A send that blocks (the RPC waits up to its timeout) holds back the
+    /// changes made meanwhile, and the next send covers them in one
+    /// snapshot: failed -> retry (not listed) -> failed while the first
+    /// send is in flight reaches the visa service as `failed(1)` then
+    /// `failed(2)`. The skipped "not listed" is not needed: the attempt
+    /// tells the visa service the second failure is new ("Reporting
+    /// contract"; core#107 review).
     #[tokio::test(start_paused = true)]
-    async fn test_reporter_keeps_snapshots_taken_during_a_blocked_send() {
+    async fn test_a_failure_during_a_blocked_send_is_new_by_its_attempt() {
         LocalSet::new()
             .run_until(async {
                 let (asm, _egress) = driven_zode("fd5a::10", "a", None);
@@ -4026,41 +3992,7 @@ pub(crate) mod tests {
                         lost: 0,
                     }]
                 };
-                assert_eq!(*sent.borrow(), vec![failed(1), Vec::new(), failed(2)]);
-            })
-            .await
-    }
-
-    /// While a send is stalled, the queue of snapshots taken meanwhile is
-    /// bounded: past [REPORT_QUEUE_MAX] the newest snapshot replaces the
-    /// last queued one, so a long stall cannot grow memory without limit
-    /// (core#107 review).
-    #[tokio::test(start_paused = true)]
-    async fn test_reporter_queue_is_bounded_while_a_send_stalls() {
-        LocalSet::new()
-            .run_until(async {
-                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
-                let sent = std::rc::Rc::new(std::cell::Cell::new(0usize));
-                let release = std::rc::Rc::new(tokio::sync::Notify::new());
-                let (count, gate) = (sent.clone(), release.clone());
-                tokio::task::spawn_local(run_link_state_reporter(asm.clone(), move |_, _| {
-                    count.set(count.get() + 1);
-                    let wait = (count.get() == 1).then(|| gate.clone());
-                    async move {
-                        if let Some(gate) = wait {
-                            gate.notified().await;
-                        }
-                        Ok(())
-                    }
-                }));
-
-                for _ in 0..(REPORT_QUEUE_MAX * 3) {
-                    asm.zode_links.request_report();
-                    tokio::time::sleep(REPORT_COALESCE * 2).await;
-                }
-                release.notify_one();
-                tokio::time::sleep(REPORT_COALESCE * 2).await;
-                assert_eq!(sent.get(), 1 + REPORT_QUEUE_MAX);
+                assert_eq!(*sent.borrow(), vec![failed(1), failed(2)]);
             })
             .await
     }
@@ -4223,9 +4155,8 @@ pub(crate) mod tests {
     }
 
     /// org-zpr/zl-zipline#323, "report not retried": a report whose send
-    /// times out is sent again, with the same sequence number, until it is
-    /// acknowledged. Each new snapshot takes a higher one. The loss barrier
-    /// opens only on the acknowledgement.
+    /// times out is sent again, each time under a higher sequence number, until
+    /// it is acknowledged. The loss barrier opens only on the acknowledgement.
     #[tokio::test(start_paused = true)]
     async fn test_a_report_is_sent_again_until_it_is_acked() {
         LocalSet::new()
@@ -4252,9 +4183,40 @@ pub(crate) mod tests {
                 let seqs: Vec<u64> = sent.iter().map(|(seq, _)| *seq).collect();
                 assert_eq!(seqs.len(), 4, "up, then down three times: {seqs:?}");
                 assert!(seqs[1] > seqs[0]);
-                assert_eq!(seqs[1..], [seqs[1]; 3], "the same snapshot is sent again");
+                assert!(
+                    seqs.is_sorted_by(|a, b| a < b),
+                    "each send has its own number: {seqs:?}"
+                );
                 assert_eq!(sent[3].1[0].state, Reported::Down);
                 assert!(opened.get(), "open once the down report is acked");
+            })
+            .await
+    }
+
+    /// A report sent again lists the links as they are at that send, not as
+    /// they were when it was first tried: a link that came up just before
+    /// the retry, too late for a coalesced snapshot, is in it.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_retry_sends_the_links_as_they_are_now() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::9", 7169)]);
+                let sent = scripted_reporter(&asm, vec![timed_out()]);
+                asm.zode_links.request_report();
+                // The first send goes at REPORT_COALESCE and times out; the
+                // retry is due REPORT_RETRY_MIN later.
+                tokio::time::sleep(REPORT_COALESCE + REPORT_RETRY_MIN - REPORT_COALESCE / 2).await;
+                assert_eq!(sent.borrow().len(), 1);
+                answered_up(&asm, "b", 7269);
+                tokio::time::sleep(REPORT_COALESCE * 3).await;
+
+                let sent = sent.borrow();
+                assert!(sent[0].1.is_empty(), "b was not up yet: {sent:?}");
+                assert_eq!(sent[1].1.len(), 1, "the retry lists b: {sent:?}");
+                assert_eq!(sent[1].1[0].state, Reported::Up);
+                assert!(sent[1].0 > sent[0].0, "under a number of its own");
+                assert_eq!(sent.len(), 2, "one send covers the change: {sent:?}");
             })
             .await
     }
@@ -4312,11 +4274,10 @@ pub(crate) mod tests {
             .await
     }
 
-    /// The queue-cap merge keeps the newest loss: past [REPORT_QUEUE_MAX]
-    /// the newest snapshot replaces the last queued one, and lists the
-    /// newest `lost` of each link.
+    /// However many losses a stalled send holds back, the one snapshot after
+    /// it names the newest `lost` of each link.
     #[tokio::test(start_paused = true)]
-    async fn test_the_queue_cap_merge_keeps_the_newest_loss() {
+    async fn test_the_snapshot_after_a_stalled_send_names_the_newest_loss() {
         LocalSet::new()
             .run_until(async {
                 let (asm, _egress) = driven_zode("fd5a::10", "a", None);
@@ -4339,10 +4300,10 @@ pub(crate) mod tests {
                 ));
                 asm.zode_links.request_report();
                 tokio::time::sleep(REPORT_COALESCE * 2).await;
-                // The first send is blocked: fill the queue past its cap
-                // with losses of b, ending with b up.
+                // The first send is blocked: lose b several times,
+                // ending with b up.
                 let mut lost = 0;
-                for port in 0..(REPORT_QUEUE_MAX as u16 + 2) {
+                for port in 0..3 {
                     let link = answered_up(&asm, "b", 7300 + port);
                     tokio::time::sleep(REPORT_COALESCE * 2).await;
                     asm.drop_peer(link);
@@ -4358,6 +4319,7 @@ pub(crate) mod tests {
                 let last = &sent.last().unwrap().1[0];
                 assert_eq!(last.state, Reported::Up);
                 assert_eq!(last.lost, lost, "the newest loss");
+                assert_eq!(sent.len(), 2, "one snapshot after the stall");
             })
             .await
     }

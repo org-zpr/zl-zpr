@@ -1376,12 +1376,15 @@ The master plan that sequenced the build is retired; its full text is
   in the report's commit, under a mark scoped to those links. The apply
   stores the snapshot, which takes the links down in the router, and
   schedules the re-proposal and departure timers, which queue operations of
-  their own. A Zode resends a report until it is acknowledged; the newest
-  snapshot replaces an unacknowledged older one (`docs/ZODE_LINKS.md`,
-  "Reporting contract"). That replacement, and the merge at the queue's
-  cap, lose no transition: each entry carries `lost`, the Zode's loss epoch
-  at its last loss of the link, and the plan counts an entry whose `lost` is
-  above the stored one as a link that went down, whatever its state now. The
+  their own. A Zode resends a report until it is acknowledged, and takes the
+  snapshot at each send, retries included, so changes made while a send is
+  in flight share the next snapshot (`docs/ZODE_LINKS.md`, "Reporting
+  contract"). Skipping those snapshots loses no transition: each entry
+  carries `lost`, the Zode's loss epoch at its last loss of the link, and
+  the plan counts an entry whose `lost` is above the stored one as a link
+  that went down, whatever its state now. A report is taken when it is
+  sent, so it needs no session of its own: what it says is true when it
+  goes out, in whichever session carries it. The
   service infers no event from two snapshots in a row. A `failed` report now gives both ends a topology
   without the failed link, through the refresh after its apply: it opens no
   attempt, so the two cannot loop.
