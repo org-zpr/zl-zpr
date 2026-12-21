@@ -3469,6 +3469,59 @@ mod tests {
         );
     }
 
+    /// An attempt whose reply was lost can land after the read back found it
+    /// had not, while later attempts retry. If the answer's validity passes
+    /// meanwhile and a later attempt carries the supersession, the attempt
+    /// that landed is still the refresh's own commit: it is found and
+    /// applied, and the applier does not stop as if another writer had
+    /// moved the position.
+    #[tokio::test]
+    async fn test_a_bounded_commit_that_lands_late_is_its_own() {
+        use crate::db::FaultMode;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(FakeDb::new());
+        let (asm, _attrs, _node, _visa) = attr_visa_fixture(db.clone(), dir.path()).await;
+        let client = fixture_client();
+        let valid_until = SystemTime::now() + Duration::from_millis(1500);
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires(valid_until)
+                    .value("green"),
+            ],
+        );
+        db.hold_next_commit(); // the first attempt stays in flight
+        db.set_key_fault("journal:summaries", FaultMode::Reject); // the rest fail
+        let refreshing = tokio::spawn({
+            let asm = asm.clone();
+            async move { refresh(&asm, request, Requester::Service("test")).await }
+        });
+        let wait = valid_until
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        tokio::time::sleep(wait + Duration::from_millis(200)).await;
+        assert!(!refreshing.is_finished(), "the commit waits for the store");
+        assert_eq!(db.land_held().await.unwrap(), crate::db::Fenced::Landed);
+        db.set_key_fault("journal:summaries", FaultMode::None);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), refreshing)
+            .await
+            .expect("the refresh ends once the store recovers")
+            .unwrap();
+        assert_eq!(
+            outcome.unwrap(),
+            Outcome::Applied,
+            "the attempt that landed"
+        );
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("green".to_string()),
+        );
+        assert!(!asm.journal.halted(), "the applier stopped");
+    }
+
     /// The refresher reads the journal's position before it takes its
     /// snapshot of the published stores: an install that rebuilds a store
     /// between the snapshot and the refresh's reads is after the refresh's

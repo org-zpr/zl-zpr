@@ -47,7 +47,15 @@ pub struct FakeDb {
     /// How many of the next fenced commits find a watched key written
     /// between their read and their EXEC ([FakeDb::fire_watch]).
     watch_fires: std::sync::atomic::AtomicU32,
+    /// Set by [FakeDb::hold_next_commit]: the next fenced commit is held.
+    hold_next: std::sync::atomic::AtomicBool,
+    /// A fenced commit held in flight, its fence and ops, until
+    /// [FakeDb::land_held] sends it.
+    held: std::sync::Mutex<Option<HeldCommit>>,
 }
+
+/// A fenced commit's fence and ops, held in flight ([FakeDb::hold_next_commit]).
+type HeldCommit = (Vec<(String, Option<String>)>, Vec<DbOp>);
 
 #[allow(dead_code)]
 struct Entry {
@@ -77,7 +85,31 @@ impl FakeDb {
             key_fault: std::sync::Mutex::new(None),
             once_fault_hit: std::sync::Mutex::new(None),
             watch_fires: 0.into(),
+            hold_next: false.into(),
+            held: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Hold the next fenced commit in flight, as a real store's EXEC can be
+    /// on a connection whose reply the caller gave up on: it answers with an
+    /// error and applies nothing until [FakeDb::land_held] sends it.
+    #[allow(dead_code)]
+    pub fn hold_next_commit(&self) {
+        self.hold_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Land the commit [FakeDb::hold_next_commit] held: it is checked against
+    /// its fence and applied now, as a late EXEC would be, past any fault
+    /// injected since.
+    ///
+    /// ## Panics
+    /// No commit is held.
+    #[allow(dead_code)]
+    pub async fn land_held(&self) -> DbResult<Fenced> {
+        let (fence, ops) = self.held.lock().unwrap().take().expect("a held commit");
+        self.exec_past_faults(&ops, Some(&fence), FaultMode::None)
+            .await
     }
 
     /// Make the next `times` fenced commits abort as a real store's do when a
@@ -302,7 +334,6 @@ impl FakeDb {
         ops: &[DbOp],
         fence: Option<&[(String, Option<String>)]>,
     ) -> DbResult<Fenced> {
-        use std::sync::atomic::Ordering::SeqCst;
         // Models Redis MULTI/EXEC atomicity: a Reject fails the whole pipeline
         // before any op applies, so callers can test the all-or-nothing contract.
         let keyed = ops
@@ -313,6 +344,19 @@ impl FakeDb {
         if keyed == FaultMode::Reject || *self.set_ex_fault.lock().unwrap() == FaultMode::Reject {
             return Err(injected_fault_err());
         }
+        self.exec_past_faults(ops, fence, keyed).await
+    }
+
+    /// [Self::exec] once its `Reject` faults are passed: check the fence and
+    /// apply `ops` under one write lock, then answer as the `keyed` fault
+    /// says.
+    async fn exec_past_faults(
+        &self,
+        ops: &[DbOp],
+        fence: Option<&[(String, Option<String>)]>,
+        keyed: FaultMode,
+    ) -> DbResult<Fenced> {
+        use std::sync::atomic::Ordering::SeqCst;
         let _wlock = self.lock.write().await;
         if let Some(fence) = fence {
             let fired = self
@@ -792,6 +836,13 @@ impl DbConnection for FakeDb {
         fence: &[(String, Option<String>)],
         ops: &[DbOp],
     ) -> DbResult<Fenced> {
+        if self
+            .hold_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.held.lock().unwrap() = Some((fence.to_vec(), ops.to_vec()));
+            return Err(injected_fault_err());
+        }
         self.exec(ops, Some(fence)).await
     }
 

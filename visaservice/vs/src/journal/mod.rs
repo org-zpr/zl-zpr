@@ -723,8 +723,10 @@ impl Journal {
     /// reads the time: one at or after the bound commits `bound.past`, the
     /// plan's supersession, with none of its ops, instead of the plan. Only
     /// time moves while a commit is retried, as nothing else applies, so the
-    /// plan is otherwise as good as when it was decided. The caller applies
-    /// the plan only if the returned outcome is the one it planned.
+    /// plan is otherwise as good as when it was decided. An attempt from
+    /// before the bound whose reply was lost can still land after one past
+    /// it was sent; the plan's commit is then the one returned. The caller
+    /// applies the plan only if the returned outcome is the one it planned.
     ///
     /// ## Errors
     /// See [Self::commit].
@@ -764,12 +766,18 @@ impl Journal {
         let mut planned = ops.len();
         let mut stamp = stamp;
         let mut pause = Duration::from_millis(50);
+        // The plan's commit and the ops of its last attempt, once an attempt
+        // past the bound commits the supersession instead: an earlier
+        // attempt whose reply was lost can still land after its read back,
+        // and is then the operation's commit.
+        let mut planned_commit: Option<(Committed, Vec<DbOp>)> = None;
         loop {
             // Past the plan's bound, this attempt commits its supersession:
             // nothing the plan changes, and no summary of what it revoked.
-            // The attempt before it was resolved as not landed.
+            // The attempt before it was resolved as not landed, so far.
             if let Some(past) = bound.take_if(|bound| SystemTime::now() >= bound.until) {
                 debug!(target: JOURNAL, "operation {} is past its bound at position {}: {:?}", op.id, committed.position, past.past);
+                planned_commit = Some((committed.clone(), ops.clone()));
                 committed.outcome = past.past;
                 about.invalidated = None;
                 planned = 0;
@@ -806,7 +814,15 @@ impl Journal {
                 }
                 Err(e) => return Err(e),
             }
-            if self.resolve(op, &committed, &ops, &fence).await? {
+            let attempts = [
+                Some((&committed, &ops)),
+                planned_commit.as_ref().map(|(c, o)| (c, o)),
+            ];
+            if let Some(landed) = self
+                .resolve(op, attempts.into_iter().flatten(), &fence)
+                .await?
+            {
+                committed = landed;
                 // Landed earlier: publish the summary that landed with it.
                 let summary = until_answered("the committed summary", || {
                     self.repo.summary(committed.position)
@@ -836,9 +852,11 @@ impl Journal {
         ]
     }
 
-    /// Resolve an attempt to commit `ops` (operation `op`, as `committed`)
-    /// that did not report landing: true if it landed after all, false if it
-    /// did not and may be sent again. Waits while the store does not answer.
+    /// Resolve an attempt to commit operation `op` that did not report
+    /// landing, given each commit its attempts sent as `(committed, ops)`
+    /// (two for a bounded commit past its bound, [Self::commit_bounded]):
+    /// the one that landed after all, or `None` if none did and the latest
+    /// may be sent again. Waits while the store does not answer.
     ///
     /// The fenced keys are read before the outcome record. An attempt still
     /// in flight can land only while the position is the expected one; if it
@@ -851,13 +869,12 @@ impl Journal {
     /// (another writer committed): the applier must stop. A key of the wrong
     /// kind after a landed commit ([Self::check_key_types]). A store error
     /// waiting cannot clear.
-    async fn resolve(
+    async fn resolve<'a>(
         &self,
         op: &Operation,
-        committed: &Committed,
-        ops: &[DbOp],
+        attempts: impl IntoIterator<Item = (&'a Committed, &'a Vec<DbOp>)>,
         fence: &[(String, Option<String>)],
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Option<Committed>, StoreError> {
         let mut held = Vec::with_capacity(fence.len());
         for (key, _) in fence {
             held.push(until_answered(key, || async { Ok(self.db.get(key).await?) }).await?);
@@ -869,15 +886,20 @@ impl Journal {
         // instance's applies nothing, even a commit of its own that landed.
         if held[1] != *lock {
             return Err(StoreError::Fenced(format!(
-                "the instance lock is no longer held by this process (operation {}, position {})",
-                op.id, committed.position
+                "the instance lock is no longer held by this process (operation {})",
+                op.id
             )));
         }
-        if self.read_outcome(&op.id).await?.as_ref() == Some(committed) {
-            // The outcome record landed, but the reply that would have
-            // reported a command failing beside it is lost.
-            self.check_key_types(ops).await?;
-            return Ok(true);
+        if let Some(recorded) = self.read_outcome(&op.id).await? {
+            let landed = attempts
+                .into_iter()
+                .find(|(committed, _)| **committed == recorded);
+            if let Some((committed, ops)) = landed {
+                // The outcome record landed, but the reply that would have
+                // reported a command failing beside it is lost.
+                self.check_key_types(ops).await?;
+                return Ok(Some(committed.clone()));
+            }
         }
         if held[0] != *position {
             return Err(StoreError::Fenced(format!(
@@ -885,7 +907,7 @@ impl Journal {
                 held[0], op.id
             )));
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Check, after a commit of `ops` whose reply was lost, that none of its
