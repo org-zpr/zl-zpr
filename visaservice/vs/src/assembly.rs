@@ -243,23 +243,27 @@ pub mod tests {
             PolicyFrom::Given(initial_policy),
             ts_dir,
         )
-        .await;
+        .await
+        .expect("failed to initialize PolicyMgr");
         (asm, event_rx)
     }
 
     /// A new assembly over `db_handle` that comes up as a visa service start
     /// does ([PolicyMgr::start]), with `policy_file` if given, reading its
     /// trusted services' files from `ts_dir`; and what the start does about
-    /// the policy next.
+    /// the policy next; or the error that fails the start there.
     pub(crate) async fn new_assembly_starting(
         db_handle: Arc<dyn crate::db::DbConnection>,
         policy_file: Option<Vec<u8>>,
         ts_dir: PathBuf,
-    ) -> (
-        Assembly,
-        mpsc::Receiver<VsEvent>,
-        crate::policy_mgr::StartPolicy,
-    ) {
+    ) -> Result<
+        (
+            Assembly,
+            mpsc::Receiver<VsEvent>,
+            crate::policy_mgr::StartPolicy,
+        ),
+        crate::error::ServiceError,
+    > {
         assemble(db_handle, None, PolicyFrom::Start(policy_file), ts_dir).await
     }
 
@@ -272,17 +276,21 @@ pub mod tests {
         Start(Option<Vec<u8>>),
     }
 
-    /// The body of [new_assembly_on] and [new_assembly_starting].
+    /// The body of [new_assembly_on] and [new_assembly_starting]; fails as
+    /// its policy manager fails to come up.
     async fn assemble(
         db_handle: Arc<dyn crate::db::DbConnection>,
         vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
         policy_from: PolicyFrom,
         ts_dir: PathBuf,
-    ) -> (
-        Assembly,
-        mpsc::Receiver<VsEvent>,
-        crate::policy_mgr::StartPolicy,
-    ) {
+    ) -> Result<
+        (
+            Assembly,
+            mpsc::Receiver<VsEvent>,
+            crate::policy_mgr::StartPolicy,
+        ),
+        crate::error::ServiceError,
+    > {
         let vreq_tx = if let Some(tx) = vreq_tx_chan {
             tx
         } else {
@@ -371,8 +379,7 @@ pub mod tests {
             )
             .await
             .map(|mgr| (mgr, crate::policy_mgr::StartPolicy::Current)),
-        }
-        .expect("failed to initialize PolicyMgr");
+        }?;
 
         let asm = Assembly {
             config: VSConfig::default(),
@@ -401,6 +408,6 @@ pub mod tests {
             refresher: Default::default(),
             denylist,
         };
-        (asm, event_rx, start)
+        Ok((asm, event_rx, start))
     }
 }

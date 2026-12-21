@@ -462,27 +462,26 @@ impl DnsResolver for SystemResolver {
 }
 
 /// What a start does about the policy once the visa service is assembled
-/// ([PolicyMgr::start]).
-#[derive(Debug, Clone, PartialEq)]
+/// ([PolicyMgr::start]). An install is prepared already, so every refusal it
+/// makes from its inputs has failed the start before the start wrote
+/// anything (`docs/VS_CONTROL_JOURNAL.md`, "A policy change at start is an
+/// install"); `journal::install::install_at_start` only submits it, before
+/// the service listens.
 pub enum StartPolicy {
     /// Nothing: it runs the policy it came up on.
     Current,
     /// It came up on the stored policy, and installs the policy file's
-    /// container, which differs, through the install operation before it
-    /// listens (`journal::install::install_at_start`).
-    Install(Vec<u8>),
+    /// container, which differs, prepared as an admin install is.
+    Install(PreparedPolicy),
     /// The stored policy's state could not be built on this host (`why`):
-    /// it came up on the policy file's (`container`) at the vinst after the
-    /// stored one, without recording it, and installs it through the
-    /// install operation over the stored policy's trusted-service
-    /// declarations (`declared`), carrying no store over, so every service
-    /// the file declares counts as rebuilt
-    /// (`journal::install::install_at_start`). The install's commit records
-    /// the file's policy, so a start that stops before it repeats the
-    /// fallback.
+    /// it came up on the policy file's at the vinst after the stored one,
+    /// without recording it, and installs the file, prepared over the
+    /// stored policy's trusted-service declarations, carrying no store
+    /// over, so every service the file declares counts as rebuilt. The
+    /// install's commit records the file's policy, so a start that stops
+    /// before it repeats the fallback.
     Fallback {
-        container: Vec<u8>,
-        declared: Vec<TrustedServiceDefinition>,
+        prepared: PreparedPolicy,
         why: String,
     },
 }
@@ -509,10 +508,16 @@ impl PolicyMgr {
     ///   declarations, with every service rebuilt ([StartPolicy::Fallback]).
     ///   An error reading the stored policy fails the start.
     ///
+    /// Either install is prepared here ([Self::prepare_install]), which
+    /// writes nothing, so a refusal from its inputs (the kind refusal, a
+    /// container that does not validate, a candidate that cannot be built)
+    /// fails the start before any start step writes the store.
+    ///
     /// ## Errors
     /// The store cannot be read; no policy is stored and no file given; the
     /// policy file does not decode; the policy the start comes up on cannot
-    /// be built; or, for the fallback, the stored policy's trusted-service
+    /// be built; the install of the policy file is refused from its inputs;
+    /// or, for the fallback, the stored policy's trusted-service
     /// declarations cannot be read.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
@@ -581,7 +586,10 @@ impl PolicyMgr {
         )
         .await
         {
-            Ok(mgr) if differs => Ok((mgr, StartPolicy::Install(container.clone()))),
+            Ok(mgr) if differs => {
+                let prepared = mgr.prepare_install(container.clone(), None).await?;
+                Ok((mgr, StartPolicy::Install(prepared)))
+            }
             Ok(mgr) => Ok((mgr, StartPolicy::Current)),
             Err(e) => {
                 let why = format!("the stored policy cannot be built on this host: {e}");
@@ -612,14 +620,10 @@ impl PolicyMgr {
                     vs_addr,
                 )
                 .await?;
-                Ok((
-                    mgr,
-                    StartPolicy::Fallback {
-                        container: container.clone(),
-                        declared,
-                        why,
-                    },
-                ))
+                let prepared = mgr
+                    .prepare_install(container.clone(), Some(&declared))
+                    .await?;
+                Ok((mgr, StartPolicy::Fallback { prepared, why }))
             }
         }
     }

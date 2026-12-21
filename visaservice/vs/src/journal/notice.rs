@@ -236,6 +236,7 @@ pub(super) async fn run(
                     &request.source,
                     identities.iter().flatten(),
                     position,
+                    SystemTime::now(),
                 );
                 for actor in &deadlined {
                     asm.freshness.invalidate(*actor, &request.source, position);

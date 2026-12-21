@@ -225,13 +225,14 @@ struct State {
     /// Per service, the position of the latest invalidation of every actor.
     sources: HashMap<String, u64>,
     /// Per `(service, key, value)`, the position of the latest change notice
-    /// naming that identity, while some live enrichment may have begun
-    /// before it ([Freshness::invalidate_identities] drops the rest).
+    /// naming that identity, while some held enrichment that can still be
+    /// fresh may have begun before it ([Freshness::invalidate_identities]
+    /// drops the rest).
     identities: HashMap<(String, String, String), u64>,
     /// The latest position of an entry dropped from `identities`: every
     /// identity counts as invalidated at it, so an enrichment that began
     /// before a dropped entry, in flight when it was dropped, is still not
-    /// admitted. No live enrichment began before it.
+    /// admitted. No held enrichment that can still be fresh began before it.
     identities_floor: u64,
     /// Per actor, the change deadline it is to be fresh by.
     deadlines: HashMap<IpAddr, SystemTime>,
@@ -474,12 +475,20 @@ impl Freshness {
     /// Only the applier calls this, at an apply.
     ///
     /// Then, once per notice, the entries at or below the lowest position a
-    /// held enrichment began at are dropped: they change no held stamp's
-    /// verdict. Their latest position becomes the floor every identity is
-    /// invalidated at, so an enrichment in flight that began before one is
-    /// still refused (and enriched again). The map then holds only the
-    /// notices since the oldest held enrichment, and none while no
-    /// enrichment is held.
+    /// held enrichment that can still be fresh began at are dropped: they
+    /// change no held stamp's verdict. A stamp past its validity at `now`, or
+    /// with none, can never be fresh again ([State::check] ends in
+    /// [PAST_VALIDITY] whatever the invalidations), and nothing extends one,
+    /// so it holds nothing. The dropped entries' latest position becomes the
+    /// floor every identity is invalidated at, so an enrichment in flight
+    /// that began before one is still refused (and enriched again); a stale
+    /// stamp's verdict can move from [PAST_VALIDITY] to
+    /// [FETCHED_BEFORE_CHANGE], and both say "enrich again".
+    ///
+    /// The map then holds only the notices since the oldest held enrichment
+    /// that can still be fresh, and none while there is none. An actor that
+    /// cannot be refreshed (an expired credential identity) holds the map
+    /// for at most its stamp's remaining validity.
     // ponytail: scans every stamp and entry per notice, O(actors); a notice
     // already reads every stored actor for its deadlines.
     pub fn invalidate_identities<'a>(
@@ -487,6 +496,7 @@ impl Freshness {
         source: &str,
         identities: impl IntoIterator<Item = (&'a String, &'a String)>,
         at: u64,
+        now: SystemTime,
     ) {
         let mut state = self.write();
         for (key, value) in identities {
@@ -496,10 +506,12 @@ impl Freshness {
                 .or_default();
             *held = (*held).max(at);
         }
-        // With no enrichment held, no entry changes a verdict: all of them go.
+        // With no enrichment held that can still be fresh, no entry changes
+        // a verdict: all of them go.
         let lowest = state
             .stamps
             .values()
+            .filter(|stamp| stamp.valid_until.is_some_and(|until| now < until))
             .map(|stamp| stamp.fetched_at)
             .min()
             .unwrap_or(u64::MAX);
@@ -719,7 +731,7 @@ mod tests {
         // asked by it, stored or in flight, that began before it is
         // unknown, and no other is.
         let identity = &ids("b")[0];
-        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 15);
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 15, now);
         assert!(!fresh(&b, "b"));
         let c = addr(3);
         assert_eq!(
@@ -1050,12 +1062,12 @@ mod tests {
         let now = SystemTime::now();
         let hour = now + Duration::from_secs(3600);
         let identity = &ids("a")[0];
-        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 2);
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 2, now);
         freshness.accept(a, &enriched(3, "a", hour));
         for round in 2..=100u64 {
             let at = 2 * round;
             let badge = ("user.badge".to_string(), format!("b-{round}"));
-            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], at);
+            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], at, now);
             freshness.accept(a, &enriched(at + 1, "a", hour));
         }
         let held = freshness.read().identities.len();
@@ -1080,7 +1092,7 @@ mod tests {
         let hour = now + Duration::from_secs(3600);
         for round in 1..=100u64 {
             let badge = ("user.badge".to_string(), format!("b-{round}"));
-            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], 2 * round);
+            freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], 2 * round, now);
         }
         let held = freshness.read().identities.len();
         assert!(held <= 1, "{held} identity invalidations held");
@@ -1088,6 +1100,40 @@ mod tests {
             freshness.admits(&a, &enriched(199, "a", hour), &current(&[HR], "a"), now),
             Err(FETCHED_BEFORE_CHANGE),
             "an enrichment that began before the last notice"
+        );
+    }
+
+    /// A stamp past its validity can never be fresh again, whatever the
+    /// invalidations, so it does not hold the identity invalidations: with
+    /// it the only stamp held, a notice's entry is dropped into the floor.
+    #[test]
+    fn test_a_stale_stamp_does_not_hold_identity_invalidations() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        freshness.accept(a, &enriched(3, "a", now - Duration::from_secs(1)));
+        let badge = ("user.badge".to_string(), "b-1".to_string());
+        freshness.invalidate_identities(HR, [(&badge.0, &badge.1)], 10, now);
+        let state = freshness.read();
+        assert!(state.identities.is_empty(), "{:?}", state.identities);
+        assert!(state.identities_floor >= 10, "{}", state.identities_floor);
+    }
+
+    /// Guard: a stamp still valid holds the identity invalidations made
+    /// after it began, and its enrichment is not fresh after one naming its
+    /// identity.
+    #[test]
+    fn test_a_valid_stamp_holds_identity_invalidations() {
+        let freshness = Freshness::default();
+        let a = addr(1);
+        let now = SystemTime::now();
+        freshness.accept(a, &enriched(3, "a", now + Duration::from_secs(3600)));
+        let identity = &ids("a")[0];
+        freshness.invalidate_identities(HR, [(&identity.1, &identity.2)], 10, now);
+        assert_eq!(freshness.read().identities.len(), 1);
+        assert_eq!(
+            freshness.known(&a, &current(&[HR], "a"), now),
+            Err(FETCHED_BEFORE_CHANGE)
         );
     }
 

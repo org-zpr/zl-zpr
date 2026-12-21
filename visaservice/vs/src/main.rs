@@ -335,6 +335,9 @@ async fn main() -> std::process::ExitCode {
         .map(std::time::Duration::from_secs);
 
     // Initialize the policy manager either from provided policy-container or from database.
+    // A policy file to install is prepared here, before anything below writes the
+    // store, so an install refused from its inputs fails the start with the store
+    // as it was (`docs/VS_CONTROL_JOURNAL.md`, "The start refuses before it writes").
     let (policy_mgr, start_policy) = {
         // The policy manager reads actor state only: the JWKS proxy resolver
         // looks up the actor providing a policy-named proxy service on every
@@ -539,7 +542,8 @@ async fn main() -> std::process::ExitCode {
     // deadlines are computed under it and before the service listens
     // (`docs/VS_CONTROL_JOURNAL.md`, "A policy change at start is an install").
     // Under the fallback, the file's policy, which the start came up on, is
-    // installed the same way, over the stored policy's declarations.
+    // installed the same way, over the stored policy's declarations. Both
+    // were prepared when the policy manager came up; this submits them.
     if let Err(e) = journal::install::install_at_start(&asm, start_policy).await {
         return exit_after_startup_error(
             &format!("failed to install the policy file: {e}"),

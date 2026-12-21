@@ -48,7 +48,6 @@ use crate::logging::targets::JOURNAL;
 use crate::node_auth::AuthRequest;
 use crate::policy_mgr::{PolicySnapshot, PreparedPolicy, StartPolicy};
 use crate::topology_mgr::LinkPlan;
-use crate::trusted_services::TrustedServiceDefinition;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
 use crate::visa_mgr::visa_verdict;
 
@@ -119,12 +118,11 @@ pub async fn install(
     if let Some(committed) = asm.journal.outcome_of(&id).await? {
         return Ok(committed);
     }
-    let prepared = prepare(asm, container, None).await?;
+    let prepared = prepare(asm, container).await?;
     asm.journal.submit(asm, operation(prepared, id, by)).await
 }
 
-/// Prepare the install of `container` before the queue, over the current
-/// policy's trusted-service declarations or those in `over`
+/// Prepare the install of `container` before the queue
 /// ([crate::policy_mgr::PolicyMgr::prepare_install]), with the log position
 /// the journal had applied before it began: a store the candidate rebuilds
 /// holds data read after it.
@@ -134,10 +132,9 @@ pub async fn install(
 async fn prepare(
     asm: &Assembly,
     container: Vec<u8>,
-    over: Option<&[TrustedServiceDefinition]>,
 ) -> Result<(PreparedPolicy, u64), ServiceError> {
     let prepared_at = asm.journal.applied();
-    let prepared = asm.policy_mgr.prepare_install(container, over).await?;
+    let prepared = asm.policy_mgr.prepare_install(container, None).await?;
     Ok((prepared, prepared_at))
 }
 
@@ -856,14 +853,14 @@ fn live_ends(visa_writes: &HeldVisaWrites<'_>, nodes: &[IpAddr]) -> HashSet<IpAd
 
 /// The start's one policy change, after the restore and its judgment of the
 /// restored visas, and before the start's change deadlines and listen
-/// ([crate::policy_mgr::PolicyMgr::start]): the policy file is installed
-/// through the install operation, whose commit records it, and the applier
-/// starts on this first submit.
+/// ([crate::policy_mgr::PolicyMgr::start]): the install the start prepared
+/// is submitted, and its commit records the policy file. The applier starts
+/// on this first submit.
 /// - [StartPolicy::Install]: the file differs from the stored policy, which
-///   the start came up on; the install is prepared as an admin install is.
+///   the start came up on; the install was prepared as an admin install is.
 /// - [StartPolicy::Fallback]: the stored policy could not be built and the
 ///   start came up on the file's at the next vinst, unrecorded. The install
-///   is prepared over the stored policy's trusted-service declarations,
+///   was prepared over the stored policy's trusted-service declarations,
 ///   carrying no store over, so every service the file declares counts as
 ///   rebuilt; everything else (the kind refusal, the unknown set, the judge,
 ///   the teardown, the deadlines, the re-authentication obligation and the
@@ -873,28 +870,35 @@ fn live_ends(visa_writes: &HeldVisaWrites<'_>, nodes: &[IpAddr]) -> HashSet<IpAd
 ///   fallback.
 /// - [StartPolicy::Current] changes nothing.
 ///
+/// Its log position is read here: before the applier's first submit nothing
+/// has been applied and no source invalidated, so it is the position the
+/// install was prepared at.
+///
 /// ## Errors
-/// The install is refused (the container does not validate, a trusted
-/// service changes its kind, a peer does not resolve) or not applied: the
-/// start fails, and the stored policy stays current.
+/// The install is not applied (its plan refuses it, or the store fails):
+/// the start fails, and the stored policy stays current.
 pub(crate) async fn install_at_start(
     asm: &Arc<Assembly>,
     start: StartPolicy,
 ) -> Result<(), ServiceError> {
     let prepared = match start {
         StartPolicy::Current => return Ok(()),
-        StartPolicy::Install(container) => prepare(asm, container, None).await?,
-        StartPolicy::Fallback {
-            container,
-            declared,
-            ..
-        } => prepare(asm, container, Some(&declared)).await?,
+        StartPolicy::Install(prepared) => prepared,
+        StartPolicy::Fallback { prepared, why } => {
+            info!(target: JOURNAL, "{why}: installing the policy file with every trusted service it declares rebuilt");
+            prepared
+        }
     };
+    let prepared_at = asm.journal.applied();
     let committed = asm
         .journal
         .submit(
             asm,
-            operation(prepared, OpId::mint(), Requester::Service("start")),
+            operation(
+                (prepared, prepared_at),
+                OpId::mint(),
+                Requester::Service("start"),
+            ),
         )
         .await?;
     match committed.outcome {
@@ -1106,7 +1110,7 @@ pub(crate) mod tests {
     /// The install of `container`, prepared now against the current policy,
     /// as an operation under the identity `id`.
     async fn prepared_op(asm: &Arc<Assembly>, container: Vec<u8>, id: OpId) -> Operation {
-        let prepared = prepare(asm, container, None).await.unwrap();
+        let prepared = prepare(asm, container).await.unwrap();
         operation(prepared, id, Requester::Service("test"))
     }
 
@@ -2757,19 +2761,42 @@ pub(crate) mod tests {
 
     // ---- A policy change at start is an install (zl-zipline#361). ----
 
+    /// What a start decided about the policy ([StartPolicy]), for a test
+    /// to assert once the start has used it.
+    #[derive(Debug, PartialEq)]
+    enum Started {
+        Current,
+        Install,
+        /// The fallback, with its reason.
+        Fallback(String),
+    }
+
+    impl Started {
+        /// What `start` decided.
+        fn of(start: &StartPolicy) -> Self {
+            match start {
+                StartPolicy::Current => Started::Current,
+                StartPolicy::Install(_) => Started::Install,
+                StartPolicy::Fallback { why, .. } => Started::Fallback(why.clone()),
+            }
+        }
+    }
+
     /// Start a visa service again over `db`, as `vs` starts, with
     /// `policy_file` if given and its trusted services' files in `dir`,
-    /// through the policy steps of a start: restore the dockings and the
-    /// topology, judge the restored visas, then install the policy file if
-    /// the start says so. Returns the restarted service, what the start
-    /// decided about the policy, and the outcome of its install.
+    /// through the policy steps of a start: bring the policy manager up,
+    /// restore the dockings and the topology, judge the restored visas, then
+    /// install the policy file if the start says so. Returns the restarted
+    /// service and what the start decided about the policy, or the error
+    /// that fails the start.
     async fn start_again(
         db: Arc<FakeDb>,
         dir: &Path,
         policy_file: Option<Vec<u8>>,
-    ) -> (Arc<Assembly>, StartPolicy, Result<(), ServiceError>) {
+    ) -> Result<(Arc<Assembly>, Started), ServiceError> {
         let (asm, event_rx, start) =
-            crate::assembly::tests::new_assembly_starting(db, policy_file, dir.to_path_buf()).await;
+            crate::assembly::tests::new_assembly_starting(db, policy_file, dir.to_path_buf())
+                .await?;
         std::mem::forget(event_rx);
         asm.actor_mgr.refresh_state().await.unwrap();
         let asm = Arc::new(asm);
@@ -2777,8 +2804,17 @@ pub(crate) mod tests {
         crate::visa_reconciler::restore_topology(&asm, &nodes)
             .await
             .unwrap();
-        let installed = install_at_start(&asm, start.clone()).await;
-        (asm, start, installed)
+        let started = Started::of(&start);
+        install_at_start(&asm, start).await?;
+        Ok((asm, started))
+    }
+
+    /// The error a start as [start_again] fails with; it must fail.
+    async fn start_refused(db: Arc<FakeDb>, dir: &Path, policy_file: Option<Vec<u8>>) -> String {
+        match start_again(db, dir, policy_file).await {
+            Ok((_, started)) => panic!("the start came up: {started:?}"),
+            Err(e) => e.to_string(),
+        }
     }
 
     /// The OIDC trusted service `idp1` with the issuer `issuer`, vending
@@ -2790,6 +2826,19 @@ pub(crate) mod tests {
             mappings: &["team -> user.team"],
             oidc: Some(zpr::policy_types::OidcConfig {
                 issuer: issuer.to_string(),
+                ..crate::test_helpers::make_test_oidc_config()
+            }),
+            ..attrfile_spec(3600)
+        }
+    }
+
+    /// The queryable `attrfile` service of [attrfile_spec] declared as an
+    /// OIDC one instead: a kind change.
+    fn attrfile_as_oidc() -> TrustedServiceSpec<'static> {
+        TrustedServiceSpec {
+            api: "oidc",
+            oidc: Some(zpr::policy_types::OidcConfig {
+                issuer: "https://attrfile.example".to_string(),
                 ..crate::test_helpers::make_test_oidc_config()
             }),
             ..attrfile_spec(3600)
@@ -2852,36 +2901,30 @@ pub(crate) mod tests {
             &[attrfile_spec(3600), idp1_spec("https://idp1-b.example")],
             team,
         );
-        let (restarted, start, installed) = start_again(db, dir.path(), Some(file)).await;
-        installed.expect("the start installs the policy file");
+        let (restarted, start) = start_again(db, dir.path(), Some(file))
+            .await
+            .expect("the start installs the policy file");
         assert!(
             revoked(&restarted, node, visa).await,
             "revoked at the start"
         );
-        assert!(matches!(start, StartPolicy::Install(_)), "{start:?}");
+        assert_eq!(start, Started::Install);
     }
 
     /// A kind change at start is refused, as an install refuses it: the
     /// start fails with the install's error, and the stored policy, its
-    /// vinst, the actors and the visas are as they were.
+    /// vinst, the actors and the visas are as they were, as a plain restart
+    /// then finds them.
     #[tokio::test]
     async fn test_a_start_changing_a_services_kind_fails() {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(FakeDb::new());
         let (asm, _attrs, node, visa) = attr_visa_fixture(db.clone(), dir.path()).await;
         let vinst = asm.policy_mgr.get_current().vinst();
-        let as_oidc = TrustedServiceSpec {
-            api: "oidc",
-            oidc: Some(zpr::policy_types::OidcConfig {
-                issuer: "https://attrfile.example".to_string(),
-                ..crate::test_helpers::make_test_oidc_config()
-            }),
-            ..attrfile_spec(3600)
-        };
-        let file = allowing(&[as_oidc], ("user.color", "red"));
-        let (restarted, _start, installed) = start_again(db, dir.path(), Some(file)).await;
-        let error = installed.expect_err("the start fails").to_string();
+        let file = allowing(&[attrfile_as_oidc()], ("user.color", "red"));
+        let error = start_refused(db.clone(), dir.path(), Some(file)).await;
         assert!(error.contains("credential-borne"), "{error}");
+        let (restarted, _) = start_again(db, dir.path(), None).await.unwrap();
         assert_eq!(restarted.policy_mgr.get_current().vinst(), vinst);
         assert!(!crate::attr_refresh::credential(&restarted, "attrfile"));
         assert!(!revoked(&restarted, node, visa).await, "the visa is kept");
@@ -2905,8 +2948,7 @@ pub(crate) mod tests {
             &[("svc:web", 80), ("svc:mail", 25)],
             Some(("user.color", "red")),
         );
-        let (restarted, _start, installed) = start_again(db, dir.path(), Some(file)).await;
-        installed.unwrap();
+        let (restarted, _) = start_again(db, dir.path(), Some(file)).await.unwrap();
         assert_eq!(restarted.policy_mgr.get_current().vinst(), vinst + 1);
         assert!(
             reauth_recorded(&restarted, vinst + 1).await,
@@ -2918,8 +2960,10 @@ pub(crate) mod tests {
     /// `brokenfile`, whose file is then removed from this host, so its state
     /// cannot be built. The client's visa rests on a queryable service's
     /// attribute (`by_claim` false) or on an `idp1` claim; the node's `core`
-    /// visa is its VS-API visa, which follows its join. `file` is the policy
-    /// file a start is given, and `stored` the policy record before it.
+    /// visa is its VS-API visa, which follows its join. The stored policy
+    /// also describes a link from the node to a second node, whose edge is
+    /// stored; `file` describes none. `file` is the policy file a start is
+    /// given, and `stored` the policy record before it.
     struct FallbackFixture {
         dir: tempfile::TempDir,
         db: Arc<FakeDb>,
@@ -2943,18 +2987,36 @@ pub(crate) mod tests {
         let idp1 = || idp1_spec("https://idp1-a.example");
         let broken = dir.path().join("brokenfile.json");
         std::fs::write(&broken, "{}").unwrap();
+        let peer: IpAddr = "fd5a:5052:3000::2".parse().unwrap();
+        let stored_file = allowing(
+            &[
+                attrfile_spec(3600),
+                TrustedServiceSpec {
+                    id: "brokenfile",
+                    ..attrfile_spec(3600)
+                },
+                idp1(),
+            ],
+            allow,
+        );
+        let link = crate::test_helpers::make_peering(node, peer, "link-np", Vec::new());
         asm.policy_mgr
-            .update_policy_from_container_bytes(allowing(
-                &[
-                    attrfile_spec(3600),
-                    TrustedServiceSpec {
-                        id: "brokenfile",
-                        ..attrfile_spec(3600)
-                    },
-                    idp1(),
-                ],
-                allow,
+            .update_policy_from_container_bytes(crate::test_helpers::with_peering(
+                &stored_file,
+                &link,
             ))
+            .await
+            .unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp(&peer.to_string(), "nb", "10.0.0.2:1"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        crate::db::LinkRepo::new(db.clone())
+            .add_edge(&node, &peer)
             .await
             .unwrap();
         give_team_claim(&asm, fixture_client(), !by_claim).await;
@@ -2984,16 +3046,17 @@ pub(crate) mod tests {
 
     /// A start over the fixture's store with its policy file that stops after
     /// the policy manager comes up, before the restore: it died in between.
-    async fn start_dying_before_the_restore(fixture: &FallbackFixture) -> StartPolicy {
+    async fn start_dying_before_the_restore(fixture: &FallbackFixture) -> Started {
         let (asm, event_rx, start) = crate::assembly::tests::new_assembly_starting(
             fixture.db.clone(),
             Some(fixture.file.clone()),
             fixture.dir.path().to_path_buf(),
         )
-        .await;
+        .await
+        .expect("the policy manager comes up");
         std::mem::forget(event_rx);
         drop(asm);
-        start
+        Started::of(&start)
     }
 
     /// The fallback: a start with a policy file over a stored policy that
@@ -3004,9 +3067,9 @@ pub(crate) mod tests {
     /// start says which service failed.
     async fn assert_fallback(by_claim: bool) {
         let fixture = fallback_fixture(by_claim).await;
-        let (restarted, start, installed) =
-            start_again(fixture.db, fixture.dir.path(), Some(fixture.file)).await;
-        installed.unwrap();
+        let (restarted, start) = start_again(fixture.db, fixture.dir.path(), Some(fixture.file))
+            .await
+            .unwrap();
         assert!(
             revoked(&restarted, fixture.node, fixture.visa).await,
             "the attribute visa"
@@ -3015,7 +3078,7 @@ pub(crate) mod tests {
             !revoked(&restarted, fixture.node, fixture.core).await,
             "the node's core visa"
         );
-        let StartPolicy::Fallback { why, .. } = start else {
+        let Started::Fallback(why) = start else {
             panic!("not the fallback: {start:?}");
         };
         assert!(why.contains("brokenfile"), "{why}");
@@ -3030,12 +3093,13 @@ pub(crate) mod tests {
         for by_claim in [false, true] {
             let fixture = fallback_fixture(by_claim).await;
             let first = start_dying_before_the_restore(&fixture).await;
-            assert!(matches!(first, StartPolicy::Fallback { .. }), "{first:?}");
-            let (restarted, start, installed) =
-                start_again(fixture.db, fixture.dir.path(), Some(fixture.file)).await;
-            installed.unwrap();
+            assert!(matches!(first, Started::Fallback(_)), "{first:?}");
+            let (restarted, start) =
+                start_again(fixture.db, fixture.dir.path(), Some(fixture.file))
+                    .await
+                    .unwrap();
             assert!(
-                matches!(start, StartPolicy::Fallback { .. }),
+                matches!(start, Started::Fallback(_)),
                 "by_claim {by_claim}: {start:?}"
             );
             assert!(
@@ -3063,13 +3127,13 @@ pub(crate) mod tests {
             "the old policy"
         );
 
-        let (_restarted, _start, installed) = start_again(
+        start_again(
             fixture.db.clone(),
             fixture.dir.path(),
             Some(fixture.file.clone()),
         )
-        .await;
-        installed.unwrap();
+        .await
+        .unwrap();
         let file_phash = crate::loaded_policy::hash_container(&fixture.file).unwrap();
         assert_eq!(
             stored_policy(&fixture.db).await,
@@ -3091,9 +3155,14 @@ pub(crate) mod tests {
             Some(fixture.file.clone()),
             fixture.dir.path().to_path_buf(),
         )
-        .await;
+        .await
+        .expect("the policy manager comes up");
         std::mem::forget(event_rx);
-        assert!(matches!(start, StartPolicy::Fallback { .. }), "{start:?}");
+        assert!(
+            matches!(start, StartPolicy::Fallback { .. }),
+            "{:?}",
+            Started::of(&start)
+        );
         asm.actor_mgr.refresh_state().await.unwrap();
         let asm = Arc::new(asm);
         let nodes = asm.actor_mgr.list_node_addrs().await.unwrap();
@@ -3150,14 +3219,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_a_fallback_tears_down_a_node_the_file_rejects() {
         let fixture = fallback_fixture(true).await;
-        let (restarted, start, installed) = start_again(
+        let (restarted, start) = start_again(
             fixture.db,
             fixture.dir.path(),
             Some(rejecting_fallback_file()),
         )
-        .await;
-        installed.unwrap();
-        assert!(matches!(start, StartPolicy::Fallback { .. }), "{start:?}");
+        .await
+        .unwrap();
+        assert!(matches!(start, Started::Fallback(_)), "{start:?}");
         assert!(
             restarted
                 .actor_mgr
@@ -3175,9 +3244,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_a_fallback_records_its_reauth_obligation() {
         let fixture = fallback_fixture(false).await;
-        let (restarted, _start, installed) =
-            start_again(fixture.db, fixture.dir.path(), Some(fixture.file)).await;
-        installed.unwrap();
+        let (restarted, _) = start_again(fixture.db, fixture.dir.path(), Some(fixture.file))
+            .await
+            .unwrap();
         let vinst = fixture.stored.1 + 2;
         assert_eq!(restarted.policy_mgr.get_current().vinst(), vinst);
         assert!(
@@ -3187,29 +3256,34 @@ pub(crate) mod tests {
     }
 
     /// The fallback is an install, so it refuses a kind change against the
-    /// stored policy's declarations: the stored policy declares the
-    /// queryable `attrfile` and a service that cannot be built, and the
-    /// policy file declares `attrfile` as OIDC. The start fails with the
-    /// kind error, and the stored policy, the actors and the visa are as
-    /// they were.
+    /// stored policy's declarations, and it refuses it before the start
+    /// writes anything. The stored policy declares the queryable `attrfile`
+    /// and a service that cannot be built; the policy file declares
+    /// `attrfile` as OIDC, describes no link between the fixture's nodes and
+    /// denies the client's visa on what the client holds, so a restore under
+    /// it would drop their edge and revoke the visa. The start fails with
+    /// the kind error, and the stored policy, the edge, the visa and the
+    /// actors are as they were, as a plain restart then finds them.
     #[tokio::test]
-    async fn test_a_fallback_changing_a_services_kind_fails() {
+    async fn test_a_fallback_changing_a_services_kind_fails_before_it_writes() {
         let fixture = fallback_fixture(false).await;
-        let as_oidc = TrustedServiceSpec {
-            api: "oidc",
-            oidc: Some(zpr::policy_types::OidcConfig {
-                issuer: "https://attrfile.example".to_string(),
-                ..crate::test_helpers::make_test_oidc_config()
-            }),
-            ..attrfile_spec(3600)
-        };
-        let file = allowing(&[as_oidc], ("user.color", "red"));
-        let (restarted, start, installed) =
-            start_again(fixture.db.clone(), fixture.dir.path(), Some(file)).await;
-        assert!(matches!(start, StartPolicy::Fallback { .. }), "{start:?}");
-        let error = installed.expect_err("the start fails").to_string();
+        let file = allowing(
+            &[attrfile_as_oidc(), idp1_spec("https://idp1-a.example")],
+            ("user.team", "green"),
+        );
+        let error = start_refused(fixture.db.clone(), fixture.dir.path(), Some(file)).await;
         assert!(error.contains("credential-borne"), "{error}");
         assert_eq!(stored_policy(&fixture.db).await, fixture.stored);
+        let edges = crate::db::LinkRepo::new(fixture.db.clone())
+            .list_edges()
+            .await
+            .unwrap();
+        assert_eq!(edges.len(), 1, "the edge is kept: {edges:?}");
+
+        std::fs::write(fixture.dir.path().join("brokenfile.json"), "{}").unwrap();
+        let (restarted, _) = start_again(fixture.db.clone(), fixture.dir.path(), None)
+            .await
+            .unwrap();
         assert!(
             !revoked(&restarted, fixture.node, fixture.visa).await,
             "the visa is kept"
@@ -3226,13 +3300,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_a_fallbacks_record_is_an_install() {
         let fixture = fallback_fixture(false).await;
-        let (restarted, _start, installed) = start_again(
+        let (restarted, _) = start_again(
             fixture.db.clone(),
             fixture.dir.path(),
             Some(fixture.file.clone()),
         )
-        .await;
-        installed.unwrap();
+        .await
+        .unwrap();
         let vinst = fixture.stored.1 + 2;
         let page = restarted.journal.page(10, None);
         assert!(
@@ -3267,9 +3341,8 @@ pub(crate) mod tests {
             let (asm, _attrs, node, visa) = attr_visa_fixture(db.clone(), dir.path()).await;
             let vinst = asm.policy_mgr.get_current().vinst();
             let position = asm.journal.position();
-            let (restarted, start, installed) = start_again(db, dir.path(), file).await;
-            installed.unwrap();
-            assert_eq!(start, StartPolicy::Current);
+            let (restarted, start) = start_again(db, dir.path(), file).await.unwrap();
+            assert_eq!(start, Started::Current);
             assert_eq!(restarted.policy_mgr.get_current().vinst(), vinst);
             assert_eq!(restarted.journal.position(), position, "no install");
             assert!(!revoked(&restarted, node, visa).await, "the visa is kept");
@@ -3282,10 +3355,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("attrfile.json"), "{}").unwrap();
         let file = attr_policy(3600);
-        let (restarted, start, installed) =
-            start_again(Arc::new(FakeDb::new()), dir.path(), Some(file.clone())).await;
-        installed.unwrap();
-        assert_eq!(start, StartPolicy::Current);
+        let (restarted, start) =
+            start_again(Arc::new(FakeDb::new()), dir.path(), Some(file.clone()))
+                .await
+                .unwrap();
+        assert_eq!(start, Started::Current);
         assert_eq!(restarted.policy_mgr.get_current().vinst(), 1);
         assert_eq!(
             restarted.policy_mgr.get_current_container().as_bytes(),

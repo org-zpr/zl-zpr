@@ -406,12 +406,16 @@ For the J4 and J5 plans to take in before they start:
   journal, except on a fresh store. When the stored policy cannot be
   built, the start comes up on the file's policy and installs it the same
   way, over the stored policy's declarations with every service rebuilt.
+  Either install is prepared before the start writes anything, so a
+  refusal from its inputs leaves the store as it was; a store failure
+  after the fallback's restore is liveness.
 - **A refresh's commit is bounded by its answer's validity**
   (`Journal::commit_bounded`): an attempt after it commits the
   supersession. Only the refresh is bounded; a connect, join or
   reauthorize could take a bound later if one is found to need it.
 - **The identity invalidations are compacted** below the oldest held
-  enrichment, with a floor; lookup identities carry their issuer.
+  enrichment that can still be fresh, with a floor; lookup identities
+  carry their issuer.
 - **Liveness.** A short-lived answer is refreshed from half its
   validity; the refresh queue goes by validity before address
   (org-zpr/zl-zipline#375); a node's hanging revocations no longer hold

@@ -1628,13 +1628,19 @@ to the control path keeps them passing:
     carries, kept as the latest position per identity (memory only). It
     also invalidates each stored actor that carries one, since a notice
     may name a key that is not a lookup identity. At each notice the
-    entries at or below the position the oldest held enrichment began at
-    are dropped, since they change no held verdict, and the latest of them
-    becomes a floor every identity counts as invalidated at, so an
-    enrichment in flight that began before a dropped entry is still
-    refused and asked again (J6b). The map holds only the notices since
-    the oldest held enrichment, none while no enrichment is held, with no
-    new map or per-writer state;
+    entries at or below the position the oldest held enrichment that can
+    still be fresh began at are dropped, since they change no held
+    verdict, and the latest of them becomes a floor every identity counts
+    as invalidated at, so an enrichment in flight that began before a
+    dropped entry is still refused and asked again (J6b). An enrichment
+    past its validity, or with none, can never be fresh again (its verdict
+    is "past validity" whatever the invalidations, and nothing extends
+    it), so it holds nothing; its verdict may become "fetched before a
+    change", and both mean "enrich again". The map holds only the notices
+    since the oldest held enrichment that can still be fresh, none while
+    there is none, with no new map or per-writer state. An actor that
+    cannot be refreshed (an expired credential identity) holds it for at
+    most its enrichment's remaining validity;
   - a provider flush names a credential-borne service, through the
     validation position of the claims the enrichment used;
   - a logout written without re-enrichment names the actor.
@@ -1900,7 +1906,36 @@ to the control path keeps them passing:
   record's write in the install's own commit apply to it from their one
   path. An install the start cannot carry out fails the start, and the
   stored policy stays current. A fresh store starts on the file; a plain
-  restart, or the stored container, installs nothing. Before this the
+  restart, or the stored container, installs nothing.
+
+  **The start refuses before it writes.** On a policy change at start,
+  every refusal the install makes from its inputs comes before the start
+  writes anything: the kind refusal, a container that does not validate,
+  and a candidate that cannot be built (a trusted service, a peer).
+  `PolicyMgr::start` prepares the install, under the stored policy or the
+  fallback alike, before it returns, so before the state
+  synchronization, the topology restore and every other start write;
+  `install_at_start` only submits the prepared install. Its log position
+  is read at the submit: before the applier's first submit nothing has
+  been applied and no source invalidated, so it equals the position at
+  the prepare. A refusal fails the start with the store as it was.
+  Accepted after this rule:
+  - store failures after the restore (the install's plan cannot read its
+    inputs, or its commit errors). Under the fallback the restore has then
+    already run under the file's policy: restored visas it denies are
+    revoked and the edges it does not describe are deleted. That is
+    liveness: a revoked visa is requested again, edges come back from
+    link-state reports, and link-state drift is liveness under the
+    settled rule;
+  - hostname claims, which the state synchronization reconciles under
+    the running policy's service names. It rebuilds them from scratch at
+    every start, so the next start redoes it.
+  Doing the restore's edge deletion and its judgment in the install's
+  commit instead would have to tell the install's plan it is a fallback,
+  and would reshape the restore; it would add only the store-failure
+  case, which is liveness.
+
+  Before this the
   start built the file's policy with no previous state: no diff, no kind
   refusal, and restored visas judged on claims a reused name no longer
   vouched for, until the start's change deadlines.

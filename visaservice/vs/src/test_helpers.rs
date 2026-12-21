@@ -913,6 +913,34 @@ pub fn make_peering(node_a: IpAddr, node_b: IpAddr, link_id: &str, attrs: Vec<At
     }
 }
 
+/// The policy container `container` with its policy's topology replaced by
+/// the one link `peering`: a policy built for other ends that also describes
+/// a link.
+pub fn with_peering(container: &[u8], peering: &Peering) -> Vec<u8> {
+    let options = capnp::message::ReaderOptions::new();
+    let held = capnp::serialize::read_message(container, options).unwrap();
+    let held = held
+        .get_root::<capnp_policy::policy_container::Reader>()
+        .unwrap();
+    let policy = capnp::serialize::read_message(held.get_policy().unwrap(), options).unwrap();
+    let mut msg = capnp::message::Builder::new_default();
+    msg.set_root(policy.get_root::<capnp_policy::policy::Reader>().unwrap())
+        .unwrap();
+    {
+        let policy = msg.get_root::<capnp_policy::policy::Builder>().unwrap();
+        let mut topo = policy.init_topology(1);
+        peering.write_to(&mut topo.reborrow().get(0));
+    }
+    let mut bytes = Vec::new();
+    capnp::serialize::write_message(&mut bytes, &msg).unwrap();
+    make_container_bytes(
+        held.get_zplc_ver_major(),
+        held.get_zplc_ver_minor(),
+        held.get_zplc_ver_patch(),
+        &bytes,
+    )
+}
+
 /// Build the container bytes of a policy whose topology is the given peerings
 /// (an empty slice gives a valid policy with no topology).
 pub fn policy_with_peerings(peerings: &[Peering]) -> Vec<u8> {
