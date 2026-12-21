@@ -1582,8 +1582,7 @@ The master plan that sequenced the build is retired; its full text is
   missed two writers in review. It finds its deadlines in state at every pass, so a restart
   stores nothing and loses nothing, and its first pass counts as a cadence
   pass, so it asks again at once for the re-authentications a restart
-  lost. It still kicks the revocation
-  reconciler at the cadence, until J5b deletes it. An expired adapter, or
+  lost. An expired adapter, or
   an actor overdue on a re-authentication, is queued as a disconnect that
   names the session the housekeeper read and the deadline it found the
   actor past (`Disconnect::due`): the plan supersedes it unless the actor

@@ -369,9 +369,12 @@ with one of two bodies:
 | `{}` | **Everything changed.** Equivalent to `DELETE /admin/services/{id}/cache`: what every actor holds from this source is unknown from the notice's log position on, so the visa path refuses those actors until the housekeeper has re-queried them; actors behind live visas get a change deadline. |
 | `{"identities": [{"user.sub": "…"}, {"device.zpr.adapter.cn": "…"}]}` | **These actors changed.** Each entry is one identity pair. What this source answers for that identity, and what every connected actor carrying the pair holds from it, is unknown from the notice on, for those actors alone, each with a change deadline. Other actors are untouched. |
 
-Responses: `202` accepted (the operation is queued; the outcome is logged, as
-for the cache flush), `400` malformed, `403` key lacks permission, `404` no such
-trusted service. A trusted service that cannot be queried (an OIDC provider,
+The handler waits for the operation's outcome on the control journal, as the
+cache flush does. Responses: `202` the notice was applied (the actors it names
+are unknown from here on), `400` malformed, `403` key lacks permission, `404`
+no such trusted service (or the policy no longer declares it), `409` the
+operation was superseded or rejected and changed nothing (send it again),
+`500` the operation failed (the error is logged). A trusted service that cannot be queried (an OIDC provider,
 whose claims arrive with a credential) can only be invalidated as a whole: it
 answers `400` to an `identities` body, changing nothing
 ([#322](https://github.com/org-zpr/zl-zipline/issues/322)).
@@ -492,8 +495,10 @@ path (docs/VS_CONTROL_JOURNAL.md, "Attribute refresh"):
   unknown until a refresh lands; each refresh result re-checks and revokes
   live visas in its own commit, and a change deadline revokes what no
   refresh met;
-- on error the actor stays unknown and is denied, and the refresher tries
-  again with backoff.
+- a failed refresh changes nothing held: an actor refreshed ahead of expiry
+  keeps what it holds until its validity ends, an actor already unknown
+  (expired, or named by a notice or flush) stays unknown and is denied, and
+  the refresher tries again with backoff.
 
 ---
 

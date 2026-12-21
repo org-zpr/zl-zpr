@@ -210,8 +210,8 @@ An installed link is not yet a usable one: the router routes over it only
 once both ends report it up (see "Link-state reports" below). Every install
 path — `install_join_links`, `restore_from_state` and `apply_policy_links`
 — starts a link down until then. A join's edges are written in the join's
-own commit, so a failed write fails the join whole and leaves no edge
-missing from both the router and the store (until the control journal,
+own commit, so a commit the store refuses fails the join whole and leaves
+no edge missing from both the router and the store (until the control journal,
 org-zpr/zl-zipline#354, a failed `add_linked_node` was only logged).
 
 One caveat, documented in the code as a TODO:

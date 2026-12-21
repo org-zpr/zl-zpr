@@ -1300,8 +1300,11 @@ restart that drops the login and prompts the resident agent again.
   visa-service nonce from `getLoginNonce`
   ([zl-zipline#232](https://github.com/org-zpr/zl-zipline/issues/232)).
 - **Authentication-expiry sweep and real `revokeAuthentication`** —
-  `vs/src/auth_sweep.rs`, one batched revoke per docking node, removal only on
-  a positive ack, and a concurrent renewal wins (zipline#44). It covers
+  `vs/src/auth_sweep.rs`: the housekeeper queues each expired adapter as a
+  disconnect on the control journal, which removes it in its commit and
+  leaves the revocation for the node's VSS worker to send until acked; a
+  renewal that lands first wins, since the disconnect's plan checks the
+  actor is still past its deadline (zipline#44). It covers
   adapter actors only; since zl-zipline#234 none dock, and a Zode acks a
   `revokeAuthentication` as a no-op (`vss_worker::process_revoke_auth`).
 - **Renewal timing** — `actor_renewal.rs`: the renewal deadline at

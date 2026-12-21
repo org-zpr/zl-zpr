@@ -259,9 +259,13 @@ actor (the `reauthorize` target is the calling node's address):
   judgment and re-authentication request then cover
   ([zl-zipline#247](https://github.com/org-zpr/zl-zipline/issues/247)). The
   identity token is minted in the plan, for the actor it writes. An actor
-  write is one transaction (zl-zipline#327), so a commit that fails leaves
-  the stored actor as it was; the applier waits out a store that refuses
-  writes, and the operation lands whole once it accepts.
+  write is one transaction (zl-zipline#327): the applier waits out a store
+  that refuses the transaction, which leaves the stored actor as it was, and
+  the operation lands whole once the store accepts it. A commit the store
+  answers with an error may have landed in part (MULTI/EXEC does not undo
+  the commands that ran), so the applier applies nothing in memory and stops
+  until a restart (docs/VS_CONTROL_JOURNAL.md, "A commit lands whole or the
+  applier stops").
 - **Role kept.** The node role is fixed at connect: if the policy re-run no
   longer matches a node join policy (say the only one needs the user attribute
   a logout drops), the actor stays a node and gets the services a node would
@@ -450,8 +454,9 @@ reauth_deadline`), then asks each connected node over the VSS-API
 the new generation; the housekeeper asks again, at its cadence, actors
 still owing, and once the deadline passes it revokes whoever has not
 re-authenticated —
-adapters through the batched `revokeAuthentication`, nodes by disconnect
-(zipline#123). Authenticating under the newest generation satisfies all older
+adapters by a disconnect whose commit removes them and whose revocation the
+node's VSS worker sends (`revokeAuthentication`) until acked, nodes by
+disconnect (zipline#123). Authenticating under the newest generation satisfies all older
 obligations, so a stream of installs cannot postpone enforcement. This is how
 a bootstrap key removed from policy takes effect for a connected actor:
 within one `reauth_deadline` of the install. Node culling at visa-service
@@ -1152,8 +1157,9 @@ is easy to audit; revisit only if install-time load matters.
 
 **Enforcement is by deadline, not by reply.** The install records `(V = new
 policy generation, T = now + reauth_deadline)`; once `now > T`, any actor
-whose `zpr.vinst < V` is revoked — adapters through the batched
-`revokeAuthentication`, nodes by disconnect. A rejection does not revoke
+whose `zpr.vinst < V` is disconnected by the housekeeper — an adapter
+removed in the commit and its `revokeAuthentication` delivered until acked,
+a node by disconnect. A rejection does not revoke
 early: the actor stays until `T` and a retry may still succeed. With several
 installs the earliest unmet deadline applies, and authenticating under the
 newest generation satisfies all older ones, so a stream of installs cannot
@@ -1612,8 +1618,9 @@ valid until they expired. The decisions (operator, 2026-11-20, approach A):
   in-progress mark. The obligation and the full sweep are gone: a join
   (`journal::join`) or a reauthorize that drops an attribute judges the
   actor's live visas in its own commit and revokes those the new actor no
-  longer allows, and an actor write is one transaction, so a failed write
-  changes nothing and needs no repair. A refresh result that drops a value
+  longer allows, in one transaction: one the store refuses changes nothing,
+  and one that may have landed in part stops the applier until a restart,
+  so neither needs a repair. A refresh result that drops a value
   does the same (`docs/VS_CONTROL_JOURNAL.md`, "A join revokes what the
   attributes it drops allowed, in its commit", "Refresh results and
   deadlines are operations").

@@ -898,12 +898,14 @@ actor; DNS answers for the old holder end within the cache TTL (DNS.md).
 **A revocation the visa service owes is not kept only in memory.** Every
 write that can make live visas unacceptable, a disconnect and a policy
 install included, writes their revoke records in the same transaction as
-the write itself, so a failed write leaves both undone and a landed one
-both done, across a crash and a restart. The visa service's control
-journal makes this so: one applier runs every such write as an operation,
-committed whole or not at all; a commit the store answers with an error
-stops the applier until a restart, so nothing is applied over a commit
-that may have landed in part (docs/VS_CONTROL_JOURNAL.md, "A commit lands
+the write itself, so a write the store refuses leaves both undone and a
+landed one both done, across a crash and a restart. The visa service's
+control journal makes this so: one applier runs every such write as an
+operation in one MULTI/EXEC. A store that refuses the transaction (out of
+memory, read-only, the fence) refuses all of it, and the applier waits that
+out. MULTI/EXEC does not undo the commands that ran when one inside it
+fails, so a commit the store answers with an error may have landed in part:
+the applier then applies nothing in memory and stops until a restart (docs/VS_CONTROL_JOURNAL.md, "A commit lands
 whole or the applier stops"). A policy install is one operation, so a
 policy whose write landed with its reply lost is in force with its
 revocations, and a retry with the same identity gets its outcome. Until
@@ -1072,16 +1074,17 @@ not read the RFCs as a description of current guarantees.
   expiry kept forwarding after it.
 - **Authentication expiry is enforced, not just recorded.** The visa
   service's housekeeper, which keeps these deadlines on one timer and queues
-  each as a disconnect on the control journal, revokes the authentication of every connected adapter
-  whose expiration has passed and drops the actor, batched one
-  `revokeAuthentication` per docking node and removed only on a positive ack,
-  so a transport outage defers rather than half-removes. The node honors the
-  revocation through its normal disconnect path. The housekeeper also enforces
+  each as a disconnect on the control journal, drops every connected adapter
+  whose expiration has passed in that disconnect's commit, whether or not
+  its node answers. The revocation is then desired state: the node's VSS
+  worker sends it as `revokeAuthentication`, one actor per call, until the
+  node acks it, so a transport outage delays the notice, not the removal.
+  The node honors the revocation through its normal disconnect path. The housekeeper also enforces
   install-driven re-authentication (zipline#123): a policy install records the
   new generation and a deadline, the housekeeper re-sends `requestAuthentication` to
   actors still authenticated under an older generation, and once the deadline
-  passes it revokes them — adapters through the same batched
-  `revokeAuthentication`, nodes by disconnect. This is what makes the
+  passes it disconnects them the same way: adapters removed in the commit
+  and their revocation delivered until acked, nodes by disconnect. This is what makes the
   identity-lifetime rule above an enforced bound rather than a stored value.
   Since zl-zipline#234 no adapter docks on a Zode, so a Zode acknowledges a
   `revokeAuthentication` without acting on it (`process_revoke_auth`), and
