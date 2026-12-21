@@ -57,12 +57,31 @@ fn configures(msgs: &[NodeMsg]) -> usize {
 }
 
 /// Start a visa service for `net` and join the relay, `a` and `b`; wait
-/// until `a` and `b` hold their first configuration, services and topology.
+/// until `a` and `b` hold their first configuration, services and topology,
+/// and every node holds each visa issued for it so far (its sessions'
+/// VS-API visas). A test then changes how a node answers with nothing of
+/// the join still on its way: a visa push still to come would otherwise
+/// meet a stub told to hang, and hold the worker for its RPC timeout
+/// before the send the test waits for.
 async fn joined(net: &Net) -> (Harness, Vec<NodeConn>) {
     let h = Harness::start(net).await;
     let nodes = h.join_all(net, &["relay", "a", "b"]).await;
     for conn in &nodes[1..] {
         wait_delivered(&conn.vss).await;
+    }
+    for conn in &nodes {
+        crate::test_harness::eventually(
+            &format!("{} holds every visa issued for it", conn.addr),
+            || async {
+                h.asm
+                    .visa_mgr
+                    .get_pending_visas_for_node(&conn.addr)
+                    .await
+                    .is_ok_and(|pending| pending.is_empty())
+                    .then_some(())
+            },
+        )
+        .await;
     }
     (h, nodes)
 }
