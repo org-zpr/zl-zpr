@@ -403,7 +403,9 @@ For the J4 and J5 plans to take in before they start:
   Source ids stay bare; the start comes up on the stored policy and
   installs a differing file through the install operation before it
   listens. The start no longer writes the policy record outside the
-  journal, except on a fresh store or under the fallback.
+  journal, except on a fresh store. When the stored policy cannot be
+  built, the start comes up on the file's policy and installs it the same
+  way, over the stored policy's declarations with every service rebuilt.
 - **A refresh's commit is bounded by its answer's validity**
   (`Journal::commit_bounded`): an attempt after it commits the
   supersession. Only the refresh is bounded; a connect, join or

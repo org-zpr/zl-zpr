@@ -906,10 +906,10 @@ to the control path keeps them passing:
     that key;
   - startup, before the service takes requests: the loads and their
     clean-ups, the culled nodes' teardown, the visa service's own adapter
-    and the hostname backfill, and the policy record on a fresh store or
-    under the start's fallback. A policy file that differs from the stored
-    policy is written by its install's commit ("A policy change at start
-    is an install"). A failed startup write fails the start.
+    and the hostname backfill, and the policy record on a fresh store. A
+    policy file that differs from the stored policy, the start's fallback
+    included, is written by its install's commit ("A policy change at
+    start is an install"). A failed startup write fails the start.
   The old process stops at its first fenced write and exits at its next
   lock renewal (30 s), or at the lock's timeout (90 s) if its renewals fail
   with errors. Making the new process wait one renewal period before it
@@ -1697,8 +1697,9 @@ to the control path keeps them passing:
   is judged with its credential claims that are not fresh marked expired
   (`attr_refresh::judged`). **The start is the one exception:** it judges
   the visas it restores on the values stored, with nothing unknown
-  (`install::restored_visas_denied`), under the stored policy they were
-  issued under ("A policy change at start is an install"). Freshness is
+  (`install::restored_visas_denied`), under the policy it came up on: the
+  stored one they were issued under, or the policy file's under the
+  fallback ("A policy change at start is an install"). Freshness is
   memory only, so at a start every actor is unknown and every claim
   unfresh, and judged through the predicate every attribute visa would be
   revoked at every restart; the deadlines the start owes bound what it
@@ -1907,17 +1908,30 @@ to the control path keeps them passing:
   **The fallback.** If the stored policy's state cannot be built on this
   host (a trusted service cannot be configured, a peer does not resolve)
   and a policy file is given, the start comes up on the file's policy at
-  the next vinst, with a warning naming the failure, and judges the
-  restored visas as an install would if it rebuilt every trusted service
-  that policy declares: an end holding anything from a declared queryable
-  service is unknown, so its visas are revoked unjudged (core and
-  bootstrap visas aside), and every claim of a declared credential-borne
-  service is judged expired (`attr_refresh::judged_invalidating`). An
-  error reading the stored policy fails the start. The fallback's policy
-  record is written after its judgment is durable
-  (`install::install_at_start`), so a start that stops before then
-  repeats the fallback; a revocation of that judgment that cannot be
-  written fails the start, as nothing after the record would re-derive it.
+  the next vinst, unrecorded, with a warning naming the failure, judges
+  the restored visas under it as any start does, and then installs the
+  file through the install operation over the stored policy's
+  trusted-service declarations, with every service rebuilt: the
+  declarations are read from the stored policy without building it, and
+  no store is carried over. Everything else is the install's, from its
+  one path: the kind refusal, the unknown set (every holder of a rebuilt
+  queryable service), the judge (every claim of a rebuilt
+  credential-borne service judged expired), the teardown of a node or
+  adapter the file's policy rejects, the change deadlines, the
+  re-authentication obligation and the policy record, written in the
+  install's commit. So a start that stops before that commit repeats the
+  fallback, and a revocation the store refuses holds the commit back as
+  it holds any. Consequences: a kind change across the fallback fails the
+  start, and the stored policy stays current (clear the state, or declare
+  the service under a new id); the vinst advances by 2, as the start
+  comes up at the stored one + 1, never recorded and under which nothing
+  is issued before it listens, and installs at + 2; the file's trusted
+  services are built twice. An error reading the stored policy, or its
+  trusted-service declarations, fails the start. An earlier design judged
+  the restored visas by a fallback rule of its own and wrote the record
+  outside the journal; a second judge of one policy change missed the
+  re-authentication obligation, the teardown and the kind refusal, one
+  review at a time, so it was replaced by the install.
 
   **Why not a richer source id.** Two other designs put the service's
   identity into the source id that stored attributes carry: its kind, or

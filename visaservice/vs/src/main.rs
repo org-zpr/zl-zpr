@@ -510,7 +510,7 @@ async fn main() -> std::process::ExitCode {
             .await;
         }
     };
-    if let Err(e) = visa_reconciler::restore_topology(&asm, &node_addrs, &start_policy).await {
+    if let Err(e) = visa_reconciler::restore_topology(&asm, &node_addrs).await {
         return exit_after_startup_error(
             &format!("failed to restore topology state: {e}"),
             || local_set.run_until(js.shutdown()),
@@ -538,8 +538,8 @@ async fn main() -> std::process::ExitCode {
     // installed now, through the install operation, before the start's change
     // deadlines are computed under it and before the service listens
     // (`docs/VS_CONTROL_JOURNAL.md`, "A policy change at start is an install").
-    // Under the fallback, the file's policy is recorded now, after its
-    // judgment of the restored visas.
+    // Under the fallback, the file's policy, which the start came up on, is
+    // installed the same way, over the stored policy's declarations.
     if let Err(e) = journal::install::install_at_start(&asm, start_policy).await {
         return exit_after_startup_error(
             &format!("failed to install the policy file: {e}"),
@@ -1418,13 +1418,9 @@ mod restore_tests {
         }
         asm.topo_mgr.set_transit_nodes(&[]);
 
-        crate::visa_reconciler::restore_topology(
-            &asm,
-            &[a, b, c],
-            &crate::policy_mgr::StartPolicy::Current,
-        )
-        .await
-        .unwrap();
+        crate::visa_reconciler::restore_topology(&asm, &[a, b, c])
+            .await
+            .unwrap();
 
         let revoked = asm
             .visa_mgr
@@ -1461,13 +1457,9 @@ mod restore_tests {
         {
             asm.topo_mgr.remove_node(&node).await;
         }
-        crate::visa_reconciler::restore_topology(
-            &asm,
-            &[node],
-            &crate::policy_mgr::StartPolicy::Current,
-        )
-        .await
-        .unwrap();
+        crate::visa_reconciler::restore_topology(&asm, &[node])
+            .await
+            .unwrap();
         assert!(
             revoked(&asm, node, visa).await,
             "a restored visa its policy denies is kept"

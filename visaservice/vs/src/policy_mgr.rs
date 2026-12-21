@@ -471,13 +471,20 @@ pub enum StartPolicy {
     /// container, which differs, through the install operation before it
     /// listens (`journal::install::install_at_start`).
     Install(Vec<u8>),
-    /// The stored policy's state could not be built on this host (the
-    /// reason): it came up on the policy file's, and judges the visas it
-    /// restores as if every trusted service it declares were rebuilt. The
-    /// file's policy is recorded as the current one only once that judgment
-    /// is durable (`journal::install::install_at_start`), so a start that
-    /// stops before then repeats the fallback.
-    Fallback(String),
+    /// The stored policy's state could not be built on this host (`why`):
+    /// it came up on the policy file's (`container`) at the vinst after the
+    /// stored one, without recording it, and installs it through the
+    /// install operation over the stored policy's trusted-service
+    /// declarations (`declared`), carrying no store over, so every service
+    /// the file declares counts as rebuilt
+    /// (`journal::install::install_at_start`). The install's commit records
+    /// the file's policy, so a start that stops before it repeats the
+    /// fallback.
+    Fallback {
+        container: Vec<u8>,
+        declared: Vec<TrustedServiceDefinition>,
+        why: String,
+    },
 }
 
 impl PolicyMgr {
@@ -497,14 +504,16 @@ impl PolicyMgr {
     /// - the stored policy's state cannot be built on this host (a trusted
     ///   service cannot be configured, a peer does not resolve) and a policy
     ///   file is given: it comes up on the file's policy at the next vinst
-    ///   instead ([StartPolicy::Fallback]), and records it only after its
-    ///   judgment of the restored visas. An error reading the stored policy
-    ///   fails the start.
+    ///   instead, without recording it, and then installs the file through
+    ///   the install operation over the stored policy's trusted-service
+    ///   declarations, with every service rebuilt ([StartPolicy::Fallback]).
+    ///   An error reading the stored policy fails the start.
     ///
     /// ## Errors
     /// The store cannot be read; no policy is stored and no file given; the
-    /// policy file does not decode; or the policy the start comes up on
-    /// cannot be built.
+    /// policy file does not decode; the policy the start comes up on cannot
+    /// be built; or, for the fallback, the stored policy's trusted-service
+    /// declarations cannot be read.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         policy_file: Option<Vec<u8>>,
@@ -558,6 +567,7 @@ impl PolicyMgr {
         .hash_container_bytes()?
             != stored.phash;
         let loaded = Self::load_stored(&repo).await?;
+        let stored_policy = loaded.policy();
         match Self::from_stored(
             loaded,
             repo.clone(),
@@ -575,10 +585,20 @@ impl PolicyMgr {
             Ok(mgr) => Ok((mgr, StartPolicy::Current)),
             Err(e) => {
                 let why = format!("the stored policy cannot be built on this host: {e}");
-                warn!(target: MAIN, "{why}; starting on the policy file, judging the restored visas as if every trusted service it declares were rebuilt");
-                // The record is not written here: it marks the fallback as
-                // complete, so it is written after the fallback's judgment of
-                // the restored visas is durable (`install_at_start`).
+                warn!(target: MAIN, "{why}; starting on the policy file, and installing it with every trusted service it declares rebuilt");
+                // The declarations alone, with nothing built: the install
+                // judges the file against them (the kind refusal, the
+                // services it drops). They were checked when the policy was
+                // stored, so an error here is a stored policy this build no
+                // longer accepts, and fails the start: the kind refusal is
+                // never skipped.
+                let declared = trusted_service_definitions(&stored_policy).map_err(|e| {
+                    ServiceError::Internal(format!(
+                        "the stored policy's trusted-service declarations cannot be read: {e}"
+                    ))
+                })?;
+                // The record is not written here: the install's commit
+                // writes it (`install_at_start`).
                 let mgr = Self::on_policy_file(
                     container.clone(),
                     false,
@@ -592,7 +612,14 @@ impl PolicyMgr {
                     vs_addr,
                 )
                 .await?;
-                Ok((mgr, StartPolicy::Fallback(why)))
+                Ok((
+                    mgr,
+                    StartPolicy::Fallback {
+                        container: container.clone(),
+                        declared,
+                        why,
+                    },
+                ))
             }
         }
     }
@@ -637,8 +664,9 @@ impl PolicyMgr {
     /// A policy manager on the policy in `container_bytes`, at the vinst
     /// after the one stored in `repo` (1 on a fresh store). With `record`,
     /// the policy is stored as the current one; the start's fallback
-    /// ([StartPolicy::Fallback]) records it only after its judgment of the
-    /// restored visas is durable (`journal::install::install_at_start`).
+    /// ([StartPolicy::Fallback]) does not record it: its install records the
+    /// file's policy at the vinst after this one
+    /// (`journal::install::install_at_start`).
     ///
     /// ## Errors
     /// The store cannot be read or written; the container does not decode;
@@ -689,6 +717,7 @@ impl PolicyMgr {
             &ts_secrets_dir,
             &actor_reader,
             vs_addr,
+            &[],
             None,
         )
         .await?;
@@ -791,6 +820,7 @@ impl PolicyMgr {
             &ts_secrets_dir,
             &actor_reader,
             vs_addr,
+            &[],
             None,
         )
         .await?;
@@ -813,10 +843,18 @@ impl PolicyMgr {
     /// Prepare the install of the policy in `policy_container_bytes`, before
     /// the journal's queue: compile and validate it, give it the vinst after
     /// the current policy's, and build its candidate state (DNS, trusted-service
-    /// stores) against the current state. Network-bound, so it never runs on
-    /// the applier; it changes nothing, and a prepared install that is dropped
-    /// leaves nothing behind. The install operation (`journal::install`)
-    /// commits it only if the policy it was built on is still current.
+    /// stores). Network-bound, so it never runs on the applier; it changes
+    /// nothing, and a prepared install that is dropped leaves nothing behind.
+    /// The install operation (`journal::install`) commits it only if the
+    /// policy it was built on is still current.
+    ///
+    /// The candidate is built over trusted-service declarations it is
+    /// compared with (the kind refusal, the services it drops): with `over`
+    /// `None`, the current policy's, and each store whose declaration is
+    /// unchanged is carried over; with `over`, those declarations, and no
+    /// store is carried over, so every service the policy declares is
+    /// rebuilt. The start's fallback passes the stored policy's
+    /// ([StartPolicy::Fallback]).
     ///
     /// ### Errors
     /// The container does not decode or validate, a peer hostname does not
@@ -825,6 +863,7 @@ impl PolicyMgr {
     pub async fn prepare_install(
         &self,
         policy_container_bytes: Vec<u8>,
+        over: Option<&[TrustedServiceDefinition]>,
     ) -> Result<PreparedPolicy, ServiceError> {
         let mut loaded = LoadedPolicy::from_container(
             PolicyContainerBytes::from(policy_container_bytes),
@@ -834,6 +873,10 @@ impl PolicyMgr {
         let base_vinst = previous.policy.vinst();
         // Assigned while the policy Arc is still uniquely held.
         loaded.set_vinst(base_vinst + 1);
+        let (declared, carry) = match over {
+            None => (previous.ts_definitions.as_slice(), Some(previous.as_ref())),
+            Some(declared) => (declared, None),
+        };
         let candidate = Self::build_state(
             &self.resolver,
             &loaded,
@@ -841,7 +884,8 @@ impl PolicyMgr {
             &self.ts_secrets_dir,
             &self.actor_reader,
             self.vs_addr,
-            Some(&previous),
+            declared,
+            carry,
         )
         .await?;
         let phash = loaded.hash_container_bytes().map_err(|e| {
@@ -877,7 +921,7 @@ impl PolicyMgr {
         &self,
         policy_container_bytes: Vec<u8>,
     ) -> Result<u64, ServiceError> {
-        let prepared = self.prepare_install(policy_container_bytes).await?;
+        let prepared = self.prepare_install(policy_container_bytes, None).await?;
         let vinst = prepared.vinst();
         self.repo
             .set_current_policy(&prepared.loaded, false)
@@ -896,10 +940,16 @@ impl PolicyMgr {
     /// and the `Bytes`-backed container — both refcount bumps) so the caller can still
     /// persist it after resolution succeeds.
     ///
-    /// `previous` is the currently live state, when there is one, and is used only to
-    /// carry unchanged trusted-service stores forward. Refresher ownership transfer
-    /// and fresh spawns are deferred to [`CandidateState::commit`], which the caller
-    /// runs only after every remaining fallible step (DB write) has succeeded.
+    /// `declared` are the trusted-service declarations the candidate is
+    /// compared with: a service may not change its kind against them, and
+    /// those it no longer declares are its `removed`. `carry` is the live
+    /// state whose stores a declaration identical to its own carries forward;
+    /// with none, every declared service is rebuilt. An install passes the
+    /// live state for both ([Self::prepare_install]); a start passes neither.
+    /// Refresher ownership transfer and fresh spawns are deferred to
+    /// [`CandidateState::commit`], which the caller runs only after every
+    /// remaining fallible step (DB write) has succeeded.
+    #[allow(clippy::too_many_arguments)]
     async fn build_state(
         resolver: &PolicyResolver,
         loaded: &LoadedPolicy,
@@ -907,7 +957,8 @@ impl PolicyMgr {
         ts_secrets_dir: &Path,
         actor_reader: &db::ActorReader,
         vs_addr: IpAddr,
-        previous: Option<&PolicyState>,
+        declared: &[TrustedServiceDefinition],
+        carry: Option<&PolicyState>,
     ) -> Result<CandidateState, ServiceError> {
         let policy = loaded.policy();
         let resolved_peers_by_node = resolver.resolve_topology(&policy).await?;
@@ -937,11 +988,9 @@ impl PolicyMgr {
         let mut to_spawn = Vec::new();
         let mut rebuilt = Vec::new();
         for definition in &ts_definitions {
-            let declared = previous.and_then(|prev| {
-                prev.ts_definitions
-                    .iter()
-                    .find(|prev_def| prev_def.id() == definition.id())
-            });
+            let prev_def = declared
+                .iter()
+                .find(|prev_def| prev_def.id() == definition.id());
             // A trusted service keeps its kind (queryable or credential-borne)
             // under one id: the freshness rules of the two kinds differ (a
             // queryable service's answers are refreshed, a credential-borne
@@ -949,7 +998,7 @@ impl PolicyMgr {
             // mix them for the attributes actors already hold from it. So an
             // install that changes it is refused here, before it is queued.
             // A change of backend within one kind is a rebuild.
-            if let Some(prev_def) = declared
+            if let Some(prev_def) = prev_def
                 && prev_def.is_queryable() != definition.is_queryable()
             {
                 return Err(ServiceError::Param(format!(
@@ -959,19 +1008,19 @@ impl PolicyMgr {
                     definition.kind_name()
                 )));
             }
-            let reusable = declared.and_then(|prev_def| {
-                previous
-                    .filter(|_| prev_def == definition)
-                    .and_then(|prev| {
-                        prev.trusted_services
-                            .iter()
-                            .find(|store| store.get_source_id() == definition.id())
-                            .cloned()
-                    })
-            });
+            // Reused only under a declaration identical to the one the
+            // carried state built its store from.
+            let reusable = carry
+                .filter(|prev| prev.ts_definitions.contains(definition))
+                .and_then(|prev| {
+                    prev.trusted_services
+                        .iter()
+                        .find(|store| store.get_source_id() == definition.id())
+                        .cloned()
+                });
             match reusable {
                 Some(store) => {
-                    if let Some(prev) = previous {
+                    if let Some(prev) = carry {
                         if let Some(oidc) = prev
                             .oidc_services
                             .iter()
@@ -1019,16 +1068,12 @@ impl PolicyMgr {
                 }
             }
         }
-        let removed = previous
-            .map(|prev| {
-                prev.ts_definitions
-                    .iter()
-                    .map(|prev_def| prev_def.id())
-                    .filter(|id| !ts_definitions.iter().any(|def| def.id() == *id))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let removed = declared
+            .iter()
+            .map(|prev_def| prev_def.id())
+            .filter(|id| !ts_definitions.iter().any(|def| def.id() == *id))
+            .map(str::to_string)
+            .collect();
         Ok(CandidateState {
             state: Arc::new(PolicyState {
                 policy,
@@ -1469,7 +1514,7 @@ mod tests {
         // Change only the FILE declaration: the OIDC store must be carried
         // over, only attrfile's is rebuilt.
         let changed = make_trusted_services_policy(&[oidc_spec(), file_spec(7200)]);
-        let prepared = mgr.prepare_install(changed).await.unwrap();
+        let prepared = mgr.prepare_install(changed, None).await.unwrap();
         assert_eq!(
             prepared.changed_sources(),
             vec!["attrfile".to_string()],
