@@ -1656,7 +1656,10 @@ to the control path keeps them passing:
   plan's waits (the docked adapters, the registration, the holds), with the
   time read then: time is the one input that can move while it waits, so
   an answer that expired meanwhile writes nothing and re-runs no node
-  approval. The refresher reads the journal's position before its snapshot
+  approval. Its commit reads the time again at every attempt: one made
+  after the answer's validity, while the store refused the earlier ones,
+  commits the refresh's supersession instead (`Journal::commit_bounded`;
+  J6b). The refresher reads the journal's position before its snapshot
   of the published stores, so an install that rebuilds a store after the
   snapshot is after the position, and the replaced store's answer is not
   admitted.

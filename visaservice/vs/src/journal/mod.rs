@@ -71,7 +71,7 @@ use admin_api_types::{JournalEntry, JournalInvalidated, JournalPage};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::assembly::Assembly;
 use crate::db::{DbConnection, DbOp, Fenced, JournalRepo, LockDescriptor};
@@ -377,6 +377,15 @@ pub(crate) enum Invalidated {
     /// The visas whose paths cross these links, each an unordered pair of
     /// node addresses, and how many.
     Links(Vec<(IpAddr, IpAddr)>, u64),
+}
+
+/// What a plan decided on holds until ([Journal::commit_bounded]).
+pub(crate) struct Bound {
+    /// When it stops holding.
+    pub until: SystemTime,
+    /// The outcome an attempt at or after `until` commits instead: the
+    /// plan's supersession.
+    pub past: Outcome,
 }
 
 /// Where the callers of a pending operation wait for its outcome: shared, so
@@ -702,18 +711,70 @@ impl Journal {
         outcome: Outcome,
         reply: Option<Reply>,
         about: About,
-        mut ops: Vec<DbOp>,
+        ops: Vec<DbOp>,
         stamp: Option<&(dyn Fn() -> Result<DbOp, StoreError> + Sync)>,
     ) -> Result<Committed, StoreError> {
-        let committed = Committed {
+        self.commit_attempts(op, outcome, reply, about, ops, stamp, None)
+            .await
+    }
+
+    /// [Self::commit] for a plan decided on something that holds only until
+    /// `bound.until` (a refresh result: its answer's validity). Every attempt
+    /// reads the time: one at or after the bound commits `bound.past`, the
+    /// plan's supersession, with none of its ops, instead of the plan. Only
+    /// time moves while a commit is retried, as nothing else applies, so the
+    /// plan is otherwise as good as when it was decided. The caller applies
+    /// the plan only if the returned outcome is the one it planned.
+    ///
+    /// ## Errors
+    /// See [Self::commit].
+    pub(crate) async fn commit_bounded(
+        &self,
+        op: &Operation,
+        outcome: Outcome,
+        about: About,
+        ops: Vec<DbOp>,
+        bound: Bound,
+    ) -> Result<Committed, StoreError> {
+        self.commit_attempts(op, outcome, None, about, ops, None, Some(bound))
+            .await
+    }
+
+    /// The commit loop of [Self::commit_with_reply] and [Self::commit_bounded].
+    ///
+    /// ## Errors
+    /// See [Self::commit]; or `stamp` fails.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_attempts(
+        &self,
+        op: &Operation,
+        outcome: Outcome,
+        reply: Option<Reply>,
+        mut about: About,
+        mut ops: Vec<DbOp>,
+        stamp: Option<&(dyn Fn() -> Result<DbOp, StoreError> + Sync)>,
+        mut bound: Option<Bound>,
+    ) -> Result<Committed, StoreError> {
+        let mut committed = Committed {
             position: self.position() + 1,
             outcome,
             reply,
         };
         let fence = self.fence();
-        let planned = ops.len();
+        let mut planned = ops.len();
+        let mut stamp = stamp;
         let mut pause = Duration::from_millis(50);
         loop {
+            // Past the plan's bound, this attempt commits its supersession:
+            // nothing the plan changes, and no summary of what it revoked.
+            // The attempt before it was resolved as not landed.
+            if let Some(past) = bound.take_if(|bound| SystemTime::now() >= bound.until) {
+                debug!(target: JOURNAL, "operation {} is past its bound at position {}: {:?}", op.id, committed.position, past.past);
+                committed.outcome = past.past;
+                about.invalidated = None;
+                planned = 0;
+                stamp = None;
+            }
             // Built for each attempt: a summary's time is the time of the
             // attempt that lands.
             let summary = summary_of(op, &committed, &about);

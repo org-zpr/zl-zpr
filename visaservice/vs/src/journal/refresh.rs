@@ -47,7 +47,7 @@ use super::disconnect::{Alongside, Teardown, apply_teardown, docked_adapters, pl
 use super::install::rejected_by;
 use super::mark::Scope;
 use super::reauthorize::{no_longer_allowed, registered_vss_port, revokes};
-use super::{About, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
+use super::{About, Bound, Committed, Invalidated, OpKind, Operation, Outcome, Requester};
 use crate::actor_attributes::restamp_services;
 use crate::assembly::Assembly;
 use crate::attr_refresh::{admits, credential, judged, never_looked_up, settled};
@@ -55,7 +55,7 @@ use crate::connection_control::actor_session;
 use crate::core_visas::is_core_flow;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaRevocation};
 use crate::error::{ServiceError, StoreError};
-use crate::freshness::Enrichment;
+use crate::freshness::{Enrichment, PAST_VALIDITY};
 use crate::logging::targets::JOURNAL;
 
 use crate::trusted_services::is_anchor;
@@ -414,7 +414,20 @@ pub(super) async fn run_refresh(
     if let Some(teardown) = plan.teardown.as_mut() {
         ops.append(&mut teardown.ops);
     }
-    let committed = match asm.journal.commit(op, outcome.clone(), about, ops).await {
+    // A plan that applies is decided on the answer, which holds only until
+    // its validity: an attempt after that commits the supersession instead.
+    let committed = match match request.enrichment.valid_until {
+        Some(until) if outcome == Outcome::Applied => {
+            let bound = Bound {
+                until,
+                past: Outcome::Superseded(PAST_VALIDITY.into()),
+            };
+            asm.journal
+                .commit_bounded(op, outcome.clone(), about, ops, bound)
+                .await
+        }
+        _ => asm.journal.commit(op, outcome.clone(), about, ops).await,
+    } {
         Ok(committed) => committed,
         Err(e) => {
             // As for a disconnect: the store may hold part of the commit, so
@@ -436,7 +449,7 @@ pub(super) async fn run_refresh(
     )
     .await;
 
-    if outcome == Outcome::Applied {
+    if committed.outcome == Outcome::Applied {
         if let Some(teardown) = plan.teardown {
             apply_teardown(asm, teardown, &actor_writes, &visa_writes);
             info!(target: JOURNAL, "refresh of {addr}: the node is no longer approved by policy, disconnected it, {revoked} visas revoked (journal position {})", committed.position);
@@ -3372,6 +3385,53 @@ mod tests {
         assert!(
             asm.topo_mgr.has_node(&node),
             "the node approval ran on an expired enrichment"
+        );
+    }
+
+    /// Time is checked at every commit attempt: a refresh whose commit the
+    /// store refuses until after the answer's validity has passed records
+    /// its supersession as past its validity, and writes nothing.
+    #[tokio::test]
+    async fn test_a_refresh_whose_commit_is_retried_past_its_validity_is_superseded() {
+        use crate::db::FaultMode;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(FakeDb::new());
+        let (asm, _attrs, _node, _visa) = attr_visa_fixture(db.clone(), dir.path()).await;
+        let client = fixture_client();
+        let valid_until = SystemTime::now() + Duration::from_millis(1500);
+        let request = refresh_vending(
+            &asm,
+            client,
+            vec![
+                AttributeSource::new(SOURCE)
+                    .builder("user.color")
+                    .expires(valid_until)
+                    .value("green"),
+            ],
+        );
+        db.set_key_fault("journal:summaries", FaultMode::Reject); // fails each commit
+        let refreshing = tokio::spawn({
+            let asm = asm.clone();
+            async move { carry_out(&asm, request).await }
+        });
+        let wait = valid_until
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+        tokio::time::sleep(wait + Duration::from_millis(200)).await;
+        assert!(!refreshing.is_finished(), "the commit waits for the store");
+        db.set_key_fault("journal:summaries", FaultMode::None);
+        let outcome = tokio::time::timeout(Duration::from_secs(10), refreshing)
+            .await
+            .expect("the refresh commits once the store recovers")
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Superseded(crate::freshness::PAST_VALIDITY.into())
+        );
+        assert_eq!(
+            stored_attr(&asm, "fd5a:5052:4000::a", "user.color").await,
+            Some("red".to_string()),
+            "the expired answer was written"
         );
     }
 
