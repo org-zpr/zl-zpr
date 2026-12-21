@@ -76,9 +76,8 @@ pub async fn open(
 }
 
 /// Carry out the open `op` asks for (`request`) on the applier: plan,
-/// commit, apply, under the interim locks a join takes
-/// (`journal::join::run`). An open revokes nothing, but its mark covers the
-/// node, whose session it replaces.
+/// commit, apply. An open revokes nothing, but its mark covers the node,
+/// whose session it replaces.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).

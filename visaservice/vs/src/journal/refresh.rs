@@ -302,7 +302,7 @@ impl RefreshPlan {
 }
 
 /// Carry out the refresh result `op` asks for on the applier: plan, commit,
-/// apply, under the interim locks in the order the disconnect takes them.
+/// apply.
 ///
 /// Whether it can revoke is decided first, from memory ([decide_refresh]):
 /// a result whose values from the service differ from what the actor holds
@@ -692,8 +692,7 @@ pub(super) fn and_outliving(
     revoked
 }
 
-/// Carry out the deadline `op` asks for on the applier: plan, commit, apply,
-/// under the interim locks in the order the disconnect takes them.
+/// Carry out the deadline `op` asks for on the applier: plan, commit, apply.
 ///
 /// It is superseded, with no mark, if another deadline is stored for the
 /// actor, if the actor is never looked up, if it left or moved to another

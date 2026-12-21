@@ -31,14 +31,6 @@
 //! [install], [register_vss], [topology], [ask_reauth], [refresh], [notice]). After an operation that can change
 //! a node's links, the applier recomputes them ([refresh_topologies]).
 //!
-//! # The interim rule
-//!
-//! Until every control path runs on the applier, the paths that do not yet
-//! keep their locks, and the applier takes the old locks they still need
-//! around an operation's plan, commit and apply, in the existing order. A
-//! caller must therefore never wait for the applier while it holds one of
-//! them: the applier may be waiting for that lock on an earlier operation.
-//!
 //! # Identities
 //!
 //! Every operation carries an identity ([OpId]). A caller that retries with
@@ -491,8 +483,9 @@ impl Journal {
     ///
     /// Once `op` is queued, the applier carries it out whether or not the
     /// caller is still waiting. A caller cancelled before that has not had it
-    /// accepted. The caller must hold none of the locks the applier takes (see
-    /// "The interim rule" above).
+    /// accepted. The caller must not hold the actor store's write guard
+    /// ([crate::actor_mgr::ActorMgr::hold_actor_writes]): the applier takes
+    /// it for an operation, so it would wait on the caller forever.
     ///
     /// ## Errors
     /// An internal error if the applier has stopped (the visa service is
@@ -2101,11 +2094,11 @@ mod tests {
         );
     }
 
-    /// An adapter whose removal was cancelled once its detached actor write
-    /// had been sent is gone from the store and memory, but still docked
-    /// (`ActorMgr::remove_actor_by_zpr_addr_then` undocks after the write).
-    /// Its disconnect clears that docking, in the store and in memory (PR
-    /// review: the absent-actor plan left both behind).
+    /// An adapter gone from the store and memory but still docked (what a
+    /// removal cancelled after its detached actor write left behind, before
+    /// actor writes became part of a journal operation): its disconnect
+    /// clears that docking, in the store and in memory (PR review: the
+    /// absent-actor plan left both behind).
     #[tokio::test]
     async fn test_a_disconnect_of_an_absent_docked_adapter_clears_its_docking() {
         let (asm, db, node, _id) = node_with_visa("fd5a:5052::3581").await;
