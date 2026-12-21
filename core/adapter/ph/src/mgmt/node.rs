@@ -1440,7 +1440,7 @@ mod tests {
     use crate::link_state::LinkType;
     use crate::packet::Packet;
     use crate::packet_queue;
-    use crate::peer_table::test::{create_dummy_peer_state, insert_up_zode_link};
+    use crate::peer_table::test::{insert_dummy_peer, insert_up_zode_link};
     use crate::queues::MgmtSubstrateEgress;
     use crate::visa_table::VisaTable;
     use crate::visa_table::tests::{
@@ -1587,16 +1587,12 @@ mod tests {
 
     /// Add a dummy peer of the given link type and return its link ID.
     fn add_peer(asm: &Assembly, link_type: LinkType, last_octet: u8) -> LinkId {
-        let entry = asm.peer_table.vacant_entry().unwrap();
-        let key = entry.key();
-        entry
-            .insert(create_dummy_peer_state(
-                key,
-                link_type,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), 5000),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(10, 0, 1, last_octet)),
-            ))
-            .get()
+        insert_dummy_peer(
+            &asm.peer_table,
+            link_type,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), 5000),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(10, 0, 1, last_octet)),
+        )
     }
 
     /// Take the next management packet off the egress queue, if any.

@@ -307,10 +307,6 @@ impl PeerForwardingTable {
     pub fn quarantined_len(&self) -> usize {
         self.quarantine.lock().unwrap().len()
     }
-
-    pub fn clear(&self) {
-        // TODO
-    }
 }
 
 pub struct VacantPeerForwardingTableEntry<'a> {

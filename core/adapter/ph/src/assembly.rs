@@ -234,7 +234,10 @@ impl Assembly {
                 // This should be a short block and must be blocked on,
                 // otherwise the messages won't get sent
                 let spawn_self = self.clone();
-                join_set.spawn_local(async move { spawn_self.reset_peer(peer_id.get()).await });
+                // Not Internal, so never refused.
+                join_set.spawn_local(async move {
+                    let _ = spawn_self.reset_peer(peer_id.get()).await;
+                });
             }
         });
 
@@ -260,7 +263,10 @@ impl Assembly {
                 // This should be a short block and must be blocked on,
                 // otherwise the messages won't get sent
                 let spawn_self = self.clone();
-                join_set.spawn_local(async move { spawn_self.reset_peer(peer_id.get()).await });
+                // Not Internal, so never refused.
+                join_set.spawn_local(async move {
+                    let _ = spawn_self.reset_peer(peer_id.get()).await;
+                });
             }
         });
         join_set.join_all().await;
@@ -390,7 +396,7 @@ impl Assembly {
     }
 
     /// [Assembly::add_peer], mapping the peer's substrate address to the new
-    /// link only if `map` (see [peer_table::VacantPeerTableEntry::insert_unmapped]).
+    /// link only if `map` (see [peer_table::PeerTable::map_substrate_addr]).
     fn add_peer_mapped(
         self: &Arc<Self>,
         link_type: LinkType,
@@ -398,22 +404,16 @@ impl Assembly {
         interface_addr: &ScopedIpAddr,
         map: bool,
     ) -> Result<NonZero<LinkId>, PeerInsertError> {
-        let entry = self.peer_table.vacant_entry()?;
-
-        let worker_config = mgmt_processor_worker::Config {
-            link_id: entry.key(),
-        };
-
-        let peer_state =
-            peer_table::PeerState::new(entry.key(), link_type, *peer_addr, *interface_addr, |q| {
+        // The closure runs under the peer table's writer locks (see
+        // `PeerTable::insert_with`). `launch` is an async fn, so calling it
+        // only builds the worker's future, and `spawn_local` only queues it:
+        // the worker first runs after the insert, outside the locks.
+        let link_id = self.peer_table.insert_with(map, |link_id| {
+            let worker_config = mgmt_processor_worker::Config { link_id };
+            peer_table::PeerState::new(link_id, link_type, *peer_addr, *interface_addr, |q| {
                 mgmt_processor_worker::launch(worker_config, self.clone(), q)
-            });
-
-        let link_id = if map {
-            entry.insert(peer_state)
-        } else {
-            entry.insert_unmapped(peer_state)
-        };
+            })
+        })?;
 
         tokio::task::spawn_local(zdpr_worker::launch(self.clone(), link_id.get()));
 
@@ -589,10 +589,12 @@ impl Assembly {
     /// Reset peer at given link.
     ///
     /// Calls down to `LinkStateWrapper::reset` which will ultimately end up calling back
-    /// here to [Assembly::drop_peer].
-    pub async fn reset_peer(self: &Arc<Self>, link_id: LinkId) {
-        if let Some(peer) = self.peer_table.get(link_id) {
-            peer.link_state_machine.reset(self).await;
+    /// here to [Assembly::drop_peer]. An Internal link is never reset: that
+    /// is refused with an error (zl-zipline#371). An unknown link is `Ok`.
+    pub async fn reset_peer(self: &Arc<Self>, link_id: LinkId) -> Result<(), LinkStateError> {
+        match self.peer_table.get(link_id) {
+            Some(peer) => peer.link_state_machine.reset(self).await,
+            None => Ok(()),
         }
     }
 
@@ -1426,7 +1428,7 @@ pub mod test {
         use super::*;
         use crate::forwarding_tables::PftPep;
         use crate::packet_queue;
-        use crate::peer_table::test::create_dummy_peer_state;
+        use crate::peer_table::test::insert_dummy_peer;
         use crate::visa_table::VisaTable;
         use crate::visa_table::tests::{
             ALREADY_EXPIRED, before_the_expiry, binding_on, never_expires,
@@ -1482,16 +1484,12 @@ pub mod test {
         /// `octet.2.3.4:443`, and return its link ID. Its ZDP-R window is
         /// widened ([widen_zdpr_window]).
         fn add_dummy_peer(asm: &Assembly, link_type: LinkType, octet: u8) -> LinkId {
-            let entry = asm.peer_table.vacant_entry().unwrap();
-            let key = entry.key();
-            let link = entry
-                .insert(create_dummy_peer_state(
-                    key,
-                    link_type,
-                    SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(octet, 2, 3, 4)), 443),
-                    net_defs::ScopedIpAddr::V4(Ipv4Addr::new(octet, 2, 3, 5)),
-                ))
-                .get();
+            let link = insert_dummy_peer(
+                &asm.peer_table,
+                link_type,
+                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(octet, 2, 3, 4)), 443),
+                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(octet, 2, 3, 5)),
+            );
             widen_zdpr_window(asm, link);
             link
         }
@@ -2016,16 +2014,12 @@ pub mod test {
             builder.mgmt_substrate_egress = Some(MgmtSubstrateEgress::new(egress_tx));
             let asm = Arc::new(create_assembly(builder));
 
-            let entry = asm.peer_table.vacant_entry().unwrap();
-            let key = entry.key();
-            let link_id = entry
-                .insert(create_dummy_peer_state(
-                    key,
-                    LinkType::Internal,
-                    SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                    net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-                ))
-                .get();
+            let link_id = insert_dummy_peer(
+                &asm.peer_table,
+                LinkType::Internal,
+                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+            );
 
             let visa_id = 3000;
             let mut visa_table = asm.visa_table.write().unwrap();
@@ -2054,6 +2048,52 @@ pub mod test {
             assert!(
                 try_recv_packet(&mut egress_rx).is_none(),
                 "expiry must not emit any unbind indication"
+            );
+        }
+
+        /// zl-zipline#371: resetting the local actor link (the admin
+        /// `reset_link` RPC) is refused, and the internal pair is untouched.
+        #[tokio::test(flavor = "local")]
+        async fn test_reset_local_actor_link_is_refused() {
+            assert_internal_reset_refused(|local_actor, _dock| local_actor).await;
+        }
+
+        /// zl-zipline#371: resetting the dock link is refused, and the
+        /// internal pair is untouched.
+        #[tokio::test(flavor = "local")]
+        async fn test_reset_dock_link_is_refused() {
+            assert_internal_reset_refused(|_local_actor, dock| dock).await;
+        }
+
+        /// Reset the link of the real internal pair that `pick` chooses
+        /// from (local actor, dock), and check that the reset is refused:
+        /// both links stay in the peer table and `Active`, the visa bound
+        /// over each keeps its binding and forwarding entry, and no
+        /// Terminate is sent.
+        async fn assert_internal_reset_refused(pick: impl Fn(LinkId, LinkId) -> LinkId) {
+            let (asm, mut egress_rx, mut hairpin_rx, local_actor, dock) =
+                zode_with_local_actor(never_expires());
+            bind_visa_on(&asm, local_actor);
+            bind_visa_on(&asm, dock);
+
+            assert!(asm.reset_peer(pick(local_actor, dock)).await.is_err());
+
+            for link in [local_actor, dock] {
+                let peer = asm.peer_table.get(link).expect("the peer stays");
+                assert_eq!(
+                    peer.link_state_machine.get_state(),
+                    crate::link_state::LinkState::Active
+                );
+                assert_eq!(peer.pft.len(), 1, "link {link} keeps its forwarding entry");
+            }
+            assert_eq!(asm.visa_table.read().unwrap().bindings(VISA_ID).len(), 2);
+            assert!(
+                hairpin_rx.try_recv().is_err(),
+                "no Terminate on the hairpin"
+            );
+            assert!(
+                try_recv_packet(&mut egress_rx).is_none(),
+                "no Terminate sent"
             );
         }
     }

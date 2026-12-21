@@ -299,7 +299,9 @@ pub fn replace_established_links(asm: &Arc<Assembly>, link_id: LinkId, peer_cn: 
         info!(target: LINK_STATE, "{} replaces {} to peer CN {peer_cn:?}; dropping the old link",
             asm.formatted_link_id(link_id), asm.formatted_link_id(old));
         if let Some(peer) = asm.peer_table.get(old) {
-            peer.link_state_machine.drop_replaced(asm);
+            // A replaced link is a Zode link, so never refused; a refusal
+            // is logged by the state machine.
+            let _ = peer.link_state_machine.drop_replaced(asm);
         }
     }
     asm.peer_table.map_substrate_addr(link_id);

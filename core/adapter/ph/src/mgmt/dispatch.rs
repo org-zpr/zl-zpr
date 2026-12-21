@@ -1773,20 +1773,23 @@ mod test {
 
         let peer_sa = SubstrateAddr::from(([127, 0, 0, 1], 1234));
         let intf_addr = net_defs::ScopedIpAddr::V4(Ipv4Addr::new(127, 0, 0, 1).into());
-        let peer_entry = asm.peer_table.vacant_entry().unwrap();
         let (mp_outq_out, mut mp_outq_in) = tokio::sync::oneshot::channel();
-        let peer_state = PeerState::new(
-            peer_entry.key(),
-            LinkType::NodeToNode,
-            peer_sa,
-            intf_addr,
-            move |q| {
-                mp_outq_out.send(q).unwrap();
-                std::future::pending()
-            },
-        );
+        let link_id = asm
+            .peer_table
+            .insert_with(true, |link_id| {
+                PeerState::new(
+                    link_id,
+                    LinkType::NodeToNode,
+                    peer_sa,
+                    intf_addr,
+                    move |q| {
+                        mp_outq_out.send(q).unwrap();
+                        std::future::pending()
+                    },
+                )
+            })
+            .unwrap();
         let mut mp_outq = mp_outq_in.try_recv().unwrap();
-        let link_id = peer_entry.insert(peer_state);
 
         let mut num_acked = 0;
 

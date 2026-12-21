@@ -36,13 +36,29 @@ pub struct Staged {
     pub version: bool,
 }
 
-/// One repository's build recipe: the steps to run in order, and what to
-/// stage afterwards.
+/// One toolchain version the build report records for a recipe
+/// (zl-zipline#346): `program args` is run in `dir`, relative to the
+/// worktree, and its first stdout line is recorded under `name`. `dir` is
+/// the directory the build ran the tool in, because that is where a
+/// toolchain pin (`rust-toolchain.toml`, a `go.mod` `go` or `toolchain`
+/// line) is read from. Running it anywhere else can name a toolchain that
+/// built nothing.
+#[derive(Debug)]
+pub struct Stamp {
+    pub name: &'static str,
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+    pub dir: &'static str,
+}
+
+/// One repository's build recipe: the steps to run in order, what to
+/// stage afterwards, and which toolchain versions to record.
 #[derive(Debug)]
 pub struct Recipe {
     pub repo: &'static str,
     pub steps: &'static [Step],
     pub staged: &'static [Staged],
+    pub stamps: &'static [Stamp],
 }
 
 /// The build table. This repository is one Cargo workspace: one release
@@ -133,6 +149,35 @@ pub const RECIPES: &[Recipe] = &[
                 version: true,
             },
         ],
+        // cargo builds (and runs `capnp` from `common/build.rs`) at the
+        // worktree root, under its `rust-toolchain.toml`. The dashboard's Go
+        // build runs in its own directory, under its own `go.mod`.
+        stamps: &[
+            Stamp {
+                name: "rustc",
+                program: "rustc",
+                args: &["--version"],
+                dir: ".",
+            },
+            Stamp {
+                name: "cargo",
+                program: "cargo",
+                args: &["--version"],
+                dir: ".",
+            },
+            Stamp {
+                name: "capnp",
+                program: "capnp",
+                args: &["--version"],
+                dir: ".",
+            },
+            Stamp {
+                name: "go",
+                program: "go",
+                args: &["version"],
+                dir: "visaservice/zpr-dashboard",
+            },
+        ],
     },
     Recipe {
         repo: super::COREDNS,
@@ -145,6 +190,15 @@ pub const RECIPES: &[Recipe] = &[
             name: "coredns",
             source: "bin/coredns",
             version: false,
+        }],
+        // The CoreDNS Makefile runs `go build` in `work/coredns`
+        // (`COREDNS_SRC`), a directory the build itself generates, under
+        // the `go.mod` written there. Keep this in step with that Makefile.
+        stamps: &[Stamp {
+            name: "go",
+            program: "go",
+            args: &["version"],
+            dir: "work/coredns",
         }],
     },
 ];
@@ -333,6 +387,30 @@ mod tests {
 
     /// Staging sources are worktree-relative: never absolute, never escaping
     /// the worktree with `..`.
+    /// Each repository records the toolchain its steps run, in the
+    /// worktree-relative directory where they run it (zl-zipline#346).
+    #[test]
+    fn stamps_name_each_toolchain_where_it_builds() {
+        let stamps = |repo: &str| -> Vec<(&str, &str)> {
+            recipe_for(repo)
+                .unwrap()
+                .stamps
+                .iter()
+                .map(|stamp| (stamp.name, stamp.dir))
+                .collect()
+        };
+        assert_eq!(
+            stamps(super::super::MONOREPO),
+            [
+                ("rustc", "."),
+                ("cargo", "."),
+                ("capnp", "."),
+                ("go", "visaservice/zpr-dashboard"),
+            ]
+        );
+        assert_eq!(stamps(super::super::COREDNS), [("go", "work/coredns")]);
+    }
+
     #[test]
     fn staging_sources_are_worktree_relative() {
         for recipe in RECIPES {

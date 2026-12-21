@@ -168,7 +168,6 @@ pub struct LinkStateMachine {
     state: LinkState,
     status: LinkStatus,
     ready: Arc<AtomicBool>,
-    silent: bool,
 
     last_state_change: Instant,
     /// used to prevent A/B/A errors with timeouts
@@ -185,7 +184,6 @@ pub struct LinkStateMachine {
     /// response (and on entering Active); the link is only torn down when it
     /// reaches [config::KEEP_ALIVE_MAX_MISSES].
     keep_alive_misses: u32,
-    shutting_down: bool, // only ever goes from False -> True once
     /// Why the link closed, set once, when it first leaves a running state
     /// (zl-zipline#321). A Zode link's record keeps it as its last failure;
     /// see [LinkStateWrapper::close_reason].
@@ -199,14 +197,12 @@ impl LinkStateMachine {
             state: LinkState::Inactive,
             status: LinkStatus::Down,
             ready: Arc::new(AtomicBool::new(false)),
-            silent: false,
             last_state_change: std::time::Instant::now(),
             logical_clock: 0,
             timeout_handle: None,
             timeout_count: 0,
             echo_handle: None,
             keep_alive_misses: 0,
-            shutting_down: false,
             close_reason: None,
         }
     }
@@ -899,20 +895,29 @@ impl LinkStateWrapper {
         asm: &Arc<Assembly>,
         reason: TerminateReason,
     ) -> Result<(), LinkStateError> {
-        if matches!(self.link_type, LinkType::Internal) {
-            return Err(LinkStateError::InvalidOperation(
-                "cannot shutdown internal link".to_owned(),
-            ));
-        }
+        self.refuse_internal(asm, "close")?;
 
         let link_id = self.id;
         info!(target: LINK_STATE,"Initiating shutdown on {}", asm.formatted_link_id(link_id));
 
-        let mut locked_fsm = self.locked_fsm.lock().unwrap();
-        if matches!(reason, TerminateReason::Shutdown) {
-            locked_fsm.shutting_down = true;
-        }
+        let locked_fsm = self.locked_fsm.lock().unwrap();
         self.continue_close(asm, locked_fsm, reason)
+    }
+
+    /// Refuse to `action` an Internal link (zl-zipline#371). The internal
+    /// pair (the local actor link and the dock link) lives as long as `ph`
+    /// and never leaves `Active`: nothing restarts it, and nothing revokes
+    /// the visas bound over it if it went away. Every entry into `Closing`
+    /// or `Resetting` calls this first. Logs the refusal and returns an
+    /// error for an Internal link; `Ok` for any other.
+    fn refuse_internal(&self, asm: &Assembly, action: &str) -> Result<(), LinkStateError> {
+        if !self.is_internal() {
+            return Ok(());
+        }
+        error!(target: LINK_STATE, "Refusing to {action} internal {}", asm.formatted_link_id(self.id));
+        Err(LinkStateError::InvalidOperation(format!(
+            "cannot {action} an internal link"
+        )))
     }
 
     /// Continue shutdown of the link: enter Closing and send the Terminate.
@@ -988,8 +993,6 @@ impl LinkStateWrapper {
                 link_data.installed_aaa = false;
                 drop(link_data);
 
-                asm.peer_table.clear_peer_state(link_id);
-
                 let task_asm = asm.clone();
                 join_set.spawn_local(async move {
                     // NOTE: Any mgmt messages MUST have been sent before this is called
@@ -1009,35 +1012,25 @@ impl LinkStateWrapper {
         join_set
     }
 
-    /// Complete a link shutdown, upon receiving a terminate request or response
-    /// Transitions from Closing to Inactive
+    /// Complete a link shutdown, upon receiving a terminate request or response.
+    /// A closed or reset link drops its peer entry ([Assembly::drop_peer]).
+    /// Only a Zode link gets here: an Internal link never enters `Closing`
+    /// or `Resetting` ([Self::refuse_internal]).
     /// Generates no packets
     fn complete_close(&self, asm: &Arc<Assembly>) {
         let link_id = self.id;
         info!(target: LINK_STATE, "Shutting down {}", asm.formatted_link_id(link_id));
-        let mut locked_fsm = self.locked_fsm.lock().unwrap();
+        let locked_fsm = self.locked_fsm.lock().unwrap();
 
-        match (locked_fsm.state, self.link_type) {
+        match locked_fsm.state {
             // zl-zipline#250: a closed Zode link drops its peer entry on
             // both ends, which clears everything tied to it (ZODE_LINKS.md
             // rule 9). It never restarts itself: only its owner redials.
-            (LinkState::Closing, LinkType::NodeToNode) | (LinkState::Resetting, _) => {
+            LinkState::Closing | LinkState::Resetting => {
                 // Clear whole peer out
                 drop(locked_fsm);
                 asm.drop_peer(link_id);
                 return;
-            }
-            (LinkState::Closing, _) => {
-                locked_fsm.silent = false;
-                locked_fsm.set_state(LinkState::Inactive);
-                info!(target: LINK_STATE, "{} has fully shut down", asm.formatted_link_id(link_id));
-                // No link type restarts itself any more: a Zode link is
-                // redialed only by its owner. The peer stays Inactive unless
-                // ph is shutting down.
-                if locked_fsm.shutting_down {
-                    drop(locked_fsm);
-                    asm.drop_peer(link_id); // buh bye!
-                }
             }
             _ => {
                 error!(
@@ -1052,21 +1045,25 @@ impl LinkStateWrapper {
 
     /// Reset the link, shutting it down and wiping its configuration
     /// Instead of transitioning, the state machine will be destroyed
-    /// Sends a Terminate Indication
-    pub async fn reset(&self, asm: &Arc<Assembly>) {
-        let _ = self.begin_reset(asm).join_all().await;
+    /// Sends a Terminate Indication. An Internal link is refused.
+    pub async fn reset(&self, asm: &Arc<Assembly>) -> Result<(), LinkStateError> {
+        let _ = self.begin_reset(asm)?.join_all().await;
+        Ok(())
     }
 
     /// Drop this Zode link because a newly accepted link to the same peer
     /// replaces it (ZODE_LINKS.md rule 5). Its state is cleared now; its
     /// key manager and peer entry go when the returned cleanup completes.
-    pub fn drop_replaced(&self, asm: &Arc<Assembly>) {
-        self.begin_reset(asm).detach_all();
+    pub fn drop_replaced(&self, asm: &Arc<Assembly>) -> Result<(), LinkStateError> {
+        self.begin_reset(asm)?.detach_all();
+        Ok(())
     }
 
     /// Start a reset: tell the peer, enter Resetting and clear the link's
     /// state. Returns the cleanup tasks, which end with the peer dropped.
-    fn begin_reset(&self, asm: &Arc<Assembly>) -> tokio::task::JoinSet<()> {
+    /// An Internal link is refused, with no state changed and nothing sent.
+    fn begin_reset(&self, asm: &Arc<Assembly>) -> Result<tokio::task::JoinSet<()>, LinkStateError> {
+        self.refuse_internal(asm, "reset")?;
         let link_id = self.id;
         info!(target: LINK_STATE,
             "Resetting {} from state {:?}",
@@ -1083,7 +1080,7 @@ impl LinkStateWrapper {
             TerminateReason::Reset,
         )
         .enqueue();
-        self.clean_up_link_state(asm)
+        Ok(self.clean_up_link_state(asm))
     }
 
     /// Handle a terminate link acknowledgement.
@@ -1112,11 +1109,13 @@ impl LinkStateWrapper {
     /// Peer has shut down or shutting down so don't expect it to be there anymore.
     ///
     /// Returns Ok unless this is in a state that cannot handle this message.
+    /// An Internal link refuses it and stays `Active`.
     fn process_terminate_link(
         &self,
         asm: &Arc<Assembly>,
         reason: TerminateReason,
     ) -> Result<(), LinkStateError> {
+        self.refuse_internal(asm, "terminate")?;
         let link_id = self.id;
         info!(target: LINK_STATE,
             "Received terminate for {} with reason {:?}", asm.formatted_link_id(link_id), reason
@@ -1827,6 +1826,56 @@ mod tests {
             .await
     }
 
+    /// zl-zipline#351: a `CloseDone` or `Timeout` left over from a link
+    /// that has since been dropped must not reach a new link in the same
+    /// peer-table slot. A late `CloseDone` would drop the new link if it
+    /// was closing too.
+    #[tokio::test(start_paused = true)]
+    async fn test_stale_link_event_does_not_reach_reused_slot() {
+        LocalSet::new()
+            .run_until(async {
+                let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+                let old = crate::peer_table::test::insert_zode_peer_with_verified_cn(
+                    &asm,
+                    "b.zpr",
+                    LinkState::Closing,
+                );
+                crate::peer_table::test::remove_and_free_slot(&asm.peer_table, old);
+                let new = crate::peer_table::test::insert_zode_peer_with_verified_cn(
+                    &asm,
+                    "b.zpr",
+                    LinkState::Closing,
+                );
+                assert_ne!(new, old, "a reused slot must get a new link ID");
+                let logical_clock = asm
+                    .peer_table
+                    .get(new)
+                    .unwrap()
+                    .link_state_machine
+                    .locked_fsm
+                    .lock()
+                    .unwrap()
+                    .logical_clock;
+
+                for event in [LinkEvent::Timeout { logical_clock }, LinkEvent::CloseDone] {
+                    assert!(matches!(
+                        asm.process_link_state_event(old, event),
+                        Err(LinkStateError::NotFound(id)) if id == old
+                    ));
+                }
+                settle().await;
+                assert_eq!(
+                    asm.peer_table
+                        .get(new)
+                        .unwrap()
+                        .link_state_machine
+                        .get_state(),
+                    LinkState::Closing
+                );
+            })
+            .await
+    }
+
     /// Complete a close of `link_id` (Closing -> CloseDone), as the
     /// terminate handshake does.
     fn complete_close_of(asm: &Arc<Assembly>, link_id: LinkId) {
@@ -2017,6 +2066,30 @@ mod tests {
             .await
     }
 
+    /// zl-zipline#371: a Terminate received on either Internal link is
+    /// refused, and the link stays `Active` in the peer table. Before the
+    /// fix the dock link went `Closing`, then `Inactive`, for good.
+    #[tokio::test(flavor = "local")]
+    async fn test_terminate_on_internal_link_is_refused() {
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let (local_actor, dock) = asm
+            .peer_table
+            .insert_internal_peer_pair(|_, _| std::future::pending::<()>());
+        for link_id in [local_actor.get(), dock.get()] {
+            let refused = asm.process_link_state_event(
+                link_id,
+                LinkEvent::ReceivedTerminateLink(TerminateReason::Reset),
+            );
+            assert!(matches!(refused, Err(LinkStateError::InvalidOperation(_))));
+            assert_eq!(link_state_of(&asm, link_id), LinkState::Active);
+        }
+        // Let any cleanup a wrongly accepted Terminate spawned run.
+        tokio::task::yield_now().await;
+        for link_id in [local_actor.get(), dock.get()] {
+            assert_eq!(link_state_of(&asm, link_id), LinkState::Active);
+        }
+    }
+
     /// The current FSM state of `link_id`.
     fn link_state_of(asm: &Arc<Assembly>, link_id: LinkId) -> LinkState {
         asm.peer_table
@@ -2063,7 +2136,7 @@ mod tests {
 
                 // A previous dock attempt received the peer's first two
                 // management packets, then the link was torn down.
-                let generation_before = {
+                let session_before = {
                     let peer = asm.peer_table.get(link_id).unwrap();
                     let mut recv = peer.zdpr_recv.lock().unwrap();
                     assert!(recv.should_process_packet(0));
@@ -2074,7 +2147,7 @@ mod tests {
                         "test precondition: sequence number 0 is now a duplicate"
                     );
                     drop(recv);
-                    peer.zdpr_generation()
+                    peer.zdpr_send.lock().unwrap().session()
                 };
 
                 asm.process_link_state_event(link_id, LinkEvent::Start)
@@ -2089,8 +2162,8 @@ mod tests {
                      duplicates"
                 );
                 assert_ne!(
-                    peer.zdpr_generation(),
-                    generation_before,
+                    peer.zdpr_send.lock().unwrap().session(),
+                    session_before,
                     "the new session must be distinguishable from the old one"
                 );
             })

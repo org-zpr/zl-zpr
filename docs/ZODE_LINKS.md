@@ -71,6 +71,10 @@ handling.
 If a link is both (the relay also appears in the endpoint's topology), the
 **initial-link rule wins**: the endpoint owns it and retries it.
 
+The internal pair inside `ph` (links 1 and 2: the local actor link and the
+dock link) is not a Zode link, and it is never closed or reset ("Internal
+links are never closed or reset", under Design decisions).
+
 `Link.zprAddr` and `Link.peerCn` are **required** in `setTopology`. A link missing
 either is rejected and logged, and the rest of the topology is applied. The schema
 comments saying "may be unset (older senders)" go away.
@@ -472,7 +476,7 @@ F2. **Binding.** Streams bind hop by hop as today: a `Stream ID Request` for the
 F3. **Both sides of a binding are recorded.** Each binding remembers its ingress
     link and its egress link. Then rule 9 (a lost link clears everything tied to
     it) clears entries on **both** sides, so no forwarding entry points at a dead
-    or reused link ID. Losing either side **revokes the visa locally**, not just
+    link ID. Losing either side **revokes the visa locally**, not just
     its binding. So at the Zode where a flow starts, the next packet finds no visa
     and F6 applies. *(Coordinator call, builder check.)*
 F4. **Teardown has exactly three causes.**
@@ -1420,6 +1424,92 @@ The per-connection list moved to `link show --connections`. Skipped
 topology links (an owner with no address, equal addresses) are not shown:
 `apply_topology` only logs them (see "Deferred").
 
+**Link IDs are never reused** within a process
+([zl-zipline#351](https://github.com/org-zpr/zl-zipline/issues/351)).
+Per-link work holds a bare link ID and outlives its peer: the Terminate and
+keep-alive echo tasks, FSM timers, link cleanup, and queued management and
+key-management messages. When the peer table handed a freed slot's ID to the
+next peer, that work reached the new peer: a relay panicked polling the new
+peer's ZDP-R sender for an old sequence number, and a stale `SaEstablished`
+could install an old session's SA and peer certificate on the new peer.
+
+- **Encoding.** Each peer-table slot has a generation, advanced when its peer
+  is removed: `id = generation * MAX_ACTIVE_LINKS + slot + 1` (the shared
+  `SlotIds` helper in `slot_ids.rs`, which the DLT uses too). Generation 0
+  gives `slot + 1`, so the internal links stay 1 and 2. The generation wraps
+  to 0 before the ID would overflow a `u32`, after about 4.19 million reuses
+  of one slot; stale work ends long before that, when the old `PeerState` is
+  reclaimed.
+- **Insert.** The ID is computed and the peer inserted under one writer
+  guard (`PeerTable::insert_with`, which builds the peer from its ID). A
+  removal is finalized, and its slot freed, under the slab's writer lock, on
+  whichever thread drops the last reader of the removing generation. So with
+  the ID read first and the insert done separately, a slot freed in between
+  could take the peer, under an ID naming another slot.
+- **Lookup.** Every lookup by ID returns the slot's occupant only if its ID is
+  the requested one, so a stale ID behaves exactly like a removed peer, a path
+  every holder already handles. Link IDs never go on the wire.
+- **Restart of the same peer.** A send future also records the ZDP-R session
+  of its packet, and compares it under the sender's lock: a link restart
+  discards the previous session's packets.
+- **Rejected:** fixing only the send future's check (it covers one of eight
+  sites); a per-peer token checked at every site (every holder of a link ID
+  would change); aborting per-peer tasks on removal (misses queued messages,
+  and the next task added is easy to forget); delaying slot reuse (only
+  narrows the window).
+- **Tether IDs.** DLT IDs use the same encoding through the same helper
+  ("DLT IDs are never reused", below). PFT IDs keep `slot + 1`: they go on
+  the wire on Zode links, and the 60 s `STREAM_ID_REUSE_GRACE` quarantine
+  already keeps a freed PFT ID from being handed out while anything could
+  still act on it
+  ([zl-zipline#367](https://github.com/org-zpr/zl-zipline/issues/367)).
+
+**DLT IDs are never reused** either
+([zl-zipline#367](https://github.com/org-zpr/zl-zipline/issues/367)).
+`DockLookupTable::remove` checked only that a slot was occupied, so a late or
+duplicate Unbind Egress Stream Indication (type 13), arriving after its slot
+was freed and granted again, would remove the new binding, and that flow
+would be dropped until its visa expired. No sender unbinds twice today, but
+nothing enforced it, and the slab's free list hands a freed slot out first.
+
+- **Encoding.** DLT IDs encode a per-slot generation like link IDs
+  (`generation * 2^20 + slot + 1`). Each entry stores the ID it was inserted
+  under; `get`, `inspect` and `remove` act only on an entry whose ID matches,
+  and `remove` advances the slot's generation. `insert` computes the ID and
+  inserts under one writer guard, as the peer table does. DLT IDs travel only
+  between a Zode's node and its own adapter, in the 32-bit stream ID, so
+  nothing on the wire changes.
+- **Wrap.** A slot has 4095 generations before its ID repeats. The wrap is
+  counted in bind/unbind cycles of one slot, while a stale unbind or packet
+  waits only for one internal queue hop, so it is acceptable. Past a wrap,
+  the expand, MICV and classifier checks still stop a stale packet.
+- **No quarantine.** A freed slot is still reused at once; only its ID
+  changes, so "No DLT ID quarantine" (below) holds.
+- **Rejected:** making the three unbind senders send at most once by
+  construction (each sender would need its own guarantee, and the
+  receiver-side check covers all of them); doing nothing (the gap is latent,
+  but a new sender could open it silently).
+
+**Internal links are never closed or reset**
+([zl-zipline#371](https://github.com/org-zpr/zl-zipline/issues/371)). An
+admin `reset_link` of link 1 or 2 used to drop that link and send a Terminate
+over the pair; the other link went `Closing`, then `Inactive` for good, kept
+its peer entry, and kept the visas bound over it. A link cleanup also called
+`PeerForwardingTable::clear()`, an empty stub left from when links restarted
+in place.
+
+- **Internal links never leave `Active`.** Every entry into `Closing` or
+  `Resetting` refuses an Internal link: a close, a reset (so `reset_link`
+  fails on links 1 and 2) and a received Terminate. A closed or reset Zode
+  link always drops its peer entry; no link stays `Inactive` after a close.
+- **A PFT is emptied only through the visa table**: per visa through
+  `revoke_no_rebuild` and `PeerTable::remove_route` (revocation, expiry,
+  match eject), and per link through `Assembly::drop_peer` and
+  `revoke_for_link`. `clear()` is gone.
+- **Rejected:** implementing `clear()`. It would empty only the link's own
+  PFT, not the entries on other links that forward into it, and it would be
+  a second way to remove bindings that bypasses the visa table.
+
 ### Deferred
 
 Out of scope for the Zodes epic. No issue is filed for any of these; file
@@ -1726,8 +1816,8 @@ Decided while building it:
   link, which did nothing wrong. The consistency panics on that path are gone.
 - **A visa request's result is dropped** unless the bind request it serves is
   still there and still names that request's worker task, so it never answers
-  a peer that took the link ID since, or a newer request that reused the
-  transaction ID (core#110 review).
+  a bind that is gone, or a newer request that reused the transaction ID
+  (core#110 review).
 - Operator decisions, 2026-11-13: a type 5 or 13 on a Zode link is refused through the strict
   handler-error path, which closes the link. A type 13 from a node's own
   adapter or local actor is refused too: type 13 runs only from the node to
@@ -2340,13 +2430,18 @@ the default `rcu-crossbeam-epoch` backend, the ZDP-R retry worker
 (`zdpr_worker::launch`) used to hold a peer-table guard while it waited, which
 pinned the epoch of the `spawn_local` thread whenever a link had nothing to
 retry, so no slot ever came back. It now takes the guard only for
-synchronous work (core#144, local Codex review). As peer-table slots are
-now reclaimed too, a link ID can be reused, so a worker stops once its link
-ID belongs to another peer (`own_peer`, Copilot review).
+synchronous work (core#144, local Codex review). Peer-table slots are now
+reclaimed too, but a link ID is never reused ("Link IDs are never reused",
+above), so a worker stops once its peer is gone and never serves a later
+peer in the same slot.
 
 **No DLT ID quarantine** (operator decision, 2026-11-20). A packet can reach a reused
 slot: the fast path copies the DLT ID out of the PFT entry, and the slot can
-be unbound and granted to another binding before the DLT lookup.
+be unbound and granted to another binding before the DLT lookup. Since
+zl-zipline#367 the reused slot has a new ID ("DLT IDs are never reused",
+above), so a stale packet misses the table and is dropped as
+`UnknownStreamId`. Only once the slot's ID has wrapped does it reach the new
+binding, and the checks that follow remain the defence for that case.
 `compress::expand` refuses a body too short for the new binding's
 classifier (`BadStructure`), and a body it does expand fails the A2A MICV
 check unless it reconstructs exactly the original packet (and, for a keyed
@@ -2378,8 +2473,8 @@ and an occupancy counter are out of scope (operator decision, 2026-11-20).
 | J11 and unused grants (`rebind_granted`, `install_tether`, `requested_tether_granted`) | `mgmt/node.rs` |
 | The adapter's handler (`handle_unbind_indication`, `adapter::unbind_stream`) | `mgmt/handlers.rs`, `mgmt/adapter.rs` |
 | `expand` returns an error; `actor_input` drops it as `BadStructure`, and a packet its stream's classifier does not admit as `ClassifierMismatch` (`Ip5TupleTc::classify_packet`); the classifier refuses a truncated ICMP, ICMPv6 or IPv6 extension header instead of panicking | `compress.rs`, `fastpath.rs`, `tc.rs`, `counters.rs`, `classifier.rs` |
-| The retry worker holds no RCU guard while it waits and serves only its own peer (`launch`, `own_peer`; `PeerState::zdpr_retry_timer_reset` is an `Arc<Notify>`) | `zdpr_worker.rs`, `peer_table.rs` |
-| Unit tests: `test_revoke_returns_the_removed_bindings_egress`, `test_revocation_unbinds_the_local_egress`, `test_revocation_removes_the_dlt_entry`, `test_expiry_sweep_unbinds_the_local_egress_after_the_grace`, `test_link_loss_unbinds_the_local_egress`, `test_match_eject_unbinds_the_local_egress`, `test_reset_unbinds_the_local_egress`, `test_a_zode_link_egress_is_not_unbound`, `test_a_rebind_unbinds_the_replaced_local_egress`, `test_a_refused_rebind_unbinds_its_grant`, `test_an_abandoned_grant_is_unbound`, `test_a_grant_for_a_refused_bind_is_unbound`, `test_a_used_grant_is_not_unbound`, `test_expand_rejects_truncated_headers`, `test_expand_rejects_a_bad_ipv4_header_length`, `test_actor_input_drops_a_short_body_as_bad_structure`, `test_actor_input_drops_a_packet_on_a_reused_dlt_id_as_micv_failure`, `test_actor_input_drops_an_icmp_packet_the_reused_dlt_id_does_not_admit`, `test_actor_input_drops_a_truncated_icmp_body_with_a_valid_micv`, `test_truncated_l4_and_extension_headers_are_refused`, `test_an_idle_worker_does_not_pin_the_rcu_epoch`, `test_a_worker_serves_only_its_own_peer` | `visa_table.rs`, `assembly.rs`, `mgmt/node.rs`, `compress.rs`, `fastpath.rs`, `zdpr_worker.rs` |
+| The retry worker holds no RCU guard while it waits, and stops once its peer is gone; a link ID is never reused (`launch`; `PeerTable::get`) | `zdpr_worker.rs`, `peer_table.rs` |
+| Unit tests: `test_revoke_returns_the_removed_bindings_egress`, `test_revocation_unbinds_the_local_egress`, `test_revocation_removes_the_dlt_entry`, `test_expiry_sweep_unbinds_the_local_egress_after_the_grace`, `test_link_loss_unbinds_the_local_egress`, `test_match_eject_unbinds_the_local_egress`, `test_reset_unbinds_the_local_egress`, `test_a_zode_link_egress_is_not_unbound`, `test_a_rebind_unbinds_the_replaced_local_egress`, `test_a_refused_rebind_unbinds_its_grant`, `test_an_abandoned_grant_is_unbound`, `test_a_grant_for_a_refused_bind_is_unbound`, `test_a_used_grant_is_not_unbound`, `test_expand_rejects_truncated_headers`, `test_expand_rejects_a_bad_ipv4_header_length`, `test_actor_input_drops_a_short_body_as_bad_structure`, `test_actor_input_drops_a_packet_on_a_reused_dlt_id_as_micv_failure`, `test_actor_input_drops_an_icmp_packet_the_reused_dlt_id_does_not_admit`, `test_actor_input_drops_a_truncated_icmp_body_with_a_valid_micv`, `test_actor_input_drops_a_packet_on_a_stale_dlt_id_as_unknown`, `test_dlt_reused_slot_gets_a_new_id_and_old_id_is_stale` (zl-zipline#367), `test_truncated_l4_and_extension_headers_are_refused`, `test_an_idle_worker_does_not_pin_the_rcu_epoch` | `visa_table.rs`, `assembly.rs`, `mgmt/node.rs`, `compress.rs`, `fastpath.rs`, `adapter_tables.rs`, `zdpr_worker.rs` |
 
 ### VS-API liveness (#292)
 

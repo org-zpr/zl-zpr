@@ -40,7 +40,7 @@ quote it (see "Public code, private discussion" in `AGENTS.md`).
 | `docs/VISA_SERVICE.md` | Trusted-service interplay; static addresses are granted, never asserted; authored `zpr.addr` pins retired; policy-install re-authentication; outbound VSS binds `vs_addr`; bootstrap visas on demand; the relay hosts the visa service; policy passes never wait on a VSS; departed Zodes; lost attributes; durable revocation obligations; grant/revoke atomicity; attribute refresh; admin listener limits; OIDC claims on the actor; write-through actor state; atomic actor writes |
 | `docs/VS_CONTROL_JOURNAL.md` | One journal and one applier for every control operation, node messages included; the VS-API change with no compatibility; committed operations behind an in-memory queue; one change on a long-lived branch; attribute refresh off the visa path; the housekeeper's cap per attribute service; change notices refreshed first with a deadline; `GET /admin/journal`; the measured applier, rejoin-storm and install costs; the decision tests |
 | `docs/SECURITY_MODEL.md` | Non-transit enforcement; direct links only between Zodes an `allow` rule selects; login nonces minted by the visa service; durable revocations |
-| `docs/ZODE_LINKS.md` | Bootstrap visa rechecks; core visas carry no session keys; `Link.peer`; which links are proposed; VS-API binding on every node; visa expiry enforcement; VS-API liveness; link observations; `ph-cli link show` |
+| `docs/ZODE_LINKS.md` | Bootstrap visa rechecks; core visas carry no session keys; `Link.peer`; which links are proposed; VS-API binding on every node; visa expiry enforcement; VS-API liveness; link observations; `ph-cli link show`; link IDs and DLT IDs never reused; Internal links never closed or reset |
 | `docs/ROUTING.md` | Peering substrate addresses; transit as a fail-closed policy list; link-state reports (snapshots, no reason text, stored by CN); link usability and revocation; direct-link retry; direct versus relay cost; forwarding opt-in; `forwardOnly` visas; compiler versioning |
 | `docs/ZBOLT.md` | The non-owner punches; the reserved first byte and `Punch` format; egress guard; punch rate; address families; NAT test in the netns tier; the Linux-NAT pitfall; same-site direct links (LAN candidates through the visa service, the #264 exception, probing bounded and benign, visa service first); the candidate, pair key and probe mechanics; the triggered run; the probe constants; the same-NAT netns test |
 | `docs/OIDC.md` | Zode logins (nonce, own actor, VS-API session); validation error codes; `client_secret`; session ceiling; `ph-cli auth-agent`; claims on the actor; the adapter relying party removed |
@@ -108,6 +108,24 @@ gate opened for the planner routes the problem to an agent with context on
 the whole feature. Either the implementing or the coordinating agent may open
 it. The planner's note, not the failed session, is what the next agent starts
 from, because that session's context still holds the approach that failed.
+
+**A plan states invariants and checked premises, not only mechanisms**
+(org-zpr/zl-zpr#64). That PR took three hosted review rounds and several local
+passes. Most findings were one bug class: the visa service decided what a
+node meant from something less exact than what the node sent. Examples are a
+failure deduplicated by snapshot rather than by attempt, an ack counted by
+peer address rather than by the link as sent, and a coalesced report that lost
+a `down`. The plan gave a mechanism (versions, attempts, sequence numbers) but
+not the rule behind it, so each review round found one more instance. About a
+third of the findings came from plan decisions or review rulings, not from the
+first code:
+- a ruling assumed that a retry could reach the server while its first try
+  still ran, but capnp-rpc cancels the first try on the client's timeout;
+- that ruling's replacement let reserved nonces escape a quota;
+- a narrowed mark scope missed one writer.
+So a plan names the invariant for each piece of state it changes, checks its
+premises against the runtime, lists every caller a narrowing affects, and
+plans a test for each bug class instead of leaving the class to review.
 
 ### Review, merge and done
 

@@ -9,6 +9,7 @@
 use crate::defs::FiveTuple;
 use crate::mgmt::txn_mgr::TxnHandle;
 use crate::packet::Packet;
+use crate::slot_ids::SlotIds;
 use crate::tc;
 use crate::zdp;
 use cslab::{RcuCslab, RcuCslabReader};
@@ -219,6 +220,9 @@ pub struct DltPep {
     pub tc: tc::Ip5TupleTc,
     pub a2a_shared_secret: Option<x25519_dalek::SharedSecret>,
     pub a2a_micv_key: Option<[u8; blake3::KEY_LEN]>,
+    /// The tether ID [DockLookupTable::insert] gave this entry; 0, which
+    /// names no slot, until then. Lookups check it (zl-zipline#367).
+    tether_id: StreamId,
 }
 
 impl DltPep {
@@ -231,16 +235,33 @@ impl DltPep {
             tc,
             a2a_shared_secret,
             a2a_micv_key,
+            tether_id: 0,
         }
     }
+}
+
+/// The tether IDs of the DLT's slots.
+pub(crate) type DltSlotIds = SlotIds<DOCK_LOOKUP_TABLE_SIZE>;
+
+/// The writer side of the DLT: the slab, and each slot's current tether ID
+/// ([SlotIds]). Both change only under one mutex.
+struct DltSlab {
+    slab: RcuCslab<DltPep>,
+    ids: DltSlotIds,
 }
 
 /// The Dock Lookup Table (DLT) holds all state of inbound tethers.
 ///
 /// It is used to map tether IDs (from the dock) to decompression
 /// specifications and five-tuples (for the endpoint).
+///
+/// A freed slot is reused at once ("No DLT ID quarantine" in
+/// `docs/ZODE_LINKS.md`), but under a new tether ID: IDs encode a per-slot
+/// generation ([SlotIds]), and a lookup or removal by a stale ID finds
+/// nothing. So a late or duplicate unbind cannot remove the slot's next
+/// binding (zl-zipline#367).
 pub struct DockLookupTable {
-    table: Mutex<RcuCslab<DltPep>>,
+    table: Mutex<DltSlab>,
     reader: RcuBox<RcuCslabReader<DltPep>>,
 }
 
@@ -248,55 +269,104 @@ pub type DltPepGuard<'a> = RcuCslabEntryGuard<'a, DltPep>;
 
 impl DockLookupTable {
     pub fn new() -> Self {
-        let table = RcuCslab::with_fixed_capacity(DOCK_LOOKUP_TABLE_SIZE);
-        let reader = table.reader();
+        let slab = RcuCslab::with_fixed_capacity(DOCK_LOOKUP_TABLE_SIZE);
+        let reader = slab.reader();
 
         Self {
-            table: Mutex::new(table),
+            table: Mutex::new(DltSlab {
+                slab,
+                ids: DltSlotIds::new(),
+            }),
             reader: RcuBox::new(reader),
         }
     }
 
+    /// Apply `inspector` to the entry for `tether_id`, if it is still in the
+    /// table. A stale ID, whose slot now holds a newer entry, finds nothing.
     pub fn inspect<T>(
         &self,
         tether_id: StreamId,
         inspector: impl FnOnce(&DltPep) -> T,
     ) -> Option<T> {
+        let slot = DltSlotIds::slot_of(tether_id)?;
         self.reader.inspect(|reader| {
             reader
-                .get((tether_id as usize).wrapping_sub(1))
+                .get(slot)
+                .filter(|pep| pep.tether_id == tether_id)
                 .map(inspector)
         })
     }
 
+    /// The entry for `tether_id`, if it is still in the table. A stale ID,
+    /// whose slot now holds a newer entry, finds nothing.
     pub fn get(&self, tether_id: StreamId) -> Option<DltPepGuard<'_>> {
-        self.reader
-            .get_guarded((tether_id as usize).wrapping_sub(1))
+        let guard = self.reader.get_guarded(DltSlotIds::slot_of(tether_id)?)?;
+        (guard.tether_id == tether_id).then_some(guard)
     }
 
-    pub fn insert(&self, pep: DltPep) -> Result<StreamId, ()> {
-        Ok((self.table.lock().unwrap().insert(pep)? + 1) as StreamId)
-    }
-
-    /// Remove the entry for `tether_id`. An id with no entry is ignored:
-    /// the id comes from the node (an Unbind Egress Stream Indication,
-    /// zl-zipline#283), and the underlying slab panics on removing an empty
-    /// slot, so an unknown or duplicate id must not reach it.
-    pub fn remove(&self, tether_id: StreamId) {
-        let idx = (tether_id as usize).wrapping_sub(1);
+    /// Insert `pep` and return its tether ID, or `Err` if the table is full.
+    ///
+    /// The ID is computed and the entry inserted under one writer guard:
+    /// the table mutex, and the slab's own writer lock, which
+    /// [RcuCslab::vacant_entry] holds until the insert. A removal is
+    /// finalized (its slot put back on the free list) under that writer
+    /// lock, on whichever thread drops the last reader of the removing
+    /// generation, so without it a lower slot could be freed between
+    /// computing the ID and inserting, and the entry would land in a slot
+    /// its ID does not name (see `PeerTable::insert_with`).
+    pub fn insert(&self, mut pep: DltPep) -> Result<StreamId, ()> {
         let mut table = self.table.lock().unwrap();
-        if table.get(idx).is_none() {
+        let DltSlab { slab, ids } = &mut *table;
+        let entry = slab.vacant_entry()?;
+        let slot = entry.key();
+        pep.tether_id = ids.id(slot).get();
+        let tether_id = pep.tether_id;
+        // The writer lock has been held since `slot` was read, so the
+        // insert cannot go anywhere else.
+        assert_eq!(entry.insert(pep), slot);
+        Ok(tether_id)
+    }
+
+    /// Remove the entry for `tether_id`, and advance its slot's generation
+    /// so the slot's next entry gets a new ID. An ID with no entry, or a
+    /// stale one whose slot now holds a newer entry, is ignored: the ID
+    /// comes from the node (an Unbind Egress Stream Indication,
+    /// zl-zipline#283), and a late or duplicate unbind must neither remove
+    /// another binding (zl-zipline#367) nor reach the underlying slab, which
+    /// panics on removing an empty slot.
+    pub fn remove(&self, tether_id: StreamId) {
+        let Some(slot) = DltSlotIds::slot_of(tether_id) else {
+            return;
+        };
+        let mut table = self.table.lock().unwrap();
+        if table
+            .slab
+            .get(slot)
+            .is_none_or(|pep| pep.tether_id != tether_id)
+        {
             return;
         }
-        let new_reader = table.remove(idx);
+        table.ids.advance(slot);
+        let new_reader = table.slab.remove(slot);
         // Keep writers serialized through publication so an older reader cannot win.
         self.reader.write(new_reader);
         std::mem::drop(table);
     }
+
+    /// Test-only: set `slot`'s generation, to reach the wrap without
+    /// thousands of reuses.
+    #[cfg(test)]
+    pub fn test_set_generation(&self, slot: usize, generation: u32) {
+        self.table
+            .lock()
+            .unwrap()
+            .ids
+            .set_generation(slot, generation);
+    }
 }
 
 #[cfg(test)]
-mod test {
+pub mod test {
     use super::*;
     use crate::mgmt::core::new_heap_packet;
     use crate::mgmt::txn_mgr::TxnMgr;
@@ -410,6 +480,90 @@ mod test {
         assert!(dlt.get(id).is_none(), "entry must be gone for new readers");
         assert_eq!(old_guard.tc.five_tuple(), &five_tuple(1000));
         drop(old_guard);
+    }
+
+    /// A DLT entry for the five-tuple with source port `src_port`.
+    fn dlt_pep(src_port: u16) -> DltPep {
+        DltPep::new(tc::Ip5TupleTc::new(five_tuple(src_port)), None)
+    }
+
+    /// Remove `tether_id`'s entry and wait until its slot is free again,
+    /// so the next insert reuses it. The slab frees a removed slot only
+    /// once the last RCU reader of the removing generation is gone.
+    pub fn remove_and_free_slot(dlt: &DockLookupTable, tether_id: StreamId) {
+        dlt.remove(tether_id);
+        let slot = DltSlotIds::slot_of(tether_id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if dlt.table.lock().unwrap().slab.vacant_key().ok() == slot {
+                return;
+            }
+            crossbeam_epoch::pin().flush();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the slot of tether {tether_id} was never freed");
+    }
+
+    /// Until a slot is reused, a tether ID is its slot plus one
+    /// (zl-zipline#367).
+    #[test]
+    fn test_dlt_first_generation_ids_are_slot_plus_one() {
+        let dlt = DockLookupTable::new();
+        for expected in 1..=3 {
+            assert_eq!(dlt.insert(dlt_pep(1000)).unwrap(), expected);
+        }
+    }
+
+    /// A reused slot gets a new tether ID, and the old ID finds nothing:
+    /// not through `get` or `inspect`, and a late or duplicate unbind of it
+    /// (`remove`) leaves the new entry in place (zl-zipline#367).
+    #[test]
+    fn test_dlt_reused_slot_gets_a_new_id_and_old_id_is_stale() {
+        let dlt = DockLookupTable::new();
+        let old = dlt.insert(dlt_pep(1000)).unwrap();
+        let kept = dlt.insert(dlt_pep(2000)).unwrap();
+        remove_and_free_slot(&dlt, old);
+        let new = dlt.insert(dlt_pep(3000)).unwrap();
+
+        assert_eq!(
+            DltSlotIds::slot_of(new),
+            DltSlotIds::slot_of(old),
+            "test precondition: same slot"
+        );
+        assert_ne!(new, old);
+        assert!(dlt.get(old).is_none());
+        assert!(dlt.inspect(old, |_| ()).is_none());
+
+        dlt.remove(old);
+        assert_eq!(dlt.get(new).unwrap().tc.five_tuple(), &five_tuple(3000));
+        assert_eq!(dlt.get(kept).unwrap().tc.five_tuple(), &five_tuple(2000));
+    }
+
+    /// A slot's generation wraps to 0 rather than overflowing a tether ID,
+    /// and never gives ID 0 or an ID that names another slot
+    /// (zl-zipline#367).
+    #[test]
+    fn test_dlt_generation_wraps_without_overflow_or_zero() {
+        let dlt = DockLookupTable::new();
+        let last = DOCK_LOOKUP_TABLE_SIZE - 1;
+        dlt.test_set_generation(0, DltSlotIds::MAX_GENERATION);
+        dlt.test_set_generation(last, DltSlotIds::MAX_GENERATION);
+        let at_max = dlt.insert(dlt_pep(1000)).unwrap();
+        assert_eq!(
+            at_max,
+            DltSlotIds::encode(DltSlotIds::MAX_GENERATION, 0).get()
+        );
+        assert!(dlt.get(at_max).is_some());
+
+        // The last slot's largest ID still fits and names that slot.
+        let last_id = DltSlotIds::encode(DltSlotIds::MAX_GENERATION, last).get();
+        assert!(last_id > StreamId::MAX - DOCK_LOOKUP_TABLE_SIZE as StreamId);
+        assert_eq!(DltSlotIds::slot_of(last_id), Some(last));
+
+        remove_and_free_slot(&dlt, at_max);
+        let wrapped = dlt.insert(dlt_pep(2000)).unwrap();
+        assert_eq!(wrapped, 1, "generation wrapped to 0");
+        assert!(dlt.get(wrapped).is_some());
     }
 
     /// Removing a tether id that is not in the DLT must be a no-op, not a

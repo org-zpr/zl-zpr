@@ -640,10 +640,15 @@ impl FastpathWorker {
 
         // Look up the PEP in the DLT and expand the compressed packet.
         //
-        // zl-zipline#283: the DLT ID can name another flow by now. `forward`
-        // copied it out of the PFT before this lookup, and in between the
-        // node can unbind the old stream (type 13) and a new bind can reuse
-        // the freed slot; DLT IDs have no quarantine. Then the packet is
+        // The DLT ID can be stale by now. `forward` copied it out of the PFT
+        // before this lookup, and in between the node can unbind the stream
+        // (type 13) and a new bind can reuse the freed slot; DLT IDs have no
+        // quarantine. The reused slot has a new ID, so a stale ID misses the
+        // table and the packet is dropped as `UnknownStreamId`
+        // (zl-zipline#367).
+        //
+        // Only once the slot's generation has wrapped (see `SlotIds`) does a
+        // stale ID name another flow (zl-zipline#283). Then the packet is
         // expanded with the other flow's classifier and checked with its
         // key. That is safe: `expand` refuses a body too short for that
         // classifier (dropped as `BadStructure`), and a body it does expand
@@ -1518,14 +1523,12 @@ mod test {
         let peer_sa = SubstrateAddr::from(([192, 0, 2, 9], 5000));
         let interface = net_defs::ScopedIpAddr::V4([192, 0, 2, 1].into());
         if let ZboltSender::KeyingLink = sender {
-            let entry = asm.peer_table.vacant_entry().unwrap();
-            let peer = crate::peer_table::test::create_dummy_peer_state(
-                entry.key(),
+            let link_id = crate::peer_table::test::insert_dummy_peer(
+                &asm.peer_table,
                 crate::link_state::LinkType::NodeToNode,
                 peer_sa,
                 interface,
             );
-            let link_id = entry.insert(peer).get();
             asm.peer_table
                 .get(link_id)
                 .unwrap()
@@ -2147,25 +2150,54 @@ mod test {
         assert!(worker.actor_input_q.is_empty(), "nothing is delivered");
     }
 
+    /// zl-zipline#367: a packet on a stale DLT ID, whose slot was freed and
+    /// bound again, misses the table and is dropped and counted as
+    /// `UnknownStreamId`. It never reaches the slot's new binding.
+    #[tokio::test(flavor = "local")]
+    async fn test_actor_input_drops_a_packet_on_a_stale_dlt_id_as_unknown() {
+        use crate::adapter_tables::DltPep;
+        use crate::adapter_tables::test::remove_and_free_slot;
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let pep = || DltPep::new(crate::tc::Ip5TupleTc::new(Default::default()), None);
+        let stale_id = asm.dlt.insert(pep()).unwrap();
+        remove_and_free_slot(&asm.dlt, stale_id);
+        let new_id = asm.dlt.insert(pep()).unwrap();
+        assert_ne!(new_id, stale_id);
+        let mut worker = test_worker(asm);
+
+        // An A2A header (SAID 0), a body and the A2A MAC.
+        let mut pkt = Packet::new(Box::new([0u8; PACKET_BUFFER_SIZE]), 64);
+        pkt.put(&[0u8][..]);
+        pkt.put(&[0u8; 8][..]);
+        pkt.put(&[0u8; zdp::ZDP_A2A_MAC_SIZE][..]);
+
+        worker.actor_input(stale_id, pkt);
+
+        assert_eq!(
+            worker.batch_counters[FastpathCounterType::UnknownStreamId].get_count(),
+            1
+        );
+        assert!(worker.actor_input_q.is_empty(), "nothing is delivered");
+    }
+
     /// zl-zipline#283: DLT IDs have no quarantine, so a packet sent on a
     /// stream whose DLT ID was unbound and reused can reach the new
-    /// binding. This seals the `desc` test packet for a binding whose
-    /// classifier is that packet's own five-tuple, checks that it is
-    /// delivered there (the control), then unbinds that binding and sends
-    /// the same packet to a new binding with the same A2A peer (so the
-    /// same MICV key) and the classifier `new_tuple` makes from the old
-    /// one. Returns the worker, so the caller can check what happened to
-    /// the second packet.
-    ///
-    /// The slab frees a removed slot only once its RCU readers are gone,
-    /// so when an ID comes back is not deterministic; `actor_input` sees
-    /// only the PEP its ID names, so the old packet is sent to the new
-    /// binding's ID instead.
+    /// binding. Since zl-zipline#367 a reused slot gets a new ID, so this
+    /// happens only once the slot's generation has wrapped. This seals the
+    /// `desc` test packet for a binding whose classifier is that packet's
+    /// own five-tuple, checks that it is delivered there (the control),
+    /// then unbinds that binding with the slot's generation set to wrap,
+    /// and sends the same packet on the same ID to a new binding in that
+    /// slot with the same A2A peer (so the same MICV key) and the
+    /// classifier `new_tuple` makes from the old one. Returns the worker,
+    /// so the caller can check what happened to the second packet.
     fn send_on_reused_dlt_id(
         desc: &str,
         new_tuple: impl FnOnce(&crate::defs::FiveTuple) -> crate::defs::FiveTuple,
     ) -> FastpathWorker {
-        use crate::adapter_tables::DltPep;
+        use crate::adapter_tables::test::remove_and_free_slot;
+        use crate::adapter_tables::{DltPep, DltSlotIds};
         use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
         use crate::tc::Ip5TupleTc;
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
@@ -2225,8 +2257,12 @@ mod test {
         );
         worker.actor_input_q.clear();
 
-        // The old binding is unbound and its DLT ID reused.
-        asm.dlt.remove(tether_id);
+        // The old binding is unbound with its slot's generation at the
+        // wrap, so the slot's next binding gets the same DLT ID.
+        let slot = DltSlotIds::slot_of(tether_id).unwrap();
+        asm.dlt
+            .test_set_generation(slot, DltSlotIds::MAX_GENERATION);
+        remove_and_free_slot(&asm.dlt, tether_id);
         let new_pep = DltPep::new(
             Ip5TupleTc::new(new_tuple(&old_tuple)),
             Some(asm.a2a_dh_keypair.diffie_hellman(&peer)),
@@ -2237,8 +2273,9 @@ mod test {
             "same A2A peer, same key"
         );
         let reused_id = asm.dlt.insert(new_pep).unwrap();
+        assert_eq!(reused_id, tether_id, "test precondition: the ID wrapped");
 
-        worker.actor_input(reused_id, sealed());
+        worker.actor_input(tether_id, sealed());
         worker
     }
 

@@ -1095,7 +1095,7 @@ pub mod tests {
     use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
     use crate::forwarding_tables::{PftPep, unix_ms};
     use crate::link_state::LinkType;
-    use crate::peer_table::test::create_dummy_peer_state;
+    use crate::peer_table::test::insert_dummy_peer;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1280,16 +1280,12 @@ pub mod tests {
 
     /// [add_dummy_peer], with a link of type `link_type`.
     fn add_dummy_peer_of_type(asm: &Assembly, link_type: LinkType, last_octet: u8) -> LinkId {
-        let entry = asm.peer_table.vacant_entry().unwrap();
-        let key = entry.key();
-        entry
-            .insert(create_dummy_peer_state(
-                key,
-                link_type,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, last_octet)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 4, last_octet)),
-            ))
-            .get()
+        insert_dummy_peer(
+            &asm.peer_table,
+            link_type,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, last_octet)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 4, last_octet)),
+        )
     }
 
     /// Insert a full TCP visa client -> service:80 that the lookup table
@@ -1516,16 +1512,12 @@ pub mod tests {
         let mut builder = TestAssemblyBuilder::new();
         builder.visa_table = Some(VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
-        let entry = asm.peer_table.vacant_entry().unwrap();
-        let entry_key = entry.key();
-        let link_id = entry
-            .insert(create_dummy_peer_state(
-                entry_key,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-            ))
-            .get();
+        let link_id = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+        );
 
         let one_second = std::time::Duration::from_secs(1);
         let visa1 = 12345;
@@ -1575,16 +1567,12 @@ pub mod tests {
         builder.visa_table = Some(VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
 
-        let entry = asm.peer_table.vacant_entry().unwrap();
-        let entry_key = entry.key();
-        let link_a = entry
-            .insert(create_dummy_peer_state(
-                entry_key,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-            ))
-            .get();
+        let link_a = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+        );
 
         let visa_id = 1000;
         let mut visa_table = asm.visa_table.write().unwrap();
@@ -1610,27 +1598,19 @@ pub mod tests {
         builder.visa_table = Some(VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
 
-        let entry_a = asm.peer_table.vacant_entry().unwrap();
-        let key_a = entry_a.key();
-        let link_a = entry_a
-            .insert(create_dummy_peer_state(
-                key_a,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-            ))
-            .get();
+        let link_a = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+        );
 
-        let entry_b = asm.peer_table.vacant_entry().unwrap();
-        let key_b = entry_b.key();
-        let link_b = entry_b
-            .insert(create_dummy_peer_state(
-                key_b,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
-            ))
-            .get();
+        let link_b = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
+        );
 
         let visa_id = 200;
         let mut visa_table = asm.visa_table.write().unwrap();
@@ -1656,27 +1636,19 @@ pub mod tests {
         builder.visa_table = Some(VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
 
-        let entry_a = asm.peer_table.vacant_entry().unwrap();
-        let key_a = entry_a.key();
-        let link_a = entry_a
-            .insert(create_dummy_peer_state(
-                key_a,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-            ))
-            .get();
+        let link_a = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+        );
 
-        let entry_b = asm.peer_table.vacant_entry().unwrap();
-        let key_b = entry_b.key();
-        let link_b = entry_b
-            .insert(create_dummy_peer_state(
-                key_b,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
-            ))
-            .get();
+        let link_b = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
+        );
 
         let visa_id = 3000;
         let mut visa_table = asm.visa_table.write().unwrap();
@@ -1713,27 +1685,19 @@ pub mod tests {
         builder.visa_table = Some(VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
 
-        let entry_a = asm.peer_table.vacant_entry().unwrap();
-        let key_a = entry_a.key();
-        let link_a = entry_a
-            .insert(create_dummy_peer_state(
-                key_a,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-            ))
-            .get();
+        let link_a = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+        );
 
-        let entry_b = asm.peer_table.vacant_entry().unwrap();
-        let key_b = entry_b.key();
-        let link_b = entry_b
-            .insert(create_dummy_peer_state(
-                key_b,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
-            ))
-            .get();
+        let link_b = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
+        );
 
         let visa_id = 3000;
         let mut visa_table = asm.visa_table.write().unwrap();
@@ -1770,27 +1734,19 @@ pub mod tests {
         builder.visa_table = Some(VisaTable::new());
         let asm = Arc::new(create_assembly(builder));
 
-        let entry_a = asm.peer_table.vacant_entry().unwrap();
-        let key_a = entry_a.key();
-        let link_a = entry_a
-            .insert(create_dummy_peer_state(
-                key_a,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
-            ))
-            .get();
+        let link_a = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(1, 2, 3, 5)),
+        );
 
-        let entry_b = asm.peer_table.vacant_entry().unwrap();
-        let key_b = entry_b.key();
-        let link_b = entry_b
-            .insert(create_dummy_peer_state(
-                key_b,
-                LinkType::Internal,
-                SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
-                net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
-            ))
-            .get();
+        let link_b = insert_dummy_peer(
+            &asm.peer_table,
+            LinkType::Internal,
+            SubstrateAddr::new(IpAddr::V4(Ipv4Addr::new(2, 2, 3, 4)), 443),
+            net_defs::ScopedIpAddr::V4(Ipv4Addr::new(2, 2, 3, 5)),
+        );
 
         let client1_addr: Ipv6Addr = "fd5a:5052:8::1".parse().unwrap();
         let client2_addr: Ipv6Addr = "fd5a:5052:8::2".parse().unwrap();
