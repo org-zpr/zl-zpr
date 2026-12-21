@@ -835,7 +835,7 @@ impl Journal {
             );
             match self
                 .db
-                .fenced_commit(&fence, &ops)
+                .fenced_commit(&fence, &[], &ops)
                 .await
                 .map_err(StoreError::from)
             {
@@ -2562,6 +2562,7 @@ mod tests {
         let err = db
             .fenced_commit(
                 &[("journal:position".to_string(), None)],
+                &[],
                 &[sadd("oom-fenced")],
             )
             .await
@@ -2584,7 +2585,9 @@ mod tests {
     /// lock between the read and the EXEC aborts it, and nothing applies;
     /// (c) a lock held by another instance stops the commit before anything is
     /// sent; (d) a connection that drops between the WATCH and the EXEC is not
-    /// reconnected under the EXEC, which never runs unwatched.
+    /// reconnected under the EXEC, which never runs unwatched; (e) a fenced
+    /// key of the wrong kind fails the commit; (f) a late EXEC that names the
+    /// record it writes is aborted by a later write of that record.
     ///
     /// Run with `cargo test -p vs --bin vs -- --ignored
     /// journal::tests::valkey_commit_fence --nocapture`.
@@ -2626,9 +2629,9 @@ mod tests {
 
         // (a) The old attempt has its watch set; the resend lands first.
         let mut old = db.open_applier_conn().await.unwrap();
-        assert!(watch_fence(&mut old, &fence(None)).await.unwrap());
+        assert!(watch_fence(&mut old, &fence(None), &[]).await.unwrap());
         assert_eq!(
-            db.fenced_commit(&fence(None), &write("resent", "1"))
+            db.fenced_commit(&fence(None), &[], &write("resent", "1"))
                 .await
                 .unwrap(),
             Fenced::Landed
@@ -2642,7 +2645,11 @@ mod tests {
 
         // (b) The lock is renewed between the read and the EXEC.
         let mut renewed = db.open_applier_conn().await.unwrap();
-        assert!(watch_fence(&mut renewed, &fence(Some("1"))).await.unwrap());
+        assert!(
+            watch_fence(&mut renewed, &fence(Some("1")), &[])
+                .await
+                .unwrap()
+        );
         let _: () = conn.pexpire("lock:vsinstance", 90_000).await.unwrap();
         assert_eq!(
             exec_fenced(&mut renewed, &write("renewed", "2"))
@@ -2655,7 +2662,7 @@ mod tests {
         // (c) Another instance holds the lock.
         let _: () = conn.set("lock:vsinstance", "another").await.unwrap();
         assert_eq!(
-            db.fenced_commit(&fence(Some("1")), &write("foreign", "2"))
+            db.fenced_commit(&fence(Some("1")), &[], &write("foreign", "2"))
                 .await
                 .unwrap(),
             Fenced::Moved
@@ -2670,7 +2677,11 @@ mod tests {
             .query_async(&mut dropped)
             .await
             .unwrap();
-        assert!(watch_fence(&mut dropped, &fence(Some("1"))).await.unwrap());
+        assert!(
+            watch_fence(&mut dropped, &fence(Some("1")), &[])
+                .await
+                .unwrap()
+        );
         let _: () = redis::cmd("CLIENT")
             .arg("KILL")
             .arg("ID")
@@ -2684,7 +2695,7 @@ mod tests {
         assert!(!exists("unwatched").await);
         // The next commit opens a connection of its own, and lands.
         assert_eq!(
-            db.fenced_commit(&fence(Some("1")), &write("next", "2"))
+            db.fenced_commit(&fence(Some("1")), &[], &write("next", "2"))
                 .await
                 .unwrap(),
             Fenced::Landed
@@ -2693,10 +2704,39 @@ mod tests {
         // (e) A fenced key of the wrong kind is not taken for an absent one.
         let _: () = conn.del("journal:position").await.unwrap();
         let _: () = conn.hset("journal:position", "f", "v").await.unwrap();
-        let wrong = db.fenced_commit(&fence(None), &write("wrong", "3")).await;
+        let wrong = db
+            .fenced_commit(&fence(None), &[], &write("wrong", "3"))
+            .await;
         println!("(e) a hash at the position key: {wrong:?}");
         assert!(wrong.is_err(), "a wrong-kind fence key fails the commit");
         assert!(!exists("wrong").await);
+
+        // (f) A write in flight on a connection given up on names the record
+        // it writes: a later write of that record aborts it, though neither
+        // the position nor the lock moved, and whether the record was
+        // rewritten or deleted.
+        let record = |value: &str| {
+            [DbOp::SetBin {
+                key: "record".to_string(),
+                value: value.as_bytes().to_vec(),
+            }]
+        };
+        let lock = &fence(None)[1..];
+        for newer in [record("newer"), [DbOp::Del("record".to_string())]] {
+            let _: () = conn.set("record", "older").await.unwrap();
+            let mut late = db.open_applier_conn().await.unwrap();
+            assert!(watch_fence(&mut late, lock, &["record"]).await.unwrap());
+            assert_eq!(
+                db.fenced_commit(lock, &["record"], &newer).await.unwrap(),
+                Fenced::Landed
+            );
+            assert_eq!(
+                exec_fenced(&mut late, &record("late")).await.unwrap(),
+                Fenced::Aborted
+            );
+            let left: Option<String> = conn.get("record").await.unwrap();
+            assert_ne!(left.as_deref(), Some("late"));
+        }
     }
 
     /// The instance lock's scripts against a real ValKey: the value is per
@@ -2764,7 +2804,7 @@ mod tests {
             value: b"v".to_vec(),
         }];
         let mut old = db.open_applier_conn().await.unwrap();
-        assert!(watch_fence(&mut old, &fence(&earlier)).await.unwrap());
+        assert!(watch_fence(&mut old, &fence(&earlier), &[]).await.unwrap());
         let later = lock("vs-a");
         assert_eq!(
             db.acquire_lock(&later).await.unwrap(),
@@ -2777,7 +2817,9 @@ mod tests {
         );
         assert!(!conn.exists::<_, bool>("taken-over").await.unwrap());
         assert_eq!(
-            db.fenced_commit(&fence(&earlier), &write).await.unwrap(),
+            db.fenced_commit(&fence(&earlier), &[], &write)
+                .await
+                .unwrap(),
             Fenced::Moved,
             "and its next commit is not sent"
         );

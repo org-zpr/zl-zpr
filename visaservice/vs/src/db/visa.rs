@@ -265,13 +265,24 @@ impl VisaRepo {
     /// ([DbConnection::fenced_commit]). A renewal of the lock between the
     /// read and the EXEC aborts the transaction, and it is sent again.
     ///
+    /// The records it writes are WATCHed too. A write whose reply was lost,
+    /// or whose caller was dropped, can still be in flight when a later write
+    /// of the same record lands; that write fires its watch, so it is aborted
+    /// and never lands over the newer record (a revocation, say).
+    ///
     /// ## Errors
     /// [StoreError::Fenced] if another process holds the lock (a takeover):
     /// nothing was written, and the caller fails as any write does. A store
     /// error, as [DbConnection::fenced_commit].
     async fn commit_fenced(&self, ops: &[DbOp]) -> Result<(), StoreError> {
+        let written: Vec<&str> = ops.iter().map(DbOp::key).collect();
         loop {
-            match self.inner.db.fenced_commit(&self.inner.fence, ops).await? {
+            match self
+                .inner
+                .db
+                .fenced_commit(&self.inner.fence, &written, ops)
+                .await?
+            {
                 Fenced::Landed => return Ok(()),
                 Fenced::Aborted => continue,
                 Fenced::Moved => {
@@ -2877,5 +2888,53 @@ mod test {
 
         // Missing id is a no-op.
         assert!(!repo.mark_visa_revoked(999).await.unwrap());
+    }
+
+    /// A write still in flight when a later write of the same visa lands
+    /// never lands over it: a revoked visa is still revoked in the store, so
+    /// after a restart. Each kind of write that keeps a record is the late
+    /// one in turn, and a late removal does not delete the newer record.
+    #[tokio::test]
+    async fn test_a_late_write_never_lands_over_a_revocation() {
+        use NodeVisaState::{Installed, PendingInstall};
+        for late in ["commit mark", "install ack", "node cleared", "removal"] {
+            let db = Arc::new(FakeDb::new());
+            let repo = VisaRepo::for_test(db.clone(), 1).await.unwrap();
+            let node: IpAddr = "fd5a:5052::1".parse().unwrap();
+            let other: IpAddr = "fd5a:5052::2".parse().unwrap();
+            let metadata = VisaMetadata::new(
+                node,
+                1,
+                1,
+                "zpl".to_string(),
+                Direction::Forward,
+                Some(vec![node, other]),
+                &make_pdesc(),
+            );
+            let visa = make_visa(401, Duration::from_secs(60));
+            repo.store_visa(&visa, metadata, PendingInstall, CommitState::Pending)
+                .await
+                .unwrap();
+            db.hold_next_commit();
+            let unanswered = match late {
+                "commit mark" => repo.mark_visa_committed(401).await.map(|_| ()),
+                "install ack" => repo
+                    .transition_node_visa_state(node, 401, PendingInstall, Installed)
+                    .await
+                    .map(|_| ()),
+                "node cleared" => repo.clear_node_state(&other).await,
+                _ => repo.remove_visa(401).await,
+            };
+            assert!(unanswered.is_err(), "{late}: no reply");
+            assert!(repo.mark_visa_revoked(401).await.unwrap());
+            let landed = db.land_held().await.unwrap();
+            let restarted = VisaRepo::for_test(db.clone(), 1).await.unwrap();
+            assert_eq!(
+                restarted.get_node_visa_state(401, &node),
+                Some(NodeVisaState::PendingRevoke),
+                "{late}: the revocation stands in the store"
+            );
+            assert_eq!(landed, Fenced::Aborted, "{late}");
+        }
     }
 }

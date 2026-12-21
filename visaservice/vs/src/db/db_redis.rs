@@ -207,6 +207,7 @@ impl DbConnection for RedisDb {
     async fn fenced_commit(
         &self,
         fence: &[(String, Option<String>)],
+        written: &[&str],
         ops: &[DbOp],
     ) -> DbResult<Fenced> {
         let mut slot = self.applier.lock().await;
@@ -216,7 +217,7 @@ impl DbConnection for RedisDb {
             Some(conn) => conn,
             None => self.open_applier_conn().await?,
         };
-        let fenced = fenced_commit_on(&mut conn, fence, ops).await?;
+        let fenced = fenced_commit_on(&mut conn, fence, written, ops).await?;
         *slot = Some(conn);
         Ok(fenced)
     }
@@ -408,19 +409,20 @@ fn millis_until(at: std::time::SystemTime) -> i64 {
         })
 }
 
-/// The first half of a fenced commit on `conn`: WATCH the keys of `fence`,
-/// then read them. Whether they hold the values given with them; if not, the
-/// watch is dropped again.
+/// The first half of a fenced commit on `conn`: WATCH the keys of `fence`
+/// and the keys `written`, then read those of `fence`. Whether they hold the
+/// values given with them; if not, the watch is dropped again.
 pub(crate) async fn watch_fence(
     conn: &mut ApplierConn,
     fence: &[(String, Option<String>)],
+    written: &[&str],
 ) -> DbResult<bool> {
     let keys: Vec<&str> = fence.iter().map(|(key, _)| key.as_str()).collect();
     // One round trip: the store runs the WATCH before the reads that follow
     // it in the pipeline. GET, not MGET: MGET answers nil for a key of
     // another kind, which would pass for an absent key; GET fails on it.
     let mut reads = redis::pipe();
-    reads.cmd("WATCH").arg(&keys).ignore();
+    reads.cmd("WATCH").arg(&keys).arg(written).ignore();
     for key in &keys {
         reads.get(key);
     }
@@ -488,9 +490,10 @@ pub(crate) fn exec_outcome(mut replies: Vec<redis::Value>) -> DbResult<Fenced> {
 async fn fenced_commit_on(
     conn: &mut ApplierConn,
     fence: &[(String, Option<String>)],
+    written: &[&str],
     ops: &[DbOp],
 ) -> DbResult<Fenced> {
-    if !watch_fence(conn, fence).await? {
+    if !watch_fence(conn, fence, written).await? {
         return Ok(Fenced::Moved);
     }
     exec_fenced(conn, ops).await

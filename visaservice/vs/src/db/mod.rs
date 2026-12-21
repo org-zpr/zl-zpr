@@ -90,7 +90,9 @@ pub trait DbConnection: Send + Sync {
     /// (docs/VS_CONTROL_JOURNAL.md, "A commit is conditional on the state it
     /// expects"). The keys are WATCHed and read; if they hold what is
     /// expected the transaction is sent, and the store runs it only if none of
-    /// them was written meanwhile.
+    /// them was written meanwhile. The keys `written` are WATCHed with them
+    /// but not compared: a caller whose late EXEC could land over a newer
+    /// write of its own names the keys it writes, so that EXEC is aborted.
     ///
     /// The journal's applier and the visa store's writes call this
     /// (`db::VisaRepo`). The redis store runs every call on one connection of
@@ -104,6 +106,7 @@ pub trait DbConnection: Send + Sync {
     async fn fenced_commit(
         &self,
         fence: &[(String, Option<String>)],
+        written: &[&str],
         ops: &[DbOp],
     ) -> DbResult<Fenced>;
 
@@ -279,6 +282,18 @@ pub enum DbOp {
 }
 
 impl DbOp {
+    /// The key this op writes.
+    pub fn key(&self) -> &str {
+        match self {
+            DbOp::Del(key) | DbOp::SetBin { key, .. } | DbOp::ExpireAt { key, .. } => key,
+            DbOp::SRem { set_key, .. } | DbOp::SAdd { set_key, .. } => set_key,
+            DbOp::HSet { hash_key, .. }
+            | DbOp::HSetNx { hash_key, .. }
+            | DbOp::HSetMultiple { hash_key, .. }
+            | DbOp::HDel { hash_key, .. } => hash_key,
+        }
+    }
+
     /// The key this op's command fails on if it holds the wrong kind of value
     /// (WRONGTYPE), with the kind it must hold, as TYPE names it; "none" (no
     /// key) is always fine. `None` for an op whose command cannot fail so:

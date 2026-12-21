@@ -986,7 +986,26 @@ The master plan that sequenced the build is retired; its full text is
   one round trip, compare it with this process's value, then MULTI/EXEC.
   Another value is `StoreError::Fenced`, and nothing is written; a lock
   renewal between the read and the EXEC aborts the transaction, which is
-  sent again. The housekeeper's removal of re-authentication obligations is
+  sent again. The invariant: a fenced write WATCHes every key it writes,
+  unless something else it watches is moved by every later write of those
+  keys. The journal watches its position, which its next commit moves, so
+  an EXEC it gave up on that lands late is aborted. Nothing moves the lock
+  between visa writes, so the visa store also watches the records it
+  writes, in the same WATCH: otherwise a write whose reply was lost, or
+  whose caller was dropped, could land over a newer write of the same visa
+  (a revocation), and a restart would load the visa back. That is enough
+  because every visa write rewrites the whole record from memory and holds
+  the store's write lock: a late EXEC that lands before the newer write is
+  overwritten, one that lands between the newer write's WATCH and its EXEC
+  aborts the newer write, which is sent again, and one that comes after it
+  is aborted. A revision per record, waiting for the outstanding write, and
+  watching the journal's position in the visa store were rejected: the
+  first adds a field for what WATCH already tells, the second has nobody to
+  wait for once a caller is dropped, and the third misses a visa write
+  landing over another and aborts on unrelated commits. A late store of a
+  new visa after its best-effort DEL can still leave a record (the key was
+  absent both times); it is `Pending`, so the next start revokes it. The
+  housekeeper's removal of re-authentication obligations is
   an operation's commit. What stays outside the fence, and why each is
   harmless:
   - liveness timestamps (a node's last-seen time): a stale one only moves a
@@ -1002,7 +1021,10 @@ The master plan that sequenced the build is retired; its full text is
     and the hostname backfill, and the policy record on a fresh store. A
     policy file that differs from the stored policy, the start's fallback
     included, is written by its install's commit ("A policy change at
-    start is an install"). A failed startup write fails the start.
+    start is an install"). A failed startup write fails the start. These
+    writes can only land under a second live process, or from a crashed
+    process's connection after a whole start, and a record lost so makes
+    its actor join again; visa writes are fenced in startup too.
   The old process stops at its first fenced write and exits at its next
   lock renewal (30 s), or at the lock's timeout (90 s) if its renewals fail
   with errors. Making the new process wait one renewal period before it

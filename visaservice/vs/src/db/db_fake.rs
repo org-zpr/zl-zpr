@@ -57,8 +57,13 @@ pub struct FakeDb {
     locks: std::sync::Mutex<Vec<LockDescriptor>>,
 }
 
-/// A fenced commit's fence and ops, held in flight ([FakeDb::hold_next_commit]).
-type HeldCommit = (Vec<(String, Option<String>)>, Vec<DbOp>);
+/// A fenced commit held in flight ([FakeDb::hold_next_commit]): its fence, the
+/// other keys it watches with what they held then, and its ops.
+type HeldCommit = (
+    Vec<(String, Option<String>)>,
+    Vec<(String, Option<String>)>,
+    Vec<DbOp>,
+);
 
 #[allow(dead_code)]
 struct Entry {
@@ -111,7 +116,12 @@ impl FakeDb {
     /// No commit is held.
     #[allow(dead_code)]
     pub async fn land_held(&self) -> DbResult<Fenced> {
-        let (fence, ops) = self.held.lock().unwrap().take().expect("a held commit");
+        let (fence, watched, ops) = self.held.lock().unwrap().take().expect("a held commit");
+        for (key, held) in &watched {
+            if self.get_with_lock(key)? != *held {
+                return Ok(Fenced::Aborted);
+            }
+        }
         self.exec_past_faults(&ops, Some(&fence), FaultMode::None)
             .await
     }
@@ -223,21 +233,6 @@ impl FakeDb {
     }
 }
 
-/// The key `op` writes, for [FakeDb::set_key_fault].
-fn op_key(op: &DbOp) -> &str {
-    match op {
-        DbOp::Del(key)
-        | DbOp::SetBin { key, .. }
-        | DbOp::ExpireAt { key, .. }
-        | DbOp::SRem { set_key: key, .. }
-        | DbOp::SAdd { set_key: key, .. }
-        | DbOp::HSet { hash_key: key, .. }
-        | DbOp::HSetNx { hash_key: key, .. }
-        | DbOp::HSetMultiple { hash_key: key, .. }
-        | DbOp::HDel { hash_key: key, .. } => key,
-    }
-}
-
 /// The error an injected fault surfaces: a transport error (a reset
 /// connection), as a store that stopped answering gives. Never a per-key data
 /// error, so a fault reads as "the store failed", not "this key is malformed".
@@ -342,7 +337,7 @@ impl FakeDb {
         // before any op applies, so callers can test the all-or-nothing contract.
         let keyed = ops
             .iter()
-            .map(|op| self.key_fault_for(op_key(op)))
+            .map(|op| self.key_fault_for(op.key()))
             .find(|mode| *mode != FaultMode::None)
             .unwrap_or_default();
         if keyed == FaultMode::Reject || *self.set_ex_fault.lock().unwrap() == FaultMode::Reject {
@@ -843,13 +838,18 @@ impl DbConnection for FakeDb {
     async fn fenced_commit(
         &self,
         fence: &[(String, Option<String>)],
+        written: &[&str],
         ops: &[DbOp],
     ) -> DbResult<Fenced> {
         if self
             .hold_next
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            *self.held.lock().unwrap() = Some((fence.to_vec(), ops.to_vec()));
+            let watched = written
+                .iter()
+                .map(|key| Ok((key.to_string(), self.get_with_lock(key)?)))
+                .collect::<DbResult<_>>()?;
+            *self.held.lock().unwrap() = Some((fence.to_vec(), watched, ops.to_vec()));
             return Err(injected_fault_err());
         }
         self.exec(ops, Some(fence)).await
