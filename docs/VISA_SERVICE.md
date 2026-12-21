@@ -854,7 +854,13 @@ never falls back to a source the kernel picks.
 tasks and keeps running without them (`vsapi_worker::launch`); since
 visaservice#70 (1037ac7,
 [zl-zipline#266](https://github.com/org-zpr/zl-zipline/issues/266)) on its
-`feature/zodes`, `vs` exits with status 1 instead. On a relay Zode that hosts the visa
+`feature/zodes`, `vs` exits with status 1 instead. The same holds once it
+runs: if either listener, the control journal's applier or the housekeeper
+ends (`listeners::supervise`), `vs` logs which one and why, stops its other
+tasks, releases the instance lock and exits with status 1
+(VS_CONTROL_JOURNAL.md, "A stopped applier or housekeeper stops the visa
+service"). A clean shutdown on SIGTERM or SIGINT exits 0. `vs` needs a
+supervisor to restart it. On a relay Zode that hosts the visa
 service, start order is therefore: the TUN with both addresses, then `ph zode`,
 then valkey and `vs` (ZODE_LINKS.md, "The relay hosts the visa service
 (#229)").

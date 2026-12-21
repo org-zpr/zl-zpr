@@ -99,7 +99,7 @@ impl Assembly {
     }
 
     /// Stop the visa service's writers and release its instance lock, on
-    /// every exit once the assembly exists (a signal, a listener that ended,
+    /// every exit once the assembly exists (a signal, a critical task that ended,
     /// a startup error). The control journal's applier is stopped first, so
     /// it can no longer write once a replacement instance takes the lock.
     /// Not guaranteed to be called: a crash skips it, and the lock expires.

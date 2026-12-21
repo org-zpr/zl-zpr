@@ -559,7 +559,8 @@ through does nothing.
 
 A refresh that fails leaves the actor's attributes unknown, and so its visa
 requests are refused, until a later refresh succeeds. The housekeeper retries
-with backoff.
+with backoff. A refresh task that panics is a failed refresh: it gives back
+its actor and its slots and is retried the same way.
 
 OIDC claims are not refreshed by the housekeeper: the visa service cannot
 query them, and the client renews them through a renewal, which is a control
@@ -859,9 +860,10 @@ The master plan that sequenced the build is retired; its full text is
   not apply the operation, keeps the in-progress mark up over its actors (no
   visa is issued for them from memory the store may no longer match),
   withholds from delivery the visas it would have revoked, logs an error
-  and stops; every later submission fails until the visa service
-  restarts and reloads from the store. Why that is a broken store and not a
-  case to carry on through is the next entry.
+  and stops; every later submission fails, and the visa service exits with
+  a failure status, to be restarted and reload from the store ("A stopped
+  applier or housekeeper stops the visa service" below). Why that is a
+  broken store and not a case to carry on through is the next entry.
 - **A commit lands whole or the applier stops (J1, PR review).** A commit
   uses only DEL, SET, PEXPIRE, SADD, SREM, HSET, HSETNX and HDEL (HSET with
   several fields included). On a sound store the only error any of them can
@@ -882,7 +884,7 @@ The master plan that sequenced the build is retired; its full text is
   reply the outcome record cannot tell, so when it is found the applier
   reads the kind of every key a set or hash command of the commit touched,
   in one pipeline of TYPE, and treats any kind other than the expected one
-  or none as a failed command: it stops. Reading the values back was
+  or none as a failed command: it stops, and the visa service exits. Reading the values back was
   rejected: the visa path shares some of these keys, so a write landing in
   between
   would pass a whole commit for a partial one, and an expected value is not
@@ -906,9 +908,37 @@ The master plan that sequenced the build is retired; its full text is
   install one operation that tears its nodes down in its own commit.) The
   departure check's conditions (its token, the session,
   no link up) were already rechecked by the applier.
+- **A stopped applier or housekeeper stops the visa service (PR review).**
+  The applier can stop on a store error it cannot wait out (above) or by a
+  panic; the housekeeper, which also runs the attribute refresher, by a
+  panic. Either left a process that still issued visas from its listeners
+  and could revoke none: disconnects, the denylist, policy installs, auth
+  expiry and attribute deadlines are all operations, so "unknown means no"
+  no longer held. Both are now critical tasks beside the two listeners,
+  watched by the one `listeners::supervise`: if one ends other than by a
+  clean shutdown, `vs` logs which and why, stops the other tasks, runs
+  `Assembly::shutdown` (which releases the instance lock) and exits with a
+  failure status. The applier reports through a failure signal on the
+  journal, kept from the moment it is raised, so a failure during startup,
+  before supervision begins, still ends it; a panic halts the journal like
+  a store error. `Journal::stop` does not raise it: a SIGTERM or SIGINT
+  still exits 0. `vs` needs something to restart it (a service manager);
+  the restart reloads from the store. A store damaged enough to stop the
+  applier can make the restart fail too, which is the safe outcome: no
+  visa service runs on a store it cannot vouch for. Refusing visas once
+  halted and staying up was rejected (visas already issued still could not
+  be revoked, and every reader would have to check); so was restarting the
+  applier in the process (after a partial commit memory cannot be trusted;
+  only a reload settles it), and so was an admin health field (the process
+  exits, so there is no halted state to report; an applier waiting for the
+  store already shows in `GET /admin/journal`, where `queued` grows and the
+  position stays). One refresh task that panics is not a critical task: it
+  counts as a failed refresh, gives back its actor and its slots and is
+  retried with backoff, as one actor's bad answer must not stop the
+  service.
 - **Every exit stops the applier before it releases the instance lock (J1,
   PR review).** `Assembly::shutdown` is the one exit path once the assembly
-  exists (signals, a listener that ended, a startup error): it stops the
+  exists (signals, a critical task that ended, a startup error): it stops the
   applier, then releases the held locks within the release timeout. A
   startup error before the assembly exists stops the lock renewal and
   releases the locks the same way. A replacement instance that takes the

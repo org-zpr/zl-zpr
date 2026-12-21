@@ -52,6 +52,9 @@ pub struct FakeDb {
     /// A fenced commit held in flight, its fence and ops, until
     /// [FakeDb::land_held] sends it.
     held: std::sync::Mutex<Option<HeldCommit>>,
+    /// The locks taken through [DbConnection::acquire_lock], released by
+    /// [DbConnection::shutdown_cleanup] as the ValKey store's are.
+    locks: std::sync::Mutex<Vec<LockDescriptor>>,
 }
 
 /// A fenced commit's fence and ops, held in flight ([FakeDb::hold_next_commit]).
@@ -87,6 +90,7 @@ impl FakeDb {
             watch_fires: 0.into(),
             hold_next: false.into(),
             held: std::sync::Mutex::new(None),
+            locks: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -541,7 +545,12 @@ impl FakeDb {
 
 #[async_trait::async_trait]
 impl DbConnection for FakeDb {
+    /// Release every lock this store took, as the ValKey store does.
     async fn shutdown_cleanup(&self) -> DbResult<()> {
+        let locks = std::mem::take(&mut *self.locks.lock().expect("fake lock list poisoned"));
+        for desc in locks {
+            self.release_lock(&desc).await?;
+        }
         Ok(())
     }
 
@@ -910,6 +919,10 @@ impl DbConnection for FakeDb {
                 exp: Instant::now() + desc.timeout,
             },
         );
+        self.locks
+            .lock()
+            .expect("fake lock list poisoned")
+            .push(desc.clone());
         Ok(taken)
     }
 

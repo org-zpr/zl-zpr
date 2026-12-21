@@ -432,9 +432,16 @@ pub struct Journal {
     resuming: Mutex<HashSet<IpAddr>>,
     /// Set when the applier stops for good: on a store error it cannot wait
     /// out (the store may hold part of a commit, and an outcome record it
-    /// holds may be one memory never followed), or by [Journal::stop]. No
-    /// submission is answered after.
+    /// holds may be one memory never followed), by a panic, or by
+    /// [Journal::stop]. No submission is answered after.
     halted: std::sync::atomic::AtomicBool,
+    /// The failure signal: the reason the applier stopped on a store error it
+    /// cannot wait out or a panic, once it has ([Self::failed]). Unlike
+    /// `halted`, [Journal::stop] does not set it: a clean shutdown is no
+    /// failure. It keeps its value, so a failure from before the visa service
+    /// is supervised (the applier starts at the first submission, during
+    /// startup) is seen as soon as supervision starts.
+    failure: tokio::sync::watch::Sender<Option<String>>,
     /// The position of the last operation the applier has applied: its
     /// commit landed and its apply returned. A fetch of attributes is stamped
     /// with it ([Self::applied]).
@@ -469,6 +476,7 @@ impl Journal {
             pending: Mutex::new(HashMap::new()),
             resuming: Mutex::new(HashSet::new()),
             halted: false.into(),
+            failure: tokio::sync::watch::Sender::new(None),
             applied: position.into(),
             view: RwLock::new(View {
                 position,
@@ -568,6 +576,39 @@ impl Journal {
         self.halted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Record that the applier stopped on a failure, for `reason`: halt the
+    /// journal and raise the failure signal. The first reason is kept.
+    fn fail(&self, reason: String) {
+        self.halted.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.failure.send_if_modified(|failure| {
+            let first = failure.is_none();
+            if first {
+                *failure = Some(reason);
+            }
+            first
+        });
+    }
+
+    /// Resolves, with the reason, once the applier has stopped on a store
+    /// error it cannot wait out or a panic, at once if it already has. A
+    /// clean stop ([Self::stop]) never resolves it. The visa service's
+    /// supervisor watches it (`crate::listeners::supervise`): the service
+    /// cannot revoke anything without its applier, so it exits.
+    pub fn failed(&self) -> impl std::future::Future<Output = String> + Send + 'static {
+        let mut failure = self.failure.subscribe();
+        async move {
+            let reason = match failure.wait_for(Option::is_some).await {
+                Ok(reason) => reason.clone(),
+                Err(_) => None,
+            };
+            match reason {
+                Some(reason) => reason,
+                // The journal was dropped without a failure: nothing to report.
+                None => std::future::pending().await,
+            }
+        }
+    }
+
     /// Join the pending operation of identity `id` (`Err`, where its callers
     /// wait), or, if there is none, make it pending (`Ok`, with the reply the
     /// applier will send and where the callers wait for it).
@@ -593,7 +634,7 @@ impl Journal {
     fn start(&self, asm: &Arc<Assembly>) {
         let mut rx = self.rx.lock().expect("journal queue lock poisoned");
         if let Some(rx) = rx.take() {
-            let task = tokio::spawn(run_applier(Arc::downgrade(asm), rx));
+            let task = tokio::spawn(run_supervised_applier(Arc::downgrade(asm), rx));
             *self.applier.lock().expect("journal applier lock poisoned") = Some(task);
         }
     }
@@ -1148,16 +1189,38 @@ impl Drop for Unqueued<'_> {
     }
 }
 
+/// Run the applier ([run_applier]), and if it stops on a failure -- a store
+/// error it cannot wait out, or a panic -- record it ([Journal::fail]): the
+/// journal halts, and the failure signal ends the visa service. Aborted by
+/// [Journal::stop], it records nothing.
+async fn run_supervised_applier(asm: Weak<Assembly>, rx: mpsc::Receiver<Queued>) {
+    // The applier's state is all in the store and in the assembly, which a
+    // failure halts for good: nothing observes it half-changed after the
+    // unwind but the restart, which loads from the store.
+    let ended = std::panic::AssertUnwindSafe(run_applier(asm.clone(), rx))
+        .catch_unwind()
+        .await;
+    let reason = match ended {
+        Ok(None) => return,
+        Ok(Some(reason)) => reason,
+        Err(payload) => format!(
+            "its task panicked: {}",
+            crate::listeners::panic_message(payload.as_ref())
+        ),
+    };
+    if let Some(asm) = asm.upgrade() {
+        asm.journal.fail(reason);
+    }
+}
+
 /// The applier: take each queued operation in order, carry it out, and send
 /// its outcome to its callers. Each identity is queued at most once
-/// ([Journal::submit]). Ends when the assembly is dropped, or stops on a
-/// store error it cannot wait out (see [Journal::commit]); every caller then
-/// gets an error.
-async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
+/// ([Journal::submit]). Ends when the assembly is dropped (`None`), or stops
+/// on a store error it cannot wait out (see [Journal::commit]) and returns
+/// why; every caller then gets an error.
+async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) -> Option<String> {
     while let Some(Queued { op, reply }) = rx.recv().await {
-        let Some(asm) = asm.upgrade() else {
-            return;
-        };
+        let asm = asm.upgrade()?;
         let carried_out = apply(&asm, &op).await;
         if let Ok(committed) = &carried_out
             && committed.outcome == Outcome::Applied
@@ -1189,11 +1252,15 @@ async fn run_applier(asm: Weak<Assembly>, mut rx: mpsc::Receiver<Queued>) {
                 let _ = reply.send(committed);
             }
             Err(e) => {
-                error!(target: JOURNAL, "the journal's applier has stopped: operation {} met a store error it cannot wait out, and the store may hold part of its commit: {e}; restart the visa service", op.id);
-                return;
+                error!(target: JOURNAL, "the journal's applier has stopped: operation {} met a store error it cannot wait out, and the store may hold part of its commit: {e}; the visa service exits", op.id);
+                return Some(format!(
+                    "operation {} met a store error it cannot wait out: {e}",
+                    op.id
+                ));
             }
         }
     }
+    None
 }
 
 /// Recompute every registered node's links after the operation at log
@@ -1245,6 +1312,7 @@ mod tests {
     use super::*;
     use crate::assembly::tests::{new_assembly_on_db, new_assembly_with_event_rx_and_db};
     use crate::db::{FakeDb, FaultMode};
+    use crate::listeners;
     use crate::test_helpers::{create_sweep_visa, make_node_actor_defexp};
     use crate::visareq_worker::race_gate;
     use zpr::vsapi::v1::DisconnectReason;
@@ -1867,6 +1935,177 @@ mod tests {
         assert!(spawn_disconnect(&asm, node).await.unwrap().is_err());
         assert!(held(&asm, node, id).await.visa, "memory is not changed");
         assert!(asm.visa_mgr.is_withheld(id), "but the visa is withheld");
+    }
+
+    /// An applier that panics between an operation's commit and its apply
+    /// has stopped as surely as one a store error stopped: the journal is
+    /// halted, so no later submission is taken, and its failure signal is
+    /// raised with the reason, which ends the visa service (PR review).
+    #[tokio::test]
+    async fn test_a_panic_in_the_applier_halts_and_raises_the_failure() {
+        let (asm, _db, node, _id) = node_with_visa("fd5a:5052::3590").await;
+        race_gate::arm_panic(node, race_gate::Point::AfterCommit);
+        let result = tokio::time::timeout(Duration::from_secs(5), spawn_disconnect(&asm, node))
+            .await
+            .expect("the caller of a panicked applier is answered");
+        race_gate::disarm(&node);
+        assert!(
+            result.unwrap().is_err(),
+            "a panicked applier answers no one"
+        );
+        assert!(asm.journal.halted(), "a panicked applier halts the journal");
+        let reason = tokio::time::timeout(Duration::from_secs(1), asm.journal.failed())
+            .await
+            .expect("a panicked applier raises the failure signal");
+        assert!(reason.contains("panicked"), "{reason}");
+    }
+
+    /// Break the node index of `db` (a set, made a string), so the next
+    /// disconnect of a node lands in part and stops the applier.
+    async fn break_the_node_index(db: &FakeDb) {
+        use crate::db::DbConnection;
+        db.del("nodes").await.unwrap();
+        db.set("nodes", "a string, not a set").await.unwrap();
+    }
+
+    /// A store error the applier cannot wait out raises the failure signal,
+    /// with the reason.
+    #[tokio::test]
+    async fn test_a_store_error_that_stops_the_applier_raises_the_failure() {
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3591").await;
+        break_the_node_index(&db).await;
+        assert!(spawn_disconnect(&asm, node).await.unwrap().is_err());
+        let reason = tokio::time::timeout(Duration::from_secs(1), asm.journal.failed())
+            .await
+            .expect("a store error that stops the applier raises the failure signal");
+        assert!(reason.contains("store error"), "{reason}");
+    }
+
+    /// [Journal::stop] is a clean shutdown, not a failure: a signal's exit
+    /// stays a success.
+    #[tokio::test]
+    async fn test_stop_raises_no_failure() {
+        let (asm, _db, node, _id) = node_with_visa("fd5a:5052::3592").await;
+        let outcome = spawn_disconnect(&asm, node).await.unwrap().unwrap();
+        assert_eq!(outcome, Outcome::Applied, "the applier ran");
+        asm.journal.stop().await;
+        let failed = tokio::time::timeout(Duration::from_millis(200), asm.journal.failed()).await;
+        assert!(failed.is_err(), "a stop is no failure: {failed:?}");
+    }
+
+    /// The instance lock of every test assembly is held under this key.
+    const INSTANCE_LOCK_KEY: &str = "lock:vsinstance";
+
+    /// Supervise `asm` as `main` does: one listener that never ends, its
+    /// applier's failure signal and an endless other task, with
+    /// [Assembly::shutdown] as the release. Returns the exit.
+    async fn supervise_assembly(asm: &Arc<Assembly>) -> Option<listeners::CriticalExit> {
+        let listener = tokio::spawn(std::future::pending::<Result<(), listeners::ListenerError>>());
+        let mut others = tokio::task::JoinSet::new();
+        others.spawn(std::future::pending::<()>());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            listeners::supervise(
+                vec![
+                    listeners::CriticalTask::listener(listeners::ListenerRole::VsApi, listener),
+                    listeners::CriticalTask::applier(asm.journal.failed()),
+                ],
+                &mut others,
+                || asm.shutdown(),
+            ),
+        )
+        .await
+        .expect("supervise must return once the applier failed")
+    }
+
+    /// An applier that failed before supervision started (it starts at the
+    /// first submission, during startup) still ends it: the exit names the
+    /// applier, and the instance lock is released.
+    #[tokio::test]
+    async fn test_an_applier_failure_before_supervision_still_ends_it() {
+        use crate::db::DbConnection;
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3593").await;
+        break_the_node_index(&db).await;
+        assert!(spawn_disconnect(&asm, node).await.unwrap().is_err());
+        assert!(db.exists(INSTANCE_LOCK_KEY).await.unwrap());
+
+        let exit = supervise_assembly(&asm)
+            .await
+            .expect("a failed applier is an exit");
+        assert_eq!(exit.role, listeners::CriticalRole::Applier);
+        assert!(exit.to_string().contains("store error"), "{exit}");
+        assert!(
+            !db.exists(INSTANCE_LOCK_KEY).await.unwrap(),
+            "the instance lock is released"
+        );
+    }
+
+    /// An applier that fails while the visa service is supervised ends it
+    /// the same way, with the instance lock released.
+    #[tokio::test]
+    async fn test_an_applier_failing_under_supervision_ends_it() {
+        use crate::db::DbConnection;
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::3594").await;
+        break_the_node_index(&db).await;
+        let (exit, disconnected) =
+            tokio::join!(supervise_assembly(&asm), spawn_disconnect(&asm, node));
+        assert!(disconnected.unwrap().is_err());
+        let exit = exit.expect("a failed applier is an exit");
+        assert_eq!(exit.role, listeners::CriticalRole::Applier);
+        assert!(
+            !db.exists(INSTANCE_LOCK_KEY).await.unwrap(),
+            "the instance lock is released"
+        );
+    }
+
+    /// A restart after a commit that landed in part: once the store is
+    /// repaired (the wrong-typed key removed), a new visa service on it
+    /// loads, holds no visa the store holds as revoked, and applies a new
+    /// operation.
+    #[tokio::test]
+    async fn test_a_restart_after_a_partial_commit_loads_and_applies() {
+        use crate::db::DbConnection;
+        let (asm, db, node, id) = node_with_visa("fd5a:5052::3595").await;
+        break_the_node_index(&db).await;
+        assert!(spawn_disconnect(&asm, node).await.unwrap().is_err());
+        assert!(asm.journal.halted());
+        asm.shutdown().await;
+        drop(asm);
+
+        // The operator repairs the store: the key of the wrong type goes.
+        db.del("nodes").await.unwrap();
+        let (restarted, _event_rx) = new_assembly_on_db(db.clone()).await;
+        let restarted = Arc::new(restarted);
+        assert!(
+            restarted
+                .visa_mgr
+                .get_visa_by_id(id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the visa the partial commit revoked in the store is not live"
+        );
+
+        let other: IpAddr = "fd5a:5052::3596".parse().unwrap();
+        restarted
+            .actor_mgr
+            .add_node(
+                &make_node_actor_defexp("fd5a:5052::3596", "node-other", "[fd5a:5052::1357]:1234"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let outcome = spawn_disconnect(&restarted, other).await.unwrap().unwrap();
+        assert_eq!(outcome, Outcome::Applied, "a new operation applies");
+        assert!(
+            restarted
+                .actor_mgr
+                .get_actor_by_zpr_addr(&other)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// The lost-reply twin of the test above: the commit runs in part (the

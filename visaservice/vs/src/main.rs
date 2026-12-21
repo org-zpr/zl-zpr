@@ -584,10 +584,10 @@ async fn main() -> std::process::ExitCode {
     let vsapi_addr = listening.vsapi.local_addr();
     let admin_addr = listening.admin.local_addr();
 
-    // zl-zipline#266: the listener tasks are kept apart from `js`. If either
-    // one ends, the service stops (see `listeners::supervise` below).
-    let mut listener_tasks: Vec<listeners::ListenerTask> = Vec::new();
-    listener_tasks.push((
+    // zl-zipline#266: the critical tasks are kept apart from `js`. If one
+    // ends, the service stops (see `listeners::supervise` below).
+    let mut critical: Vec<listeners::CriticalTask> = Vec::new();
+    critical.push(listeners::CriticalTask::listener(
         listeners::ListenerRole::VsApi,
         tokio::task::spawn_local(vsapi_worker::launch(asm.clone(), listening.vsapi)),
     ));
@@ -600,13 +600,17 @@ async fn main() -> std::process::ExitCode {
         // The admin server returns only when its listener breaks, with the
         // error, or ends by a panic (for example an unreadable cert file);
         // `supervise` reports either.
-        listener_tasks.push((
+        critical.push(listeners::CriticalTask::listener(
             listeners::ListenerRole::Admin,
             tokio::task::spawn_local(async move {
                 start_admin_server(&admin_key, &admin_cert, admin_listener, &admin_asm).await
             }),
         ));
     }
+
+    // The journal's applier started with the first operation, during
+    // startup; a failure it met since is kept, and ends supervision at once.
+    critical.push(listeners::CriticalTask::applier(asm.journal.failed()));
 
     js.spawn_local(visareq_worker::launch_arena(
         asm.clone(),
@@ -619,7 +623,9 @@ async fn main() -> std::process::ExitCode {
     // install's re-authentication deadline (zipline#123), each at its
     // deadline. MIN_VISA_LIFETIME is its cadence, at which it also kicks the
     // revocation reconciler.
-    let _housekeeper = auth_sweep::spawn_housekeeper(asm.clone(), config::MIN_VISA_LIFETIME);
+    critical.push(listeners::CriticalTask::housekeeper(
+        auth_sweep::spawn_housekeeper(asm.clone(), config::MIN_VISA_LIFETIME),
+    ));
 
     // zl-zipline#285, Q3: one line that says the visa service is ready.
     info!(
@@ -632,16 +638,16 @@ async fn main() -> std::process::ExitCode {
     // TODO: Setup/launch the workers for the visa service. Those that will do the actual work
     // of generating visas, and all the housekeeping.
 
-    // Run until a listener ends (zl-zipline#266). A visa service without its
-    // VS-API or admin listener must not keep running: stop the other tasks,
-    // release the instance lock so a supervisor's restart is not refused,
-    // and exit with a failure status.
-    let listener_exit = local_set
-        .run_until(listeners::supervise(listener_tasks, &mut js, || {
-            asm.shutdown()
-        }))
+    // Run until a critical task ends (zl-zipline#266). A visa service
+    // without its VS-API or admin listener, its journal's applier or its
+    // housekeeper must not keep running: stop the other tasks, release the
+    // instance lock so a supervisor's restart is not refused, and exit with
+    // a failure status. A signal's clean shutdown exits 0 on its own
+    // (`signal_worker`).
+    let critical_exit = local_set
+        .run_until(listeners::supervise(critical, &mut js, || asm.shutdown()))
         .await;
-    if listener_exit.is_some() {
+    if critical_exit.is_some() {
         return std::process::ExitCode::FAILURE;
     }
 

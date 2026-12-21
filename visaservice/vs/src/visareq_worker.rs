@@ -1001,6 +1001,8 @@ pub(crate) mod race_gate {
         point: Point,
         parked: Arc<Notify>,
         resume: Arc<Notify>,
+        /// The code panics at the gate instead of parking ([arm_panic]).
+        panics: bool,
     }
 
     fn gates() -> &'static Mutex<HashMap<IpAddr, Gate>> {
@@ -1019,6 +1021,18 @@ pub(crate) mod race_gate {
     /// other's requests. The panic comes after the map's lock is released, so
     /// it does not poison the map for the other tests.
     pub(crate) fn arm(node: IpAddr, point: Point) -> (Arc<Notify>, Arc<Notify>) {
+        arm_gate(node, point, false)
+    }
+
+    /// Arm a gate at `point` for `node` that panics when the code reaches
+    /// it, as a bug there would. Panics as [arm] does if a gate is already
+    /// armed for `node`.
+    pub(crate) fn arm_panic(node: IpAddr, point: Point) {
+        arm_gate(node, point, true);
+    }
+
+    /// [arm] and [arm_panic]: arm a gate that parks, or that panics.
+    fn arm_gate(node: IpAddr, point: Point, panics: bool) -> (Arc<Notify>, Arc<Notify>) {
         let parked = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
         let armed = {
@@ -1031,6 +1045,7 @@ pub(crate) mod race_gate {
                         point,
                         parked: parked.clone(),
                         resume: resume.clone(),
+                        panics,
                     },
                 );
             }
@@ -1052,9 +1067,12 @@ pub(crate) mod race_gate {
             let map = gates().lock().unwrap();
             map.get(node)
                 .filter(|g| g.point == point)
-                .map(|g| (g.parked.clone(), g.resume.clone()))
+                .map(|g| (g.parked.clone(), g.resume.clone(), g.panics))
         };
-        if let Some((parked, resume)) = armed {
+        if let Some((_, _, true)) = armed {
+            panic!("race gate: a panic at {point:?} for {node}");
+        }
+        if let Some((parked, resume, _)) = armed {
             parked.notify_one();
             resume.notified().await;
         }
