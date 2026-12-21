@@ -41,3 +41,4 @@ Retired plans, and where their rationale now lives:
 | `2026-12-01-monorepo.md`, `2026-12-01-monorepo-design.md` (`git show b24000f:docs/plans/<file>`) | [zl-zipline#298](https://github.com/org-zpr/zl-zipline/issues/298) | `docs/BUILD.md` "Design decisions", "Monorepo (2026-12)" |
 | `2026-12-07-zbolt.md` (`git show 0672e02b:docs/plans/<file>`) | [zl-zipline#329](https://github.com/org-zpr/zl-zipline/issues/329) | `docs/ZBOLT.md` "Design decisions" |
 | `2026-12-08-zbolt-v1.1.md` (`git show 1774d1d7:docs/plans/<file>`) | [zl-zipline#338](https://github.com/org-zpr/zl-zipline/issues/338) | `docs/ZBOLT.md` "Design decisions" |
+| `2026-12-11-vs-control-journal.md` (`git show 24958236:docs/plans/<file>`) | [zl-zipline#354](https://github.com/org-zpr/zl-zipline/issues/354) | `docs/VS_CONTROL_JOURNAL.md` "Design decisions", "Decision tests" |

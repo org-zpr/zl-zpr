@@ -1,11 +1,12 @@
 # A journal for the visa service's control path
 
-**Status:** architecture direction, adopted 2026-12-11. Being built as one
-change on the integration branch `feature/vs-control-journal`
-(org-zpr/zl-zipline#354); the order of work and the merge gates are in
-`docs/plans/2026-12-11-vs-control-journal.md` while it is in flight. This
-document records intent, not what runs today; see "Implementation status" at
-the end. `docs/VISA_SERVICE.md` describes the service as it runs now.
+**Status:** implemented (org-zpr/zl-zipline#354). Adopted 2026-12-11 and
+built as one change in seven steps, J0 to J6 (org-zpr/zl-zipline#355 to
+#361), on an integration branch that merged into `main` whole. The body was
+written before the build: where it says *today*, it means the visa service
+before the journal. What the build settled, measured and left open is under
+"Design decisions" and "Implementation status" at the end.
+`docs/VISA_SERVICE.md` describes what each operation decides.
 
 ## Why
 
@@ -684,6 +685,52 @@ to the control path keeps them passing:
   no summary of any kind contains a token, key, challenge response or
   attribute value.
 
+### Decision tests
+
+Every design decision in `docs/VISA_SERVICE.md` has an interface-level test
+in `visaservice/vs/src/decision_tests/`, named `eNN_...` after the entry and
+driven only through `vs/src/test_harness.rs` (the VS-API as a node calls it,
+stub VSS nodes that record what they are sent, the admin router and the
+store), so the same tests ran before the rewrite and after it
+(org-zpr/zl-zipline#355). An entry the journal deliberately changed keeps a
+test of what stays, and the new rule is tested where it is built:
+
+| Entry | Tests | Notes |
+|---|---|---|
+| 1. Trusted-service interplay | `e01_overlay_chains_on_identity_and_keeps_the_authority` | Notices, refresh results and deadlines: `journal/refresh.rs`, `event_mgr` tests; an install owes deadlines to actors not fresh under its inputs, and a policy change at start is an install (`journal/install.rs`). |
+| 2. Static addresses are granted | `e02_a_requested_address_is_checked_not_granted` | The adapter grant keeps its `connection_control` unit tests (no adapter docks on a Zode). |
+| 3. Authored `zpr.addr` pins retired | `e03_a_node_gets_its_pinned_address` | The compile error is the compiler's. |
+| 4. Policy-install re-authentication | `e04_bootstrap_authentication_does_not_expire`, `e04_install_asks_every_node_and_enforces_the_deadline`, `e04_login_nonce_is_single_use` | One deadline per install, in milliseconds, never early (`db/reauth.rs`, `journal/install.rs`). |
+| 5. Outbound VSS connections bind `vs_addr` | none | A socket bind, below the harness: `vss_worker` test `vss_connect_originates_from_vs_addr`. |
+| 6. Bootstrap visas, on demand | `e06_only_the_relay_gets_bootstrap_visas`, `e06_a_rejoin_ends_the_previous_session` | The operation: `journal/bootstrap.rs`. |
+| 7. The relay hosts the visa service | `e07_the_first_node_is_the_relay` | `registerVss` as an operation: `journal/register_vss.rs`. |
+| 8. A policy pass never waits on a node's VSS | `e08_a_hung_node_delays_only_its_own_pushes`, `e08_no_push_to_a_node_the_pass_cut_off` | The install and the deliverer: `journal/install.rs`, `vss_worker/delivery_tests.rs` (`test_a_cut_off_node_gets_nothing_of_the_new_policy`). |
+| 9. A by-ID fetch returns the pending copy | `e09_a_by_id_fetch_returns_the_pending_copy` | |
+| 10. A departed Zode is removed after a grace | `e10_a_departed_zode_is_removed_after_the_grace`, `e10_a_link_back_up_within_the_grace_keeps_the_zode`, `e10_a_graceful_stop_deregisters_at_once` | |
+| 11. A lost attribute re-checks the live visas | `e11_a_session_replacement_that_drops_the_login_revokes`, `e11_a_renewal_with_fewer_claims_revokes` | Refresh results and deadlines: `journal/refresh.rs`. |
+| 12. An install recalculates a node's services | `e12_an_install_recalculates_a_nodes_services` | |
+| 13. Revocation obligations are durable (changed) | `e13_a_logout_revokes_after_it_returns`, `e13_a_store_flush_that_drops_an_attribute_revokes` | What stays: a write that invalidates visas returns, and they are revoked. The obligations are gone; each operation revokes in its commit, and the crash, lost-reply and cancel harness of each operation's module tests it. The mark has one writer (`journal::mark` test `test_the_mark_has_one_writer`). |
+| 14. A disconnect's revocation is durable (changed) | `e14_a_disconnect_revokes_the_departed_nodes_visas`, `e14_an_authentication_revocation_revokes_the_nodes_visas` | `journal/disconnect.rs`, `journal/denylist.rs`, `journal/install.rs` (`test_an_install_tears_down_a_node_in_its_own_commit`). |
+| 15. A grant is atomic against revocation | `e15_a_revoke_inside_the_horizon_is_resent_after_it` | The races keep their unit tests in `visa_mgr`, `vsapi_worker`, `vss_worker`. |
+| 16. Attributes are refreshed ahead of expiry (changed) | `e16_a_visa_does_not_outlive_its_attributes` | The housekeeper's refresh: `attr_refresh`, `journal/refresh.rs`, `visareq_worker` tests. |
+| 17. Admin listener deadlines and connection cap | none | Below the admin router: `listeners.rs`, `admin_service.rs` tests. |
+| 18. OIDC claims live on the actor | `e18_claims_live_on_the_actor`, `e18_a_renewal_needs_a_newer_token`, `e18_a_provider_flush_leaves_the_claims_unknown`, `e18_a_targeted_change_notice_on_oidc_is_refused` | That a restart leaves claims unknown: `connection_control` test `test_renewal_after_a_restart_is_refused`. |
+| 19. Actor state is write-through | none | Loading needs a restart over a seeded store: the `db/actor.rs` tests. |
+| 20. Actor writes are one transaction (changed) | `e20_a_refused_actor_write_changes_nothing`, `e20_a_renewal_with_a_lost_reply_can_be_retried` | A login waits while the store refuses its commit and then lands whole; both tests accept that form. |
+
+The items of org-zpr/zl-zipline#350 and #323 each have a regression test,
+each shown failing on `main` before the journal (by the same scenario on
+`main`'s interfaces) and passing after it:
+
+| Item | Test |
+|---|---|
+| #350, a cancelled disconnect | `connection_control` `test_a_cancelled_disconnect_never_leaves_a_partial_teardown`, `test_a_disconnect_with_a_lost_reply_never_leaves_a_partial_teardown` |
+| #350, a cancelled adapter connect | `vsapi_worker` `test_a_cancelled_adapter_connect_never_leaves_a_partial_adapter`, `test_an_adapter_connect_with_a_lost_reply_connects_once` |
+| #350, a cancelled node join | `journal::join` `test_a_cancelled_join_never_leaves_a_partial_node`, `test_a_join_with_a_lost_reply_is_joined_once` |
+| #323, a re-proposal before the corrected topology | `vss_worker` `the_owner_dials_only_once_the_answering_end_holds_the_link`; `journal::topology` `test_an_ack_of_a_removed_link_does_not_release_the_owner` |
+| #323, a late `failed` | `journal::link_state` `test_a_failed_older_than_the_proposal_changes_nothing`; `ph` `test_an_owned_link_reports_the_version_of_its_window` |
+| #323, a superseded worker | `vss_worker` `an_ack_from_a_replaced_worker_changes_nothing` |
+
 ## Non-goals
 
 - **Not event sourcing.** The journal records committed operations and their
@@ -696,6 +743,9 @@ to the control path keeps them passing:
 - **Not compatible with older nodes.** See "Protocol change".
 
 ## Design decisions
+
+The master plan that sequenced the build is retired; its full text is
+`git show 24958236:docs/plans/2026-12-11-vs-control-journal.md`.
 
 - **One ordered journal with a single applier for every control operation**,
   chosen over running control operations as detached tasks under the existing
@@ -1248,7 +1298,12 @@ to the control path keeps them passing:
   ValKey, release build), far inside the tightest node timeout on a call
   the applier carries out (a relay's bootstrap request, 5 s). The scope
   `All` mark refuses overlapping visa requests for that long. The install
-  is not split.
+  is not split. Measured with `journal::tests::measure_policy_install`,
+  three runs: plan 108 to 110 ms, commit 36 to 37 ms, apply 3 ms, 149 ms
+  for the whole install with preparing and queueing. The verdicts ran
+  against a policy with no flow rules, so the plan revoked every visa (the
+  costliest install that keeps the nodes); a policy with many rules costs
+  more per verdict.
 - **No new key families (J3b).** The install writes the existing families:
   the policy record (`policies:<hash>:container`, `policy:current`),
   `reauth:pending`, the router edges and the actor and visa families. No new
@@ -2012,126 +2067,125 @@ to the control path keeps them passing:
   panicked. The config refuses one above a hundred years, and the stamp
   uses a checked add.
 
+- **A rejoin storm fits too (J2 measurement).** All 100 nodes of the
+  10,000-actor network (99 adapters each) rejoining at once with a fresh
+  connect, each tearing down its adapters and their visas, took 130 to
+  148 ms on the applier, 1.30 to 1.48 ms per join (three runs, local ValKey
+  9.0.6, release build; `journal::tests::measure_rejoin_storm`). The
+  applier's throughput with the fenced commit was 14,160 to 14,337
+  disconnects per second. A storm does not hold the applier from other
+  operations for long, and no group commit is needed.
+- **A refused link-state report releases the Zode's loss barrier (J4a,
+  accepted).** A report the service refuses is not sent again, and the
+  Zode opens its loss barrier as it does on an ack or at the session's
+  end. Resending would be refused again, and holding the barrier until an
+  ack would hang the Zode's visa requests for good when a refusal recurs.
+  It costs liveness only: the peer count heals at the next topology push.
+  Pinned by `ph` tests `test_a_refused_report_ends_the_resend_and_opens_the_barrier`
+  and `test_forgetting_a_listed_link_asks_for_a_report`; `docs/ZODE_LINKS.md`
+  names the refusal as the third way the barrier opens.
+- **A re-proposal bumps both ends at once (J4a, accepted).** The owner may
+  start its retry before the answering Zode applies its new version and
+  re-arms its answering window. The owner's retry is a 10 s window with
+  redials, which outlasts the answering end's apply (milliseconds, at most
+  a heartbeat), and after it the answering end's punch run and reopened
+  window cover later dials, so ordering the owner behind the answering
+  end's ack would buy nothing. Revisit only if a test shows a re-proposal
+  failing on it.
+- **Lessons from the build that stay true (J1 to J6).**
+  - *A writer of control state outside the applier is a bug class.* "Who
+    serves a node, and what may it be sent" came back four times in J4b's
+    reviews: a stale VSS address, a second worker under one registration,
+    a ping minting a registration number a `registerVss` shared, and a
+    `setServices` still in flight from a replaced worker. The first three
+    had one cause, a writer of registration state outside the applier
+    minting an epoch from a counter it did not own; the fourth showed that
+    no check on the service's side covers bytes already in flight (so the
+    node fences VSS calls). A change that reads or sets an epoch outside
+    the applier should be checked against that first.
+  - *Freshness per actor, not per (actor, service).* Per (actor, service)
+    freshness was tried first and kept finding classes: one service's
+    answer keyed another's lookup, and four writers stamped it, of which
+    one checked identities.
+  - *Callers hold no guard while they queue.* An operation holds the actor
+    and visa stores' write guards from its plan to its apply, and only
+    those it writes through; a caller that held one while it waited for
+    the applier would deadlock it.
+  - *A commit the store answers with an error may have landed in part*
+    (MULTI/EXEC does not undo the commands that succeeded), so the applier
+    treats it as unsure and stops ("A commit lands whole or the applier
+    stops").
+  - *The netns scripts match log lines.* Changing what an operation logs
+    means changing the scripts that wait for it.
+  - *A test fake must not take its own lock twice.* The VSS delivery tests'
+    flake was the fake store's reads re-taking its fair `RwLock`, which a
+    queued writer deadlocked; the service was not at fault.
+
+### Deferred
+
+- **A session epoch from the visa service on the VS-API connect**
+  (org-zpr/zl-zipline#372). Liveness, with no grant at stake; a second wire
+  change.
+- **One task owning a node's VS-API session and its VSS state**
+  (org-zpr/zl-zipline#373). Liveness, with no grant at stake.
+
 ## Implementation status
 
-Nothing in this document is implemented on `main` yet; the work is tracked in
-org-zpr/zl-zipline#354 on the `feature/vs-control-journal` branch. On `main`,
-control operations run inside the requests that ask for them, coordinated by
-the locks listed in "What goes away"; attributes are refreshed during visa
-requests; revocations use their own durable ledger. `docs/VISA_SERVICE.md`
-describes the service as it runs there.
+Implemented, in seven steps on one integration branch, merged into `main`
+whole (org-zpr/zl-zipline#354):
 
-On the branch, after J1 (org-zpr/zl-zipline#356), J2
-(org-zpr/zl-zipline#357) and J3 (org-zpr/zl-zipline#358):
+- **J0** (org-zpr/zl-zipline#355): an interface-level test for every design
+  decision in `docs/VISA_SERVICE.md` ("Decision tests", above).
+- **J1** (#356): the queue, the applier, plan/commit/apply, outcome records,
+  summaries and `GET /admin/journal` (`vs/src/journal/`,
+  `vs/src/db/journal.rs`); disconnect on the applier.
+- **J2** (#357): joins, `open`, `registerVss`, bootstrap requests, connects,
+  logins, renewals and logouts on the applier; session epochs are log
+  positions; every commit fenced on the instance lock.
+- **J3** (#358): the denylist and policy installs on the applier.
+- **J4** (#359): the VS-API change, node messages as operations, the
+  per-node deliverer (the VSS worker) and the node's fence on VSS calls.
+- **J5** (#360): the housekeeper, attribute refresh off the visa path,
+  freshness as log positions, change notices with a deadline; the
+  revocation ledger gone.
+- **J6** (#361): the interim locks gone (the topology operation lock, the
+  node commit lock, the core-visa issuance lock), one actor write path,
+  the visa store fenced, a policy change at start is an install, and the
+  left-open liveness items closed. Nothing from "What goes away" survives.
+  The first versions that speak the new VS-API are named under "Protocol
+  change".
 
-- The queue, the applier, plan/commit/apply, outcome records, summaries and
-  `GET /admin/journal` exist (`vs/src/journal/`, `vs/src/db/journal.rs`).
-  On the applier: disconnect (every disconnect path queues one), a node's
-  join (`authenticate`; `AuthenticateUndo` is gone), `open`, `registerVss`
-  and `requestBootstrapVisas`, an adapter's or a linked node's connect
-  (`authorizeConnect`), a login, renewal or logout (`reauthorize`), the
-  denylist's add, removal and clear, a policy install, a refresh result, an
-  attribute deadline, and a trusted-service notice or flush.
-- Every commit is fenced (Design decisions, "A commit is conditional on the
-  state it expects"), and the instance lock's value is per process.
-- A node's session epoch, and an adapter's, is a log position; an adapter's
-  docking carries its epoch, and `notifyDisconnect` compares epochs.
-- The bootstrap pair is minted in its plan; the VS-API pair and the VSS visa
-  are issued on the visa path after their operation applies.
-- The in-progress mark replaces the revocation generation, scoped to
-  actors (endpoints only), to links or to every visa. The applier is its
-  only writer. The commit check refuses an overlapped visa request (Design
-  decisions, above). The revocation ledger is gone (J5b): every operation
-  that invalidates visas revokes in its own commit.
-- No lock is left between control paths (J6a, org-zpr/zl-zipline#361): the
-  applier is the one writer of control state, and it holds only the actor
-  and visa stores' write guards from a plan to its apply. The visa
-  store's writes and every journal commit are fenced on the instance lock
-  (Design decisions, "The takeover window is closed"); the housekeeper
-  writes nothing itself; a startup write that fails fails the start.
-- Known gap, left to a later step: a re-registration that fails to get its
-  VSS visa has already replaced the node's VSS worker, and the node
-  registers again.
-- Known gap, left open by J6a (liveness): with the core-visa issuance lock
-  gone, a VSS worker that replaces another while the old one's heartbeat
-  renews core visas can renew the same generation again, minting a
-  redundant visa per five-tuple until it expires. No visa of an ended
-  session gets through, since each renewal carries its mark reading.
-  Keeping one renewal per node would need a new per-node lock.
-- Known gap, left open by J6b (liveness): a `registerVss` the applier
-  refuses is retried by a joining node, but a node that is not joining
-  answers any error by disconnecting and dialling again. Correct, but it
-  costs the node its session. The retry is the node's VS-API session
-  handling in `ph`, a change to node session state that is not in J6b's
-  scope.
-- The denylist is on the applier (J3a, org-zpr/zl-zipline#358): held in
-  memory, changed by three admin operations, checked in every admission
-  plan; an add removes what its CN admitted in its own commit (Design
-  decisions, "A denylist add is ordered against every admission"). Admin
-  requests that change state may name their operation in
-  `Idempotency-Key`.
-- Policy installs are on the applier (J3b): one operation, one commit, no
-  reconciler pass (Design decisions, "A policy install is one operation").
-  An install reads no attributes: a connected node holding attributes from
-  a queryable trusted service the install rebuilds keeps its membership,
-  and the refresh that follows decides it (J5b). One holding from a
-  service the install drops, or a credential-borne service it rebuilds,
-  is judged by the install. An install that changes a service's kind
-  under one id is refused.
-- `SelfRenewals` is gone (J5b).
-- Node messages are on the applier (J4a, org-zpr/zl-zipline#359):
-  link-state reports, topology acks and link re-proposals are operations;
-  `setTopology` carries a version, reports a sequence number and per-entry
-  attempts, and `registerVss` and `reauthorize` an `opId` (Design decisions,
-  above). The VS-API pair is still issued in the join's handler after the
-  join applies: a caller that goes away never got the join's reply, so the
-  node joins again and that join issues it.
-- The deliverer is the VSS worker (J4b, org-zpr/zl-zipline#359): every push
-  to a node is built when it is sent and sent until acked, authentication
-  requests to nodes are desired state, a node's registration and its worker
-  are one delivery record, and a ping that finds no live worker queues a
-  `resumeVss` operation (Design decisions, above). A node hears only the
-  VSS worker of the newest registration connected in its VS-API session:
-  `VSSConnectRequest` carries the registration, and `ph`'s VSS handler
-  refuses the rest (Design decisions, "The node fences VSS calls by
-  registration").
-- The housekeeper (J5a, org-zpr/zl-zipline#360) keeps the authentication
-  expiry and re-authentication deadlines on one timer and queues them as
-  disconnects, and every authentication request to a node goes through its
-  pending requests, sent beside its worker one entry per call (Design
-  decisions, "The housekeeper's deadlines are disconnects", "One sender of
-  authentication requests").
-- Attribute freshness (J5b, org-zpr/zl-zipline#360) is journal positions
-  held in memory; the housekeeper refreshes ahead of expiry under a cap per
-  trusted service, and refresh results, attribute deadlines and
-  trusted-service notices and flushes are operations (Design decisions,
-  "Freshness is log positions", "Refresh results and deadlines are
-  operations"). The visa path no longer refreshes, the reconcile pass and
-  its visa sweep are gone, and so is the revocation ledger. Freshness is
-  per actor: one enrichment, keyed only on the actor's anchors, asks every
-  queryable service, and one path makes it. An unknown actor is refused a
-  visa and revoked unjudged at its deadline, whatever it holds; every
-  invalidation is recorded against the inputs it names (a service, a
-  `(service, identity)`, a credential-borne service's claims, an actor),
-  and an enrichment is fresh only if none of its inputs changed since it
-  began, for the identities it used and within its validity, decided by
-  one predicate at apply and on read, so an admission enriched before an
-  invalidation is refused; a visa's expiry is capped at both actors'
-  validity, and every operation that makes actors unknown stores the
-  deadlines it owes through one helper (Design decisions, "Freshness is
-  log positions", invariants F and D). A start judges every visa it
-  restores under the policy it loaded, as an install does, before it
-  listens. Closed in J6b (org-zpr/zl-zipline#361): an answer
-  shorter-lived than `ATTRIBUTE_REFRESH_AHEAD` is refreshed from half its
-  validity, not again at once, and the refresh queue goes by validity
-  before address (org-zpr/zl-zipline#375, "Attribute refresh"). Two items
-  stay as they are, each with its reason. The start stores a deadline for
-  every actor holding claims of a credential-borne service, not only those
-  behind a live visa: such a deadline revokes visas and nothing else (it
-  writes no actor), and an actor with no live visa gets none before it
-  fires, since its claims are unknown and the visa path refuses it, so the
-  deadline costs a journal entry and changes nothing. An empty answer from
-  a store that states no lifetime for it holds for `MIN_ATTRIBUTE_TTL`:
-  an answer needs a lifetime to be fresh, and no declaration may configure
-  a shorter one, so the store is asked again too early, never too late.
-- Everything else in this document is still to come.
+Left open, each a known limit rather than a hole in the model:
+
+- **A redundant core-visa renewal** (liveness). A VSS worker that replaces
+  another while the old one's heartbeat renews core visas can renew the
+  same generation again, minting a redundant visa per five-tuple until it
+  expires. No visa of an ended session gets through, since each renewal
+  carries its mark reading. Keeping one renewal per node would need a new
+  per-node lock.
+- **A refused `registerVss` costs a non-joining node its session**
+  (liveness). A joining node retries a `registerVss` the applier refuses;
+  one that is not joining answers any error by disconnecting and dialling
+  again. Correct, but costly. The retry is the node's VS-API session
+  handling in `ph`, a change to node session state.
+- **A re-registration that fails to get its VSS visa** has already replaced
+  the node's VSS worker, and the node registers again.
+- **Only the refresh bounds its commit in time.** A refresh's commit
+  attempted after its answer's validity commits its supersession instead
+  (`Journal::commit_bounded`). A connect, join or reauthorize could take a
+  bound the same way if one is found to need it.
+- **Trusted-service identity beyond its name**: three cases stay, each
+  bounded (Design decisions, "A policy change at start is an install").
+- **An install reads each connected node's VSS registration one round trip
+  at a time**, before its plan. Part of the measured install time on a
+  local store; batch the reads if a deployment's store is remote.
+- **Visa issuance under a busy applier is not measured.** The visa store's
+  writes go out fenced, one call at a time.
+- The two items under "Deferred" (org-zpr/zl-zipline#372, #373).
+- Closed, each with its reason under "Attribute refresh" and Design
+  decisions: a short-lived answer is refreshed from half its validity, the
+  refresh queue goes by validity before address
+  (org-zpr/zl-zipline#375); the start's deadlines for credential-borne
+  claim holders with no live visa cost a journal entry and change nothing;
+  an empty answer from a store that states no lifetime holds for
+  `MIN_ATTRIBUTE_TTL`, so the store is asked too early, never too late.
