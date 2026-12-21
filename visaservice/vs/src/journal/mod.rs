@@ -54,7 +54,7 @@ pub(crate) mod refresh;
 pub(crate) mod register_vss;
 pub(crate) mod topology;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -427,6 +427,9 @@ pub struct Journal {
     /// most once, however long it waits; the outcome record only has to
     /// answer retries that come after the reply.
     pending: Mutex<HashMap<OpId, Waiting>>,
+    /// The nodes with a resumption of their VSS outstanding: queued for a
+    /// ping and not yet answered ([resume_vss]).
+    resuming: Mutex<HashSet<IpAddr>>,
     /// Set when the applier stops for good: on a store error it cannot wait
     /// out (the store may hold part of a commit, and an outcome record it
     /// holds may be one memory never followed), or by [Journal::stop]. No
@@ -464,6 +467,7 @@ impl Journal {
             applier: Mutex::new(None),
             stopping: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
+            resuming: Mutex::new(HashSet::new()),
             halted: false.into(),
             applied: position.into(),
             view: RwLock::new(View {

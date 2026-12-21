@@ -1501,7 +1501,10 @@ The master plan that sequenced the build is retired; its full text is
   its node with a stored VSS but no registration with a live worker (after
   a restart, a cut-off, or a worker that gave up on missed VSS pings)
   queues a `resumeVss` naming the node and the session it came in, and does
-  not wait: a ping has nothing to reply with. A node an install cut off is
+  not wait: a ping has nothing to reply with. At most one is outstanding
+  per node: a ping while one is queues nothing, so a stalled applier does
+  not collect a submission per ping, and a later ping resumes the node if
+  it still needs it. A node an install cut off is
   sent nothing by the install, which never waits on it; a ping that still
   arrives shows the node is reachable over the old links, so its worker
   resumes and sends the current topology, which drops them. The

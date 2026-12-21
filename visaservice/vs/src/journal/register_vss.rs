@@ -92,16 +92,40 @@ pub async fn register_vss(
 }
 
 /// Queue `request` for the node's `ping`, under a new identity, and return
-/// without waiting: a ping has nothing to reply with. Not deduplicated: a
-/// duplicate is superseded in its plan once the first has applied.
+/// without waiting: a ping has nothing to reply with. At most one is
+/// outstanding per node: a ping while one is does nothing, so a stalled
+/// applier does not collect a submission per ping, and a later ping resumes
+/// the node if it still needs it. A duplicate that does reach the applier
+/// (one queued after the first applied, before the ping saw the worker) is
+/// superseded in its plan.
 pub fn resume_vss(asm: &Arc<Assembly>, request: ResumeVss) {
+    let addr = request.addr;
+    if !asm.journal.resuming.lock().unwrap().insert(addr) {
+        return;
+    }
     let asm = asm.clone();
     tokio::spawn(async move {
-        let addr = request.addr;
+        // Ends the node's outstanding resumption however this task ends.
+        let _outstanding = Outstanding {
+            asm: &asm,
+            node: addr,
+        };
         if let Err(e) = submit_resume_vss(&asm, request).await {
             warn!(target: JOURNAL, "the resumption of the VSS of node {addr} failed: {e}");
         }
     });
+}
+
+/// A node's outstanding resumption ([resume_vss]), ended when dropped.
+struct Outstanding<'a> {
+    asm: &'a Assembly,
+    node: IpAddr,
+}
+
+impl Drop for Outstanding<'_> {
+    fn drop(&mut self) {
+        self.asm.journal.resuming.lock().unwrap().remove(&self.node);
+    }
 }
 
 /// Queue `request` under a new identity and wait for its outcome
@@ -729,6 +753,45 @@ mod tests {
                 Some(landed.position)
             );
             assert_eq!(resumptions(&h.asm, zode).len(), 1);
+        })
+        .await;
+    }
+
+    /// Pings while a node's resumption is outstanding queue nothing more, so
+    /// a stalled applier does not collect one detached submission per ping
+    /// (Copilot review). Once it has landed, a later ping may resume again.
+    #[tokio::test]
+    async fn test_pings_coalesce_into_one_outstanding_resumption() {
+        local(async {
+            let (h, zode) = joined(26).await;
+            h.asm.node_topologies.forget(&zode);
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::AfterPlan);
+            resume_vss(&h.asm, resumption(&h.asm, zode));
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the first resumption must reach its plan");
+            race_gate::disarm(&zode);
+            for _ in 0..3 {
+                resume_vss(&h.asm, resumption(&h.asm, zode));
+            }
+            // Give any detached submission time to reach the queue.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(h.asm.journal.page(1, None).queued, 0, "nothing more queued");
+            resume.notify_one();
+            crate::test_harness::eventually("the resumption lands", || async {
+                resumptions(&h.asm, zode).pop()
+            })
+            .await;
+            assert_eq!(resumptions(&h.asm, zode).len(), 1);
+
+            // The first has landed: a ping of a node that lost its worker
+            // again resumes it again.
+            h.asm.node_topologies.forget(&zode);
+            resume_vss(&h.asm, resumption(&h.asm, zode));
+            crate::test_harness::eventually("the second resumption lands", || async {
+                (resumptions(&h.asm, zode).len() == 2).then_some(())
+            })
+            .await;
         })
         .await;
     }
