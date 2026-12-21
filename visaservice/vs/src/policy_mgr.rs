@@ -461,6 +461,17 @@ impl DnsResolver for SystemResolver {
     }
 }
 
+/// The vinst after `vinst`: the vinst never goes back, so there is none
+/// after `u64::MAX`.
+///
+/// ## Errors
+/// `vinst` is `u64::MAX`.
+fn next_vinst(vinst: u64) -> Result<u64, StoreError> {
+    vinst
+        .checked_add(1)
+        .ok_or_else(|| StoreError::InvalidData("the vinst is u64::MAX; cannot advance".into()))
+}
+
 /// What a start does about the policy once the visa service is assembled
 /// ([PolicyMgr::start]). An install is prepared already, so every refusal it
 /// makes from its inputs has failed the start before the start wrote
@@ -701,9 +712,7 @@ impl PolicyMgr {
         // 1 on a fresh store, the next one over a stored policy it replaces.
         let ident = repo.get_current_identifier().await?;
         let vinst = match &ident {
-            Some(i) => i.vinst.checked_add(1).ok_or_else(|| {
-                StoreError::InvalidData("persisted vinst is u64::MAX; cannot advance".into())
-            })?,
+            Some(i) => next_vinst(i.vinst)?,
             None => 1,
         };
         loaded.set_vinst(vinst);
@@ -876,7 +885,7 @@ impl PolicyMgr {
         let previous = self.state.load_full();
         let base_vinst = previous.policy.vinst();
         // Assigned while the policy Arc is still uniquely held.
-        loaded.set_vinst(base_vinst + 1);
+        loaded.set_vinst(next_vinst(base_vinst)?);
         let (declared, carry) = match over {
             None => (previous.ts_definitions.as_slice(), Some(previous.as_ref())),
             Some(declared) => (declared, None),
@@ -2442,6 +2451,36 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(different.get_current().vinst(), 2);
+    }
+
+    /// A start whose policy file would advance the vinst past `u64::MAX`
+    /// fails rather than wrapping it: the vinst never goes back.
+    #[tokio::test]
+    async fn test_a_start_cannot_advance_the_last_vinst() {
+        let db = Arc::new(FakeDb::new());
+        let repo = PolicyRepo::new(db.clone());
+        let mut loaded = LoadedPolicy::from_container(
+            PolicyContainerBytes::from(policy_no_topology()),
+            &config::POLICY_MIN_VERSION,
+        )
+        .unwrap();
+        loaded.set_vinst(u64::MAX);
+        repo.set_current_policy(&loaded, false).await.unwrap();
+
+        let peering = make_peering(ip("fd5a:5052::1"), ip("fd5a:5052::2"), "link-1", vec![]);
+        let started = PolicyMgr::start(
+            Some(policy_with_peerings(&[peering])),
+            repo,
+            Arc::new(FakeResolver::ip_only()),
+            Arc::new(TrustedServicesMgr::new()),
+            PathBuf::from("."),
+            PathBuf::from("."),
+            db::ActorRepo::new(db).await.unwrap().reader(),
+            None,
+            TEST_VS_ADDR,
+        )
+        .await;
+        assert!(started.is_err(), "the start comes up");
     }
 
     /// A corrupt DB (policy present, no persisted vinst field) fails startup
