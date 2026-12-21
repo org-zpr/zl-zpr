@@ -1615,7 +1615,13 @@ to the control path keeps them passing:
   - a logout written without re-enrichment names the actor.
 
   An enrichment is fresh (`Freshness::check`) only if:
-  1. it asked every queryable service the policy declares;
+  1. it asked every queryable service the policy declares. At apply it is
+     also refused if it asked one the policy does not declare, or validated
+     claims of a credential-borne service the policy does not declare, so
+     an answer or a login raced across an install that drops the service is
+     never written (`attr_refresh::admits`). A held enrichment's extra
+     sources are then exactly the services dropped since it was accepted,
+     whose answers the policy no longer vouches for, so it stays fresh;
   2. its identities are the ones the actor's **current** anchors give under
      the current policy, and the claims each credential-borne identity came
      from were validated, as the enrichment read them, at or after the
@@ -1710,7 +1716,11 @@ to the control path keeps them passing:
   re-asked at each backoff retry; a connect has always asked them all.
   After a start or a provider flush, an actor whose lookup identity is an
   OIDC claim stays unknown until its next login, as the node's own renewal
-  already does ("A login over unknown credential claims is a gain").
+  already does ("A login over unknown credential claims is a gain"). Such
+  an actor is never due for a refresh. If it is a node an install keeps
+  unknown, the install's re-authentication obligation judges it: it
+  re-authenticates under the new policy by the deadline, and that renewal
+  judges it, or it is disconnected.
 
   **D, the write side: who gets a change deadline.** At most one deadline
   per actor. An operation that makes actors unknown -- a notice, a flush,
@@ -1723,7 +1733,14 @@ to the control path keeps them passing:
   `store_change_deadlines`). A visa planned before the invalidation and
   stored after it is refused by the mark check; one stored before the hold
   is in the read. A service an install drops is owed none: the new policy
-  cannot name its keys, and the install judges every visa under it. A
+  cannot name its keys, and the install judges every visa under it. An
+  install also owes one to every actor behind a live visa that it judged on
+  what it holds and that the one predicate finds not fresh under the
+  candidate's inputs (`attr_refresh::known_under`, the candidate's policy
+  and trusted services read from one snapshot): a queryable service it
+  adds, or lookup keys or credential-borne services that change the actor's
+  lookup identities. So a change to any input owes a deadline by the
+  predicate that meets it, not by a second rule per cause. A
   logout written without re-enrichment also makes the actor unknown, and
   stores no deadline: under the mark over the actor and the visa-writes
   hold, it revokes in its own commit every visa of the actor but its core

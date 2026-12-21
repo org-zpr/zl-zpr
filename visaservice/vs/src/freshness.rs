@@ -35,8 +35,12 @@
 //!
 //! 1. it asked every queryable service the policy declares, by the lookup
 //!    identities the actor's **current** anchors give under the current
-//!    policy ([Current]): a change to the anchors by any writer that brings
-//!    no accepted enrichment leaves the actor unknown;
+//!    policy ([Current]): a change to the anchors or to the lookup keys by
+//!    any writer that brings no accepted enrichment leaves the actor
+//!    unknown. An enrichment is admitted only if it asked no other
+//!    queryable service ([Freshness::admits]), so a held stamp's extra
+//!    sources are exactly the services dropped since it was accepted, whose
+//!    answers are unvouched under the policy: it stays fresh;
 //! 2. the claims each credential-borne identity came from, as the
 //!    enrichment read them, were validated at or after every invalidation of
 //!    their service for the actor ([Enrichment::vouched]);
@@ -184,13 +188,15 @@ pub struct Current {
 /// Why an enrichment does not make an actor fresh ([Freshness::check]), for
 /// an operation's outcome.
 pub const NOT_ENRICHED: &str = "the actor holds no enrichment";
-pub const NOT_DECLARED: &str =
-    "the enrichment did not ask every queryable trusted service the policy declares";
+pub const NOT_DECLARED: &str = "the enrichment did not ask every queryable trusted service the \
+     policy declares, or asked one it does not declare";
 pub const IDENTITIES_CHANGED: &str = "the actor's lookup identities are not those the enrichment \
      asked by, or one is a claim that is not fresh; enrich again";
 pub const FETCHED_BEFORE_CHANGE: &str =
     "an input of the enrichment was invalidated after it began; enrich again";
 pub const PAST_VALIDITY: &str = "the enrichment is past its validity; enrich again";
+pub const UNDECLARED_CREDENTIALS: &str = "the operation validated claims of a service the policy \
+     does not declare as credential-borne; authenticate again";
 
 /// What [Freshness] holds, under its one lock.
 #[derive(Debug, Default)]
@@ -332,8 +338,10 @@ impl Freshness {
 
     /// Whether `enrichment`, carried by an operation that writes `actor`,
     /// makes it fresh at `now` given `current` (`State::check`, the
-    /// predicate [Self::known] applies to the stamp held). Why not, if not:
-    /// the operation is then refused or superseded and writes nothing.
+    /// predicate [Self::known] applies to the stamp held), having asked no
+    /// queryable service `current` does not declare (module doc, condition
+    /// 1). Why not, if not: the operation is then refused or superseded and
+    /// writes nothing.
     pub fn admits(
         &self,
         actor: &IpAddr,
@@ -341,6 +349,16 @@ impl Freshness {
         current: &Current,
         now: SystemTime,
     ) -> Result<(), &'static str> {
+        // Checked apart from the predicate, which holds for every stamp
+        // while no queryable service is declared: an install dropping the
+        // last one must still refuse an answer from it.
+        if !enrichment
+            .sources
+            .iter()
+            .all(|source| current.queryable.contains(source))
+        {
+            return Err(NOT_DECLARED);
+        }
         self.read()
             .check(actor, &Stamp::of(enrichment), current, now)
             .map(|_| ())

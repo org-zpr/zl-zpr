@@ -244,8 +244,9 @@ struct Applied {
     kept: Vec<IpAddr>,
     /// How many visas it revokes, the teardown's included.
     revoked: u64,
-    /// The change deadlines it owes, by trusted service it rebuilds
-    /// ([super::notice::owed_deadlines]).
+    /// The change deadlines it owes: by trusted service it rebuilds
+    /// ([super::notice::owed_deadlines]), and to the actors not fresh under
+    /// the candidate's inputs ([crate::attr_refresh::known_under]).
     deadlines: Vec<(String, Vec<IpAddr>)>,
     /// Every store key it changes beyond the teardown's.
     ops: Vec<DbOp>,
@@ -442,7 +443,12 @@ pub(super) async fn run(
 ///   the queryable services both policies declare
 ///   ([crate::attr_refresh::is_fresh_without]), and one whose record does
 ///   not decode. No actor's attributes are written. An end unknown for its
-///   freshness is due for a refresh after the publish, which judges it.
+///   freshness is due for a refresh after the publish, which judges it, or,
+///   if it cannot be enriched, is judged by its re-authentication.
+/// - An actor behind a live visa that the install judges, and that is not
+///   fresh under the candidate's inputs ([crate::attr_refresh::known_under]:
+///   a queryable service it adds, lookup keys or credential-borne services
+///   it changes), is owed a change deadline.
 /// - A trusted service the candidate no longer declares is absent, not
 ///   unknown: what it vended is unvouched under the candidate
 ///   (zl-zipline#366), and nothing will refresh it, so its holders are
@@ -505,9 +511,14 @@ fn plan(
     // ([crate::policy_mgr::PolicyMgr::prepare_install]), or was not fresh
     // for a queryable service both policies declare. Either way a queryable
     // service is still declared after the publish, so it is due for a
-    // refresh ([crate::attr_refresh::due]) and the refresh's
-    // result judges it. The one exception is an actor that cannot be
-    // enriched ([crate::attr_refresh::can_enrich]), which is not due.
+    // refresh ([crate::attr_refresh::due]) and the refresh's result judges
+    // it. An actor that cannot be enriched ([crate::attr_refresh::can_enrich]:
+    // a lookup identity is a credential-borne claim that expired or is not
+    // fresh) is not due; it is judged by the install's re-authentication
+    // obligation instead ([reauth_obligation_op]): it re-authenticates under
+    // the candidate by the deadline, and its renewal judges it, or it is
+    // disconnected. Until then it holds what any unknown actor holds: a
+    // node its join and core visas.
     let rebuilt = prepared.rebuilt_queryable_sources();
     let dropped = prepared.removed_sources();
     let now = SystemTime::now();
@@ -691,11 +702,11 @@ fn plan(
     // deadline as a flush's is (invariant D), read under the mark and the
     // held visa writes. A service the candidate drops is owed none: the
     // candidate cannot name its keys, and every visa is judged under it here.
-    let behind = super::notice::behind_live_visas(visa_writes)
+    let behind: HashSet<IpAddr> = super::notice::behind_live_visas(visa_writes)
         .into_iter()
         .filter(|addr| !removed.contains(addr))
         .collect();
-    let deadlines = prepared
+    let mut deadlines: Vec<(String, Vec<IpAddr>)> = prepared
         .changed_stores()
         .iter()
         .map(|store| {
@@ -706,6 +717,29 @@ fn plan(
             (source.to_string(), owed)
         })
         .collect();
+    // An actor behind a live visa that the install judged on what it holds
+    // (not unknown) but that the one predicate finds not fresh under the
+    // candidate's inputs is unknown once the candidate is published: a
+    // queryable service it adds has not been asked (`NOT_DECLARED`), or the
+    // actor's lookup identities change with the candidate's lookup keys or
+    // its credential-borne services (`IDENTITIES_CHANGED`). It is owed a
+    // change deadline, as a notice owes one, so the window in which another
+    // answer could have judged it otherwise is bounded. A dropped service
+    // owes nothing here: a held enrichment that asked it stays fresh.
+    let mut changed_inputs: Vec<IpAddr> = behind
+        .iter()
+        .filter(|addr| !unknown.contains(addr))
+        .filter(|addr| match read_actor(addr) {
+            Ok(Some(actor)) => {
+                crate::attr_refresh::known_under(asm, &candidate, &actor, now).is_err()
+            }
+            // Absent, or unreadable and so already unknown.
+            _ => false,
+        })
+        .copied()
+        .collect();
+    changed_inputs.sort_unstable();
+    deadlines.push(("the candidate's inputs".to_string(), changed_inputs));
     Plan {
         outcome: Outcome::Applied,
         applied: Some(Applied {

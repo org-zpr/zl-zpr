@@ -238,6 +238,19 @@ pub(crate) fn is_anchor(attr: &Attribute, credential: impl Fn(&str) -> bool) -> 
     attr.get_source() == libeval::attribute::SOURCE_ZPR || credential(attr.get_source())
 }
 
+/// Whether `source` is a credential-borne trusted service among `services`
+/// (one with no lookup, [TrustedServiceInterface::lookup]): the kind test of
+/// an enrichment and of what an enrichment must have used under a policy
+/// (`crate::attr_refresh::current_under`), so the two cannot drift.
+pub(crate) fn is_credential_borne(
+    services: &[std::sync::Arc<dyn TrustedServiceInterface>],
+    source: &str,
+) -> bool {
+    services
+        .iter()
+        .any(|service| service.get_source_id() == source && service.lookup().is_none())
+}
+
 /// The lookup identities of the anchors among `attrs` ([is_anchor]) under
 /// the policy's `lookup_keys` ([lookup_identities]), sorted: what an
 /// enrichment asks by, and what an actor's stamp must have been asked by to
@@ -298,11 +311,7 @@ pub(crate) async fn enrich(
             ..Default::default()
         });
     }
-    let credential = |source: &str| {
-        services
-            .iter()
-            .any(|service| service.get_source_id() == source && service.lookup().is_none())
-    };
+    let credential = |source: &str| is_credential_borne(services, source);
     let identities = anchor_identities(lookup_keys, anchors.iter(), credential);
     let asks_any = services.iter().any(|service| service.lookup().is_some());
     let identity_claims: Vec<&Attribute> = anchors

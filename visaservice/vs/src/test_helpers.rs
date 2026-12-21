@@ -1617,8 +1617,10 @@ pub(crate) fn fresh(asm: &Assembly, addr: &IpAddr) -> bool {
 /// unknown attributes is due for a refresh ([crate::attr_refresh::due]), so
 /// the refresh's result judges it. The install asks the one predicate with
 /// the queryable services both policies declare, so such a node has one
-/// still declared. (A node that cannot be enriched is the one exception, not
-/// built by these tests.)
+/// still declared. (A node that cannot be enriched is the one exception: its
+/// re-authentication judges it, which
+/// `test_an_unknown_node_that_cannot_be_enriched_is_judged_by_reauthentication`
+/// shows.)
 pub(crate) fn assert_kept_unknown_node_is_due(asm: &Assembly, node: &IpAddr) {
     assert!(asm.topo_mgr.has_node(node), "the install kept the node");
     let actor = asm

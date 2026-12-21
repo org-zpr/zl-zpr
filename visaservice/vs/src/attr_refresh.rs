@@ -34,6 +34,7 @@ use std::time::{Duration, SystemTime};
 
 use libeval::actor::Actor;
 use libeval::attribute::Attribute;
+use libeval::policy::Policy;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -41,10 +42,13 @@ use tracing::{debug, warn};
 use crate::assembly::Assembly;
 use crate::config::ATTRIBUTE_REFRESH_AHEAD;
 use crate::connection_control::actor_session;
-use crate::freshness::{Current, Enrichment, PAST_VALIDITY};
+use crate::freshness::{Current, Enrichment, PAST_VALIDITY, UNDECLARED_CREDENTIALS};
 use crate::journal::{self, Outcome, Refresh, Requester};
 use crate::logging::targets::VREQ;
-use crate::trusted_services::{TrustedServiceInterface, anchor_identities, enrich, is_anchor};
+use crate::policy_mgr::PolicySnapshot;
+use crate::trusted_services::{
+    TrustedServiceInterface, anchor_identities, enrich, is_anchor, is_credential_borne,
+};
 
 /// How often the refresher reads every actor for refreshes due ahead of
 /// expiry and for unknown actors nobody nudged.
@@ -105,20 +109,56 @@ pub(crate) fn credential(asm: &Assembly, source: &str) -> bool {
 }
 
 /// What an enrichment of `actor` must have used to make it fresh now
-/// ([crate::freshness::Current]): the queryable services the current policy
-/// declares, the lookup identities of the actor's anchors under it, and the
-/// credential-borne services those identities came from.
+/// ([crate::freshness::Current]), under the published policy and trusted
+/// services ([current_of]).
 pub(crate) fn current(asm: &Assembly, actor: &Actor) -> Current {
-    let policy = asm.policy_mgr.get_current();
-    let identities = anchor_identities(&policy.lookup_identity_keys(), actor.attrs_iter(), |s| {
-        credential(asm, s)
-    });
-    let mut credentials: Vec<String> = identity_claims(asm, actor, &identities)
+    current_of(
+        &asm.policy_mgr.get_current(),
+        asm.ts_mgr.queryable_sources(),
+        |source| credential(asm, source),
+        actor,
+    )
+}
+
+/// [current] under the policy and trusted services of `snapshot`, read
+/// together: what an install's candidate makes an enrichment of `actor`
+/// need once it is published.
+pub(crate) fn current_under(snapshot: &PolicySnapshot, actor: &Actor) -> Current {
+    let services = snapshot.trusted_services();
+    let queryable = services
+        .iter()
+        .filter(|service| service.lookup().is_some())
+        .map(|service| service.get_source_id().to_string())
+        .collect();
+    current_of(
+        snapshot.policy(),
+        queryable,
+        |source| is_credential_borne(services, source),
+        actor,
+    )
+}
+
+/// What an enrichment of `actor` must have used to make it fresh under
+/// `policy`, which declares the queryable services `queryable` and the
+/// credential-borne ones `credential` names: those services, the lookup
+/// identities of the actor's anchors under the policy, and the
+/// credential-borne services those identities came from.
+fn current_of(
+    policy: &Policy,
+    mut queryable: Vec<String>,
+    credential: impl Fn(&str) -> bool,
+    actor: &Actor,
+) -> Current {
+    let identities = anchor_identities(
+        &policy.lookup_identity_keys(),
+        actor.attrs_iter(),
+        &credential,
+    );
+    let mut credentials: Vec<String> = identity_claims(actor, &identities, &credential)
         .map(|attr| attr.get_source().to_string())
         .collect();
     credentials.sort_unstable();
     credentials.dedup();
-    let mut queryable = asm.ts_mgr.queryable_sources();
     queryable.sort_unstable();
     Current {
         queryable,
@@ -127,16 +167,16 @@ pub(crate) fn current(asm: &Assembly, actor: &Actor) -> Current {
     }
 }
 
-/// The claims of `actor` from a credential-borne service that are among its
-/// lookup `identities`.
+/// The claims of `actor` from a credential-borne service (one `credential`
+/// names) that are among its lookup `identities`.
 fn identity_claims<'a>(
-    asm: &'a Assembly,
     actor: &'a Actor,
     identities: &'a [(String, String)],
+    credential: impl Fn(&str) -> bool + 'a,
 ) -> impl Iterator<Item = &'a Attribute> {
     actor
         .attrs_iter()
-        .filter(|attr| credential(asm, attr.get_source()))
+        .filter(move |attr| credential(attr.get_source()))
         .filter(|attr| identities.iter().any(|(key, _)| key == attr.get_key()))
 }
 
@@ -164,15 +204,44 @@ fn known_without(
     now: SystemTime,
     dropped: &[String],
 ) -> Result<Option<SystemTime>, &'static str> {
+    known_against(asm, actor, now, |actor| {
+        let mut current = current(asm, actor);
+        current.queryable.retain(|source| !dropped.contains(source));
+        current
+    })
+}
+
+/// [known] under the policy and trusted services of `snapshot` ([current_under]):
+/// whether the enrichment held for `actor` would make it fresh at `now` once
+/// an install's candidate is published. An install owes a change deadline
+/// to an actor behind a live visa it judged on held values that this finds
+/// not fresh.
+pub(crate) fn known_under(
+    asm: &Assembly,
+    snapshot: &PolicySnapshot,
+    actor: &Actor,
+    now: SystemTime,
+) -> Result<Option<SystemTime>, &'static str> {
+    known_against(asm, actor, now, |actor| current_under(snapshot, actor))
+}
+
+/// The body of [known], [known_without] and [known_under]: the predicate
+/// asked of the enrichment held for `actor` with what `current` says it must
+/// have used. An actor never looked up ([never_looked_up]) is fresh with no
+/// bound; one without an address is not fresh.
+fn known_against(
+    asm: &Assembly,
+    actor: &Actor,
+    now: SystemTime,
+    current: impl FnOnce(&Actor) -> Current,
+) -> Result<Option<SystemTime>, &'static str> {
     let Some(addr) = actor.get_zpr_addr() else {
         return Err("the actor has no address");
     };
     if never_looked_up(asm, addr) {
         return Ok(None);
     }
-    let mut current = current(asm, actor);
-    current.queryable.retain(|source| !dropped.contains(source));
-    asm.freshness.known(addr, &current, now)
+    asm.freshness.known(addr, &current(actor), now)
 }
 
 /// Whether `actor` is fresh at `now` ([known]).
@@ -228,8 +297,12 @@ pub(crate) fn judged_renewing(asm: &Assembly, actor: &Actor, renewed: &[String])
 
 /// Whether `enrichment`, carried by an operation that writes `actor`, makes
 /// it fresh at `now`: the predicate [known] applies to the stamp held
-/// ([crate::freshness::Freshness::admits]). An operation whose enrichment it
-/// refuses writes nothing. An actor never looked up is admitted.
+/// ([crate::freshness::Freshness::admits]), and every credential-borne
+/// service whose claims it validated ([Enrichment::credentials]) is one the
+/// policy declares: claims of a provider an install dropped since the
+/// operation began are not recorded as validated. An operation whose
+/// enrichment it refuses writes nothing. An actor never looked up is
+/// admitted.
 pub(crate) fn admits(
     asm: &Assembly,
     actor: &Actor,
@@ -241,6 +314,13 @@ pub(crate) fn admits(
     };
     if never_looked_up(asm, addr) {
         return Ok(());
+    }
+    if !enrichment
+        .credentials
+        .iter()
+        .all(|source| credential(asm, source))
+    {
+        return Err(UNDECLARED_CREDENTIALS);
     }
     asm.freshness
         .admits(addr, enrichment, &current(asm, actor), now)
@@ -270,7 +350,7 @@ pub(crate) fn can_enrich(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool
         return false;
     };
     let identities = current(asm, actor).identities;
-    identity_claims(asm, actor, &identities).all(|attr| {
+    identity_claims(actor, &identities, |source| credential(asm, source)).all(|attr| {
         attr.get_expires() > now && asm.freshness.claims_are_fresh(addr, attr.get_source())
     })
 }
@@ -279,7 +359,9 @@ pub(crate) fn can_enrich(asm: &Assembly, actor: &Actor, now: SystemTime) -> bool
 /// enrichment holds no longer than [ATTRIBUTE_REFRESH_AHEAD] (zl-zipline#275)
 /// and a refresh can extend it, so a visa granted on it can still reach
 /// [crate::config::MIN_VISA_LIFETIME]. An actor that cannot be enriched
-/// ([can_enrich]) is not due: a login makes it so. Nor is one whose
+/// ([can_enrich]) is not due: a login makes it so, and an install that
+/// keeps it unknown judges it by its re-authentication obligation instead
+/// ([crate::journal::install]). Nor is one whose
 /// credential-borne identity expires within the window: a refresh would end
 /// at that expiry again. Nor is one never looked up ([never_looked_up]), one
 /// without an address, or any while no queryable service is declared.
