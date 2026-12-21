@@ -829,7 +829,7 @@ mod tests {
         }
     }
 
-    /// p90 (zl-zipline#291): a packet enqueued to an address comes off the
+    /// (zl-zipline#291): a packet enqueued to an address comes off the
     /// queue marked `TO_ADDR`, with its destination and source exactly as
     /// given, for IPv4 and for scoped IPv6, and its ZDP bytes unchanged.
     #[test]

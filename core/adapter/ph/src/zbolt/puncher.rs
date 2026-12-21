@@ -192,7 +192,7 @@ mod tests {
         .await
     }
 
-    /// P3 (p104 codex review): the window is measured from `open_path`,
+    /// P3 (local Codex review): the window is measured from `open_path`,
     /// not from when the run's task first gets to run. A run whose task is
     /// first polled 5.5 s late punches only for what is left of its window.
     #[tokio::test(start_paused = true)]

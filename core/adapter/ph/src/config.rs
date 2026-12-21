@@ -138,7 +138,7 @@ pub use libnode::keepalive::{
 /// stream from this Zode's own actor so its next packet binds afresh. So
 /// this is also about how long such a flow can stay stalled after its
 /// visa expired before it binds again. The sweep has no timer of its own
-/// (operator, g184 q7): it runs on the first link keep-alive tick (every
+/// (operator decision, 2026-11-19): it runs on the first link keep-alive tick (every
 /// [DEFAULT_KEEP_ALIVE_PERIOD]) once the interval has passed.
 pub const VISA_EXPIRY_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -452,7 +452,7 @@ impl Config {
     }
 
     /// Node mode: check `zpr_addr` against the relay rules (zl-zipline#229,
-    /// gate g117 q2). A relay hosts the visa service on its own TUN, so it
+    /// operator decision, 2026-11-13). A relay hosts the visa service on its own TUN, so it
     /// lists `vs.zpr` ([VISA_SERVICE_ADDR]) after its own address:
     /// `zpr_addr[0]` is the node's own address everywhere (the VS-API
     /// session and its source, the VSS listener, link ownership), so
@@ -1330,7 +1330,7 @@ mod test {
         assert!(msg.contains("needs relay or initial_link"), "{msg}");
     }
 
-    /// zl-zipline#229 (gate g117 q2): a relay hosts the visa service, so it
+    /// zl-zipline#229 (operator decision, 2026-11-13): a relay hosts the visa service, so it
     /// lists `vs.zpr` in `zpr_addr` after its own address. A relay without
     /// it, with it first, or with a duplicate address is refused, and so is
     /// a node that is not a relay but lists it.

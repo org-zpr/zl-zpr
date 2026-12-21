@@ -135,7 +135,7 @@ pub const LOGIN_POLICY_CHANGED_RETRY_SECS: u32 = 1;
 /// `down`, before it sends `setTopology` to both ends again so the owner makes one more
 /// attempt (zl-zipline#268; ZODE_LINKS.md rules 6, 13 and 13a).
 ///
-/// Why 5 s (operator, pd gate g149 q2):
+/// Why 5 s (operator decision, 2026-11-16):
 /// - A silent link is reported only once the Zodes' keep-alive gives up (3 s period, three
 ///   misses: about 9-12 s), but a closed connection is reported at once. Waiting keeps the
 ///   retry from landing in the same instant as the fault.
@@ -153,7 +153,7 @@ pub const LINK_REPROPOSE_DELAY: Duration = Duration::from_secs(5);
 /// with it the services it provides), its router node, its VSS worker, its visas and its
 /// managed address (zl-zipline#284; ZODE_LINKS.md "Loss").
 ///
-/// Why 10 s (operator, pd gate g193 q3):
+/// Why 10 s (operator decision, 2026-11-19):
 /// - A crashed Zode is noticed only once its peers' keep-alive gives up (about 9-12 s).
 ///   With this grace and a DNS cache period of 30 s on top, a crashed service stops
 ///   resolving within about 52 s, inside the 60 s the DNS demo allows. A 15 s grace would

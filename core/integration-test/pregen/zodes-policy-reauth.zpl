@@ -7,7 +7,7 @@
 #   - zb is DEVICE-ONLY: nobody logs in on it, so it re-authenticates the
 #     node in place with its bootstrap key (zipline#121, K2).
 #   - zc has a user logged in through a resident auth agent, so it answers
-#     with a silent renewal of that login (zl-zipline#233, g116 q3): its
+#     with a silent renewal of that login (zl-zipline#233; operator decision, 2026-11-13): its
 #     bootstrap signature plus a refreshed OIDC token.
 # The relay re-authenticates in place, like zb.
 

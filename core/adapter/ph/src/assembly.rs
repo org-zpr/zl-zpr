@@ -617,8 +617,8 @@ impl Assembly {
     }
 
     /// Answer a new Zode handshake from the substrate address of the
-    /// established Zode link `established` (ZODE_LINKS.md rule 5, gate g78
-    /// q5): typically the owner restarted on its fixed port and dialed
+    /// established Zode link `established` (ZODE_LINKS.md rule 5,
+    /// operator decision, 2026-11-12): typically the owner restarted on its fixed port and dialed
     /// again. The new link keys alongside the established one, which keeps
     /// the address until the new peer's CN is verified at `KeyingDone`.
     pub fn answer_zode_redial(
@@ -1246,7 +1246,7 @@ pub mod test {
         );
     }
 
-    /// p104 codex review: a substrate socket bound to an IPv4 address, or
+    /// Local Codex review: a substrate socket bound to an IPv4 address, or
     /// to a concrete IPv6 one, cannot send to the other family, and the
     /// fastpath treats that send error as fatal. So no dial and no punch may
     /// pick such a destination: `dial_interface` refuses it, and the dial or
@@ -2374,6 +2374,6 @@ mod version_tests {
             VERSION.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
             "VERSION is not '<ph version> (<suffix>)': {VERSION}"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.8.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.9.0");
     }
 }

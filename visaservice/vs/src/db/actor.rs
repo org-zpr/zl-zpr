@@ -2303,7 +2303,7 @@ mod test {
         );
     }
 
-    /// Invalid entries (zl-zipline#327, planner gate g379): a malformed
+    /// Invalid entries (zl-zipline#327, planner ruling, 2026-12-10): a malformed
     /// `service:` or `host:` entry is held by no actor. A write never claims,
     /// releases or promotes over it, so the name stays blocked (a lookup is a
     /// store error) until an operator repairs the entry. A hostname refused
@@ -2351,7 +2351,7 @@ mod test {
     }
 
     /// A write never rewrites an actor record it could not decode
-    /// (zl-zipline#327, planner gate g379): an update of it is refused with
+    /// (zl-zipline#327, planner ruling, 2026-12-10): an update of it is refused with
     /// `InvalidData` and leaves both stores alone.
     #[tokio::test]
     async fn test_update_refuses_an_undecodable_actor() {

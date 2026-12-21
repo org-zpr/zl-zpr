@@ -5,9 +5,9 @@
 //! Each test drives the visa service only through the [crate::test_harness]: the
 //! VS-API as a node calls it, what each node's VSS is sent, the admin API, and the
 //! store. None reaches into the service's managers, locks or repositories, so the
-//! same tests run before and after the control path moves onto the journal. Which
-//! test covers which entry, and the entries the rewrite changes on purpose, are in
-//! the "Decision-test inventory" of `docs/plans/2026-12-11-vs-control-journal.md`.
+//! same tests ran before and after the control path moved onto the journal. Which
+//! test covers which entry, and the entries the journal changed on purpose, are in
+//! "Decision tests" in `docs/VS_CONTROL_JOURNAL.md`.
 //!
 //! Every node here lives under `fd5a:5052:d0::/48`, a prefix no other test in the
 //! crate uses: the visa-request race gates (`visareq_worker::race_gate`) are

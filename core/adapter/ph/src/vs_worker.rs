@@ -723,7 +723,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // zl-zipline#252 (t207): the joiner's session over its initial link
+    // zl-zipline#252: the joiner's session over its initial link
     // (J1, J5, J10, R16).
     // ------------------------------------------------------------------
 

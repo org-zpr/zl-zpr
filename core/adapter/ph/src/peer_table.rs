@@ -360,7 +360,7 @@ impl PeerTable {
     /// `link_id`, leaving the peer entry in place. A Zode link refused at
     /// `KeyingDone` does this while it finishes closing, so its owner's
     /// redial from the same address starts a new link (ZODE_LINKS.md rules
-    /// 3 and 6, gate g120).
+    /// 3 and 6, operator decision, 2026-11-13).
     pub fn unmap_substrate_addr(&self, link_id: LinkId) {
         if let Some(key) = self.inspect(link_id, |p| (p.substrate_addr, p.interface_addr)) {
             self.unmap_key(&key, link_id);
@@ -531,7 +531,7 @@ impl VacantPeerTableEntry<'_> {
 
     /// Insert a peer without mapping its substrate address, which already
     /// leads to an established link. Only a second handshake from a Zode at
-    /// the same address does this (ZODE_LINKS.md rule 5, gate g78 q5): the
+    /// the same address does this (ZODE_LINKS.md rule 5, operator decision, 2026-11-12): the
     /// established link keeps the address until the new link's peer CN is
     /// verified, so an unauthenticated packet cannot end a link. Inbound
     /// packets reach the new link only by link id until

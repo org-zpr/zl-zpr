@@ -1926,6 +1926,6 @@ mod version_tests {
             version.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
             "version is not '<vs version> (<suffix>)': {version}"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.23.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.24.0");
     }
 }

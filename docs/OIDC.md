@@ -1091,8 +1091,8 @@ since the token was validated; a renewal reads the session from the copy it
 loaded and is refused unless that copy's stamp equals the provider's
 revision. Invalidation is source-wide: a targeted `/changed` with identities
 is refused. Details in `docs/VISA_SERVICE.md`,
-*Design decisions*, *OIDC claims live on the actor*. (pd plan p96,
-[zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322))
+*Design decisions*, *OIDC claims live on the actor*.
+([zl-zipline#322](https://github.com/org-zpr/zl-zipline/issues/322))
 
 **A Zode's own login rides on the VS-API session, not on a link.** The login
 is a `reauthorize` of the node's own actor over its VS-API session. It does
@@ -1101,12 +1101,10 @@ one-mode change ([zl-zipline#234](https://github.com/org-zpr/zl-zipline/issues/2
 removed those with the adapter dock.
 It reuses what stays: the `AuthAgent` capability and its bridge,
 `AuthFailureReason`, the renewal-deadline helpers and the provider list the
-node already holds. Decided with it (gate g116): a replaced session marks the
-login logged out and prompts a resident agent rather than only reporting it
-(q2); a policy re-authentication of a logged-in Zode is answered with a
-renewal, not K2, which would log every Zode user out at every policy install
-(q3); when a resident agent exits the login is kept until it expires, as
-after `connect` (q5). Keeping the login across a session change would need a
+node already holds. Decided with it (operator decision, 2026-11-13): a replaced session marks the
+login logged out and prompts a resident agent rather than only reporting it; a policy re-authentication of a logged-in Zode is answered with a
+renewal, not K2, which would log every Zode user out at every policy install; when a resident agent exits the login is kept until it expires, as
+after `connect`. Keeping the login across a session change would need a
 visa-service change (keeping the user namespace on a node re-authentication,
 or resuming with `open`); that was not taken.
 ([zl-zipline#233](https://github.com/org-zpr/zl-zipline/issues/233))
@@ -1302,8 +1300,11 @@ restart that drops the login and prompts the resident agent again.
   visa-service nonce from `getLoginNonce`
   ([zl-zipline#232](https://github.com/org-zpr/zl-zipline/issues/232)).
 - **Authentication-expiry sweep and real `revokeAuthentication`** —
-  `vs/src/auth_sweep.rs`, one batched revoke per docking node, removal only on
-  a positive ack, and a concurrent renewal wins (zipline#44). It covers
+  `vs/src/auth_sweep.rs`: the housekeeper queues each expired adapter as a
+  disconnect on the control journal, which removes it in its commit and
+  leaves the revocation for the node's VSS worker to send until acked; a
+  renewal that lands first wins, since the disconnect's plan checks the
+  actor is still past its deadline (zipline#44). It covers
   adapter actors only; since zl-zipline#234 none dock, and a Zode acks a
   `revokeAuthentication` as a no-op (`vss_worker::process_revoke_auth`).
 - **Renewal timing** — `actor_renewal.rs`: the renewal deadline at

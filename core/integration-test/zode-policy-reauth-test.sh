@@ -14,8 +14,8 @@
 #     node in place with its bootstrap key (zipline#121, K2). The relay
 #     does the same.
 #   - zc has a user logged in through a resident `ph-cli auth-agent`, so it
-#     answers with a silent renewal of that login (zl-zipline#233, g116
-#     q3): its bootstrap signature plus an OIDC token the agent refreshes
+#     answers with a silent renewal of that login (zl-zipline#233,
+#     operator decision, 2026-11-13): its bootstrap signature plus an OIDC token the agent refreshes
 #     over the back channel.
 #
 # Legs:

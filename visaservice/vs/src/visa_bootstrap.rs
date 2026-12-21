@@ -12,7 +12,7 @@
 //! Topology carries none, and nothing is minted ahead of time or from traffic. The narrow
 //! rule, checked by [request_bootstrap_visas]:
 //! - **Only the relay may ask**: the node the visa service docks on, one hop from it
-//!   (operator, pd g44 q3). A Zode reached over any other link never qualifies, so an
+//!   (operator decision, 2026-11-11). A Zode reached over any other link never qualifies, so an
 //!   endpoint never carries a joiner's traffic (the non-transit rule).
 //! - **Only for a peer in the relay's topology**, named by the CN the relay verified on the
 //!   link. The joiner's ZPR address is the one the relay's topology names for that CN, never
@@ -52,7 +52,7 @@ use crate::policy_mgr::PolicySnapshot;
 /// The core-visa code reads it to tell a bootstrap visa from a core visa (J5c).
 pub const BOOTSTRAP_VISA_ZPL: &str = "<bootstrap: policy peering>";
 
-/// How long a bootstrap visa lives (gate g89 q3, J3). It only has to carry the joiner's
+/// How long a bootstrap visa lives (operator decision, 2026-11-13, J3). It only has to carry the joiner's
 /// authentication: the joiner moves onto its own VSAPI visas once it has authenticated
 /// (J5a) and lets these expire (J5c). Five minutes covers the hand-off, the
 /// `connect`/`authenticate` exchange and the J5a push with a wide margin.
@@ -109,7 +109,7 @@ fn topology_peer_addr(
     .map(|link| link.zpr_addr)
 }
 
-/// Whether policy still authorises the bootstrap visa `metadata` describes (g94 q1): the node
+/// Whether policy still authorises the bootstrap visa `metadata` describes (operator decision, 2026-11-13): the node
 /// it was issued to is still the relay, and that relay's topology under `psnap` still names
 /// the joiner, by the CN policy gives the joiner's address. These are the checks
 /// [request_bootstrap_visas] mints on ([is_relay], [topology_peer_addr]), and nothing else.
@@ -223,7 +223,7 @@ pub(crate) async fn request_bootstrap_visas(
 /// ([crate::journal::bootstrap]).
 ///
 /// `peer_cn` is the raw bytes off the wire, decoded only once the session and relay checks
-/// have passed (g94 q3): a caller that may not ask is refused the same way whatever it
+/// have passed (operator decision, 2026-11-13): a caller that may not ask is refused the same way whatever it
 /// sent, and bytes that are not UTF-8 name no peer. Likewise `observed` is `None` when it
 /// did not parse, and is refused only after those checks.
 pub(crate) fn admit(
@@ -445,8 +445,8 @@ mod tests {
         assert_eq!(links[0].peer_cn, "laptop-a.zpr");
     }
 
-    /// A peer whose CN policy does not declare is left out of the topology send (operator,
-    /// pd g44 q2): its node would refuse an unnamed peer anyway (zl-zipline#220), and its
+    /// A peer whose CN policy does not declare is left out of the topology send
+    /// (operator decision, 2026-11-11): its node would refuse an unnamed peer anyway (zl-zipline#220), and its
     /// bootstrap visas would have no CN to be bound to.
     #[tokio::test]
     async fn topology_links_skip_a_peer_without_a_cn() {

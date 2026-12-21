@@ -274,7 +274,7 @@ pub struct VisaTable {
     /// again. When the newest visa goes, the five-tuple has none until the
     /// next one arrives; an older visa never becomes the newest again.
     newest: HashMap<FlowKey, VisaId>,
-    /// J11 (g98): for each dock-PEP five-tuple, how many held visas have
+    /// J11 (operator decision, 2026-11-13): for each dock-PEP five-tuple, how many held visas have
     /// it. A new visa can supersede a live stream only if another visa
     /// with its five-tuple is held, so an insert that finds no count here
     /// skips the scan of the bindings in O(1).
@@ -366,7 +366,7 @@ impl VisaTable {
 
     /// Insert a visa from the visa service into the table.
     ///
-    /// A visa ID always names the same visa (operator, g88 q4): if this
+    /// A visa ID always names the same visa (operator decision, 2026-11-13): if this
     /// Zode already holds `visa.issuer_id`, the incoming visa is dropped and
     /// the insert succeeds, idempotently. The two visas' contents are never
     /// compared. That check comes first, so a duplicate leaves no side
@@ -387,7 +387,7 @@ impl VisaTable {
     ) -> Result<(VisaId, Vec<(VisaId, ForwardingEntry)>), VisaTableError> {
         let (visa_id, may_supersede) = self.insert(visa)?;
         // Most inserts are for a five-tuple this Zode holds no other visa
-        // for, and skip the scan of the bindings in O(1) (g98).
+        // for, and skip the scan of the bindings in O(1) (operator decision, 2026-11-13).
         // ponytail: when a supersede is possible, the scan is linear in the
         // bound visas. An index by five-tuple would not make a renewal
         // cheaper: the same renewal rebuilds the whole five-tuple lookup
@@ -1897,7 +1897,7 @@ pub mod tests {
         assert!(visa_table.bindings(5101).is_empty());
     }
 
-    /// g88 q4 (operator): a visa ID always names the same visa. Inserting
+    /// Operator decision, 2026-11-13: a visa ID always names the same visa. Inserting
     /// an ID already held succeeds and drops the incoming visa unread: the
     /// held visa, its bindings, its lookup entry and its single timeout
     /// entry are unchanged, even when the incoming visa differs or would
@@ -2350,7 +2350,7 @@ pub mod tests {
         assert_eq!(visa_table.successor_of(7000), Some(7005));
     }
 
-    /// g98 (core#112 review): an insert for a five-tuple this Zode holds no
+    /// Operator decision, 2026-11-13 (core#112 review): an insert for a five-tuple this Zode holds no
     /// other visa for cannot supersede anything, so it never scans the
     /// bindings, however many there are. A visa that can supersede still
     /// scans, and finds the stream to rebind.
@@ -2397,7 +2397,7 @@ pub mod tests {
         assert_eq!(scans(&visa_table), 1);
     }
 
-    /// g98 (local review): the scan is skipped only when no other visa
+    /// Operator decision, 2026-11-13 (local review): the scan is skipped only when no other visa
     /// with the five-tuple is held, not merely when the five-tuple has no
     /// newest visa and no visa in the lookup. Here visa 7421 keeps a
     /// stream (a late bind whose rebind onto 7422 did not happen) after

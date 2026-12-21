@@ -1442,8 +1442,7 @@ mod tests {
     }
 
     /// A commit whose EXEC a watched key's change aborted (the instance
-    /// lock's renewal does it every renewal) is sent again, and lands once
-    /// (g388 test b).
+    /// lock's renewal does it every renewal) is sent again, and lands once.
     #[tokio::test]
     async fn test_a_commit_aborted_by_the_lock_renewal_is_sent_again() {
         let (asm, db, node, id) = node_with_visa("fd5a:5052::3586").await;
@@ -1454,7 +1453,7 @@ mod tests {
     }
 
     /// Once another instance holds the instance lock, a commit does not land
-    /// and is not applied: the applier stops (g388 test c).
+    /// and is not applied: the applier stops.
     #[tokio::test]
     async fn test_a_commit_under_another_instances_lock_stops_the_applier() {
         use crate::db::DbConnection;

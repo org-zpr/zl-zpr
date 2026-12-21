@@ -17,12 +17,12 @@
 #      the user flow's visa and a new user flow is denied; the device flow
 #      still works.
 #   4. A resident `ph-cli auth-agent` logs in. A policy install while logged
-#      in (gate g116 q3) is answered with a renewal: still logged in, the
+#      in (operator decision, 2026-11-13) is answered with a renewal: still logged in, the
 #      user flow still admitted.
 #   5. The login lives 60 s (expiration_seconds): the agent renews it
 #      silently, and the user flow outlives the first expiry.
 #   6. A visa-service restart replaces zb's VS-API session, which drops the
-#      login (g116 q2 = prompt): the resident agent prints a new URL, curl
+#      login (operator decision, 2026-11-13: prompt): the resident agent prints a new URL, curl
 #      drives it, and the user flow is admitted again.
 #
 # Each check names the log line or ph-cli output it reads.

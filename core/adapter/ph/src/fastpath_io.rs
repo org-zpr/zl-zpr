@@ -494,11 +494,11 @@ enum SendDropCause {
 /// and `ph` goes on, `None` if the error is fatal. `had_source` says whether
 /// the send named a source address (`IP_PKTINFO`/`IPV6_PKTINFO`).
 ///
-/// [SendDropCause::NetworkChange] (zl-zipline#230, gate g114 q6): after a
+/// [SendDropCause::NetworkChange] (zl-zipline#230, operator decision, 2026-11-13): after a
 /// Wi-Fi switch, the link's local address, which every egress packet
 /// carries as its source, is gone until the keep-alive closes the link and
 /// the redial picks the new one. Measured for a send from a source address
-/// that is not local (p39):
+/// that is not local (zl-zipline#230):
 ///
 /// - Linux IPv4: `ENETUNREACH` (`NetworkUnreachable`).
 /// - Linux IPv6: `EINVAL` (`InvalidInput`). That is also what a malformed

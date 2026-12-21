@@ -174,7 +174,7 @@ mod test {
         pkt
     }
 
-    /// p90 (zl-zipline#291): first handshake messages, which the dispatcher
+    /// (zl-zipline#291): first handshake messages, which the dispatcher
     /// answers with a check reply, keep going through the harness: their
     /// replies are queued and drained like any other egress.
     #[test]
