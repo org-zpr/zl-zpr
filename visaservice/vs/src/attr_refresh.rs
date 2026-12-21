@@ -29,9 +29,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt;
 use libeval::actor::Actor;
 use libeval::attribute::Attribute;
 use libeval::policy::Policy;
@@ -569,7 +571,14 @@ fn start_due(
         let (asm, addr, sources, services) =
             (asm.clone(), *addr, sources.clone(), services.clone());
         tasks.spawn(async move {
-            let ok = refresh_one(&asm, addr, fetched_at, &services).await;
+            // A panic is a failed refresh, so it gives back its slots and its
+            // actor like any other. Unwind safe: a refresh writes no state of
+            // its own, it only queues its result on the journal.
+            let refresh = AssertUnwindSafe(refresh_one(&asm, addr, fetched_at, &services));
+            let ok = refresh.catch_unwind().await.unwrap_or_else(|_| {
+                warn!(target: VREQ, "attribute refresh of {addr} panicked");
+                false
+            });
             (addr, sources, ok)
         });
     }
@@ -830,6 +839,8 @@ mod tests {
         in_flight: AtomicUsize,
         most: AtomicUsize,
         done: AtomicUsize,
+        /// How many of the next lookups panic.
+        panics: AtomicUsize,
     }
 
     impl SlowService {
@@ -840,6 +851,7 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 most: AtomicUsize::new(0),
                 done: AtomicUsize::new(0),
+                panics: AtomicUsize::new(0),
             })
         }
     }
@@ -850,6 +862,12 @@ mod tests {
             &self,
             _identities: &[(String, String)],
         ) -> Result<Vec<Attribute>, ServiceError> {
+            let panics = self
+                .panics
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+            assert!(panics.is_err(), "a lookup that panics");
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -911,6 +929,41 @@ mod tests {
         let most = svc.most.load(Ordering::SeqCst);
         assert!(most <= cap, "{most} in flight, cap {cap}");
         assert!(most > 1, "refreshes run side by side");
+    }
+
+    /// A refresh that panics is a failed refresh: it gives back its slots and
+    /// its actor, which is retried after its backoff. As many refreshes panic
+    /// as the cap allows at once, so were any slot or actor kept, one of the
+    /// actors would never be refreshed.
+    #[tokio::test]
+    async fn test_a_refresh_that_panics_is_retried_and_keeps_no_slot() {
+        let (asm, node) = build_sweep_asm(false).await;
+        let svc = SlowService::new(TS_SOURCE);
+        asm.ts_mgr.update_services(vec![svc.clone()]);
+        asm.policy_mgr.add_trusted_service_for_tests(svc.clone());
+        fetched_but(&asm, None);
+        let cap = asm.config.refresh_cap();
+        svc.panics.store(cap, Ordering::SeqCst);
+        let adapters: Vec<IpAddr> = (0..cap + 1)
+            .map(|i| format!("fd5a:5052:4400::{:x}", i + 1).parse().unwrap())
+            .collect();
+        for (i, addr) in adapters.iter().enumerate() {
+            let actor = make_adapter_actor_defexp(&addr.to_string(), &format!("panic-{i}"));
+            asm.actor_mgr
+                .add_adapter_via_node(&actor, &node, &Default::default())
+                .await
+                .unwrap();
+            asm.refresher.nudge(*addr);
+        }
+        let refresher = tokio::spawn(run(asm.clone()));
+        until("every adapter refreshed", || {
+            adapters
+                .iter()
+                .all(|addr| crate::test_helpers::fresh(&asm, addr))
+        })
+        .await;
+        refresher.abort();
+        assert_eq!(svc.panics.load(Ordering::SeqCst), 0, "the lookups panicked");
     }
 
     /// The rescan cannot starve an actor by its address
