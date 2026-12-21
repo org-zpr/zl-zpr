@@ -126,10 +126,6 @@ pub enum StoreError {
     #[error("commit fenced off: {0}")]
     Fenced(String),
 
-    /// A failure inside the store itself, such as a write task that panicked.
-    #[error("internal store error: {0}")]
-    Internal(String),
-
     /// The ZPR address is already claimed by a live actor record and the
     /// write was refused without touching it (PR #33 review, P2).
     #[error("address occupied: {0}")]

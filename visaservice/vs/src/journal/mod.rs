@@ -79,7 +79,7 @@ use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use mark::InvalidationMark;
 
-pub use ask_reauth::{AskReauth, ask_reauth};
+pub use ask_reauth::{AskReauth, PruneReauth, ask_reauth, prune_reauth};
 pub use bootstrap::{Bootstrap, bootstrap};
 pub use connect::{Connect, connect};
 pub use denylist::{Denylist, change_denylist};
@@ -243,6 +243,10 @@ pub enum OpKind {
     /// The housekeeper's ask that a node re-authenticate the actors that
     /// still owe it after a policy install ([ask_reauth]).
     AskReauth(AskReauth),
+    /// The housekeeper's removal of the re-authentication obligations every
+    /// connected actor has met, and of entries that do not parse
+    /// ([ask_reauth]).
+    PruneReauth(PruneReauth),
     /// What a trusted service vends for an actor now, fetched by the
     /// housekeeper ([refresh]).
     Refresh(Refresh),
@@ -257,14 +261,16 @@ pub enum OpKind {
 impl OpKind {
     /// Whether applying an operation of this kind can change the links the
     /// visa service gives a node ([crate::node_topology]): every kind but
-    /// those that only concern adapters, and the re-authentication ask,
-    /// which records only authentication requests.
+    /// those that only concern adapters, and the housekeeper's
+    /// re-authentication ask and prune, which record only authentication
+    /// requests and remove only obligations.
     fn can_change_topology(&self) -> bool {
         !matches!(
             self,
             OpKind::Connect(_)
                 | OpKind::Reauthorize(_)
                 | OpKind::AskReauth(_)
+                | OpKind::PruneReauth(_)
                 | OpKind::AttributesUnknown(_)
                 | OpKind::ServiceChanged(_)
         )
@@ -397,7 +403,7 @@ pub struct Journal {
     /// The in-progress mark the applier sets for operations that can
     /// invalidate visas, and the visa path checks ([mark]). The applier is
     /// its only writer.
-    pub mark: InvalidationMark,
+    pub mark: Arc<InvalidationMark>,
     db: Arc<dyn DbConnection>,
     repo: JournalRepo,
     /// The instance lock this process holds: every commit is fenced on its
@@ -448,7 +454,7 @@ impl Journal {
         let (position, summaries) = repo.load().await?;
         let (tx, rx) = mpsc::channel(QUEUE_BOUND);
         Ok(Journal {
-            mark: InvalidationMark::default(),
+            mark: Arc::new(InvalidationMark::default()),
             db,
             repo,
             instance,
@@ -1142,6 +1148,7 @@ async fn apply(asm: &Arc<Assembly>, op: &Operation) -> Result<Committed, StoreEr
         OpKind::Repropose(request) => topology::run_repropose(asm, op, request).await,
         OpKind::LinkStates(report) => link_state::run(asm, op, report).await,
         OpKind::AskReauth(request) => ask_reauth::run(asm, op, request).await,
+        OpKind::PruneReauth(request) => ask_reauth::run_prune(asm, op, request).await,
         OpKind::Refresh(request) => refresh::run_refresh(asm, op, request).await,
         OpKind::AttributesUnknown(request) => {
             refresh::run_attributes_unknown(asm, op, request).await
@@ -1501,11 +1508,10 @@ mod tests {
     async fn test_a_departure_disconnect_needs_its_check_pending() {
         let (asm, _db, node, id) = node_with_visa("fd5a:5052::3569").await;
         let (first, second) = {
-            let ops = asm.topo_mgr.ops().await;
-            let first = asm.topo_mgr.mark_departure(&ops, &node, None).unwrap();
+            let first = asm.topo_mgr.mark_departure(&node, None).unwrap();
             // A link comes up: the pending check is dropped. Then it goes down.
-            assert!(asm.topo_mgr.take_departure(&ops, &node, first));
-            let second = asm.topo_mgr.mark_departure(&ops, &node, None).unwrap();
+            assert!(asm.topo_mgr.take_departure(&node, first));
+            let second = asm.topo_mgr.mark_departure(&node, None).unwrap();
             (first, second)
         };
         let departure = |token| Disconnect {
@@ -1522,6 +1528,34 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, Outcome::Applied);
         assert!(!held(&asm, node, id).await.actor);
+    }
+
+    /// A departure check's disconnect that is refused without a removal drops
+    /// its check on the applier, so the next outage schedules a new one: the
+    /// check's own task no longer writes the link-state table.
+    #[tokio::test]
+    async fn test_a_refused_departure_disconnect_drops_its_check() {
+        use crate::db::DbConnection;
+        let (asm, db, node, _id) = node_with_visa("fd5a:5052::35a7").await;
+        dock_adapter(&asm, node, "fd5a:5052::35a8").await;
+        db.sadd(&docking_key(&db), "not-an-address").await.unwrap();
+        let token = asm.topo_mgr.mark_departure(&node, None).unwrap();
+        let request = Disconnect {
+            departure: Some(token),
+            ..Disconnect::of(node, None, DisconnectReason::Timeout)
+        };
+        let outcome = disconnect_session(&asm, request, Requester::Service("test"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}");
+        assert!(
+            !asm.topo_mgr.departure_pending(&node, token),
+            "the refused check is dropped"
+        );
+        assert!(
+            asm.topo_mgr.mark_departure(&node, None).is_some(),
+            "the next outage schedules a new check"
+        );
     }
 
     /// An address with no actor (an AAA actor a node registered) still has its
@@ -1922,11 +1956,18 @@ mod tests {
     }
 
     /// `caller`'s disconnect of `adapter`, under the authority it has now:
-    /// what `notifyDisconnect` decides under the topology guard before it
-    /// lets the guard go.
+    /// what `notifyDisconnect` reads before it queues the disconnect.
     fn node_asks_to_disconnect(asm: &Assembly, caller: IpAddr, adapter: IpAddr) -> Disconnect {
         Disconnect {
-            asked_by: Some(disconnect::AskedBy::now(asm, caller, adapter).expect("in scope")),
+            asked_by: Some(
+                disconnect::AskedBy::now(
+                    asm,
+                    caller,
+                    disconnect::session_of(asm, &caller),
+                    adapter,
+                )
+                .expect("in scope"),
+            ),
             ..Disconnect::of(adapter, None, DisconnectReason::Admin)
         }
     }
@@ -1940,8 +1981,8 @@ mod tests {
 
     /// A node's disconnect of an adapter docked at it, decided before the
     /// adapter re-docked at another node, leaves the new docking alone: the
-    /// applier checks the caller's authority again under its own guard (PR
-    /// review: `notifyDisconnect` checked it, let the guard go, and queued).
+    /// applier checks the caller's authority again in its plan (PR review:
+    /// `notifyDisconnect` checks it, then queues).
     #[tokio::test]
     async fn test_a_disconnect_decided_before_a_redock_elsewhere_is_superseded() {
         let (asm, _db, node_a, _id) = node_with_visa("fd5a:5052::3574").await;

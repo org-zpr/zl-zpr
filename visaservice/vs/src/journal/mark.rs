@@ -17,16 +17,26 @@
 //! read anything (the request saw its effect) or starts after the visa was
 //! stored (its plan sees the visa).
 //!
+//! **Whoever reads the first input takes the reading, and it travels with the
+//! request.** A request's decision can rest on state read before the visa
+//! request itself starts: core-visa issuance checks the node's session, or
+//! reads which visas are due, and only then asks for the visa. So the reading
+//! is taken by whoever reads the first input the decision depends on, and is
+//! handed to the visa request ([crate::visareq_worker::VisaRequestJob]),
+//! which holds it until its commit check. A [Reading] owns its share of the
+//! mark, so it can move into the worker's task: a caller that times out or is
+//! cancelled while the worker still runs does not take the request's history
+//! with it.
+//!
 //! This is the revocation generation of zl-zipline#248 kept as a sequence
 //! lock, now scoped: an operation that cannot touch a visa does not send its
-//! request back. Until every control path runs on the applier there are two
-//! writers, the applier and the reconciler's passes (scope [Scope::All]); a
-//! std mutex orders them. Each critical section is a few map operations and
-//! never awaits.
+//! request back. The applier is its one writer; a std mutex orders it against
+//! the readers. Each critical section is a few map operations and never
+//! awaits.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// The most finished operations the mark remembers, however old the oldest
 /// visa request still reading is. It keeps those that ended since that request
@@ -145,20 +155,34 @@ impl Drop for InProgress<'_> {
 
 /// A visa request's reading of the mark ([InvalidationMark::read]): the value
 /// it read, which it passes to [InvalidationMark::overlapped]. While it is
-/// held, the operations that end are remembered for it.
-pub struct Reading<'mark> {
-    mark: &'mark InvalidationMark,
+/// held, the operations that end are remembered for it. It holds the mark
+/// itself, so it can be moved into the task that decides the request.
+pub struct Reading {
+    mark: Arc<InvalidationMark>,
     start: u64,
 }
 
-impl Reading<'_> {
+impl Reading {
     /// The value read.
     pub fn start(&self) -> u64 {
         self.start
     }
 }
 
-impl Drop for Reading<'_> {
+impl Clone for Reading {
+    /// Another reading at the same value: one per visa request, for a caller
+    /// whose one read of the mark precedes the inputs of several requests (a
+    /// renewal's read of what is due, before it mints each).
+    fn clone(&self) -> Self {
+        *self.mark.lock().readers.entry(self.start).or_default() += 1;
+        Reading {
+            mark: self.mark.clone(),
+            start: self.start,
+        }
+    }
+}
+
+impl Drop for Reading {
     /// The request is done: forget what only it needed.
     fn drop(&mut self) {
         let mut state = self.mark.lock();
@@ -212,12 +236,18 @@ impl InvalidationMark {
 
     /// What a visa request reads before it reads anything its decision rests
     /// on; it passes the value ([Reading::start]) to [Self::overlapped], and
-    /// holds the [Reading] until then.
-    pub fn read(&self) -> Reading<'_> {
+    /// holds the [Reading] until then. The reading is taken by whoever reads
+    /// the decision's first input, a handler before its session check
+    /// included, and travels with the visa request to its commit check
+    /// (module docs).
+    pub fn read(self: &Arc<Self>) -> Reading {
         let mut state = self.lock();
         let start = state.seq;
         *state.readers.entry(start).or_default() += 1;
-        Reading { mark: self, start }
+        Reading {
+            mark: self.clone(),
+            start,
+        }
     }
 
     /// Whether an operation covering the visa `visa` overlapped a request
@@ -270,7 +300,7 @@ mod tests {
     /// ended before the request read the mark does not.
     #[test]
     fn test_overlap_follows_the_sequence() {
-        let mark = InvalidationMark::default();
+        let mark = Arc::new(InvalidationMark::default());
         let visa = [ip("fd5a::1"), ip("fd5a::2")];
 
         let finished = mark.begin(actors(&["fd5a::1"]));
@@ -304,7 +334,7 @@ mod tests {
     /// never sends its request back; one with [Scope::All] always does.
     #[test]
     fn test_overlap_is_scoped() {
-        let mark = InvalidationMark::default();
+        let mark = Arc::new(InvalidationMark::default());
         let visa = [ip("fd5a::1"), ip("fd5a::2")];
         let reading = mark.read();
         let start = reading.start();
@@ -324,7 +354,7 @@ mod tests {
     /// covers a visa whose path has the pair adjacent, in either order.
     #[test]
     fn test_actors_cover_endpoints_and_links_cover_paths() {
-        let mark = InvalidationMark::default();
+        let mark = Arc::new(InvalidationMark::default());
         let (src, transit, dst) = (ip("fd5a::1"), ip("fd5a::5"), ip("fd5a::2"));
         let path = [src, transit, dst];
         let visa = VisaReach {
@@ -358,7 +388,7 @@ mod tests {
     /// request with no real overlap, and forgot a real one).
     #[test]
     fn test_a_reading_request_keeps_its_history() {
-        let mark = InvalidationMark::default();
+        let mark = Arc::new(InvalidationMark::default());
         let visa = [ip("fd5a::1")];
         let reading = mark.read();
         drop(mark.begin(actors(&["fd5a::1"])));
@@ -380,7 +410,7 @@ mod tests {
     /// ended since it read.
     #[test]
     fn test_the_history_holds_only_what_a_reader_needs() {
-        let mark = InvalidationMark::default();
+        let mark = Arc::new(InvalidationMark::default());
         drop(mark.begin(actors(&["fd5a::9"])));
         assert!(mark.lock().ended.is_empty());
         let reading = mark.read();
@@ -390,11 +420,53 @@ mod tests {
         assert!(mark.lock().ended.is_empty());
     }
 
+    /// A reading moved into a spawned task (a visa request's job, which the
+    /// worker runs) keeps the ended operations it needs after the code that
+    /// took it has gone: a caller that times out or is cancelled while the
+    /// worker still runs does not take the request's history with it.
+    #[tokio::test]
+    async fn test_a_reading_moved_into_a_task_keeps_its_history() {
+        let mark = Arc::new(InvalidationMark::default());
+        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
+        let checker = {
+            let reading = mark.read();
+            let mark = mark.clone();
+            tokio::spawn(async move {
+                ended_rx.await.expect("the operation ended");
+                mark.overlapped_endpoints(reading.start(), &[ip("fd5a::1")])
+            })
+        };
+        drop(mark.begin(actors(&["fd5a::1"])));
+        ended_tx.send(()).expect("the checker waits");
+        assert!(
+            checker.await.expect("the checker runs"),
+            "an operation that ended while the moved reading was held overlaps it"
+        );
+    }
+
+    /// A clone of a reading keeps the history from the value read after the
+    /// original is dropped: each visa request a caller's one read covers
+    /// holds its own.
+    #[test]
+    fn test_a_cloned_reading_keeps_its_history() {
+        let mark = Arc::new(InvalidationMark::default());
+        let reading = mark.read();
+        let clone = reading.clone();
+        drop(reading);
+        drop(mark.begin(actors(&["fd5a::1"])));
+        assert!(mark.overlapped_endpoints(clone.start(), &[ip("fd5a::1")]));
+        drop(clone);
+        assert!(
+            mark.lock().ended.is_empty(),
+            "forgotten once no reading needs it"
+        );
+    }
+
     /// A request that has read for longer than the history holds fails
     /// closed.
     #[test]
     fn test_a_request_older_than_the_history_counts_as_overlapped() {
-        let mark = InvalidationMark::default();
+        let mark = Arc::new(InvalidationMark::default());
         let visa = [ip("fd5a::1")];
         let reading = mark.read();
         for _ in 0..=ENDED_KEPT {

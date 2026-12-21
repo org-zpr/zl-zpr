@@ -92,10 +92,11 @@ pub trait DbConnection: Send + Sync {
     /// expected the transaction is sent, and the store runs it only if none of
     /// them was written meanwhile.
     ///
-    /// Only the journal's applier calls this, one commit at a time. The redis
-    /// store runs it on a connection of its own that it never reconnects: on
-    /// any error it drops the connection and opens a new one for the next
-    /// call, so an EXEC is never sent on a connection that lost its WATCH.
+    /// The journal's applier and the visa store's writes call this
+    /// (`db::VisaRepo`). The redis store runs every call on one connection of
+    /// its own, one call at a time, and never reconnects it: on any error it
+    /// drops the connection and opens a new one for the next call, so an EXEC
+    /// is never sent on a connection that lost its WATCH.
     ///
     /// ## Errors
     /// A store error, as [Self::atomic_pipeline]. After an error, or a

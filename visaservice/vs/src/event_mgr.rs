@@ -273,7 +273,8 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
 
         let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let disconnect = tokio::spawn({
@@ -300,11 +301,13 @@ pub(crate) mod tests {
             !asm.journal.mark.overlapped_endpoints(start, &[other]),
             "a visa of another actor does not"
         );
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
         resume.notify_one();
         assert_eq!(
             disconnect.await.unwrap().unwrap(),
             crate::journal::Outcome::Applied
         );
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
         assert!(
             asm.actor_mgr
                 .get_actor_by_zpr_addr(&node)

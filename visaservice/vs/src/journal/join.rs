@@ -34,7 +34,7 @@ use crate::db::{
 };
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
-use crate::topology_mgr::TopoOps;
+
 use libeval::policy::LinkDescription;
 
 /// A request to join the node policy approved (`authenticate`).
@@ -182,9 +182,7 @@ impl Plan {
 }
 
 /// Carry out the join `op` asks for (`request`) on the applier: plan,
-/// commit, apply. Takes the interim locks in the order the disconnect takes
-/// them (`journal::disconnect::run`): the topology operation lock, the node
-/// commit lock, then the actor and visa stores' writes.
+/// commit, apply, holding the actor and visa stores' writes.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -193,8 +191,6 @@ pub(super) async fn run(
     op: &Operation,
     request: &Join,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let reads = read(asm, request).await;
     let preset = request.preset();
     let scope = preset
@@ -225,7 +221,6 @@ pub(super) async fn run(
     let mut plan = match &reads {
         Ok(reads) => plan(
             asm,
-            &topo,
             request,
             reads,
             vss_port,
@@ -282,7 +277,7 @@ pub(super) async fn run(
     .await;
 
     if plan.outcome == Outcome::Applied {
-        let joined = apply(asm, &topo, request, plan, &actor_writes, &visa_writes);
+        let joined = apply(asm, request, plan, &actor_writes, &visa_writes);
         info!(target: JOURNAL, "node {:?} joined at {} (journal position {})", joined.actor.get_cn(), gate, committed.position);
         let _ = request.joined.set(joined);
     } else {
@@ -335,16 +330,10 @@ async fn read(asm: &Arc<Assembly>, request: &Join) -> Result<Reads, StoreError> 
         .iter()
         .map(|peer| peer.remote_zpr_addr)
         .collect();
-    let mut connected = Vec::new();
-    for peer in peers {
-        if super::until_answered("a peer's node record", || {
-            asm.actor_mgr.has_node_record(&peer)
-        })
-        .await?
-        {
-            connected.push(peer);
-        }
-    }
+    let connected = super::until_answered("the peers' node records", || {
+        asm.actor_mgr.with_node_records(&peers)
+    })
+    .await?;
     Ok(Reads { docked, connected })
 }
 
@@ -446,7 +435,6 @@ pub(super) fn release_drawn(asm: &Assembly, drawn: Option<IpAddr>) {
 /// writes [run] takes.
 fn plan(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Join,
     reads: &Reads,
     vss_port: Option<u16>,
@@ -505,10 +493,10 @@ fn plan(
             ..Plan::none(Outcome::Superseded(why.into()))
         };
     }
-    // The substrate claim, resolved under the topology guard the relay's
-    // bootstrap request also holds when it records an observation, so a
-    // rejoin observed meanwhile is not lost, and a claim nothing vouches for
-    // any more is dropped (zl-zipline#264).
+    // The substrate claim, resolved on the applier, where the relay's
+    // bootstrap request also records an observation, so a rejoin observed
+    // meanwhile is not lost, and a claim nothing vouches for any more is
+    // dropped (zl-zipline#264).
     match crate::connection_control::substrate_addr_given(asm, &addr, holder.as_ref()) {
         Some(substrate) => crate::vsapi_worker::set_substrate_claim(&mut actor, substrate),
         None => {
@@ -526,7 +514,7 @@ fn plan(
         Vec::new()
     } else {
         ops.extend(NodeRepo::removal_ops(&addr));
-        ops.extend(asm.topo_mgr.node_removal_ops(topo, &addr));
+        ops.extend(asm.topo_mgr.node_removal_ops(&addr));
         reads
             .docked
             .iter()
@@ -606,9 +594,7 @@ fn plan(
     }
 
     let snapshot = asm.policy_mgr.get_current_snapshot();
-    let (links, undescribed) = asm
-        .topo_mgr
-        .join_links(topo, &snapshot, &addr, &reads.connected);
+    let (links, undescribed) = asm.topo_mgr.join_links(&snapshot, &addr, &reads.connected);
     ops.extend(
         links
             .iter()
@@ -656,7 +642,6 @@ fn about(plan: &Plan, position: u64, addr: IpAddr) -> About {
 /// joined node. Synchronous: nothing can come between the store and memory.
 fn apply(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Join,
     plan: Plan,
     actor_writes: &HeldActorWrites,
@@ -683,7 +668,7 @@ fn apply(
             }
         }
         asm.actor_mgr.forget_reset_node(&addr, &plan.removed);
-        asm.topo_mgr.forget_node(topo, &addr);
+        asm.topo_mgr.forget_node(&addr);
         // A fresh process holds no topology: until it registers its VSS and
         // acks one, its peers are not told to dial it. Nor does it hold the
         // authentications requests pending for it were about. A reconnect
@@ -705,15 +690,14 @@ fn apply(
         asm.actor_mgr.dock(asm.config.get_vs_addr(), addr, 0);
     }
     let snapshot = asm.policy_mgr.get_current_snapshot();
-    asm.topo_mgr
-        .install_join_links(topo, &snapshot, addr, plan.links);
+    asm.topo_mgr.install_join_links(&snapshot, addr, plan.links);
     for _ in 0..plan.undescribed {
         asm.counters.incr(CounterType::LinkInstallFailed);
     }
     // A new connect, reconnect or reset is a pair change (failed pairs
     // cleared, R13a; pair keys rotated; the LAN candidate recorded). The
     // refresh after the join tells the peers.
-    crate::vsapi_worker::session_start_pair_change(asm, topo, &addr, request.lan_addr);
+    crate::vsapi_worker::session_start_pair_change(asm, &addr, request.lan_addr);
     Joined { actor }
 }
 
@@ -778,7 +762,7 @@ pub(crate) mod tests {
     /// actor in memory, its actor keys in the store, its node record and its
     /// router node. A join leaves all of them or none.
     async fn joined_parts(asm: &Assembly, db: &crate::db::FakeDb, addr: IpAddr) -> [bool; 4] {
-        asm.actor_mgr.actor_reader().settle().await.unwrap();
+        drop(asm.actor_mgr.actor_reader().hold_writes().await);
         let in_memory = asm
             .actor_mgr
             .get_actor_by_zpr_addr(&addr)
@@ -991,7 +975,8 @@ pub(crate) mod tests {
         let other: IpAddr = "fd5a:5052::3578".parse().unwrap();
         let actor = make_node_actor_defexp("fd5a:5052::3577", "node-3577", "[fd5a:5052::1]:1");
         join_actor(&asm, &actor, false).await.unwrap().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
 
         let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let rejoin = tokio::spawn({
@@ -1010,8 +995,10 @@ pub(crate) mod tests {
             !asm.journal.mark.overlapped_endpoints(start, &[other]),
             "a visa of another actor does not"
         );
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
         resume.notify_one();
         assert!(rejoin.await.unwrap().unwrap().is_ok());
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
     }
 
     /// A fresh rejoin drops the node's copy of every visa routed through it,
@@ -1088,20 +1075,6 @@ pub(crate) mod tests {
                 .is_none(),
             "the docked adapter goes with the node's previous session"
         );
-    }
-
-    /// The join takes no core-visa issuance lock (`core_visas::ISSUE_LOCK`), so
-    /// it completes while issuance holds it, and a holder that waited on the
-    /// applier could not deadlock it (J1's lesson; g391).
-    #[tokio::test]
-    async fn test_a_join_completes_while_issuance_holds_its_lock() {
-        let asm = Arc::new(new_assembly_for_tests(None).await);
-        let actor = make_node_actor_defexp("fd5a:5052::357a", "node-357a", "[fd5a:5052::1]:1");
-        let _issuing = crate::core_visas::lock_issuance().await;
-        let joined = tokio::time::timeout(Duration::from_secs(5), join_actor(&asm, &actor, false))
-            .await
-            .expect("the join does not wait for the issuance lock");
-        assert!(joined.unwrap().is_ok());
     }
 
     /// A join whose enrichment began before a change notice naming its

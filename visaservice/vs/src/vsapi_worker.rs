@@ -35,7 +35,7 @@ use crate::logging::targets::API;
 use crate::login_nonce::MintError;
 use crate::net_mgr;
 use crate::packet::describe_five_tuple;
-use crate::topology_mgr::{TopoOps, TopologyMgr};
+use crate::topology_mgr::TopologyMgr;
 use crate::visareq_worker::{VisaDecision, request_visa_wait_response};
 
 /// Serve the capnp VS-API on `listener`, which `main` has already bound to
@@ -383,10 +383,13 @@ impl VSHandleImpl {
         }
     }
 
-    // Helper to process a visa request and either return an API error or a visa decision.
+    /// Process a visa request and either return an API error or a visa decision.
+    /// `reading` is the in-progress mark as the handler read it, first thing: the
+    /// request carries it to its commit check ([crate::journal::mark]).
     async fn do_visa_request(
         &self,
         args: vsapi::v_s_handle::VisaRequestParams,
+        reading: crate::journal::mark::Reading,
         timeout: Duration,
     ) -> Result<VisaDecision, (vsapi::ErrorCode, String)> {
         let Some(requestor_ip) = self.node.get_zpr_addr() else {
@@ -450,7 +453,7 @@ impl VSHandleImpl {
         debug!(target: API, "preparing visa request from node {} for packet {}", requestor_ip, describe_five_tuple(&pdesc.five_tuple));
 
         // Note that we assume that everything above this has taken no time.
-        match request_visa_wait_response(&self.asm, requestor_ip, pdesc, timeout).await {
+        match request_visa_wait_response(&self.asm, requestor_ip, pdesc, reading, timeout).await {
             Ok(vd) => Ok(vd),
             Err(e) => {
                 error!(target: API, "error processing visa request: {}", e);
@@ -464,17 +467,17 @@ impl VSHandleImpl {
 }
 
 /// Mint a login nonce for the node at `node_addr` whose handle was minted under
-/// VS-API session `session`. Under the self-renewal lock -- which a node's
-/// authenticate holds while it persists a new session -- the stored session is
-/// re-checked first, so a stale handle that passed the liveness gate just before
-/// a reconnect cannot mint, and cannot sweep away the new session's nonces
-/// (#63 review). A mismatch is [MintError::StaleSession].
+/// VS-API session `session`. The stored session (memory the applier writes) is
+/// checked first, so a stale handle that passed the liveness gate just before a
+/// reconnect cannot mint (#63 review). A reconnect that applies after the check
+/// is caught by the store: a mint for a session older than one the node already
+/// holds nonces under is refused and sweeps nothing, so a stale handle cannot
+/// sweep away the new session's nonces. A mismatch is [MintError::StaleSession].
 async fn mint_login_nonce_for_handle(
     asm: &Assembly,
     node_addr: IpAddr,
     session: &str,
 ) -> Result<(String, SystemTime), MintError> {
-    let _guard = asm.policy_mgr.lock_node_commit().await;
     if crate::core_visas::require_current_session(asm, &node_addr, Some(session))
         .await
         .is_err()
@@ -487,7 +490,7 @@ async fn mint_login_nonce_for_handle(
 }
 
 /// The steps of a VS-API session start (`authenticate`, or `open`) of `node` that must
-/// precede any topology built for the session, run under the caller's topology guard.
+/// precede any topology built for the session, run on the journal's applier.
 /// In order:
 /// - clear `node`'s failed pairs (R13a: the pair changed);
 /// - rotate the ZBOLT pair keys of `node`'s pairs, so a Zode that left or rejoined
@@ -501,27 +504,26 @@ async fn mint_login_nonce_for_handle(
 /// ([crate::journal::join]).
 pub(crate) fn session_start_pair_change(
     asm: &Assembly,
-    ops: &TopoOps<'_>,
     node: &IpAddr,
     lan_addr: Option<SocketAddr>,
 ) {
-    asm.topo_mgr.clear_failed_pairs_for(ops, node);
-    asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
+    asm.topo_mgr.clear_failed_pairs_for(node);
+    asm.topo_mgr.rotate_zbolt_keys_for(node);
     asm.lan_candidates
         .start_session(*node, lan_addr, std::time::Instant::now());
 }
 
 /// The steps of a VS-API session end of `node` (a disconnect, or a rejoin that ends the
-/// previous session), run under the caller's topology guard: forget the session's LAN
+/// previous session), run on the journal's applier: forget the session's LAN
 /// candidate (its change history stays, H5), its VSS registration and the
 /// authentication requests pending for it, and drop the pair keys of `node`'s pairs, so
 /// the map holds no key of a session that is gone. The next session start mints fresh
 /// ones ([session_start_pair_change]).
-pub(crate) fn session_end_pair_change(asm: &Assembly, ops: &TopoOps<'_>, node: &IpAddr) {
+pub(crate) fn session_end_pair_change(asm: &Assembly, node: &IpAddr) {
     asm.lan_candidates.forget(node);
     asm.node_topologies.forget(node);
     asm.auth_requests.forget(node);
-    asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
+    asm.topo_mgr.rotate_zbolt_keys_for(node);
 }
 
 /// An end of the direct link between `reporter` and `peer` has newly reported it `down`
@@ -530,7 +532,7 @@ pub(crate) fn session_end_pair_change(asm: &Assembly, ops: &TopoOps<'_>, node: &
 /// ([crate::journal::Repropose]), which the applier supersedes if the link came up, was
 /// reported failed, left policy, or was proposed again since the report. Reports from
 /// both ends of the pair therefore lead to one re-proposal. Spawning does not wait, so
-/// this is safe under the guard.
+/// this is safe on the applier.
 ///
 /// A relay link is left alone: its endpoint redials its initial link itself (rule 11),
 /// and losing it ends the endpoint's VS-API session, whose rejoin proposes its links
@@ -584,7 +586,7 @@ pub(crate) fn schedule_link_repropose(asm: &Arc<Assembly>, reporter: IpAddr, pee
 /// ponytail: only link-state reports schedule checks, so the actor of a Zode that departs
 /// while the visa service is down is restored at startup and stays. Add a startup sweep
 /// if that ever matters.
-pub(crate) fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: IpAddr) {
+pub(crate) fn schedule_departure_check(asm: &Arc<Assembly>, node: IpAddr) {
     if crate::visa_bootstrap::is_relay(asm, &node) || asm.topo_mgr.has_a_link_up(&node) {
         return;
     }
@@ -599,7 +601,7 @@ pub(crate) fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, n
     let session = actor
         .get_attribute(key::SESSION)
         .and_then(|a| a.get_single_value().ok().map(str::to_string));
-    let Some(token) = asm.topo_mgr.mark_departure(ops, &node, session.as_deref()) else {
+    let Some(token) = asm.topo_mgr.mark_departure(&node, session.as_deref()) else {
         return; // the pending check for this session covers this loss
     };
     debug!(target: API, "Zode {node}: no link up; checking for departure in {:?}", config::ZODE_DEPARTURE_GRACE);
@@ -624,9 +626,10 @@ pub(crate) fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, n
 /// surviving peer reports it `down`.
 ///
 /// All three checks are the disconnect's own: it names the session and the check's token,
-/// and the applier judges them under the topology guard it holds for the removal, so they
-/// are atomic against a rejoin, a link coming up, `notify_disconnect` and a policy install.
-/// The applier takes the check when it removes the node.
+/// and the applier judges them in the removal's plan, so they are atomic against a
+/// rejoin, a link coming up, `notify_disconnect` and a policy install. The applier takes
+/// the check when it removes the node, or when it refuses the removal; a removal that
+/// fails before the applier judges it takes its own check.
 async fn remove_if_departed(
     asm: Arc<Assembly>,
     node: IpAddr,
@@ -652,13 +655,17 @@ async fn remove_if_departed(
         Ok(crate::journal::Outcome::Superseded(why)) => {
             debug!(target: API, "Zode {node}: kept: {why}");
         }
-        // The check is over without a removal: drop its token, so the next link
-        // report that finds every link down schedules a new one (PR review: a
-        // token left pending kept every later check of the session off).
-        failed => {
-            warn!(target: API, "Zode {node}: removal after its departure failed: {failed:?}");
-            asm.topo_mgr
-                .take_departure(&asm.topo_mgr.ops().await, &node, token);
+        // The applier dropped the check's token if it refused the removal, so the
+        // next link report that finds every link down schedules a new one.
+        Ok(rejected) => {
+            warn!(target: API, "Zode {node}: removal after its departure failed: {rejected:?}");
+        }
+        // A removal that failed before the applier judged it drops its own check
+        // here, for the same reason. Only this check's token is taken: a newer
+        // check, or one a link coming up already dropped, is left alone.
+        Err(e) => {
+            warn!(target: API, "Zode {node}: removal after its departure failed: {e}");
+            asm.topo_mgr.take_departure(&node, token);
         }
     }
 }
@@ -725,8 +732,8 @@ fn write_error(bldr: &mut vsapi::error::Builder, code: vsapi::ErrorCode, message
 }
 
 /// Whether `actor` was approved (its `zpr.vinst`, stamped by `approve_connection`)
-/// under the policy that is current now. Call under a [TopoOps]: policy installs
-/// commit under it, so the answer holds until the guard is dropped.
+/// under the policy that is current now. Call on the journal's applier: policy installs
+/// are operations there too, so the answer holds until the operation applies.
 pub(crate) fn approved_under_current_policy(asm: &Assembly, actor: &Actor) -> bool {
     crate::auth_sweep::actor_vinst(actor) == asm.policy_mgr.get_current_snapshot().vinst()
 }
@@ -1731,25 +1738,29 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // has no docking entry and so falls out here as a refusal, which is
         // the safe default. Mirrors the session bindings `reauthorize` has.
         //
-        // Topology operation lock (see TopoOps): the caller's liveness is rechecked
-        // and the scope decided under it, and the target's session read under it. The
-        // disconnect names that session, so a handle whose node reconnected meanwhile
-        // cannot tear down the new session's state.
-        let ops = self.asm.topo_mgr.ops().await;
-        if !self.node_is_live() {
-            warn!(target: API, "notify_disconnect from superseded handle {:?}: refused", self.node.get_cn());
-            let res_builder = resp.get().init_res();
-            let mut err_builder = res_builder.init_error();
-            write_error(
-                &mut err_builder,
-                vsapi::ErrorCode::AuthRequired,
-                "node is no longer connected; re-authenticate",
-            );
-            return Ok(());
-        }
+        // This is the handler's early check, on the memory the applier writes. The
+        // disconnect names the session this handle is bound to (never the one
+        // stored now, which may be a reconnect's), the caller's authority and the
+        // target's session as read here, and the applier judges all three again
+        // in its plan: a handle whose node
+        // reconnected meanwhile, or a target that rejoined or re-docked, finds the
+        // disconnect superseded, and nothing of the new session is torn down.
         // A caller with no ZPR address cannot own anything; refuse.
+        #[cfg(test)]
+        if let Some(caller) = self.node.get_zpr_addr() {
+            crate::visareq_worker::race_gate::pause_if_gated(
+                caller,
+                crate::visareq_worker::race_gate::Point::BeforeDisconnectQueued,
+            )
+            .await;
+        }
         let Some(asked_by) = self.node.get_zpr_addr().and_then(|caller| {
-            crate::journal::disconnect::AskedBy::now(&self.asm, *caller, zpr_addr)
+            crate::journal::disconnect::AskedBy::now(
+                &self.asm,
+                *caller,
+                self.session.clone(),
+                zpr_addr,
+            )
         }) else {
             warn!(
                 target: API,
@@ -1773,11 +1784,10 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             self.node.get_cn(), zpr_addr, reason
         );
 
-        // The disconnect ends the target's session as it is now, decided in scope under
-        // the guard. The guard is released before the disconnect is queued: the applier
-        // takes it itself, and checks the caller's authority and the session again
-        // under it. A target that rejoins or re-docks meanwhile is a new session or
-        // docking, which the disconnect leaves alone.
+        // The disconnect ends the target's session as it is now. The applier checks
+        // the caller's authority and the session again in its plan: a target that
+        // rejoins or re-docks meanwhile is a new session or docking, which the
+        // disconnect leaves alone.
         let session = self
             .asm
             .actor_mgr
@@ -1785,7 +1795,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             .get_actor_by_zpr_addr(&zpr_addr)
             .ok()
             .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
-        drop(ops);
         let by = crate::journal::Requester::Node(asked_by.node);
         let request = crate::journal::Disconnect {
             asked_by: Some(asked_by),
@@ -1796,6 +1805,20 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             .map_err(|e| e.to_string());
         let applied = match result {
             Ok(crate::journal::Outcome::Applied) => true,
+            // A handle whose node reconnected before the plan finds its disconnect
+            // superseded, and is told to re-authenticate, as one refused at the
+            // liveness gate above is.
+            Ok(crate::journal::Outcome::Superseded(why)) if !self.node_is_live() => {
+                warn!(target: API, "notify_disconnect from superseded handle {:?}: refused ({why})", self.node.get_cn());
+                let res_builder = resp.get().init_res();
+                let mut err_builder = res_builder.init_error();
+                write_error(
+                    &mut err_builder,
+                    vsapi::ErrorCode::AuthRequired,
+                    "node is no longer connected; re-authenticate",
+                );
+                return Ok(());
+            }
             Ok(crate::journal::Outcome::Superseded(why)) => {
                 debug!(target: API, "disconnect of {zpr_addr}: nothing to do: {why}");
                 false
@@ -1949,6 +1972,9 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         args: vsapi::v_s_handle::VisaRequestParams,
         mut response: vsapi::v_s_handle::VisaRequestResults,
     ) -> Result<(), capnp::Error> {
+        // The in-progress mark, read before anything the decision rests on, the
+        // node's liveness and the request itself included ([crate::journal::mark]).
+        let reading = self.asm.journal.mark.read();
         debug!(target: API, "visa_request from {:?}", self.node.get_cn());
         if !self.node_is_live() {
             warn!(target: API, "visa_request from disconnected node {:?}: refused", self.node.get_cn());
@@ -1972,7 +1998,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         self.update_last_seen_time(requestor_addr).await;
 
         match self
-            .do_visa_request(args, config::DEFAULT_VISA_REQ_TIMEOUT)
+            .do_visa_request(args, reading, config::DEFAULT_VISA_REQ_TIMEOUT)
             .await
         {
             Ok(decision) => match decision {
@@ -2641,7 +2667,7 @@ mod tests {
         );
     }
 
-    /// Authentication's policy recheck under the topology lock (round 13): an
+    /// Authentication's policy recheck on the applier (round 13): an
     /// actor approved under the current policy passes; one approved under an older
     /// policy, or carrying no `zpr.vinst`, does not.
     #[tokio::test]
@@ -2792,12 +2818,11 @@ mod tests {
                 .unwrap();
             asm.topo_mgr.add_node(addr).unwrap();
         }
-        let ops = asm.topo_mgr.ops_now();
         let snapshot = asm.policy_mgr.get_current_snapshot();
         let connected = asm.actor_mgr.list_node_addrs().await.unwrap();
-        let (links, undescribed) = asm.topo_mgr.join_links(&ops, &snapshot, &b, &connected);
+        let (links, undescribed) = asm.topo_mgr.join_links(&snapshot, &b, &connected);
         assert_eq!(undescribed, 0);
-        asm.topo_mgr.install_join_links(&ops, &snapshot, b, links);
+        asm.topo_mgr.install_join_links(&snapshot, b, links);
 
         assert_eq!(
             asm.topo_mgr.get_peers(&b),
@@ -3372,7 +3397,7 @@ mod tests {
                         for _ in 0..100 {
                             tokio::task::yield_now().await;
                         }
-                        asm.actor_mgr.actor_reader().settle().await.unwrap();
+                        drop(asm.actor_mgr.actor_reader().hold_writes().await);
                         let parts = adapter_parts(&asm, &db, via.parse().unwrap(), before);
                         if parts.iter().any(|p| *p) && !parts.iter().all(|p| *p) {
                             partial.push(format!("dropped after {polls} poll(s): {parts:?}"));
@@ -3514,7 +3539,7 @@ mod tests {
                     let (asm, db, handle, request) =
                         linked_node_fixture(via, "zode-357n.zpr", pinned, false).await;
                     assert!(connect(&handle, &request).await.is_err());
-                    asm.actor_mgr.actor_reader().settle().await.unwrap();
+                    drop(asm.actor_mgr.actor_reader().hold_writes().await);
                     assert!(
                         asm.actor_mgr
                             .get_actor_by_zpr_addr(&addr)
@@ -4078,10 +4103,13 @@ mod tests {
                 .await;
         }
 
-        /// Round 14: `notifyDisconnect` checks the caller's session under the
-        /// topology lock, right before the teardown. A handle whose node reconnected
-        /// while the call waited is refused with `authRequired` and cannot tear down
-        /// the new session's state.
+        /// Round 14, on the journal (J6): a handle whose node reconnected after
+        /// the `notifyDisconnect` handler's liveness gate, before it reads the
+        /// caller's authority, is refused with `authRequired`: the disconnect
+        /// names the session the handle is bound to, not the one stored when
+        /// the handler reads, so the plan finds that session ended and
+        /// supersedes the disconnect, and nothing of the new session is torn
+        /// down.
         #[tokio::test]
         async fn notify_disconnect_from_a_superseded_handle_is_refused() {
             tokio::task::LocalSet::new()
@@ -4099,12 +4127,18 @@ mod tests {
                     let handle: vsapi::v_s_handle::Client =
                         capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node_a));
 
-                    let held = asm.topo_mgr.ops().await;
+                    let (parked, resume) = crate::visareq_worker::race_gate::arm(
+                        node_addr,
+                        crate::visareq_worker::race_gate::Point::BeforeDisconnectQueued,
+                    );
                     let call = tokio::task::spawn_local({
                         let handle = handle.clone();
                         async move { send_notify_disconnect(&handle, None).await }
                     });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    tokio::time::timeout(std::time::Duration::from_secs(5), parked.notified())
+                        .await
+                        .expect("the handler must read the session it names");
+                    crate::visareq_worker::race_gate::disarm(&node_addr);
                     // The node reconnects meanwhile: a new session is persisted.
                     let mut renewed =
                         make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
@@ -4113,7 +4147,7 @@ mod tests {
                         .add_node(&renewed, true, &Default::default())
                         .await
                         .unwrap();
-                    drop(held);
+                    resume.notify_one();
 
                     assert_eq!(call.await.unwrap(), Err(vsapi::ErrorCode::AuthRequired));
                     assert!(
@@ -4438,16 +4472,29 @@ mod tests {
                 .find(|key| key.ends_with(":connections"))
                 .unwrap();
             db.sadd(&docking_key, "not-an-address").await.unwrap();
-            let token = {
-                let ops = asm.topo_mgr.ops().await;
-                asm.topo_mgr.mark_departure(&ops, &node, None).unwrap()
-            };
+            let token = { asm.topo_mgr.mark_departure(&node, None).unwrap() };
 
             remove_if_departed(asm.clone(), node, None, token, Duration::ZERO).await;
 
-            let ops = asm.topo_mgr.ops().await;
-            assert!(!asm.topo_mgr.departure_pending(&ops, &node, token));
-            assert!(asm.topo_mgr.mark_departure(&ops, &node, None).is_some());
+            assert!(!asm.topo_mgr.departure_pending(&node, token));
+            assert!(asm.topo_mgr.mark_departure(&node, None).is_some());
+        }
+
+        /// A departure removal that never reaches the applier (here: the
+        /// journal has stopped) drops its own check too, so a later outage can
+        /// schedule another.
+        #[tokio::test]
+        async fn a_removal_that_is_never_queued_drops_its_check() {
+            let (asm, event_rx, _db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let asm = Arc::new(asm);
+            let node: IpAddr = "fd5a:5052:3561::5".parse().unwrap();
+            let token = asm.topo_mgr.mark_departure(&node, None).unwrap();
+            asm.journal.stop().await;
+
+            remove_if_departed(asm.clone(), node, None, token, Duration::ZERO).await;
+
+            assert!(!asm.topo_mgr.departure_pending(&node, token));
         }
     }
 
@@ -4588,65 +4635,6 @@ mod tests {
                 .is_some()
         }
 
-        /// The report handler runs under the topology operation lock (TopoOps): while
-        /// another operation holds it, the report applies nothing; once released, it
-        /// applies. Guards the round-12 class -- a report interleaving a policy install,
-        /// disconnect or reconnect between that operation's read and its write.
-        #[tokio::test]
-        async fn report_waits_for_the_topology_operation_lock() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, handle) = build().await;
-                    let held = asm.topo_mgr.ops().await;
-                    let report = tokio::task::spawn_local({
-                        let handle = handle.clone();
-                        async move { send_report(&handle, &[]).await }
-                    });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    assert!(!report.is_finished(), "report must wait for the lock");
-                    assert!(
-                        ab_route_exists(&asm),
-                        "nothing applied while the lock is held"
-                    );
-                    drop(held);
-                    assert_eq!(report.await.unwrap(), Ok(()));
-                    assert!(!ab_route_exists(&asm));
-                })
-                .await;
-        }
-
-        /// `open` reads the node's actor and persists its new session under the
-        /// topology operation lock (round 13, Copilot): while another operation holds
-        /// it, `open` does not complete, so overlapping opens, authentications and
-        /// report applications cannot persist sessions out of order.
-        #[tokio::test]
-        async fn open_waits_for_the_topology_operation_lock() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, _handle) = build().await;
-                    let vs: vsapi::visa_service::Client = capnp_rpc::new_client(VisaServiceImpl {
-                        asm: asm.clone(),
-                        remote: SocketAddr::new(NODE_A.parse().unwrap(), 1234),
-                    });
-                    let mut req = vs.open_request();
-                    {
-                        let mut r = req.get().init_req();
-                        r.set_cn("node-a");
-                        r.set_ctype(vsapi::VSConnT::Reconnect);
-                    }
-                    let held = asm.topo_mgr.ops().await;
-                    let open =
-                        tokio::task::spawn_local(
-                            async move { req.send().promise.await.map(|_| ()) },
-                        );
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    assert!(!open.is_finished(), "open must wait for the lock");
-                    drop(held);
-                    open.await.unwrap().unwrap();
-                })
-                .await;
-        }
-
         /// Round 15 (Codex P1): of reports pipelined on one handle, the latest sent
         /// wins. Each is numbered (`seq`) and the applier supersedes one at or below
         /// the last applied, so a later "down" snapshot cannot be undone by an
@@ -4670,28 +4658,21 @@ mod tests {
                     // B reports its end up, so A's snapshots alone decide the link
                     // (R14: both ends must report up).
                     asm.topo_mgr.record_link_states(
-                        &asm.topo_mgr.ops().await,
                         &NODE_B.parse().unwrap(),
                         None,
                         vec![entry("node-a", LinkState::Up)],
                         &|| asm.policy_mgr.get_current_snapshot(),
                     );
                     // Down, then up: the up snapshot is the node's latest word.
-                    let held = asm.topo_mgr.ops().await;
                     let down = send(vec![]);
                     let up = send(vec![entry("node-b", LinkState::Up)]);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    drop(held);
                     down.await.unwrap();
                     up.await.unwrap();
                     assert!(ab_route_exists(&asm), "the later (up) snapshot wins");
 
                     // Up, then down: the down snapshot wins.
-                    let held = asm.topo_mgr.ops().await;
                     let up = send(vec![entry("node-b", LinkState::Up)]);
                     let down = send(vec![]);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    drop(held);
                     up.await.unwrap();
                     down.await.unwrap();
                     assert!(!ab_route_exists(&asm), "the later (down) snapshot wins");
@@ -5040,8 +5021,7 @@ mod tests {
 
         /// One end's `down` re-proposes the link to its owner, A, once the delay has
         /// passed, and not before; B, which answers, already holds the link and is
-        /// sent nothing. The re-proposal runs on the applier, with the topology guard
-        /// free once it is done.
+        /// sent nothing. The re-proposal runs on the applier.
         #[tokio::test(start_paused = true)]
         async fn down_report_re_proposes_the_link_to_its_owner_after_the_delay() {
             tokio::task::LocalSet::new()
@@ -5058,12 +5038,6 @@ mod tests {
                     );
 
                     assert!(gets_topology_after_the_delay(&mut a_vss).await, "A is told");
-                    assert!(
-                        tokio::time::timeout(Duration::from_secs(1), asm.topo_mgr.ops())
-                            .await
-                            .is_ok(),
-                        "the re-proposal does not keep the topology guard"
-                    );
                     assert_eq!(reproposals_past_the_delay(&asm).await, 1, "only once");
                 })
                 .await;
@@ -5625,10 +5599,7 @@ mod tests {
                     ab_reported_up(&asm, &a, &b).await;
                     tokio::time::sleep(Duration::from_secs(6)).await;
                     {
-                        let ops = asm.topo_mgr.ops().await;
-                        asm.topo_mgr
-                            .remove_node(&ops, &NODE_A.parse().unwrap())
-                            .await;
+                        asm.topo_mgr.remove_node(&NODE_A.parse().unwrap()).await;
                     }
 
                     tokio::time::sleep(config::ZODE_DEPARTURE_GRACE).await;
@@ -5872,8 +5843,8 @@ mod tests {
         /// Hosted (Copilot) and local (Codex) review: `connect` resolves the substrate
         /// claim before it authenticates. A relay observation recorded meanwhile (a
         /// rejoin from a new address) must not be overwritten by the address read
-        /// before, so the commit resolves the claim again, under the topology guard the
-        /// relay's bootstrap request also takes.
+        /// before, so the commit resolves the claim again, on the applier, where the
+        /// relay's bootstrap request records it.
         #[tokio::test]
         async fn the_commit_resolves_the_substrate_claim_again() {
             let (asm, _relay, zode) = crate::core_visas::tests::build_net().await;
@@ -6262,30 +6233,6 @@ mod tests {
                 .await;
         }
 
-        /// #63 review (Codex P1): a node's authenticate persists its new
-        /// session under the self-renewal lock, so a reconnect's session write
-        /// cannot land between a self-renewal's session check and its write.
-        #[tokio::test]
-        async fn test_node_persist_waits_for_self_renewal_lock() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            let guard = asm.policy_mgr.lock_node_commit().await;
-            let task = tokio::spawn({
-                let asm = asm.clone();
-                async move { crate::journal::join::tests::join_actor(&asm, &node, false).await }
-            });
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(
-                !task.is_finished(),
-                "the node persist must wait for the lock"
-            );
-            drop(guard);
-            task.await
-                .unwrap()
-                .unwrap()
-                .expect("the persist completes once the lock is free");
-        }
-
         /// #63 round 4 (Codex P2): a handle whose session is no longer the
         /// stored one (the node reconnected after its liveness check) mints
         /// nothing and leaves the new session's nonces alone.
@@ -6356,40 +6303,6 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("a current admission persists");
-        }
-
-        /// #63 audit: `open`'s load -> write of the node's own actor runs under
-        /// the self-renewal lock.
-        #[tokio::test]
-        async fn test_open_state_update_waits_for_self_renewal_lock() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            asm.actor_mgr
-                .add_node(&node, false, &Default::default())
-                .await
-                .unwrap();
-            let guard = asm.policy_mgr.lock_node_commit().await;
-            let task = tokio::spawn({
-                let asm = asm.clone();
-                async move {
-                    crate::journal::open(
-                        &asm,
-                        crate::journal::Open::new(NODE.parse().unwrap(), None),
-                    )
-                    .await
-                    .unwrap()
-                    .map(|_| ())
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(
-                !task.is_finished(),
-                "open's state update must wait for the lock"
-            );
-            drop(guard);
-            task.await
-                .unwrap()
-                .expect("open's state update completes once the lock is free");
         }
 
         /// `open` applies the same substrate rule as `connect` (zl-zipline#264): with no
@@ -6975,7 +6888,6 @@ mod tests {
                         let asm = asm.clone();
                         async move {
                             asm.topo_mgr.record_link_states(
-                                &asm.topo_mgr.ops().await,
                                 &node,
                                 None,
                                 vec![LinkStateReport {
@@ -7120,7 +7032,6 @@ mod tests {
                         );
                     }
                     asm.topo_mgr.record_link_states(
-                        &asm.topo_mgr.ops().await,
                         &relay,
                         None,
                         vec![LinkStateReport {
@@ -7178,40 +7089,6 @@ mod tests {
                             .unwrap()
                             .is_empty()
                     );
-                })
-                .await;
-        }
-
-        /// zl-zipline#248: a bootstrap mint is not policy-evaluated, so the request path's
-        /// commit check does not cover it. It is judged on the peering instead, and
-        /// `requestBootstrapVisas` holds the topology lock ([TopoOps]) from that check through
-        /// the mint: a policy install or a revocation pass, which commit under the same lock,
-        /// lands wholly before it or wholly after it. While another holder has the lock, the
-        /// request mints nothing.
-        #[tokio::test]
-        async fn bootstrap_mint_waits_for_the_topology_lock() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, relay, zode) = join_net_unconnected_joiner().await;
-                    let handle = handle_for(&asm, &relay).await;
-                    let held = asm.topo_mgr.ops().await;
-                    let call =
-                        tokio::task::spawn_local(async move { request(&handle, "zode.zpr").await });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    assert!(
-                        !call.is_finished(),
-                        "the request waits for the topology lock"
-                    );
-                    assert!(
-                        asm.visa_mgr
-                            .get_visa_ids_for_actors(&[zode])
-                            .await
-                            .unwrap()
-                            .is_empty(),
-                        "nothing is minted while another holder has the lock"
-                    );
-                    drop(held);
-                    assert!(call.await.unwrap().is_ok(), "then the mint goes ahead");
                 })
                 .await;
         }
@@ -7338,6 +7215,7 @@ mod tests {
                             VSS_PORT,
                         )
                         .unwrap(),
+                        asm.journal.mark.read(),
                         config::DEFAULT_VISA_REQ_TIMEOUT,
                     )
                     .await
@@ -7354,7 +7232,6 @@ mod tests {
                     // Both ends have reported their link up.
                     for (node, peer_cn) in [(relay, "zode.zpr"), (zode, "relay.zpr")] {
                         asm.topo_mgr.record_link_states(
-                            &asm.topo_mgr.ops().await,
                             &node,
                             None,
                             vec![LinkStateReport {

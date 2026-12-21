@@ -28,7 +28,7 @@ use crate::db::{ActorChange, DbOp, HeldActorWrites, HeldVisaWrites, VisaMint, Vi
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
 use crate::policy_mgr::PolicySnapshot;
-use crate::topology_mgr::TopoOps;
+
 use crate::visa_bootstrap::Refusal;
 use crate::visa_mgr::VisaMgr;
 
@@ -159,10 +159,10 @@ impl Plan {
 }
 
 /// Carry out the bootstrap `op` asks for (`request`) on the applier: plan,
-/// commit, apply. Takes the interim locks the old path took, in their order:
-/// the core-visa issuance lock, so no issuance for the session it ends runs
-/// alongside (`core_visas::lock_issuance`), the topology operation lock and
-/// the node commit lock, then the actor and visa stores' writes.
+/// commit, apply, holding the actor and visa stores' writes. It waits on
+/// nothing core-visa issuance holds: an
+/// issuance for the session it ends overlaps its mark over the joiner, and
+/// the visa request's commit check refuses the visa (`core_visas`).
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -171,12 +171,9 @@ pub(super) async fn run(
     op: &Operation,
     request: &Bootstrap,
 ) -> Result<Committed, StoreError> {
-    let issuing = crate::core_visas::lock_issuance().await;
-    let topo = asm.topo_mgr.ops().await;
-    let node_commit = asm.policy_mgr.lock_node_commit().await;
-    // Policy installs commit under the topology lock, so this snapshot stays
-    // current until the commit; the visas record the generation the peering
-    // was read from.
+    // Policy installs are operations on the applier too, so this snapshot
+    // stays current until the commit; the visas record the generation the
+    // peering was read from.
     let psnap = asm.policy_mgr.get_current_snapshot();
     let admitted = crate::visa_bootstrap::admit(
         asm,
@@ -187,8 +184,14 @@ pub(super) async fn run(
         request.observed,
     );
     // The pair's ids, reserved before the plan: INCR never enters a commit.
+    // A store error that passes is waited out, as the applier's reads are; a
+    // lost reply leaves a harmless gap of ids.
     let reserved = match admitted {
-        Ok(target) => match asm.visa_mgr.reserve_visa_ids(PAIR).await {
+        Ok(target) => match super::until_answered("the bootstrap's visa ids", || {
+            asm.visa_mgr.reserve_visa_ids(PAIR)
+        })
+        .await
+        {
             Ok(ids) => Ok((target, ids)),
             Err(e) => Err(Refusal::Failed(e.into())),
         },
@@ -208,7 +211,6 @@ pub(super) async fn run(
         Err(refusal) => Plan::refused(refusal),
         Ok((target, ids)) => plan(
             asm,
-            &topo,
             &psnap,
             request,
             target,
@@ -269,9 +271,9 @@ pub(super) async fn run(
         }
         return Ok(committed);
     };
-    let minted = apply(asm, &topo, peer, plan, &actor_writes, &visa_writes);
+    let minted = apply(asm, peer, plan, &actor_writes, &visa_writes);
     info!(target: JOURNAL, "relay {}: joiner {peer} rejoins (journal position {})", request.relay, committed.position);
-    drop((actor_writes, visa_writes, node_commit, topo, issuing));
+    drop((actor_writes, visa_writes));
     request.decide(Ok(minted));
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
@@ -290,7 +292,6 @@ pub(super) async fn run(
 #[allow(clippy::too_many_arguments)]
 fn plan(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     psnap: &PolicySnapshot,
     request: &Bootstrap,
     (peer, observed): (IpAddr, SocketAddr),
@@ -340,7 +341,7 @@ fn plan(
     // and the visas crossing those go with them, as a link-down report would
     // revoke them. A peer with no session has no reports to forget.
     let down = match &session {
-        Some(_) => asm.topo_mgr.links_up(topo, &peer),
+        Some(_) => asm.topo_mgr.links_up(&peer),
         None => Vec::new(),
     };
     let visas =
@@ -380,7 +381,6 @@ fn plan(
 /// memory.
 fn apply(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     peer: IpAddr,
     plan: Plan,
     actor_writes: &HeldActorWrites,
@@ -395,11 +395,11 @@ fn apply(
         // meanwhile (builds take no guard) must never pair the old site's
         // candidate with the new address (ZBOLT v1.1).
         actor_writes.apply(change);
-        crate::vsapi_worker::session_end_pair_change(asm, topo, &peer);
+        crate::vsapi_worker::session_end_pair_change(asm, &peer);
         // Its link reports go, so its links are down until it reports again;
         // the plan revoked the visas crossing those that were up.
         asm.topo_mgr
-            .forget_link_states(topo, &peer, &|| asm.policy_mgr.get_current_snapshot());
+            .forget_link_states(&peer, &|| asm.policy_mgr.get_current_snapshot());
     }
     asm.observed_substrate.insert(peer, observed);
     if let Some(visas) = plan.visas {
@@ -427,7 +427,9 @@ mod tests {
     use crate::test_harness::{Harness, Net, NodeConn, local};
     use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
     use crate::visareq_worker::race_gate;
+    use std::rc::Rc;
     use std::time::Duration;
+    use zpr::vsapi_types::LinkState;
 
     /// A relay and a Zode linked to it, both joined, with addresses under
     /// `fd5a:5052:b5::/48`, which no other test uses (race gates are keyed by
@@ -532,8 +534,8 @@ mod tests {
                     assert!(visas.is_empty(), "{point:?}");
                     assert_eq!(session, before, "{point:?}");
                 }
-                // The crashed service's applier holds the process-wide issuance
-                // lock while parked: let it finish, so the next one can take it.
+                // Let the crashed service's parked applier finish, so its task
+                // ends with this round.
                 resume.notify_one();
                 let _ = parked_bootstrap.await;
             }
@@ -558,6 +560,27 @@ mod tests {
             let ids: Vec<u64> = minted.visas.iter().map(|visa| visa.issuer_id).collect();
             let (restarted, _rx) = new_assembly_on_db(h.db.clone()).await;
             assert_eq!(bootstrap_visas(&restarted, zode).await, ids);
+        })
+        .await;
+    }
+
+    /// A bootstrap whose id reservation loses its reply waits it out, as
+    /// the applier's other store reads do, and lands: a store error that
+    /// passes does not refuse it. The lost ids are a harmless gap.
+    #[tokio::test]
+    async fn test_a_bootstrap_waits_out_a_lost_reservation_reply() {
+        local(async {
+            let (h, nodes) = joined(20).await;
+            let (relay, zode) = (nodes[0].addr, nodes[1].addr);
+            h.db.set_key_fault("visa:next_visa_id", FaultMode::ApplyThenErrorOnce);
+            let minted = bootstrap(&h.asm, request(&h.asm, relay)).await.unwrap();
+            let ids: Vec<u64> = minted
+                .expect("the bootstrap lands")
+                .visas
+                .iter()
+                .map(|visa| visa.issuer_id)
+                .collect();
+            assert_eq!(bootstrap_visas(&h.asm, zode).await, ids);
         })
         .await;
     }
@@ -618,7 +641,8 @@ mod tests {
         local(async {
             let (h, nodes) = joined(8).await;
             let (relay, zode) = (nodes[0].addr, nodes[1].addr);
-            let start = h.asm.journal.mark.read().start();
+            let reading = h.asm.journal.mark.read();
+            let start = reading.start();
             let (parked, resume) = race_gate::arm(zode, race_gate::Point::AfterPlan);
             let bootstrapping = tokio::task::spawn_local({
                 let asm = h.asm.clone();
@@ -631,8 +655,10 @@ mod tests {
             race_gate::disarm(&zode);
             assert!(h.asm.journal.mark.overlapped_endpoints(start, &[zode]));
             assert!(!h.asm.journal.mark.overlapped_endpoints(start, &[relay]));
+            let stored = crate::test_helpers::store_across(&h.asm, zode, reading);
             resume.notify_one();
             assert!(bootstrapping.await.unwrap().unwrap().is_ok());
+            crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
         })
         .await;
     }
@@ -675,6 +701,329 @@ mod tests {
                 .unwrap();
             after.sort_unstable();
             assert_eq!(after, before, "nothing minted");
+        })
+        .await;
+    }
+
+    /// A relay and a Zode joined as in [joined], with the net they were
+    /// built from, shared with the tasks a test spawns.
+    async fn joined_shared(n: u8) -> (Rc<Harness>, Rc<Net>, Vec<Rc<NodeConn>>) {
+        let net = Net::new()
+            .node("relay", &format!("fd5a:5052:b5:{n}::1"))
+            .node("zode", &format!("fd5a:5052:b5:{n}::7"))
+            .link("relay", "zode")
+            .transit("relay");
+        let h = Harness::start(&net).await;
+        let nodes = h.join_all(&net, &["relay", "zode"]).await;
+        (
+            Rc::new(h),
+            Rc::new(net),
+            nodes.into_iter().map(Rc::new).collect(),
+        )
+    }
+
+    /// Run `issue`, a core-visa issuance or renewal of `zode`, parked after
+    /// its session check, while `end` ends the session it read; return the
+    /// visas it minted that `zode` may still be granted. The session end
+    /// lands while the issuance waits, as a handler's mint can wait on the
+    /// visa path, and never waits on the issuance; then the issuance goes on.
+    /// What `end` returns (a new connection, say) is kept until then.
+    async fn minted_across<I, E, T>(asm: &Arc<Assembly>, zode: IpAddr, issue: I, end: E) -> Vec<u64>
+    where
+        I: std::future::Future<Output = Result<Vec<u64>, ServiceError>> + 'static,
+        E: std::future::Future<Output = T> + 'static,
+        T: 'static,
+    {
+        let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeCoreMint);
+        let issuing = tokio::task::spawn_local(issue);
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the issuance must pass its session check");
+        race_gate::disarm(&zode);
+        let _kept = tokio::time::timeout(Duration::from_secs(10), end)
+            .await
+            .expect("the session end must not wait on the issuance");
+        resume.notify_one();
+        let minted = issuing.await.unwrap().unwrap_or_default();
+        minted
+            .into_iter()
+            .filter(|id| asm.visa_mgr.still_grantable(*id, &zode))
+            .collect()
+    }
+
+    /// The Zode's rejoin: the relay's bootstrap request ends its session,
+    /// then it authenticates again and both ends report their link up, so it
+    /// is routable once more. Returns the Zode's new connection.
+    fn rejoin(
+        h: &Rc<Harness>,
+        net: &Rc<Net>,
+        relay: &Rc<NodeConn>,
+    ) -> impl std::future::Future<Output = NodeConn> + 'static {
+        let (h, net, relay) = (h.clone(), net.clone(), relay.clone());
+        async move {
+            bootstrap(&h.asm, request(&h.asm, relay.addr))
+                .await
+                .unwrap()
+                .unwrap();
+            let zode = h.authenticate(net.n("zode"), false).await.unwrap();
+            zode.report_links(&[("relay", LinkState::Up)])
+                .await
+                .unwrap();
+            relay
+                .report_links(&[("zode", LinkState::Up)])
+                .await
+                .unwrap();
+            zode
+        }
+    }
+
+    /// Core-visa issuance outside the applier (J6): a rejoin that ends the
+    /// Zode's session between an `open` or `authenticate` handler's session
+    /// check and its mint of the VS-API pair leaves no core visa of the
+    /// ended session.
+    #[tokio::test]
+    async fn test_a_rejoin_between_the_session_check_and_the_vsapi_mint_leaves_no_core_visa() {
+        local(async {
+            let (h, net, nodes) = joined_shared(12).await;
+            let zode = nodes[1].addr;
+            let old = session_of(&h.asm, zode).await;
+            let issue = {
+                let asm = h.asm.clone();
+                async move {
+                    crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref())
+                        .await
+                        .map(Vec::from)
+                }
+            };
+            let live = minted_across(&h.asm, zode, issue, rejoin(&h, &net, &nodes[0])).await;
+            assert!(
+                live.is_empty(),
+                "the ended session kept core visas {live:?}"
+            );
+        })
+        .await;
+    }
+
+    /// As above, for the VSS visa a `registerVss` handler mints.
+    #[tokio::test]
+    async fn test_a_rejoin_between_the_session_check_and_the_vss_mint_leaves_no_core_visa() {
+        local(async {
+            let (h, net, nodes) = joined_shared(13).await;
+            let zode = nodes[1].addr;
+            let old = session_of(&h.asm, zode).await;
+            let issue = {
+                let asm = h.asm.clone();
+                async move {
+                    crate::core_visas::issue_vss_visa(&asm, &zode, 8183, old.as_deref())
+                        .await
+                        .map(|id| vec![id])
+                }
+            };
+            let live = minted_across(&h.asm, zode, issue, rejoin(&h, &net, &nodes[0])).await;
+            assert!(
+                live.is_empty(),
+                "the ended session kept core visas {live:?}"
+            );
+        })
+        .await;
+    }
+
+    /// As above, for the renewal the VSS worker's heartbeat runs: a rejoin
+    /// between its read of what is due and its mint.
+    #[tokio::test]
+    async fn test_a_rejoin_between_the_renewal_read_and_its_mint_leaves_no_core_visa() {
+        local(async {
+            let (h, net, nodes) = joined_shared(14).await;
+            let zode = nodes[1].addr;
+            let at = std::time::SystemTime::now() + Duration::from_secs(365 * 24 * 3600);
+            let issue = {
+                let asm = h.asm.clone();
+                async move { crate::core_visas::renew_core_visas(&asm, &zode, 8183, at).await }
+            };
+            let live = minted_across(&h.asm, zode, issue, rejoin(&h, &net, &nodes[0])).await;
+            assert!(
+                live.is_empty(),
+                "the ended session kept core visas {live:?}"
+            );
+        })
+        .await;
+    }
+
+    /// As above, with a disconnect as the session end.
+    #[tokio::test]
+    async fn test_a_disconnect_between_the_session_check_and_the_vsapi_mint_leaves_no_core_visa() {
+        local(async {
+            let (h, _net, nodes) = joined_shared(15).await;
+            let zode = nodes[1].addr;
+            let old = session_of(&h.asm, zode).await;
+            let issue = {
+                let asm = h.asm.clone();
+                async move {
+                    crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref())
+                        .await
+                        .map(Vec::from)
+                }
+            };
+            let depart = {
+                let asm = h.asm.clone();
+                async move {
+                    crate::journal::disconnect(
+                        &asm,
+                        zode,
+                        zpr::vsapi::v1::DisconnectReason::Admin,
+                        Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            let live = minted_across(&h.asm, zode, issue, depart).await;
+            assert!(
+                live.is_empty(),
+                "the ended session kept core visas {live:?}"
+            );
+        })
+        .await;
+    }
+
+    /// As above, with a reconnect as the session end: an `open` between the
+    /// session check and the VS-API mint starts a new session, and the
+    /// handler of the old one mints nothing that stays live.
+    #[tokio::test]
+    async fn test_an_open_between_the_session_check_and_the_vsapi_mint_leaves_no_core_visa() {
+        local(async {
+            let (h, net, nodes) = joined_shared(16).await;
+            let zode = nodes[1].addr;
+            let old = session_of(&h.asm, zode).await;
+            let issue = {
+                let asm = h.asm.clone();
+                async move {
+                    crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref())
+                        .await
+                        .map(Vec::from)
+                }
+            };
+            let reopen = {
+                let (h, net) = (h.clone(), net.clone());
+                async move { h.open(net.n("zode")).await.unwrap() }
+            };
+            let live = minted_across(&h.asm, zode, issue, reopen).await;
+            assert!(
+                live.is_empty(),
+                "the ended session kept core visas {live:?}"
+            );
+        })
+        .await;
+    }
+
+    /// The visas `asm` holds for `node` that it may still be granted, other
+    /// than its bootstrap visas.
+    async fn live_core_visas(asm: &Assembly, node: IpAddr) -> Vec<u64> {
+        let mut out = Vec::new();
+        for id in asm.visa_mgr.get_visa_ids_for_actors(&[node]).await.unwrap() {
+            let Some(vwm) = asm.visa_mgr.get_visa_with_metadata_by_id(id).await.unwrap() else {
+                continue;
+            };
+            if vwm.metadata.zpl != BOOTSTRAP_VISA_ZPL && asm.visa_mgr.still_grantable(id, &node) {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// An abandoned caller: an issuance passes its session check and queues
+    /// its mint, and its caller goes away (a capnp call cancelled, or a
+    /// response timeout) while the visa request is still queued for a
+    /// worker. A rejoin then ends the session and completes. The request,
+    /// decided after that, leaves no live core visa of the ended session.
+    #[tokio::test]
+    async fn test_an_abandoned_issuance_leaves_no_core_visa_after_a_rejoin() {
+        local(async {
+            let (h, net, nodes) = joined_shared(17).await;
+            let zode = nodes[1].addr;
+            let old = session_of(&h.asm, zode).await;
+
+            // The forward mint is requested by the Zode itself (its ingress):
+            // park its request before the worker reads anything.
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeRequest);
+            let issuing = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move { crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref()).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the issuance must queue its mint");
+            race_gate::disarm(&zode);
+            issuing.abort();
+            assert!(issuing.await.unwrap_err().is_cancelled());
+
+            tokio::time::timeout(Duration::from_secs(10), rejoin(&h, &net, &nodes[0]))
+                .await
+                .expect("the rejoin must complete while the abandoned request waits");
+            // The new session's pair is issued by its own retry once the link
+            // is up again; wait for it, so what is live before the abandoned
+            // request goes on is the new session's.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let before = loop {
+                let live = live_core_visas(&h.asm, zode).await;
+                if live.len() >= 2 {
+                    break live;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the new session's pair is issued"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+
+            let (decided, finish) = race_gate::arm(zode, race_gate::Point::AfterDecision);
+            resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), decided.notified())
+                .await
+                .expect("the abandoned request must be decided");
+            race_gate::disarm(&zode);
+            let after = live_core_visas(&h.asm, zode).await;
+            finish.notify_one();
+            assert_eq!(
+                after, before,
+                "the abandoned request of the ended session left a live core visa"
+            );
+        })
+        .await;
+    }
+
+    /// A bootstrap queued while a handler's core-visa mint is parked in the
+    /// visa path is applied without waiting for it: the applier never waits
+    /// on a handler that is waiting on the store.
+    #[tokio::test]
+    async fn test_a_bootstrap_does_not_wait_for_a_parked_core_visa_mint() {
+        local(async {
+            let (h, _net, nodes) = joined_shared(18).await;
+            let (relay, zode) = (nodes[0].addr, nodes[1].addr);
+            let old = session_of(&h.asm, zode).await;
+            let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeRequest);
+            let issuing = tokio::task::spawn_local({
+                let asm = h.asm.clone();
+                async move { crate::core_visas::issue_vsapi_visas(&asm, &zode, old.as_deref()).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                .await
+                .expect("the issuance must queue its mint");
+            race_gate::disarm(&zode);
+            // Well within the mint's own response timeout, after which a caller
+            // holding a lock across the mint would let it go anyway.
+            let applied = tokio::time::timeout(
+                crate::config::DEFAULT_VISA_REQ_TIMEOUT / 2,
+                bootstrap(&h.asm, request(&h.asm, relay)),
+            )
+            .await;
+            resume.notify_one();
+            let _ = issuing.await;
+            assert!(
+                applied.expect("the bootstrap must not wait for the mint").is_ok(),
+                "the bootstrap is applied"
+            );
         })
         .await;
     }

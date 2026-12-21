@@ -264,7 +264,9 @@ pub mod tests {
         let actor_repo = ActorRepo::new(db_handle.clone()).await.unwrap();
         let housekeeper = crate::auth_sweep::Wake::for_store(&actor_repo);
         let node_repo = NodeRepo::new(db_handle.clone());
-        let visa_repo = VisaRepo::new(db_handle.clone(), 1).await.unwrap();
+        let visa_repo = VisaRepo::new(db_handle.clone(), 1, &instance)
+            .await
+            .unwrap();
 
         let counters: Arc<Counters> = Arc::new(Default::default());
 

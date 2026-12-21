@@ -2005,7 +2005,6 @@ mod tests {
         /// A, the owner of the A-B link, sends a link-state snapshot listing B as `state`.
         async fn a_reports_b(asm: &Assembly, state: zpr::vsapi_types::LinkState) {
             asm.topo_mgr.record_link_states(
-                &asm.topo_mgr.ops().await,
                 &ip(A),
                 None,
                 vec![zpr::vsapi_types::LinkStateReport {
@@ -2450,8 +2449,7 @@ mod tests {
             connect_with_lan(&asm, B, SITE_B).await;
             let k1 = pair_key_of(&asm, A, B).await;
             {
-                let ops = asm.topo_mgr.ops().await;
-                crate::vsapi_worker::session_start_pair_change(&asm, &ops, &ip(B), Some(lan_of(B)));
+                crate::vsapi_worker::session_start_pair_change(&asm, &ip(B), Some(lan_of(B)));
             }
             let k2 = pair_key_of(&asm, A, B).await;
             assert_ne!(k1, k2);

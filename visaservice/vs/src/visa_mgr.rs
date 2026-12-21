@@ -32,6 +32,11 @@ use zpr::vsapi_types::{
 
 use tracing::info;
 
+/// Why [VisaMgr::check_commit_overlap] refuses a visa: an operation that can invalidate it
+/// overlapped its request ([crate::journal::mark]).
+pub(crate) const OVERLAPPED_AT_COMMIT: &str =
+    "an operation that can revoke it ran while it was issued";
+
 #[derive(Clone)]
 pub struct VisaMgr {
     repo: db::VisaRepo,
@@ -792,10 +797,7 @@ impl VisaMgr {
             return Ok(());
         }
         Err(self
-            .refuse_at_commit(
-                vwmd.visa.issuer_id,
-                "an operation that can revoke it ran while it was issued",
-            )
+            .refuse_at_commit(vwmd.visa.issuer_id, OVERLAPPED_AT_COMMIT)
             .await)
     }
 
@@ -900,7 +902,7 @@ impl VisaMgr {
 
     /// Whether `visa_id` may still be granted to `node_addr`: staged there as
     /// `PendingInstall` or `Installed`, and not withheld ([VisaMgr::is_withheld]). For visas prepared before
-    /// a caller took the topology lock (`register_vss`): one revoked, acknowledged or
+    /// the operation that hands them out (`register_vss`): one revoked, acknowledged or
     /// quarantined meanwhile must not be granted again.
     ///
     /// The hold is checked before the state is read (see
@@ -1512,7 +1514,7 @@ mod tests {
     async fn make_mgr_with_db() -> (VisaMgr, Arc<FakeDb>) {
         let db = Arc::new(FakeDb::new());
         (
-            VisaMgr::new(VisaRepo::new(db.clone(), 1).await.unwrap()),
+            VisaMgr::new(VisaRepo::for_test(db.clone(), 1).await.unwrap()),
             db,
         )
     }
@@ -1644,6 +1646,40 @@ mod tests {
             .await
             .unwrap();
         visa
+    }
+
+    /// After a takeover (another process holds the instance lock), a visa
+    /// request's store and a node's install ack write nothing: the visa
+    /// path's writes are fenced on the lock, as the journal's commits are.
+    #[tokio::test]
+    async fn test_after_a_takeover_the_visa_path_writes_nothing() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{
+            build_sweep_asm_with_db, create_sweep_visa, try_create_sweep_visa_on_route,
+        };
+        let (asm, node_a, db) = build_sweep_asm_with_db(false).await;
+        let staged = create_sweep_visa(&asm, &node_a, 0).await;
+        assert_eq!(
+            asm.visa_mgr.repo.get_node_visa_state(staged, &node_a),
+            Some(db::NodeVisaState::PendingInstall),
+            "the ack below has a write to make"
+        );
+        // The visa id counter is a reservation, outside the fence.
+        let visas = |db: &FakeDb| {
+            let mut dump = db.dump(&["visa:"]);
+            dump.remove("visa:next_visa_id");
+            dump
+        };
+        let before = visas(&db);
+
+        db.set("lock:vsinstance", "another-instance").await.unwrap();
+        let route = libeval::route::Route::new_direct(node_a.into());
+        let stored = try_create_sweep_visa_on_route(&asm, &node_a, 0, &route).await;
+        let acked = asm.visa_mgr.visa_installed(staged, &node_a).await;
+
+        assert!(stored.is_err(), "the store is fenced off: {stored:?}");
+        assert!(acked.is_err(), "the ack is fenced off: {acked:?}");
+        assert_eq!(visas(&db), before, "nothing was written");
     }
 
     /// No path in metadata → visa returned unchanged with no fwd_pep.

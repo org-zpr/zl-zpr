@@ -131,10 +131,8 @@ struct AddReads {
 }
 
 /// Carry out the denylist change `op` asks for (`change`) on the applier:
-/// plan, commit, apply. Takes the interim locks in the order the disconnect
-/// takes them (`journal::disconnect::run`): the topology operation lock and
-/// the node commit lock, and for an add that removes actors, the actor and
-/// visa stores' writes, with the mark over those actors up first.
+/// plan, commit, apply. For an add that removes actors, it holds the actor
+/// and visa stores' writes, with the mark over those actors up first.
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -143,8 +141,6 @@ pub(super) async fn run(
     op: &Operation,
     change: &Denylist,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
     let reads = match change {
         Denylist::Add { cn } => Some(read_add(asm, cn).await),
         Denylist::Remove { .. } | Denylist::Clear => None,
@@ -179,7 +175,6 @@ pub(super) async fn run(
                 .collect();
             match plan_teardown(
                 asm,
-                &topo,
                 &targets,
                 &actor_writes,
                 &visa_writes,
@@ -259,7 +254,7 @@ pub(super) async fn run(
     .await;
 
     if plan.outcome == Outcome::Applied {
-        apply(asm, &topo, plan, &actor_writes, &visa_writes);
+        apply(asm, plan, &actor_writes, &visa_writes);
         info!(target: JOURNAL, "denylist changed: {} (journal position {})", about_change(change), committed.position);
     } else {
         debug!(target: JOURNAL, "denylist change at position {}: {:?}", committed.position, committed.outcome);
@@ -417,7 +412,6 @@ fn about_change(change: &Denylist) -> String {
 /// waits on a node.
 fn apply(
     asm: &Assembly,
-    topo: &crate::topology_mgr::TopoOps<'_>,
     plan: Plan,
     actor_writes: &crate::db::HeldActorWrites,
     visa_writes: &crate::db::HeldVisaWrites<'_>,
@@ -434,7 +428,7 @@ fn apply(
     let Some(teardown) = plan.teardown else {
         return;
     };
-    revoke_undocked_auths(asm, topo, teardown, actor_writes, visa_writes);
+    revoke_undocked_auths(asm, teardown, actor_writes, visa_writes);
 }
 
 #[cfg(test)]
@@ -617,7 +611,8 @@ mod tests {
     async fn test_only_an_add_that_removes_actors_puts_up_the_mark() {
         let (asm, _db, node, _visa) = fixture("fd5a:5052:de::6", "cn-de-6").await;
         let other: IpAddr = "fd5a:5052:de::7".parse().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let (parked, resume) = race_gate::arm(node, race_gate::Point::AfterPlan);
         let adding = tokio::spawn({
             let (asm, op) = (asm.clone(), add("cn-de-6", OpId::mint()));
@@ -629,8 +624,10 @@ mod tests {
         race_gate::disarm(&node);
         assert!(asm.journal.mark.overlapped_endpoints(start, &[node]));
         assert!(!asm.journal.mark.overlapped_endpoints(start, &[other]));
+        let stored = crate::test_helpers::store_across(&asm, node, reading);
         resume.notify_one();
         adding.await.unwrap().unwrap();
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
 
         // Held to the assertion, so the mark keeps its history since `start`.
         let reading = asm.journal.mark.read();

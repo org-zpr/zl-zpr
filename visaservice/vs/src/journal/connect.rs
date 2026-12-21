@@ -30,7 +30,6 @@ use crate::counters::CounterType;
 use crate::db::{ActorChange, DbOp, HeldActorWrites, LinkRepo, NodeRepo};
 use crate::error::{ServiceError, StoreError};
 use crate::logging::targets::JOURNAL;
-use crate::topology_mgr::TopoOps;
 
 /// Why a connect is superseded when the node that asked for it is no longer
 /// connected in the session it asked in: it re-authenticates.
@@ -129,12 +128,10 @@ impl Plan {
 }
 
 /// Carry out the connect `op` asks for (`request`) on the applier: plan,
-/// commit, apply, under the interim locks `authorizeConnect` took and in the
-/// order the disconnect takes them (`journal::disconnect::run`): the
-/// topology operation lock, the node commit lock, then the actor store's
-/// writes. A connect revokes nothing, but its mark covers the address the
-/// actor carries, whose holder's record it can replace (the visa service's
-/// own adapter).
+/// commit, apply, holding the actor store's writes. A connect revokes
+/// nothing, but if it writes, its mark covers the address the actor
+/// carries, whose holder's record it can replace (the visa service's own
+/// adapter).
 ///
 /// ## Errors
 /// A store error the commit cannot wait out ([super::Journal::commit]).
@@ -143,17 +140,19 @@ pub(super) async fn run(
     op: &Operation,
     request: &Connect,
 ) -> Result<Committed, StoreError> {
-    let topo = asm.topo_mgr.ops().await;
-    let _node_commit = asm.policy_mgr.lock_node_commit().await;
-    let preset = request.approved.actor.get_zpr_addr().copied();
-    let in_progress = asm
-        .journal
-        .mark
-        .begin(Scope::Actors(preset.into_iter().collect()));
     let actor_writes = asm.actor_mgr.hold_actor_writes().await;
 
     let position = asm.journal.position() + 1;
     let mut plan = plan(asm, request, position, &actor_writes);
+    // The mark goes up once the plan has decided to write, before the
+    // commit: a connect that writes nothing refuses no visa. The plan reads
+    // memory only, which nothing but the applier changes.
+    let preset = request.approved.actor.get_zpr_addr().copied();
+    let in_progress = (plan.outcome == Outcome::Applied).then(|| {
+        asm.journal
+            .mark
+            .begin(Scope::Actors(preset.into_iter().collect()))
+    });
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
         &request.via,
@@ -201,7 +200,7 @@ pub(super) async fn run(
     .await;
 
     if plan.outcome == Outcome::Applied {
-        let actor = apply(asm, &topo, request, plan, position, &actor_writes);
+        let actor = apply(asm, request, plan, position, &actor_writes);
         info!(target: JOURNAL, "{} {:?} connected through {} at {:?} (journal position {})", if actor.is_node() { "node" } else { "adapter" }, actor.get_cn(), request.via, addr, committed.position);
         let _ = request.connected.set(actor);
     } else {
@@ -366,7 +365,6 @@ fn plan_node(asm: &Assembly, via: IpAddr, actor: Actor) -> Result<Plan, String> 
 /// which keeps its authentication expiry ([crate::auth_sweep]).
 fn apply(
     asm: &Assembly,
-    topo: &TopoOps<'_>,
     request: &Connect,
     plan: Plan,
     position: u64,
@@ -400,8 +398,7 @@ fn apply(
             .map(|link| (request.via, link))
             .into_iter()
             .collect();
-        asm.topo_mgr
-            .install_join_links(topo, &snapshot, addr, links);
+        asm.topo_mgr.install_join_links(&snapshot, addr, links);
     } else {
         asm.actor_mgr.dock(addr, request.via, position);
     }
@@ -590,7 +587,8 @@ mod tests {
         let (asm, _db, request) = fixture("fd5a:5052:c0::25", "fd5a:5052:90de::3585").await;
         let via: IpAddr = "fd5a:5052:c0::25".parse().unwrap();
         let adapter: IpAddr = "fd5a:5052:90de::3585".parse().unwrap();
-        let start = asm.journal.mark.read().start();
+        let reading = asm.journal.mark.read();
+        let start = reading.start();
         let (parked, resume) = race_gate::arm(via, race_gate::Point::AfterPlan);
         let connecting = tokio::spawn({
             let asm = asm.clone();
@@ -602,8 +600,10 @@ mod tests {
         race_gate::disarm(&via);
         assert!(asm.journal.mark.overlapped_endpoints(start, &[adapter]));
         assert!(!asm.journal.mark.overlapped_endpoints(start, &[via]));
+        let stored = crate::test_helpers::store_across(&asm, adapter, reading);
         resume.notify_one();
         assert!(connecting.await.unwrap().unwrap().is_ok());
+        crate::test_helpers::assert_refused_by_the_mark(stored.await.unwrap());
     }
 
     /// An adapter whose bootstrap credential is revoked after its approval,
@@ -637,6 +637,24 @@ mod tests {
         let outcome = connect(&asm, request).await.unwrap().unwrap_err();
         assert_eq!(outcome, Outcome::Superseded(CALLER_GONE.into()));
         assert_eq!(db.dump(&["actor:", "node:"]), before);
+    }
+
+    /// A connect that writes nothing raises no mark: a visa request that read
+    /// the mark before it is not refused for it.
+    #[tokio::test]
+    async fn test_a_connect_that_writes_nothing_raises_no_mark() {
+        let (asm, _db, mut request) = fixture("fd5a:5052:c0::27", "fd5a:5052:90de::3587").await;
+        let adapter: IpAddr = "fd5a:5052:90de::3587".parse().unwrap();
+        request.via_session = Some("an ended session".into());
+        let reading = asm.journal.mark.read();
+        let outcome = connect(&asm, request).await.unwrap().unwrap_err();
+        assert_eq!(outcome, Outcome::Superseded(CALLER_GONE.into()));
+        assert!(
+            !asm.journal
+                .mark
+                .overlapped_endpoints(reading.start(), &[adapter]),
+            "the superseded connect left a mark over its address"
+        );
     }
 
     /// [fixture], with the adapter admitted by its bootstrap key under CN
