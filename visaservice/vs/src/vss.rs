@@ -15,8 +15,7 @@ pub type VssPushResponse = Result<usize, VssSyncError>; // usize is number items
 /// carried by a command: the worker builds it from current state when it
 /// sends, and sends it again until the node acks it, so only the latest
 /// state is ever sent. [VssCmd::Push] asks it to do that now rather than at
-/// its next heartbeat. The two authentication commands below are the
-/// authentication sweep's (`auth_sweep`), which sends once per sweep.
+/// its next heartbeat.
 pub enum VssCmd {
     Stop(),
     /// Push these visa copies now: the copies the visa path hands out of
