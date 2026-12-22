@@ -1403,7 +1403,7 @@ impl Default for StubState {
 }
 
 /// The RPC tasks of a stub's connections, and whether the stub was closed: a
-/// connection opened after [StubVss::close] is aborted at once. One lock covers
+/// connection opened after [StubVss::close] fails at once. One lock covers
 /// both, so a connection is either registered before the close or refused.
 #[derive(Default)]
 struct StubConns {
@@ -1456,8 +1456,9 @@ impl StubVss {
     }
 
     /// Close every connection [StubVss::serve] opened: abort their RPC tasks,
-    /// including a call left hanging by [Reply::Hang].
-    fn close(&self) {
+    /// including a call left hanging by [Reply::Hang]. Every later connection
+    /// fails at once, and is still counted ([StubVss::connections]).
+    pub(crate) fn close(&self) {
         let mut conns = self.state.conns.lock().unwrap();
         conns.closed = true;
         for task in conns.tasks.drain(..) {
@@ -1517,14 +1518,17 @@ impl StubVss {
             let _ = server.await;
         });
         let (client, client_task) = rpc_client(client_side);
-        let tasks = [server.abort_handle(), client_task.abort_handle()];
         let mut conns = self.state.conns.lock().unwrap();
         conns.opened += 1;
         if conns.closed {
-            // The node's session is gone: the worker finds this connection dead.
-            tasks.iter().for_each(|task| task.abort());
+            // The node's session is gone: end the server's side alone, so the
+            // client reads the end of the stream and the worker's connect
+            // fails at once rather than waiting out its RPC timeout.
+            server.abort();
         } else {
-            conns.tasks.extend(tasks);
+            conns
+                .tasks
+                .extend([server.abort_handle(), client_task.abort_handle()]);
         }
         client
     }

@@ -8,9 +8,9 @@
 //! address), one subnet per test.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use zpr::vsapi_types::{LinkState, ServiceDescriptor};
+use zpr::vsapi_types::{ErrorCode, LinkState, ServiceDescriptor};
 
 use crate::node_auth::AuthRequest;
 
@@ -1016,6 +1016,90 @@ async fn test_a_cut_off_node_gets_nothing_of_the_new_policy() {
             "cut-off a was sent the new policy's services: {:?}",
             services_sent(&a.vss.received())
         );
+    })
+    .await;
+}
+
+/// The retries of a cut-off node's worker end at the re-authentication
+/// deadline (org-zpr/zl-zipline#373). An install drops `a`'s only link, and
+/// with it `a`'s registration, but a ping of `a` still arrives and resumes its
+/// VSS, which cannot be reached: the resumed worker tries again and again. `a`
+/// owes the re-authentication the install asked for, so at the deadline the
+/// housekeeper disconnects it, which ends the worker and the registration, and
+/// no later ping starts another.
+#[tokio::test]
+async fn test_a_cut_off_nodes_retries_end_at_the_reauth_deadline() {
+    local(async {
+        let net = net(27);
+        // Leaves several seconds, on a loaded machine too, to see the worker's
+        // second attempt, which comes one second after its first.
+        let deadline = Duration::from_secs(8);
+        // The deadline is stored in whole Unix seconds, so it can fall up to a
+        // second before `install + deadline`.
+        let earliest = deadline - Duration::from_secs(1);
+        let h = Harness::start_with_reauth_deadline(&net, deadline.as_secs()).await;
+        let nodes = h.join_all(&net, &["relay", "a"]).await;
+        let a = &nodes[1];
+        wait_delivered(&a.vss).await;
+
+        // From here on every connection to a's VSS fails, and is counted.
+        a.vss.close();
+        let installed = Instant::now();
+        assert!(
+            h.install(&net.without_link("relay", "a"))
+                .await
+                .is_success()
+        );
+        assert_eq!(
+            h.asm.node_topologies.registration(&a.addr),
+            None,
+            "the install cuts a off"
+        );
+        let before = a.vss.connections();
+
+        a.ping().await.expect("a's session is live");
+        let resumed = wait_resumption(&h, a.addr).await;
+        assert_eq!(resumed.outcome, "applied");
+        let worker = crate::test_harness::eventually("a's resumed registration", || async {
+            let topologies = &h.asm.node_topologies;
+            (topologies.registration(&a.addr) == Some(resumed.position))
+                .then(|| topologies.worker(&a.addr))
+                .flatten()
+        })
+        .await;
+        crate::test_harness::eventually("two connection attempts", || async {
+            (a.vss.connections() - before >= 2).then_some(())
+        })
+        .await;
+
+        // Before the deadline, a is connected and its worker keeps trying.
+        assert!(h.actor(a.addr).await.is_some());
+        assert!(worker.is_live(), "the resumed worker gave up by itself");
+        assert!(
+            installed.elapsed() < earliest,
+            "too slow to observe a before its deadline: {:?}",
+            installed.elapsed()
+        );
+
+        // At the deadline, the worker ends with a's session.
+        crate::test_harness::eventually("the cut-off node's worker stops retrying", || async {
+            (!worker.is_live()).then_some(())
+        })
+        .await;
+        assert!(
+            installed.elapsed() >= earliest,
+            "the worker ended {:?} after the install, before the deadline",
+            installed.elapsed()
+        );
+        h.wait_actor_gone(a.addr).await;
+        let disconnects = h.operations_about("disconnect", a.addr);
+        assert_eq!(disconnects.len(), 1, "a's disconnects: {disconnects:?}");
+        assert_eq!(disconnects[0].requested_by, "service housekeeper");
+        let cause = disconnects[0].cause.as_deref().unwrap_or_default();
+        assert!(cause.contains("no re-authentication"), "cause: {cause}");
+        assert_eq!(h.asm.node_topologies.registration(&a.addr), None);
+        let refused = a.ping().await.expect_err("a's session has ended");
+        assert_eq!(refused.code, ErrorCode::AuthRequired, "{refused}");
     })
     .await;
 }

@@ -2264,6 +2264,9 @@ interleaved with writes that nothing serialized. The decisions:
   active at a time (`lock:vsinstance`, kept by `db_worker`, which exits when it
   loses the lock) and every actor key is written through the one `ActorRepo`
   that `main` builds. Nothing else changes the keys behind the image.
+  Wiping the state store requires restarting the visa service
+  (`docs/VS_CONTROL_JOURNAL.md`, "The node fences VSS calls by registration
+  (J4b)").
 - **A read-only handle.** `PolicyMgr` and the JWKS proxy resolver hold an
   `ActorReader`, which has only the read methods, so the compiler refuses a
   write through them.
