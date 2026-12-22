@@ -80,8 +80,8 @@ pub struct Refresher {
 /// The actors nudged and not yet taken by the refresher: in the order they
 /// were nudged, and as a set, so a nudge costs the same however many are
 /// queued (a service-wide invalidation nudges every actor it owes a
-/// deadline, on the applier). Only the methods below touch the two fields,
-/// which hold the same actors, each once.
+/// deadline, on the applier). Only the methods below change the two
+/// fields, which hold the same actors, each once.
 #[derive(Default)]
 struct Nudged {
     order: VecDeque<IpAddr>,
@@ -671,7 +671,8 @@ async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
 /// started: an actor with a refresh in flight or backing off is acted on
 /// when that ends, by the queue of the higher of its priorities, and one
 /// with nothing due (or gone) needs nothing. A call costs the refreshes it
-/// starts and the entries it drops, not what stays queued or backing off.
+/// starts and the entries it drops, not what stays queued or backing off. It
+/// takes no more entries than were queued when it began.
 fn start_due(
     asm: &Arc<Assembly>,
     cap: usize,
@@ -702,12 +703,17 @@ fn start_due(
         .filter(|service| service.lookup().is_some())
         .map(|service| service.get_source_id().to_string())
         .collect();
-    // Every refresh takes a slot in every queryable service, so once one is
-    // at its cap none can start: the entries left wait for a slot.
-    while sources
-        .iter()
-        .all(|source| dispatch.per_source.get(source).copied().unwrap_or(0) < cap)
-    {
+    // At most as many entries as are queued now, so that a pass ends however
+    // fast nudges arrive. Any entry this leaves behind is taken by the next
+    // pass, which the notification of the nudge that arrived starts at once.
+    let queued = asm.refresher.lock().order.len() + dispatch.scanned.len();
+    for _ in 0..queued {
+        // Every refresh takes a slot in every queryable service, so once one
+        // is at its cap none can start: the entries left wait for a slot.
+        let has_slot = |source| dispatch.per_source.get(source).copied().unwrap_or(0) < cap;
+        if !sources.iter().all(has_slot) {
+            break;
+        }
         let Some((addr, priority)) = dispatch.take_next(&asm.refresher) else {
             break;
         };
@@ -1435,6 +1441,29 @@ mod tests {
         assert_eq!(stepped.pass(), [due_now]);
         assert!(stepped.svc.hook.lock().unwrap().is_none(), "the hook ran");
         assert_eq!(stepped.queued(), [nudged_late]);
+    }
+
+    /// A pass ends though nudges keep coming: one that arrives during it is
+    /// left for the next, which its own notification starts at once.
+    #[tokio::test]
+    async fn test_a_pass_leaves_the_nudges_that_arrive_during_it() {
+        let mut stepped = Stepped::new(1).await;
+        let addr = stepped.add_due(1).await[0];
+        let asm = stepped.asm.clone();
+        crate::test_helpers::stamp_fresh(&asm, addr, 0);
+        // The last time a pass that judges only `addr` asks for the lookup
+        // handle is while it judges it.
+        stepped.nudge(&[addr]);
+        let asked = stepped.svc.asked.load(Ordering::SeqCst);
+        assert!(stepped.pass().is_empty());
+        let at = 2 * stepped.svc.asked.load(Ordering::SeqCst) - asked;
+
+        stepped.nudge(&[addr]);
+        let hook = move || asm.refresher.nudge(addr);
+        *stepped.svc.hook.lock().unwrap() = Some((at, Box::new(hook)));
+        assert!(stepped.pass().is_empty());
+        assert!(stepped.svc.hook.lock().unwrap().is_none(), "the hook ran");
+        assert_eq!(stepped.queued(), [addr]);
     }
 
     /// Actors backing off are in no queue, so a wake does not pass them: a
