@@ -96,14 +96,6 @@ impl Nudged {
         }
     }
 
-    /// Queue `addr` first, unless it is queued already: one nudged again
-    /// since it was taken keeps the place of that nudge.
-    fn push_front(&mut self, addr: IpAddr) {
-        if self.members.insert(addr) {
-            self.order.push_front(addr);
-        }
-    }
-
     /// Take the first actor from the queue.
     fn pop_front(&mut self) -> Option<IpAddr> {
         let addr = self.order.pop_front()?;
@@ -543,9 +535,9 @@ impl Backoffs {
 }
 
 /// What the refresher's loop keeps between passes. An actor that still needs
-/// a refresh is in the nudged queue ([Refresher]) or one of `in_flight`,
-/// `backoff` and `scanned`; one that left them all was judged gone or not
-/// due after its entry was taken, or by a scan.
+/// a refresh is in the nudged queue ([Refresher]) or one of these; one that
+/// left them all was judged gone or not due after its entry was taken, or by
+/// a scan.
 #[derive(Default)]
 struct Dispatch {
     /// The actors with a refresh in flight, and the queue each goes back to.
@@ -554,6 +546,13 @@ struct Dispatch {
     per_source: HashMap<String, usize>,
     /// The actors whose last refresh failed.
     backoff: Backoffs,
+    /// The nudged actors to judge again, before those in the nudged queue: a
+    /// refresh of each succeeded, or its backoff ended. In the order they
+    /// got here, so a later retry never passes an earlier one.
+    nudged_again: VecDeque<IpAddr>,
+    /// The scanned actors to judge again, before `scanned`; as
+    /// `nudged_again`.
+    scanned_again: VecDeque<IpAddr>,
     /// The last scan's actors with a refresh due, those with a live visa
     /// first, less those taken since. It may list an actor that is also
     /// nudged, in flight or backing off.
@@ -561,22 +560,38 @@ struct Dispatch {
 }
 
 impl Dispatch {
-    /// Take the next entry from the queues: a nudged actor (`refresher`
-    /// holds those) before a scanned one.
-    fn take_next(&mut self, refresher: &Refresher) -> Option<(IpAddr, Priority)> {
-        let nudged = refresher.lock().pop_front();
-        nudged.map(|addr| (addr, Priority::Nudged)).or_else(|| {
-            let addr = self.scanned.pop_front()?;
-            Some((addr, Priority::Scanned))
-        })
+    /// How many entries are queued, those of the nudged queue (`refresher`
+    /// holds it) included.
+    fn queued(&self, refresher: &Refresher) -> usize {
+        refresher.lock().order.len()
+            + self.nudged_again.len()
+            + self.scanned_again.len()
+            + self.scanned.len()
     }
 
-    /// Put `addr` back at the front of the queue `priority` names, to be
-    /// judged again.
-    fn requeue(&mut self, refresher: &Refresher, addr: IpAddr, priority: Priority) {
+    /// Take the next entry from the queues: a nudged actor before a scanned
+    /// one, and of each those to judge again first.
+    fn take_next(&mut self, refresher: &Refresher) -> Option<(IpAddr, Priority)> {
+        if let Some(addr) = self
+            .nudged_again
+            .pop_front()
+            .or_else(|| refresher.lock().pop_front())
+        {
+            return Some((addr, Priority::Nudged));
+        }
+        let addr = self
+            .scanned_again
+            .pop_front()
+            .or_else(|| self.scanned.pop_front())?;
+        Some((addr, Priority::Scanned))
+    }
+
+    /// Queue `addr` to be judged again, before the actors of its `priority`
+    /// not judged yet.
+    fn requeue(&mut self, addr: IpAddr, priority: Priority) {
         match priority {
-            Priority::Nudged => refresher.lock().push_front(addr),
-            Priority::Scanned => self.scanned.push_front(addr),
+            Priority::Nudged => self.nudged_again.push_back(addr),
+            Priority::Scanned => self.scanned_again.push_back(addr),
         }
     }
 }
@@ -607,7 +622,7 @@ pub(crate) async fn run(asm: Arc<Assembly>) {
             Some(done) = tasks.join_next() => {
                 match done {
                     Ok((addr, sources, ok)) => {
-                        finished(&asm.refresher, &mut dispatch, addr, &sources, ok);
+                        finished(&mut dispatch, addr, &sources, ok);
                     }
                     Err(e) => warn!(target: VREQ, "an attribute refresh task ended abnormally: {e}"),
                 }
@@ -618,12 +633,13 @@ pub(crate) async fn run(asm: Arc<Assembly>) {
     }
 }
 
-/// Replace the queue of the last scan with a new [scan], and drop the
-/// backoff of every actor neither in it nor in flight: one no longer due
-/// needs no retry, so actors churning through an outage leave no entries
-/// behind.
+/// Replace the scanned queues with a new [scan], which lists every actor in
+/// them that is still due, and drop the backoff of every actor neither in it
+/// nor in flight: one no longer due needs no retry, so actors churning
+/// through an outage leave no entries behind.
 async fn rescan(asm: &Assembly, dispatch: &mut Dispatch) {
     dispatch.scanned = scan(asm).await;
+    dispatch.scanned_again.clear();
     let queued: HashSet<IpAddr> = dispatch.scanned.iter().copied().collect();
     dispatch
         .backoff
@@ -663,8 +679,8 @@ async fn scan(asm: &Assembly) -> VecDeque<IpAddr> {
 
 /// Start a refresh for each queued actor that is due one, in priority order
 /// (the nudged, then the last scan's), while every queryable service has a
-/// slot under its cap. An actor whose backoff has ended goes first in its
-/// queue.
+/// slot under its cap. An actor whose backoff has ended goes before those of
+/// its priority not judged yet, the first to end first.
 ///
 /// Each entry is taken before its actor is judged, and only when a refresh
 /// could start, so none is put back. It is then dropped, unless it is
@@ -679,14 +695,8 @@ fn start_due(
     dispatch: &mut Dispatch,
     tasks: &mut JoinSet<Finished>,
 ) {
-    // The latest first, so that the earliest ends up at the front.
-    for (addr, priority) in dispatch
-        .backoff
-        .take_ended(Instant::now())
-        .into_iter()
-        .rev()
-    {
-        dispatch.requeue(&asm.refresher, addr, priority);
+    for (addr, priority) in dispatch.backoff.take_ended(Instant::now()) {
+        dispatch.requeue(addr, priority);
     }
     let reader = asm.actor_mgr.actor_reader();
     // The position every refresh started here is stamped with, read before
@@ -706,7 +716,7 @@ fn start_due(
     // At most as many entries as are queued now, so that a pass ends however
     // fast nudges arrive. Any entry this leaves behind is taken by the next
     // pass, which the notification of the nudge that arrived starts at once.
-    let queued = asm.refresher.lock().order.len() + dispatch.scanned.len();
+    let queued = dispatch.queued(&asm.refresher);
     for _ in 0..queued {
         // Every refresh takes a slot in every queryable service, so once one
         // is at its cap none can start: the entries left wait for a slot.
@@ -754,15 +764,9 @@ fn start_due(
 
 /// Record that the refresh of `addr`, which took a slot in each of
 /// `sources`, ended, `ok` or not. A failure backs the actor off. A success
-/// clears its backoff and puts it back at the front of its queue, where the
-/// next pass judges it again: it may have been invalidated in flight.
-fn finished(
-    refresher: &Refresher,
-    dispatch: &mut Dispatch,
-    addr: IpAddr,
-    sources: &[String],
-    ok: bool,
-) {
+/// clears its backoff and queues it to be judged again
+/// ([Dispatch::requeue]): it may have been invalidated in flight.
+fn finished(dispatch: &mut Dispatch, addr: IpAddr, sources: &[String], ok: bool) {
     let priority = dispatch
         .in_flight
         .remove(&addr)
@@ -774,7 +778,7 @@ fn finished(
     }
     if ok {
         dispatch.backoff.remove(&addr);
-        dispatch.requeue(refresher, addr, priority);
+        dispatch.requeue(addr, priority);
     } else {
         dispatch.backoff.failed(addr, priority);
     }
@@ -1300,7 +1304,7 @@ mod tests {
         /// End the refresh of `addr`, `ok` or not, without changing the actor.
         fn end(&mut self, addr: IpAddr, ok: bool) {
             let sources = [TS_SOURCE.to_string()];
-            finished(&self.asm.refresher, &mut self.dispatch, addr, &sources, ok);
+            finished(&mut self.dispatch, addr, &sources, ok);
         }
 
         /// End the refresh of `addr` with an answer that makes it fresh.
@@ -1498,6 +1502,37 @@ mod tests {
         let first_to_fail: Vec<IpAddr> = failing.iter().rev().copied().collect();
         assert_eq!(stepped.drain(), first_to_fail);
         assert!(stepped.dispatch.backoff.records.is_empty());
+    }
+
+    /// Retries keep their order across passes: with every slot taken while
+    /// one backoff ends after another, the first to end is still retried
+    /// first, in either queue. Were a later one to pass it, the first could
+    /// wait for as long as an outage lasts.
+    #[tokio::test]
+    async fn test_retries_keep_their_order_while_no_slot_is_free() {
+        for priority in [Priority::Nudged, Priority::Scanned] {
+            let mut stepped = Stepped::new(4).await;
+            let adapters = stepped.add_due(4).await;
+            let (busy, failing) = adapters.split_first().unwrap();
+            match priority {
+                Priority::Nudged => stepped.nudge(&adapters),
+                Priority::Scanned => stepped.dispatch.scanned = adapters.clone().into(),
+            }
+            assert_eq!(stepped.pass(), by_address(&adapters));
+            for addr in failing {
+                stepped.end(*addr, false);
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            // The one slot left is taken while each backoff ends, one a pass.
+            stepped.cap = 1;
+            tokio::time::advance(BACKOFF_MIN - Duration::from_millis(30)).await;
+            for _ in failing {
+                assert!(stepped.pass().is_empty());
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            stepped.refreshed(*busy);
+            assert_eq!(stepped.drain(), failing, "{priority:?}");
+        }
     }
 
     /// A retry goes back to the queue its actor came from: a scanned actor
