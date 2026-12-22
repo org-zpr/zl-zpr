@@ -1584,6 +1584,22 @@ The master plan that sequenced the build is retired; its full text is
   Chosen over a ping that registers the node itself: such a ping minted its
   number from the last committed position, which a `registerVss` between
   its commit and its apply shares, so two workers could serve one number.
+
+  *A cut-off node's retries end at the re-authentication deadline*
+  (org-zpr/zl-zipline#373; operator decision, 2026-12-22). If the resumed
+  worker cannot reach the node, it tries its connect again, with a backoff
+  of 1 s doubling to 30 s. The install that cut the node off also gave every
+  connected actor a re-authentication deadline. The node misses it, the
+  housekeeper disconnects it, and the disconnect forgets the registration
+  and stops the worker. A connect in progress at that moment first runs out
+  its timeouts, up to 20 s in all: 10 s for the TCP connect and TLS
+  handshake, then 10 s for the `connect` call. So the retries last about one
+  `reauth_deadline` (300 s by default, roughly a dozen attempts); a longer
+  deadline means more log lines, with no grant at stake. Test:
+  `test_a_cut_off_nodes_retries_end_at_the_reauth_deadline`
+  (`vss_worker/delivery_tests.rs`). One task owning a node's VS-API session
+  and its VSS state was considered and not built: the retry it was meant to
+  end already ends.
 - **The node fences VSS calls by registration (J4b).** The visa service
   can make a node's sender unique when it sends, but not when the node
   receives: a call already written by a worker that has since been
@@ -1633,6 +1649,20 @@ The master plan that sequenced the build is retired; its full text is
   worker's connection at replacement, which cannot recall bytes already
   written. This is a wire change; nodes and the visa service change
   together.
+
+  *The lockout after a wiped store is accepted* (org-zpr/zl-zipline#372;
+  operator decision, 2026-12-22). It rests on one rule: **wiping the state
+  store requires restarting the visa service.** That rules out an old
+  process still running on the wiped store. What remains is an old connect
+  the node received but had not read, which would have to stay unread
+  through a whole rejoin; in `ph` the VSS connection tasks and the VS-API
+  worker that drives the rejoin run on one `LocalSet`, so this is not a
+  realistic case. Not taken: a session epoch from the visa service on the
+  VS-API connect, a second wire change for that same case; the visa service
+  ending the session when a node refuses its current worker as outdated,
+  which adds a way to disconnect nodes for a case that does not arise; and
+  the node stamping each connection with its session, which covers only the
+  unread connect.
 
 - **The housekeeper's deadlines are disconnects (J5a).** The
   authentication sweep (`auth_sweep.rs`) is the housekeeper. One timer: it
@@ -2190,14 +2220,6 @@ The master plan that sequenced the build is retired; its full text is
     flake was the fake store's reads re-taking its fair `RwLock`, which a
     queued writer deadlocked; the service was not at fault.
 
-### Deferred
-
-- **A session epoch from the visa service on the VS-API connect**
-  (org-zpr/zl-zipline#372). Liveness, with no grant at stake; a second wire
-  change.
-- **One task owning a node's VS-API session and its VSS state**
-  (org-zpr/zl-zipline#373). Liveness, with no grant at stake.
-
 ## Implementation status
 
 Implemented, in seven steps on one integration branch, merged into `main`
@@ -2250,7 +2272,6 @@ Left open, each a known limit rather than a hole in the model:
   local store; batch the reads if a deployment's store is remote.
 - **Visa issuance under a busy applier is not measured.** The visa store's
   writes go out fenced, one call at a time.
-- The two items under "Deferred" (org-zpr/zl-zipline#372, #373).
 - Closed, each with its reason under "Attribute refresh" and Design
   decisions: a short-lived answer is refreshed from half its validity, the
   refresh queue goes by validity before address
