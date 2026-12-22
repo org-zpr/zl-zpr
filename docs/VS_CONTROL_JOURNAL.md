@@ -530,6 +530,17 @@ slot could be overtaken at every scan by lower ones coming due
 (org-zpr/zl-zipline#375). An answer that runs out sooner came due sooner,
 so the waiting actor keeps its place.
 
+An entry leaves its queue before its actor is judged, and an actor that still
+needs a refresh is always in a place that will act on it: a queue, in flight,
+or backing off. So each entry is paid for once, however many are queued, and
+a nudge that arrives while its actor is judged is a new entry, never lost
+(org-zpr/zl-zipline#376).
+
+A retry is the exception to the order above. When its backoff ends, a nudged
+actor goes before the other nudged ones, and an actor from the scan before
+the rest of the scan's, live visa or not, until the next scan sorts it back
+in. A retry of an idle actor never goes before a nudged actor.
+
 An answer is refreshed ahead of expiry by a fixed window, so that a visa
 granted on it can still reach its minimum lifetime. A store may vend an
 expiry shorter than that window (an attribute service's own `expires_at`),
