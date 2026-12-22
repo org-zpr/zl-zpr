@@ -1580,10 +1580,11 @@ The master plan that sequenced the build is retired; its full text is
   of 1 s doubling to 30 s. The install that cut the node off also gave every
   connected actor a re-authentication deadline. The node misses it, the
   housekeeper disconnects it, and the disconnect forgets the registration
-  and stops the worker; a connect in progress then still runs out its 10 s
-  timeout. So the retries last about one `reauth_deadline` (300 s by
-  default, roughly a dozen attempts); a longer deadline means more log
-  lines, with no grant at stake. Test:
+  and stops the worker. A connect in progress at that moment first runs out
+  its timeouts, up to 20 s in all: 10 s for the TCP connect and TLS
+  handshake, then 10 s for the `connect` call. So the retries last about one
+  `reauth_deadline` (300 s by default, roughly a dozen attempts); a longer
+  deadline means more log lines, with no grant at stake. Test:
   `test_a_cut_off_nodes_retries_end_at_the_reauth_deadline`
   (`vss_worker/delivery_tests.rs`). One task owning a node's VS-API session
   and its VSS state was considered and not built: the retry it was meant to

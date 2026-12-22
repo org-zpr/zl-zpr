@@ -1034,9 +1034,6 @@ async fn test_a_cut_off_nodes_retries_end_at_the_reauth_deadline() {
         // Leaves several seconds, on a loaded machine too, to see the worker's
         // second attempt, which comes one second after its first.
         let deadline = Duration::from_secs(8);
-        // The deadline is stored in whole Unix seconds, so it can fall up to a
-        // second before `install + deadline`.
-        let earliest = deadline - Duration::from_secs(1);
         let h = Harness::start_with_reauth_deadline(&net, deadline.as_secs()).await;
         let nodes = h.join_all(&net, &["relay", "a"]).await;
         let a = &nodes[1];
@@ -1076,18 +1073,19 @@ async fn test_a_cut_off_nodes_retries_end_at_the_reauth_deadline() {
         assert!(h.actor(a.addr).await.is_some());
         assert!(worker.is_live(), "the resumed worker gave up by itself");
         assert!(
-            installed.elapsed() < earliest,
+            installed.elapsed() < deadline,
             "too slow to observe a before its deadline: {:?}",
             installed.elapsed()
         );
 
-        // At the deadline, the worker ends with a's session.
+        // At the deadline, and not before (it is stored in milliseconds, rounded
+        // up), the worker ends with a's session.
         crate::test_harness::eventually("the cut-off node's worker stops retrying", || async {
             (!worker.is_live()).then_some(())
         })
         .await;
         assert!(
-            installed.elapsed() >= earliest,
+            installed.elapsed() >= deadline,
             "the worker ended {:?} after the install, before the deadline",
             installed.elapsed()
         );
