@@ -30,6 +30,11 @@ pub enum FaultMode {
 pub struct FakeDb {
     store: DashMap<String, Entry>,
 
+    /// How many times each key was modified, raised by [FakeDb::touch] only.
+    /// A count is never reset or removed, not even with its key: a key deleted
+    /// and written again would otherwise come back to a count it had before.
+    writes: DashMap<String, u64>,
+
     // All the operations take read lock except *_atomic ones which take write lock.
     lock: RwLock<()>,
 
@@ -57,13 +62,22 @@ pub struct FakeDb {
     locks: std::sync::Mutex<Vec<LockDescriptor>>,
 }
 
-/// A fenced commit held in flight ([FakeDb::hold_next_commit]): its fence, the
-/// other keys it watches with what they held then, and its ops.
-type HeldCommit = (
-    Vec<(String, Option<String>)>,
-    Vec<(String, Option<String>)>,
-    Vec<DbOp>,
-);
+/// A fenced commit held in flight ([FakeDb::hold_next_commit]).
+struct HeldCommit {
+    fence: Vec<(String, Option<String>)>,
+    /// The keys of the fence and the other keys the commit writes, each once.
+    watched: Vec<WatchedKey>,
+    ops: Vec<DbOp>,
+}
+
+/// A key as it was when a held commit began to watch it.
+struct WatchedKey {
+    key: String,
+    /// Its count in [FakeDb::writes].
+    writes: u64,
+    /// Whether it existed, and had not expired.
+    live: bool,
+}
 
 #[allow(dead_code)]
 struct Entry {
@@ -84,6 +98,7 @@ impl FakeDb {
     pub fn new() -> Self {
         FakeDb {
             store: DashMap::new(),
+            writes: DashMap::new(),
             lock: RwLock::new(()),
             set_ex_fault: std::sync::Mutex::new(FaultMode::None),
             del_fault: std::sync::Mutex::new(FaultMode::None),
@@ -108,21 +123,21 @@ impl FakeDb {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Land the commit [FakeDb::hold_next_commit] held: it is checked against
-    /// its fence and applied now, as a late EXEC would be, past any fault
-    /// injected since.
+    /// Land the commit [FakeDb::hold_next_commit] held: it is checked and
+    /// applied now, as a late EXEC would be, past any fault injected since.
+    /// It lands only if no key it watches, those of its fence included, was
+    /// modified ([FakeDb::touch]) or expired since the hold; otherwise it
+    /// answers [Fenced::Aborted]. The fence's values are checked after that,
+    /// so a commit whose fence was already wrong at the hold answers
+    /// [Fenced::Moved] if no key it watches changed since. Neither applies
+    /// anything.
     ///
     /// ## Panics
     /// No commit is held.
     #[allow(dead_code)]
     pub async fn land_held(&self) -> DbResult<Fenced> {
-        let (fence, watched, ops) = self.held.lock().unwrap().take().expect("a held commit");
-        for (key, held) in &watched {
-            if self.get_with_lock(key)? != *held {
-                return Ok(Fenced::Aborted);
-            }
-        }
-        self.exec_past_faults(&ops, Some(&fence), FaultMode::None)
+        let held = self.held.lock().unwrap().take().expect("a held commit");
+        self.exec_past_faults(&held.ops, Some(&held.fence), &held.watched, FaultMode::None)
             .await
     }
 
@@ -249,6 +264,14 @@ fn wrong_type_err() -> redis::RedisError {
     )
 }
 
+/// The error a real server returns for an HSET with no field.
+fn empty_hset_err() -> redis::RedisError {
+    redis::make_extension_error(
+        "ERR".to_string(),
+        Some("wrong number of arguments for 'hset' command".to_string()),
+    )
+}
+
 impl Entry {
     #[allow(dead_code)]
     fn new(value: FakeDbValue) -> Self {
@@ -265,10 +288,69 @@ impl Entry {
             exp: Instant::now() + std::time::Duration::from_secs(seconds),
         }
     }
+
+    /// Whether the entry has not expired.
+    fn is_live(&self) -> bool {
+        Instant::now() <= self.exp
+    }
 }
 
 #[allow(dead_code)]
 impl FakeDb {
+    /// Count a modification of `key`, under the caller's lock. Every write to
+    /// the store calls this exactly when ValKey would mark the key modified,
+    /// which aborts a transaction that WATCHes it. Measured on ValKey 9.0.6:
+    ///
+    /// | Aborts the transaction            | Lets it land                     |
+    /// |-----------------------------------|----------------------------------|
+    /// | SET, same value                   | no write                         |
+    /// | HSET, same value                  | HSETNX, field already present    |
+    /// | DEL, key exists                   | DEL, key absent                  |
+    /// | EXPIRE, key exists                | EXPIRE, key absent               |
+    /// | FLUSHDB, key existed              | FLUSHDB, key absent              |
+    /// | the key expires after the WATCH   | HDEL, field absent               |
+    /// |                                   | SADD, member already present     |
+    /// |                                   | SREM, member absent              |
+    ///
+    /// Absent includes a key that had expired by the WATCH, and a hash or set
+    /// that had lost its last entry: a DEL of it lets the transaction land,
+    /// and an HSETNX that makes it anew aborts it.
+    ///
+    /// An expiry is not a write, so it is not counted here:
+    /// [FakeDb::is_modified] checks for it.
+    fn touch(&self, key: &str) {
+        *self.writes.entry(key.to_string()).or_default() += 1;
+    }
+
+    /// `key` as it is now, for a commit that begins to watch it, under the
+    /// caller's lock.
+    fn watch(&self, key: &str) -> WatchedKey {
+        WatchedKey {
+            key: key.to_string(),
+            writes: self.writes.get(key).map_or(0, |count| *count),
+            live: self.is_live(key),
+        }
+    }
+
+    /// Whether the key was modified, or expired, since it was `watched`, under
+    /// the caller's lock.
+    fn is_modified(&self, watched: &WatchedKey) -> bool {
+        let now = self.watch(&watched.key);
+        now.writes != watched.writes || (watched.live && !now.live)
+    }
+
+    /// Whether `key` exists and has not expired, under the caller's lock.
+    fn is_live(&self, key: &str) -> bool {
+        self.store.get(key).is_some_and(|entry| entry.is_live())
+    }
+
+    /// Remove the entry of `key` if it has expired, under the caller's lock.
+    /// The key was gone already, so this is not a write and is not counted. A
+    /// write calls it first, to act on an absent key as ValKey does.
+    fn remove_if_expired(&self, key: &str) {
+        self.store.remove_if(key, |_, entry| !entry.is_live());
+    }
+
     /// As [DbConnection::exists], under the caller's lock, with its injected
     /// fault: a read checks existence through this, never through `exists`,
     /// which takes the lock again. The lock is fair, so a second read waits
@@ -282,14 +364,7 @@ impl FakeDb {
     }
 
     async fn exists_with_lock(&self, key: &str) -> DbResult<bool> {
-        if let Some(entry) = self.store.get(key) {
-            if Instant::now() > entry.exp {
-                drop(entry);
-                self.store.remove(key);
-                return Ok(false);
-            }
-            return Ok(true);
-        }
+        self.remove_if_expired(key);
         Ok(self.store.contains_key(key))
     }
 
@@ -343,20 +418,24 @@ impl FakeDb {
         if keyed == FaultMode::Reject || *self.set_ex_fault.lock().unwrap() == FaultMode::Reject {
             return Err(injected_fault_err());
         }
-        self.exec_past_faults(ops, fence, keyed).await
+        self.exec_past_faults(ops, fence, &[], keyed).await
     }
 
-    /// [Self::exec] once its `Reject` faults are passed: check the fence and
-    /// apply `ops` under one write lock, then answer as the `keyed` fault
-    /// says.
+    /// [Self::exec] once its `Reject` faults are passed: check the keys a held
+    /// commit `watched` (none for any other commit) and the fence, and apply
+    /// `ops`, under one write lock, then answer as the `keyed` fault says.
     async fn exec_past_faults(
         &self,
         ops: &[DbOp],
         fence: Option<&[(String, Option<String>)]>,
+        watched: &[WatchedKey],
         keyed: FaultMode,
     ) -> DbResult<Fenced> {
         use std::sync::atomic::Ordering::SeqCst;
         let _wlock = self.lock.write().await;
+        if watched.iter().any(|key| self.is_modified(key)) {
+            return Ok(Fenced::Aborted);
+        }
         if let Some(fence) = fence {
             let fired = self
                 .watch_fires
@@ -370,6 +449,14 @@ impl FakeDb {
                     return Ok(Fenced::Moved);
                 }
             }
+        }
+        // ValKey refuses an HSET with no field as it is queued, and then runs
+        // none of the transaction.
+        let has_empty_hset = ops.iter().any(
+            |op| matches!(op, DbOp::HSetMultiple { field_values, .. } if field_values.is_empty()),
+        );
+        if has_empty_hset {
+            return Err(empty_hset_err());
         }
         // EXEC runs every queued command even when one fails (a key of the
         // wrong type), and reports the failure after: so does this.
@@ -396,7 +483,7 @@ impl FakeDb {
     /// The string at `key`, if any, under the caller's lock.
     fn get_with_lock(&self, key: &str) -> DbResult<Option<String>> {
         match self.store.get(key) {
-            Some(entry) if Instant::now() <= entry.exp => match &entry.value {
+            Some(entry) if entry.is_live() => match &entry.value {
                 FakeDbValue::Str(s) => Ok(Some(s.clone())),
                 FakeDbValue::Bin(b) => Ok(Some(String::from_utf8_lossy(b).to_string())),
                 _ => Err(wrong_type_err()),
@@ -405,8 +492,13 @@ impl FakeDb {
         }
     }
 
+    /// Delete a key without taking the outer lock (caller holds it). An
+    /// absent key is a no-op.
     async fn del_with_lock(&self, key: &str) -> DbResult<()> {
-        self.store.remove(key);
+        self.remove_if_expired(key);
+        if self.store.remove(key).is_some() {
+            self.touch(key);
+        }
         Ok(())
     }
 
@@ -416,26 +508,42 @@ impl FakeDb {
             key.to_string(),
             Entry::new(FakeDbValue::Bin(value.to_vec())),
         );
+        self.touch(key);
         Ok(())
     }
 
     /// Remove a hash field without taking the outer lock (caller holds it).
-    /// An absent field or key is a no-op, as in redis HDEL.
+    /// An absent field or key is a no-op, as in redis HDEL. A hash left with
+    /// no field is removed.
     fn hdel_with_lock(&self, key: &str, field: &str) -> DbResult<()> {
-        if let Some(entry) = self.store.get(key) {
-            match &entry.value {
-                FakeDbValue::Hash(h) => {
-                    h.remove(field);
-                    Ok(())
-                }
-                _ => Err(wrong_type_err()),
-            }
-        } else {
-            Ok(())
+        self.remove_if_expired(key);
+        let removed = match self.store.get(key) {
+            Some(entry) => match &entry.value {
+                FakeDbValue::Hash(h) => h.remove(field).is_some(),
+                _ => return Err(wrong_type_err()),
+            },
+            None => false,
+        };
+        if removed {
+            self.remove_if_emptied(key);
+            self.touch(key);
         }
+        Ok(())
+    }
+
+    /// Remove `key` if it is a hash or set that has lost its last entry, as
+    /// ValKey does, under the caller's lock. The caller counts the write that
+    /// emptied it.
+    fn remove_if_emptied(&self, key: &str) {
+        self.store.remove_if(key, |_, entry| match &entry.value {
+            FakeDbValue::Hash(h) => h.is_empty(),
+            FakeDbValue::Set(s) => s.is_empty(),
+            FakeDbValue::Str(_) | FakeDbValue::Bin(_) => false,
+        });
     }
 
     async fn hset_with_lock(&self, key: &str, field: &str, value: &str) -> DbResult<()> {
+        self.remove_if_expired(key);
         let entry = self
             .store
             .entry(key.to_string())
@@ -443,17 +551,24 @@ impl FakeDb {
         match &entry.value {
             FakeDbValue::Hash(h) => {
                 h.insert(field.to_string(), value.to_string());
+                self.touch(key);
                 Ok(())
             }
             _ => Err(wrong_type_err()),
         }
     }
 
+    /// Set several hash fields without taking the outer lock (caller holds
+    /// it). No field at all is an error that writes nothing, as in ValKey.
     async fn hset_multiple_with_lock(
         &self,
         key: &str,
         field_values: &[(String, String)],
     ) -> DbResult<()> {
+        if field_values.is_empty() {
+            return Err(empty_hset_err());
+        }
+        self.remove_if_expired(key);
         let entry = self
             .store
             .entry(key.to_string())
@@ -463,6 +578,7 @@ impl FakeDb {
                 for (field, value) in field_values {
                     h.insert(field.to_string(), value.to_string());
                 }
+                self.touch(key);
                 Ok(())
             }
             _ => Err(wrong_type_err()),
@@ -472,13 +588,16 @@ impl FakeDb {
     /// Add a member to a set, creating the set if it does not exist, without
     /// taking the outer lock (caller holds it).
     fn sadd_with_lock(&self, key: &str, member: &str) -> DbResult<()> {
+        self.remove_if_expired(key);
         let entry = self
             .store
             .entry(key.to_string())
             .or_insert_with(|| Entry::new(FakeDbValue::Set(DashSet::new())));
         match &entry.value {
             FakeDbValue::Set(s) => {
-                s.insert(member.to_string());
+                if s.insert(member.to_string()) {
+                    self.touch(key);
+                }
                 Ok(())
             }
             _ => Err(wrong_type_err()),
@@ -488,6 +607,7 @@ impl FakeDb {
     /// Set a hash field only if it is absent, without taking the outer lock
     /// (caller holds it). Returns true when this call set it.
     fn hset_nx_with_lock(&self, key: &str, field: &str, value: &str) -> DbResult<bool> {
+        self.remove_if_expired(key);
         let entry = self
             .store
             .entry(key.to_string())
@@ -499,40 +619,46 @@ impl FakeDb {
                     set_by_this_call = true;
                     value.to_string()
                 });
+                if set_by_this_call {
+                    self.touch(key);
+                }
                 Ok(set_by_this_call)
             }
             _ => Err(wrong_type_err()),
         }
     }
 
-    /// Remove a member from a set.
+    /// Remove a member from a set without taking the outer lock (caller holds
+    /// it). An absent member or key is a no-op. A set left with no member is
+    /// removed.
     async fn srem_with_lock(&self, key: &str, member: &str) -> DbResult<()> {
-        if !self.exists_with_lock(key).await? {
-            return Ok(());
+        self.remove_if_expired(key);
+        let removed = match self.store.get(key) {
+            Some(entry) => match &entry.value {
+                FakeDbValue::Set(s) => s.remove(member).is_some(),
+                _ => return Err(wrong_type_err()),
+            },
+            None => false,
+        };
+        if removed {
+            self.remove_if_emptied(key);
+            self.touch(key);
         }
-        if let Some(entry) = self.store.get(key) {
-            match &entry.value {
-                FakeDbValue::Set(s) => {
-                    s.remove(member);
-                    Ok(())
-                }
-                _ => Err(wrong_type_err()),
-            }
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
+    /// Set a key's lifetime without taking the outer lock (caller holds it).
+    /// An absent key is a no-op; a lifetime of zero or less deletes the key.
     async fn expire_with_lock(&self, key: &str, seconds: i64) -> DbResult<()> {
         if !self.exists_with_lock(key).await? {
             return Ok(());
         }
         if seconds <= 0 {
-            self.store.remove(key);
-            return Ok(());
+            return self.del_with_lock(key).await;
         }
         if let Some(mut entry) = self.store.get_mut(key) {
             entry.exp = Instant::now() + std::time::Duration::from_secs(seconds as u64);
+            self.touch(key);
         }
         Ok(())
     }
@@ -563,6 +689,7 @@ impl DbConnection for FakeDb {
             key.to_string(),
             Entry::new(FakeDbValue::Str(value.to_string())),
         );
+        self.touch(key);
         Ok(())
     }
 
@@ -580,6 +707,7 @@ impl DbConnection for FakeDb {
             key.to_string(),
             Entry::new_ex(FakeDbValue::Str(value.to_string()), seconds),
         );
+        self.touch(key);
         if fault == FaultMode::ApplyThenError {
             return Err(injected_fault_err());
         }
@@ -618,6 +746,7 @@ impl DbConnection for FakeDb {
             key.to_string(),
             Entry::new_ex(FakeDbValue::Bin(value.to_vec()), seconds),
         );
+        self.touch(key);
         Ok(())
     }
 
@@ -796,6 +925,7 @@ impl DbConnection for FakeDb {
     /// Increment number stored at key by `by` amount. If key does not exist, it is set to 0 before incrementing.
     async fn incr(&self, key: &str, by: u64) -> DbResult<u64> {
         let _rlock = self.lock.read().await;
+        self.remove_if_expired(key);
         let mut entry = self
             .store
             .entry(key.to_string())
@@ -810,6 +940,7 @@ impl DbConnection for FakeDb {
                 })?;
                 num += by;
                 entry.value = FakeDbValue::Str(num.to_string());
+                self.touch(key);
                 if self.key_fault_for(key) == FaultMode::ApplyThenErrorOnce {
                     self.key_fault.lock().unwrap().take();
                     return Err(injected_fault_err());
@@ -845,11 +976,18 @@ impl DbConnection for FakeDb {
             .hold_next
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            let watched = written
+            let _rlock = self.lock.read().await;
+            // A key can be both in the fence and written: watch it once.
+            let keys: HashSet<&str> = fence
                 .iter()
-                .map(|key| Ok((key.to_string(), self.get_with_lock(key)?)))
-                .collect::<DbResult<_>>()?;
-            *self.held.lock().unwrap() = Some((fence.to_vec(), watched, ops.to_vec()));
+                .map(|(key, _)| key.as_str())
+                .chain(written.iter().copied())
+                .collect();
+            *self.held.lock().unwrap() = Some(HeldCommit {
+                fence: fence.to_vec(),
+                watched: keys.into_iter().map(|key| self.watch(key)).collect(),
+                ops: ops.to_vec(),
+            });
             return Err(injected_fault_err());
         }
         self.exec(ops, Some(fence)).await
@@ -862,7 +1000,7 @@ impl DbConnection for FakeDb {
         let mut types = Vec::with_capacity(keys.len());
         for key in keys {
             let kind = match self.store.get(key) {
-                Some(entry) if Instant::now() <= entry.exp => match entry.value {
+                Some(entry) if entry.is_live() => match entry.value {
                     FakeDbValue::Str(_) | FakeDbValue::Bin(_) => "string",
                     FakeDbValue::Hash(_) => "hash",
                     FakeDbValue::Set(_) => "set",
@@ -899,6 +1037,9 @@ impl DbConnection for FakeDb {
 
     async fn clear_state(&self) -> DbResult<()> {
         let _wlock = self.lock.write().await;
+        for entry in self.store.iter().filter(|entry| entry.is_live()) {
+            self.touch(entry.key());
+        }
         self.store.clear();
         Ok(())
     }
@@ -919,6 +1060,7 @@ impl DbConnection for FakeDb {
                 exp: Instant::now() + desc.timeout,
             },
         );
+        self.touch(desc.key());
         self.locks
             .lock()
             .expect("fake lock list poisoned")
@@ -935,6 +1077,7 @@ impl DbConnection for FakeDb {
         }
         if let Some(mut entry) = self.store.get_mut(desc.key()) {
             entry.exp = Instant::now() + desc.timeout;
+            self.touch(desc.key());
         }
         Ok(true)
     }
@@ -947,6 +1090,7 @@ impl DbConnection for FakeDb {
             None => Ok(true),
             Some(held) if held == desc.value() => {
                 self.store.remove(desc.key());
+                self.touch(desc.key());
                 Ok(true)
             }
             Some(_) => Ok(false),
@@ -961,7 +1105,7 @@ impl FakeDb {
     /// If the lock key holds something other than a string.
     fn live_lock_value(&self, desc: &LockDescriptor) -> Option<String> {
         let entry = self.store.get(desc.key())?;
-        if entry.exp < Instant::now() {
+        if !entry.is_live() {
             return None;
         }
         match &entry.value {
@@ -1317,5 +1461,296 @@ mod test {
         let db = FakeDb::new();
         let lock = make_lock("owner-a");
         assert!(db.release_lock(&lock).await.unwrap());
+    }
+
+    // --- hold_next_commit, land_held (what aborts a late EXEC) ---
+
+    /// Hold a commit on `fence` and `written` in flight. Once it lands it
+    /// sets the key "landed".
+    async fn hold(db: &FakeDb, fence: &[(String, Option<String>)], written: &[&str]) {
+        let op = DbOp::SetBin {
+            key: "landed".to_string(),
+            value: b"v".to_vec(),
+        };
+        db.hold_next_commit();
+        let unanswered = db.fenced_commit(fence, written, &[op]).await;
+        assert!(unanswered.is_err(), "a held commit gets no reply");
+    }
+
+    /// Land the commit [hold] held, and check that it applied if and only if
+    /// it says so.
+    async fn land(db: &FakeDb) -> Fenced {
+        let outcome = db.land_held().await.unwrap();
+        let applied = db.exists("landed").await.unwrap();
+        assert_eq!(applied, outcome == Fenced::Landed, "{outcome:?}");
+        outcome
+    }
+
+    /// A store with one key of each kind: the string "k", the hash "h" with
+    /// the field "f", and the set "s" with the member "m".
+    async fn store_with_each_kind() -> FakeDb {
+        let db = FakeDb::new();
+        db.set("k", "v").await.unwrap();
+        db.hset("h", "f", "v").await.unwrap();
+        db.sadd("s", "m").await.unwrap();
+        db
+    }
+
+    /// Writing the value a watched key already holds aborts the commit.
+    #[tokio::test]
+    async fn test_held_commit_aborts_on_a_same_value_rewrite() {
+        let db = store_with_each_kind().await;
+        hold(&db, &[], &["k"]).await;
+        db.set("k", "v").await.unwrap();
+        assert_eq!(land(&db).await, Fenced::Aborted);
+    }
+
+    /// A watched key that changed and changed back aborts the commit, also
+    /// when it was deleted (alone or with the whole store) in between.
+    #[tokio::test]
+    async fn test_held_commit_aborts_on_a_change_and_back() {
+        for between in ["rewrite", "delete", "clear"] {
+            let db = store_with_each_kind().await;
+            hold(&db, &[], &["k"]).await;
+            match between {
+                "rewrite" => db.set("k", "other").await.unwrap(),
+                "delete" => db.del("k").await.unwrap(),
+                _ => db.clear_state().await.unwrap(),
+            }
+            db.set("k", "v").await.unwrap();
+            assert_eq!(land(&db).await, Fenced::Aborted, "{between}");
+        }
+    }
+
+    /// A hash can be watched, and a rewrite of a field with its own value
+    /// aborts the commit.
+    #[tokio::test]
+    async fn test_held_commit_aborts_on_a_hash_rewrite() {
+        let db = store_with_each_kind().await;
+        hold(&db, &[], &["h"]).await;
+        db.hset("h", "f", "v").await.unwrap();
+        assert_eq!(land(&db).await, Fenced::Aborted);
+    }
+
+    /// The fence's keys are watched as the written ones are: a renewal of the
+    /// instance lock, or a rewrite of the log position, aborts the commit
+    /// though the fence's values still hold.
+    #[tokio::test]
+    async fn test_held_commit_aborts_on_a_write_to_its_fence() {
+        for write in ["renewal", "position"] {
+            let db = FakeDb::new();
+            let lock = make_lock("owner-a");
+            db.acquire_lock(&lock).await.unwrap();
+            db.set("position", "7").await.unwrap();
+            let fence = [
+                (lock.key().to_string(), Some(lock.value().to_string())),
+                ("position".to_string(), Some("7".to_string())),
+            ];
+            hold(&db, &fence, &["position"]).await;
+            match write {
+                "renewal" => assert!(db.renew_lock(&lock).await.unwrap()),
+                _ => db.set("position", "7").await.unwrap(),
+            }
+            assert_eq!(land(&db).await, Fenced::Aborted, "{write}");
+        }
+    }
+
+    /// A commit held with a fence that was already wrong still answers that
+    /// the fence moved.
+    #[tokio::test]
+    async fn test_held_commit_with_a_wrong_fence_moved() {
+        let db = store_with_each_kind().await;
+        hold(&db, &[("k".to_string(), None)], &[]).await;
+        assert_eq!(land(&db).await, Fenced::Moved);
+    }
+
+    /// A watched key that expires aborts the commit, though nothing wrote it,
+    /// whether or not a read has removed the expired entry.
+    #[tokio::test(start_paused = true)]
+    async fn test_held_commit_aborts_when_a_watched_key_expires() {
+        for read_after_expiry in [false, true] {
+            let db = FakeDb::new();
+            db.set_ex("k", "v", 1).await.unwrap();
+            hold(&db, &[], &["k"]).await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+            if read_after_expiry {
+                assert_eq!(db.get("k").await.unwrap(), None);
+            }
+            assert_eq!(land(&db).await, Fenced::Aborted);
+        }
+    }
+
+    /// Each command that changes a watched key aborts the commit, and none
+    /// that changes nothing does ([FakeDb::touch] has the table).
+    #[tokio::test]
+    async fn test_held_commit_aborts_only_on_a_change() {
+        let text = |s: &str| s.to_string();
+        let del = |key: &str| DbOp::Del(text(key));
+        let expire = |key: &str| DbOp::ExpireAt {
+            key: text(key),
+            at: std::time::SystemTime::now() + Duration::from_secs(60),
+        };
+        let hset_nx = |field: &str| DbOp::HSetNx {
+            hash_key: text("h"),
+            field: text(field),
+            value: text("v"),
+        };
+        let hset_multiple = DbOp::HSetMultiple {
+            hash_key: text("h"),
+            field_values: vec![(text("f"), text("v"))],
+        };
+        let hdel = |field: &str| DbOp::HDel {
+            hash_key: text("h"),
+            field: text(field),
+        };
+        let sadd = |member: &str| DbOp::SAdd {
+            set_key: text("s"),
+            member: text(member),
+        };
+        let srem = |member: &str| DbOp::SRem {
+            set_key: text("s"),
+            member: text(member),
+        };
+        let set_bin = DbOp::SetBin {
+            key: text("k"),
+            value: b"v".to_vec(),
+        };
+        let cases = [
+            ("no write", vec![], Fenced::Landed),
+            ("DEL, absent key", vec![del("none")], Fenced::Landed),
+            ("EXPIRE, absent key", vec![expire("none")], Fenced::Landed),
+            ("HSETNX, field present", vec![hset_nx("f")], Fenced::Landed),
+            ("HDEL, absent field", vec![hdel("none")], Fenced::Landed),
+            ("SADD, member present", vec![sadd("m")], Fenced::Landed),
+            ("SREM, absent member", vec![srem("none")], Fenced::Landed),
+            ("SET", vec![set_bin], Fenced::Aborted),
+            ("DEL", vec![del("k")], Fenced::Aborted),
+            ("EXPIRE", vec![expire("k")], Fenced::Aborted),
+            ("HSETNX", vec![hset_nx("new")], Fenced::Aborted),
+            ("HSET, many", vec![hset_multiple], Fenced::Aborted),
+            ("HDEL", vec![hdel("f")], Fenced::Aborted),
+            ("SADD", vec![sadd("new")], Fenced::Aborted),
+            ("SREM", vec![srem("m")], Fenced::Aborted),
+        ];
+        for (command, ops, expected) in cases {
+            let db = store_with_each_kind().await;
+            hold(&db, &[], &["k", "h", "s", "none"]).await;
+            db.atomic_pipeline(&ops).await.unwrap();
+            assert_eq!(land(&db).await, expected, "{command}");
+        }
+    }
+
+    /// Clearing the store counts for the keys it held, and for no other.
+    #[tokio::test]
+    async fn test_held_commit_and_a_cleared_store() {
+        for (key, expected) in [("k", Fenced::Aborted), ("none", Fenced::Landed)] {
+            let db = store_with_each_kind().await;
+            hold(&db, &[], &[key]).await;
+            db.clear_state().await.unwrap();
+            assert_eq!(land(&db).await, expected, "{key}");
+        }
+    }
+
+    /// An instance-lock call that is refused writes nothing, so it lets the
+    /// commit land; a release, or a take-over by a later process, aborts it.
+    #[tokio::test]
+    async fn test_held_commit_and_the_instance_lock() {
+        let cases = [
+            ("refused calls", Fenced::Landed),
+            ("release", Fenced::Aborted),
+            ("take over", Fenced::Aborted),
+        ];
+        for (call, expected) in cases {
+            let db = FakeDb::new();
+            let (lock, other) = (make_lock("owner-a"), make_lock("owner-b"));
+            db.acquire_lock(&lock).await.unwrap();
+            hold(&db, &[], &[lock.key()]).await;
+            match call {
+                "refused calls" => {
+                    let refused = db.acquire_lock(&other).await.unwrap();
+                    assert_eq!(refused, LockAcquired::Refused);
+                    assert!(!db.renew_lock(&other).await.unwrap());
+                    assert!(!db.release_lock(&other).await.unwrap());
+                }
+                "release" => assert!(db.release_lock(&lock).await.unwrap()),
+                _ => {
+                    let taken = db.acquire_lock(&make_lock("owner-a")).await.unwrap();
+                    assert_eq!(taken, LockAcquired::TakenOver);
+                }
+            }
+            assert_eq!(land(&db).await, expected, "{call}");
+        }
+    }
+
+    /// The writes with no pipeline op of their own count too: a counter
+    /// raised, and a value set with a lifetime.
+    #[tokio::test]
+    async fn test_held_commit_aborts_on_the_other_writes() {
+        for write in ["incr", "set_ex", "set_bin_ex"] {
+            let db = FakeDb::new();
+            db.set("k", "1").await.unwrap();
+            hold(&db, &[], &["k"]).await;
+            match write {
+                "incr" => assert_eq!(db.incr("k", 1).await.unwrap(), 2),
+                "set_ex" => db.set_ex("k", "1", 60).await.unwrap(),
+                _ => db.set_bin_ex("k", b"1", 60).await.unwrap(),
+            }
+            assert_eq!(land(&db).await, Fenced::Aborted, "{write}");
+        }
+    }
+
+    /// A key already gone at the hold is absent, whatever entry the fake
+    /// still keeps for it: deleting it changes nothing, and adding to it
+    /// makes a new key.
+    #[tokio::test(start_paused = true)]
+    async fn test_held_commit_and_a_key_already_expired() {
+        for (command, expected) in [("DEL", Fenced::Landed), ("HSETNX", Fenced::Aborted)] {
+            let db = store_with_each_kind().await;
+            db.expire("h", 1).await.unwrap();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            hold(&db, &[], &["h"]).await;
+            match command {
+                "DEL" => db.del("h").await.unwrap(),
+                _ => assert!(db.hset_nx("h", "f", "v").await.unwrap()),
+            }
+            assert_eq!(land(&db).await, expected, "{command}");
+        }
+    }
+
+    /// A hash or set that loses its last entry is gone, so deleting it then
+    /// changes nothing.
+    #[tokio::test]
+    async fn test_held_commit_and_an_emptied_key() {
+        let db = store_with_each_kind().await;
+        db.hdel("h", "f").await.unwrap();
+        let srem = DbOp::SRem {
+            set_key: "s".to_string(),
+            member: "m".to_string(),
+        };
+        db.atomic_pipeline(&[srem]).await.unwrap();
+        hold(&db, &[], &["h", "s"]).await;
+        db.del("h").await.unwrap();
+        db.del("s").await.unwrap();
+        assert_eq!(land(&db).await, Fenced::Landed);
+    }
+
+    /// An HSET with no field is refused, as ValKey refuses it: it writes
+    /// nothing, makes no empty hash, and lets the commit land.
+    #[tokio::test]
+    async fn test_held_commit_and_a_refused_empty_hset() {
+        let db = store_with_each_kind().await;
+        hold(&db, &[], &["h", "none"]).await;
+        assert!(db.hset_multiple("h", &[]).await.is_err());
+        assert!(db.hset_multiple("none", &[]).await.is_err());
+        // In a pipeline it is refused as it is queued, so no op applies.
+        let del = DbOp::Del("h".to_string());
+        let empty = DbOp::HSetMultiple {
+            hash_key: "none".to_string(),
+            field_values: vec![],
+        };
+        assert!(db.atomic_pipeline(&[del, empty]).await.is_err());
+        assert!(db.exists("h").await.unwrap());
+        assert!(!db.exists("none").await.unwrap());
+        assert_eq!(land(&db).await, Fenced::Landed);
     }
 }
