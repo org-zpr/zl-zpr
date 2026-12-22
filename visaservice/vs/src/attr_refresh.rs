@@ -864,7 +864,7 @@ mod tests {
         ) -> Result<Vec<Attribute>, ServiceError> {
             let panics = self
                 .panics
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 });
             assert!(panics.is_err(), "a lookup that panics");
