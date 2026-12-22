@@ -31,6 +31,7 @@ pub struct PolicyIdentifier {
     pub vinst: u64,
 }
 
+#[derive(Clone)]
 pub struct PolicyRepo {
     db: Arc<dyn DbConnection>,
 }
@@ -38,6 +39,33 @@ pub struct PolicyRepo {
 impl PolicyRepo {
     pub fn new(db: Arc<dyn DbConnection>) -> Self {
         PolicyRepo { db }
+    }
+
+    /// The store ops that make `loaded` the current policy, at its vinst, in
+    /// one transaction: its container, and the current pointer with its hash,
+    /// vinst and time. For a policy install's commit (`journal::install`).
+    /// Only `SET` and `HSET`, on keys of the families [Self::set_current_policy]
+    /// writes, so none can fail inside a commit on a sound store.
+    ///
+    /// ## Errors
+    /// The container cannot be hashed.
+    pub fn current_policy_ops(loaded: &LoadedPolicy) -> Result<Vec<DbOp>, StoreError> {
+        let phash = loaded.hash_container_bytes()?;
+        let key_current = format!("{KEY_POLICY}:current");
+        let field = |field: &str, value: String| DbOp::HSet {
+            hash_key: key_current.clone(),
+            field: field.to_string(),
+            value,
+        };
+        Ok(vec![
+            DbOp::SetBin {
+                key: format!("{KEY_POLICIES}:{phash}:container"),
+                value: loaded.container().as_bytes().to_vec(),
+            },
+            field("phash", phash.clone()),
+            field("vinst", loaded.policy().vinst().to_string()),
+            field("ctime", db::gen_timestamp()),
+        ])
     }
 
     /// Set the current policy information into the database. Unless

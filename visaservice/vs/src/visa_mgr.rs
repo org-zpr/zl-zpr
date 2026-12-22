@@ -20,6 +20,7 @@ use crate::visa_policy::{
     PolicyOutcome, docking_node_for_addr, evaluate_against_policy, route_for_allow,
 };
 
+use libeval::actor::Actor;
 use libeval::eval_result::{Direction, Hit};
 use libeval::policy::Policy;
 use libeval::route::{LinkId, NodeId, Route};
@@ -30,6 +31,11 @@ use zpr::vsapi_types::{
 };
 
 use tracing::info;
+
+/// Why [VisaMgr::check_commit_overlap] refuses a visa: an operation that can invalidate it
+/// overlapped its request ([crate::journal::mark]).
+pub(crate) const OVERLAPPED_AT_COMMIT: &str =
+    "an operation that can revoke it ran while it was issued";
 
 #[derive(Clone)]
 pub struct VisaMgr {
@@ -126,6 +132,106 @@ enum VCtx {
     Egress,
 }
 
+/// Build the visa `visa_id` for `pdesc` as `hit` allows it, requested by `requesting_node`,
+/// with its metadata: its dock PEP (any client port for a bidirectional flow), `path`, the
+/// policy generation and ZPL that allowed it, and its expiry. Pure: the caller stores it
+/// ([VisaMgr::create_visa], or a bootstrap operation's commit, [VisaMgr::bootstrap_visa]).
+#[allow(clippy::too_many_arguments)]
+fn build_visa(
+    visa_id: u64,
+    session_key: KeySet,
+    requesting_node: &IpAddr,
+    pdesc: &PacketDesc,
+    hit: &Hit,
+    path: Option<Vec<IpAddr>>,
+    source_zpl: impl Into<String>,
+    policy_version: u64,
+    vinst: u64,
+    expiration_time: SystemTime,
+) -> Result<VisaWithMetadata, ServiceError> {
+    let (source_port, dest_port) = match pdesc.five_tuple.l4_protocol {
+        ip_proto::TCP | ip_proto::UDP => {
+            if pdesc.comm_flags == CommFlag::BiDirectional {
+                match hit.direction {
+                    Direction::Forward => {
+                        // client->server, allow any source port.
+                        (0, pdesc.five_tuple.dest_port)
+                    }
+                    Direction::Reverse => {
+                        // server->client, allow any dest port.
+                        (pdesc.five_tuple.source_port, 0)
+                    }
+                }
+            } else {
+                // unidirectional, exact ports.
+                // TODO: What is ReRequest flag?
+                (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port)
+            }
+        }
+        ip_proto::IPV6_ICMP => {
+            // icmp type/code in ports
+            (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port)
+        }
+        _ => {
+            return Err(ServiceError::Internal(format!(
+                "unsupported protocol for visa: {}",
+                pdesc.five_tuple.l4_protocol
+            )));
+        }
+    };
+
+    let pep = match pdesc.five_tuple.l4_protocol {
+        ip_proto::TCP => DockPepType::TCP(TcpUdpPep::new(
+            source_port,
+            dest_port,
+            ep_from_dir(&hit.direction),
+        )),
+        ip_proto::UDP => DockPepType::UDP(TcpUdpPep::new(
+            source_port,
+            dest_port,
+            ep_from_dir(&hit.direction),
+        )),
+        ip_proto::IPV6_ICMP => DockPepType::ICMP(IcmpPep::new(source_port as u8, dest_port as u8)),
+
+        _ => unreachable!(), // already handled above
+    };
+
+    let mut metadata = db::VisaMetadata::new(
+        requesting_node.clone(),
+        policy_version,
+        vinst,
+        source_zpl.into(),
+        hit.direction,
+        path,
+        pdesc,
+    );
+    if let Some(sig) = hit.signal.as_ref() {
+        metadata.signal_msgs.push(sig.message.clone());
+    }
+
+    let pep = DockPep {
+        pep,
+        source_addr: pdesc.five_tuple.source_addr.clone(),
+        dest_addr: pdesc.five_tuple.dest_addr.clone(),
+        session_key,
+    };
+
+    let visa = Visa {
+        issuer_id: visa_id,
+        config: 0,
+        expires: expiration_time,
+        visa_type: VisaType::Full,
+        dock_pep: Some(pep),
+        fwd_pep: None,
+        cons: None,
+        // Per node: set when the visa is actualized for each node on its path
+        // (see [VisaMgr::actualize_visa_for_target_node]).
+        prev_hop: None,
+    };
+
+    Ok(VisaWithMetadata::new(visa, metadata))
+}
+
 /// Outcome of re-checking an existing visa against a newer policy snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisaRecheck {
@@ -164,8 +270,93 @@ async fn path_for_flow(
             "cannot orient visa path: source {source_addr} is not docked to any node"
         )));
     };
+    path_from_ingress(asm, ingress, route)
+}
+
+/// [path_for_flow] for a source whose docking node `ingress` the caller has
+/// resolved already. Reads memory only.
+fn path_from_ingress(
+    asm: &Assembly,
+    ingress: IpAddr,
+    route: &Route,
+) -> Result<Option<Vec<IpAddr>>, ServiceError> {
+    if !matches!(route.kind, libeval::route::RouteKind::Multihop) {
+        return Ok(None);
+    }
     let node_id_path = asm.topo_mgr.route_to_path(route, &NodeId(ingress))?;
     Ok(Some(node_id_path.into_iter().map(|id| id.into()).collect()))
+}
+
+/// Judge one live visa against `psnap` with the actors as held, and no I/O:
+/// the per-visa verdict of a journal plan that revokes the visas its own
+/// change invalidates (`journal::reauthorize`, `journal::refresh`). `actor_at` gives the actor at an address as the
+/// caller judges it, so a plan can put the actor it is about to write in
+/// place of the one memory holds; `None` is an address with no actor.
+///
+/// Attributes are never refreshed here. An expired one is indeterminate to
+/// the evaluator: it matches no allow, and fails a deny closed
+/// (`docs/VS_CONTROL_JOURNAL.md`, "The visa path: decide on what is held").
+///
+/// A bootstrap visa ([BOOTSTRAP_VISA_ZPL]) is judged against the relay's
+/// peering alone (`visa_bootstrap::bootstrap_visa_authorized`). Any other is
+/// revoked if policy denies it now, or allows it on a route other than its
+/// stored path.
+///
+/// ## Errors
+/// An evaluation error, or the error of `actor_at`.
+pub(crate) fn visa_verdict(
+    asm: &Assembly,
+    metadata: &VisaMetadata,
+    psnap: &PolicySnapshot,
+    actor_at: impl Fn(&IpAddr) -> Result<Option<Actor>, ServiceError>,
+) -> Result<VisaRecheck, ServiceError> {
+    if metadata.zpl == BOOTSTRAP_VISA_ZPL {
+        // Its path is stitched from the peering and never moves, so "same route" holds
+        // for as long as the peering does.
+        return Ok(
+            if crate::visa_bootstrap::bootstrap_visa_authorized(asm, psnap, metadata) {
+                VisaRecheck::AllowSameRoute
+            } else {
+                VisaRecheck::Revoke
+            },
+        );
+    }
+    // TODO: comm_flags is not persisted; for now default to BiDirectional.
+    let pkt = PacketDesc {
+        five_tuple: metadata.five_tuple.clone(),
+        comm_flags: CommFlag::BiDirectional,
+    };
+    let src_zpr = metadata.five_tuple.source_addr;
+    let dst_zpr = metadata.five_tuple.dest_addr;
+    let (Some(src), Some(dst)) = (actor_at(&src_zpr)?, actor_at(&dst_zpr)?) else {
+        return Ok(VisaRecheck::SkipUnresolvedActor);
+    };
+
+    let policy = psnap.policy_arc();
+    let (hits, default_route, src_dock) =
+        match evaluate_against_policy(asm, &src, &dst, &src_zpr, &dst_zpr, &pkt, &policy)? {
+            PolicyOutcome::Allow {
+                hits,
+                default_route,
+                src_dock,
+                // Requester binding was enforced when the visa was issued
+                // (zipline#183), so the destination's dock is not re-checked.
+                ..
+            } => (hits, default_route, src_dock),
+            PolicyOutcome::Deny(_) => return Ok(VisaRecheck::Revoke),
+        };
+
+    // Still allowed: revoke iff the newly-selected route differs from the
+    // stored path. Derive the new path exactly as create_visa did so the
+    // comparison is apples-to-apples.
+    let route = route_for_allow(&hits, default_route)?;
+    match path_from_ingress(asm, src_dock, &route) {
+        Ok(new_path) if new_path == metadata.path => Ok(VisaRecheck::AllowSameRoute),
+        Ok(_) => Ok(VisaRecheck::Revoke),
+        // The source's docking node is no longer on the new route (topology
+        // moved under us) -- the route definitely changed, so revoke.
+        Err(_) => Ok(VisaRecheck::Revoke),
+    }
 }
 
 /// True if the visa's dock PEP is for exactly this five-tuple: both addresses and both TCP
@@ -286,7 +477,7 @@ impl VisaMgr {
     /// That copy has to ride in the reply: it is what lets the visa service open the VSS
     /// connection, so it cannot be pushed over it. Everything else pending for the node --
     /// its J5a VSAPI pair included -- is pushed over VSS once that connection is up, in
-    /// ingress-last order (gate g89 q4, see [VisaMgr::deliverable_visas_for_node]).
+    /// ingress-last order (operator decision, 2026-11-13, see [VisaMgr::deliverable_visas_for_node]).
     pub async fn post_register_vss_visas_for_node(
         &self,
         asm: Arc<Assembly>,
@@ -300,17 +491,36 @@ impl VisaMgr {
         }
         let visa_id =
             crate::core_visas::issue_vss_visa(&asm, node_addr, vss_addr.port(), session).await?;
+        self.vss_visas_by_id(node_addr, Some(visa_id)).await
+    }
+
+    /// The VSS visa `visa_id` of `node_addr`, read from the store and made
+    /// ready to grant to the node, or none if `visa_id` is none (the relay
+    /// gets no VSS visa): what a `registerVss` answers with, the first time
+    /// and on a retry.
+    ///
+    /// ## Errors
+    /// The visa cannot be read, or is gone (revoked or purged).
+    pub async fn vss_visas_by_id(
+        &self,
+        node_addr: &IpAddr,
+        visa_id: Option<u64>,
+    ) -> Result<Vec<Visa>, ServiceError> {
+        let Some(visa_id) = visa_id else {
+            return Ok(Vec::new());
+        };
         let visa = self.repo.get_visa_by_id(visa_id)?;
         Ok(vec![
             self.actualize_visa_for_target_node(visa, node_addr).await?,
         ])
     }
 
-    /// Mint one direction of a joining peer's bootstrap flow: the visa that lets `peer`
+    /// Build one direction of a joining peer's bootstrap flow, with the id `visa_id` its
+    /// plan reserved: the visa that lets `peer`
     /// reach the visa service's VSAPI port through `relay` before it has a VS-API session
-    /// (ZODE_LINKS.md J3). Only [crate::visa_bootstrap::request_bootstrap_visas] calls this,
-    /// after checking the narrow rule; the rest of the bootstrap machinery lives there, and
-    /// only the minting is here, because it needs this module's private store helpers.
+    /// (ZODE_LINKS.md J3). Only the bootstrap operation's plan (`journal::bootstrap`) calls
+    /// this, after checking the narrow rule; its commit stores the visa
+    /// (`HeldVisaWrites::plan_mint`). Pure: no I/O.
     ///
     /// `direction` picks which half of the flow this visa is for. A visa carries exactly one
     /// dock PEP and one path orientation, so the two halves cannot share one:
@@ -333,27 +543,23 @@ impl VisaMgr {
     /// its previous join, but it may have restarted with a new one, and nothing it holds now
     /// has been authenticated: it authenticates over these visas.
     ///
-    /// Every call mints a NEW visa, valid for [BOOTSTRAP_VISA_LIFETIME] (J6). It is recorded
-    /// installed on both nodes at once, never pending: the relay hands both copies over
-    /// itself (installing its own, passing the peer's on in ZDP message 146), so nothing may
-    /// push them. The relay's state is written with the visa, so its VSS worker never sees
-    /// it pending. The peer's is set right after. The only VSS worker the peer can have then
-    /// is its previous session's, on a rejoin: that session's links are gone (R9), so a push
-    /// in between cannot reach the peer, and the worker is stopped once the rejoin is done
-    /// (see `visa_bootstrap::end_previous_join`).
-    pub async fn mint_bootstrap_visa(
-        &self,
+    /// Every request builds a NEW visa, valid for [BOOTSTRAP_VISA_LIFETIME] (J6). Its commit
+    /// records it installed on both nodes at once, never pending: the relay hands both
+    /// copies over itself (installing its own, passing the peer's on in ZDP message 146), so
+    /// nothing may push them.
+    pub fn bootstrap_visa(
         asm: &Assembly,
         policy: &Policy,
         peer: &IpAddr,
         relay: &IpAddr,
         direction: Direction,
-    ) -> Result<Visa, ServiceError> {
+        visa_id: u64,
+    ) -> Result<VisaWithMetadata, ServiceError> {
         let vs_addr = asm.config.get_vs_addr();
         let vsapi_port = asm.config.core.vsapi_port.unwrap_or(config::VSAPI_PORT);
         // The wildcard port sits on the peer's side in both directions: it is the client,
-        // so its port is unknown until it picks one. `create_visa_with_path` derives the same
-        // for a BiDirectional packet in each direction.
+        // so its port is unknown until it picks one. [build_visa] derives the same for a
+        // BiDirectional packet in each direction.
         let (ft, path) = match direction {
             Direction::Forward => (
                 make_fivetuple_tcp(*peer, vs_addr, 0, vsapi_port)?,
@@ -368,52 +574,19 @@ impl VisaMgr {
             five_tuple: ft,
             comm_flags: CommFlag::BiDirectional,
         };
-        let vwm = self
-            .create_visa_with_path(
-                // No session keys (see above).
-                KeySet::new(&[], &[]),
-                relay,
-                db::NodeVisaState::Installed,
-                &pkt_data,
-                &Hit::new_no_signal(0, direction),
-                Some(path),
-                BOOTSTRAP_VISA_ZPL,
-                policy.get_version().unwrap_or(0),
-                policy.vinst(),
-                SystemTime::now() + BOOTSTRAP_VISA_LIFETIME,
-            )
-            .await?;
-        self.visa_installed(vwm.visa.issuer_id, peer).await?;
-        Ok(vwm.visa)
-    }
-
-    /// Mark every visa installed on `node_addr` pending install again, and return their IDs.
-    ///
-    /// For a node that lost every visa it held (a rejoin wipes its links, R9) but keeps its
-    /// state in the visa service so it can `reconnect`: its VSS worker then pushes them all
-    /// again (ZODE_LINKS.md "Settled after the builder check"). Only the per-node install
-    /// state changes; the visas themselves are never touched. A visa whose state moved
-    /// meanwhile (to `PendingRevoke`, say) is left as it is.
-    pub async fn forget_installs_on_node(
-        &self,
-        node_addr: &IpAddr,
-    ) -> Result<Vec<u64>, ServiceError> {
-        let mut forgotten = Vec::new();
-        for id in self.get_installed_visa_ids_for_node(node_addr).await? {
-            if self
-                .repo
-                .transition_node_visa_state(
-                    *node_addr,
-                    id,
-                    db::NodeVisaState::Installed,
-                    db::NodeVisaState::PendingInstall,
-                )
-                .await?
-            {
-                forgotten.push(id);
-            }
-        }
-        Ok(forgotten)
+        build_visa(
+            visa_id,
+            // No session keys (see above).
+            KeySet::new(&[], &[]),
+            relay,
+            &pkt_data,
+            &Hit::new_no_signal(0, direction),
+            Some(path),
+            BOOTSTRAP_VISA_ZPL,
+            policy.get_version().unwrap_or(0),
+            policy.vinst(),
+            SystemTime::now() + BOOTSTRAP_VISA_LIFETIME,
+        )
     }
 
     /// Placeholder implementation, called concurrently.
@@ -426,9 +599,9 @@ impl VisaMgr {
     /// A path is created from the route using the direction inforation in the hit.
     ///
     /// Once stored, the visa passes two commit checks before it is returned: the route
-    /// check ([VisaMgr::revoke_if_route_down]) and, given the revocation generation the
+    /// check ([VisaMgr::revoke_if_route_down]) and, given the in-progress mark the
     /// request read before it read its actors and policy (`commit_generation`), the check
-    /// against concurrent revocation ([VisaMgr::check_commit_generation]). The visa is
+    /// against concurrent revocation ([VisaMgr::check_commit_overlap]). The visa is
     /// stored [db::CommitState::Pending], and so withheld from delivery, until both have
     /// passed, when it is marked committed; one refused is revoked, left pending, and an
     /// error returned. The mark is persisted: a visa the visa service crashed before
@@ -449,20 +622,30 @@ impl VisaMgr {
         commit_generation: u64,
     ) -> Result<VisaWithMetadata, ServiceError> {
         let path = path_for_flow(asm, &pdesc.five_tuple.source_addr, route).await?;
-        let vwmd = self
-            .create_visa_with_path(
-                session_key_for(asm, pdesc).await?,
-                requesting_node,
+        let visa_id = self.repo.get_next_visa_id().await?;
+        let vwmd = build_visa(
+            visa_id,
+            session_key_for(asm, pdesc).await?,
+            requesting_node,
+            pdesc,
+            hit,
+            path,
+            source_zpl,
+            policy_version,
+            vinst,
+            expiration_time,
+        )?;
+        // Stored pending the commit checks below, so withheld from delivery until they
+        // pass; every node on the path, the requesting one too, starts pending install.
+        self.repo
+            .store_visa(
+                &vwmd.visa,
+                vwmd.metadata.clone(),
                 db::NodeVisaState::PendingInstall,
-                pdesc,
-                hit,
-                path,
-                source_zpl,
-                policy_version,
-                vinst,
-                expiration_time,
+                db::CommitState::Pending,
             )
             .await?;
+        info!("created visa {visa_id}");
 
         // Test seam (zl-zipline#248): a revocation landing right after the store.
         // Compiled out of release.
@@ -492,7 +675,7 @@ impl VisaMgr {
             .await;
         if checked.is_ok() {
             checked = self
-                .check_commit_generation(asm, vwmd.visa.issuer_id, commit_generation)
+                .check_commit_overlap(asm, &vwmd, commit_generation)
                 .await;
         }
         if checked.is_ok() {
@@ -578,30 +761,43 @@ impl VisaMgr {
             .await)
     }
 
-    /// Commit check against concurrent revocation (zl-zipline#248), for visa `visa_id`
-    /// that [VisaMgr::create_visa] just stored from a request that read the revocation
-    /// generation `generation` ([crate::revocation::RevocationLedger::generation]) before
-    /// it read its actors and policy.
+    /// Commit check against concurrent revocation (zl-zipline#248), for the visa `vwmd`
+    /// that [VisaMgr::create_visa] just stored from a request that read the in-progress
+    /// mark ([crate::journal::mark::InvalidationMark::read]) as `start` before it read
+    /// its actors and policy.
     ///
-    /// If no reconciler pass overlapped the request
-    /// ([crate::revocation::RevocationLedger::no_pass_overlapped]), every pass for a write
-    /// the request did not see lists the visas after this one was stored, and revokes it
-    /// if it must. Otherwise a pass may have read the state or listed the visas before
-    /// this one was stored: the visa is revoked and the request refused, whatever the
-    /// state now says -- the state the visa service holds may not show the change yet
-    /// (a trusted service's new attributes are refreshed only for actors behind live
-    /// visas). The node re-requests.
-    async fn check_commit_generation(
+    /// If no operation that can invalidate this visa overlapped the request
+    /// ([crate::journal::mark::InvalidationMark::overlapped]), every such operation the
+    /// request did not see reads the visa set after this one was stored, and revokes it
+    /// if it must. Otherwise one may have read the state or the visa set before this
+    /// visa was stored: the visa is revoked and the request refused, whatever the state
+    /// now says -- the state the visa service holds may not show the change yet (a
+    /// trusted service's new attributes are refreshed only for actors behind live
+    /// visas). The node re-requests. An operation that cannot touch this visa (a
+    /// disconnect of an actor that is not one of its endpoints or its requester, and
+    /// declares no link on its path) does not refuse it.
+    async fn check_commit_overlap(
         &self,
         asm: &Assembly,
-        visa_id: u64,
-        generation: u64,
+        vwmd: &VisaWithMetadata,
+        start: u64,
     ) -> Result<(), ServiceError> {
-        if asm.revocations.no_pass_overlapped(generation) {
+        let metadata = &vwmd.metadata;
+        let endpoints = [
+            metadata.five_tuple.source_addr,
+            metadata.five_tuple.dest_addr,
+            metadata.requesting_node,
+        ];
+        let path: Vec<IpAddr> = metadata.path.iter().flatten().copied().collect();
+        let reach = crate::journal::mark::VisaReach {
+            endpoints: &endpoints,
+            path: &path,
+        };
+        if !asm.journal.mark.overlapped(start, reach) {
             return Ok(());
         }
         Err(self
-            .refuse_at_commit(visa_id, "a revocation pass ran while it was issued")
+            .refuse_at_commit(vwmd.visa.issuer_id, OVERLAPPED_AT_COMMIT)
             .await)
     }
 
@@ -618,125 +814,6 @@ impl VisaMgr {
             ));
         }
         ServiceError::Internal(format!("visa {visa_id}: {why}; revoked"))
-    }
-
-    /// As [VisaMgr::create_visa], but with the node path supplied rather than derived from
-    /// a route, and the requesting node's install state given (every other node on the path
-    /// starts pending install). For visas whose path is not routed -- see
-    /// [VisaMgr::mint_bootstrap_visa].
-    async fn create_visa_with_path(
-        &self,
-        session_key: KeySet,
-        requesting_node: &IpAddr,
-        requester_state: db::NodeVisaState,
-        pdesc: &PacketDesc,
-        hit: &Hit,
-        path: Option<Vec<IpAddr>>,
-        source_zpl: impl Into<String>,
-        policy_version: u64,
-        vinst: u64,
-        expiration_time: SystemTime,
-    ) -> Result<VisaWithMetadata, ServiceError> {
-        let (source_port, dest_port) = match pdesc.five_tuple.l4_protocol {
-            ip_proto::TCP | ip_proto::UDP => {
-                if pdesc.comm_flags == CommFlag::BiDirectional {
-                    match hit.direction {
-                        Direction::Forward => {
-                            // client->server, allow any source port.
-                            (0, pdesc.five_tuple.dest_port)
-                        }
-                        Direction::Reverse => {
-                            // server->client, allow any dest port.
-                            (pdesc.five_tuple.source_port, 0)
-                        }
-                    }
-                } else {
-                    // unidirectional, exact ports.
-                    // TODO: What is ReRequest flag?
-                    (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port)
-                }
-            }
-            ip_proto::IPV6_ICMP => {
-                // icmp type/code in ports
-                (pdesc.five_tuple.source_port, pdesc.five_tuple.dest_port)
-            }
-            _ => {
-                return Err(ServiceError::Internal(format!(
-                    "unsupported protocol for visa: {}",
-                    pdesc.five_tuple.l4_protocol
-                )));
-            }
-        };
-
-        let pep = match pdesc.five_tuple.l4_protocol {
-            ip_proto::TCP => DockPepType::TCP(TcpUdpPep::new(
-                source_port,
-                dest_port,
-                ep_from_dir(&hit.direction),
-            )),
-            ip_proto::UDP => DockPepType::UDP(TcpUdpPep::new(
-                source_port,
-                dest_port,
-                ep_from_dir(&hit.direction),
-            )),
-            ip_proto::IPV6_ICMP => {
-                DockPepType::ICMP(IcmpPep::new(source_port as u8, dest_port as u8))
-            }
-
-            _ => unreachable!(), // already handled above
-        };
-
-        let visa_id = self.repo.get_next_visa_id().await?;
-
-        let mut metadata = db::VisaMetadata::new(
-            requesting_node.clone(),
-            policy_version,
-            vinst,
-            source_zpl.into(),
-            hit.direction,
-            path,
-            pdesc,
-        );
-        if let Some(sig) = hit.signal.as_ref() {
-            metadata.signal_msgs.push(sig.message.clone());
-        }
-
-        let pep = DockPep {
-            pep,
-            source_addr: pdesc.five_tuple.source_addr.clone(),
-            dest_addr: pdesc.five_tuple.dest_addr.clone(),
-            session_key,
-        };
-
-        let visa = Visa {
-            issuer_id: visa_id,
-            config: 0,
-            expires: expiration_time,
-            visa_type: VisaType::Full,
-            dock_pep: Some(pep),
-            fwd_pep: None,
-            cons: None,
-            // Per node: set when the visa is actualized for each node on its path
-            // (see [VisaMgr::actualize_visa_for_target_node]).
-            prev_hop: None,
-        };
-
-        // A visa a request will commit-check is stored pending that check, so withheld
-        // from delivery until it passes ([VisaMgr::create_visa]); bootstrap visas are
-        // installed at once.
-        let commit = if requester_state == db::NodeVisaState::PendingInstall {
-            db::CommitState::Pending
-        } else {
-            db::CommitState::Committed
-        };
-        // The store also updates the visa state along the path: `requester_state` for the
-        // requesting node, pending install for every other node on the path.
-        self.repo
-            .store_visa(&visa, metadata.clone(), requester_state, commit)
-            .await?;
-
-        info!("created visa {visa_id}");
-        Ok(VisaWithMetadata::new(visa, metadata))
     }
 
     /// Visas waiting to be installed on `node_addr`. Quarantined visas (see
@@ -777,7 +854,7 @@ impl VisaMgr {
     /// path (its first node) while another node on the path has not yet acknowledged its
     /// own copy.
     ///
-    /// This is the "ingress last" rule (gate g89 q4, ZODE_LINKS.md J11). The ingress is
+    /// This is the "ingress last" rule (operator decision, 2026-11-13, ZODE_LINKS.md J11). The ingress is
     /// where a flow enters the fabric, and installing a visa there is what makes the node
     /// use it -- for a visa superseding one with the same five-tuple, it starts the rebind.
     /// Holding the ingress copy back until every other hop holds its copy means the rebind
@@ -825,7 +902,7 @@ impl VisaMgr {
 
     /// Whether `visa_id` may still be granted to `node_addr`: staged there as
     /// `PendingInstall` or `Installed`, and not withheld ([VisaMgr::is_withheld]). For visas prepared before
-    /// a caller took the topology lock (`register_vss`): one revoked, acknowledged or
+    /// the operation that hands them out (`register_vss`): one revoked, acknowledged or
     /// quarantined meanwhile must not be granted again.
     ///
     /// The hold is checked before the state is read (see
@@ -848,7 +925,7 @@ impl VisaMgr {
     /// push, which cannot reach it yet (no VSS connection during a join, or a restart).
     /// So the fetch hands out every copy the push would deliver now, or already has.
     ///
-    /// The fetch is read-only (gate g121 q3): it never marks a copy `Installed`. The VSS
+    /// The fetch is read-only (operator decision, 2026-11-13): it never marks a copy `Installed`. The VSS
     /// push stays the only acknowledged delivery, so ingress last waits on real
     /// acknowledgements; the push of a copy already fetched is a no-op on the node.
     pub async fn visas_for_node_by_ids(
@@ -919,7 +996,7 @@ impl VisaMgr {
     /// quarantined ([VisaMgr::quarantine]). The commit state is read first: a visa
     /// refused at commit is quarantined while it stays uncommitted, so reading in this
     /// order can never miss both.
-    fn is_withheld(&self, visa_id: u64) -> bool {
+    pub(crate) fn is_withheld(&self, visa_id: u64) -> bool {
         self.repo.is_uncommitted(visa_id) || self.quarantine.lock().unwrap().contains(&visa_id)
     }
 
@@ -1069,6 +1146,16 @@ impl VisaMgr {
         self.repo.list_visa_metadata().await
     }
 
+    /// The actors at either end of a live visa: those a change to what they
+    /// hold can revoke a visa of.
+    pub async fn actors_behind_live_visas(&self) -> HashSet<IpAddr> {
+        self.list_visa_metadata()
+            .await
+            .into_iter()
+            .flat_map(|(_, md)| [md.five_tuple.source_addr, md.five_tuple.dest_addr])
+            .collect()
+    }
+
     /// Mark every node of a visa `PendingRevoke`. Used by the visa sweep. See
     /// [db::VisaRepo::mark_visa_revoked].
     pub async fn mark_visa_revoked(&self, visa_id: u64) -> Result<bool, ServiceError> {
@@ -1138,7 +1225,8 @@ impl VisaMgr {
         }
     }
 
-    /// Re-evaluate an existing visa against the given policy snapshot. Rebuilds
+    /// Re-evaluate an existing visa against the given policy snapshot, with the
+    /// actors as held ([visa_verdict]). Test-only. Rebuilds
     /// the packet from the stored five-tuple, resolves both actors, and
     /// delegates the eval to the shared `evaluate_against_policy` function.
     ///
@@ -1160,68 +1248,39 @@ impl VisaMgr {
     /// `metadata.path` is treated as a revoke: rather than migrate a single visa
     /// id between paths in place, we revoke it and let the next actor comm
     /// install a fresh visa on the current route.
+    #[cfg(test)]
     pub async fn recheck_visa_allowed(
         &self,
         asm: &Assembly,
         metadata: &VisaMetadata,
         psnap: &PolicySnapshot,
     ) -> Result<VisaRecheck, ServiceError> {
-        if metadata.zpl == BOOTSTRAP_VISA_ZPL {
-            // Its path is stitched from the peering and never moves, so "same route" holds
-            // for as long as the peering does.
-            return Ok(
-                if crate::visa_bootstrap::bootstrap_visa_authorized(asm, psnap, metadata) {
-                    VisaRecheck::AllowSameRoute
-                } else {
-                    VisaRecheck::Revoke
-                },
-            );
-        }
-        // TODO: comm_flags is not persisted; for now default to BiDirectional.
-        let pkt = PacketDesc {
-            five_tuple: metadata.five_tuple.clone(),
-            comm_flags: CommFlag::BiDirectional,
-        };
-        let src_zpr = metadata.five_tuple.source_addr;
-        let dst_zpr = metadata.five_tuple.dest_addr;
-
         // A genuinely absent actor is unresolved (skipped); a store read error
         // is propagated, so a sweep counts it as a failure and keeps the work
         // for a retry instead of treating the visa as settled (#63 review).
-        let (Some(src), Some(dst)) = (
-            asm.actor_mgr.get_actor_by_zpr_addr(&src_zpr).await?,
-            asm.actor_mgr.get_actor_by_zpr_addr(&dst_zpr).await?,
-        ) else {
-            return Ok(VisaRecheck::SkipUnresolvedActor);
-        };
+        let reader = asm.actor_mgr.actor_reader();
+        visa_verdict(asm, metadata, psnap, |addr| {
+            match reader.get_actor_by_zpr_addr(addr) {
+                Ok(actor) => Ok(Some(actor)),
+                Err(StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
 
-        let policy = psnap.policy_arc();
-        let (hits, default_route) =
-            match evaluate_against_policy(asm, &src, &dst, &src_zpr, &dst_zpr, &pkt, &policy)
-                .await?
-            {
-                PolicyOutcome::Allow {
-                    hits,
-                    default_route,
-                    // The sweep rechecks an existing visa; requester binding was
-                    // enforced when it was issued (zipline#183), so the docking
-                    // nodes the eval resolved are not re-checked here.
-                    ..
-                } => (hits, default_route),
-                PolicyOutcome::Deny(_) => return Ok(VisaRecheck::Revoke),
-            };
+    /// Reserve `count` visa ids for a control operation's plan to mint visas
+    /// with ([db::VisaRepo::reserve_visa_ids]).
+    ///
+    /// ## Errors
+    /// A store error.
+    pub async fn reserve_visa_ids(&self, count: u64) -> Result<Vec<u64>, StoreError> {
+        self.repo.reserve_visa_ids(count).await
+    }
 
-        // Still allowed: revoke iff the newly-selected route differs from the
-        // stored path. Derive the new path exactly as create_visa did so the
-        // comparison is apples-to-apples.
-        let route = route_for_allow(&hits, default_route)?;
-        match path_for_flow(asm, &src_zpr, &route).await {
-            Ok(new_path) if new_path == metadata.path => Ok(VisaRecheck::AllowSameRoute),
-            Ok(_) => Ok(VisaRecheck::Revoke),
-            // The source's docking node is no longer on the new route (topology
-            // moved under us) -- the route definitely changed, so revoke.
-            Err(_) => Ok(VisaRecheck::Revoke),
-        }
+    /// Hold off every other visa write, for a transaction the caller commits
+    /// itself ([db::HeldVisaWrites]): the journal's applier.
+    pub async fn hold_visa_writes(&self) -> db::HeldVisaWrites<'_> {
+        self.repo.hold().await
     }
 
     /// Designed to be used to setup database in clean state as we prepare for a
@@ -1231,60 +1290,18 @@ impl VisaMgr {
         Ok(())
     }
 
-    /// Remove all visas tied to the given node -- assumes that `node_addr` has departed.
-    ///
-    /// The node is gone, so for every visa it participates in we mark all as
-    /// `PendingRevoke` (VSS housekeeping revokes the visa from the OTHER, live
-    /// nodes -- including where the departed node was only a multihop
-    /// intermediary), then force-drop the departed node's own refs (it can never
-    /// ack a revoke), then remove any visa left with no node refs.
-    ///
-    /// TODO: This probably needs a lock on the node address -- we do not want the
-    /// same node reconnecting while this clean-up runs.
-    ///
-    /// TODO (reconnect-with-state): this wipes the node's visa state outright. We
-    /// have NOT yet worked out how that interacts with a node reconnecting and
-    /// expecting us to re-push its previously-installed visas rather than making
-    /// it re-request everything. When that story is settled this teardown likely
-    /// needs to preserve or snapshot state instead of dropping it. TBD.
-    pub async fn remove_visas_for_node(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
-        // Capture the referencing visas before clear_node_state unindexes the node.
-        let ids = self.repo.get_all_visa_ids_for_node(node_addr)?;
-
-        // 1. Revoke each from the other nodes still holding it. Log-and-continue
-        //    so one failure can't strand the rest.
-        for &id in &ids {
-            if let Err(e) = self.repo.mark_visa_revoked(id).await {
-                warn!(target: VISA, "failed to mark visa {id} revoked for departed node {node_addr}: {e}");
-            }
-        }
-
-        // 2. Force-drop the departed node's own refs in one atomic pass (no RPC).
-        self.repo.clear_node_state(node_addr).await?;
-
-        // 3. Remove any visa now orphaned (no node refs) rather than wait for TTL.
-        for id in ids {
-            if !self.visa_has_node_refs(id).await {
-                if let Err(e) = self.remove_visa(id).await {
-                    warn!(target: VISA, "failed to remove orphaned visa {id}: {e}");
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Remove all visas tied to the listed actors, assumes the actors have departed.
     ///
     /// For each visa with a departed endpoint we mark every node `PendingRevoke`
     /// so VSS housekeeping revokes it from the nodes still holding it, then
     /// removes the visa on ack. A visa left with no node refs (its only node was
-    /// already cleared by `remove_visas_for_node`) is dropped here instead of
+    /// already dropped by a node disconnect) is dropped here instead of
     /// waiting for TTL.
     ///
     /// Returns the number of visas whose revocation could not be persisted (quarantined
     /// in memory only, see [VisaMgr::revoke_visa_ids]). A caller that must know the
-    /// revocation is durable records an obligation instead, or as well (a disconnect,
-    /// zl-zipline#290): the reconciler keeps it until this returns 0.
+    /// revocation is durable records an obligation instead, or as well: the reconciler
+    /// keeps it until this returns 0.
     pub async fn remove_visas_for_actors(
         &self,
         actor_addrs: &[IpAddr],
@@ -1293,28 +1310,6 @@ impl VisaMgr {
             return Ok(0);
         }
         let ids = self.get_visa_ids_for_actors(actor_addrs).await?;
-        Ok(self.revoke_visa_ids(&ids).await)
-    }
-
-    /// As [VisaMgr::remove_visas_for_actors], for actors that have vanished, but leaving
-    /// out bootstrap visas ([BOOTSTRAP_VISA_ZPL]). A joiner's bootstrap visas are minted
-    /// from the relay's peering before the joiner has an actor, so a departed node that
-    /// is rejoining has them while its old actor is gone: revoking them would cut it off
-    /// from the visa service it authenticates with. The sweep re-checks them against
-    /// the peering instead (zl-zipline#290).
-    ///
-    /// Returns the number of visas quarantined, as [VisaMgr::revoke_visa_ids] does.
-    pub async fn remove_visas_for_vanished_actors(
-        &self,
-        actor_addrs: &[IpAddr],
-    ) -> Result<u32, ServiceError> {
-        let mut ids = self.get_visa_ids_for_actors(actor_addrs).await?;
-        ids.retain(|id| {
-            !self
-                .repo
-                .get_visa_metadata_by_id(*id)
-                .is_ok_and(|md| md.zpl == BOOTSTRAP_VISA_ZPL)
-        });
         Ok(self.revoke_visa_ids(&ids).await)
     }
 
@@ -1422,12 +1417,12 @@ impl VisaMgr {
 /// key and the destination actor's as the egress key, or no keys at all unless both actors
 /// sent one.
 ///
-/// A flow between a node and the visa service gets no keys either (gate g100). Those are a
+/// A flow between a node and the visa service gets no keys either (operator decision, 2026-11-13). Those are a
 /// node's core visas -- its VSAPI pair (J5a), its VSS visa (J5b) and their renewals (J9) --
 /// and they must carry exactly the session keys of the visas they supersede, because a node
 /// refuses to rebind a live stream onto a visa whose session keys differ (J11). The first of
 /// them, the bootstrap pair, cannot carry keys: the joiner has not authenticated, so it has
-/// no authenticated key yet ([VisaMgr::mint_bootstrap_visa]). So none of them does. The
+/// no authenticated key yet ([VisaMgr::bootstrap_visa]). So none of them does. The
 /// traffic on these flows is the VS-API and VSS connections, which run over TLS of their
 /// own. (Neither TLS client verifies the server's certificate yet: see `vss_worker`.)
 async fn session_key_for(asm: &Assembly, pdesc: &PacketDesc) -> Result<KeySet, ServiceError> {
@@ -1512,8 +1507,26 @@ mod tests {
     use std::time::Duration;
 
     async fn make_mgr() -> VisaMgr {
+        make_mgr_with_db().await.0
+    }
+
+    /// A [VisaMgr] on a fresh [FakeDb], and the store.
+    async fn make_mgr_with_db() -> (VisaMgr, Arc<FakeDb>) {
         let db = Arc::new(FakeDb::new());
-        VisaMgr::new(VisaRepo::new(db, 1).await.unwrap())
+        (
+            VisaMgr::new(VisaRepo::for_test(db.clone(), 1).await.unwrap()),
+            db,
+        )
+    }
+
+    /// Revoke the visas of `node` as a node disconnect does (`journal::disconnect`):
+    /// plan under held writes, commit the ops in one transaction, apply.
+    async fn revoke_departed_node(mgr: &VisaMgr, db: &FakeDb, node: IpAddr) {
+        use crate::db::DbConnection;
+        let held = mgr.hold_visa_writes().await;
+        let revocation = held.plan_revocation(&[node], &[node]).unwrap();
+        db.atomic_pipeline(&held.ops(&revocation)).await.unwrap();
+        held.apply(revocation);
     }
 
     // The default visa from make_visa has source fd5a:5052::10, dest fd5a:5052::20,
@@ -1635,6 +1648,40 @@ mod tests {
         visa
     }
 
+    /// After a takeover (another process holds the instance lock), a visa
+    /// request's store and a node's install ack write nothing: the visa
+    /// path's writes are fenced on the lock, as the journal's commits are.
+    #[tokio::test]
+    async fn test_after_a_takeover_the_visa_path_writes_nothing() {
+        use crate::db::DbConnection;
+        use crate::test_helpers::{
+            build_sweep_asm_with_db, create_sweep_visa, try_create_sweep_visa_on_route,
+        };
+        let (asm, node_a, db) = build_sweep_asm_with_db(false).await;
+        let staged = create_sweep_visa(&asm, &node_a, 0).await;
+        assert_eq!(
+            asm.visa_mgr.repo.get_node_visa_state(staged, &node_a),
+            Some(db::NodeVisaState::PendingInstall),
+            "the ack below has a write to make"
+        );
+        // The visa id counter is a reservation, outside the fence.
+        let visas = |db: &FakeDb| {
+            let mut dump = db.dump(&["visa:"]);
+            dump.remove("visa:next_visa_id");
+            dump
+        };
+        let before = visas(&db);
+
+        db.set("lock:vsinstance", "another-instance").await.unwrap();
+        let route = libeval::route::Route::new_direct(node_a.into());
+        let stored = try_create_sweep_visa_on_route(&asm, &node_a, 0, &route).await;
+        let acked = asm.visa_mgr.visa_installed(staged, &node_a).await;
+
+        assert!(stored.is_err(), "the store is fenced off: {stored:?}");
+        assert!(acked.is_err(), "the ack is fenced off: {acked:?}");
+        assert_eq!(visas(&db), before, "nothing was written");
+    }
+
     /// No path in metadata → visa returned unchanged with no fwd_pep.
     #[tokio::test]
     async fn test_actualize_no_path_returns_unchanged() {
@@ -1665,7 +1712,7 @@ mod tests {
         assert_eq!(result.issuer_id, 1);
         assert!(result.fwd_pep.is_none());
         // A single-node visa never arrives by StreamIdRequest, so it names no
-        // previous hop (zl-zipline#245, g65 q2).
+        // previous hop (zl-zipline#245, operator decision, 2026-11-12).
         assert!(
             result.prev_hop.is_none(),
             "single-node visa, no previous hop"
@@ -1944,7 +1991,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -1982,7 +2029,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2033,7 +2080,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2083,7 +2130,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2169,7 +2216,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2208,7 +2255,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + config::MAX_VISA_LIFETIME,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2256,19 +2303,23 @@ mod tests {
         assert_eq!(revoke_ids, vec![800]);
     }
 
-    /// forget_installs_on_node moves only the node's `Installed` visas back to
-    /// `PendingInstall` and returns just those ids; a visa pending revocation on the
-    /// same node stays `PendingRevoke`, so its revoke is still sent.
+    /// A rejoin (`HeldVisaWrites::plan_rejoin`) moves only the node's `Installed` visas
+    /// back to `PendingInstall`; a visa pending revocation on the same node stays
+    /// `PendingRevoke`, so its revoke is still sent.
     #[tokio::test]
-    async fn test_forget_installs_on_node_leaves_pending_revoke_alone() {
+    async fn test_a_rejoin_forgets_installs_but_leaves_pending_revoke_alone() {
         let mgr = make_mgr().await;
         let node: IpAddr = NODE_ADDR.parse().unwrap();
         store_node_visa(&mgr, 840, node, db::NodeVisaState::Installed).await;
         store_node_visa(&mgr, 841, node, db::NodeVisaState::PendingRevoke).await;
 
-        let forgotten = mgr.forget_installs_on_node(&node).await.unwrap();
+        let writes = mgr.hold_visa_writes().await;
+        let vs: IpAddr = "fd5a:5052::ffff".parse().unwrap();
+        let rejoin = writes.plan_rejoin(node, vs, true, &[]).unwrap();
+        assert_eq!(rejoin.visa_ids().collect::<Vec<_>>(), vec![840]);
+        writes.apply(rejoin);
+        drop(writes);
 
-        assert_eq!(forgotten, vec![840], "only the installed visa is forgotten");
         assert_eq!(
             mgr.repo.get_node_visa_state(840, &node),
             Some(db::NodeVisaState::PendingInstall)
@@ -2624,7 +2675,7 @@ mod tests {
         let node: IpAddr = NODE_ADDR.parse().unwrap();
         let src: IpAddr = SRC_ADDR.parse().unwrap();
         store_node_visa(&mgr, 910, node, db::NodeVisaState::Installed).await;
-        // Simulate remove_visas_for_node having cleared the node's only ref.
+        // Simulate a node disconnect having dropped the node's only ref.
         mgr.clear_node_state(&node).await.unwrap();
         assert!(!mgr.visa_has_node_refs(910).await);
 
@@ -2672,7 +2723,7 @@ mod tests {
             .unwrap();
     }
 
-    /// Ingress last (gate g89 q4, ZODE_LINKS.md J11): on a three-node path [A, B, C] the
+    /// Ingress last (operator decision, 2026-11-13, ZODE_LINKS.md J11): on a three-node path [A, B, C] the
     /// ingress A's pending copy is held back until B and C have both acknowledged theirs.
     /// B and C are deliverable from the start.
     #[tokio::test]
@@ -2761,7 +2812,7 @@ mod tests {
         );
     }
 
-    /// Ingress last holds for the fetch as for the push (gate g89 q4): on [A, B, C] with
+    /// Ingress last holds for the fetch as for the push (operator decision, 2026-11-13): on [A, B, C] with
     /// every copy pending, the ingress A cannot fetch its copy while B or C has not
     /// acknowledged theirs. B and C can fetch theirs from the start.
     #[tokio::test]
@@ -2825,7 +2876,7 @@ mod tests {
         assert!(fetched_ids(&mgr, &b, &[1122]).await.is_empty());
     }
 
-    /// The fetch is read-only (gate g121 q3): handing out a pending copy does not mark it
+    /// The fetch is read-only (operator decision, 2026-11-13): handing out a pending copy does not mark it
     /// Installed. The VSS push stays the only acknowledged delivery, so ingress last still
     /// waits on real acknowledgements.
     #[tokio::test]
@@ -2856,14 +2907,14 @@ mod tests {
     /// PendingRevoke, B is no longer referenced, and the visa survives (awaiting
     /// the revoke acks from A and C).
     #[tokio::test]
-    async fn test_remove_visas_for_node_multihop_revokes_others() {
-        let mgr = make_mgr().await;
+    async fn test_departed_node_multihop_revokes_others() {
+        let (mgr, db) = make_mgr_with_db().await;
         let a: IpAddr = "fd5a:5052::a".parse().unwrap();
         let b: IpAddr = "fd5a:5052::b".parse().unwrap();
         let c: IpAddr = "fd5a:5052::c".parse().unwrap();
         store_multihop_visa(&mgr, 1000, a, b, c).await;
 
-        mgr.remove_visas_for_node(&b).await.unwrap();
+        revoke_departed_node(&mgr, &db, b).await;
 
         // B no longer referenced.
         assert!(mgr.repo.get_all_visa_ids_for_node(&b).unwrap().is_empty());
@@ -2883,12 +2934,12 @@ mod tests {
     /// A visa referencing only the departed node is captured (snapshot before
     /// clear) and removed outright once its sole ref is dropped.
     #[tokio::test]
-    async fn test_remove_visas_for_node_drops_sole_ref_orphan() {
-        let mgr = make_mgr().await;
+    async fn test_departed_node_drops_sole_ref_orphan() {
+        let (mgr, db) = make_mgr_with_db().await;
         let node: IpAddr = NODE_ADDR.parse().unwrap();
         store_node_visa(&mgr, 1010, node, db::NodeVisaState::Installed).await;
 
-        mgr.remove_visas_for_node(&node).await.unwrap();
+        revoke_departed_node(&mgr, &db, node).await;
 
         assert!(
             mgr.repo
@@ -2897,6 +2948,10 @@ mod tests {
                 .is_empty()
         );
         assert!(mgr.repo.get_visa_by_id(1010).is_err());
+        assert!(
+            !db.dump(&["visa:"]).contains_key("visa:1010"),
+            "the delete was committed"
+        );
     }
 
     /// A node with no visas is a no-op.
@@ -2935,10 +2990,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remove_visas_for_node_noop() {
-        let mgr = make_mgr().await;
+    async fn test_departed_node_noop() {
+        let (mgr, db) = make_mgr_with_db().await;
         let node: IpAddr = "fd5a:5052::beef".parse().unwrap();
-        mgr.remove_visas_for_node(&node).await.unwrap();
+        revoke_departed_node(&mgr, &db, node).await;
     }
 
     /// One VSS heartbeat's revoke round for `node`, as `vss_worker::send_pending_revokes`

@@ -35,7 +35,7 @@ use zpr::packet_info::LinkId;
 
 /// How long the owner of a topology link gives it to come up before it
 /// reports `failed` and stops (rule 6). 10 s, not the design's first 5 s
-/// (gate g123): the non-owner can learn the link about 4 s after the owner
+/// (operator decision, 2026-11-14): the non-owner can learn the link about 4 s after the owner
 /// (the visa service's VSS start delay plus a NoRoute retry), and the
 /// owner's redials must keep going past that.
 pub const LINK_UP_WINDOW: Duration = Duration::from_secs(10);
@@ -185,6 +185,17 @@ pub struct LinkRecord {
     pub link_id: Option<LinkId>,
     /// How the link is doing.
     pub state: RecordState,
+    /// The link attempt its report names (vs.capnp
+    /// `LinkStateReport.attempt`): the topology version that opened the
+    /// owner's current or last link-up window, or was applied while it was
+    /// open. 0 until a topology opens one. Set by the driver
+    /// ([crate::zode_links::receive_topology]).
+    pub attempt: u64,
+    /// The loss epoch at which this Zode last lost the link while up
+    /// (vs.capnp `LinkStateReport.lost`); 0 if it has not. Set by the
+    /// driver when the record's outcome moves to `down`
+    /// ([crate::zode_links::ZodeLinkTable::register_loss]).
+    pub lost: u64,
     /// What the link-state report says about the link.
     pub outcome: Option<Outcome>,
     /// When `state` last changed, or the record was made.
@@ -231,6 +242,8 @@ impl LinkRecord {
             lan_triggered: None,
             link_id: None,
             state: RecordState::Idle,
+            attempt: 0,
+            lost: 0,
             outcome: None,
             since: now,
             last_failure: None,
@@ -659,7 +672,7 @@ mod tests {
         );
     }
 
-    /// Gate g123: the non-owner can learn the link well after the owner.
+    /// Operator decision, 2026-11-14: the non-owner can learn the link well after the owner.
     /// When the owner already has a VSS session as the non-owner
     /// authenticates, the visa service sends the owner the link at once
     /// but reaches the non-owner only after its VSS start delay (3 s) and

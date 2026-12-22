@@ -13,17 +13,23 @@
 //! Both listeners also share their accept loop ([accept_loop]) and their
 //! bounded TLS handshake ([accept_tls_within]) (zl-zipline#267).
 //!
+//! [supervise] watches the listeners beside the visa service's other
+//! critical tasks, the journal's applier and the housekeeper: if one ends,
+//! the service stops.
+//!
 //! Log lines from this module use the `main` target: a `tracing` target must
 //! be a constant, and these lines serve both listeners, so they name the
 //! listener in the message instead.
 
+use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::{error, warn};
@@ -353,74 +359,173 @@ impl ReservedListeners {
     }
 }
 
-/// A running listener task, as [supervise] watches it.
-pub type ListenerTask = (ListenerRole, JoinHandle<Result<(), ListenerError>>);
-
-/// Why [supervise] stopped the service: which listener ended, and how.
-#[derive(Debug)]
-pub struct ListenerExit {
-    pub role: ListenerRole,
-    pub reason: String,
+/// One of the visa service's critical tasks: if one ends, other than by a
+/// clean shutdown, the service stops ([supervise]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CriticalRole {
+    /// The VS-API or the admin listener.
+    Listener(ListenerRole),
+    /// The control journal's applier (`crate::journal`).
+    Applier,
+    /// The housekeeper, and the attribute refresher that runs in its task
+    /// (`crate::auth_sweep::spawn_housekeeper`).
+    Housekeeper,
 }
 
-impl fmt::Display for ListenerExit {
-    /// One line for the operator.
+impl fmt::Display for CriticalRole {
+    /// The name used in log lines.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} listener ended ({})", self.role, self.reason)
+        match self {
+            CriticalRole::Listener(role) => write!(f, "{role} listener"),
+            CriticalRole::Applier => write!(f, "journal applier"),
+            CriticalRole::Housekeeper => write!(f, "housekeeper"),
+        }
     }
 }
 
-/// Drive the visa service's tasks until a listener ends (zl-zipline#266).
+/// A critical task, as [supervise] watches it: what it is, a future that
+/// resolves with how it ended once it ends, and how to stop it.
+pub struct CriticalTask {
+    role: CriticalRole,
+    ended: Pin<Box<dyn Future<Output = String>>>,
+    /// Stops the task. `None` for the applier, which the release
+    /// (`Assembly::shutdown`) stops.
+    abort: Option<AbortHandle>,
+}
+
+impl CriticalTask {
+    /// A listener task: it returns only when its listener breaks, with the
+    /// error.
+    pub fn listener(role: ListenerRole, handle: JoinHandle<Result<(), ListenerError>>) -> Self {
+        Self::spawned(
+            CriticalRole::Listener(role),
+            handle,
+            |result| match result {
+                Ok(()) => "it returned without an error".to_string(),
+                Err(e) => e.to_string(),
+            },
+        )
+    }
+
+    /// The housekeeper's task, which never returns of itself.
+    pub fn housekeeper(handle: JoinHandle<()>) -> Self {
+        Self::spawned(CriticalRole::Housekeeper, handle, |()| {
+            "it returned".to_string()
+        })
+    }
+
+    /// The journal's applier, watched through its failure signal: `failed`
+    /// resolves with the reason once the applier has stopped on a failure
+    /// (`crate::journal::Journal::failed`), whether before supervision
+    /// started or after. A clean stop never resolves it.
+    pub fn applier(failed: impl Future<Output = String> + 'static) -> Self {
+        CriticalTask {
+            role: CriticalRole::Applier,
+            ended: Box::pin(failed),
+            abort: None,
+        }
+    }
+
+    /// A task with a handle: it ends when the handle resolves, by a return
+    /// (`describe` says how) or by a panic.
+    fn spawned<T: 'static>(
+        role: CriticalRole,
+        handle: JoinHandle<T>,
+        describe: impl FnOnce(T) -> String + 'static,
+    ) -> Self {
+        let abort = Some(handle.abort_handle());
+        let ended = Box::pin(async move {
+            match handle.await {
+                Ok(returned) => describe(returned),
+                Err(e) if e.is_panic() => {
+                    format!(
+                        "its task panicked: {}",
+                        panic_message(e.into_panic().as_ref())
+                    )
+                }
+                Err(_) => "its task was cancelled".to_string(),
+            }
+        });
+        CriticalTask { role, ended, abort }
+    }
+}
+
+/// The message a panic carried, from its payload.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
+}
+
+/// Why [supervise] stopped the service: which critical task ended, and how.
+#[derive(Debug)]
+pub struct CriticalExit {
+    pub role: CriticalRole,
+    pub reason: String,
+}
+
+impl fmt::Display for CriticalExit {
+    /// One line for the operator.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ended ({})", self.role, self.reason)
+    }
+}
+
+/// Drive the visa service's tasks until a critical task ends (zl-zipline#266).
 ///
-/// A listener that ends -- with an error, without one, or by a panic -- is
+/// The critical tasks are the two listeners, the control journal's applier
+/// and the housekeeper. One that ends -- with an error, without one, or by a
+/// panic; for the applier, a store error it cannot wait out or a panic -- is
 /// fatal: a visa service with no VS-API (or no admin API) must not keep
-/// running, so that a supervisor restarts it. When that happens this logs the
-/// cause, shuts down every task in `others` and then calls `release` (which
-/// releases the ValKey instance lock), and returns the [ListenerExit]. The
-/// order matters: the lock renewal task is in `others`, and a renewal after
-/// the release would take the lock again.
+/// running, and one without its applier or housekeeper would still issue
+/// visas while it could revoke none. So that a supervisor restarts it, this
+/// logs the cause, stops the other critical tasks and every task in
+/// `others`, then calls `release` (`Assembly::shutdown`, which stops the
+/// applier and releases the ValKey instance lock), and returns the
+/// [CriticalExit]. The order matters: the lock renewal task is in `others`,
+/// and a renewal after the release would take the lock again.
 ///
 /// A task in `others` that panics panics the caller, as `main` has always
-/// done. If `others` runs empty, the listeners still govern. Returns `None`
-/// only if there are no listeners and every task in `others` has finished.
+/// done. If `others` runs empty, the critical tasks still govern. Returns
+/// `None` only if there are no critical tasks and every task in `others` has
+/// finished.
 pub async fn supervise<R, Fut>(
-    listeners: Vec<ListenerTask>,
+    critical: Vec<CriticalTask>,
     others: &mut JoinSet<()>,
     release: R,
-) -> Option<ListenerExit>
+) -> Option<CriticalExit>
 where
     R: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
 {
-    if listeners.is_empty() {
+    if critical.is_empty() {
         while let Some(res) = others.join_next().await {
             res.unwrap();
         }
         return None;
     }
 
-    // Kept so the listeners that are still running can be stopped too.
-    let aborts: Vec<_> = listeners.iter().map(|(_, h)| h.abort_handle()).collect();
-    let mut any_listener = futures::future::select_all(
-        listeners
-            .into_iter()
-            .map(|(role, handle)| Box::pin(async move { (role, handle.await) })),
-    );
+    // Kept so the critical tasks that are still running can be stopped too.
+    let aborts: Vec<AbortHandle> = critical.iter().filter_map(|t| t.abort.clone()).collect();
+    let mut any_critical = futures::future::select_all(critical.into_iter().map(|task| {
+        let role = task.role;
+        Box::pin(async move { (role, task.ended.await) })
+    }));
 
-    let (role, result) = loop {
+    let (role, reason) = loop {
         tokio::select! {
-            ((role, result), _, _) = &mut any_listener => break (role, result),
+            ((role, reason), _, _) = &mut any_critical => break (role, reason),
             // A finished task is not a reason to stop; a panicked one panics
             // the caller, as `main`'s join loop always has. When `others` is
-            // empty this branch is disabled and only the listeners govern.
+            // empty this branch is disabled and only the critical tasks
+            // govern.
             Some(res) = others.join_next() => res.unwrap(),
         }
     };
 
-    let exit = ListenerExit {
-        role,
-        reason: describe_listener_end(result),
-    };
+    let exit = CriticalExit { role, reason };
     error!(target: MAIN, "{exit}; the visa service stops");
     for abort in aborts {
         abort.abort();
@@ -430,26 +535,6 @@ where
     others.shutdown().await;
     release().await;
     Some(exit)
-}
-
-/// Say how a listener task ended: its error, a plain return, or a panic.
-fn describe_listener_end(
-    result: Result<Result<(), ListenerError>, tokio::task::JoinError>,
-) -> String {
-    match result {
-        Ok(Ok(())) => "it returned without an error".to_string(),
-        Ok(Err(e)) => e.to_string(),
-        Err(e) if e.is_panic() => {
-            let payload = e.into_panic();
-            let msg = payload
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "no message".to_string());
-            format!("its task panicked: {msg}")
-        }
-        Err(_) => "its task was cancelled".to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -540,7 +625,7 @@ mod tests {
     /// Run [supervise] over one listener task built from `listener` and one
     /// endless other task. Returns the outcome, whether the release hook ran,
     /// and whether the other task was shut down before the release ran.
-    async fn supervise_one<F>(role: ListenerRole, listener: F) -> (Option<ListenerExit>, bool, bool)
+    async fn supervise_one<F>(role: ListenerRole, listener: F) -> (Option<CriticalExit>, bool, bool)
     where
         F: Future<Output = Result<(), ListenerError>> + Send + 'static,
     {
@@ -562,7 +647,7 @@ mod tests {
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 supervise(
-                    vec![(role, tokio::spawn(listener))],
+                    vec![CriticalTask::listener(role, tokio::spawn(listener))],
                     &mut others,
                     || async move {
                         down.store(dropped.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -595,7 +680,7 @@ mod tests {
         })
         .await;
         let exit = outcome.expect("a listener ended, so there is an outcome");
-        assert_eq!(exit.role, ListenerRole::VsApi);
+        assert_eq!(exit.role, CriticalRole::Listener(ListenerRole::VsApi));
         let msg = exit.to_string();
         assert!(msg.contains("VS-API"), "{msg}");
         assert!(msg.contains("[fd5a:5052::1]:5002"), "{msg}");
@@ -616,7 +701,7 @@ mod tests {
         })
         .await;
         let exit = outcome.expect("a listener ended, so there is an outcome");
-        assert_eq!(exit.role, ListenerRole::Admin);
+        assert_eq!(exit.role, CriticalRole::Listener(ListenerRole::Admin));
         assert!(exit.to_string().contains("panicked"), "{exit}");
         assert!(released && others_down);
     }
@@ -626,7 +711,7 @@ mod tests {
     async fn supervise_returns_when_a_listener_returns_ok() {
         let (outcome, released, _) = supervise_one(ListenerRole::Admin, async { Ok(()) }).await;
         let exit = outcome.expect("a listener ended, so there is an outcome");
-        assert_eq!(exit.role, ListenerRole::Admin);
+        assert_eq!(exit.role, CriticalRole::Listener(ListenerRole::Admin));
         assert!(released);
     }
 
@@ -639,13 +724,101 @@ mod tests {
         let res = tokio::time::timeout(
             std::time::Duration::from_millis(200),
             supervise(
-                vec![(ListenerRole::VsApi, listener)],
+                vec![CriticalTask::listener(ListenerRole::VsApi, listener)],
                 &mut others,
                 || async {},
             ),
         )
         .await;
         assert!(res.is_err(), "supervise must keep running: {res:?}");
+    }
+
+    /// A housekeeper that panics ends supervision as a listener does: the
+    /// exit names the housekeeper and the panic, the other tasks are shut
+    /// down, and only then the release runs (PR review).
+    #[tokio::test]
+    async fn supervise_returns_when_the_housekeeper_panics() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener_dropped = Arc::new(AtomicBool::new(false));
+        let other_dropped = Arc::new(AtomicBool::new(false));
+        let mut others = JoinSet::new();
+        others.spawn(endless_task(&other_dropped));
+        let listener = tokio::spawn({
+            let endless = endless_task(&listener_dropped);
+            async move {
+                endless.await;
+                Ok(())
+            }
+        });
+        let housekeeper = tokio::spawn(async { panic!("a housekeeping pass failed") });
+
+        let others_down_at_release = Arc::new(AtomicBool::new(false));
+        let exit = {
+            let (down, dropped) = (others_down_at_release.clone(), other_dropped.clone());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                supervise(
+                    vec![
+                        CriticalTask::listener(ListenerRole::VsApi, listener),
+                        CriticalTask::housekeeper(housekeeper),
+                    ],
+                    &mut others,
+                    || async move { down.store(dropped.load(Ordering::SeqCst), Ordering::SeqCst) },
+                ),
+            )
+            .await
+            .expect("supervise must return when the housekeeper ends")
+            .expect("the housekeeper ended, so there is an outcome")
+        };
+        assert_eq!(exit.role, CriticalRole::Housekeeper);
+        let msg = exit.to_string();
+        assert!(msg.contains("housekeeper"), "{msg}");
+        assert!(msg.contains("a housekeeping pass failed"), "{msg}");
+        assert!(others_down_at_release.load(Ordering::SeqCst));
+        // The listener was aborted; its task drops its future soon after.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !listener_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the listener is stopped with the rest");
+    }
+
+    /// The housekeeper is stopped with the other tasks when a listener ends.
+    #[tokio::test]
+    async fn supervise_stops_the_housekeeper_when_a_listener_ends() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let housekeeper_dropped = Arc::new(AtomicBool::new(false));
+        let housekeeper = tokio::spawn(endless_task(&housekeeper_dropped));
+        let listener = tokio::spawn(async { Ok(()) });
+        let mut others = JoinSet::new();
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            supervise(
+                vec![
+                    CriticalTask::listener(ListenerRole::Admin, listener),
+                    CriticalTask::housekeeper(housekeeper),
+                ],
+                &mut others,
+                || async {},
+            ),
+        )
+        .await
+        .expect("supervise must return when a listener ends")
+        .expect("a listener ended, so there is an outcome");
+        assert_eq!(exit.role, CriticalRole::Listener(ListenerRole::Admin));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !housekeeper_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the housekeeper is stopped with the rest");
     }
 
     /// The accept-error policy: per-connection errors are skipped, file

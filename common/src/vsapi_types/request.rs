@@ -19,7 +19,7 @@ pub struct ConnectRequest {
 
 /// Request to reauthorize an existing connection with fresh credentials.
 /// Mirrors `ReauthRequest` in vs.capnp.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReauthRequest {
     pub zpr_addr: IpAddr,
     pub blobs: Vec<AuthBlob>,

@@ -4,23 +4,30 @@ mod actor;
 mod db_fake;
 mod db_redis;
 mod denylist;
+mod journal;
 mod link;
 mod node;
 mod policy;
 mod reauth;
-mod revocation;
 mod visa;
 
-pub use actor::{ActorReader, ActorRepo, Role, ServiceEntry};
+pub use actor::{ActorChange, ActorReader, ActorRepo, HeldActorWrites, Role, ServiceEntry};
 pub use db_redis::RedisDb;
+#[cfg(test)]
+pub(crate) use db_redis::{exec_fenced, watch_fence};
 pub use denylist::BootstrapDenylist;
+pub use journal::{
+    JournalRepo, KEY_POSITION as JOURNAL_POSITION_KEY, SUMMARIES_KEPT as JOURNAL_SUMMARIES_KEPT,
+    commit_ops as journal_commit_ops,
+};
 pub use link::LinkRepo;
 pub use node::{Node, NodeRepo};
 pub use policy::PolicyRepo;
 pub use reauth::{ReauthObligation, ReauthRepo};
-pub use revocation::{Obligation, ObligationKind, RevocationRepo};
 pub(crate) use visa::PURGE_MIN_INTERVAL;
-pub use visa::{CommitState, NodeVisaState, VisaMetadata, VisaRepo};
+pub use visa::{
+    CommitState, HeldVisaWrites, NodeVisaState, VisaMetadata, VisaMint, VisaRepo, VisaRevocation,
+};
 
 #[cfg(test)]
 pub use db_fake::{FakeDb, FaultMode};
@@ -78,64 +85,157 @@ pub trait DbConnection: Send + Sync {
 
     async fn atomic_pipeline(&self, ops: &[DbOp]) -> DbResult<()>;
 
+    /// Commit `ops` as one MULTI/EXEC only if every key of `fence` holds the
+    /// value given with it (`None`: no key), the control journal's commit
+    /// (docs/VS_CONTROL_JOURNAL.md, "A commit is conditional on the state it
+    /// expects"). The keys are WATCHed and read; if they hold what is
+    /// expected the transaction is sent, and the store runs it only if none of
+    /// them was written meanwhile. The keys `written` are WATCHed with them
+    /// but not compared: a caller whose late EXEC could land over a newer
+    /// write of its own names the keys it writes, so that EXEC is aborted.
+    ///
+    /// The journal's applier and the visa store's writes call this
+    /// (`db::VisaRepo`). The redis store runs every call on one connection of
+    /// its own, one call at a time, and never reconnects it: on any error it
+    /// drops the connection and opens a new one for the next call, so an EXEC
+    /// is never sent on a connection that lost its WATCH.
+    ///
+    /// ## Errors
+    /// A store error, as [Self::atomic_pipeline]. After an error, or a
+    /// [Fenced::Aborted], whether the commit landed is unknown to this call.
+    async fn fenced_commit(
+        &self,
+        fence: &[(String, Option<String>)],
+        written: &[&str],
+        ops: &[DbOp],
+    ) -> DbResult<Fenced>;
+
+    /// The kind of value at each of `keys`, as TYPE names it ("string",
+    /// "hash", "set", ..., or "none" for a key that does not exist), read in
+    /// one pipeline.
+    async fn key_types(&self, keys: &[String]) -> DbResult<Vec<String>>;
+
     async fn scan_match_all(&self, pattern: String) -> DbResult<Vec<String>>;
 
     /// Remove all data from the database.
     async fn clear_state(&self) -> DbResult<()>;
 
-    /// Returns TRUE if we were able to acquire or re-acquire a lock specified by the descriptor.
-    /// Whent the lock is acquired or renewed the TTL will be extended by the timeout specified in the descriptor.
-    async fn acquire_or_renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool>;
+    /// Take the lock `desc` names, once, at startup: an absent (or expired)
+    /// lock is taken; a lock whose value names `desc`'s identity, with any
+    /// token, is taken over (an earlier process of this identity left it, or
+    /// still runs and loses it); a lock of another identity is refused. A
+    /// lock taken is set to `desc`'s value, expiring after its timeout.
+    async fn acquire_lock(&self, desc: &LockDescriptor) -> DbResult<LockAcquired>;
 
-    /// Returns TRUE if we were able to release a lock specified by the descriptor, or if no lock exists.
-    /// Returns FALSE only if the lock exists but is not "ours".
+    /// Renew the lock `desc` names: true, and its expiry pushed out by the
+    /// timeout, if it holds `desc`'s full value; false otherwise. A renewal
+    /// never takes a lock, not even one of the same identity: two live
+    /// processes would trade it back and forth.
+    async fn renew_lock(&self, desc: &LockDescriptor) -> DbResult<bool>;
+
+    /// Release the lock `desc` names if it holds `desc`'s full value. True if
+    /// it was released or absent, false if it holds another value, which is
+    /// left alone.
     #[allow(dead_code)]
     async fn release_lock(&self, desc: &LockDescriptor) -> DbResult<bool>;
 }
 
+/// How a [DbConnection::fenced_commit] ended, short of an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fenced {
+    /// The transaction ran.
+    Landed,
+    /// A fenced key did not hold the expected value: nothing was sent.
+    Moved,
+    /// A fenced key was written between the read and the EXEC (the EXEC
+    /// answered nil): the transaction did not run. A renewal of the instance
+    /// lock does this too, so it is not by itself a reason to give up.
+    Aborted,
+}
+
+/// How a startup acquire of a lock ended ([DbConnection::acquire_lock]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockAcquired {
+    /// The lock was absent or expired, and is ours.
+    Taken,
+    /// The lock held this identity under another process's token, and is
+    /// ours now.
+    TakenOver,
+    /// Another identity holds the lock.
+    Refused,
+}
+
+/// A lock in the store, as one process holds it. Its value is
+/// `<token>:<identity>`: the token is a UUID new to this process, fixed
+/// length and first, so the identity part reads back unambiguously whatever
+/// characters an identity holds. Renewal, release and the journal's commit
+/// fence compare the full value, so a process acts on the lock only while it
+/// is this process's; a startup acquire compares the identity part, so a
+/// restart takes over the lock its crashed predecessor left behind.
 #[derive(Clone)]
 pub struct LockDescriptor {
     key: String,
     ident: String,
+    value: String,
     timeout: Duration,
 }
 
 impl LockDescriptor {
-    /// Create LockDescriptor.
-    ///
-    /// The `ident` is a string that identifies the owner of the lock.  It can be any string,
-    /// but should be unique to the owner (e.g. a UUID or hostname).
-    ///
-    /// The `timeout` is how long the lock should be held before it expires and can be acquired
-    /// by someone else.
+    /// The length of the token that starts a lock value: a hyphenated UUID.
+    pub const TOKEN_LEN: usize = 36;
+
+    /// A lock of type `ltype` held by this process under identity `ident`,
+    /// with a new token. `timeout` is how long the lock lasts unrenewed.
     pub fn new(ltype: LockType, ident: String, timeout: Duration) -> Self {
         let key = match ltype {
-            LockType::VsInstance => format!("lock:vsinstance"),
+            LockType::VsInstance => "lock:vsinstance".to_string(),
         };
+        let token = uuid::Uuid::new_v4().hyphenated().to_string();
+        debug_assert_eq!(token.len(), Self::TOKEN_LEN);
         LockDescriptor {
             key,
+            value: format!("{token}:{ident}"),
             ident,
             timeout,
         }
+    }
+
+    /// The lock's store key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The value the lock holds while it is this process's.
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// Whether a lock value `held` names this lock's identity, under any
+    /// token.
+    pub fn same_identity(&self, held: &str) -> bool {
+        held.len() > Self::TOKEN_LEN
+            && held.as_bytes()[Self::TOKEN_LEN] == b':'
+            && held.get(Self::TOKEN_LEN + 1..) == Some(self.ident.as_str())
     }
 }
 
 impl Hash for LockDescriptor {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.key.hash(state);
-        self.ident.hash(state);
+        self.value.hash(state);
     }
 }
 
 impl PartialEq for LockDescriptor {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.ident == other.ident
+        self.key == other.key && self.value == other.value
     }
 }
 
 impl Eq for LockDescriptor {}
 
 #[allow(dead_code)]
+#[derive(Debug, Clone)]
 pub enum DbOp {
     Del(String),
     /// Set a binary value at `key`. Lets binary blobs join an atomic pipeline.
@@ -166,10 +266,48 @@ pub enum DbOp {
         hash_key: String,
         field_values: Vec<(String, String)>,
     },
-    Expire {
+    /// Expire `key` at `at`, a time on this host's clock. Each send sets the
+    /// time left until then (PEXPIRE), so a commit sent again later does not
+    /// move the expiry, and the store's own clock does not matter; a time
+    /// already past deletes the key.
+    ExpireAt {
         key: String,
-        seconds: i64,
+        at: std::time::SystemTime,
     },
+    /// Remove `field` from the hash at `key` (HDEL).
+    HDel {
+        hash_key: String,
+        field: String,
+    },
+}
+
+impl DbOp {
+    /// The key this op writes.
+    pub fn key(&self) -> &str {
+        match self {
+            DbOp::Del(key) | DbOp::SetBin { key, .. } | DbOp::ExpireAt { key, .. } => key,
+            DbOp::SRem { set_key, .. } | DbOp::SAdd { set_key, .. } => set_key,
+            DbOp::HSet { hash_key, .. }
+            | DbOp::HSetNx { hash_key, .. }
+            | DbOp::HSetMultiple { hash_key, .. }
+            | DbOp::HDel { hash_key, .. } => hash_key,
+        }
+    }
+
+    /// The key this op's command fails on if it holds the wrong kind of value
+    /// (WRONGTYPE), with the kind it must hold, as TYPE names it; "none" (no
+    /// key) is always fine. `None` for an op whose command cannot fail so:
+    /// DEL, SET and PEXPIRE take a key of any kind.
+    pub fn type_sensitive_key(&self) -> Option<(&str, &'static str)> {
+        match self {
+            DbOp::Del(_) | DbOp::SetBin { .. } | DbOp::ExpireAt { .. } => None,
+            DbOp::SAdd { set_key, .. } | DbOp::SRem { set_key, .. } => Some((set_key, "set")),
+            DbOp::HSet { hash_key, .. }
+            | DbOp::HSetNx { hash_key, .. }
+            | DbOp::HSetMultiple { hash_key, .. }
+            | DbOp::HDel { hash_key, .. } => Some((hash_key, "hash")),
+        }
+    }
 }
 
 /// In the redis, we sometimes need to use a ZPR address as part of a key.

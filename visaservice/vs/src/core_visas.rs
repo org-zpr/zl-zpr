@@ -17,13 +17,13 @@
 //! session's pair, a previous VSS visa, a renewed visa, the bootstrap pair -- are left to
 //! expire. Revoking them at issue time could pull a visa a node still uses before its
 //! replacement has reached every hop (ingress last, below). Core visas are revoked only when
-//! the join they belong to is over: by a rejoin ([revoke_previous_join]) or a disconnect.
+//! the join they belong to is over: by a rejoin (the bootstrap operation, `journal::bootstrap`) or a disconnect.
 //!
 //! **Minting.** Every core visa goes through the ordinary visa-request pipeline, so policy
 //! evaluates it (the compiler's built-in "allow node access to visa service" and "allow visa
 //! service to access node visa support" rules). Nothing here hand-builds a visa.
 //!
-//! **Delivery order** (gate g89 q4, "ordered push"). The copies for every node on a core
+//! **Delivery order** (operator decision, 2026-11-13, "ordered push"). The copies for every node on a core
 //! visa's path except its *ingress* node -- the first node on the path, where the flow
 //! enters the fabric -- are pushed over VSS and acknowledged first, and the ingress copy goes
 //! last. The ingress is the node that starts the J11 rebind once its copy is installed, so
@@ -49,6 +49,7 @@ use zpr::vsapi_types::{CommFlag, PacketDesc, VsapiFiveTuple};
 use crate::assembly::Assembly;
 use crate::config;
 use crate::error::ServiceError;
+use crate::journal::mark::Reading;
 use crate::logging::targets::VISA;
 use crate::packet::make_fivetuple_tcp;
 use crate::visa_bootstrap::BOOTSTRAP_VISA_ZPL;
@@ -78,28 +79,27 @@ fn vss_five_tuple(
     make_fivetuple_tcp(asm.config.get_vs_addr(), *node, 0, vss_port)
 }
 
-/// Serializes core-visa issuance, so the session check and the mint run as one step: a call
-/// for a session that has been replaced in the meantime fails its session check and mints
-/// nothing. The rejoin teardown takes it too ([lock_issuance]), so it never interleaves with
-/// an issuance for the session it ends.
-///
-/// ponytail: one global lock, held across a visa request (milliseconds, bounded by
-/// `config::DEFAULT_VISA_REQ_TIMEOUT`). Issuance happens once per session start,
-/// `registerVss` and renewal; switch to per-node locks if that ever becomes a hot path.
-static ISSUE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Proof that the caller holds [ISSUE_LOCK]; see [lock_issuance].
-pub(crate) type IssueGuard = tokio::sync::MutexGuard<'static, ()>;
-
-/// Take [ISSUE_LOCK] for a step outside this module that must not interleave with core-visa
-/// issuance: the rejoin teardown (`visa_bootstrap::request_bootstrap_visas`).
-///
-/// Lock order: this lock first, then the topology lock, then the node commit lock. Issuance
-/// mints through the visa-request pipeline while holding it, and the pipeline can take the
-/// topology lock (an attribute refresh commits under it), so never wait for this lock while
-/// holding the topology lock.
-pub(crate) async fn lock_issuance() -> IssueGuard {
-    ISSUE_LOCK.lock().await
+/// Whether `ft`, the five-tuple of a visa of `node`, is that of one of the node's core
+/// visas: its VSAPI pair ([vsapi_five_tuples]), or the visa service's VSS connection to it
+/// ([vss_five_tuple]) at `vss_port`, the port the node registered its VSS at
+/// (`node:<z>:vss`). A node that registered none has no VSS visa, and a flow from the visa
+/// service to any other port of the node is not one. Core visas follow the node's join and
+/// are revoked only when the join is over.
+pub(crate) fn is_core_flow(
+    asm: &Assembly,
+    node: &IpAddr,
+    vss_port: Option<u16>,
+    ft: &VsapiFiveTuple,
+) -> bool {
+    // Equal as flows: both addresses, the protocol and both ports.
+    let same = |core: &VsapiFiveTuple| {
+        (core.source_addr, core.dest_addr, core.l4_protocol)
+            == (ft.source_addr, ft.dest_addr, ft.l4_protocol)
+            && (core.source_port, core.dest_port) == (ft.source_port, ft.dest_port)
+    };
+    let vsapi = vsapi_five_tuples(asm, node).ok();
+    let vss = vss_port.and_then(|port| vss_five_tuple(asm, node, port).ok());
+    vsapi.iter().flatten().chain(vss.iter()).any(same)
 }
 
 /// Err unless `session` is `node`'s current VS-API session: the `zpr.session` of its stored
@@ -137,22 +137,20 @@ pub(crate) async fn require_current_session(
 /// then expire (J5c, module docs).
 ///
 /// `session` is the VS-API session (`zpr.session`) this is issued for. If it is no longer
-/// the node's current session, nothing is minted and an error is returned: see
-/// [ISSUE_LOCK].
+/// the node's current session, nothing is minted and an error is returned; a session end
+/// after the check is caught by the visa request's commit check ([mint_for_session]).
 pub(crate) async fn issue_vsapi_visas(
     asm: &Assembly,
     node: &IpAddr,
     session: Option<&str>,
 ) -> Result<[u64; 2], ServiceError> {
-    let _issuing = ISSUE_LOCK.lock().await;
-    require_current_session(asm, node, session).await?;
     let fts = vsapi_five_tuples(asm, node)?;
     // The forward packet's ports as a client sends them (wildcard source port); the reverse
     // is the same packet seen from the server, which policy evaluates as the reply. Both
     // directions store the wildcard on the node's side, matching `fts`.
     let [fwd_ft, rev_ft] = &fts;
-    let fwd = mint_core_visa(asm, packet_for(fwd_ft)).await?;
-    let rev = mint_core_visa(asm, packet_for(rev_ft)).await?;
+    let fwd = mint_for_session(asm, node, session, fwd_ft).await?;
+    let rev = mint_for_session(asm, node, session, rev_ft).await?;
     info!(target: VISA, "node {node}: new VSAPI visas {fwd} (forward) and {rev} (reverse) for its session (J5a)");
     Ok([fwd, rev])
 }
@@ -170,15 +168,38 @@ pub(crate) async fn issue_vss_visa(
     vss_port: u16,
     session: Option<&str>,
 ) -> Result<u64, ServiceError> {
-    let _issuing = ISSUE_LOCK.lock().await;
-    require_current_session(asm, node, session).await?;
     let ft = vss_five_tuple(asm, node, vss_port)?;
-    let id = mint_core_visa(asm, packet_for(&ft)).await?;
+    let id = mint_for_session(asm, node, session, &ft).await?;
     info!(target: VISA, "node {node}: new VSS visa {id} (J5b)");
     Ok(id)
 }
 
-/// J9 threshold (gate g89 q3): a core visa is renewed once this fraction of its lifetime,
+/// Mint one core visa of `node`, for the five-tuple `ft`, for its VS-API session `session`
+/// ([issue_vsapi_visas], [issue_vss_visa]). In this order: read the in-progress mark, check
+/// that `session` is still the node's current session ([require_current_session]), then
+/// mint with that reading. Every session end (an `open`, a bootstrap, a join, a disconnect)
+/// marks the node in progress ([crate::journal::mark::Scope::Actors]), and a core visa has
+/// the node as an endpoint: so a session end that the check did not see overlaps the visa
+/// request, whose commit check refuses the visa ([crate::journal::mark]). One reading per
+/// mint, each taken before its own check.
+async fn mint_for_session(
+    asm: &Assembly,
+    node: &IpAddr,
+    session: Option<&str>,
+    ft: &VsapiFiveTuple,
+) -> Result<u64, ServiceError> {
+    let reading = asm.journal.mark.read();
+    require_current_session(asm, node, session).await?;
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        node,
+        crate::visareq_worker::race_gate::Point::BeforeCoreMint,
+    )
+    .await;
+    mint_core_visa(asm, packet_for(ft), reading).await
+}
+
+/// J9 threshold (operator decision, 2026-11-13): a core visa is renewed once this fraction of its lifetime,
 /// `(numerator, denominator)`, has passed. 2/3 leaves the last third for the push, the
 /// rebind (J11) and retries on later heartbeats, while the current visas still work.
 const RENEW_AT: (u32, u32) = (2, 3);
@@ -211,23 +232,26 @@ fn renewal_due(created: SystemTime, expires: SystemTime, now: SystemTime) -> boo
 /// nothing: it comes back through a rejoin (J10). A five-tuple with no core visa at all is
 /// skipped; issuing them is J5a/J5b's job.
 ///
-/// The issuance lock is global and every heartbeat of every node calls this, so it is taken
-/// only once something is due (g94 q2): a beat with nothing due never waits on another
-/// node's issuance. What is due is then read again under the lock, because an issuance or a
-/// rejoin may have run in between (see [ISSUE_LOCK]).
+/// The in-progress mark is read before what is due, and each renewal's visa request carries
+/// that reading, so a rejoin or a disconnect that ends the session after the read overlaps
+/// the request, whose commit check refuses the visa ([mint_for_session]).
 pub(crate) async fn renew_core_visas(
     asm: &Assembly,
     node: &IpAddr,
     vss_port: u16,
     now: SystemTime,
 ) -> Result<Vec<u64>, ServiceError> {
-    if due_renewals(asm, node, vss_port, now).await?.is_empty() {
-        return Ok(Vec::new());
-    }
-    let _issuing = ISSUE_LOCK.lock().await;
+    let reading = asm.journal.mark.read();
+    let due = due_renewals(asm, node, vss_port, now).await?;
+    #[cfg(test)]
+    crate::visareq_worker::race_gate::pause_if_gated(
+        node,
+        crate::visareq_worker::race_gate::Point::BeforeCoreMint,
+    )
+    .await;
     let mut renewed = Vec::new();
-    for (ft, current) in due_renewals(asm, node, vss_port, now).await? {
-        let id = mint_core_visa(asm, packet_for(&ft)).await?;
+    for (ft, current) in due {
+        let id = mint_core_visa(asm, packet_for(&ft), reading.clone()).await?;
         info!(target: VISA, "node {node}: core visa {current} renewed as {id} (J9)");
         renewed.push(id);
     }
@@ -284,7 +308,8 @@ fn packet_for(ft: &VsapiFiveTuple) -> PacketDesc {
 }
 
 /// Mint one core visa for `pkt` through the visa-request pipeline, so policy evaluates it,
-/// and return its ID.
+/// and return its ID. `reading` is the in-progress mark as the caller read it, before the
+/// reads its decision to mint rests on; the visa request carries it to its commit check.
 ///
 /// The request is made as if by the flow's ingress node: the docking node of its source,
 /// which is how the pipeline orients the visa's path (`path_for_flow`), so it is the
@@ -292,14 +317,26 @@ fn packet_for(ft: &VsapiFiveTuple) -> PacketDesc {
 /// leave the ingress copy pending, for the VSS worker to push once the others have
 /// acknowledged (module docs, "Delivery order"). The copy the pipeline hands back is the
 /// ingress copy, and it is dropped here on purpose: delivering it now would skip the order.
-async fn mint_core_visa(asm: &Assembly, pkt: PacketDesc) -> Result<u64, ServiceError> {
+async fn mint_core_visa(
+    asm: &Assembly,
+    pkt: PacketDesc,
+    reading: Reading,
+) -> Result<u64, ServiceError> {
     let source = pkt.five_tuple.source_addr;
     let Some(ingress) = docking_node_for_addr(asm, &source).await else {
         return Err(ServiceError::Internal(format!(
             "cannot mint core visa: source {source} is not docked to any node"
         )));
     };
-    match request_visa_wait_response(asm, &ingress, pkt, config::DEFAULT_VISA_REQ_TIMEOUT).await? {
+    match request_visa_wait_response(
+        asm,
+        &ingress,
+        pkt,
+        reading,
+        config::DEFAULT_VISA_REQ_TIMEOUT,
+    )
+    .await?
+    {
         VisaDecision::Allow(visa, _route) => Ok(visa.issuer_id),
         VisaDecision::Deny(code) => Err(ServiceError::VisaDenied(code.to_string())),
     }
@@ -334,42 +371,6 @@ async fn core_visas_for(
         vwm.metadata.zpl != BOOTSTRAP_VISA_ZPL && dock_pep_matches_five_tuple(&vwm.visa, ft)
     })
     .await
-}
-
-/// Rejoin (J6, ZODE_LINKS.md "Settled after the builder check"): revoke every visa that
-/// carried `node`'s previous join -- every visa between `node` and the visa service: its
-/// bootstrap pairs, its VSAPI pairs and its VSS visas, whatever VSS port each was issued
-/// for (issuance leaves superseded ones to expire, so there can be several). The new join
-/// starts from fresh bootstrap visas. The visas are revoked through the normal revoke path,
-/// never edited.
-///
-/// The caller holds the issuance lock (`_issuing`), so no issuance for the session being
-/// ended runs alongside this (see [ISSUE_LOCK]).
-///
-/// ponytail: a core-visa request that timed out is not cancelled by the pipeline, so it can
-/// still commit after this has run. That visa is policy-evaluated and covers only the
-/// node's own VS-API or VSS flow, so it grants nothing new; it expires on its own. Fence
-/// pipeline commits by session if that ever matters.
-pub(crate) async fn revoke_previous_join(
-    asm: &Assembly,
-    _issuing: &IssueGuard,
-    node: &IpAddr,
-) -> Result<(), ServiceError> {
-    let vs = asm.config.get_vs_addr();
-    let ids: Vec<u64> = node_visas_where(asm, node, |vwm| {
-        let ft = &vwm.metadata.five_tuple;
-        (ft.source_addr == *node && ft.dest_addr == vs)
-            || (ft.source_addr == vs && ft.dest_addr == *node)
-    })
-    .await?
-    .iter()
-    .map(|vwm| vwm.visa.issuer_id)
-    .collect();
-    if !ids.is_empty() {
-        info!(target: VISA, "node {node}: rejoin revokes the visas of its previous join {ids:?}");
-        asm.visa_mgr.revoke_visa_ids(&ids).await;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -473,18 +474,34 @@ pub(crate) mod tests {
         (asm, relay, zode)
     }
 
-    /// Mint the Zode's bootstrap pair the way the relay join does, forward first.
-    async fn mint_bootstrap_pair(asm: &Arc<Assembly>, relay: &IpAddr, zode: &IpAddr) -> [Visa; 2] {
+    /// Mint the Zode's bootstrap pair the way the relay's bootstrap operation's commit
+    /// does, forward first.
+    pub(crate) async fn mint_bootstrap_pair(
+        asm: &Arc<Assembly>,
+        relay: &IpAddr,
+        zode: &IpAddr,
+    ) -> [Visa; 2] {
         let policy = asm.policy_mgr.get_current();
-        let mut out = Vec::new();
-        for direction in [Direction::Forward, Direction::Reverse] {
-            out.push(
-                asm.visa_mgr
-                    .mint_bootstrap_visa(asm, &policy, zode, relay, direction)
-                    .await
-                    .unwrap(),
-            );
-        }
+        let ids = asm.visa_mgr.reserve_visa_ids(2).await.unwrap();
+        let pair = [Direction::Forward, Direction::Reverse]
+            .into_iter()
+            .zip(ids)
+            .map(|(direction, id)| {
+                let built = crate::visa_mgr::VisaMgr::bootstrap_visa(
+                    asm, &policy, zode, relay, direction, id,
+                )
+                .unwrap();
+                (built.visa, built.metadata)
+            })
+            .collect();
+        let writes = asm.visa_mgr.hold_visa_writes().await;
+        let mint = writes.plan_mint(pair).unwrap();
+        asm.state_db
+            .atomic_pipeline(&writes.mint_ops(&mint))
+            .await
+            .unwrap();
+        let out: Vec<Visa> = mint.visas().cloned().collect();
+        writes.apply_mint(mint);
         out.try_into().unwrap()
     }
 
@@ -607,7 +624,7 @@ pub(crate) mod tests {
         assert_eq!(path_of(&asm, ids[1]).await, Some(vec![relay, zode]));
     }
 
-    /// g100: a node's core visas -- its J5a VSAPI pair, its J5b VSS visa and their J9
+    /// Operator decision, 2026-11-13: a node's core visas -- its J5a VSAPI pair, its J5b VSS visa and their J9
     /// renewals -- carry no session keys, even though the node and the visa service have
     /// both registered A2A DH keys. The VSAPI pair's dock PEP, keys included, is then
     /// identical to its bootstrap pair's, which is what lets a node rebind the live VS-API
@@ -640,7 +657,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The g100 exception covers only flows between a node and the visa service: an
+    /// The exception of the operator decision of 2026-11-13 covers only flows between a node and the visa service: an
     /// ordinary visa between two keyed actors -- here the relay and the Zode -- still
     /// carries their keys, source as ingress and destination as egress.
     #[tokio::test]
@@ -649,7 +666,9 @@ pub(crate) mod tests {
         register_a2a_dh_keys(&asm, &[relay, zode, asm.config.get_vs_addr()]).await;
 
         let ft = make_fivetuple_tcp(relay, zode, 0, VSS_PORT).unwrap();
-        let id = mint_core_visa(&asm, packet_for(&ft)).await.unwrap();
+        let id = mint_core_visa(&asm, packet_for(&ft), asm.journal.mark.read())
+            .await
+            .unwrap();
 
         let keys = stored(&asm, id).await.dock_pep.unwrap().session_key;
         assert_eq!(keys.ingress_key, vec![1u8; 32], "the relay's key");
@@ -660,7 +679,7 @@ pub(crate) mod tests {
     /// session's pair nor the bootstrap pair. Superseded core visas expire on their own, as
     /// renewed ones do (J9, J11): revoking them at issue could pull a pair a node still uses
     /// before its replacement has reached every hop. Only the end of a join revokes them
-    /// (`revoke_previous_join`).
+    /// (`journal::bootstrap`).
     #[tokio::test]
     async fn new_session_revokes_nothing() {
         let (asm, relay, zode) = build_net().await;
@@ -719,11 +738,12 @@ pub(crate) mod tests {
         assert!(not_revoked(&asm, second[0].issuer_id, &[relay, zode]).await);
     }
 
-    /// The end of a join revokes every VSS visa of that join, also one for a VSS port the
-    /// node registered earlier and then replaced: issuance leaves the older one to expire,
-    /// so the teardown cannot go by the latest registered port alone.
+    /// The end of a join (a relay's bootstrap request, `HeldVisaWrites::plan_rejoin`)
+    /// revokes every VSS visa of that join, also one for a VSS port the node registered
+    /// earlier and then replaced: issuance leaves the older one to expire, so the teardown
+    /// cannot go by the latest registered port alone.
     #[tokio::test]
-    async fn revoke_previous_join_takes_vss_visas_of_every_port() {
+    async fn a_rejoin_revokes_vss_visas_of_every_port() {
         let (asm, relay, zode) = build_net_with_policy(make_allow_policy_for_tcp_services(&[
             ("vsapi", config::VSAPI_PORT),
             ("vss", VSS_PORT),
@@ -736,9 +756,16 @@ pub(crate) mod tests {
             .unwrap();
         let [fwd, rev] = issue_vsapi_visas(&asm, &zode, None).await.unwrap();
 
-        revoke_previous_join(&asm, &lock_issuance().await, &zode)
+        let writes = asm.visa_mgr.hold_visa_writes().await;
+        let rejoin = writes
+            .plan_rejoin(zode, asm.config.get_vs_addr(), false, &[])
+            .unwrap();
+        asm.state_db
+            .atomic_pipeline(&writes.ops(&rejoin))
             .await
             .unwrap();
+        writes.apply(rejoin);
+        drop(writes);
 
         for id in [first, second, fwd, rev] {
             assert!(
@@ -749,7 +776,7 @@ pub(crate) mod tests {
     }
 
     /// The `registerVss` reply carries only the node's copy of its VSS visa. Everything else
-    /// -- the J5a pair included -- goes by VSS push (gate g89 q4), in order.
+    /// -- the J5a pair included -- goes by VSS push (operator decision, 2026-11-13), in order.
     #[tokio::test]
     async fn register_vss_reply_is_only_the_vss_visa() {
         let (asm, _relay, zode) = build_net().await;
@@ -910,7 +937,7 @@ pub(crate) mod tests {
     async fn ingress_copy_is_delivered_only_after_the_relay_acks() {
         let (asm, relay, zode) = build_net().await;
         let (tx, mut relay_vss) = mpsc::channel(8);
-        asm.vss_mgr.insert_test_handle(relay, tx);
+        asm.node_topologies.serve_for_test(&asm, relay, tx);
 
         let [fwd, _rev] = issue_vsapi_visas(&asm, &zode, None).await.unwrap();
 
@@ -1032,26 +1059,6 @@ pub(crate) mod tests {
         assert!(renewed.is_empty());
         let after = asm.visa_mgr.get_visa_ids_for_actors(&[zode]).await.unwrap();
         assert_eq!(after.len(), before.len());
-    }
-
-    /// The heartbeat never waits on the issuance lock when nothing is due (g94 q2): every
-    /// VSS heartbeat calls [renew_core_visas], and the lock is global, so a beat with no
-    /// renewal due must return at once even while another issuance holds it.
-    #[tokio::test]
-    async fn nothing_due_does_not_wait_for_the_issuance_lock() {
-        let (asm, _relay, zode) = build_net().await;
-        let ids = issue_all(&asm, &zode).await;
-        let at = renew_point(&asm, &ids).await - Duration::from_secs(5);
-
-        let _held = lock_issuance().await;
-        let renewed = tokio::time::timeout(
-            Duration::from_secs(2),
-            renew_core_visas(&asm, &zode, VSS_PORT, at),
-        )
-        .await
-        .expect("a beat with nothing due must not wait for the issuance lock")
-        .unwrap();
-        assert!(renewed.is_empty());
     }
 
     /// At RENEW_AT three NEW visas appear for the identical five-tuples, and the old ones are

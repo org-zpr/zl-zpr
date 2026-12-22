@@ -19,11 +19,9 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::SystemTime;
-use tracing::debug;
 
 use crate::db::{DbConnection, DbOp, ZAddr};
 use crate::error::StoreError;
-use crate::logging::targets::DB;
 
 // We keep this whole thing as JSON in node:<ZADDR>
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +55,9 @@ impl NodeRepo {
     /// A node record is assoicated with an actor that is a node role.
     /// Nodes authenticate with the visa service directly.
     /// One node is also the visa service's dock.
+    ///
+    /// A test fixture: a join commits [Self::record_ops].
+    #[cfg(test)]
     pub async fn add_node(&self, node: &Node) -> Result<(), StoreError> {
         //
         // node:<ZADDR> -> string, json formatted Node struct.
@@ -70,28 +71,31 @@ impl NodeRepo {
         Ok(())
     }
 
-    /// Keep track of the VSS address for the node.
-    pub async fn set_node_vss(
-        &self,
-        node_zpr_addr: &IpAddr,
-        vss_addr: &SocketAddr,
-    ) -> Result<(), StoreError> {
-        let does_exist: bool = self.db.exists(&node_key_for_node(node_zpr_addr)).await?;
-        if !does_exist {
-            return Err(StoreError::NotFound(format!(
-                "node not found for address {}",
-                node_zpr_addr
-            )));
+    /// Whether each node at `node_addrs` has a node record, in order, read
+    /// in one round trip.
+    pub async fn have_nodes(&self, node_addrs: &[IpAddr]) -> Result<Vec<bool>, StoreError> {
+        if node_addrs.is_empty() {
+            return Ok(Vec::new());
         }
-        self.db
-            .set(
-                &vss_key_for_node(node_zpr_addr),
-                &serde_json::to_string(&SAWrapper {
-                    vss_addr: *vss_addr,
-                })?,
-            )
-            .await?;
-        Ok(())
+        let keys: Vec<String> = node_addrs.iter().map(node_key_for_node).collect();
+        let kinds = self.db.key_types(&keys).await?;
+        Ok(kinds.iter().map(|kind| kind != "none").collect())
+    }
+
+    /// The op that records `vss_addr` as the VSS address of the node at
+    /// `node_zpr_addr`, for a caller that commits it in its own transaction
+    /// (`registerVss`), and has checked that the node is joined.
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn vss_op(node_zpr_addr: &IpAddr, vss_addr: &SocketAddr) -> Result<DbOp, StoreError> {
+        Ok(DbOp::SetBin {
+            key: vss_key_for_node(node_zpr_addr),
+            value: serde_json::to_string(&SAWrapper {
+                vss_addr: *vss_addr,
+            })?
+            .into_bytes(),
+        })
     }
 
     /// Get the VSS address for the node, if any.
@@ -138,7 +142,9 @@ impl NodeRepo {
         Ok(Some(SystemTime::from(dt)))
     }
 
-    /// Add state that an adapter is connected to a node.
+    /// Add state that an adapter is connected to a node. A test fixture: a
+    /// connect commits [Self::dock_op].
+    #[cfg(test)]
     pub async fn add_connected_adater(
         &self,
         node_addr: &IpAddr,
@@ -156,18 +162,54 @@ impl NodeRepo {
         Ok(())
     }
 
-    /// Remove the state that an adapter is connected to a node.
-    pub async fn remove_connected_adapter(
-        &self,
-        node_addr: &IpAddr,
-        adapter_addr: &IpAddr,
-    ) -> Result<(), StoreError> {
-        let ops = vec![DbOp::SRem {
+    /// The op that removes `adapter_addr` from `node_addr`'s connected
+    /// adapters, for a caller that commits it in its own transaction.
+    pub fn undock_op(node_addr: &IpAddr, adapter_addr: &IpAddr) -> DbOp {
+        DbOp::SRem {
             set_key: connections_key_for_node(node_addr),
             member: adapter_addr.to_string(),
-        }];
-        self.db.atomic_pipeline(&ops).await?;
-        Ok(())
+        }
+    }
+
+    /// The ops that write `node`'s record and set its last-seen time to now,
+    /// for a caller that commits them in its own transaction (a join).
+    ///
+    /// ## Errors
+    /// A serialization error.
+    pub fn record_ops(node: &Node) -> Result<Vec<DbOp>, StoreError> {
+        Ok(vec![
+            DbOp::SetBin {
+                key: node_key_for_node(&node.zpr_addr),
+                value: serde_json::to_vec(node)?,
+            },
+            DbOp::SetBin {
+                key: lastseen_key_for_node(&node.zpr_addr),
+                value: Utc::now().to_rfc3339().into_bytes(),
+            },
+        ])
+    }
+
+    /// The op that records `adapter_addr` as docked at `node_addr`, for a
+    /// caller that commits it in its own transaction.
+    pub fn dock_op(node_addr: &IpAddr, adapter_addr: &IpAddr) -> DbOp {
+        DbOp::SAdd {
+            set_key: connections_key_for_node(node_addr),
+            member: adapter_addr.to_string(),
+        }
+    }
+
+    /// The ops that delete every key of the node at `node_addr`, for a caller
+    /// that commits them in its own transaction.
+    pub fn removal_ops(node_addr: &IpAddr) -> Vec<DbOp> {
+        vec![
+            DbOp::Del(connections_key_for_node(node_addr)),
+            DbOp::Del(todo_vinstall_key_for_node(node_addr)),
+            DbOp::Del(todo_vrevoke_key_for_node(node_addr)),
+            DbOp::Del(todo_crevoke_key_for_node(node_addr)),
+            DbOp::Del(node_key_for_node(node_addr)),
+            DbOp::Del(vss_key_for_node(node_addr)),
+            DbOp::Del(lastseen_key_for_node(node_addr)),
+        ]
     }
 
     /// Get the list of adapter addresses connected to the given node.
@@ -195,19 +237,14 @@ impl NodeRepo {
         Ok(adapter_addrs)
     }
 
-    /// Removes all the ancillary node tables.
+    /// Removes all the ancillary node tables. A test fixture: the journal's
+    /// operations and the startup cull commit [Self::removal_ops] together
+    /// with the rest of their change.
+    #[cfg(test)]
     pub async fn remove_node(&self, node_addr: &IpAddr) -> Result<(), StoreError> {
-        let ops = vec![
-            DbOp::Del(connections_key_for_node(node_addr)),
-            DbOp::Del(todo_vinstall_key_for_node(node_addr)),
-            DbOp::Del(todo_vrevoke_key_for_node(node_addr)),
-            DbOp::Del(todo_crevoke_key_for_node(node_addr)),
-            DbOp::Del(node_key_for_node(node_addr)),
-            DbOp::Del(vss_key_for_node(node_addr)),
-            DbOp::Del(lastseen_key_for_node(node_addr)),
-        ];
-        self.db.atomic_pipeline(&ops).await?;
-        debug!(target: DB, "removed node state for node at addr {}", node_addr);
+        self.db
+            .atomic_pipeline(&Self::removal_ops(node_addr))
+            .await?;
         Ok(())
     }
 
@@ -478,7 +515,9 @@ mod test {
         let vss_addr: SocketAddr = "[fd5a:5052::200]:8080".parse().unwrap();
 
         repo.add_node(&node).await.unwrap();
-        repo.set_node_vss(&node.zpr_addr, &vss_addr).await.unwrap();
+        db.atomic_pipeline(&[NodeRepo::vss_op(&node.zpr_addr, &vss_addr).unwrap()])
+            .await
+            .unwrap();
 
         let stored_node = db
             .get(&node_key_for_node(&node.zpr_addr))
@@ -497,20 +536,6 @@ mod test {
             .unwrap();
         let parsed_vss: SAWrapper = serde_json::from_str(&stored_vss).unwrap();
         assert_eq!(parsed_vss.vss_addr, vss_addr);
-    }
-
-    #[tokio::test]
-    async fn test_node_repo_set_vss_missing_node() {
-        let db = Arc::new(FakeDb::new());
-        let repo = NodeRepo::new(db);
-        let vss_addr: SocketAddr = "[fd5a:5052::200]:8080".parse().unwrap();
-        let node_addr: IpAddr = "fd5a:5052::2".parse().unwrap();
-
-        let err = repo.set_node_vss(&node_addr, &vss_addr).await.unwrap_err();
-        match err {
-            StoreError::NotFound(_) => {}
-            other => panic!("unexpected error: {:?}", other),
-        }
     }
 
     #[tokio::test]
@@ -541,7 +566,9 @@ mod test {
         let vss_addr: SocketAddr = "[fd5a:5052::200]:8080".parse().unwrap();
 
         repo.add_node(&node).await.unwrap();
-        repo.set_node_vss(&node.zpr_addr, &vss_addr).await.unwrap();
+        db.atomic_pipeline(&[NodeRepo::vss_op(&node.zpr_addr, &vss_addr).unwrap()])
+            .await
+            .unwrap();
         repo.add_connected_adater(&node.zpr_addr, &"fd5a:5052::20".parse().unwrap())
             .await
             .unwrap();
@@ -585,7 +612,11 @@ mod test {
         repo.add_connected_adater(&node_a.zpr_addr, &"fd5a:5052::20".parse().unwrap())
             .await
             .unwrap();
-        repo.set_node_vss(&node_b.zpr_addr, &"[fd5a:5052::200]:8080".parse().unwrap())
+        db.atomic_pipeline(&[NodeRepo::vss_op(
+            &node_b.zpr_addr,
+            &"[fd5a:5052::200]:8080".parse().unwrap(),
+        )
+        .unwrap()])
             .await
             .unwrap();
 

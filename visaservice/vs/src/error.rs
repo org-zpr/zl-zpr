@@ -1,6 +1,5 @@
 use libeval::actor;
 use libeval::error::EvalError;
-use std::net::SocketAddr;
 use thiserror::Error;
 
 use zpr::vsapi_types::{ApiResponseError, ErrorCode, VsapiTypeError};
@@ -87,12 +86,6 @@ pub enum ServiceError {
     #[error("trusted service attributes indeterminate: {0}")]
     AttributesIndeterminate(String),
 
-    /// A write computed from an earlier read of an actor was not committed: the
-    /// stored actor is no longer the one read (another write landed, or the actor
-    /// left). Nothing was written; the caller may start over from a fresh read.
-    #[error("write conflict: {0}")]
-    WriteConflict(String),
-
     /// An error already classified for the VSAPI wire by the layer that produced
     /// it: carries the exact `ErrorCode` and `retry_in` to send. The VSAPI worker
     /// writes these verbatim instead of flattening to a blanket `authError`
@@ -128,9 +121,10 @@ pub enum StoreError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    /// A failure inside the store itself, such as a write task that panicked.
-    #[error("internal store error: {0}")]
-    Internal(String),
+    /// A journal commit's fence no longer holds: the instance lock is not
+    /// ours, or another writer moved the log position. The applier stops.
+    #[error("commit fenced off: {0}")]
+    Fenced(String),
 
     /// The ZPR address is already claimed by a live actor record and the
     /// write was refused without touching it (PR #33 review, P2).
@@ -158,9 +152,6 @@ pub enum VssSyncError {
     #[error("internal error: {0}")]
     Internal(String),
 
-    #[error("queue full: {0}")]
-    QueueFull(String),
-
     #[error("vss connection closed")]
     ConnClosed,
 
@@ -172,9 +163,6 @@ pub enum VssSyncError {
 
     #[error("api response error: {0:?} ({1}, retry {2})")]
     ApiResponse(ErrorCode, String, u32),
-
-    #[error("duplicate vss worker for {0}")]
-    DuplicateWorker(SocketAddr),
 
     #[error("timeout: {0}")]
     Timeout(String),

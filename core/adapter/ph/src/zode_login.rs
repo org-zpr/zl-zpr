@@ -17,10 +17,10 @@
 //!   visa-service restart, a rejoin or a K2 re-authentication) makes the
 //!   visa service build a new, device-only actor, so the login is gone.
 //!   [session_replaced] records that and asks a resident agent for a new
-//!   interactive login (gate g116 q2 = prompt).
+//!   interactive login (operator decision, 2026-11-13: prompt).
 //! - **Policy re-authentication** of the node's own address while logged in
 //!   is answered with a renewal, which keeps the user, instead of the K2
-//!   re-authentication, which would drop it ([answer_policy_reauth], q3).
+//!   re-authentication, which would drop it ([answer_policy_reauth]).
 //!
 //! ph keeps no tokens: the refresh token stays in the agent process. ph
 //! holds only the issuer, the login nonce and the expiry, and never logs an
@@ -202,7 +202,7 @@ impl ZodeLogin {
 
     /// Unregister `agent` if it is still the registered one (its admin
     /// connection closed, zipline#45). True if it was cleared. The login is
-    /// kept until it expires (g116 q5 = keep).
+    /// kept until it expires (operator decision, 2026-11-13: keep).
     pub fn clear_agent_if(&self, agent: &AuthAgentHandle) -> bool {
         let mut data = self.data.lock().unwrap();
         if data.agent.as_ref().is_some_and(|a| a.same_channel(agent)) {
@@ -881,7 +881,7 @@ async fn expire(asm: &Arc<Assembly>, generation: u64) -> Expiry {
 /// service built a new, device-only actor, so a login is gone. If someone
 /// was logged in, record [AuthFailureReason::SessionReplaced] and, with an
 /// agent still registered (a resident `auth-agent`), ask it for a new
-/// interactive login with a new nonce (g116 q2 = prompt).
+/// interactive login with a new nonce (operator decision, 2026-11-13: prompt).
 pub fn session_replaced(asm: &Arc<Assembly>) {
     let Some(agent) = asm
         .zode_login
@@ -904,7 +904,7 @@ pub fn session_replaced(asm: &Arc<Assembly>) {
 }
 
 /// Answer a visa-service `requestAuthentication` for the node's own address
-/// (a policy install, zipline#121) while a user is logged in (g116 q3): a
+/// (a policy install, zipline#121) while a user is logged in (operator decision, 2026-11-13): a
 /// silent renewal re-runs authorization and keeps the user, where the K2
 /// re-authentication would drop it. Only when no renewal can be had does it
 /// fall back to K2 ([crate::vss_worker::spawn_self_reauth]), which replaces
@@ -1537,7 +1537,7 @@ pub(crate) mod tests {
 
     /// When the VS-API session is replaced the visa service has dropped the
     /// login: ph marks it logged out (`SessionReplaced`) and, with a
-    /// resident agent registered, asks it for a new interactive login (q2).
+    /// resident agent registered, asks it for a new interactive login.
     #[tokio::test]
     async fn session_replaced_logs_out_and_asks_the_agent_again() {
         LocalSet::new()
@@ -1583,7 +1583,7 @@ pub(crate) mod tests {
             .await;
     }
 
-    /// q3: a policy `requestAuthentication` for the Zode's own address while
+    /// A policy `requestAuthentication` for the Zode's own address while
     /// logged in is answered with a silent renewal, not the K2
     /// re-authentication that would drop the user.
     #[tokio::test]
@@ -1610,9 +1610,9 @@ pub(crate) mod tests {
             .await;
     }
 
-    /// q3 fallback: when no silent renewal can be had, the policy request
+    /// Fallback: when no silent renewal can be had, the policy request
     /// is answered with K2 after all, which replaces the session; the
-    /// resident agent is then asked for a new login (q2).
+    /// resident agent is then asked for a new login.
     #[tokio::test]
     async fn policy_reauth_without_a_renewal_falls_back_to_k2() {
         LocalSet::new()
@@ -2417,8 +2417,9 @@ pub(crate) mod tests {
     }
 
     /// A login whose `reauthorize` answer never comes (the RPC timed out
-    /// after the visa service may have committed it) is cleaned up with a
-    /// device-only `reauthorize` before it is reported as failed.
+    /// after the visa service may have committed it) is sent once more
+    /// under the same `opId`, and when that is not answered either, cleaned
+    /// up with a device-only `reauthorize` before it is reported as failed.
     #[tokio::test]
     async fn an_indeterminate_login_is_cleaned_up() {
         LocalSet::new()
@@ -2443,7 +2444,11 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     reauth_shapes(&fake),
-                    vec![with_user("vs-nonce-1"), device_only()]
+                    vec![
+                        with_user("vs-nonce-1"),
+                        with_user("vs-nonce-1"),
+                        device_only()
+                    ]
                 );
             })
             .await;

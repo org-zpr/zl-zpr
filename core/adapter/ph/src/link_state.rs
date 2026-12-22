@@ -706,7 +706,7 @@ impl LinkStateWrapper {
                 // often cannot send (it has already dropped its SA), and
                 // the owner's redial from the same address (rule 6) must
                 // start a new link meanwhile rather than reach this one
-                // (gate g120).
+                // (operator decision, 2026-11-13).
                 asm.peer_table.unmap_substrate_addr(link_id);
                 return self.initiate_close(asm, TerminateReason::Reset);
             }
@@ -863,7 +863,7 @@ impl LinkStateWrapper {
                 drop(locked_fsm);
 
                 // Housekeeping on the keep-alive tick (zl-zipline#274,
-                // g184 q7): the expiry sweep, rate-limited across all
+                // operator decision, 2026-11-19): the expiry sweep, rate-limited across all
                 // links. Outside the FSM lock: it takes the visa-table
                 // lock and sends withdrawals.
                 crate::visa_mgmt::sweep_expired_visas_if_due(asm);
@@ -1599,7 +1599,7 @@ mod tests {
             .await
     }
 
-    /// zl-zipline#250 (#220 g41 q4): a Zode without a CA certificate starts
+    /// zl-zipline#250 (zl-zipline#220, operator decision, 2026-11-11): a Zode without a CA certificate starts
     /// no Zode link: the start fails closed and leaves no peer entry.
     #[tokio::test(start_paused = true)]
     async fn test_zode_link_start_without_ca_fails_closed() {

@@ -1067,7 +1067,7 @@ mod tests {
         assert_eq!(decode(&body), Err(HandoffError::Malformed));
     }
 
-    // ---- install, rule 9 and egress (t202) ----
+    // ---- install, rule 9 and egress (zl-zipline#252) ----
 
     /// A joiner at [OWN] whose initial link to `relay` is up. Returns the
     /// assembly and the initial link's connection.
@@ -1411,7 +1411,7 @@ mod tests {
             .await
     }
 
-    // ---- relay side: request and hand off (t206, J2 and J7) ----
+    // ---- relay side: request and hand off (zl-zipline#252, J2 and J7) ----
 
     use libnode::error::VSApiError;
     use std::cell::RefCell;

@@ -305,8 +305,8 @@ ZIPLINE network the counter is the only allocator in the range: ZIPLINE runs
 no trusted service that grants `device.zpr_addr`. A network that added such a
 grant inside `fd5a:5052:8888::/64` could collide with a Zode, and the visa
 service would reject whichever of the two joined second.
-([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), gate
-g113 q5)
+([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251),
+operator decision, 2026-11-13)
 
 RFC-7 describes generating topology, node numbering, and forwarding rules
 automatically from connection policy and hardware constraints — deriving the
@@ -364,7 +364,7 @@ it was about the adapter or node role, the entry says what replaced it.
 ### One mode: `ph zode`
 
 `ph zode` is the only `ph` subcommand
-([zl-zipline#234](https://github.com/org-zpr/zl-zipline/issues/234), plan p51;
+([zl-zipline#234](https://github.com/org-zpr/zl-zipline/issues/234);
 `git show 0686fd8:docs/plans/2026-11-11-zodes.md` in org-zpr/zipline, §5.11).
 
 - **What was removed.** `ph node`, `ph adapter` and `enum PhMode`; the adapter
@@ -423,8 +423,8 @@ it was about the adapter or node role, the entry says what replaced it.
   (`zode_login::AUTH_RENEWAL_LEAD`). The removed
   `auth_renewal_lead_seconds` had configured both the node-side renewal of
   docked actors and this; no knob replaced it.
-- **The Windows visa-service /128 route is gone** (gate g165 q4 left the
-  decision to #234). Since zl-zipline#272 every Windows TUN address carried
+- **The Windows visa-service /128 route is gone** (an operator decision of 2026-11-18 left
+  the decision to #234). Since zl-zipline#272 every Windows TUN address carried
   its /32, which put `vs.zpr` on-link as on Linux and macOS, so the extra
   route only covered a hand-configured address with a longer prefix. It went
   with the route-owner check that guarded it. On builds without
@@ -714,7 +714,7 @@ machines this meant a Windows Zode could not reach the DNS Zode
 - **Rejected:** keeping the /64 and adding an on-link /32 route in the node
   path. That would patch one caller and leave every address, and the hint,
   wrong.
-- **The /128 visa-service route** was kept by #272 (gate g165 q4) and
+- **The /128 visa-service route** was kept by #272 (operator decision, 2026-11-18) and
   deleted by zl-zipline#234 (see "One mode: `ph zode`").
 
 **Windows turns off DAD and router discovery, and routes the ZPR prefix
@@ -756,7 +756,7 @@ solicitations in a 5-minute run).
   rejected: a permanent neighbor entry for the next hop (Windows rejects a
   link-layer address on Wintun, error 87), and any next hop other than
   `fe80::1`.
-- **The DAD wait stays** (gate g267 q3) as a bounded guard: with
+- **The DAD wait stays** (operator decision, 2026-11-25) as a bounded guard: with
   `DadTransmits` 0 the address is `Preferred` on the first read, so it costs
   one IP Helper call.
 - **Verified on the VM** (2026-11-25, Windows 11 build 26200, a real relay,
@@ -769,7 +769,7 @@ solicitations in a 5-minute run).
   whole run the Zode stayed registered, and its VS-API and VSS TCP
   connections stayed up, while `fe80::1` sat in Probe or Unreachable.
 
-(pd plan p72, [zl-zipline#297](https://github.com/org-zpr/zl-zipline/issues/297))
+([zl-zipline#297](https://github.com/org-zpr/zl-zipline/issues/297))
 
 **The Windows substrate socket tolerates connection reset.** At bind,
 `SIO_UDP_CONNRESET` is disabled via `WSAIoctl`; belt and braces,
@@ -801,7 +801,7 @@ output is localized; the wait loop is `sys/dad.rs`, unit-tested on Linux.
 zl-zipline#297 `ph` turns DAD off on the adapter (`DadTransmits` 0), so the
 address is usable on the first read; the wait stays as a bounded guard
 against an address Windows has not shown yet, or a host policy that turns
-DAD back on (gate g267 q3).
+DAD back on (operator decision, 2026-11-25).
 
 **Two inbound firewall rules.** UDP 5000 (link listener, LAN interface) is
 required on a Zode that accepts inbound links (a relay, or a Zode a direct
@@ -956,7 +956,7 @@ adapter, partly so that loopback between the relay and `vs.zpr` could not
 happen (ZIPLINE's M4 note). That reason is gone: loopback between the relay and
 `vs.zpr` is now the intended in-host path for the relay's own sessions with
 the visa service, and every client on the host binds its source address. The
-details, the startup order and the decisions of gate g117 are in
+details, the startup order and the operator's decisions of 2026-11-13 are in
 [ZODE_LINKS.md](ZODE_LINKS.md), "The relay hosts the visa service (#229)" and
 its *Design decisions*; the trust consequence is in
 [SECURITY_MODEL.md](SECURITY_MODEL.md).

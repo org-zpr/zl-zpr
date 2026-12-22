@@ -8,18 +8,16 @@
 //!
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
-use crate::actor_mgr::ActorMgr;
-use crate::db::LinkRepo;
-use crate::error::{ServiceError, TopologyError};
+use crate::db::{DbOp, LinkRepo};
+use crate::error::{ServiceError, StoreError, TopologyError};
 use crate::link_state::{LinkStateTable, pair_key};
 use crate::logging::targets::TOPO;
 use crate::policy_mgr::PolicySnapshot;
 use crate::router::{LinkSpec, Router};
 
-use libeval::actor::Actor;
 #[cfg(test)]
 use libeval::attribute::Attribute;
 use libeval::attribute::{AttrMatch, attributes_equivalent};
@@ -28,61 +26,22 @@ use libeval::policy::LinkDescription;
 use libeval::route::{LinkId, NodeId, Route};
 use zpr::vsapi_types::{LinkState, LinkStateReport, ZBOLT_KEY_LEN, ZboltKey};
 
-/// Proof that the caller holds the topology operation lock ([TopologyMgr::ops]).
+/// The router, the link-state table and the ZBOLT pair keys.
 ///
-/// THE INVARIANT (zl-zpr-visaservice#62, zl-zipline#224): every operation that reads
-/// policy, link, actor or session state to decide a topology, link-state or session
-/// write holds one `TopoOps` from its first read to its last write, including any visa
-/// revocation the write calls for. Every mutating `TopologyMgr` method takes `&TopoOps`,
-/// so an unlocked topology mutation does not compile. Operations therefore never
-/// interleave: none can act on state another is about to change, whatever it awaits in
-/// between (persistence, actor updates, revocations).
+/// **The journal's applier is the one writer of topology** (`docs/VS_CONTROL_JOURNAL.md`).
+/// Every operation that reads policy, link, actor or session state to decide a topology,
+/// link-state or session write is an operation on the applier, which runs one at a time,
+/// so none can act on state another is about to change. Readers outside the applier --
+/// visa issuance, the request handlers' early checks, topology builds -- read memory and
+/// decide nothing the applier does not decide again in its plan. Visa issuance reads routes
+/// lock-free and checks its route again once the visa is stored (see
+/// `VisaMgr::revoke_if_route_down`): a link going down sets its flag before its revocation
+/// lists visas, so a visa is either listed or sees the flag.
 ///
-/// Policy installs commit under the same lock ([crate::policy_mgr::PolicyMgr::bind_topology_lock]), so
-/// the current policy cannot change while a guard is held: read it after taking the
-/// guard and it stays current until the guard is dropped. Work that must read policy
-/// before the guard because it waits on the network -- authenticating a node, which
-/// can query trusted services -- rechecks under the guard that the policy it used is
-/// still current (`approved_under_current_policy` in `vsapi_worker`) and refuses
-/// otherwise. Likewise a `VSHandle` call that writes on its node's behalf rechecks
-/// the handle's session (`node_is_live`) under the guard, right before the write, so
-/// a handle superseded by a reconnect while the call waited cannot act on the new
-/// session's state.
-///
-/// Rules: never take a second guard while holding one: the lock is not re-entrant
-/// (pass the guard down instead, as `disconnect_locked` and `AuthenticateUndo::undo`
-/// take it). Under the guard await only local work (state store writes, actor
-/// updates): never the visa request queue, a trusted service, an event-queue send or
-/// a node RPC. Those can be slow, and can wait on a task that wants the guard (a visa
-/// request refreshes actor attributes, whose commit takes it). So `authenticate` drops
-/// it before recording `ActorJoins`, `disconnect` before stopping the node's VSS
-/// worker, `register_vss` prepares its visas before taking it, and the policy pass
-/// drops it before sending `setTopology` (as does a re-proposal after a `down`
-/// report, `vsapi_worker::repropose_link_after_down`).
-///
-/// Actor attribute refreshes query trusted services outside the guard and commit
-/// under it, applying only the attributes they changed onto the actor as stored then
-/// (`commit_refresh` in `actor_attributes`), so they never roll back a session or
-/// claim written meanwhile.
-///
-/// The one path outside it is visa issuance, which is not a topology write: it reads
-/// routes lock-free and checks its route again once the visa is stored (see
-/// `VisaMgr::revoke_if_route_down`). A link going down sets its flag before its
-/// revocation pass lists visas, so a visa is either listed by the pass or sees the flag.
-///
-/// The ZBOLT pair-key map ([TopologyMgr::zbolt_key]) is a cache with its own lock that
-/// decides no topology: [TopologyMgr::zbolt_key] and
-/// [TopologyMgr::retain_zbolt_keys_for] run from topology builds, which hold no guard,
-/// and only rotation ([TopologyMgr::rotate_zbolt_keys_for]) takes the guard, so that it
-/// is ordered with the session start that calls for it.
-///
-/// ponytail: one global lock. Topology operations are rare (node connects and
-/// disconnects, link-state reports, policy installs); make it per-node only if
-/// profiling shows contention.
-pub struct TopoOps<'a> {
-    _guard: tokio::sync::MutexGuard<'a, ()>,
-}
-
+/// The interior locks (the router's, the link-state table's, the ZBOLT keys') guard memory,
+/// so a reader sees a whole state, and order nothing. The ZBOLT pair-key map
+/// ([TopologyMgr::zbolt_key]) is a cache that decides no topology: topology builds mint and
+/// evict keys, and only a session start on the applier rotates them.
 pub struct TopologyMgr {
     router: Router,
     link_repo: LinkRepo,
@@ -90,8 +49,6 @@ pub struct TopologyMgr {
     /// router link's up/down flag together with policy CNs; see [Self::refresh_link].
     /// In memory only; a std mutex because no critical section awaits.
     link_state: Mutex<LinkStateTable>,
-    /// The topology operation lock; see [TopoOps].
-    ops: Arc<tokio::sync::Mutex<()>>,
     /// The ZBOLT pair keys; see [ZboltKeys].
     zbolt_keys: Mutex<ZboltKeys>,
 }
@@ -120,7 +77,8 @@ enum EdgeDecision {
     Gc,
 }
 
-/// Summary of what [TopologyMgr::revalidate_against_policy] changed, for logging by the caller.
+/// Summary of what a policy install did to the links ([TopologyMgr::apply_policy_links]),
+/// for the log.
 #[derive(Debug, Default)]
 pub struct RevalidationReport {
     /// Links removed because policy no longer describes them.
@@ -131,12 +89,58 @@ pub struct RevalidationReport {
     pub links_repaired: usize,
     /// Known nodes left with no remaining links. Detected and reported only.
     pub orphaned_nodes: Vec<IpAddr>,
-    /// Links this reconciliation took from up to down -- a rebuilt link whose
-    /// link-state reports no longer agree under the new policy -- or removed while
-    /// up. The caller revokes the visas that cross them (zl-zipline#224): a visa
-    /// committed under the new policy before this ran is not re-checked by the
-    /// policy sweep, whose generation gate considers it current.
+    /// Links the install took from up to down -- a rebuilt link whose link-state
+    /// reports no longer agree under the new policy -- or removed while up. The
+    /// install's commit revoked the visas that cross them (zl-zipline#224).
     pub links_down: Vec<(IpAddr, IpAddr)>,
+}
+
+/// What a policy install does to the links ([TopologyMgr::plan_policy_links]),
+/// for its commit and then its apply ([TopologyMgr::apply_policy_links]).
+#[derive(Default)]
+pub struct LinkPlan {
+    /// The edge writes: each surviving edge the store lacks, added; each
+    /// removed edge the store has, deleted.
+    pub ops: Vec<DbOp>,
+    /// The links up now that the install takes down or removes, as `(a, b)`:
+    /// its commit revokes the visas that cross them.
+    pub links_down: Vec<(IpAddr, IpAddr)>,
+    /// The nodes the install keeps.
+    nodes: Vec<IpAddr>,
+    /// The router links it removes, by id: removed edges, and the old id of
+    /// every changed one.
+    removal_ids: Vec<LinkId>,
+    /// The router links it installs, with their flags.
+    additions: Vec<LinkSpec>,
+    /// The transit set it applies.
+    transit: HashSet<IpAddr>,
+    report: RevalidationReport,
+}
+
+impl LinkPlan {
+    /// A plan that changes no link and applies `snapshot`'s transit set: for
+    /// an install that keeps no node.
+    pub fn transit_only(snapshot: &PolicySnapshot) -> Self {
+        LinkPlan {
+            transit: snapshot.policy().transit_nodes().clone(),
+            ..LinkPlan::default()
+        }
+    }
+
+    /// Whether a visa's recorded node `path` no longer holds once the plan is
+    /// applied: it crosses a link the plan takes down or removes, or passes
+    /// through an interior node the plan's transit set leaves out
+    /// (zl-zipline#224, zl-zipline#255). A path that only starts or ends at
+    /// such a node holds.
+    pub fn severs(&self, path: &[IpAddr]) -> bool {
+        let crosses_down = path.windows(2).any(|hop| {
+            self.links_down
+                .iter()
+                .any(|(a, b)| (hop[0] == *a && hop[1] == *b) || (hop[0] == *b && hop[1] == *a))
+        });
+        let interior = path.get(1..path.len().saturating_sub(1)).unwrap_or(&[]);
+        crosses_down || interior.iter().any(|node| !self.transit.contains(node))
+    }
 }
 
 /// What one link-state report changed ([TopologyMgr::record_link_states]).
@@ -149,34 +153,6 @@ pub struct LinkStateChanges {
     /// (`LinkStateTable::newly_down`), so the caller can propose the link again
     /// (zl-zipline#268).
     pub newly_down: Vec<IpAddr>,
-}
-
-/// Special error returned by [TopologyMgr::add_linked_node] that records
-/// whether the failing call created the node. Callers (e.g.
-/// `authorize_connect`) use this to decide whether to release the actor's
-/// freshly allocated address: a pre-existing node's address is still live and
-/// must not be released.
-#[derive(Debug, thiserror::Error)]
-pub enum AddLinkedNodeError {
-    /// Failure while creating/persisting a brand-new node. The freshly allocated
-    /// address is owned by this attempt and the caller should release it.
-    #[error("new node failed: {0}")]
-    NewNodeFailed(ServiceError),
-    /// Failure while updating/repairing state for a node that already existed. The
-    /// node and its address remain live; the caller must NOT release the address.
-    #[error("existing node failed: {0}")]
-    ExistingNodeFailed(ServiceError),
-}
-
-impl AddLinkedNodeError {
-    /// Creates correct enum based on `preexisting` flag.
-    pub fn new(preexisting: bool, e: ServiceError) -> Self {
-        if preexisting {
-            AddLinkedNodeError::ExistingNodeFailed(e)
-        } else {
-            AddLinkedNodeError::NewNodeFailed(e)
-        }
-    }
 }
 
 /// Mint a new ZBOLT pair key: [ZBOLT_KEY_LEN] bytes from OpenSSL's CSPRNG (seeded from
@@ -194,36 +170,7 @@ impl TopologyMgr {
             router: Router::new(),
             link_repo,
             link_state: Mutex::new(LinkStateTable::new()),
-            ops: Arc::new(tokio::sync::Mutex::new(())),
             zbolt_keys: Mutex::new(ZboltKeys::default()),
-        }
-    }
-
-    /// Take the topology operation lock. Hold the returned guard from the first read to
-    /// the last write of the operation, revocations included; see [TopoOps].
-    pub async fn ops(&self) -> TopoOps<'_> {
-        TopoOps {
-            _guard: self.ops.lock().await,
-        }
-    }
-
-    /// The topology operation lock itself, for [crate::policy_mgr::PolicyMgr::bind_topology_lock]: a
-    /// policy install commits under it, so the current policy cannot change while a
-    /// topology operation holds a [TopoOps].
-    pub fn ops_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.ops.clone()
-    }
-
-    /// Test helper: take the topology operation lock without awaiting, for single
-    /// operations in tests (sync or async). Panics if the lock is already held, which in
-    /// a test means the test itself is holding a guard it forgot about.
-    #[cfg(test)]
-    pub fn ops_now(&self) -> TopoOps<'_> {
-        TopoOps {
-            _guard: self
-                .ops
-                .try_lock()
-                .expect("topology operation lock already held"),
         }
     }
 
@@ -259,7 +206,6 @@ impl TopologyMgr {
     /// caller decides what to send for [LinkStateChanges::newly_down].
     pub fn record_link_states(
         &self,
-        _ops: &TopoOps<'_>,
         reporter: &IpAddr,
         session: Option<&str>,
         entries: Vec<LinkStateReport>,
@@ -290,7 +236,6 @@ impl TopologyMgr {
     #[cfg(test)]
     pub fn record_link_states_with_cns(
         &self,
-        _ops: &TopoOps<'_>,
         reporter: &IpAddr,
         session: Option<&str>,
         entries: Vec<LinkStateReport>,
@@ -338,13 +283,20 @@ impl TopologyMgr {
         }
         // R13a: remember each pair whose link the owner newly reports `failed`
         // (LinkStateTable::record_failures).
-        let failed_cns: Vec<String> = entries
+        let failed: Vec<(IpAddr, u64)> = entries
             .iter()
             .filter(|e| e.state == LinkState::Failed)
-            .map(|e| e.peer_cn.clone())
+            .filter_map(|e| {
+                let peers = Self::declared_peers_named(
+                    reporter,
+                    std::slice::from_ref(&e.peer_cn),
+                    declared_peers,
+                    cn_of,
+                );
+                peers.first().map(|peer| (*peer, e.attempt))
+            })
             .collect();
-        let failed_peers = Self::declared_peers_named(reporter, &failed_cns, declared_peers, cn_of);
-        for peer in table.record_failures(*reporter, &failed_peers) {
+        for peer in table.record_failures(*reporter, &failed) {
             info!(target: TOPO, "link {reporter} <-> {peer} reported failed; left out of topology until either end reconnects");
         }
         // zl-zipline#268: the links this snapshot newly lists `down`, compared with the
@@ -360,6 +312,71 @@ impl TopologyMgr {
             went_down: self.refresh_links_locked(table, reporter, cn_of),
             newly_down,
         }
+    }
+
+    /// The links incident to `reporter` that went down by the snapshot
+    /// `entries`, as `(reporter, peer)`, computed without storing anything, so
+    /// a link-state report's plan can revoke the visas crossing them in its
+    /// commit. Under the caller's guard nothing else changes the table or the
+    /// router between this and the apply.
+    ///
+    /// A link went down if it is up now and storing `entries` would take it
+    /// down (what [Self::record_link_states] would return as `went_down`), or
+    /// if its entry names a newer loss than the stored one
+    /// (`LinkStateTable::lost_since`), whatever its state now: the reporter
+    /// lost it, and the visas bound over the lost link are gone on that node.
+    pub fn links_a_report_takes_down(
+        &self,
+        reporter: &IpAddr,
+        entries: &[LinkStateReport],
+        current_policy: &dyn Fn() -> PolicySnapshot,
+    ) -> Vec<(IpAddr, IpAddr)> {
+        let table = self.link_state.lock().unwrap();
+        if !self.router.has_node(reporter) {
+            return Vec::new();
+        }
+        let snapshot = current_policy();
+        let cn_of = Self::policy_cn_lookup(&snapshot);
+        let reported: HashMap<String, LinkState> = entries
+            .iter()
+            .map(|entry| (entry.peer_cn.clone(), entry.state))
+            .collect();
+        let reporter_cn = cn_of(reporter);
+        let lost = table.lost_since(reporter, entries);
+        self.router
+            .get_peers(reporter)
+            .into_iter()
+            .filter(|peer| {
+                let peer_cn = cn_of(peer);
+                let taken_down = self.link_up(reporter, peer)
+                    && !table.edge_usable_with(
+                        &reported,
+                        peer,
+                        reporter_cn.as_deref(),
+                        peer_cn.as_deref(),
+                    );
+                taken_down || peer_cn.is_some_and(|cn| lost.contains(&cn))
+            })
+            .map(|peer| (*reporter, peer))
+            .collect()
+    }
+
+    /// True if a report numbered `seq` from `node`'s session of epoch `epoch`
+    /// is newer than the last applied ([LinkStateTable::is_new_report]).
+    pub fn is_new_report(&self, node: &IpAddr, epoch: u64, seq: u64) -> bool {
+        self.link_state
+            .lock()
+            .unwrap()
+            .is_new_report(node, epoch, seq)
+    }
+
+    /// Record that `node`'s report numbered `seq` in the session of epoch
+    /// `epoch` was applied ([LinkStateTable::record_report]).
+    pub fn record_report(&self, node: IpAddr, epoch: u64, seq: u64) {
+        self.link_state
+            .lock()
+            .unwrap()
+            .record_report(node, epoch, seq);
     }
 
     /// The peers among `declared_peers` whose CN (by `cn_of`) is one of `peer_cns`, the
@@ -394,7 +411,6 @@ impl TopologyMgr {
     /// [Self::record_link_states].
     pub fn forget_link_states(
         &self,
-        _ops: &TopoOps<'_>,
         node: &IpAddr,
         current_policy: &dyn Fn() -> PolicySnapshot,
     ) -> Vec<(IpAddr, IpAddr)> {
@@ -410,7 +426,6 @@ impl TopologyMgr {
     #[cfg(test)]
     pub fn refresh_links_for_node(
         &self,
-        _ops: &TopoOps<'_>,
         node: &IpAddr,
         cn_of: &dyn Fn(&IpAddr) -> Option<String>,
     ) -> Vec<(IpAddr, IpAddr)> {
@@ -433,18 +448,9 @@ impl TopologyMgr {
             .collect()
     }
 
-    /// Whether the link between `a` and `b` may carry routes according to the current
-    /// link-state reports (`LinkStateTable::edge_usable`).
-    fn usable_now(
-        &self,
-        a: &IpAddr,
-        b: &IpAddr,
-        cn_of: &dyn Fn(&IpAddr) -> Option<String>,
-    ) -> bool {
-        Self::usable_in(&self.link_state.lock().unwrap(), a, b, cn_of)
-    }
-
-    /// As [Self::usable_now], against a table the caller already holds locked.
+    /// Whether the link between `a` and `b` may carry routes according to the
+    /// link-state reports in `table`, which the caller holds locked
+    /// (`LinkStateTable::edge_usable`).
     fn usable_in(
         table: &LinkStateTable,
         a: &IpAddr,
@@ -457,27 +463,27 @@ impl TopologyMgr {
 
     /// True if the owner of the link between `a` and `b` reported it `failed` and the
     /// pair has not been cleared since (R13a): the link is left out of both ends'
-    /// topology. A read, like visa issuance, so it takes no [TopoOps].
+    /// topology. A read, like visa issuance.
     pub fn is_failed_pair(&self, a: &IpAddr, b: &IpAddr) -> bool {
         self.link_state.lock().unwrap().is_failed(a, b)
     }
 
     /// Clear every failed pair `node` is part of (R13a): something about those pairs
     /// changed, so the visa service proposes their links again. Returns the other end
-    /// of each cleared pair; the caller sends those nodes `setTopology` once it has
-    /// dropped the guard (see `vsapi_worker::repropose_links_to_peers`).
+    /// of each cleared pair. The topology refresh after the operation that clears them
+    /// sends the changed links ([crate::node_topology]).
     ///
     /// This is the one entry point for "the pair changed". Today there are two such
-    /// events: a (re)connect of the node's VS-API session, and the first topology sync of
-    /// the node's VSS worker (`vss_worker::send_topology`, zl-zipline#287). v2's
+    /// events: a (re)connect of the node's VS-API session, and the first topology a
+    /// node acks under a VSS registration (`journal::topology`, zl-zipline#287). v2's
     /// ZBOLT/rendezvous step is meant to call it too.
-    pub fn clear_failed_pairs_for(&self, _ops: &TopoOps<'_>, node: &IpAddr) -> Vec<IpAddr> {
+    pub fn clear_failed_pairs_for(&self, node: &IpAddr) -> Vec<IpAddr> {
         self.link_state.lock().unwrap().clear_failed_for(node)
     }
 
     /// The ZBOLT pair key of the pair `a`-`b`, minted if the pair has none yet. Minted
     /// under the map's lock, so the topology builds of both ends get the same key.
-    /// Called from topology builds, which hold no [TopoOps] guard (see there).
+    /// Called from topology builds, outside the applier (see [TopologyMgr]).
     pub fn zbolt_key(&self, a: &IpAddr, b: &IpAddr) -> Result<ZboltKey, ServiceError> {
         let mut map = self.zbolt_keys.lock().unwrap();
         let pair = pair_key(*a, *b);
@@ -499,9 +505,10 @@ impl TopologyMgr {
 
     /// A VS-API session of `node` starts or ends: drop the key of every pair `node` is
     /// part of, so a Zode that left or rejoined holds no key a current peer still answers
-    /// to. The next topology build of each pair mints a fresh one. Takes the guard so it
-    /// is ordered with the session start, before any topology is built for that session.
-    pub fn rotate_zbolt_keys_for(&self, _ops: &TopoOps<'_>, node: &IpAddr) {
+    /// to. The next topology build of each pair mints a fresh one. Called on the applier,
+    /// so it is ordered with the session start, before any topology is built for that
+    /// session.
+    pub fn rotate_zbolt_keys_for(&self, node: &IpAddr) {
         self.zbolt_keys
             .lock()
             .unwrap()
@@ -531,46 +538,36 @@ impl TopologyMgr {
             });
     }
 
-    /// Mark the link between `a` and `b` as waiting to be proposed again after a `down`
-    /// report (zl-zipline#268). Returns false if a re-proposal is already pending, in
-    /// which case the caller schedules nothing: the pending one covers this report too.
-    pub fn mark_repropose(&self, _ops: &TopoOps<'_>, a: &IpAddr, b: &IpAddr) -> bool {
-        self.link_state.lock().unwrap().mark_repropose(*a, *b)
-    }
-
-    /// Take the pending re-proposal mark of the link between `a` and `b`
-    /// ([Self::mark_repropose]), so the next `down` schedules a new one. Returns false if
-    /// there was none.
-    pub fn take_repropose(&self, _ops: &TopoOps<'_>, a: &IpAddr, b: &IpAddr) -> bool {
-        self.link_state.lock().unwrap().take_repropose(*a, *b)
-    }
-
     /// Record that `node`, in VS-API session `session`, has no up link left
     /// (zl-zipline#284). Returns the token its departure check presents to
     /// [Self::take_departure], or None if a check for that session is already pending
     /// (`LinkStateTable::mark_departure`).
-    pub fn mark_departure(
-        &self,
-        _ops: &TopoOps<'_>,
-        node: &IpAddr,
-        session: Option<&str>,
-    ) -> Option<u64> {
+    pub fn mark_departure(&self, node: &IpAddr, session: Option<&str>) -> Option<u64> {
         self.link_state
             .lock()
             .unwrap()
             .mark_departure(*node, session)
     }
 
+    /// Whether `token` is still `node`'s pending departure check, without taking it
+    /// (`LinkStateTable::departure_pending`).
+    pub fn departure_pending(&self, node: &IpAddr, token: u64) -> bool {
+        self.link_state
+            .lock()
+            .unwrap()
+            .departure_pending(*node, token)
+    }
+
     /// Take `node`'s pending departure check if `token` is still the pending one
     /// ([Self::mark_departure]). Returns false if a link of the node came up meanwhile,
     /// or a newer session's check replaced it.
-    pub fn take_departure(&self, _ops: &TopoOps<'_>, node: &IpAddr, token: u64) -> bool {
+    pub fn take_departure(&self, node: &IpAddr, token: u64) -> bool {
         self.link_state.lock().unwrap().take_departure(*node, token)
     }
 
     /// Make the router's transit set the one `snapshot`'s policy declares
     /// (`Policy.transitNodes`, zl-zipline#255): only those nodes may be an interior hop
-    /// of a route. Takes the caller's [TopoOps] because it is a topology write.
+    /// of a route. A topology write: the applier's (see [TopologyMgr]).
     ///
     /// Returns the nodes that lost transit, for the log and tests. The caller revokes
     /// the visas through every non-transit node afterwards
@@ -578,37 +575,10 @@ impl TopologyMgr {
     /// that lists visas, so a visa committed concurrently is either listed by it or
     /// fails the commit-time route check ([Self::route_still_valid]), as for a link
     /// going down.
-    pub fn apply_transit_nodes(
-        &self,
-        _ops: &TopoOps<'_>,
-        snapshot: &PolicySnapshot,
-    ) -> Vec<IpAddr> {
+    pub fn apply_transit_nodes(&self, snapshot: &PolicySnapshot) -> Vec<IpAddr> {
         let lost = self
             .router
             .set_transit_nodes(snapshot.policy().transit_nodes().clone());
-        if !lost.is_empty() {
-            info!(target: TOPO, "policy vinst {}: nodes no longer transit-capable: {:?}", snapshot.vinst(), lost);
-        }
-        lost
-    }
-
-    /// Take transit away from every node that `snapshot`'s policy does not list, and
-    /// grant none: the router's transit set becomes its current set intersected with
-    /// the policy's. A policy pass does this before its links are reconciled; it grants
-    /// with [Self::apply_transit_nodes] after. Returns the nodes that lost transit.
-    pub fn withdraw_transit_nodes(
-        &self,
-        _ops: &TopoOps<'_>,
-        snapshot: &PolicySnapshot,
-    ) -> Vec<IpAddr> {
-        let policy_transit = snapshot.policy().transit_nodes();
-        let kept = self
-            .router
-            .transit_nodes()
-            .into_iter()
-            .filter(|node| policy_transit.contains(node))
-            .collect();
-        let lost = self.router.set_transit_nodes(kept);
         if !lost.is_empty() {
             info!(target: TOPO, "policy vinst {}: nodes no longer transit-capable: {:?}", snapshot.vinst(), lost);
         }
@@ -669,8 +639,8 @@ impl TopologyMgr {
     }
 
     /// Install a link into the in-memory router from a [LinkDescription], without
-    /// persisting it. Used by both `add_linked_node` (which persists separately) and
-    /// `restore_from_state` (which must not re-persist). The router error is returned
+    /// persisting it. Used by both [Self::install_join_links] (whose caller commits the
+    /// edges) and `restore_from_state` (which must not re-persist). The router error is returned
     /// unchanged so callers can decide how to treat [TopologyError::LinkExists].
     ///
     /// The link is installed with the up/down flag its link-state reports call for,
@@ -702,125 +672,75 @@ impl TopologyMgr {
         )
     }
 
-    /// Persist an edge to state. Called only from public write-through mutation paths.
-    async fn persist_edge(&self, a: &IpAddr, b: &IpAddr) -> Result<(), ServiceError> {
-        self.link_repo.add_edge(a, b).await?;
-        Ok(())
-    }
-
-    /// Roll back a node a call had just created. Used by the undo
-    /// paths. Failures are logged rather than propagated so they do not mask the original
-    /// error that triggered the rollback.
-    async fn rollback_created_node(&self, actor_mgr: &ActorMgr, addr: &IpAddr) {
-        // Removing the router node also drops its incident links.
-        self.router.remove_node(addr);
-        if let Err(re) = actor_mgr.remove_node(addr).await {
-            warn!(target: TOPO, "rollback: failed to remove node {} state from actor_mgr: {}", addr, re);
-        }
-        if let Err(re) = actor_mgr.remove_actor_by_zpr_addr(addr).await {
-            warn!(target: TOPO, "rollback: failed to remove actor record for {} from actor_mgr: {}", addr, re);
-        }
-    }
-
-    /// Add a linked node to the graph.
-    /// Also adds the node via the actor_manager if it is not already in the graph.
+    /// The policy links a node joining at `node` gets: one to each node in
+    /// `connected` (the nodes with a node record) and in the router that
+    /// policy peers it with,
+    /// with the link's description, and how many links policy declares but
+    /// cannot describe. Pure. Such a link is logged and left out; the node has
+    /// no route over it until an end of it joins again.
     ///
-    /// On success the node-link edge is persisted to state. If persistence fails the
-    /// partial in-memory/actor state created here is rolled back before returning the
-    /// error, so we never report failure while leaving a router edge behind.
-    pub async fn add_linked_node(
+    /// A joining node calls `connect` over a link and never passes through its
+    /// peer's `authorize_connect`, so nothing else installs its links: without
+    /// them it would be in the router with no edges, and every visa request
+    /// involving it would be denied `NoRoute`. A declared peering between two
+    /// connected nodes is taken as evidence that the link is up: the visa
+    /// service cannot see which peer forwarded the connection.
+    pub fn join_links(
         &self,
-        _ops: &TopoOps<'_>,
         snapshot: &PolicySnapshot,
-        actor_mgr: &ActorMgr,
-        actor: &Actor,
-        connect_via: &IpAddr,
-        new_node_addr: &IpAddr,
-    ) -> Result<(), AddLinkedNodeError> {
-        let peer_node_addrs = self.router.get_peers(new_node_addr);
-        let preexisting_node = self.router.has_node(new_node_addr);
-
-        let link_desc = match snapshot.describe_link(connect_via, new_node_addr) {
-            Ok(d) => d,
-            Err(e) => return Err(AddLinkedNodeError::new(preexisting_node, e)),
+        node: &IpAddr,
+        connected: &[IpAddr],
+    ) -> (Vec<(IpAddr, LinkDescription)>, usize) {
+        let Some(peers) = snapshot.policy().get_peers_for_node(node) else {
+            return (Vec::new(), 0);
         };
-        // Kept for rollback: install_router_link consumes link_desc.
-        let link_id_for_rollback = link_desc.link_id.clone();
-
-        // If the new node has peers and one is the 'connect_via' .... uh, that's odd.  Error out?
-        // If the new node has peers and none are the 'connect_via', then we already know about
-        //    this node, but it is just forming a new link.
-        // If the new node has no peers then it is not yet in our system.
-
-        if !preexisting_node {
-            // Brand new node. Add to router, add to actor_mgr.
-            if let Err(e) = self.router.add_node(new_node_addr.clone()) {
-                return Err(AddLinkedNodeError::NewNodeFailed(e.into()));
+        let (mut links, mut undescribed) = (Vec::new(), 0);
+        for peer in peers {
+            let peer = peer.remote_zpr_addr;
+            // A peer needs its node record and its router vertex: an edge to a
+            // peer the router lacks could be committed but not installed.
+            if peer == *node || !connected.contains(&peer) || !self.router.has_node(&peer) {
+                debug!(target: TOPO, "peer {peer} of node {node} is not connected: its link is deferred");
+                continue;
             }
-            let policy_service_names: std::collections::HashSet<String> = snapshot
-                .policy_arc()
-                .list_services()
-                .iter()
-                .map(|svc| svc.id.clone())
-                .collect();
-            if let Err(e) = actor_mgr
-                .add_node(actor, false, &policy_service_names)
-                .await
-            {
-                warn!(target: TOPO, "failed to add node to actor_mgr: {}", e);
-                self.router.remove_node(new_node_addr);
-                return Err(AddLinkedNodeError::NewNodeFailed(e.into()));
-            };
-        } else if peer_node_addrs.contains(connect_via) {
-            // Already connected over this same link (e.g. a reconnect or re-auth).
-            // Persist the edge before returning, to repair the case where the router
-            // has the edge but Redis missed it.
-            debug!(target: TOPO, "try_add_node but node at addr {} is already connected to us via {}: FINE!", new_node_addr, connect_via);
-            if let Err(e) = self.persist_edge(connect_via, new_node_addr).await {
-                warn!(target: TOPO, "failed to persist already-connected edge {} <-> {}: {}", connect_via, new_node_addr, e);
-                // Pre-existing node: its address is still live, so this is not a
-                // new-node failure.
-                return Err(AddLinkedNodeError::ExistingNodeFailed(e));
-            }
-            return Ok(()); // Assume everything is just fine!
-        }
-
-        // Add the link to the router. LinkExists is tolerated (repair / re-auth): in
-        // that case we did NOT add a link, so the rollback below must not remove it.
-        let mut added_new_link = false;
-        match self.install_router_link(
-            connect_via,
-            new_node_addr,
-            link_desc,
-            &Self::policy_cn_lookup(snapshot),
-        ) {
-            Ok(()) => added_new_link = true,
-            Err(TopologyError::LinkExists(_)) => {}
-            Err(e) => {
-                error!(target: TOPO, "failed to add link from {} to {}: {}", connect_via, new_node_addr, e);
-                if !preexisting_node {
-                    self.rollback_created_node(actor_mgr, new_node_addr).await;
+            match snapshot.describe_link(&peer, node) {
+                Ok(link) => links.push((peer, link)),
+                Err(e) => {
+                    error!(target: TOPO, "cannot describe the link between node {node} and peer {peer}: {e}; no route over it until an end joins again");
+                    undescribed += 1;
                 }
-                return Err(AddLinkedNodeError::new(preexisting_node, e.into()));
             }
         }
+        (links, undescribed)
+    }
 
-        // Write-through: persist the edge. On failure, clean up the partial state we
-        // created here, but return the ORIGINAL persistence error — the rollback calls
-        // log their own failures.
-        if let Err(e) = self.persist_edge(connect_via, new_node_addr).await {
-            error!(target: TOPO, "failed to persist edge {} <-> {}: {}", connect_via, new_node_addr, e);
-            if !preexisting_node {
-                // We created the node; rolling it back also drops the incident link.
-                self.rollback_created_node(actor_mgr, new_node_addr).await;
-            } else if added_new_link {
-                // Node pre-existed; remove only the link we just added.
-                self.router.remove_link(&link_id_for_rollback.into());
-            }
-            return Err(AddLinkedNodeError::new(preexisting_node, e));
+    /// Put a node and its links in the router once their edges are
+    /// committed: a joined node and its policy links ([Self::join_links]), or
+    /// a node that connected over a link (`journal::connect`). Memory only.
+    /// A node or link the router already has is kept as it is.
+    pub fn install_join_links(
+        &self,
+        snapshot: &PolicySnapshot,
+        node: IpAddr,
+        links: Vec<(IpAddr, LinkDescription)>,
+    ) {
+        if !self.add_node_if_not_exists(node) {
+            info!(target: TOPO, "node {node} already in the router: keeping its node and links");
         }
-
-        Ok(())
+        let peers = self.router.get_peers(&node);
+        for (peer, link) in links {
+            if peers.contains(&peer) {
+                continue;
+            }
+            match self.install_router_link(&peer, &node, link, &Self::policy_cn_lookup(snapshot)) {
+                Ok(()) | Err(TopologyError::LinkExists(_)) => {
+                    info!(target: TOPO, "installed the link between node {node} and peer {peer}");
+                }
+                Err(e) => {
+                    error!(target: TOPO, "failed to install the link between node {node} and peer {peer}: {e}");
+                }
+            }
+        }
     }
 
     /// Rebuild the router graph from persisted state. Nodes come from `node_addrs`
@@ -841,7 +761,6 @@ impl TopologyMgr {
     /// up; the caller revokes the persisted visas that cross them (R15).
     pub async fn restore_from_state(
         &self,
-        _ops: &TopoOps<'_>,
         snapshot: &PolicySnapshot,
         node_addrs: &[IpAddr],
     ) -> Result<Vec<(IpAddr, IpAddr)>, ServiceError> {
@@ -850,7 +769,7 @@ impl TopologyMgr {
         // node's flag away before a restart: the caller revokes the restored visas that
         // pass through a node that is not transit-capable
         // (`revoke_visas_through_non_transit`).
-        self.apply_transit_nodes(_ops, snapshot);
+        self.apply_transit_nodes(snapshot);
 
         // In this code path there should be no cases for errors from add_node.
         for addr in node_addrs {
@@ -918,243 +837,190 @@ impl TopologyMgr {
         }
     }
 
-    /// Revalidate the live topology against the current policy after a policy
-    /// update.
+    /// Plan the links a policy install leaves, against its candidate policy
+    /// `snapshot`, for the install's commit (`journal::install`). Pure: reads
+    /// the router, the link-state table and `persisted`, the persisted edge
+    /// set, which the caller read on the applier. Nothing changes until
+    /// [Self::apply_policy_links].
     ///
     /// Unlike [TopologyMgr::restore_from_state], which rebuilds an empty router
     /// at startup, this reconciles the live router plus the persisted edge set.
-    /// Per edge we either prune it (policy no longer describes it), refresh its
-    /// attrs/cost (policy changed), or repair router/persistence drift. Nodes
-    /// left with no links are detected and reported but not torn down — node
-    /// membership is governed by the passed in `node_addrs` (the authoritative
-    /// known-node set), not by edge count.
+    /// Per edge it either prunes it (the policy no longer describes it, or an
+    /// end is not in `node_addrs`, the nodes the install keeps), refreshes its
+    /// id, attributes or cost (the policy changed them), or repairs
+    /// router/persistence drift. Every link it installs gets the up/down flag
+    /// its link-state reports call for under the candidate: the node-to-CN
+    /// index comes from policy, so a new policy can change which reports match
+    /// a link whose id, cost and attributes did not change. The caller runs on
+    /// the applier from this plan through the apply, as every link-state report
+    /// does, so the flags cannot move in between.
     ///
-    /// `snapshot` decides which links exist and their ids, attributes and cost; their
-    /// up/down flags are computed with `current_policy()` inside the link-state table
-    /// lock. The caller reads `snapshot` under its [TopoOps], and policy installs
-    /// commit under the same lock, so the two are the same policy for the whole pass.
-    /// A `snapshot` that is not current when the pass starts (a caller that read it
-    /// before taking the guard) applies nothing -- not even persistence repairs or
-    /// deletions -- and leaves the work to the pass for the current policy.
-    pub async fn revalidate_against_policy(
+    /// Nodes left with no links are reported at apply but not torn down: node
+    /// membership is governed by `node_addrs`, not by edge count.
+    ///
+    /// ## Errors
+    /// Two surviving links claim one link id (the policy is invalid): nothing
+    /// is planned, and the install is refused. A link the policy declares but
+    /// cannot describe.
+    pub fn plan_policy_links(
         &self,
-        ops: &TopoOps<'_>,
         snapshot: &PolicySnapshot,
         node_addrs: &[IpAddr],
-        current_policy: &dyn Fn() -> PolicySnapshot,
-    ) -> Result<RevalidationReport, ServiceError> {
-        let mut report = RevalidationReport::default();
-        // Superseded before any write: nothing is decided on an old policy.
-        let current_vinst = current_policy().vinst();
-        if current_vinst != snapshot.vinst() {
-            info!(target: TOPO, "revalidate: policy vinst {} superseded by {}; topology left to the newer pass", snapshot.vinst(), current_vinst);
-            return Ok(report);
-        }
+        persisted: &[(IpAddr, IpAddr)],
+    ) -> Result<LinkPlan, ServiceError> {
         let known: HashSet<IpAddr> = node_addrs.iter().copied().collect();
-
-        // Actor/node state is the authoritative live-node set; make sure each such node
-        // exists in the router before repairing its links.
-        for addr in node_addrs {
-            self.add_node_if_not_exists(ops, *addr);
-        }
-
         // Reconcile the union of persisted and live-router edges: either store may hold
         // an edge the other is missing.
-        let persisted_edges = self.link_repo.list_edges().await?;
-        let router_links = self.router.link_snapshot();
-        let persisted_set: HashSet<(IpAddr, IpAddr)> = persisted_edges
+        let persisted_set: HashSet<(IpAddr, IpAddr)> = persisted
             .iter()
             .map(|(a, b)| Self::canonical_pair(*a, *b))
             .collect();
         let mut work_edges: HashSet<(IpAddr, IpAddr)> = persisted_set.clone();
-        for link in &router_links {
+        for link in &self.router.link_snapshot() {
             work_edges.insert(Self::canonical_pair(link.a, link.b));
         }
 
-        // Reconcile in two phases: decide every edge first, then mutate. A policy update
-        // can move a link id from one edge to another; doing the work edge-by-edge would
-        // let an install collide with the id's prior holder when `work_edges` (a HashSet)
-        // happens to visit the new edge first, aborting the whole pass nondeterministically.
-        // Deciding first lets us free every reassigned id before installing any, and lets
-        // us reject a genuinely invalid policy (two surviving edges claiming one id)
-        // up front so the live topology is left untouched rather than half-rewritten.
-
-        /// How a surviving edge's router link must change to match policy.
-        enum Action {
-            /// Router already matches policy; nothing to install.
-            Keep,
-            /// Router missing the link (drift) — install fresh.
-            Fresh,
-            /// Router link differs (id/cost/attrs changed) — vacate this old id, then reinstall.
-            Replace(LinkId),
-        }
-        struct Surviving {
-            a: IpAddr,
-            b: IpAddr,
-            persisted: bool,
-            desc: LinkDescription,
-            action: Action,
-        }
-        struct Removal {
-            a: IpAddr,
-            b: IpAddr,
-            persisted: bool,
-            old_id: Option<LinkId>,
-        }
-
+        // Every edge is decided before anything is planned to change. A policy update
+        // can move a link id from one edge to another, so every reassigned id is freed
+        // before any is installed (removals come first in the router batch), and a
+        // genuinely invalid policy (two surviving edges claiming one id) is refused
+        // before anything is planned.
+        let mut plan = LinkPlan {
+            nodes: node_addrs.to_vec(),
+            ..LinkPlan::default()
+        };
+        let table = self.link_state.lock().unwrap();
         let cn_of = Self::policy_cn_lookup(snapshot);
-        let mut surviving: Vec<Surviving> = Vec::new();
-        let mut removals: Vec<Removal> = Vec::new();
+        let mut claimed: HashSet<String> = HashSet::new();
         for (a, b) in work_edges {
             let persisted = persisted_set.contains(&(a, b));
             let router_link = self.router.link_between(&a, &b);
-            match Self::decide_edge(snapshot, &known, &a, &b)? {
-                EdgeDecision::Gc => removals.push(Removal {
-                    a,
-                    b,
-                    persisted,
-                    old_id: router_link.map(|rl| rl.id),
-                }),
-                EdgeDecision::Install(desc) => {
-                    let action = match &router_link {
-                        None => Action::Fresh,
-                        Some(rl) => {
-                            // The up/down flag is part of the comparison: the
-                            // node-to-CN index comes from policy, so a new policy can
-                            // change which link-state reports match a link whose id,
-                            // cost and attributes did not change.
-                            let changed = rl.id.0 != desc.link_id
-                                || rl.cost != desc.cost
-                                || !attributes_equivalent(&rl.attributes, &desc.attrs)
-                                || rl.up != self.usable_now(&a, &b, &cn_of);
-                            if changed {
-                                Action::Replace(rl.id.clone())
-                            } else {
-                                Action::Keep
-                            }
-                        }
-                    };
-                    surviving.push(Surviving {
-                        a,
-                        b,
-                        persisted,
-                        desc,
-                        action,
-                    });
+            let up_now = router_link.as_ref().is_some_and(|l| l.up);
+            let desc = match Self::decide_edge(snapshot, &known, &a, &b)? {
+                EdgeDecision::Gc => {
+                    if persisted {
+                        plan.ops.push(LinkRepo::edge_removal_op(&a, &b));
+                    }
+                    if let Some(link) = router_link {
+                        plan.removal_ids.push(link.id);
+                    }
+                    if up_now {
+                        plan.links_down.push((a, b));
+                    }
+                    info!(target: TOPO, "policy links: removing edge {a} <-> {b} (policy no longer describes the link)");
+                    plan.report.links_removed += 1;
+                    continue;
                 }
-            }
-        }
-
-        // Reject genuine id collisions (two surviving edges want the same id) before any
-        // mutation. A surviving edge's final id is always its policy `link_id`.
-        let mut claimed: HashSet<&str> = HashSet::new();
-        for e in &surviving {
-            if !claimed.insert(e.desc.link_id.as_str()) {
-                return Err(TopologyError::LinkExists(e.desc.link_id.clone()).into());
-            }
-        }
-
-        // Do all fallible async persistence before touching the router, so a persistence
-        // failure returns with the live graph untouched rather than half-rewritten.
-        // Repair persistence drift: router knows the link but Redis missed it.
-        for e in &surviving {
-            if !e.persisted {
-                self.persist_edge(&e.a, &e.b).await?;
-                report.links_repaired += 1;
-            }
-        }
-        for r in &removals {
-            if r.persisted {
-                // Best-effort, same as restore: a surviving stale edge is
-                // re-validated on the next pass / restart.
-                if let Err(e) = self.link_repo.remove_edge(&r.a, &r.b).await {
-                    warn!(target: TOPO, "revalidate: failed to GC edge {} <-> {}: {}", r.a, r.b, e);
-                }
-            }
-            if r.old_id.is_some() || r.persisted {
-                info!(target: TOPO, "revalidate: removed edge {} <-> {} (policy no longer describes link)", r.a, r.b);
-                report.links_removed += 1;
-            }
-        }
-
-        // Collect every router mutation and apply it as one atomic batch: no concurrent
-        // visa route can observe a half-rewritten graph, and a rejected install rolls back
-        // instead of leaving moved ids vacated. Removals (GC'd edges plus the old id of
-        // every changed edge) are listed first so each reassigned id is free before reuse.
-        let mut removal_ids: Vec<LinkId> =
-            removals.iter().filter_map(|r| r.old_id.clone()).collect();
-        let mut additions: Vec<LinkSpec> = Vec::new();
-        // Link state comes from link-state reports, not policy: every installed or
-        // rebuilt link gets the flag its reports call for, inside the atomic batch.
-        // The table stays locked until the batch is applied, for the same reason as
-        // in install_router_link: a concurrent report cannot slip in between.
-        let mut table = self.link_state.lock().unwrap();
-        let current = current_policy();
-        let flag_cn_of = Self::policy_cn_lookup(&current);
-        // A removed link that is up now (read under the lock: a report may have brought
-        // it up since the decision) carries visas that must be revoked.
-        report.links_down = removals
-            .iter()
-            .filter(|r| self.router.link_between(&r.a, &r.b).is_some_and(|l| l.up))
-            .map(|r| (r.a, r.b))
-            .collect();
-        for e in surviving {
-            let spec = LinkSpec {
-                a: e.a,
-                b: e.b,
-                id: e.desc.link_id.into(),
-                attributes: e.desc.attrs,
-                cost: e.desc.cost,
-                up: Self::usable_in(&table, &e.a, &e.b, &flag_cn_of),
+                EdgeDecision::Install(desc) => desc,
             };
-            // The router flag as it is now. Flags only change under the table lock,
-            // which is held, so this cannot move before the batch is applied.
-            let up_now = self.router.link_between(&e.a, &e.b).is_some_and(|l| l.up);
-            if up_now && !spec.up {
-                report.links_down.push((e.a, e.b));
+            if !claimed.insert(desc.link_id.clone()) {
+                return Err(TopologyError::LinkExists(desc.link_id.clone()).into());
             }
-            match e.action {
-                // Keep was decided with the pass snapshot; under the current policy the
-                // flag may still differ. Rebuild such a link with the right flag.
-                Action::Keep if up_now != spec.up => {
-                    removal_ids.push(spec.id.clone());
-                    additions.push(spec);
-                    report.links_updated += 1;
-                }
-                Action::Keep => {}
-                Action::Fresh => {
-                    additions.push(spec);
-                    report.links_repaired += 1;
-                }
-                Action::Replace(old) => {
-                    removal_ids.push(old);
-                    additions.push(spec);
-                    report.links_updated += 1;
-                }
+            if !persisted {
+                // Router knows the link but the store missed it.
+                plan.ops.push(LinkRepo::edge_add_op(&a, &b));
+                plan.report.links_repaired += 1;
             }
+            let up = Self::usable_in(&table, &a, &b, &cn_of);
+            if up_now && !up {
+                plan.links_down.push((a, b));
+            }
+            let replaced = match &router_link {
+                None => {
+                    plan.report.links_repaired += 1;
+                    None
+                }
+                Some(rl)
+                    if rl.id.0 != desc.link_id
+                        || rl.cost != desc.cost
+                        || !attributes_equivalent(&rl.attributes, &desc.attrs)
+                        || rl.up != up =>
+                {
+                    plan.report.links_updated += 1;
+                    Some(rl.id.clone())
+                }
+                Some(_) => continue, // the router already matches the policy
+            };
+            plan.removal_ids.extend(replaced);
+            plan.additions.push(LinkSpec {
+                a,
+                b,
+                id: desc.link_id.into(),
+                attributes: desc.attrs,
+                cost: desc.cost,
+                up,
+            });
         }
-        let up_links: Vec<(IpAddr, IpAddr)> = additions
+        plan.transit = snapshot.policy().transit_nodes().clone();
+        Ok(plan)
+    }
+
+    /// Apply a link plan ([Self::plan_policy_links]) whose commit has landed:
+    /// the nodes the install keeps are in the router, the planned links are
+    /// removed and installed as one atomic batch (no concurrent visa route sees
+    /// a half-rewritten graph), and the router's transit set becomes the
+    /// policy's (`Policy.transitNodes`, zl-zipline#255). Memory only. Returns
+    /// the counts, for the log.
+    pub fn apply_policy_links(&self, plan: LinkPlan) -> RevalidationReport {
+        let mut report = plan.report;
+        for addr in &plan.nodes {
+            self.add_node_if_not_exists(*addr);
+        }
+        let up_links: Vec<(IpAddr, IpAddr)> = plan
+            .additions
             .iter()
             .filter(|l| l.up)
             .map(|l| (l.a, l.b))
             .collect();
-        self.router.apply_link_batch(&removal_ids, additions)?;
+        // Under the table lock, as in install_router_link: a report cannot slip in
+        // between the batch and the departure bookkeeping below.
+        let mut table = self.link_state.lock().unwrap();
+        if let Err(e) = self
+            .router
+            .apply_link_batch(&plan.removal_ids, plan.additions)
+        {
+            // Ruled out by the plan's id check; the store holds the edges, so a
+            // restart rebuilds the router from them.
+            error!(target: TOPO, "policy links: the router batch was refused: {e}");
+        }
         for (a, b) in &up_links {
             table.link_is_up(a, b); // zl-zipline#284
         }
         drop(table);
-
-        // Detect + report orphans. An orphan node is a legitimate state and stays in the
-        // topology so long as it remains a known node; removing it belongs to the
-        // node-leave / re-auth path, not here.
-        for addr in node_addrs {
+        let lost = self.router.set_transit_nodes(plan.transit);
+        if !lost.is_empty() {
+            info!(target: TOPO, "policy links: nodes no longer transit-capable: {lost:?}");
+        }
+        // An orphan node is a legitimate state and stays in the topology so long as it
+        // remains a known node; removing it belongs to the node-leave / re-auth path.
+        for addr in &plan.nodes {
             if self.router.get_peers(addr).is_empty() {
-                warn!(target: TOPO, "revalidate: node {} has no remaining valid links (orphaned)", addr);
+                warn!(target: TOPO, "policy links: node {addr} has no remaining valid links (orphaned)");
                 report.orphaned_nodes.push(*addr);
             }
         }
+        report.links_down = plan.links_down;
+        report
+    }
 
-        Ok(report)
+    /// Reconcile the live topology with `snapshot` outside any install: plan
+    /// ([Self::plan_policy_links]), write the plan's edges, and apply it.
+    /// Test-only: drives the reconciliation the install composes.
+    #[cfg(test)]
+    pub async fn revalidate_against_policy(
+        &self,
+        snapshot: &PolicySnapshot,
+        node_addrs: &[IpAddr],
+    ) -> Result<RevalidationReport, ServiceError> {
+        let persisted = self.link_repo.list_edges().await?;
+        let plan = self.plan_policy_links(snapshot, node_addrs, &persisted)?;
+        self.link_repo.write_ops(&plan.ops).await?;
+        Ok(self.apply_policy_links(plan))
+    }
+
+    /// The persisted edge set, for a plan to reconcile ([Self::plan_policy_links]).
+    pub async fn persisted_edges(&self) -> Result<Vec<(IpAddr, IpAddr)>, StoreError> {
+        self.link_repo.list_edges().await
     }
 
     /// Return an ordered undirected key so router and LinkRepo edges compare the same way.
@@ -1194,7 +1060,7 @@ impl TopologyMgr {
     /// This calls [Router::add_node].
     ///
     /// Returns true if node was added. If node already exists, you get `false` back instead.
-    pub fn add_node_if_not_exists(&self, _ops: &TopoOps<'_>, addr: IpAddr) -> bool {
+    pub fn add_node_if_not_exists(&self, addr: IpAddr) -> bool {
         match self.router.add_node(addr) {
             Ok(()) => true,
             Err(TopologyError::NodeExists(_)) => false,
@@ -1234,18 +1100,55 @@ impl TopologyMgr {
     /// persisted edge may survive a DB failure, but `restore_from_state` validates
     /// every persisted edge against the surviving node set and current policy before
     /// recreating anything, so stale edges never resurrect a real link.
-    pub async fn remove_node(&self, _ops: &TopoOps<'_>, addr: &IpAddr) {
+    pub async fn remove_node(&self, addr: &IpAddr) {
         let peers = self.router.get_peers(addr);
         for peer in &peers {
             if let Err(e) = self.link_repo.remove_edge(addr, peer).await {
                 warn!(target: TOPO, "failed to remove persisted edge {} <-> {} on node removal: {}", addr, peer, e);
             }
         }
+        self.forget_node(addr);
+    }
+
+    /// The store ops that remove the persisted edges of `addr`'s router links,
+    /// for a caller that removes the node in its own transaction and then
+    /// calls [Self::forget_node].
+    pub fn node_removal_ops(&self, addr: &IpAddr) -> Vec<DbOp> {
+        self.router
+            .get_peers(addr)
+            .iter()
+            .map(|peer| LinkRepo::edge_removal_op(addr, peer))
+            .collect()
+    }
+
+    /// Take `addr` out of the router and the link-state table, once its
+    /// persisted edges are gone. Memory only.
+    pub fn forget_node(&self, addr: &IpAddr) {
         // Under the table lock, so a concurrent report either lands before (and is
         // cleared here) or after (and finds the node gone; see record_link_states).
         let mut table = self.link_state.lock().unwrap();
         table.remove_node(addr);
         self.router.remove_node(addr)
+    }
+
+    /// Whether any router link of `node` is up (both ends report it up).
+    /// The links of `node` that are up now, as `(node, peer)`: those that go down
+    /// once its link-state reports are forgotten ([Self::forget_link_states]), since a
+    /// link one end has not reported is never usable (R14). For a plan that revokes the
+    /// visas crossing them in its own commit; the caller runs on the applier, so no report
+    /// changes them before it applies.
+    pub fn links_up(&self, node: &IpAddr) -> Vec<(IpAddr, IpAddr)> {
+        self.get_peers(node)
+            .into_iter()
+            .filter(|peer| self.link_up(node, peer))
+            .map(|peer| (*node, peer))
+            .collect()
+    }
+
+    pub fn has_a_link_up(&self, node: &IpAddr) -> bool {
+        self.get_peers(node)
+            .iter()
+            .any(|peer| self.link_up(node, peer))
     }
 
     /// Find optimal route between the nodes.
@@ -1271,6 +1174,25 @@ impl TopologyMgr {
     pub fn get_peers(&self, zpr_addr: &IpAddr) -> Vec<IpAddr> {
         self.router.get_peers(zpr_addr)
     }
+
+    /// The router links of `nodes`, each as its unordered pair
+    /// ([crate::link_state::pair_key]): every link a visa routed through one
+    /// of them crosses. What an operation that removes them declares
+    /// ([crate::journal::mark::Scope::Links]).
+    pub fn link_pairs_of<'a>(
+        &self,
+        nodes: impl IntoIterator<Item = &'a IpAddr>,
+    ) -> std::collections::HashSet<(IpAddr, IpAddr)> {
+        nodes
+            .into_iter()
+            .flat_map(|node| {
+                self.router
+                    .get_peers(node)
+                    .into_iter()
+                    .map(|peer| crate::link_state::pair_key(*node, peer))
+            })
+            .collect()
+    }
 }
 
 impl TopologyQueryApi for TopologyMgr {
@@ -1294,10 +1216,9 @@ mod tests {
     use zpr::write_to::WriteTo;
 
     use crate::config;
-    use crate::counters::Counters;
-    use crate::db::{ActorRepo, DbConnection, FakeDb, LinkRepo, NodeRepo, PolicyRepo};
+    use crate::db::{FakeDb, LinkRepo, PolicyRepo};
     use crate::policy_mgr::PolicyMgr;
-    use crate::test_helpers::{FakeResolver, make_container_bytes, make_node_actor_defexp};
+    use crate::test_helpers::{FakeResolver, make_container_bytes};
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -1396,175 +1317,13 @@ mod tests {
         make_policy_mgr_from_bytes(db, policy_with_link(a, b, link_id)).await
     }
 
-    /// Build an ActorMgr over the given db.
-    async fn make_actor_mgr(db: Arc<FakeDb>) -> ActorMgr {
-        ActorMgr::new(
-            ActorRepo::new(db.clone()).await.unwrap(),
-            NodeRepo::new(db),
-            Arc::new(Counters::default()),
-        )
-    }
-
-    /// add_linked_node persists the node-link edge to state.
-    #[tokio::test]
-    async fn test_add_linked_node_persists_edge() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        // connect_via node `a` must already exist in the router.
-        topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
-
-        let edges = LinkRepo::new(db).list_edges().await.unwrap();
-        assert_eq!(edges.len(), 1);
-        let (ea, eb) = edges[0];
-        assert!((ea == a && eb == b) || (ea == b && eb == a));
-    }
-
-    /// The already-connected (existing router link) path repairs a missing persisted edge.
-    #[tokio::test]
-    async fn test_add_linked_node_repairs_missing_persisted_edge() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        // Pre-create both nodes and the router link directly, WITHOUT persisting an edge.
-        topo.add_node(a).unwrap();
-        topo.add_node(b).unwrap();
-        topo.add_link(a, b, LinkId("link-ab".into()), vec![], 1)
-            .unwrap();
-        assert!(
-            LinkRepo::new(db.clone())
-                .list_edges()
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        // Re-adding the same link hits the already-connected path and repairs Redis.
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
-
-        let edges = LinkRepo::new(db).list_edges().await.unwrap();
-        assert_eq!(edges.len(), 1);
-    }
-
-    /// A persistence failure compensates the partial router/actor state and returns Err.
-    #[tokio::test]
-    async fn test_add_linked_node_compensates_on_persist_failure() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-
-        // Poison the edges key so sadd (and thus add_edge) fails with a type error.
-        db.set("topology:edges", "junk").await.unwrap();
-
-        let result = topo
-            .add_linked_node(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &actor_mgr,
-                &actor_b,
-                &a,
-                &b,
-            )
-            .await;
-        // A brand-new node's failure must be reported as a new-node failure so the
-        // caller releases the freshly allocated address.
-        assert!(
-            matches!(result, Err(AddLinkedNodeError::NewNodeFailed(_))),
-            "new-node persist failure must be a NewNodeFailed error, got {:?}",
-            result
-        );
-
-        // Compensation removed node `b` from the router (it can be re-added cleanly)...
-        assert!(
-            topo.add_node(b).is_ok(),
-            "node b should have been removed from the router by compensation"
-        );
-        // ...and from the actor manager.
-        assert!(
-            actor_mgr.get_actor_by_zpr_addr(&b).await.unwrap().is_none(),
-            "node b should have been removed from the actor manager by compensation"
-        );
-    }
-
-    /// A persist failure while repairing a PRE-EXISTING node's edge is reported as an
-    /// existing-node failure and leaves the live node in place.
-    #[tokio::test]
-    async fn test_add_linked_node_preexisting_failure_is_existing_node_error() {
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-
-        // Pre-create both nodes and the router link so `b` is already connected over `a`
-        // (the already-connected edge-repair path).
-        topo.add_node(a).unwrap();
-        topo.add_node(b).unwrap();
-        topo.add_link(a, b, LinkId("link-ab".into()), vec![], 1)
-            .unwrap();
-
-        // Poison the edges key so the repair persist fails.
-        db.set("topology:edges", "junk").await.unwrap();
-
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        let result = topo
-            .add_linked_node(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &actor_mgr,
-                &actor_b,
-                &a,
-                &b,
-            )
-            .await;
-
-        assert!(
-            matches!(result, Err(AddLinkedNodeError::ExistingNodeFailed(_))),
-            "pre-existing node persist failure must be an ExistingNodeFailed error, got {:?}",
-            result
-        );
-        // The live node must not have been removed by the failed call.
-        assert!(
-            topo.add_node(b).is_err(),
-            "pre-existing node b must remain in the router after an existing-node failure"
-        );
+    /// Bring the node `b` up over its policy link to the node `a`, in the
+    /// router and the store, as a connect over that link commits and
+    /// applies it (`journal::connect`).
+    async fn link_node(topo: &TopologyMgr, snapshot: &PolicySnapshot, a: IpAddr, b: IpAddr) {
+        let link = snapshot.describe_link(&a, &b).unwrap();
+        topo.install_join_links(snapshot, b, vec![(a, link)]);
+        topo.link_repo.add_edge(&a, &b).await.unwrap();
     }
 
     /// remove_node deletes the persisted incident edges.
@@ -1574,27 +1333,16 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr(db.clone(), a, b, "link-ab").await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
+        link_node(&topo, &policy_mgr.get_current_snapshot(), a, b).await;
         assert_eq!(
             LinkRepo::new(db.clone()).list_edges().await.unwrap().len(),
             1
         );
 
-        topo.remove_node(&topo.ops_now(), &b).await;
+        topo.remove_node(&b).await;
 
         assert!(
             LinkRepo::new(db).list_edges().await.unwrap().is_empty(),
@@ -1614,7 +1362,7 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
-        topo.restore_from_state(&topo.ops_now(), &policy_mgr.get_current_snapshot(), &[a, b])
+        topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
 
@@ -1638,13 +1386,9 @@ mod tests {
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         topo.link_repo.add_edge(&a, &c).await.unwrap();
         topo.link_repo.add_edge(&c, &b).await.unwrap();
-        topo.restore_from_state(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &[a, b, c],
-        )
-        .await
-        .unwrap();
+        topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[a, b, c])
+            .await
+            .unwrap();
         assert!(topo.interior_is_transit(&[a, c, b]));
         assert!(!topo.interior_is_transit(&[c, a, b]));
     }
@@ -1660,12 +1404,12 @@ mod tests {
         // Persist an edge directly, then restore into a fresh topology to simulate restart.
         LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-        topo.restore_from_state(&topo.ops_now(), &policy_mgr.get_current_snapshot(), &[a, b])
+        topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
         assert_eq!(topo.get_peers(&a), vec![b], "precondition: link restored");
 
-        let added = topo.add_node_if_not_exists(&topo.ops_now(), b);
+        let added = topo.add_node_if_not_exists(b);
 
         assert!(!added, "node was already present from restore");
         assert_eq!(
@@ -1692,7 +1436,7 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&a, &c).await.unwrap();
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
-        topo.restore_from_state(&topo.ops_now(), &policy_mgr.get_current_snapshot(), &[a, c])
+        topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[a, c])
             .await
             .unwrap();
 
@@ -1717,7 +1461,7 @@ mod tests {
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         // Only `a` survived node-state refresh; `b` is gone.
-        topo.restore_from_state(&topo.ops_now(), &policy_mgr.get_current_snapshot(), &[a])
+        topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[a])
             .await
             .unwrap();
 
@@ -1739,7 +1483,7 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
-        topo.restore_from_state(&topo.ops_now(), &policy_mgr.get_current_snapshot(), &[])
+        topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[])
             .await
             .unwrap();
 
@@ -1769,12 +1513,7 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&a, &c).await.unwrap();
 
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, c],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, c])
             .await
             .unwrap();
 
@@ -1807,12 +1546,7 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
 
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
 
@@ -1839,12 +1573,7 @@ mod tests {
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
 
@@ -1878,12 +1607,7 @@ mod tests {
         );
 
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
 
@@ -1913,12 +1637,7 @@ mod tests {
             .unwrap();
 
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, c],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, c])
             .await
             .unwrap();
 
@@ -1936,23 +1655,13 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         // First pass installs the link from policy.
-        topo.revalidate_against_policy(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &[a, b],
-            &|| policy_mgr.get_current_snapshot(),
-        )
-        .await
-        .unwrap();
+        topo.revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
+            .await
+            .unwrap();
 
         // Second pass must be a no-op.
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
 
@@ -1979,23 +1688,13 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         // First pass installs the attribute-bearing link.
-        topo.revalidate_against_policy(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &[a, b],
-            &|| policy_mgr.get_current_snapshot(),
-        )
-        .await
-        .unwrap();
+        topo.revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
+            .await
+            .unwrap();
 
         // Second pass must not report a spurious update from rebuilt attrs.
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
 
@@ -2036,12 +1735,7 @@ mod tests {
             .unwrap();
 
         let result = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b, c, d],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b, c, d])
             .await;
 
         assert!(result.is_err(), "id collision must surface as an error");
@@ -2090,12 +1784,7 @@ mod tests {
         LinkRepo::new(db.clone()).add_edge(&c, &d).await.unwrap();
 
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b, c, d],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b, c, d])
             .await
             .expect("id reassignment between valid edges must reconcile, not abort");
 
@@ -2126,12 +1815,7 @@ mod tests {
 
         // `c` is a known node with no links.
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b, c],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b, c])
             .await
             .unwrap();
 
@@ -2155,6 +1839,8 @@ mod tests {
         LinkStateReport {
             peer_cn: cn.to_string(),
             state,
+            attempt: 0,
+            lost: 0,
         }
     }
 
@@ -2181,7 +1867,6 @@ mod tests {
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
         for (reporter, peer_cn) in [(a, "b.zpr"), (b, "a.zpr")] {
             topo.record_link_states_with_cns(
-                &topo.ops_now(),
                 &reporter,
                 None,
                 vec![report(peer_cn, LinkState::Up)],
@@ -2194,24 +1879,12 @@ mod tests {
     /// one end alone does not bring the link up (R14).
     fn report_both_up_and_check(topo: &TopologyMgr, a: IpAddr, b: IpAddr) {
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
-        topo.record_link_states_with_cns(
-            &topo.ops_now(),
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Up)],
-            &cn_of,
-        );
+        topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", LinkState::Up)], &cn_of);
         assert!(
             !topo.router.link_between(&a, &b).unwrap().up,
             "one end's report is not enough"
         );
-        topo.record_link_states_with_cns(
-            &topo.ops_now(),
-            &b,
-            None,
-            vec![report("a.zpr", LinkState::Up)],
-            &cn_of,
-        );
+        topo.record_link_states_with_cns(&b, None, vec![report("a.zpr", LinkState::Up)], &cn_of);
         assert!(
             topo.router.link_between(&a, &b).unwrap().up,
             "both ends report up: the link is usable"
@@ -2220,27 +1893,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_linked_node_installs_link_down_until_both_ends_report() {
+    async fn test_a_linked_node_installs_link_down_until_both_ends_report() {
         // R14 (ZODE_LINKS.md): a link with no report counts as down. A link installed
         // when a node joins starts down, and comes up only once both ends report it up.
         let db = Arc::new(FakeDb::new());
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr_with_cns(db.clone(), a, b).await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         topo.add_node(a).unwrap();
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
+        link_node(&topo, &policy_mgr.get_current_snapshot(), a, b).await;
 
         let link = topo.router.link_between(&a, &b).expect("link installed");
         assert!(!link.up, "neither end has reported: the link is down");
@@ -2250,7 +1912,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_revalidate_installs_link_down_until_both_ends_report() {
-        // R14: a link the policy pass installs (here a repair of router drift) starts
+        // R14: a link a policy install installs (here a repair of router drift) starts
         // down, and comes up only once both ends report it up.
         let db = Arc::new(FakeDb::new());
         let a = ip("fd5a:5052::1");
@@ -2260,12 +1922,7 @@ mod tests {
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
         assert_eq!(report.links_repaired, 1);
@@ -2279,7 +1936,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_revalidate_installing_an_up_link_drops_pending_departure_checks() {
-        // zl-zipline#284 (PR #72 review): a link the policy pass installs up is a
+        // zl-zipline#284 (PR #72 review): a link a policy install installs up is a
         // recovery like a report's, so both ends' pending departure checks are dropped.
         let db = Arc::new(FakeDb::new());
         let a = ip("fd5a:5052::1");
@@ -2290,20 +1947,17 @@ mod tests {
         topo.add_node(a).unwrap();
         topo.add_node(b).unwrap();
         report_both_up(&topo, a, b); // no router link yet: only the table learns it
-        let ops = topo.ops_now();
-        let check_a = topo.mark_departure(&ops, &a, Some("s")).unwrap();
-        let check_b = topo.mark_departure(&ops, &b, Some("s")).unwrap();
+        let check_a = topo.mark_departure(&a, Some("s")).unwrap();
+        let check_b = topo.mark_departure(&b, Some("s")).unwrap();
 
         let report = topo
-            .revalidate_against_policy(&ops, &policy_mgr.get_current_snapshot(), &[a, b], &|| {
-                policy_mgr.get_current_snapshot()
-            })
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
         assert_eq!(report.links_repaired, 1);
         assert!(topo.router.link_between(&a, &b).unwrap().up);
-        assert!(!topo.take_departure(&ops, &a, check_a), "A's check dropped");
-        assert!(!topo.take_departure(&ops, &b, check_b), "B's check dropped");
+        assert!(!topo.take_departure(&a, check_a), "A's check dropped");
+        assert!(!topo.take_departure(&b, check_b), "B's check dropped");
     }
 
     #[tokio::test]
@@ -2318,7 +1972,7 @@ mod tests {
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
 
         let down = topo
-            .restore_from_state(&topo.ops_now(), &policy_mgr.get_current_snapshot(), &[a, b])
+            .restore_from_state(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
         assert!(
@@ -2351,7 +2005,6 @@ mod tests {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
             None,
             vec![report("b.zpr", LinkState::Failed)],
@@ -2366,37 +2019,18 @@ mod tests {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
         for state in [LinkState::Down, LinkState::Up] {
-            topo.record_link_states_with_cns(
-                &topo.ops_now(),
-                &a,
-                None,
-                vec![report("b.zpr", state)],
-                &cn_of,
-            );
+            topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", state)], &cn_of);
             assert!(!topo.is_failed_pair(&a, &b), "{state:?} sets no mark");
         }
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
             None,
             vec![report("b.zpr", LinkState::Failed)],
             &cn_of,
         );
         for state in [LinkState::Down, LinkState::Up] {
-            topo.record_link_states_with_cns(
-                &topo.ops_now(),
-                &b,
-                None,
-                vec![report("a.zpr", state)],
-                &cn_of,
-            );
-            topo.record_link_states_with_cns(
-                &topo.ops_now(),
-                &a,
-                None,
-                vec![report("b.zpr", state)],
-                &cn_of,
-            );
+            topo.record_link_states_with_cns(&b, None, vec![report("a.zpr", state)], &cn_of);
+            topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", state)], &cn_of);
             assert!(topo.is_failed_pair(&a, &b), "{state:?} clears no mark");
         }
     }
@@ -2405,11 +2039,10 @@ mod tests {
     fn test_failed_report_from_a_superseded_session_marks_nothing() {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
-        topo.record_link_states_with_cns(&topo.ops_now(), &a, Some("7-new"), vec![], &cn_of);
+        topo.record_link_states_with_cns(&a, Some("7"), vec![], &cn_of);
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
-            Some("6-old"),
+            Some("6"),
             vec![report("b.zpr", LinkState::Failed)],
             &cn_of,
         );
@@ -2421,7 +2054,6 @@ mod tests {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
             None,
             vec![report("stranger.zpr", LinkState::Failed)],
@@ -2438,7 +2070,6 @@ mod tests {
         topo.add_link(a, c, LinkId("ac".into()), vec![], 1).unwrap();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr"), (c, "c.zpr")]);
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
             None,
             vec![
@@ -2448,7 +2079,7 @@ mod tests {
             &cn_of,
         );
         // C reconnects: only the A-C pair is cleared, and A is the end to tell.
-        assert_eq!(topo.clear_failed_pairs_for(&topo.ops_now(), &c), vec![a]);
+        assert_eq!(topo.clear_failed_pairs_for(&c), vec![a]);
         assert!(!topo.is_failed_pair(&a, &c));
         assert!(topo.is_failed_pair(&a, &b));
     }
@@ -2465,11 +2096,11 @@ mod tests {
         topo.add_link(a, c, LinkId("ac".into()), vec![], 1).unwrap();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr"), (c, "c.zpr")]);
         let a_reports = |entries: Vec<LinkStateReport>| {
-            topo.record_link_states_with_cns(&topo.ops_now(), &a, None, entries, &cn_of);
+            topo.record_link_states_with_cns(&a, None, entries, &cn_of);
         };
         a_reports(vec![report("b.zpr", LinkState::Failed)]);
         assert!(topo.is_failed_pair(&a, &b));
-        assert_eq!(topo.clear_failed_pairs_for(&topo.ops_now(), &b), vec![a]);
+        assert_eq!(topo.clear_failed_pairs_for(&b), vec![a]);
 
         a_reports(vec![
             report("b.zpr", LinkState::Failed),
@@ -2491,36 +2122,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_policy_pass_keeps_failed_marks() {
+    async fn test_policy_install_keeps_failed_marks() {
         let db = Arc::new(FakeDb::new());
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr_with_cns(db.clone(), a, b).await;
         LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-        topo.restore_from_state(&topo.ops_now(), &policy_mgr.get_current_snapshot(), &[a, b])
+        topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
-        topo.record_link_states(
-            &topo.ops_now(),
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Failed)],
-            &|| policy_mgr.get_current_snapshot(),
-        );
+        topo.record_link_states(&a, None, vec![report("b.zpr", LinkState::Failed)], &|| {
+            policy_mgr.get_current_snapshot()
+        });
         assert!(
             topo.is_failed_pair(&a, &b),
             "marked from the policy's peers"
         );
-        topo.revalidate_against_policy(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &[a, b],
-            &|| policy_mgr.get_current_snapshot(),
-        )
-        .await
-        .unwrap();
-        assert!(topo.is_failed_pair(&a, &b), "a policy pass clears no mark");
+        topo.revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
+            .await
+            .unwrap();
+        assert!(
+            topo.is_failed_pair(&a, &b),
+            "a policy install clears no mark"
+        );
     }
 
     #[test]
@@ -2536,7 +2161,6 @@ mod tests {
         // A says up, B has not reported: a link with no report is down (R14). The
         // test helper installed the link up, so this is its up -> down transition.
         let down = topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
             None,
             vec![report("b.zpr", LinkState::Up)],
@@ -2547,7 +2171,6 @@ mod tests {
 
         // B says up too: the edge comes up; coming up is not a "went down".
         let down = topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &b,
             None,
             vec![report("a.zpr", LinkState::Up)],
@@ -2558,7 +2181,6 @@ mod tests {
 
         // B says down: the edge goes down and is reported as such, once.
         let down = topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &b,
             None,
             vec![report("a.zpr", LinkState::Down)],
@@ -2568,7 +2190,6 @@ mod tests {
         assert!(!topo.router.link_between(&a, &b).unwrap().up);
         assert!(topo.get_best_route(&a, &b).is_none());
         let again = topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &b,
             None,
             vec![report("a.zpr", LinkState::Down)],
@@ -2581,7 +2202,6 @@ mod tests {
 
         // B says up again: the edge comes back; coming up is not a "went down".
         let down = topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &b,
             None,
             vec![report("a.zpr", LinkState::Up)],
@@ -2603,7 +2223,6 @@ mod tests {
         let a = ip("fd5a:5052::1");
         let b = ip("fd5a:5052::2");
         let policy_mgr = make_policy_mgr_with_cns(db.clone(), a, b).await;
-        let actor_mgr = make_actor_mgr(db.clone()).await;
         let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
         topo.add_node(a).unwrap();
         // B is a router node already (it reported), but has no link yet.
@@ -2612,7 +2231,6 @@ mod tests {
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
         for (reporter, peer_cn) in [(a, "b.zpr"), (b, "a.zpr")] {
             let down = topo.record_link_states_with_cns(
-                &topo.ops_now(),
                 &reporter,
                 None,
                 vec![report(peer_cn, LinkState::Up)],
@@ -2624,17 +2242,7 @@ mod tests {
             );
         }
 
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-        topo.add_linked_node(
-            &topo.ops_now(),
-            &policy_mgr.get_current_snapshot(),
-            &actor_mgr,
-            &actor_b,
-            &a,
-            &b,
-        )
-        .await
-        .unwrap();
+        link_node(&topo, &policy_mgr.get_current_snapshot(), a, b).await;
 
         let link = topo.router.link_between(&a, &b).expect("link installed");
         assert!(link.up, "both ends' earlier reports say the link is up");
@@ -2652,21 +2260,15 @@ mod tests {
         report_both_up(&topo, a, b);
         assert!(topo.router.link_between(&a, &b).unwrap().up);
 
-        topo.remove_node(&topo.ops_now(), &a).await;
+        topo.remove_node(&a).await;
         topo.add_node(a).unwrap();
         topo.add_link(a, b, LinkId("ab".into()), vec![], 1).unwrap();
-        topo.refresh_links_for_node(&topo.ops_now(), &a, &cn_of);
+        topo.refresh_links_for_node(&a, &cn_of);
         assert!(
             !topo.router.link_between(&a, &b).unwrap().up,
             "a re-joined node's earlier up report is forgotten: its links are down (R14)"
         );
-        topo.record_link_states_with_cns(
-            &topo.ops_now(),
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Up)],
-            &cn_of,
-        );
+        topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", LinkState::Up)], &cn_of);
         assert!(
             topo.router.link_between(&a, &b).unwrap().up,
             "up again once it reports again"
@@ -2697,12 +2299,7 @@ mod tests {
 
         // The current policy no longer knows B's CN, so A's entry cannot match it.
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &policy_mgr.get_current_snapshot(),
-                &[a, b],
-                &|| policy_mgr.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
         assert_eq!(report.links_removed, 0);
@@ -2730,96 +2327,17 @@ mod tests {
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
 
         // B, a router node, reports its end up.
-        topo.record_link_states_with_cns(
-            &topo.ops_now(),
-            &b,
-            None,
-            vec![report("a.zpr", LinkState::Up)],
-            &cn_of,
-        );
+        topo.record_link_states_with_cns(&b, None, vec![report("a.zpr", LinkState::Up)], &cn_of);
         // A is not a router node: its (up) report is dropped.
-        topo.record_link_states_with_cns(
-            &topo.ops_now(),
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Up)],
-            &cn_of,
-        );
+        topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", LinkState::Up)], &cn_of);
 
         // A reconnects and its link is installed. Had A's stale report been stored,
         // both ends would agree and the link would be up; it was not, so A is a
         // non-reporter and the link is down (R14).
         topo.add_node(a).unwrap();
         topo.add_link(a, b, LinkId("ab".into()), vec![], 1).unwrap();
-        topo.refresh_links_for_node(&topo.ops_now(), &a, &cn_of);
+        topo.refresh_links_for_node(&a, &cn_of);
         assert!(!topo.router.link_between(&a, &b).unwrap().up);
-    }
-
-    #[tokio::test]
-    async fn test_stale_revalidation_does_not_override_current_policy_flags() {
-        // A report evaluated against the current policy takes the link down; a
-        // revalidation pass still holding an older policy must not bring it back up.
-        use crate::test_helpers::policy_with_peerings_and_node_cns;
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        // Old policy: B is "b.zpr". New policy: B is "b2.zpr". Same link in both.
-        let old = make_policy_mgr_from_container(
-            db.clone(),
-            policy_with_peerings_and_node_cns(
-                &[peering(a, b, "link-ab", vec![])],
-                &[(a, "a.zpr"), (b, "b.zpr")],
-            ),
-        )
-        .await;
-        let new = make_policy_mgr_from_container(
-            db.clone(),
-            policy_with_peerings_and_node_cns(
-                &[peering(a, b, "link-ab", vec![])],
-                &[(a, "a.zpr"), (b, "b2.zpr")],
-            ),
-        )
-        .await;
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-        topo.add_node(a).unwrap();
-        topo.add_node(b).unwrap();
-        topo.add_link(a, b, LinkId("link-ab".into()), vec![], 1)
-            .unwrap();
-        LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
-
-        // B reports A up ("a.zpr" in both policies), so A's report alone decides the
-        // link (R14 needs both ends).
-        topo.record_link_states(
-            &topo.ops_now(),
-            &b,
-            None,
-            vec![report("a.zpr", LinkState::Up)],
-            &|| new.get_current_snapshot(),
-        );
-        // A reports B up under the name "b.zpr": no longer B's CN under the new policy,
-        // though under the old one both ends would agree.
-        topo.record_link_states(
-            &topo.ops_now(),
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Up)],
-            &|| new.get_current_snapshot(),
-        );
-        assert!(!topo.router.link_between(&a, &b).unwrap().up);
-
-        // A stale pass with the old policy runs while the new one is current.
-        topo.revalidate_against_policy(
-            &topo.ops_now(),
-            &old.get_current_snapshot(),
-            &[a, b],
-            &|| new.get_current_snapshot(),
-        )
-        .await
-        .unwrap();
-        assert!(
-            !topo.router.link_between(&a, &b).unwrap().up,
-            "flags come from the current policy, not the stale pass"
-        );
     }
 
     #[tokio::test]
@@ -2856,31 +2374,18 @@ mod tests {
 
         // Under the old policy both ends' reports match: the link is up (R14 needs
         // both). B's report names A, whose CN the new policy keeps.
-        topo.record_link_states(
-            &topo.ops_now(),
-            &b,
-            None,
-            vec![report("a.zpr", LinkState::Up)],
-            &|| old.get_current_snapshot(),
-        );
-        topo.record_link_states(
-            &topo.ops_now(),
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Up)],
-            &|| old.get_current_snapshot(),
-        );
+        topo.record_link_states(&b, None, vec![report("a.zpr", LinkState::Up)], &|| {
+            old.get_current_snapshot()
+        });
+        topo.record_link_states(&a, None, vec![report("b.zpr", LinkState::Up)], &|| {
+            old.get_current_snapshot()
+        });
         assert!(topo.router.link_between(&a, &b).unwrap().up);
 
         // The flag was set under the old policy; a pass for the new (current) policy
         // must re-check it even though the link itself is unchanged.
         let report = topo
-            .revalidate_against_policy(
-                &topo.ops_now(),
-                &new.get_current_snapshot(),
-                &[a, b],
-                &|| new.get_current_snapshot(),
-            )
+            .revalidate_against_policy(&new.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
         assert!(
@@ -2910,9 +2415,8 @@ mod tests {
         // B reports A up. A has not reported, so the link is down (R14); from here on
         // A's reports alone decide it.
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &b,
-            Some("1-b"),
+            Some("1"),
             vec![report("a.zpr", LinkState::Up)],
             &cn_of,
         );
@@ -2920,9 +2424,8 @@ mod tests {
 
         // A's newer session (generation 7) reports the link down.
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
-            Some("7-new"),
+            Some("7"),
             vec![report("b.zpr", LinkState::Down)],
             &cn_of,
         );
@@ -2930,9 +2433,8 @@ mod tests {
 
         // A late report from A's older session (generation 6) is dropped.
         let down = topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
-            Some("6-old"),
+            Some("6"),
             vec![report("b.zpr", LinkState::Up)],
             &cn_of,
         );
@@ -2944,122 +2446,12 @@ mod tests {
 
         // The newer session can still update its state.
         topo.record_link_states_with_cns(
-            &topo.ops_now(),
             &a,
-            Some("7-new"),
+            Some("7"),
             vec![report("b.zpr", LinkState::Up)],
             &cn_of,
         );
         assert!(topo.router.link_between(&a, &b).unwrap().up);
-    }
-
-    #[tokio::test]
-    async fn test_superseded_policy_pass_applies_nothing() {
-        // A pass whose policy is no longer current must not mutate the topology: the
-        // queued pass for the current policy does that.
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        // The pass's (old) policy declares no links, so it would GC a-b.
-        let policy_mgr =
-            make_policy_mgr_from_bytes(db.clone(), policy_bytes_from_peerings(&[])).await;
-        let old = policy_mgr.get_current_snapshot();
-        policy_mgr
-            .update_policy_from_container_bytes(make_container_bytes(
-                config::POLICY_MIN_COMPILER_MAJOR,
-                config::POLICY_MIN_COMPILER_MINOR,
-                config::POLICY_MIN_COMPILER_PATCH,
-                &policy_with_link(a, b, "link-ab"),
-            ))
-            .await
-            .unwrap();
-        assert_ne!(old.vinst(), policy_mgr.get_current_snapshot().vinst());
-
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-        topo.add_node(a).unwrap();
-        topo.add_node(b).unwrap();
-        topo.add_link(a, b, LinkId("link-ab".into()), vec![], 1)
-            .unwrap();
-        LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
-
-        let report = topo
-            .revalidate_against_policy(&topo.ops_now(), &old, &[a, b], &|| {
-                policy_mgr.get_current_snapshot()
-            })
-            .await
-            .unwrap();
-        assert!(
-            topo.router.link_between(&a, &b).is_some(),
-            "the stale pass removed nothing"
-        );
-        assert!(report.links_down.is_empty(), "and asks for no revocation");
-    }
-
-    #[tokio::test]
-    async fn test_superseded_policy_pass_keeps_persisted_edges() {
-        // Round 13 (Copilot): the stale-pass check runs before any write. An edge that
-        // exists only in persistence, which the old policy would GC but the current
-        // policy declares, must survive: the next pass can only find it there.
-        let db = Arc::new(FakeDb::new());
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let policy_mgr =
-            make_policy_mgr_from_bytes(db.clone(), policy_bytes_from_peerings(&[])).await;
-        let old = policy_mgr.get_current_snapshot();
-        policy_mgr
-            .update_policy_from_container_bytes(make_container_bytes(
-                config::POLICY_MIN_COMPILER_MAJOR,
-                config::POLICY_MIN_COMPILER_MINOR,
-                config::POLICY_MIN_COMPILER_PATCH,
-                &policy_with_link(a, b, "link-ab"),
-            ))
-            .await
-            .unwrap();
-
-        let topo = TopologyMgr::new(LinkRepo::new(db.clone()));
-        LinkRepo::new(db.clone()).add_edge(&a, &b).await.unwrap();
-
-        topo.revalidate_against_policy(&topo.ops_now(), &old, &[a, b], &|| {
-            policy_mgr.get_current_snapshot()
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            LinkRepo::new(db.clone()).list_edges().await.unwrap().len(),
-            1,
-            "the stale pass deleted no persisted edge"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_topology_operations_are_serialized() {
-        // The invariant: every topology/link-state operation holds the TopoOps guard
-        // from first read to last write. A report arriving during an in-flight
-        // operation (here: a guard held by the test) waits for it, so it can never act
-        // on state that operation is about to change.
-        let a = ip("fd5a:5052::1");
-        let b = ip("fd5a:5052::2");
-        let topo = Arc::new(TopologyMgr::new(LinkRepo::new(Arc::new(FakeDb::new()))));
-        topo.add_node(a).unwrap();
-        topo.add_node(b).unwrap();
-        topo.add_link(a, b, LinkId("ab".into()), vec![], 1).unwrap();
-
-        let in_flight = topo.ops().await;
-        let t2 = topo.clone();
-        let report = tokio::spawn(async move {
-            let ops = t2.ops().await;
-            t2.record_link_states_with_cns(&ops, &a, None, vec![], &|_: &IpAddr| None)
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !report.is_finished(),
-            "the report waits for the in-flight operation"
-        );
-        assert!(topo.router.link_between(&a, &b).unwrap().up);
-
-        drop(in_flight);
-        let down = report.await.unwrap();
-        assert_eq!(down.went_down, vec![(a, b)], "and runs once it is released");
     }
 
     /// ZBOLT pair keys: a topology build evicts only keys older than itself, so a stale

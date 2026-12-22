@@ -47,24 +47,25 @@ use zpr::vsapi_types::{LinkState, LinkStateReport};
 /// Latest link-state snapshot of every node that has reported.
 #[derive(Debug, Default)]
 pub struct LinkStateTable {
-    /// Reporting node's ZPR address -> (peer CN -> reported state).
-    snapshots: HashMap<IpAddr, HashMap<String, LinkState>>,
+    /// Reporting node's ZPR address -> (peer CN -> reported state, and the
+    /// reporter's loss epoch at its last loss of the link: `LinkStateReport.lost`).
+    snapshots: HashMap<IpAddr, HashMap<String, (LinkState, u64)>>,
     /// Node's ZPR address -> the highest VS-API session generation a report from it
-    /// has carried (see [session_generation]). A report from a lower generation is from
+    /// has carried (see [session_epoch]). A report from a lower generation is from
     /// a session the node has since replaced, and is dropped.
     latest_session: HashMap<IpAddr, u64>,
+    /// Node's ZPR address -> the session epoch and sequence number of the last
+    /// report from it that was applied ([Self::is_new_report]).
+    latest_seq: HashMap<IpAddr, (u64, u64)>,
     /// Unordered node pairs whose link the owner reported `failed` (R13a), each stored
     /// as (lower address, higher address); see [pair_key].
     failed_pairs: HashSet<(IpAddr, IpAddr)>,
-    /// (reporter, peer) for every peer the reporter's latest accepted snapshot lists as
-    /// `failed`, so a repeated `failed` does not count as a new failure
-    /// ([Self::record_failures]). Kept across [Self::remove_node]: the first report after
-    /// a reconnect may still list the failure the reconnect has just cleared.
-    listed_failed: HashSet<(IpAddr, IpAddr)>,
-    /// Unordered node pairs whose link newly went `down` and is waiting to be proposed
-    /// again (zl-zipline#268), each stored as [pair_key]. Coalesces every further `down`
-    /// for the pair until the delayed re-proposal takes the mark.
-    pending_repropose: HashSet<(IpAddr, IpAddr)>,
+    /// (reporter, peer, attempt) for every peer the reporter's latest accepted snapshot
+    /// lists as `failed`, with the attempt it names, so a repeated `failed` does not count
+    /// as a new failure ([Self::record_failures]). Kept across [Self::remove_node]: the
+    /// first report after a reconnect may still list the failure the reconnect has just
+    /// cleared.
+    listed_failed: HashSet<(IpAddr, IpAddr, u64)>,
     /// Node -> the token and VS-API session of its pending departure check
     /// (zl-zipline#284). A further loss in the same session is covered by the pending
     /// check and does not extend its grace; a link coming up drops the entry
@@ -75,21 +76,19 @@ pub struct LinkStateTable {
     last_departure_token: u64,
 }
 
-/// The key of the unordered pair {a, b} in [LinkStateTable::failed_pairs],
-/// [LinkStateTable::pending_repropose] and the ZBOLT pair-key map
+/// The key of the unordered pair {a, b} in [LinkStateTable::failed_pairs] and the
+/// ZBOLT pair-key map
 /// (`TopologyMgr::zbolt_key`).
 pub(crate) fn pair_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-/// The generation of a VS-API session id: the decimal number before the first `-`
-/// (`stamp_new_session` in vsapi_worker mints `"<generation>-<uuid>"` from a counter
-/// that only goes up). An id without one, or no session, counts as generation 0.
-pub fn session_generation(session: Option<&str>) -> u64 {
-    session
-        .and_then(|s| s.split_once('-'))
-        .and_then(|(generation, _)| generation.parse().ok())
-        .unwrap_or(0)
+/// The epoch of a VS-API session (`zpr.session`): the log position of the
+/// control operation that started it (docs/VS_CONTROL_JOURNAL.md, "Epochs are
+/// log positions"), so a later session has a larger epoch, across restarts too.
+/// Anything else, or no session, counts as 0.
+pub fn session_epoch(session: Option<&str>) -> u64 {
+    session.and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 impl LinkStateTable {
@@ -100,7 +99,10 @@ impl LinkStateTable {
     /// Replace `reporter`'s snapshot with `entries`. The entries must already have
     /// passed [validate_snapshot].
     pub fn set_snapshot(&mut self, reporter: IpAddr, entries: Vec<LinkStateReport>) {
-        let snapshot = entries.into_iter().map(|e| (e.peer_cn, e.state)).collect();
+        let snapshot = entries
+            .into_iter()
+            .map(|e| (e.peer_cn, (e.state, e.lost)))
+            .collect();
         self.snapshots.insert(reporter, snapshot);
     }
 
@@ -113,61 +115,79 @@ impl LinkStateTable {
     }
 
     /// Apply the `failed` entries of `reporter`'s latest accepted snapshot (resolved to
-    /// peer addresses) and return the peers whose pair this newly marked (R13a).
+    /// `(peer address, attempt)`) and return the peers whose pair this newly marked
+    /// (R13a).
     ///
     /// Only a **new** failure marks a pair: one the reporter's previous snapshot did not
-    /// already list as failed. A snapshot sends every link again, so a repeated `failed`
-    /// is the failure already accounted for; if the pair has been cleared since (the
-    /// peer reconnected and the link is being proposed again), re-marking it would leave
-    /// the link out of the very topology that asks the owner to retry.
+    /// already list as failed for the same attempt. A snapshot sends every link again, so
+    /// a repeated `failed` is the failure already accounted for; if the pair has been
+    /// cleared since (the peer reconnected and the link is being proposed again),
+    /// re-marking it would leave the link out of the very topology that asks the owner to
+    /// retry.
     ///
-    /// This relies on the reporting contract (vs.capnp `LinkState`, ZODE_LINKS.md R6):
-    /// the owner lists a link as `failed` only once the link-up window has passed
-    /// without it coming up. While a retry is under way the entry is not `failed` (the
-    /// link is simply not listed), so a retry that fails again is a new failure.
-    pub fn record_failures(&mut self, reporter: IpAddr, failed_peers: &[IpAddr]) -> Vec<IpAddr> {
+    /// The attempt (the topology version that opened the link's window, ZODE_LINKS.md
+    /// R6) tells the failures apart: a retry runs under a newer version, so its failure
+    /// is new even when no snapshot without the `failed` came in between (a Zode replaces
+    /// an unacked snapshot with a newer one).
+    pub fn record_failures(&mut self, reporter: IpAddr, failed: &[(IpAddr, u64)]) -> Vec<IpAddr> {
         let mut newly_marked = Vec::new();
-        for peer in failed_peers {
-            if self.listed_failed.insert((reporter, *peer)) {
+        for (peer, attempt) in failed {
+            if self.listed_failed.insert((reporter, *peer, *attempt)) {
                 self.mark_failed(reporter, *peer);
                 newly_marked.push(*peer);
             }
         }
         self.listed_failed
-            .retain(|(r, p)| *r != reporter || failed_peers.contains(p));
+            .retain(|(r, p, a)| *r != reporter || failed.contains(&(*p, *a)));
         newly_marked
     }
 
     /// The peer CNs that `entries` (a snapshot from `reporter`, not yet stored) lists as
-    /// `down` while `reporter`'s stored snapshot did not (zl-zipline#268). Call it before
+    /// `down` as a new loss (zl-zipline#268): `reporter`'s stored snapshot did not list
+    /// it `down`, or names an older loss of it ([Self::lost_since]). Call it before
     /// [Self::set_snapshot] replaces the stored one.
     ///
-    /// Only a move into `down` counts. A snapshot sent for some other change repeats the
-    /// `down` it listed before, and a link the owner retries from `down` stays listed
-    /// `down` during its window, so neither counts again: a new `down` needs the link to
-    /// have been up in between (ZODE_LINKS.md "Reporting summary"). A reporter with no
-    /// stored snapshot (it never reported, or [Self::remove_node] forgot it) has nothing
-    /// to compare against, so each `down` it lists counts.
+    /// A snapshot sent for some other change repeats the `down` it listed before, and a
+    /// link the owner retries from `down` stays listed `down` during its window, so
+    /// neither counts again: a new `down` needs the link to have been up in between
+    /// (ZODE_LINKS.md "Reporting summary"), which the raised `lost` of a `down` that
+    /// follows a `down` tells. A reporter with no stored snapshot (it never reported, or
+    /// [Self::remove_node] forgot it) has nothing to compare against, so each `down` it
+    /// lists counts.
     pub fn newly_down(&self, reporter: &IpAddr, entries: &[LinkStateReport]) -> Vec<String> {
         let previous = self.snapshots.get(reporter);
         entries
             .iter()
             .filter(|e| e.state == LinkState::Down)
-            .filter(|e| previous.and_then(|p| p.get(&e.peer_cn)) != Some(&LinkState::Down))
+            .filter(|e| match previous.and_then(|p| p.get(&e.peer_cn)) {
+                Some((LinkState::Down, lost)) => e.lost > *lost,
+                _ => true,
+            })
             .map(|e| e.peer_cn.clone())
             .collect()
     }
 
-    /// Mark the link between `a` and `b` as waiting to be proposed again (zl-zipline#268).
-    /// Returns false if a mark is already pending, so the caller schedules nothing more.
-    pub fn mark_repropose(&mut self, a: IpAddr, b: IpAddr) -> bool {
-        self.pending_repropose.insert(pair_key(a, b))
-    }
-
-    /// Take the pending mark of the link between `a` and `b`, set by
-    /// [Self::mark_repropose]. Returns false if there was none.
-    pub fn take_repropose(&mut self, a: IpAddr, b: IpAddr) -> bool {
-        self.pending_repropose.remove(&pair_key(a, b))
+    /// The peer CNs whose entry in `entries` (a snapshot from `reporter`, not yet stored)
+    /// names a loss newer than the one `reporter`'s stored snapshot names for that peer:
+    /// the link went down since, whatever its state now (vs.capnp
+    /// `LinkStateReport.lost`). A Zode may replace a `down` it could not send yet with a
+    /// newer snapshot, so this, not two states in a row, is how the visa service learns
+    /// of every loss. A peer with no stored entry (the reporter's first report, or one
+    /// after [Self::remove_node], or a peer it did not list) has nothing to compare
+    /// against: its state alone counts.
+    pub fn lost_since(&self, reporter: &IpAddr, entries: &[LinkStateReport]) -> Vec<String> {
+        let Some(previous) = self.snapshots.get(reporter) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter(|e| {
+                previous
+                    .get(&e.peer_cn)
+                    .is_some_and(|(_, lost)| e.lost > *lost)
+            })
+            .map(|e| e.peer_cn.clone())
+            .collect()
     }
 
     /// Record that `node`, in VS-API session `session`, has no up link left
@@ -187,11 +207,18 @@ impl LinkStateTable {
         Some(token)
     }
 
+    /// Whether `token` is still `node`'s pending departure check
+    /// ([Self::mark_departure]): no link of the node came up since, no check for a
+    /// newer session replaced it, and it was not taken.
+    pub fn departure_pending(&self, node: IpAddr, token: u64) -> bool {
+        self.pending_departure.get(&node).map(|(t, _)| *t) == Some(token)
+    }
+
     /// Take `node`'s pending departure check if `token` is still the pending one
     /// ([Self::mark_departure]). Returns false if a link of the node came up meanwhile,
     /// a check for a newer session replaced it, or it was taken already.
     pub fn take_departure(&mut self, node: IpAddr, token: u64) -> bool {
-        if self.pending_departure.get(&node).map(|(t, _)| *t) != Some(token) {
+        if !self.departure_pending(node, token) {
             return false;
         }
         self.pending_departure.remove(&node);
@@ -199,8 +226,8 @@ impl LinkStateTable {
     }
 
     /// The link between `a` and `b` is up: drop both ends' pending departure checks,
-    /// if any. Called wherever a router link is set up: a report's refresh, an install,
-    /// and the policy pass.
+    /// if any. Called wherever a router link is set up: a report's refresh, a link
+    /// install, and a policy install.
     pub fn link_is_up(&mut self, a: &IpAddr, b: &IpAddr) {
         self.pending_departure.remove(a);
         self.pending_departure.remove(b);
@@ -236,6 +263,36 @@ impl LinkStateTable {
     pub fn remove_node(&mut self, node: &IpAddr) {
         self.snapshots.remove(node);
         self.latest_session.remove(node);
+        self.latest_seq.remove(node);
+    }
+
+    /// True if a report numbered `seq` in the session of epoch `epoch` is newer
+    /// than the last one applied for `node`: from a later session, or later in
+    /// the same one. A report at or below it was applied already, or was
+    /// overtaken by a newer snapshot.
+    pub fn is_new_report(&self, node: &IpAddr, epoch: u64, seq: u64) -> bool {
+        self.latest_seq
+            .get(node)
+            .is_none_or(|&(last_epoch, last_seq)| (epoch, seq) > (last_epoch, last_seq))
+    }
+
+    /// Record that the report numbered `seq` in the session of epoch `epoch`
+    /// was applied for `node`.
+    pub fn record_report(&mut self, node: IpAddr, epoch: u64, seq: u64) {
+        self.latest_seq.insert(node, (epoch, seq));
+    }
+
+    /// [Self::edge_usable] between a reporter and `peer` as it would be once
+    /// the reporter's snapshot is `snapshot`, without storing it.
+    pub fn edge_usable_with(
+        &self,
+        snapshot: &HashMap<String, LinkState>,
+        peer: &IpAddr,
+        reporter_cn: Option<&str>,
+        peer_cn: Option<&str>,
+    ) -> bool {
+        let reporter_agrees = peer_cn.is_some_and(|cn| snapshot.get(cn) == Some(&LinkState::Up));
+        reporter_agrees && self.end_agrees(peer, reporter_cn)
     }
 
     /// True if a report from `session` may be stored for `node`: its generation is at
@@ -243,7 +300,7 @@ impl LinkStateTable {
     /// a session the node has replaced (lower generation) is refused, whichever handle
     /// happened to be minted last.
     pub fn accept_session(&mut self, node: IpAddr, session: Option<&str>) -> bool {
-        let generation = session_generation(session);
+        let generation = session_epoch(session);
         let latest = self.latest_session.entry(node).or_insert(0);
         if generation < *latest {
             return false;
@@ -262,7 +319,7 @@ impl LinkStateTable {
         let Some(snapshot) = self.snapshots.get(reporter) else {
             return false;
         };
-        peer_cn.is_some_and(|cn| snapshot.get(cn) == Some(&LinkState::Up))
+        peer_cn.is_some_and(|cn| snapshot.get(cn).map(|(state, _)| state) == Some(&LinkState::Up))
     }
 
     /// True if the link between `a` and `b` may carry routes: each end has reported the
@@ -324,6 +381,8 @@ mod tests {
         LinkStateReport {
             peer_cn: cn.to_string(),
             state,
+            attempt: 0,
+            lost: 0,
         }
     }
 
@@ -466,17 +525,47 @@ mod tests {
         );
     }
 
+    /// `entry`, naming the reporter's loss epoch `lost`.
+    fn lost_at(cn: &str, state: LinkState, lost: u64) -> LinkStateReport {
+        LinkStateReport {
+            lost,
+            ..entry(cn, state)
+        }
+    }
+
     #[test]
-    fn a_pending_repropose_is_marked_once_per_unordered_pair() {
+    fn a_raised_loss_on_a_repeated_down_is_newly_down() {
+        // The link came up and went down again between two snapshots: a new loss.
         let mut t = LinkStateTable::new();
-        assert!(t.mark_repropose(ip(A), ip(B)), "first mark");
-        assert!(
-            !t.mark_repropose(ip(B), ip(A)),
-            "already pending, either order"
-        );
-        assert!(t.take_repropose(ip(B), ip(A)), "taken");
-        assert!(!t.take_repropose(ip(A), ip(B)), "nothing left to take");
-        assert!(t.mark_repropose(ip(A), ip(B)), "can be marked again");
+        t.set_snapshot(ip(A), vec![lost_at("b.zpr", LinkState::Down, 3)]);
+        let again = [lost_at("b.zpr", LinkState::Down, 4)];
+        assert_eq!(t.newly_down(&ip(A), &again), vec!["b.zpr".to_string()]);
+        assert_eq!(t.lost_since(&ip(A), &again), vec!["b.zpr".to_string()]);
+        let same = [lost_at("b.zpr", LinkState::Down, 3)];
+        assert!(t.newly_down(&ip(A), &same).is_empty());
+    }
+
+    #[test]
+    fn a_raised_loss_on_an_up_went_down_but_is_not_newly_down() {
+        // A `down` the Zode replaced with an `up` before sending it.
+        let mut t = LinkStateTable::new();
+        t.set_snapshot(ip(A), vec![lost_at("b.zpr", LinkState::Up, 0)]);
+        let up = [lost_at("b.zpr", LinkState::Up, 5)];
+        assert_eq!(t.lost_since(&ip(A), &up), vec!["b.zpr".to_string()]);
+        assert!(t.newly_down(&ip(A), &up).is_empty(), "the link is up");
+        t.set_snapshot(ip(A), up.to_vec());
+        assert!(t.lost_since(&ip(A), &up).is_empty(), "counted once");
+    }
+
+    #[test]
+    fn with_no_stored_entry_a_loss_alone_counts_for_nothing() {
+        // The first report of a session, or after `remove_node`: the state alone
+        // counts, as the `lost` has nothing to be compared with.
+        let mut t = LinkStateTable::new();
+        let up = [lost_at("b.zpr", LinkState::Up, 5)];
+        assert!(t.lost_since(&ip(A), &up).is_empty());
+        t.set_snapshot(ip(A), vec![lost_at("c.zpr", LinkState::Up, 0)]);
+        assert!(t.lost_since(&ip(A), &up).is_empty(), "b was not listed");
     }
 
     #[test]
@@ -543,21 +632,20 @@ mod tests {
         // topology yet). That is the failure already accounted for, not a new one.
         let mut t = LinkStateTable::new();
         assert_eq!(
-            t.record_failures(ip(A), &[ip(B)]),
+            t.record_failures(ip(A), &[(ip(B), 1)]),
             vec![ip(B)],
             "new failure"
         );
         assert!(t.is_failed(&ip(A), &ip(B)));
         t.clear_failed_for(&ip(B));
         assert!(
-            t.record_failures(ip(A), &[ip(B)]).is_empty(),
+            t.record_failures(ip(A), &[(ip(B), 1)]).is_empty(),
             "stale repeat"
         );
         assert!(!t.is_failed(&ip(A), &ip(B)));
-        // A's entry leaves `failed` (its retry is under way), then fails again: a new
-        // failure, marked.
-        assert!(t.record_failures(ip(A), &[]).is_empty());
-        assert_eq!(t.record_failures(ip(A), &[ip(B)]), vec![ip(B)]);
+        // A retries under a newer topology version, and that attempt fails too: a new
+        // failure, marked, with no snapshot without the `failed` in between.
+        assert_eq!(t.record_failures(ip(A), &[(ip(B), 2)]), vec![ip(B)]);
         assert!(t.is_failed(&ip(A), &ip(B)));
     }
 
@@ -566,10 +654,10 @@ mod tests {
         // A disconnects (its reports are forgotten) and reconnects, which clears its
         // pairs; its first report still lists the old failure. Not a new one.
         let mut t = LinkStateTable::new();
-        t.record_failures(ip(A), &[ip(B)]);
+        t.record_failures(ip(A), &[(ip(B), 1)]);
         t.remove_node(&ip(A));
         assert_eq!(t.clear_failed_for(&ip(A)), vec![ip(B)]);
-        assert!(t.record_failures(ip(A), &[ip(B)]).is_empty());
+        assert!(t.record_failures(ip(A), &[(ip(B), 1)]).is_empty());
         assert!(!t.is_failed(&ip(A), &ip(B)));
     }
 
@@ -584,11 +672,13 @@ mod tests {
     }
 
     #[test]
-    fn session_generation_parses_the_prefix() {
-        assert_eq!(session_generation(Some("42-6f1c")), 42);
-        assert_eq!(session_generation(Some("6f1c-no-number")), 0);
-        assert_eq!(session_generation(Some("plain")), 0);
-        assert_eq!(session_generation(None), 0);
+    fn session_epoch_is_the_position() {
+        assert_eq!(session_epoch(Some("57")), 57);
+        // Nothing stamps a session off the journal any more.
+        assert_eq!(session_epoch(Some("42-6f1c")), 0);
+        assert_eq!(session_epoch(Some("6f1c-no-number")), 0);
+        assert_eq!(session_epoch(Some("plain")), 0);
+        assert_eq!(session_epoch(None), 0);
     }
 
     #[test]

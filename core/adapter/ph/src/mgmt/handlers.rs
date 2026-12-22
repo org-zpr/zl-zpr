@@ -212,7 +212,7 @@ pub async fn handle_hello_request(asm: &Arc<Assembly>, mut pkt: Packet) -> Handl
 /// A refusal is logged and returned as an error, which the management
 /// processor counts (`BootstrapHandoffRefused`) and turns into a link
 /// error that closes the link: the strict handler-error convention of
-/// #251 (gate g88 q2). On the initial link the joiner then redials with
+/// #251 (operator decision, 2026-11-13). On the initial link the joiner then redials with
 /// backoff, and the new link brings a fresh hand-off (rule 11a).
 pub async fn handle_bootstrap_visas(asm: &Arc<Assembly>, pkt: Packet) -> HandleMgmtResult {
     let link_id = pkt.metadata().ingress_link_id;
@@ -746,8 +746,8 @@ pub async fn handle_bind_egress_stream_response(
 /// refuses it from everyone:
 ///
 /// - from a Zode, by F5 (zl-zipline#251): Zode links carry no teardown
-///   messages. A refusal closes the link (gate g88 q2).
-/// - from the local actor (gate g88 q3): the adapter never sends it to its
+///   messages. A refusal closes the link (operator decision, 2026-11-13).
+/// - from the local actor (operator decision, 2026-11-13): the adapter never sends it to its
 ///   node, and F4 lists the only causes of teardown (expiry, a visa
 ///   service revocation, a lost link).
 pub async fn handle_unbind_indication(asm: &Arc<Assembly>, pkt: Packet) -> HandleMgmtResult {
@@ -887,7 +887,7 @@ pub async fn handle_stream_id_withdrawal(asm: &Arc<Assembly>, pkt: Packet) -> Ha
 /// arrived on Zode link `link_id`, by F5 (zl-zipline#251): Zode links carry
 /// no teardown messages; the visa service tears bindings down. Logs the
 /// refusal and returns the error the handler fails with, which closes the
-/// link and counts it (gate g88 q2).
+/// link and counts it (operator decision, 2026-11-13).
 fn refuse_zode_teardown(
     asm: &Assembly,
     link_id: NonZero<LinkId>,
@@ -1190,7 +1190,7 @@ mod test {
 /// F5 (zl-zipline#251): Zode links carry no teardown messages. A Stream ID
 /// Withdrawal (type 5) or an Unbind Egress Stream Indication (type 13)
 /// arriving on one is refused, which closes the link; a type 13 from the
-/// local actor is refused too (gate g88 q3).
+/// local actor is refused too (operator decision, 2026-11-13).
 #[cfg(test)]
 mod teardown_test {
     use super::*;
@@ -1254,7 +1254,7 @@ mod teardown_test {
         assert_eq!(asm.peer_table.get(zode).unwrap().pft.len(), 1);
     }
 
-    /// Gate g88 q2: the refusal goes through the strict handler-error path,
+    /// Operator decision, 2026-11-13: the refusal goes through the strict handler-error path,
     /// so a teardown message from a Zode closes the link. Each type is sent
     /// as a real management packet through the link's processor.
     #[tokio::test(flavor = "local")]
@@ -1304,7 +1304,7 @@ mod teardown_test {
         }
     }
 
-    /// Gate g88 q3: a node refuses an Unbind Egress Stream Indication on
+    /// Operator decision, 2026-11-13: a node refuses an Unbind Egress Stream Indication on
     /// the local actor link. No core component sends it, and F4 lists the
     /// only causes of teardown. The actor's forwarding entry is untouched.
     #[tokio::test(flavor = "local")]

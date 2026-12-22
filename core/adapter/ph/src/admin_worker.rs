@@ -109,7 +109,7 @@ fn serve_connection(
         // This admin RPC connection is gone. Any AuthAgent a `login`
         // registered over it is dead too: unregister it from the Zode login
         // (zl-zipline#233), unless a newer agent has since replaced it. The
-        // login itself is kept until it expires (g116 q5).
+        // login itself is kept until it expires (operator decision, 2026-11-13).
         for handle in login_agents.borrow_mut().drain(..) {
             if asm.zode_login.clear_agent_if(&handle) {
                 debug!(target: RPC, "Zode login: AuthAgent unregistered (admin connection closed)");
@@ -2096,7 +2096,7 @@ mod test {
     }
 
     /// The agent registered by `login` is unregistered when its admin
-    /// connection closes (zipline#45); the login itself is kept (q5).
+    /// connection closes (zipline#45); the login itself is kept (operator decision, 2026-11-13).
     #[tokio::test]
     async fn test_login_agent_is_cleared_when_the_connection_closes() {
         LocalSet::new()

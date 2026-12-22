@@ -46,6 +46,12 @@ commit message or comment before the fix is released. Stop and ask the
 operator. The fix goes through a GitHub private security advisory on
 `org-zpr/zl-zpr`.
 
+Documentation and code comments don't cite pd plan, task or gate ids (or
+pd URLs): those resolve for one logged-in user only. State the decision,
+with who made it and when where that matters ("operator decision,
+2026-12-14"), and cite a tracker issue (`org-zpr/zl-zipline#N`) where the
+history is needed.
+
 When unsure whether something is safe to publish, leave it out and ask.
 
 
@@ -88,6 +94,7 @@ Read these before making the change, not after.
 | Working on `ph zode` on macOS (macOS `new_mq` address rule, `macos-zode-test.md`) | `docs/SYSTEM_OVERVIEW.md` ("Design decisions") |
 | Changing ZPL syntax or semantics, or the compiler | `docs/ZPL.md` |
 | Changing visa issuance, revocation, or the evaluator | `docs/VISA_SERVICE.md`, `docs/SECURITY_MODEL.md` |
+| Changing how the visa service applies control operations (the journal, the applier, epochs on node messages, per-node delivery, the housekeeper), or working on org-zpr/zl-zipline#354 | `docs/VS_CONTROL_JOURNAL.md`, `docs/VISA_SERVICE.md` |
 | Changing authentication, identity, attributes, or trusted services | `docs/SECURITY_MODEL.md`, `docs/VISA_SERVICE.md` |
 | Changing packet formats, links, forwarding, or compression | `docs/ZDP.md` |
 | Changing Zode links: who dials, acceptance, link lifecycle, link-state reports, forwarding (traffic over Zode links), or how the relay hosts the visa service | `docs/ZODE_LINKS.md`, `docs/ZDP.md`, `docs/ROUTING.md` |

@@ -69,6 +69,8 @@ impl WriteTo<v1::link_state_report::Builder<'_>> for LinkStateReport {
     fn write_to(&self, bldr: &mut v1::link_state_report::Builder<'_>) {
         bldr.set_peer_cn(&self.peer_cn);
         bldr.set_state(self.state.into());
+        bldr.set_attempt(self.attempt);
+        bldr.set_lost(self.lost);
     }
 }
 

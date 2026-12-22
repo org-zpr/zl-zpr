@@ -398,19 +398,191 @@ pub struct TrustedServiceSpec<'a> {
 /// policy providing every `ServiceType::Trusted(api)` service, plus a
 /// `TrustedService` record per spec carrying an `expiration_seconds`.
 pub fn make_trusted_services_policy(specs: &[TrustedServiceSpec]) -> Vec<u8> {
-    let services: Vec<Service> = specs
-        .iter()
-        .map(|spec| Service {
-            id: spec.id.to_string(),
-            endpoints: Vec::new(),
-            kind: ServiceType::Trusted(spec.api.to_string()),
-        })
-        .collect();
+    make_trusted_services_policy_allowing(specs, &[], None)
+}
+
+/// As [make_trusted_services_policy], plus each `(service_id, port)` (TCP):
+/// provided by the join policy, and open to clients under one ALLOW
+/// communication policy, conditioned on the client's `(key, value)` from
+/// `client_cond` if given. With any service, a second join policy admits
+/// every node. A policy whose flows can depend on an attribute a trusted
+/// service vends.
+pub fn make_trusted_services_policy_allowing(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+) -> Vec<u8> {
+    make_trusted_services_policy_joining(specs, services, client_cond, None)
+}
+
+/// As [make_trusted_services_policy_allowing], with the node join policy
+/// admitting only a node whose `(key, value)` is `node_cond`, if given.
+pub fn make_trusted_services_policy_joining(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    node_cond: Option<(&str, &str)>,
+) -> Vec<u8> {
+    trusted_services_policy(specs, services, &[], client_cond, node_cond, None, None)
+}
+
+/// A service only one attribute grants: `(condition, (service_id, port))`.
+type Granted<'a> = ((&'a str, &'a str), (&'a str, u16));
+
+/// A deny on one client condition, for each `(service_id, port)` listed:
+/// `(condition, services)`.
+type Never<'a> = ((&'a str, &'a str), &'a [(&'a str, u16)]);
+
+/// As [make_trusted_services_policy_joining], plus the service of `granted`
+/// (TCP, at its port), open to every client, and provided by a join policy
+/// of its own only to an actor holding the `(key, value)` of `granted`: a
+/// service an actor offers only while it holds that attribute.
+pub fn make_trusted_services_policy_granting(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    node_cond: Option<(&str, &str)>,
+    granted: Granted,
+) -> Vec<u8> {
+    trusted_services_policy(
+        specs,
+        services,
+        &[],
+        client_cond,
+        node_cond,
+        None,
+        Some(granted),
+    )
+}
+
+/// As [make_trusted_services_policy_allowing], plus each `(service_id, port)`
+/// of `open` (TCP): provided by the join policy too, and open to every
+/// client, whatever `client_cond` says. A policy with one flow that depends
+/// on a vended attribute and one that does not.
+pub fn make_trusted_services_policy_open(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    open: &[(&str, u16)],
+) -> Vec<u8> {
+    trusted_services_policy(specs, services, open, client_cond, None, None, None)
+}
+
+/// As [make_trusted_services_policy_allowing] with no client condition, plus
+/// one NEVER (deny) communication policy per service, refusing it to a client
+/// whose `(key, value)` is `never`: a policy whose deny keys on an attribute
+/// a trusted service vends while its allow keys on nothing.
+pub fn make_trusted_services_policy_never(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    never: (&str, &str),
+) -> Vec<u8> {
+    trusted_services_policy(
+        specs,
+        services,
+        &[],
+        None,
+        None,
+        Some((never, services)),
+        None,
+    )
+}
+
+/// As [make_trusted_services_policy_granting] with no conditions on the
+/// client or the node, plus one NEVER (deny) communication policy refusing
+/// the service of `granted` to a client whose `(key, value)` is `never`: a
+/// deny that applies only while the provider holds the attribute granting
+/// that service.
+pub fn make_trusted_services_policy_granting_never(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    granted: Granted,
+    never: (&str, &str),
+) -> Vec<u8> {
+    trusted_services_policy(
+        specs,
+        services,
+        &[],
+        None,
+        None,
+        Some((never, &[granted.1])),
+        Some(granted),
+    )
+}
+
+/// The builder behind [make_trusted_services_policy_joining],
+/// [make_trusted_services_policy_open], [make_trusted_services_policy_never],
+/// [make_trusted_services_policy_granting] and
+/// [make_trusted_services_policy_granting_never]: `client_cond` conditions
+/// the allow of every service in `services`, never those in `open` or
+/// `granted`, `never`, if given, adds a deny on its condition for each
+/// service it lists, and `granted`, if given, adds a join policy providing
+/// its service only on its condition.
+fn trusted_services_policy(
+    specs: &[TrustedServiceSpec],
+    services: &[(&str, u16)],
+    open: &[(&str, u16)],
+    client_cond: Option<(&str, &str)>,
+    node_cond: Option<(&str, &str)>,
+    never: Option<Never>,
+    granted: Option<Granted>,
+) -> Vec<u8> {
+    let trusted = specs.iter().map(|spec| Service {
+        id: spec.id.to_string(),
+        endpoints: Vec::new(),
+        kind: ServiceType::Trusted(spec.api.to_string()),
+    });
+    // The conditioned services first: [set_client_cond] conditions the first
+    // `services.len()` allows.
+    let all: Vec<(&str, u16)> = services.iter().chain(open).copied().collect();
+    let regular = |(service_id, port): &(&str, u16)| Service {
+        id: service_id.to_string(),
+        endpoints: vec![Scope {
+            protocol: 6, // TCP
+            flag: None,
+            port: Some(*port),
+            port_range: None,
+        }],
+        kind: ServiceType::Regular,
+    };
+    let allowed = all.iter().map(regular);
     let jp = JoinPolicy {
         conditions: Vec::new(),
         flags: PFlags::default(),
-        provides: Some(services),
+        provides: Some(trusted.chain(allowed).collect()),
     };
+    // A node join policy too, once flows are allowed: the flows run between
+    // adapters docked at nodes, which an install of this policy must keep.
+    let node_jp = (!all.is_empty()).then(|| JoinPolicy {
+        conditions: node_cond
+            .map(|(key, value)| {
+                zpr::policy_types::Attribute::tuple(key)
+                    .value(value)
+                    .build()
+                    .unwrap()
+            })
+            .into_iter()
+            .collect(),
+        flags: PFlags::node(false),
+        provides: None,
+    });
+    // The join policy providing `granted`'s service only on its condition.
+    let granted_jp = granted.map(|((key, value), service)| JoinPolicy {
+        conditions: vec![
+            zpr::policy_types::Attribute::tuple(key)
+                .value(value)
+                .build()
+                .unwrap(),
+        ],
+        flags: PFlags::default(),
+        provides: Some(vec![regular(&service)]),
+    });
+    // Every service a communication policy opens: `granted`'s is unconditioned.
+    let com: Vec<(&str, u16)> = all
+        .iter()
+        .copied()
+        .chain(granted.map(|(_, service)| service))
+        .collect();
 
     let mut msg = capnp::message::Builder::new_default();
     {
@@ -418,7 +590,16 @@ pub fn make_trusted_services_policy(specs: &[TrustedServiceSpec]) -> Vec<u8> {
         policy_bldr.set_created("2024-01-01T00:00:00Z");
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
-        jp.write_to(&mut policy_bldr.reborrow().init_join_policies(1).get(0));
+        let extra: Vec<&JoinPolicy> = node_jp.iter().chain(&granted_jp).collect();
+        let mut jps = policy_bldr
+            .reborrow()
+            .init_join_policies(1 + extra.len() as u32);
+        jp.write_to(&mut jps.reborrow().get(0));
+        for (i, extra) in extra.iter().enumerate() {
+            extra.write_to(&mut jps.reborrow().get(1 + i as u32));
+        }
+        init_tcp_com_policies(&mut policy_bldr, &com, never);
+        set_client_cond(&mut policy_bldr, client_cond, services.len());
 
         let records: Vec<TrustedService> = specs
             .iter()
@@ -530,39 +711,13 @@ pub fn make_allow_policy_for_tcp_service(service_id: &str, port: u16) -> Vec<u8>
 /// As [make_allow_policy_for_tcp_service], with one unconditional ALLOW
 /// communication policy per `(service_id, port)`.
 pub fn make_allow_policy_for_tcp_services(services: &[(&str, u16)]) -> Vec<u8> {
-    make_allow_tcp_policy(services, None)
-}
-
-/// As [make_allow_policy_for_tcp_service], with the ALLOW conditioned on the client
-/// actor's `cond_key` attribute equalling `cond_value`.
-pub fn make_allow_policy_for_tcp_service_with_client_cond(
-    service_id: &str,
-    port: u16,
-    cond_key: &str,
-    cond_value: &str,
-) -> Vec<u8> {
-    make_allow_tcp_policy(&[(service_id, port)], Some((cond_key, cond_value)))
-}
-
-/// Build the policy container for [make_allow_policy_for_tcp_services], with an
-/// optional `(key, value)` equality condition on the client of every com policy.
-fn make_allow_tcp_policy(services: &[(&str, u16)], client_cond: Option<(&str, &str)>) -> Vec<u8> {
     let mut msg = capnp::message::Builder::new_default();
     {
         let mut policy_bldr = msg.init_root::<capnp_policy::policy::Builder>();
         policy_bldr.set_created("2024-01-01T00:00:00Z");
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
-        init_allow_tcp_com_policies(&mut policy_bldr, services);
-        if let Some((cond_key, cond_value)) = client_cond {
-            let mut coms = policy_bldr.reborrow().get_com_policies().unwrap();
-            for i in 0..coms.len() {
-                let mut cond = coms.reborrow().get(i).init_client_conds(1).get(0);
-                cond.set_key(cond_key);
-                cond.set_op(capnp_policy::AttrOp::Eq);
-                cond.init_value(1).set(0, cond_value);
-            }
-        }
+        init_tcp_com_policies(&mut policy_bldr, services, None);
     }
     let mut bytes = Vec::new();
     capnp::serialize::write_message(&mut bytes, &msg).unwrap();
@@ -574,33 +729,115 @@ fn make_allow_tcp_policy(services: &[(&str, u16)], client_cond: Option<(&str, &s
     )
 }
 
-/// Write one unconditional ALLOW communication policy per `(service_id, port)` (TCP) into
-/// `policy_bldr`. Writes nothing for an empty `services`.
-fn init_allow_tcp_com_policies(
+/// Condition the client of each of the first `count` communication policies
+/// in `policy_bldr` that is an ALLOW on its `(key, value)` attribute from
+/// `client_cond`. Does nothing for `None`.
+fn set_client_cond(
+    policy_bldr: &mut capnp_policy::policy::Builder<'_>,
+    client_cond: Option<(&str, &str)>,
+    count: usize,
+) {
+    let Some((cond_key, cond_value)) = client_cond else {
+        return;
+    };
+    if !policy_bldr.has_com_policies() {
+        return;
+    }
+    let mut coms = policy_bldr.reborrow().get_com_policies().unwrap();
+    for i in 0..coms.len().min(count as u32) {
+        if !coms.reborrow().get(i).get_allow() {
+            continue;
+        }
+        let mut cond = coms.reborrow().get(i).init_client_conds(1).get(0);
+        cond.set_key(cond_key);
+        cond.set_op(capnp_policy::AttrOp::Eq);
+        cond.init_value(1).set(0, cond_value);
+    }
+}
+
+/// Write one unconditional ALLOW communication policy per `(service_id, port)`
+/// (TCP) into `policy_bldr`, and, if `never` is given, one NEVER (deny)
+/// policy after them for each service it lists, refusing it to a client
+/// whose `(key, value)` is its condition. Writes nothing for an empty
+/// `services`.
+fn init_tcp_com_policies(
     policy_bldr: &mut capnp_policy::policy::Builder<'_>,
     services: &[(&str, u16)],
+    never: Option<Never>,
 ) {
     if services.is_empty() {
         return;
     }
+    let denied = never.map_or(0, |(_, denied)| denied.len());
     let mut coms = policy_bldr
         .reborrow()
-        .init_com_policies(services.len() as u32);
-    for (i, (service_id, port)) in services.iter().enumerate() {
+        .init_com_policies((services.len() + denied) as u32);
+    let denies = never.into_iter().flat_map(|(cond, denied)| {
+        denied
+            .iter()
+            .map(move |service| (service, false, Some(cond)))
+    });
+    let allows = services.iter().map(|service| (service, true, None));
+    for (i, ((service_id, port), allow, cond)) in allows.chain(denies).enumerate() {
         let mut com = coms.reborrow().get(i as u32);
-        com.set_allow(true);
+        com.set_allow(allow);
         com.set_service_id(service_id);
         let mut scopes = com.reborrow().init_scope(1);
         let mut scope = scopes.reborrow().get(0);
         scope.set_protocol(6); // TCP
         scope.init_port().set_port_num(*port);
+        if let Some((key, value)) = cond {
+            let mut client = com.init_client_conds(1).get(0);
+            client.set_key(key);
+            client.set_op(capnp_policy::AttrOp::Eq);
+            client.init_value(1).set(0, value);
+        }
+    }
+}
+
+/// The declaration of the trusted service [TS_SOURCE] as a file store, for a
+/// test policy whose conditions key on attributes a [MutableTrustedService]
+/// vends under that source: the evaluator ignores attributes from a source the
+/// policy does not declare. The test assemblies' trusted-service directory
+/// ([crate::assembly::tests::test_ts_dir]) holds its (empty) attribute file.
+pub fn ts_source_spec() -> TrustedServiceSpec<'static> {
+    TrustedServiceSpec {
+        id: TS_SOURCE,
+        api: "file",
+        expiration_seconds: Some(3600),
+        mappings: &[],
+        identity: &[],
+        oidc: None,
+        attr_query: None,
+    }
+}
+
+/// The join-policy service entry of [ts_source_spec].
+fn ts_source_service() -> Service {
+    Service {
+        id: TS_SOURCE.to_string(),
+        endpoints: Vec::new(),
+        kind: ServiceType::Trusted("file".to_string()),
+    }
+}
+
+/// The trusted-service record of [ts_source_spec], vending `key`.
+fn ts_source_record(key: &str) -> TrustedService {
+    TrustedService {
+        service_id: TS_SOURCE.to_string(),
+        expiration_seconds: 3600,
+        returns_attrs: vec![parse_attribute_mapping(&format!("{key} -> {key}")).unwrap()],
+        identity_attrs: Vec::new(),
+        oidc: None,
+        attr_query: None,
     }
 }
 
 /// Build a policy container in which `service_id` (TCP `port`) is hosted by any
 /// actor whose `host_key` attribute equals `host_value`, and anyone may access it:
 /// one join policy granting the service on that condition, plus one unconditional
-/// ALLOW communication policy for it. The ZPL equivalent is
+/// ALLOW communication policy for it. The policy declares [TS_SOURCE] ([ts_source_spec]), whose
+/// service the hosts provide too. The ZPL equivalent is
 /// `define <service_id> as a service with <host_key>:'<host_value>'.` followed by
 /// `allow devices to access <service_id>.` (zipline#181). `flags` are the join
 /// policy's flags, e.g. [PFlags::node] for a service only nodes may host.
@@ -619,16 +856,19 @@ pub fn make_attr_hosted_service_policy(
                 .unwrap(),
         ],
         flags,
-        provides: Some(vec![Service {
-            id: service_id.to_string(),
-            endpoints: vec![Scope {
-                protocol: 6, // TCP
-                flag: None,
-                port: Some(port),
-                port_range: None,
-            }],
-            kind: ServiceType::Regular,
-        }]),
+        provides: Some(vec![
+            Service {
+                id: service_id.to_string(),
+                endpoints: vec![Scope {
+                    protocol: 6, // TCP
+                    flag: None,
+                    port: Some(port),
+                    port_range: None,
+                }],
+                kind: ServiceType::Regular,
+            },
+            ts_source_service(),
+        ]),
     };
 
     let mut msg = capnp::message::Builder::new_default();
@@ -638,6 +878,8 @@ pub fn make_attr_hosted_service_policy(
         policy_bldr.set_version(1);
         policy_bldr.set_metadata("");
         jp.write_to(&mut policy_bldr.reborrow().init_join_policies(1).get(0));
+        ts_source_record(host_key)
+            .write_to(&mut policy_bldr.reborrow().init_trusted_services(1).get(0));
         let mut coms = policy_bldr.reborrow().init_com_policies(1);
         let mut com = coms.reborrow().get(0);
         com.set_allow(true);
@@ -669,6 +911,34 @@ pub fn make_peering(node_a: IpAddr, node_b: IpAddr, link_id: &str, attrs: Vec<At
         substrate_b: Some(NetAddr::new_for_ip_or_host(&node_b.to_string(), 0)),
         attributes: attrs,
     }
+}
+
+/// The policy container `container` with its policy's topology replaced by
+/// the one link `peering`: a policy built for other ends that also describes
+/// a link.
+pub fn with_peering(container: &[u8], peering: &Peering) -> Vec<u8> {
+    let options = capnp::message::ReaderOptions::new();
+    let held = capnp::serialize::read_message(container, options).unwrap();
+    let held = held
+        .get_root::<capnp_policy::policy_container::Reader>()
+        .unwrap();
+    let policy = capnp::serialize::read_message(held.get_policy().unwrap(), options).unwrap();
+    let mut msg = capnp::message::Builder::new_default();
+    msg.set_root(policy.get_root::<capnp_policy::policy::Reader>().unwrap())
+        .unwrap();
+    {
+        let policy = msg.get_root::<capnp_policy::policy::Builder>().unwrap();
+        let mut topo = policy.init_topology(1);
+        peering.write_to(&mut topo.reborrow().get(0));
+    }
+    let mut bytes = Vec::new();
+    capnp::serialize::write_message(&mut bytes, &msg).unwrap();
+    make_container_bytes(
+        held.get_zplc_ver_major(),
+        held.get_zplc_ver_minor(),
+        held.get_zplc_ver_patch(),
+        &bytes,
+    )
 }
 
 /// Build the container bytes of a policy whose topology is the given peerings
@@ -709,7 +979,7 @@ pub fn policy_with_peerings_cns_services_and_transit(
     {
         let mut policy = msg.init_root::<capnp_policy::policy::Builder>();
         policy.reborrow().set_created("1970-01-01T00:00:00Z");
-        init_allow_tcp_com_policies(&mut policy, services);
+        init_tcp_com_policies(&mut policy, services, None);
         if !peerings.is_empty() {
             let mut topo = policy.reborrow().init_topology(peerings.len() as u32);
             for (i, p) in peerings.iter().enumerate() {
@@ -771,6 +1041,20 @@ pub fn make_container_bytes(maj: u32, min: u32, patch: u32, policy: &[u8]) -> Ve
 // ---- visa-sweep fixtures ----
 // Shared by `visa_reconciler` (the sweep itself) and `event_mgr` (the handlers that
 // drive it), so they live here rather than in either module's test block.
+
+/// Put `cn` on `asm`'s bootstrap denylist as an administrator does: one
+/// denylist add on the journal, which also removes every actor the CN
+/// admitted. Returns its outcome record.
+pub async fn denylist(asm: &Arc<Assembly>, cn: &str) -> crate::journal::Committed {
+    crate::journal::change_denylist(
+        asm,
+        crate::journal::Denylist::Add { cn: cn.to_string() },
+        crate::journal::OpId::mint(),
+        crate::journal::Requester::Service("test"),
+    )
+    .await
+    .expect("the denylist add is carried out")
+}
 
 /// Build an assembly with two docked adapters (`::4000::a`/`::4000::b`) whose
 /// nodes are in the topology. `with_link` controls whether a route exists.
@@ -885,7 +1169,7 @@ pub async fn build_transit_asm_with_db() -> (
 }
 
 /// Container bytes of the policy for [build_transit_asm]: a node join policy per node
-/// with its CN (so a policy pass keeps all three connected and judges their links with
+/// with its CN (so a policy install keeps all three connected and judges their links with
 /// those CNs), the three links `l`, `ac` and `cb`, and `transitNodes` = `transit`.
 pub fn transit_policy(transit: &[IpAddr]) -> Vec<u8> {
     let (a, b, c) = transit_asm_nodes();
@@ -929,6 +1213,8 @@ pub fn report_transit_asm_links(asm: &Assembly, direct_up: bool) {
             .map(|cn| LinkStateReport {
                 peer_cn: cn.to_string(),
                 state: LinkState::Up,
+                attempt: 0,
+                lost: 0,
             })
             .collect()
     };
@@ -938,13 +1224,8 @@ pub fn report_transit_asm_links(asm: &Assembly, direct_up: bool) {
         (up(&["nc"]), up(&["nc"]))
     };
     for (reporter, peers) in [(c, up(&["na", "nb"])), (a, a_peers), (b, b_peers)] {
-        asm.topo_mgr.record_link_states_with_cns(
-            &asm.topo_mgr.ops_now(),
-            &reporter,
-            None,
-            peers,
-            &cn_of,
-        );
+        asm.topo_mgr
+            .record_link_states_with_cns(&reporter, None, peers, &cn_of);
     }
     assert_eq!(asm.topo_mgr.link_up(&a, &b), direct_up);
     assert!(asm.topo_mgr.link_up(&a, &c) && asm.topo_mgr.link_up(&c, &b));
@@ -993,38 +1274,106 @@ pub async fn try_create_sweep_visa_on_route(
     route: &Route,
 ) -> Result<u64, crate::error::ServiceError> {
     let pdesc = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
+    try_create_visa_on_route(asm, req, &pdesc, vinst, route).await
+}
+
+/// Create a visa for the flow `pdesc` held by `req` on `route`, seeded at
+/// `vinst`, and return its id, or the issuance error.
+pub async fn try_create_visa_on_route(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    pdesc: &PacketDesc,
+    vinst: u64,
+    route: &Route,
+) -> Result<u64, crate::error::ServiceError> {
+    try_create_visa_on_route_read_at(
+        asm,
+        req,
+        pdesc,
+        vinst,
+        route,
+        asm.journal.mark.read().start(),
+    )
+    .await
+}
+
+/// As [try_create_visa_on_route], for a visa request that read the in-progress mark at
+/// `start`.
+pub async fn try_create_visa_on_route_read_at(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    pdesc: &PacketDesc,
+    vinst: u64,
+    route: &Route,
+    start: u64,
+) -> Result<u64, crate::error::ServiceError> {
+    try_create_visa_expiring(
+        asm,
+        req,
+        pdesc,
+        vinst,
+        route,
+        SystemTime::now() + DEFAULT_EXPIRES,
+        start,
+    )
+    .await
+}
+
+/// Create the sweep visa (`::4000::a` -> `::4000::b`, TCP 80) held by `req`
+/// on a direct route, seeded at `vinst` and expiring at `expires`. Returns
+/// its id.
+pub async fn create_sweep_visa_expiring(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    vinst: u64,
+    expires: SystemTime,
+) -> u64 {
+    let pdesc = PacketDesc::new_tcp("fd5a:5052:4000::a", "fd5a:5052:4000::b", 1234, 80).unwrap();
+    let route = Route::new_direct((*req).into());
+    try_create_visa_expiring(
+        asm,
+        req,
+        &pdesc,
+        vinst,
+        &route,
+        expires,
+        asm.journal.mark.read().start(),
+    )
+    .await
+    .unwrap()
+}
+
+/// As [try_create_visa_on_route], expiring at `expires`, for a visa request that read the
+/// in-progress mark at `start`.
+async fn try_create_visa_expiring(
+    asm: &Arc<Assembly>,
+    req: &IpAddr,
+    pdesc: &PacketDesc,
+    vinst: u64,
+    route: &Route,
+    expires: SystemTime,
+    start: u64,
+) -> Result<u64, crate::error::ServiceError> {
     let hit = Hit::new_no_signal(0, Direction::Forward);
     let vwmd = asm
         .visa_mgr
-        .create_visa(
-            asm,
-            req,
-            &pdesc,
-            &hit,
-            route,
-            "",
-            0,
-            vinst,
-            SystemTime::now() + DEFAULT_EXPIRES,
-            asm.revocations.generation(),
-        )
+        .create_visa(asm, req, pdesc, &hit, route, "", 0, vinst, expires, start)
         .await?;
     Ok(vwmd.visa.issuer_id)
 }
 
-// ---- attribute-change sweep ----
+// ---- trusted services whose data a test changes ----
 
 pub const TS_SOURCE: &str = "hr";
 pub const TS_KEY: &str = "user.dept";
 
-/// A trusted service whose vended attributes, revision, and failure mode are all
+/// A trusted service whose vended attributes and failure mode are both
 /// settable, so a test can simulate "the external data changed" and "the service is
 /// down".
 pub struct MutableTrustedService {
     /// (key, value) pairs to vend; empty means the actor has no attributes here.
     pub attrs: std::sync::Mutex<Vec<(String, String)>>,
     pub fail: std::sync::atomic::AtomicBool,
-    pub revision: std::sync::atomic::AtomicU64,
     /// How many lookups were asked of it, failed ones included.
     pub lookups: std::sync::atomic::AtomicUsize,
 }
@@ -1046,9 +1395,11 @@ impl crate::trusted_services::AttributeLookup for MutableTrustedService {
             .unwrap()
             .iter()
             .map(|(k, v)| {
+                // Longer than a test visa holds: a visa cannot outlive
+                // what its actors are known for.
                 AttributeSource::new(TS_SOURCE)
                     .builder(k)
-                    .expires_in(Duration::from_secs(600))
+                    .expires_in(2 * DEFAULT_EXPIRES)
                     .value(v)
             })
             .collect())
@@ -1058,13 +1409,7 @@ impl crate::trusted_services::AttributeLookup for MutableTrustedService {
 #[async_trait::async_trait]
 impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService {
     async fn flush(&self) -> Result<(), ServiceError> {
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
-    }
-
-    fn current_revision(&self) -> u64 {
-        self.revision.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn get_source_id(&self) -> &str {
@@ -1076,8 +1421,10 @@ impl crate::trusted_services::TrustedServiceInterface for MutableTrustedService 
     }
 }
 
-/// Register one [MutableTrustedService] vending `attrs` on the assembly, and return
-/// it so the test can change its data or knock it over.
+/// Register one [MutableTrustedService] vending `attrs` on the assembly, as the
+/// current policy's only published queryable store (the credential-borne
+/// services it publishes stay) and beside the snapshot's trusted services,
+/// and return it so the test can change its data or knock it over.
 pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTrustedService> {
     let svc = Arc::new(MutableTrustedService {
         attrs: std::sync::Mutex::new(
@@ -1087,10 +1434,18 @@ pub fn register_ts(asm: &Arc<Assembly>, attrs: &[(&str, &str)]) -> Arc<MutableTr
                 .collect(),
         ),
         fail: std::sync::atomic::AtomicBool::new(false),
-        revision: std::sync::atomic::AtomicU64::new(1),
         lookups: std::sync::atomic::AtomicUsize::new(0),
     });
-    asm.ts_mgr.update_services(vec![svc.clone()]);
+    let mut services: Vec<Arc<dyn crate::trusted_services::TrustedServiceInterface>> = asm
+        .ts_mgr
+        .services()
+        .iter()
+        .filter(|service| service.lookup().is_none())
+        .cloned()
+        .collect();
+    services.push(svc.clone());
+    asm.ts_mgr.update_services(services);
+    asm.policy_mgr.add_trusted_service_for_tests(svc.clone());
     svc
 }
 
@@ -1165,4 +1520,282 @@ pub async fn make_actor_records_undecodable(asm: &Assembly, db: &crate::db::Fake
             .unwrap();
     }
     asm.actor_mgr.reload_actor_store().await;
+}
+
+/// Give `actor` a new VS-API session, later than every one this helper gave
+/// before: a session start's log position stands in for it in tests that do
+/// not run the journal.
+pub fn stamp_test_session(actor: &mut Actor) {
+    static SESSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let session = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    actor
+        .add_attribute(Attribute::builder(key::SESSION).value(session.to_string()))
+        .expect("session attribute is unvalidated and cannot fail");
+}
+
+/// The visa service's production source: every `.rs` file under `src/`,
+/// relative to it, with what only tests compile left out -- the modules
+/// `main.rs` declares under `#[cfg(test)]`, and every item or statement
+/// marked `#[cfg(test)]`. For the tests that check by reading the code who
+/// writes a piece of state.
+pub fn production_sources() -> Vec<(String, String)> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let main = std::fs::read_to_string(src.join("main.rs")).unwrap();
+    let lines: Vec<&str> = main.lines().collect();
+    let test_only: Vec<String> = lines
+        .windows(2)
+        .filter(|pair| pair[0].trim() == "#[cfg(test)]")
+        .filter_map(|pair| pair[1].trim().strip_prefix("mod "))
+        .filter_map(|rest| rest.strip_suffix(';'))
+        .map(str::to_string)
+        .collect();
+    let mut files = Vec::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let module = rel
+                .trim_end_matches(".rs")
+                .split('/')
+                .next()
+                .unwrap()
+                .to_string();
+            if test_only.contains(&module) {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else if rel.ends_with(".rs") {
+                let code = std::fs::read_to_string(&path).unwrap();
+                files.push((rel, without_test_code(&code)));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// `code` without the items and statements marked `#[cfg(test)]`: from the
+/// attribute to the end of the braced block it opens, or to the `;` or `,`
+/// that ends it first.
+fn without_test_code(code: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("#[cfg(test)]") {
+        kept.push_str(&rest[..at]);
+        let item = &rest[at + "#[cfg(test)]".len()..];
+        let mut depth = 0usize;
+        let mut end = item.len();
+        for (i, c) in item.char_indices() {
+            match c {
+                '{' => depth += 1,
+                // A closing brace before any opening one closes the
+                // enclosing item, and stays.
+                '}' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                // A field, an argument or an arm ends at a comma.
+                ';' | ',' if depth == 0 => {
+                    end = i + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &item[end..];
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// An hour from now: the validity of a test's fetch that is to stay current
+/// for the test's whole run (`Freshness::accept`).
+pub fn valid_hour() -> SystemTime {
+    SystemTime::now() + DEFAULT_EXPIRES
+}
+
+// ---- an actor's freshness, as the tests of the actor unit read it ----
+
+/// Whether the stored actor at `addr` is fresh now
+/// ([crate::attr_refresh::is_fresh]).
+pub(crate) fn fresh(asm: &Assembly, addr: &IpAddr) -> bool {
+    let actor = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .unwrap();
+    crate::attr_refresh::is_fresh(asm, &actor, SystemTime::now())
+}
+
+/// The invariant of an install's unknown set, for the install tests to
+/// assert once the install has published: a connected node it kept with
+/// unknown attributes is due for a refresh ([crate::attr_refresh::due]), so
+/// the refresh's result judges it. The install asks the one predicate with
+/// the queryable services both policies declare, so such a node has one
+/// still declared. (A node that cannot be enriched is the one exception: its
+/// re-authentication judges it, which
+/// `test_an_unknown_node_that_cannot_be_enriched_is_judged_by_reauthentication`
+/// shows.)
+pub(crate) fn assert_kept_unknown_node_is_due(asm: &Assembly, node: &IpAddr) {
+    assert!(asm.topo_mgr.has_node(node), "the install kept the node");
+    let actor = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(node)
+        .unwrap();
+    let now = SystemTime::now();
+    assert!(
+        !crate::attr_refresh::is_fresh(asm, &actor, now),
+        "the node's attributes are unknown"
+    );
+    assert!(
+        crate::attr_refresh::due(asm, &actor, now),
+        "a node kept unknown is due for a refresh"
+    );
+}
+
+/// Refresh the actor at `addr` as the refresher does; whether the refresh
+/// was queued.
+pub(crate) async fn refresh_actor(asm: &Arc<Assembly>, addr: IpAddr) -> bool {
+    let fetched_at = asm.journal.applied();
+    crate::attr_refresh::refresh_one(asm, addr, fetched_at, &asm.ts_mgr.services()).await
+}
+
+/// The change deadline stored for the actor at `addr`, if any.
+pub(crate) fn deadline_of(asm: &Assembly, addr: &IpAddr) -> Option<SystemTime> {
+    asm.freshness.deadline(addr)
+}
+
+/// An enrichment of the stored actor at `addr`, as if every published
+/// queryable trusted service had answered at log position `at` by its
+/// anchors, holding for an hour.
+pub(crate) fn enrichment_of(
+    asm: &Assembly,
+    addr: &IpAddr,
+    at: u64,
+) -> crate::freshness::Enrichment {
+    let actor = asm
+        .actor_mgr
+        .actor_reader()
+        .get_actor_by_zpr_addr(addr)
+        .unwrap();
+    enrichment_for(asm, &actor, at)
+}
+
+/// An enrichment of `actor`, stored or not, as if every published queryable
+/// trusted service had answered at log position `at` by its anchors,
+/// holding for an hour.
+pub(crate) fn enrichment_for(
+    asm: &Assembly,
+    actor: &Actor,
+    at: u64,
+) -> crate::freshness::Enrichment {
+    let policy = asm.policy_mgr.get_current();
+    let mut sources = asm.ts_mgr.queryable_sources();
+    sources.sort_unstable();
+    crate::freshness::Enrichment {
+        fetched_at: at,
+        sources,
+        identities: crate::trusted_services::anchor_identities(
+            &policy.lookup_identity_keys(),
+            actor.attrs_iter(),
+            |source| crate::attr_refresh::credential(asm, source),
+        ),
+        valid_until: Some(valid_hour()),
+        ..Default::default()
+    }
+}
+
+/// Make the stored actor at `addr` fresh as of log position `at`, as an
+/// applied enrichment would.
+pub(crate) fn stamp_fresh(asm: &Assembly, addr: IpAddr, at: u64) {
+    asm.freshness.accept(addr, &enrichment_of(asm, &addr, at));
+}
+
+/// An enrichment from [TS_SOURCE], asked now for an actor other than the
+/// one it is written for.
+pub(crate) fn enriched_for_another(asm: &Assembly) -> crate::freshness::Enrichment {
+    crate::freshness::Enrichment {
+        fetched_at: asm.journal.applied(),
+        sources: vec![TS_SOURCE.to_string()],
+        identities: vec![(
+            libeval::attribute::SOURCE_ZPR.to_string(),
+            key::CN.to_string(),
+            "another".to_string(),
+        )],
+        valid_until: Some(valid_hour()),
+        ..Default::default()
+    }
+}
+
+/// Queue a change notice from [TS_SOURCE] naming the identity `(key,
+/// value)`, and return its outcome.
+pub(crate) async fn notice_naming_identity(
+    asm: &Arc<Assembly>,
+    key: &str,
+    value: &str,
+) -> crate::journal::Outcome {
+    let request = crate::journal::ServiceChanged {
+        source: TS_SOURCE.to_string(),
+        identities: Some(vec![std::collections::HashMap::from([(
+            key.to_string(),
+            value.to_string(),
+        )])]),
+        flushed: None,
+    };
+    crate::journal::service_changed(
+        asm,
+        crate::journal::OpId::mint(),
+        request,
+        crate::journal::Requester::Service("test"),
+    )
+    .await
+    .unwrap()
+}
+
+// ---- the per-writer proof of the in-progress mark (J6) ----
+
+/// Store, in a task of its own, a visa held by the Zode at `addr` (to the files service),
+/// decided by a visa request that took `reading` before an operation's plan: the visa a
+/// writer's plan did not see. The task holds the reading until the visa's commit check, as
+/// a visa request does, and returns the visa's id or the error `create_visa` answered. It
+/// may wait on the visa writes the applier holds across the operation.
+pub(crate) fn store_across(
+    asm: &Arc<Assembly>,
+    addr: IpAddr,
+    reading: crate::journal::mark::Reading,
+) -> tokio::task::JoinHandle<Result<u64, ServiceError>> {
+    let asm = asm.clone();
+    tokio::spawn(async move {
+        crate::connection_control::tests::create_zode_files_visa_read_at(
+            &asm,
+            addr,
+            reading.start(),
+        )
+        .await
+        .map(|vwm| vwm.visa.issuer_id)
+    })
+}
+
+/// Panic unless `stored`, a visa store's outcome ([store_across]), is a refusal by the
+/// visa path's commit check against the in-progress mark, and not for another reason.
+pub(crate) fn assert_refused_by_the_mark(stored: Result<u64, ServiceError>) {
+    match stored {
+        Err(ServiceError::Internal(why)) if why.contains(crate::visa_mgr::OVERLAPPED_AT_COMMIT) => {
+        }
+        other => panic!("the visa escaped the operation's revocation: {other:?}"),
+    }
 }

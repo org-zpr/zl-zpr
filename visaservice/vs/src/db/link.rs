@@ -34,6 +34,7 @@ impl LinkRepo {
 
     /// Persist an undirected edge between two nodes. Idempotent (set semantics);
     /// `add_edge(a, b)` and `add_edge(b, a)` store the same single member.
+    #[cfg(test)]
     pub async fn add_edge(&self, a: &IpAddr, b: &IpAddr) -> Result<(), StoreError> {
         self.db
             .sadd(KEY_TOPOLOGY_EDGES, &Self::canonical(a, b))
@@ -46,11 +47,38 @@ impl LinkRepo {
         // TODO: replace with a dedicated `DbConnection::srem` helper when that API
         // is added, instead of going through `atomic_pipeline` for a single removal.
         self.db
-            .atomic_pipeline(&[DbOp::SRem {
-                set_key: KEY_TOPOLOGY_EDGES.to_string(),
-                member: Self::canonical(a, b),
-            }])
+            .atomic_pipeline(&[Self::edge_removal_op(a, b)])
             .await?;
+        Ok(())
+    }
+
+    /// The op that removes the edge between `a` and `b`, for a caller that
+    /// commits it in its own transaction ([Self::remove_edge] commits it
+    /// alone).
+    pub fn edge_removal_op(a: &IpAddr, b: &IpAddr) -> DbOp {
+        DbOp::SRem {
+            set_key: KEY_TOPOLOGY_EDGES.to_string(),
+            member: Self::canonical(a, b),
+        }
+    }
+
+    /// The op that persists the edge between `a` and `b`, for a caller that
+    /// commits it in its own transaction ([Self::add_edge] writes it alone).
+    pub fn edge_add_op(a: &IpAddr, b: &IpAddr) -> DbOp {
+        DbOp::SAdd {
+            set_key: KEY_TOPOLOGY_EDGES.to_string(),
+            member: Self::canonical(a, b),
+        }
+    }
+
+    /// Write `ops` (edge ops from [Self::edge_add_op] and
+    /// [Self::edge_removal_op]) in one transaction. Test-only: a policy
+    /// install writes them in its own commit.
+    #[cfg(test)]
+    pub async fn write_ops(&self, ops: &[DbOp]) -> Result<(), StoreError> {
+        if !ops.is_empty() {
+            self.db.atomic_pipeline(ops).await?;
+        }
         Ok(())
     }
 

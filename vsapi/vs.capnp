@@ -404,10 +404,16 @@ interface VSGate {
 # the relay's request for that rejoin carries the new observation. There is no
 # call to change the address inside a session.
 interface VSHandle {
-  registerVss       @0 (addr :SockAddr) -> (res :Result(List(VisaOp)));
+  # opId (registerVss, reauthorize): 16 bytes naming the request, so a retry
+  # is recognised and gets the first try's answer, whatever it was. The node
+  # sends the same opId again only to retry a try that got no answer (a
+  # timeout); after any answer it uses a new one. The visa service scopes it
+  # to the node's CN, so one node cannot name another's request. Any other
+  # length is a paramError.
+  registerVss       @0 (addr :SockAddr, opId :Data) -> (res :Result(List(VisaOp)));
 
   authorizeConnect  @1 (req :ConnectRequest) -> (resp :Result(Connection));
-  reauthorize       @2 (req :ReauthRequest) -> (resp :Result(Connection));
+  reauthorize       @2 (req :ReauthRequest, opId :Data) -> (resp :Result(Connection));
 
   # req - To disconnect itself a node can omit the zpr_address arg.
   notifyDisconnect  @3 (req :DisconnectNotice) -> (res :OkOrError);
@@ -439,7 +445,14 @@ interface VSHandle {
   # change); that is not an error. A link that has never been up on the
   # non-owner side is not listed (see LinkState and ZODE_LINKS.md "Reporting
   # summary").
-  reportLinkStates  @8 (links :List(LinkStateReport)) -> (res :OkOrError);
+  #
+  # seq: increases with every snapshot the node sends within one VS-API
+  # session, so the visa service applies snapshots in order and only once: a
+  # snapshot at or below the last one applied for the session is answered ok
+  # and changes nothing. An ok answer means the snapshot is committed; the
+  # node sends a snapshot again, or a newer one in its place, until it gets
+  # one (docs/ZODE_LINKS.md, "Reporting contract").
+  reportLinkStates  @8 (links :List(LinkStateReport), seq :UInt64) -> (res :OkOrError);
 
   # The node asks for a nonce for its own OIDC login (adding user attributes to
   # its own actor through `reauthorize`). The visa service mints a fresh,
@@ -858,12 +871,24 @@ interface VSSHandle {
   setServices           @2 (svcs :List(ServiceDescriptor)) -> (res :OkOrError);
   ping                  @3 () -> (res :OkOrError);
   configure             @4 (params :List(Param)) -> (res: OkOrError);
-  setTopology           @5 (links :List(Link)) -> (res :OkOrError);
+  # version: the topology version, the visa service's log position of the
+  # change it carries. A node applies a topology only if its version is above
+  # the last one it applied in its VS-API session; one at or below is answered
+  # ok and not applied, so a topology sent again opens no new link-up window.
+  # The answer echoes the version it acknowledges.
+  setTopology           @5 (links :List(Link), version :UInt64) -> (res :OkOrError, version :UInt64);
   requestAuthentication @6 (addrs :List(IpAddr)) -> (ack: Ack);
 }
 
-struct VSSConnectRequest { # reserved for future
-  hello @0 :Void;
+struct VSSConnectRequest {
+  hello @0 :Void; # unused
+  # registration: the VSS registration the connecting worker serves, the
+  # visa service's log position of the operation that set it. Within one
+  # VS-API session the node refuses a connect below the highest
+  # registration it has accepted, and refuses every call on a handle whose
+  # registration is below it or that was connected in an earlier session:
+  # only the newest registration's worker is heard.
+  registration @1 :UInt64;
 }
 
 
@@ -973,8 +998,22 @@ enum LinkRole {
 }
 
 struct LinkStateReport {
-  peerCn @0 :Text;       # the peer's link-certificate CN, as in Link.peerCn
-  state  @1 :LinkState;
+  peerCn  @0 :Text;      # the peer's link-certificate CN, as in Link.peerCn
+  state   @1 :LinkState;
+  attempt @2 :UInt64;    # the link attempt the entry reports on: the version
+                         # of the topology that opened the owner's link-up
+                         # window, or the newest one applied while it was
+                         # open. 0 when no topology opened one (an initial
+                         # link, a link this node does not own).
+  lost    @3 :UInt64;    # the node's loss epoch when it last lost this link
+                         # while up: a counter of the node's link losses that
+                         # never goes back while the node runs. 0 when it has
+                         # not lost it. A value above the last one the visa
+                         # service stored for the link means the link went
+                         # down since, whatever `state` says now: a node may
+                         # replace an unsent snapshot with a newer one, so a
+                         # `down` can be followed by an `up` the service sees
+                         # first (docs/ZODE_LINKS.md, "Reporting contract").
 }
 
 # Reported per ZODE_LINKS.md "Reporting summary". The owner of a topology link

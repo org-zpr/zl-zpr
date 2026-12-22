@@ -1386,7 +1386,7 @@ mod test {
         pkt
     }
 
-    /// zl-zipline#250, gate g78 q5: a Zode link never re-keys, so a ZPI 0
+    /// zl-zipline#250, operator decision, 2026-11-12: a Zode link never re-keys, so a ZPI 0
     /// packet arriving on an established Zode link is a new handshake from
     /// the same address and passes the fastpath (as a null packet, which
     /// may only carry key management). On any other link with an SA (an
@@ -1454,7 +1454,7 @@ mod test {
         );
     }
 
-    /// p90 (zl-zipline#291): a key-management packet enqueued to an address
+    /// (zl-zipline#291): a key-management packet enqueued to an address
     /// goes out to that address, from the given interface, under ZPI 0 with
     /// the null checksum, though no link exists. Anything else enqueued so
     /// is dropped: ZPI 0 carries key management only.

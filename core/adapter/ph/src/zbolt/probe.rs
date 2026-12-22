@@ -168,7 +168,7 @@ struct Window {
 /// however many windows there are; opening, closing and retiring, which are
 /// rare, find a peer's window by its CN.
 ///
-/// **Lifetime invariant** (planner gate g362): a pair key's window and its
+/// **Lifetime invariant** (planner ruling, 2026-12-08): a pair key's window and its
 /// replay cache live exactly as long as that key is current for its peer.
 /// They survive expiry, [Self::close] and a reopen under the same key, so
 /// no nonce is answered twice under one key (H3). Only two things discard
@@ -755,7 +755,7 @@ mod tests {
         }
     }
 
-    /// Planner gate g362 (A2): `retire` means the key is gone. After it a
+    /// Planner ruling, 2026-12-08: `retire` means the key is gone. After it a
     /// valid probe is not authentic, and a reopen under the same key starts
     /// a fresh replay cache, so a nonce answered before `retire` is answered
     /// again.
@@ -1039,7 +1039,7 @@ mod tests {
         assert!(new.next_probe().is_some());
     }
 
-    /// Planner gate g362 (A3): starting a run for a CN under a new key
+    /// Planner ruling, 2026-12-08: starting a run for a CN under a new key
     /// replaces the old run, found by its CN: the old key's replies are
     /// replays, the old run's `verified()` resolves `false`, and the new
     /// run verifies.
@@ -1065,7 +1065,7 @@ mod tests {
         assert!(new.is_verified());
     }
 
-    /// Planner gate g362 (A3): runs are found by key id, so a reply to a
+    /// Planner ruling, 2026-12-08: runs are found by key id, so a reply to a
     /// pending nonce under a key id no run has is a replay ("not one this
     /// Zode awaits"), not a bad tag, and the run stays unverified.
     #[test]

@@ -92,6 +92,13 @@ pub struct LinkStateReport {
     /// The peer's link-certificate CN, as in `Link::peer_cn`.
     pub peer_cn: String,
     pub state: LinkState,
+    /// The link attempt the entry reports on (vs.capnp `LinkStateReport.attempt`):
+    /// the topology version that opened the owner's link-up window, or 0 when no
+    /// topology opened one.
+    pub attempt: u64,
+    /// The node's loss epoch when it last lost the link while up (vs.capnp
+    /// `LinkStateReport.lost`); 0 when it has not lost it.
+    pub lost: u64,
 }
 
 impl From<v1::LinkRole> for LinkRole {
@@ -130,6 +137,8 @@ impl TryFrom<v1::link_state_report::Reader<'_>> for LinkStateReport {
         Ok(LinkStateReport {
             peer_cn: reader.get_peer_cn()?.to_string()?,
             state: LinkState::from(reader.get_state()?),
+            attempt: reader.get_attempt(),
+            lost: reader.get_lost(),
         })
     }
 }
@@ -718,12 +727,16 @@ mod tests {
         LinkStateReport::try_from(reader).unwrap()
     }
 
+    /// Each state, the link attempt the entry names and its loss epoch survive
+    /// the wire.
     #[test]
     fn test_link_state_report_roundtrip_each_state() {
         for (_, state) in LINK_STATE_PAIRS {
             let original = LinkStateReport {
                 peer_cn: "relay.zpr".to_string(),
                 state,
+                attempt: 42,
+                lost: 7,
             };
             assert_eq!(roundtrip_link_state_report(&original), original);
         }

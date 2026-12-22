@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::error;
 
 use crate::actor_mgr::ActorMgr;
 use crate::admin_apikeys::ReloadableApiKeys;
@@ -12,7 +11,6 @@ use crate::deny_log::DenyLog;
 use crate::event_mgr::EventMgr;
 use crate::net_mgr::NetMgr;
 use crate::policy_mgr::PolicyMgr;
-use crate::revocation::RevocationLedger;
 use crate::topology_mgr::TopologyMgr;
 use crate::trusted_services::TrustedServicesMgr;
 use crate::visa_mgr::VisaMgr;
@@ -53,9 +51,33 @@ pub struct Assembly {
     /// claim and not an actor attribute: a restart forgets it, and the Zode reports
     /// it again on its next `open` or `connect`. See [crate::lan_candidates].
     pub lan_candidates: crate::lan_candidates::LanCandidates,
-    /// Durable visa-revocation obligations and the barrier that orders their writers
-    /// against the reconciler (zl-zipline#289). See [crate::revocation].
-    pub revocations: Arc<RevocationLedger>,
+    /// Each registered node's desired and acked topology, and when each pair
+    /// was last proposed to its owner. In memory only. See
+    /// [crate::node_topology].
+    pub node_topologies: crate::node_topology::NodeTopologies,
+    /// The authentication revocations and re-authentication requests each
+    /// node is to be sent, until it acks them. In memory only. See
+    /// [crate::node_auth].
+    pub auth_requests: crate::node_auth::AuthRequests,
+    /// Wakes the housekeeper before its next deadline. The actor store
+    /// holds it too, and wakes it for an earlier authentication expiry at
+    /// every actor write. See [crate::auth_sweep::Wake].
+    pub housekeeper: Arc<crate::auth_sweep::Wake>,
+    /// The control journal: the queue and the applier that carry out control
+    /// operations, and the in-progress mark the visa path checks. See
+    /// [crate::journal].
+    pub journal: crate::journal::Journal,
+    /// How fresh every actor's attributes are, by trusted service, and the
+    /// change deadlines. Written only by the journal's applier. See
+    /// [crate::freshness].
+    pub freshness: crate::freshness::Freshness,
+    /// The actors the visa path nudged for an attribute refresh. See
+    /// [crate::attr_refresh].
+    pub refresher: crate::attr_refresh::Refresher,
+    /// The bootstrap-key denylist, held in memory: loaded at startup and
+    /// changed only by the journal's denylist operations. See
+    /// [crate::db::BootstrapDenylist].
+    pub denylist: crate::db::BootstrapDenylist,
 }
 
 impl Assembly {
@@ -76,11 +98,14 @@ impl Assembly {
             .collect()
     }
 
-    /// Graceful shutdown routine.  Not guaranteed to be called
-    pub async fn shutdown(self: &Arc<Self>) {
-        if let Err(e) = self.state_db.shutdown_cleanup().await {
-            error!("Error during DB shutdown cleanup: {e}");
-        }
+    /// Stop the visa service's writers and release its instance lock, on
+    /// every exit once the assembly exists (a signal, a critical task that ended,
+    /// a startup error). The control journal's applier is stopped first, so
+    /// it can no longer write once a replacement instance takes the lock.
+    /// Not guaranteed to be called: a crash skips it, and the lock expires.
+    pub async fn shutdown(&self) {
+        self.journal.stop().await;
+        crate::release_held_locks(self.state_db.as_ref()).await;
     }
 }
 
@@ -155,7 +180,9 @@ pub mod tests {
         vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
     ) -> (Assembly, mpsc::Receiver<VsEvent>, Arc<FakeDb>) {
         let db = Arc::new(FakeDb::new());
-        let (asm, event_rx) = new_assembly_on(db.clone(), vreq_tx_chan, false).await;
+        let policy = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
+        let (asm, event_rx) =
+            new_assembly_on(db.clone(), vreq_tx_chan, Some(policy), test_ts_dir()).await;
         (asm, event_rx, db)
     }
 
@@ -164,31 +191,136 @@ pub mod tests {
     /// service started without a policy file, it loads the stored policy
     /// (`PolicyMgr::new_from_state`).
     pub async fn new_assembly_on_db(db: Arc<FakeDb>) -> (Assembly, mpsc::Receiver<VsEvent>) {
-        new_assembly_on(db, None, true).await
+        new_assembly_on(db, None, None, test_ts_dir()).await
     }
 
-    /// The body of the helpers above: an assembly over `db_handle`. Its policy
-    /// manager loads the stored policy if `from_state`, or else installs the
-    /// default test policy.
-    async fn new_assembly_on(
-        db_handle: Arc<FakeDb>,
-        vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
-        from_state: bool,
+    /// A new assembly over `db` that starts with `policy` (container bytes) installed,
+    /// as a visa service started with a policy file, and reads its trusted services'
+    /// attribute files and bearer tokens from `ts_dir`. Visa requests go to `vreq_tx`.
+    /// The decision-test harness (`test_harness`) runs its workers.
+    pub async fn new_assembly_with_policy(
+        db: Arc<FakeDb>,
+        vreq_tx: mpsc::Sender<VisaRequestJob>,
+        policy: Vec<u8>,
+        ts_dir: &std::path::Path,
     ) -> (Assembly, mpsc::Receiver<VsEvent>) {
+        new_assembly_on(db, Some(vreq_tx), Some(policy), ts_dir.to_path_buf()).await
+    }
+
+    /// The trusted-service directory of the test assemblies that name none: a
+    /// directory, made once per process, holding an empty attribute file for
+    /// [crate::test_helpers::TS_SOURCE], so a test policy can declare that
+    /// service ([crate::test_helpers::ts_source_spec]).
+    pub(crate) fn test_ts_dir() -> PathBuf {
+        static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let file = format!("{}.json", crate::test_helpers::TS_SOURCE);
+            std::fs::write(dir.path().join(file), "{}").unwrap();
+            dir
+        })
+        .path()
+        .to_path_buf()
+    }
+
+    /// The identity of every test assembly's instance lock.
+    pub(crate) const TEST_INSTANCE: &str = "test-instance";
+
+    /// The body of the helpers above: an assembly over `db_handle`, any store
+    /// (the journal's throughput measurement runs it over a real ValKey). Its
+    /// policy manager installs `initial_policy` (container bytes), or loads the
+    /// stored policy if that is `None`. Trusted services read their files from
+    /// `ts_dir`.
+    pub(crate) async fn new_assembly_on(
+        db_handle: Arc<dyn crate::db::DbConnection>,
+        vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
+        initial_policy: Option<Vec<u8>>,
+        ts_dir: PathBuf,
+    ) -> (Assembly, mpsc::Receiver<VsEvent>) {
+        let (asm, event_rx, _) = assemble(
+            db_handle,
+            vreq_tx_chan,
+            PolicyFrom::Given(initial_policy),
+            ts_dir,
+        )
+        .await
+        .expect("failed to initialize PolicyMgr");
+        (asm, event_rx)
+    }
+
+    /// A new assembly over `db_handle` that comes up as a visa service start
+    /// does ([PolicyMgr::start]), with `policy_file` if given, reading its
+    /// trusted services' files from `ts_dir`; and what the start does about
+    /// the policy next; or the error that fails the start there.
+    pub(crate) async fn new_assembly_starting(
+        db_handle: Arc<dyn crate::db::DbConnection>,
+        policy_file: Option<Vec<u8>>,
+        ts_dir: PathBuf,
+    ) -> Result<
+        (
+            Assembly,
+            mpsc::Receiver<VsEvent>,
+            crate::policy_mgr::StartPolicy,
+        ),
+        crate::error::ServiceError,
+    > {
+        assemble(db_handle, None, PolicyFrom::Start(policy_file), ts_dir).await
+    }
+
+    /// Where a test assembly's policy manager comes from.
+    enum PolicyFrom {
+        /// The policy given (the stored one if none), as [new_assembly_on]
+        /// takes it.
+        Given(Option<Vec<u8>>),
+        /// As a start takes the policy file ([PolicyMgr::start]).
+        Start(Option<Vec<u8>>),
+    }
+
+    /// The body of [new_assembly_on] and [new_assembly_starting]; fails as
+    /// its policy manager fails to come up.
+    async fn assemble(
+        db_handle: Arc<dyn crate::db::DbConnection>,
+        vreq_tx_chan: Option<mpsc::Sender<VisaRequestJob>>,
+        policy_from: PolicyFrom,
+        ts_dir: PathBuf,
+    ) -> Result<
+        (
+            Assembly,
+            mpsc::Receiver<VsEvent>,
+            crate::policy_mgr::StartPolicy,
+        ),
+        crate::error::ServiceError,
+    > {
         let vreq_tx = if let Some(tx) = vreq_tx_chan {
             tx
         } else {
             let (tx, _rx) = mpsc::channel(100);
             tx
         };
-        let db_handle_for_tests = db_handle.clone();
+
+        // Every assembly holds the instance lock, as the visa service does: a
+        // journal commit is fenced on it. One identity for every test assembly,
+        // so one restarted on the same store takes it over, as a restarted
+        // process does.
+        let instance = crate::db::LockDescriptor::new(
+            crate::db::LockType::VsInstance,
+            TEST_INSTANCE.to_string(),
+            std::time::Duration::from_secs(86400),
+        );
+        assert_ne!(
+            db_handle.acquire_lock(&instance).await.unwrap(),
+            crate::db::LockAcquired::Refused,
+            "the test assembly takes the instance lock"
+        );
 
         let policy_repo = PolicyRepo::new(db_handle.clone());
-        let policy_container_bytes = make_policy("2024-01-01T00:00:00Z", 1, Some("meta"));
 
         let actor_repo = ActorRepo::new(db_handle.clone()).await.unwrap();
+        let housekeeper = crate::auth_sweep::Wake::for_store(&actor_repo);
         let node_repo = NodeRepo::new(db_handle.clone());
-        let visa_repo = VisaRepo::new(db_handle.clone(), 1).await.unwrap();
+        let visa_repo = VisaRepo::new(db_handle.clone(), 1, &instance)
+            .await
+            .unwrap();
 
         let counters: Arc<Counters> = Arc::new(Default::default());
 
@@ -199,36 +331,55 @@ pub mod tests {
         let ts_mgr = Arc::new(TrustedServicesMgr::new());
 
         let vs_addr = crate::config::VSConfig::default().get_vs_addr();
+        let journal = crate::journal::Journal::load(db_handle.clone(), instance)
+            .await
+            .expect("the journal loads");
+        let denylist = crate::db::BootstrapDenylist::load(db_handle.as_ref())
+            .await
+            .expect("the denylist loads");
         let policy_actor_reader = actor_repo.reader();
-        let ledger_actor_reader = actor_repo.reader();
         let resolver = Arc::new(FakeResolver::ip_only());
-        let policy_mgr = if from_state {
-            PolicyMgr::new_from_state(
+        let (policy_mgr, start) = match policy_from {
+            PolicyFrom::Start(policy_file) => {
+                PolicyMgr::start(
+                    policy_file,
+                    policy_repo,
+                    resolver,
+                    ts_mgr.clone(),
+                    ts_dir.clone(),
+                    ts_dir,
+                    policy_actor_reader,
+                    None,
+                    vs_addr,
+                )
+                .await
+            }
+            PolicyFrom::Given(None) => PolicyMgr::new_from_state(
                 policy_repo,
                 resolver,
                 ts_mgr.clone(),
-                PathBuf::from("."),
-                PathBuf::from("."),
+                ts_dir.clone(),
+                ts_dir,
                 policy_actor_reader,
                 None,
                 vs_addr,
             )
             .await
-        } else {
-            PolicyMgr::new_with_initial_policy(
+            .map(|mgr| (mgr, crate::policy_mgr::StartPolicy::Current)),
+            PolicyFrom::Given(Some(policy_container_bytes)) => PolicyMgr::new_with_initial_policy(
                 policy_container_bytes,
                 policy_repo,
                 resolver,
                 ts_mgr.clone(),
-                PathBuf::from("."),
-                PathBuf::from("."),
+                ts_dir.clone(),
+                ts_dir,
                 policy_actor_reader,
                 None,
                 vs_addr,
             )
             .await
-        }
-        .expect("failed to initialize PolicyMgr");
+            .map(|mgr| (mgr, crate::policy_mgr::StartPolicy::Current)),
+        }?;
 
         let asm = Assembly {
             config: VSConfig::default(),
@@ -249,13 +400,14 @@ pub mod tests {
             deny_log: Default::default(),
             observed_substrate: Default::default(),
             lan_candidates: Default::default(),
-            revocations: Arc::new(RevocationLedger::new(
-                db_handle_for_tests.clone(),
-                ledger_actor_reader,
-            )),
+            node_topologies: Default::default(),
+            auth_requests: Default::default(),
+            housekeeper,
+            journal,
+            freshness: Default::default(),
+            refresher: Default::default(),
+            denylist,
         };
-        asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
-        asm.policy_mgr.bind_revocations(asm.revocations.clone());
-        (asm, event_rx)
+        Ok((asm, event_rx, start))
     }
 }

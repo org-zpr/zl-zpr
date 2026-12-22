@@ -245,11 +245,10 @@ if [[ "$PASS" == 0 ]]; then
   wait_log_after 10 relay.log "$REPORT_WITHOUT_ZB" "$EMPTY_REPORTS" "the relay no longer reports zb" || PASS=1
   wait_log_after 40 relay.log "$ZB_REFUSED" "$REFUSED" "zb's redials are refused: unknown CN" || PASS=1
   install_zode_policy "$ZODE_POLICY_BIN" || PASS=1
-  # Slow on purpose: the visa service applies this policy only after the
-  # previous policy pass, which sends zb's VSS calls (set-services,
-  # request-auths, ...) over the link it just removed and waits out a 10 s
-  # timeout for each (up to about 50 s). Then zb's redial backoff (rule 11)
-  # can add up to 30 s.
+  # Generous on purpose: the previous install's pushes to zb (set-services,
+  # request-auths, ...) go over the link it just removed and each waits out
+  # a 10 s timeout, on tasks of their own that hold up no install; zb's
+  # redial backoff (rule 11) can add up to 30 s.
   assert_active_links 120 relay "$ZB_SUBSTRATE_ADDR" 1 "with the link back, zb's next redial gets in" || PASS=1
   assert_active_links 5 zb "$RELAY_SUBSTRATE_ADDR" 1 "zb has one link to the relay" || PASS=1
 

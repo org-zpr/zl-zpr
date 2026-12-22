@@ -167,14 +167,21 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
 
 12. A link removed from `setTopology` is closed, and its state cleared per rule 9.
     It is no longer reported.
-13. **Every `setTopology` retries** each `failed` or `down` link it still contains:
-    the owner makes one more attempt under rule 6. Links that are up, or still in
-    their link-up window, are untouched, and the Zode keeps no other retry logic.
-    Such a `setTopology` comes from a policy install, a peer's VS-API session
-    start, a peer's VSS worker's first topology sync (zl-zipline#287), or, since
-    zl-zipline#268, the visa service's re-proposal of a link reported `down`
-    (rule 13a).
-13b. **The visa service proposes a direct link only when it can work.** It needs a known substrate address for the peer the owner must dial, from policy or observed by the relay ([#264](https://github.com/org-zpr/zl-zipline/issues/264)). No address means no direct link, and traffic goes through the relay. The visa service never asks a Zode to make a connection it can't possibly make. *(Operator, 2026-11-12; #255 drops visaservice#65's `[::]:0` fallback.)* In detail (gate g115 q2-q4):
+13. **Every new topology version retries** each `failed` or `down` link it still
+    contains: the owner makes one more attempt under rule 6. Links that are up, or
+    still in their link-up window, are untouched, and the Zode keeps no other retry
+    logic. `setTopology` carries a `version`, a log position of the visa service,
+    and its reply echoes it. The Zode keeps the last version it applied in the
+    VS-API session: a `setTopology` at or below it is acknowledged and not applied,
+    so a resent push after a lost acknowledgement opens no second window
+    (zl-zipline#323). Each owned link's window records the version that opened it,
+    or the newest one applied while it is open, and reports it as the entry's
+    `attempt`. A new version comes when the links the visa service computes for the
+    node change (a policy install, a peer's session start or end, a pair change),
+    or when it re-proposes a link reported `down` (rule 13a). The visa service
+    sends a version until the node acknowledges it, and nothing once it has
+    (docs/VS_CONTROL_JOURNAL.md, Design decisions).
+13b. **The visa service proposes a direct link only when it can work.** It needs a known substrate address for the peer the owner must dial, from policy or observed by the relay ([#264](https://github.com/org-zpr/zl-zipline/issues/264)). No address means no direct link, and traffic goes through the relay. The visa service never asks a Zode to make a connection it can't possibly make. *(Operator, 2026-11-12; #255 drops visaservice#65's `[::]:0` fallback.)* In detail (operator decision, 2026-11-13):
     - A node's **known address** is its policy substrate address (DNS-resolved).
       Failing that, it is the relay's observation of the node's initial link
       (J2), stored on its node actor, and only while the node is registered,
@@ -225,21 +232,23 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
       the Zode dials: see VISA_SERVICE.md, "LAN candidates and pair keys".
 13a. **The visa service owns the retry policy.** It remembers links reported
     `failed` and leaves them out of the topology it proposes until something about
-    that pair changes: a peer reconnects, a peer's VSS worker first syncs its
-    topology (zl-zipline#287), or in v2 a rendezvous step says the pair can
-    try again. A peer's substrate address changes only that way:
+    that pair changes: a peer reconnects, a peer acknowledges its first topology
+    under a new VSS registration (zl-zipline#287), or in v2 a rendezvous step says
+    the pair can try again. A `failed` whose `attempt` is below the version at
+    which the visa service last proposed the pair to the owner is stale and
+    ignored: a newer attempt is already under way (zl-zipline#323). A peer's substrate address changes only that way:
     it is fixed for the life of a VS-API session, and a new one arrives with a
     rejoin, when the relay reports the address it observed on the new initial
     link (J2). (`updateSubstrateAddr` was removed from the
-    schema in #252, after #223 was closed.) A `failed` report never itself causes a topology send,
-    so the two can't loop. Dropping the link from topology closes it under rule 12.
+    schema in #252, after #223 was closed.) A `failed` report gives both ends a
+    topology without the link, which opens no attempt, so the two can't loop.
+    Dropping the link from topology closes it under rule 12.
     A policy install is not a pair change: it keeps the marks.
-    **The first-sync bound.** A failed pair gets one more try per VSS worker
-    start: the worker's first topology sync clears its node's failed pairs before
-    it builds the node's topology, clears them once more when the send succeeds,
-    and then re-proposes the node's links to its peers. A failed send is retried
-    without clearing again. A link's outcome never starts a worker (workers start only on
-    `registerVss` and on a VS-API `ping` that finds none), so link outcomes and
+    **The first-ack bound.** A failed pair gets one more try per VSS
+    registration: the node's first topology acknowledgement under a registration
+    clears its failed pairs, and the topology that follows gives the pairs back
+    to both ends. A registration starts only on `registerVss` and on a VS-API
+    `ping` that finds no worker, never on a link's outcome, so link outcomes and
     retries cannot loop.
     ZBOLT works inside this policy, not beside it ([ZBOLT.md](ZBOLT.md)):
     each proposal, the first or a re-proposal, is one window in which the
@@ -248,13 +257,16 @@ no `peer` logs it and skips it, and applies the rest (rule 13b).
     **A `down` report gets one re-proposal** (zl-zipline#268, visaservice#71).
     When either end of a direct link newly reports it `down` (its previous
     snapshot did not list the peer as `down`), the visa service waits
-    `LINK_REPROPOSE_DELAY` (5 s) and then sends `setTopology` to **both** ends.
-    The other end's `down`, and any repeated `down`, within the delay coalesce
-    into that one send. When the delay ends, the visa service checks again and
-    sends nothing if the pair has been marked failed, the link is up again, policy
-    no longer declares it, or either end has no live VSS connection (that end's
-    next VSS worker proposes its links again at its first topology sync). Relay links are
-    left out: the endpoint redials its initial link itself (rule 11).
+    `LINK_REPROPOSE_DELAY` (5 s) and then gives **both ends** a new topology
+    version: the owner dials again, and the other end, whose links did not
+    change, re-arms its side of the link (ZBOLT's punch run and answering window
+    restart on every topology it applies). The other end's `down`, and any
+    repeated `down`, within the delay coalesce into that one version. When the delay ends, the re-proposal is
+    superseded if the pair has been marked failed, the link is up again, policy
+    no longer declares it, the owner has no registered VSS (its next registration
+    proposes its links), or the pair was proposed to the owner again since the
+    `down`. Relay links are left out: the endpoint redials its initial link itself
+    (rule 11).
 
     **The bound.** Each re-proposal needs a new `down`, and a link reports `down`
     only after it was `up`. A failed attempt ends in `failed`, which marks the
@@ -354,6 +366,9 @@ the new one (rule 5), and both report `up`.
 | Established link lost or closed | `down` | `down` |
 | Removed from topology | nothing (no longer in topology) | nothing |
 
+Every listed entry also carries `lost`: the Zode's loss epoch when it last lost
+that link while up, 0 if it has not (see "Reporting contract").
+
 ## Scope of #250 (decided)
 
 core `feature/zodes` has none of core#104's link code, so #250 builds the Zode link
@@ -376,6 +391,18 @@ layer from scratch:
 
 `reportLinkStates` is a snapshot. A topology link that isn't listed counts as not up.
 
+- **A report is sent until one is acknowledged, and taken when it is sent.** It
+  carries `seq`, which increases with every snapshot in the VS-API session, and
+  each entry carries the `attempt` it reports on (rule 13) and the loss it last saw
+  (`lost`, below). An `ok` answer means the snapshot is committed,
+  or was overtaken by a newer one already applied (at or below the last applied
+  `seq`): either way the Zode stops sending. A send that times out, loses its
+  connection, or is answered `internal` or `temporarilyUnavailable` (the visa service
+  could not record it) is sent again after a pause that grows from 500 ms to 8 s,
+  as a new snapshot under a new `seq`, taken at that send. The Zode stores no
+  snapshot for later: changes made while a send is in flight share the next
+  snapshot. `authRequired` ends it: the next session sends a fresh snapshot.
+
 - The owner lists a link as `failed` **only while that link's attempt has ended
   without the link coming up** (the 10 s window ran out). Once a retry starts after a
   new `setTopology`, the entry is **no longer listed**. If the retry fails too, it is
@@ -383,11 +410,26 @@ layer from scratch:
 - Every change to the set of listed entries sends a new snapshot. That includes
   `failed` → not listed → `failed`.
 - The visa service marks a pair as failed (rule 13a) only on a **new** failure,
-  meaning an entry that has moved into `failed` since that reporter last listed it.
-  A snapshot that repeats an old `failed`, because it was sent for some other change
-  before the new topology arrived, does not mark the pair again. That prevents a
+  meaning a `failed` entry whose attempt that reporter's previous snapshot did not
+  already list as `failed`. A snapshot that repeats an old `failed`, because it was
+  sent for some other change before the new topology arrived, does not mark the pair
+  again. A retry's failure names a newer attempt, so it is new even when the
+  snapshot between the two failures was never sent. That prevents a
   re-proposed link from being dropped before it is ever tried. *(Agreed between core
   and the visa service while implementing #250, from a Copilot review finding on visaservice#66.)*
+- **A loss is named, not inferred from two snapshots.** Each entry carries `lost`,
+  the Zode's loss epoch (a counter of its link losses, F6, that never goes back
+  while the Zode runs) at its last loss of that link while up; 0 if it has not lost
+  it. A change can share a snapshot with a later one, so a `down` the visa
+  service never sees can be followed by an `up`. The visa service treats an entry
+  whose `lost` is above the one it stored for that link as "went down", whatever the
+  entry's state: it revokes the visas crossing the pair in the report's commit, as
+  for a `down`, and if the entry is `down` it is a new `down` (re-proposed), even
+  after a `down`. With no stored entry (the session's first report, or after its
+  reports were forgotten) the state alone counts. A restarted Zode starts its epoch
+  again at 0, but it also rejoins, which forgets its stored reports. So any snapshot
+  may replace any older one without losing a transition, and the Zode sends only
+  the newest.
 
 ## Forwarding over Zode links (#251, design approved 2026-11-12, implemented)
 
@@ -523,8 +565,8 @@ J2. **The relay requests the bootstrap visas.** Once the link is up, the relay
     directions. The request names the joiner by its **link-verified CN**. The
     joiner's ZPR address is the relay's topology `zprAddr` for that CN, never
     anything the joiner claims. *Built:* the request is a separate VS-API call,
-    `requestBootstrapVisas(peerCn, observedAddr)`, not a `visaRequest` (gate
-    g89 q2). `observedAddr` is the source address of the joiner's initial link
+    `requestBootstrapVisas(peerCn, observedAddr)`, not a `visaRequest` (operator
+    decision, 2026-11-13). `observedAddr` is the source address of the joiner's initial link
     as the relay's substrate socket saw it, read from the link that keyed with
     that CN; the relay sends it only while that link is Active for the CN. The
     visa service records it as the joiner's substrate address unless policy
@@ -539,7 +581,7 @@ J3. **A narrow rule in the visa service.** A relay may request on behalf of a pe
     for the stocked visas. Only the timing changes: they are minted on request
     instead of pushed ahead of time. They are **short-lived**: they only have to
     last through authentication. *Built:* the lifetime is 5 minutes
-    (`BOOTSTRAP_VISA_LIFETIME`, gate g89 q3). The visas carry no session keys.
+    (`BOOTSTRAP_VISA_LIFETIME`, operator decision, 2026-11-13). The visas carry no session keys.
     Their path is stitched from the peering, `[joiner, relay]`, not routed. They
     are recorded as installed on both Zodes at once, so ingress-last delivery
     (J5a) never holds them back. The refusals and their order are in
@@ -552,7 +594,7 @@ J4. **The hand-off.** The relay sends the two visas in the `Bootstrap Visas`
     bound to the link (rule 9), before it sends the joiner's, so the joiner's
     first packet already matches at the relay. The joiner installs both visas
     bound to the link, and a refused hand-off closes the link. *Built (#253,
-    gate g106 q4):* the joiner also refuses a pair whose reverse visa's
+    operator decision, 2026-11-13):* the joiner also refuses a pair whose reverse visa's
     `prev_hop` is unset or is not the forward visa's next hop, the relay
     address the hand-off records (`HandoffError::PrevHopMismatch`). The relay's
     `Stream ID Request` for that visa would otherwise be refused at bind time
@@ -571,7 +613,7 @@ J5. **Authentication.** The joiner authenticates as a node over the bootstrap
       on `authenticate` and on `open`, and they reach the Zodes by VSS push, not
       in the call's answer. Each Zode on the path except the ingress gets its
       copy first, and the ingress copy goes last, once the others have acked
-      (gate g89 q4). "Switches at once" is J11: the new visa supersedes the
+      (operator decision, 2026-11-13). "Switches at once" is J11: the new visa supersedes the
       bootstrap visa, and the ingress rebinds the live stream onto it. A failed
       issue is retried every second, for the same session only, until it
       succeeds, the session is replaced, or `BOOTSTRAP_VISA_LIFETIME` has
@@ -603,7 +645,7 @@ J8. **`Link.visas` is removed from the schema.** Topology no longer carries
     bootstrap visas: vsapi, then a common tag, then the pins move together (BUILD.md
     rule 6). *Built:* vsapi#6 and common#15, tag `zl-v0.32.0-zodes.4`. The
     capnp ordinals after each removed member were renumbered, with no
-    placeholders and no backwards compatibility (gate g89 q6).
+    placeholders and no backwards compatibility (operator decision, 2026-11-13).
 
 ### Settled after the builder check *(coordinator calls)*
 
@@ -617,14 +659,14 @@ J8. **`Link.visas` is removed from the schema.** Topology no longer carries
   wins, with a warning.
 - **Who may request on someone's behalf (J3).** In v1 that is only **the node the
   visa service docks on**: one relay, one hop from the visa service. This
-  matches `visa_bootstrap.rs` and g44 q3. A Zode reached over a direct link never
+  matches `visa_bootstrap.rs` and an operator decision of 2026-11-11. A Zode reached over a direct link never
   qualifies, so the non-transit rule holds. Multiple relays, and relays that
   don't host the visa service, are deferred.
 - **A rejoin before the visa service has noticed the old session is gone.** The
   relay's on-behalf request is the proof: one link per peer (rule 5) means the
   relay holds no other live link for that CN. So the visa service tears down
   the old session state and mints the bootstrap visas, instead of refusing.
-  *Built (gate g89 q5):* the old session's handles fail from then on, its VSS
+  *Built (operator decision, 2026-11-13):* the old session's handles fail from then on, its VSS
   worker is stopped, and its link-state reports are forgotten, so its links are
   down until it reports again (rule 14). The node actor and its adapters stay,
   so a `reconnect` can still succeed (R16).
@@ -655,7 +697,7 @@ J9. **The visa service renews them.** It re-mints a Zode's three core visas
     ones and lets the old ones expire. *Built:* the check runs on every VSS
     worker heartbeat (800 ms). For each core five-tuple it takes the newest visa
     still grantable to the Zode, and once that visa has passed `RENEW_AT`
-    (2/3 of its lifetime, gate g89 q3), mints a new one, delivered ingress last
+    (2/3 of its lifetime, operator decision, 2026-11-13), mints a new one, delivered ingress last
     like J5a. Issuing or renewing a core visa never revokes the one it
     supersedes, which expires on its own. Core visas are otherwise revoked
     like any visa (a policy that denies them, a link going down under them),
@@ -680,7 +722,7 @@ J10. **Fallback: a broken session means rejoin.** If a Zode's VS-API session
 
 ### Moving a live connection onto newer visas (operator: supersede and rebind)
 
-**Core tenet: visas are immutable** (operator). Once granted, a visa is never changed: not its expiry, not its binding to an actor, nothing. Renewing or upgrading a visa always means issuing a **new** visa, and the old one is revoked or left to expire. A visa ID from the visa service always names the same visa: a Zode never compares two visas with the same ID, and when asked to install an ID it already holds it drops the incoming visa and answers success, so install is idempotent for the visa service (operator, gate g88 q4).
+**Core tenet: visas are immutable** (operator). Once granted, a visa is never changed: not its expiry, not its binding to an actor, nothing. Renewing or upgrading a visa always means issuing a **new** visa, and the old one is revoked or left to expire. A visa ID from the visa service always names the same visa: a Zode never compares two visas with the same ID, and when asked to install an ID it already holds it drops the incoming visa and answers success, so install is idempotent for the visa service (operator decision, 2026-11-13).
 
 J11. The visas from J5a (after authentication) and J9 (renewal) have the **same
      five-tuple** as visas the Zode already uses for a live VS-API or VSS
@@ -694,7 +736,7 @@ J11. The visas from J5a (after authentication) and J9 (renewal) have the **same
      session, J10's rejoin recovers.
      This is general: it applies to any same-five-tuple visa replacement, not
      only the core visas.
-     *Built differently at non-ingress hops (gate g89 q10):* only the ingress
+     *Built differently at non-ingress hops (operator decision, 2026-11-13):* only the ingress
      swaps its forwarding entry. It sends the `Stream ID Request` for the new
      visa and, when the answer comes back, moves the stream onto the new next
      hop under the same Stream ID. Every other hop binds the new visa as an
@@ -719,7 +761,7 @@ J11. The visas from J5a (after authentication) and J9 (renewal) have the **same
      newer visa's own rebind, started when that visa arrived, is the one
      that moves the stream, and it can still fail on its own (different
      session keys, say), which counts then. The stale commit is logged at
-     INFO (#271, gate q5). A refused commit with no newer
+     INFO (#271, operator decision, 2026-11-18). A refused commit with no newer
      successor, and a next hop that refuses the rebind itself, still warn
      ("stays on visa") and count `RebindFailed`. The supersede of zb's
      bootstrap visas by its J5a visas runs in netns in `zode-link-test.sh`
@@ -729,36 +771,36 @@ J11. The visas from J5a (after authentication) and J9 (renewal) have the **same
      (`zc:53 -> zb:*`, a wildcard port) share a five-tuple and can supersede
      one another at zc.
 
-### Answered at the planning gate (g89)
+### Answered at the planning gate
 
 The design left two items open: how the on-behalf-of identity is carried, and
-the bootstrap lifetime with the J9 threshold. The planning gate for #252 (pd
-gate g89) answered them, along with the choices the code forced:
+the bootstrap lifetime with the J9 threshold. The operator's planning decisions for #252
+(2026-11-13) answered them, along with the choices the code forced:
 
-- **q2, on-behalf identity:** a separate VS-API call,
+- **On-behalf identity:** a separate VS-API call,
   `requestBootstrapVisas(peerCn)`, rather than an optional `onBehalfOfCn` field
   on `visaRequest`. The narrow J3 rule sits in one handler, the visa service
   derives both five-tuples from the CN, and the relay gets its own copies in
   the same answer.
-- **q3, lifetime and threshold:** bootstrap visas live 5 minutes; core visas
+- **Lifetime and threshold:** bootstrap visas live 5 minutes; core visas
   are renewed at 2/3 of their lifetime.
-- **q4, delivery:** J5a and J9 visas always go by VSS push, ingress copy last,
+- **Delivery:** J5a and J9 visas always go by VSS push, ingress copy last,
   because J11 has no retry.
-- **q5, a rejoin with a live session:** end the session and revoke its core
+- **A rejoin with a live session:** end the session and revoke its core
   visas, mark the Zode's other visas for a new push, and keep the node actor,
   so `reconnect` still works.
-- **q6, schema removals:** renumber the later ordinals as a flag day, with all
+- **Schema removals:** renumber the later ordinals as a flag day, with all
   pins moving together.
-- **q7, the relay:** it gets J5a/J9 visas like every Zode, and grants itself
+- **The relay:** it gets J5a/J9 visas like every Zode, and grants itself
   its VS-API pair again whenever it loses its session. *Superseded by #279:*
   the relay gets no core visas and grants itself none (see "Design
   decisions").
-- **q8, netns scope:** the join and rejoin go into `zode-link-test.sh`; the
+- **Netns scope:** the join and rejoin go into `zode-link-test.sh`; the
   two-joiner and wrong-CA scripts are #254. *Done in #254:*
   `zode-join-test.sh` and `zode-wrong-ca-test.sh`.
-- **q9, core CI:** core takes the visa service from a pre-release cut from the
+- **Core CI:** core takes the visa service from a pre-release cut from the
   visaservice PR's head while the set is open (BUILD.md).
-- **q10, J11 per hop:** only the ingress swaps its forwarding entry (see J11).
+- **J11 per hop:** only the ingress swaps its forwarding entry (see J11).
 
 ## The relay hosts the visa service (#229)
 
@@ -788,7 +830,7 @@ one TUN. `vs.zpr` has no adapter of its own.
   one interface, the kernel picks `vs.zpr` as the source of an unbound
   connection to `vs.zpr` (RFC 6724 rule 1), and the address added last for
   other destinations. So the relay's VS-API connection binds `zpr_addr[0]`
-  (`VSConn`, every Zode, gate g117 q3), the visa service's VSS and proxied
+  (`VSConn`, every Zode, operator decision, 2026-11-13), the visa service's VSS and proxied
   JWKS connections bind `vs_addr`, and a future ZPRnet client on the relay
   host must bind too. `ph` does not deprecate `vs.zpr` (`preferred_lft 0`).
 - **Startup order.** The TUN carries both addresses, then `ph zode` starts,
@@ -816,8 +858,8 @@ one TUN. `vs.zpr` has no adapter of its own.
   `docs/decisions/deploy.md`, 2026-11-19).
 - **No Zode accepts an adapter dock, so neither does the relay.** Dispatch
   refuses and counts (`UnknownPeer`) any first handshake that is not a Zode
-  handshake, so a relay or a Zode accepts Zode links only. Gate g117 q4 first
-  closed the visa service's own adapter dock on a relay; zl-zipline#234 removed
+  handshake, so a relay or a Zode accepts Zode links only. An operator decision of
+  2026-11-13 first closed the visa service's own adapter dock on a relay; zl-zipline#234 removed
   adapter docks everywhere.
 - **The relay holds no visas for its own sessions** (#279). Its VS-API
   session and the visa service's VSS connection to it run over `lo`, so a visa
@@ -832,7 +874,7 @@ one TUN. `vs.zpr` has no adapter of its own.
 ## Left to the builder
 
 - The link-up timeout: 10 s is the default. It is a constant with a comment.
-  It started at 5 s (my call); gate g123 raised it to 10 s, because the
+  It started at 5 s (my call); the operator raised it to 10 s on 2026-11-14, because the
   non-owner can learn the link about 4 s after the owner (see Deviations).
 - The initial-link backoff schedule: start around 1 s, double, cap around 30 s,
   with jitter (my call).
@@ -844,16 +886,16 @@ one TUN. `vs.zpr` has no adapter of its own.
 
 ## Design decisions
 
-Decisions taken while #252 was built, at the operator gates of pd plan p33,
-while #253 was built (pd plan p34), and while #255 was built (pd plan p37).
-The planning gate's answers are in "Answered at the planning gate (g89)" above.
+Decisions taken while #252, #253 and #255 were built, each an operator
+decision unless marked otherwise.
+The planning answers are in "Answered at the planning gate" above.
 The master plan these issues implemented is retired; its text is
 `git show 0686fd8:docs/plans/2026-11-11-zodes.md` in org-zpr/zipline, umbrella
 [zl-zipline#216](https://github.com/org-zpr/zl-zipline/issues/216), and its
 still-open items are under "Deferred" at the end of this section.
 
-**A bootstrap visa is rechecked against its peering, not its route** (gate
-g94 q1). A policy or attribute sweep rechecks every live visa. A bootstrap
+**A bootstrap visa is rechecked against its peering, not its route** (operator
+decision, 2026-11-13). A policy or attribute sweep rechecks every live visa. A bootstrap
 visa was minted from the policy peering, not from policy evaluation, so the
 sweep asks the same questions the mint asked: the visa's holder is still the
 relay, and the relay's topology still names the joiner by the CN policy gives
@@ -868,7 +910,7 @@ options were skipping bootstrap visas in the sweep (a removed peering would
 not end them) and a follow-up issue (a badly timed sweep would break rejoins
 until it was fixed).
 
-**A node's core visas carry no session keys** (gate g100). J11 refuses to
+**A node's core visas carry no session keys** (operator decision, 2026-11-13). J11 refuses to
 rebind a live stream onto a visa with different session keys, because the
 stream's requestor still holds the old keys. A bootstrap visa cannot carry
 keys: the joiner has not authenticated, so it has registered no A2A key yet.
@@ -884,7 +926,7 @@ the relay and the relay is the only transit node; see SECURITY_MODEL.md,
 Rejected: letting core rebind across a key change for node-to-VS flows only
 (a special case in J11's guard), and accepting a rejoin every 5 minutes.
 
-**A policy pass never waits on a node's VSS** (gate g101). The policy pass
+**A policy pass never waits on a node's VSS** (operator decision, 2026-11-13). The policy pass
 runs on the visa service's single event worker. It used to wait for every
 node's `setTopology`, `setServices` and `requestAuthentication`. A policy
 that removes a joiner's link to the relay cuts the joiner off, and each of
@@ -906,10 +948,19 @@ No lock is held across a VSS call. Two passes' pushes for one node may
 interleave, which is harmless: a `setTopology` or `setServices` makes the
 worker re-send the current state at its next heartbeat.
 
-**A Zode binds a `Stream ID Request` only from the visa's previous hop**
-(gap 7, #253, pd plan p34, gate g106). Decided:
+*History.* The policy pass and its detached pushes are gone since the
+control journal (org-zpr/zl-zipline#354). The promise stands, kept another
+way: a policy install is one operation on the journal's applier, which
+records what each node should hold and nudges its VSS worker; the worker
+builds every push from current state when it sends and sends until acked,
+and a cut-off node's registration is forgotten and its worker stopped
+before the new policy is published (docs/VS_CONTROL_JOURNAL.md, "A push is
+built when it is sent", "One delivery record per node").
 
-- **One address, F1's** (g106 q2). The check runs F1's egress lookup in
+**A Zode binds a `Stream ID Request` only from the visa's previous hop**
+(gap 7, #253, operator decision, 2026-11-13). Decided:
+
+- **One address, F1's** (operator decision, 2026-11-13). The check runs F1's egress lookup in
   reverse: `find_zode_egress_link(prev_hop)` must return the link the
   request arrived on. After topology that is the topology `zprAddr` for the
   verified CN; on a joiner until a `setTopology` names its relay, the relay
@@ -929,7 +980,7 @@ worker re-send the current state at its next heartbeat.
   requestor's transaction IDs bound its open requests.
 - **A refusal keeps the link open**: it is an error `Stream ID Response`,
   not the handler-error path F5 uses.
-- **One counter for every refusal** (g106 q3): `StreamIdRequestRejected`
+- **One counter for every refusal** (operator decision, 2026-11-13): `StreamIdRequestRejected`
   ("Stream ID Request Rejected") counts every refused `Stream ID Request`:
   the previous-hop check, the other F2 guards, no egress, a visa denial,
   and rule 9's refusal of a bind pending over a lost link. The log line
@@ -937,15 +988,15 @@ worker re-send the current state at its next heartbeat.
   hop". `zode-link-test.sh` asserts that no previous-hop refusal is logged
   on the relay or the joiner, and that the counter is zero on both until
   the first scenario that breaks a link.
-- **J4 refuses a mismatched pair** (g106 q4), see J4.
+- **J4 refuses a mismatched pair** (operator decision, 2026-11-13), see J4.
 - **Symmetric visas stay separate**
   ([#246](https://github.com/org-zpr/zl-zipline/issues/246)). A request
   from a visa's next hop is refused, which is #246's recorded state; #246
   will extend this one check when it defines reverse binding.
-- The core PR and this document merge together (g106 q5).
+- The core PR and this document merge together (operator decision, 2026-11-13).
 
-**`Link.peer` is optional, and unset means "never dialed"** (#255, gate g115
-q2). A relay must hold a joiner's CN before the joiner connects (rule 4, J2).
+**`Link.peer` is optional, and unset means "never dialed"** (#255, operator decision,
+2026-11-13). A relay must hold a joiner's CN before the joiner connects (rule 4, J2).
 A joiner with no substrate address in policy, such as a laptop that changes
 networks, has not reported one yet at that point, so the relay's `Link` for it
 has nothing true to carry. The relay never dials that link, so the field is now
@@ -958,7 +1009,7 @@ have one), and leaving the link out until a follow-up (no such endpoint could
 join).
 
 **A reported address comes from the node's session, and a session start
-re-proposes the node's links** (gate g115 q3). An address changes only by a
+re-proposes the node's links** (operator decision, 2026-11-13). An address changes only by a
 rejoin (rule 13a), so a session start is the one moment a peer's link can
 become possible. The visa service then sends `setTopology` to the node's policy
 peers that have a live VSS connection. This replaces what visaservice#65 did
@@ -966,8 +1017,8 @@ with `updateSubstrateAddr`. Nothing is sent when a session ends. *Superseded in
 part by #264 (below):* the node no longer reports the address, the relay's
 bootstrap request replaces it at a rejoin.
 
-**Relay links are always proposed; direct links need both addresses** (gate
-g115 q4). The relay link is the joiner's way in, so it cannot wait for an
+**Relay links are always proposed; direct links need both addresses** (operator
+decision, 2026-11-13). The relay link is the joiner's way in, so it cannot wait for an
 address. A direct link is proposed only when both ends are known, so the visa
 service need not copy the Zodes' lower-address ownership rule to find out which
 address the owner needs. A pair that cannot reach each other at those addresses
@@ -979,10 +1030,10 @@ are VS docks" TODO in `policybuilder.rs`), so using it would make every link a
 relay link. `visa_bootstrap::is_relay` is the test `requestBootstrapVisas`
 already uses (visaservice#68).
 
-Decisions of gate g117 (pd plan p41,
-[#229](https://github.com/org-zpr/zl-zipline/issues/229)):
+Operator decisions of 2026-11-13
+([#229](https://github.com/org-zpr/zl-zipline/issues/229)):
 
-**The relay lists `vs.zpr` explicitly** (q2). A relay must list
+**The relay lists `vs.zpr` explicitly**. A relay must list
 `fd5a:5052::1` in `zpr_addr` after its own address. Startup refuses a relay
 without it, a relay that lists it first, a duplicate address, and a node that
 is not a relay but lists it. Each refusal names the fix. Rejected: deriving
@@ -990,39 +1041,38 @@ is not a relay but lists it. Each refusal names the fix. Rejected: deriving
 flag. ZIPLINE writes the address into the config, so the addressing is
 visible there.
 
-**Every node binds its own address for VS-API** (q3). One code path, and the
+**Every node binds its own address for VS-API**. One code path, and the
 session always comes from the address the node claims. If the address is not
 on the TUN yet, the dial fails and `VSConn` retries; there is no fallback to an
 unbound connect. Rejected: binding only on a relay, a special case that leaves
 joiners with a kernel-chosen source.
 
-**The adapter-docked visa service is retired on a relay** (q4). A relay closed
+**The adapter-docked visa service is retired on a relay**. A relay closed
 a dock from the visa service's adapter, and every Zode netns script runs the
 co-located relay, with J7 tested by stopping the visa service (SIGSTOP and
 SIGCONT). zl-zipline#234 then removed adapter docks and the adapter-docked
 `one-node-*` scripts: no Zode accepts a dock now.
 
-**The relay holds no visas for its own VS-API and VSS flows** (#279, pd plan
-p87). Both run over `lo` and never reach `ph`, so every such visa was dead: the
+**The relay holds no visas for its own VS-API and VSS flows** (#279). Both run over `lo` and never reach `ph`, so every such visa was dead: the
 pair `ph` granted itself (IDs 1 and 2, re-granted when the session was lost)
 and the J5a, J5b and J9 visas the visa service minted for the relay. All are
 gone, end to end. The visa service recognises the relay as the node `vs.zpr`
 docks on and checks that one predicate once each in J5a, J5b and J9; the
 relay's `registerVss` reply carries no visa. In `ph` every node starts with an
 empty table, and the exceptions that spared IDs below `MIN_VISA_ID` from a
-link's revocation are gone with the pair. This replaces gate g117 q5, which
-kept the visas until #234 retired adapters, and g89 q7. If the visa service
+link's revocation are gone with the pair. This replaces the operator decisions of 2026-11-13
+that kept the visas until #234 retired adapters. If the visa service
 ever runs off the relay, or is reached over a transit path, the relay needs
 VS-API visas again, and that work brings them back.
 
 **Bind, never deprecate.** Following #228, `ph` does no `preferred_lft`
 handling on the relay's TUN; every client that matters binds its source.
 
-Decisions of pd plan p50
+Decisions for #271
 ([#271](https://github.com/org-zpr/zl-zipline/issues/271)):
 
 **A Zode enforces visa expiry when it matches a flow, with no sweep**
-(operator, 2026-11-18). *Extended by #274 (pd plan p53, below):* expiry is
+(operator, 2026-11-18). *Extended by #274 (below):* expiry is
 now checked on every use of a visa, the bind commit refuses an expired
 visa, and a sweep frees expired visas. The bullets marked *Superseded* no
 longer hold. `ph` never enforced expiry when binding a flow
@@ -1056,7 +1106,7 @@ binding:
   against its visa's expiry, and `VisaTable::handle_expirations` is the
   expiry sweep, run from the link keep-alive. The visa service still
   cannot revoke an expired visa: it has forgotten it.
-- **A rebind superseded mid-flight is no failure** (gate q5): see J11.
+- **A rebind superseded mid-flight is no failure** (operator, 2026-11-18): see J11.
 
 Rejected: a periodic sweep in this fix (#274 then made expiry a check on
 every use of a visa, with a sweep that only reclaims); ejecting an
@@ -1066,10 +1116,10 @@ and revoking a visa locally when a next hop refuses it with "visa N not
 found" (that is [#257](https://github.com/org-zpr/zl-zipline/issues/257)'s
 question, and the match-time check already ends the expired case).
 
-Decisions of pd plan p51
+Decisions for #234
 ([#234](https://github.com/org-zpr/zl-zipline/issues/234)):
 
-**AAA kept, unused** (operator, `git show 0686fd8:docs/plans/2026-11-11-zodes.md` in org-zpr/zipline, §5.4; gate g167 q8). The
+**AAA kept, unused** (operator, `git show 0686fd8:docs/plans/2026-11-11-zodes.md` in org-zpr/zipline, §5.4; operator decision, 2026-11-18). The
 Actor Authentication Address code stays for a future need, but without the
 behaviour only adapter docks used. It is compiled and unit tested. In v1 the
 pool still fills from the live `AAA_PREFIX` push, but nothing allocates or
@@ -1092,11 +1142,11 @@ installs an AAA address. Each kept item says so in a comment.
 Rejected: deleting AAA outright (a future need would rebuild it), and keeping
 the dock policy (dead behaviour with no link that could reach it).
 
-Decisions of pd plan p53
+Decisions for #274
 ([#274](https://github.com/org-zpr/zl-zipline/issues/274)):
 
-**A Zode enforces visa expiry on every use of a visa** (operator, gate
-g184). #271 checked expiry only where a new binding starts, so a stream
+**A Zode enforces visa expiry on every use of a visa** (operator
+decision, 2026-11-19). #271 checked expiry only where a new binding starts, so a stream
 bound before its visa expired kept forwarding: a user's access outlived the
 login on any flow already open (an ICMP five-tuple has no echo ID, so even a
 new `ping` reused the bound stream). Now:
@@ -1130,7 +1180,7 @@ new `ping` reused the bound stream). Now:
   a stream entering over a Zode link is freed only
   `STREAM_ID_REUSE_GRACE` (60 s) after its expiry, so its stream ID is not
   handed to a new stream while an upstream Zode may still send on it
-  (g184 q6). Since #282 (core `90d9205`) the freed ID then waits another
+  (operator decision, 2026-11-19). Since #282 (core `90d9205`) the freed ID then waits another
   60 s in quarantine. The grace was first sized as the clock skew between
   Zodes it tolerated. Since
   [#281](https://github.com/org-zpr/zl-zipline/issues/281) every Zode
@@ -1139,7 +1189,7 @@ new `ping` reused the bound stream). Now:
   withdrawal and the estimate's error, at most one ping round trip (3 s)
   plus a wall-clock step until the next ping (5 s). See "Visa expiry is
   on the visa service's clock", below.
-- **No new timer** (operator, g184 q7). The sweep runs on the first link
+- **No new timer** (operator decision, 2026-11-19). The sweep runs on the first link
   keep-alive tick (every 3 s per active Zode link) at least
   `VISA_EXPIRY_SWEEP_INTERVAL` (10 s) after the last sweep, outside the
   link-state lock, so sweeps are at least 10 s apart, about 13 s with a fast keep-alive echo. Every stream
@@ -1153,10 +1203,10 @@ transit hop it cannot free the slot, so it would need the same per-entry
 mark); a per-packet visa-table lookup (the visa-table lock on the fast
 path); freeing a transit visa at its expiry (the stream-ID reuse of #271);
 a proactive re-request before expiry (not needed for enforcement); and a
-dedicated 1 s sweep task (g184 q7).
+dedicated 1 s sweep task (operator decision, 2026-11-19).
 
 **A Zode's substrate address is what the relay observes; policy is the
-only override** (#264, operator, pd plan p56, approach A). Before, a Zode
+only override** (#264, operator decision, approach A). Before, a Zode
 told the visa service its own substrate address on `connect` and `open`, and
 nothing checked it. The visa service handed it to the Zode's peers as
 `Link.peer`, so a malicious Zode could point every peer it was proposed to at
@@ -1198,7 +1248,7 @@ any host and port. Now:
   proposed.
 - **Two Zodes behind one NAT link over the LAN when their candidates
   verify** (ZBOLT v1.1, operator, 2026-12-08). v1 left such a pair on the
-  hairpin or the relay (builder check q2), because a Zode-supplied LAN
+  hairpin or the relay (a builder check), because a Zode-supplied LAN
   address would let a Zode aim its peers at any internal host. v1.1 allows
   exactly one such address, narrowly: each Zode reports its own private
   LAN candidate, the visa service passes it only to peers at the same
@@ -1225,7 +1275,7 @@ any host and port. Now:
   longer can. Mitigation 1, the dialer's CN check, already existed.
 
 **VS-API liveness is no stricter than the link keep-alive** (zl-zipline#292,
-gate g248). A joining Zode's VS-API session is TCP carried over its initial
+operator decision, 2026-11-23). A joining Zode's VS-API session is TCP carried over its initial
 ZDP link (the relay that hosts the visa service reaches it locally, with the
 same budget), so a lost
 segment waits for a TCP retransmit timeout, a second or more on a loaded link,
@@ -1238,10 +1288,10 @@ notice a visa service that stopped answering, and the keep-alive's budget,
 3 misses of 3 s, is soon enough for that. The values derive from the
 keep-alive constants, so the two cannot drift apart. Carrying the host's own
 control flows ahead of bulk traffic in the Windows fast path was the larger
-alternative, and was not taken (g248 q3).
+alternative, and was not taken (operator decision, 2026-11-23).
 
-**Visa expiry is on the visa service's clock** (pd plan p88,
-[zl-zipline#281](https://github.com/org-zpr/zl-zipline/issues/281),
+**Visa expiry is on the visa service's clock**
+([zl-zipline#281](https://github.com/org-zpr/zl-zipline/issues/281),
 operator 2026-12-03). A visa's expiry, an authentication's expiry and a
 login nonce's expiry are absolute times on the visa service's wall clock,
 and since #274 every Zode compared them with its own wall clock on every
@@ -1285,8 +1335,8 @@ be cut off at its next authentication, a K2 re-authentication after a
 policy install included. With `vs.capnp` in this repository the schema
 change is one PR, which removed the reason it was deferred.
 
-**An observation is known while its Zode is registered** (zl-zipline#287, pd
-plan p89; operator, 2026-12-03). A Zode's observed substrate address counts as
+**An observation is known while its Zode is registered** (zl-zipline#287;
+operator, 2026-12-03). A Zode's observed substrate address counts as
 known while it has a stored node actor: the same notion of a live session as
 the departure check (#284) and `core_visas::require_current_session` use. Its
 VSS worker plays no part. A VSS worker exits on its own after
@@ -1314,38 +1364,21 @@ question.
     (`repropose_link_after_down` skips it), and nothing told the owner once
     the worker was back.
 
-  Now the worker's first topology sync (`vss_worker::send_topology`) clears
-  its node's failed pairs before it builds the node's topology, sends it,
-  clears them once more when the send succeeds (an owner whose window ended
-  while the RPC was in flight may have reported `failed` meanwhile), and
-  then re-proposes the node's links to its peers
-  (`repropose_links_to_peers`). A failed send is retried at the next
-  heartbeat without clearing again, and keeps the cleared peers for the
-  re-proposal. A send for a `SetTopology` command that succeeds first
-  completes the first sync the same way. If the clear after the send finds a
-  pair, the topology just delivered lacks its link, so the node is sent its
-  topology again at the next heartbeat.
-
-  **Known races, accepted** (operator, 2026-12-03; tracked in
-  org-zpr/zl-zipline#323). Each can leave a direct link on the relay until the
-  next pair change, never a wrong link:
-  - *Re-proposal before the corrected topology.* When the clear after the send
-    finds a pair, the peers are re-proposed at once, while the node gets its
-    corrected topology only at the next heartbeat. An owner whose rule-6 window
-    ends first is refused and may report `failed` again.
-  - *A late `failed` from a dial before the sync.* An owner's report from its
-    earlier window can land after the first sync clears the pair, so the
-    re-proposal leaves the link out.
-  - *A superseded worker.* A worker replaced by `VssMgr::restart_vss_worker`
-    can still clear its node's failed pairs, for its replacement, before it
-    reads its `Stop`.
-
-  Upgrade path, if these ever matter: a worker generation checked under
-  `TopoOps` before each clear, a peer re-proposal held until the node acks a
-  topology that has the link, and failed marks scoped to the attempt that
-  failed. The bound is in rule 13a: one more try per VSS worker start,
-  and a link's outcome never starts a worker. The session start's
-  clear-and-re-propose is unchanged.
+  The first cut of the fix made the worker's first topology sync clear its
+  node's failed pairs and re-propose its links to its peers. It left three
+  races (org-zpr/zl-zipline#323): a re-proposal before the node had its
+  corrected topology, a late `failed` from a dial before the sync, and a
+  superseded worker clearing pairs for its replacement. All three are
+  closed since zl-zipline#359 (docs/VS_CONTROL_JOURNAL.md, Design
+  decisions): the clear is the apply of the node's first topology
+  acknowledgement under its VSS registration, an operation superseded for a
+  registration that is not the current one; an owner is given a link only
+  once the other end has acknowledged a topology containing it; and a
+  `failed` names the attempt it reports on, and one older than the pair's
+  latest proposal is ignored. The bound is in rule 13a: one more try per VSS
+  registration, and a link's outcome never starts one. The session start's
+  clear is unchanged; its re-proposal is the topology refresh after the
+  session's operation applies.
 
 - **The trade-off.** A Zode that vanishes without a disconnect keeps its
   observation known until its actor is removed: by `notifyDisconnect`, by the
@@ -1358,8 +1391,8 @@ question.
   `failed`, not `down`, and `failed` schedules no departure check, so the
   actor stays until a later visa-service start finds it stale, which may be
   never. The pair is marked failed (rule 13a) and left out, so the cost is
-  one wasted dial per pair until a pair change (a session start, or a VSS
-  worker's first topology sync) clears it.
+  one wasted dial per pair until a pair change (a session start, or a node's
+  first topology acknowledgement under a VSS registration) clears it.
 - **Why that is acceptable.** A dial to an address that now belongs to someone
   else is refused by the dialer's CN check (`check_keyed_peer`,
   `Refusal::WrongCn`): a peer is never linked to the wrong Zode.
@@ -1367,8 +1400,8 @@ question.
   instead, for example the node's last-seen time from its VS-API pings (every
   5 s).
 
-**`ph-cli link show` reads the link records** (pd plan p92,
-[zl-zipline#321](https://github.com/org-zpr/zl-zipline/issues/321)). An
+**`ph-cli link show` reads the link records**
+([zl-zipline#321](https://github.com/org-zpr/zl-zipline/issues/321)). An
 operator sees each link by peer: who dials, its state, and why it last
 failed. To show that the record keeps two more fields, and stays pure:
 
@@ -1500,7 +1533,7 @@ Zode are the v2 items in "What waits for which issue".)
 - **Skipped topology links in `link show`.** A topology link that
   `apply_topology` skips (this Zode owns it but has no address to dial, or
   both ends have the same ZPR address) has no record, so `ph-cli link show`
-  does not list it; only the log says so (pd plan p92, item 3). No issue
+  does not list it; only the log says so (zl-zipline#321). No issue
   filed; file if asked.
 - **On-net authentication through AAA.** The AAA code is kept, unused
   ("AAA kept, unused", above). No issue filed; file if asked.
@@ -1529,8 +1562,10 @@ handshake. The visa service runs behind the relay, never as a docked adapter.
 | The per-connection state machine (`LinkType::NodeToNode`, `ZodeEnd::Dialer`/`Answerer`) | `core/adapter/ph/src/link_state.rs` |
 | Recognising an inbound Zode handshake; the return-address check and per-source cap before keying (#291, #286) | `core/adapter/ph/src/mgmt/dispatch.rs` (`answer_first_message`, `handle_check_reply`), `km_noise.rs` (`ZODE_HANDSHAKE_MARKER`), `zode_check.rs` |
 | `reportLinkStates` RPC; per-link `setTopology` decoding | `core/libnode2/src/vsconn.rs`, `libnode2/src/vss.rs` (`decode_topology_links`) |
-| Rule 14 (`end_agrees`), rule 13a (failed pairs, `record_failures`, `clear_failed_pairs_for`, called on a session start and on a VSS worker's first topology sync) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs`, `vs/src/vss_worker.rs` |
-| The re-proposal after a `down` report (rules 10, 13 and 13a; zl-zipline#268, visaservice#71): newly-down detection and the pending marks (`LinkStateTable::newly_down`, `mark_repropose`, `take_repropose`), `TopologyMgr::record_link_states`; scheduling and the delayed send (`schedule_link_repropose`, `repropose_link_after_down`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs` |
+| Rule 14 (`end_agrees`), rule 13a (failed pairs, `record_failures`, `clear_failed_pairs_for`, called on a session start and on a node's first topology acknowledgement under a VSS registration) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs`, `vs/src/journal/topology.rs` |
+| The link-state report operation (zl-zipline#359): session and `seq` checks, stale `failed` attempts, the links a report takes down and the revocation of their visas in its commit | `visaservice/vs/src/journal/link_state.rs`, `vs/src/topology_mgr.rs` (`links_a_report_takes_down`) |
+| Topology versions, acknowledgements and the delivery condition (rule 13; zl-zipline#359) | `visaservice/vs/src/node_topology.rs`, `vs/src/journal/topology.rs`, `vs/src/vss_worker.rs` |
+| The re-proposal after a `down` report (rules 10, 13 and 13a; zl-zipline#268, visaservice#71): newly-down detection (`LinkStateTable::newly_down`), `TopologyMgr::record_link_states`; scheduling (`schedule_link_repropose`) and the re-proposal operation (`journal::Repropose`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs`, `vs/src/journal/topology.rs` |
 | Removing a departed Zode (rule 11b; zl-zipline#284, visaservice#72): the pending checks (`LinkStateTable::mark_departure`, `take_departure`, `link_is_up`), `TopologyMgr::mark_departure`, `take_departure`; scheduling and the delayed removal (`schedule_departure_check`, `remove_if_departed`) | `visaservice/vs/src/link_state.rs`, `vs/src/topology_mgr.rs`, `vs/src/vsapi_worker.rs` |
 | A graceful stop deregisters first (rule 11b; zl-zipline#284, core#138): `Assembly::deregister_from_vs`, called first in `Assembly::shutdown`; the debug CLI's stop (`deregister_and_stop`) | `core/adapter/ph/src/assembly.rs`, `libnode2/src/cli/handler.rs` |
 | `ph-cli visa show [id]` (zl-zipline#321): the pure formatters `visa_role`, `visa_summary_line` and `visa_detail`, which never print key material; the admin handlers collect under the visa-table read lock and format after releasing it | `core/adapter/ph/src/visa_show.rs`, `adapter/ph/src/admin_worker.rs` |
@@ -1572,7 +1607,7 @@ All in `core/adapter/ph/src/`, each with a comment:
 In `visaservice/vs/src/config.rs`:
 
 - `LINK_REPROPOSE_DELAY` = 5 s, from the first `down` report of a direct link
-  to its re-proposal (rule 13a, zl-zipline#268, gate g149). A silent link is
+  to its re-proposal (rule 13a, zl-zipline#268, operator decision, 2026-11-16). A silent link is
   reported only after keep-alive gives up (about 9-12 s), but a closed
   connection is reported at once, so the wait keeps the retry from landing in
   the same instant as the fault. The two ends detect a silent link up to one
@@ -1581,7 +1616,7 @@ In `visaservice/vs/src/config.rs`:
   within about 15 s of the first `down` heals by itself. Much longer would
   only keep the pair on the relay for no benefit.
 - `ZODE_DEPARTURE_GRACE` = 10 s, from the report that leaves a Zode with no
-  up link to its removal (rule 11b, zl-zipline#284, gate g193). See "Zode
+  up link to its removal (rule 11b, zl-zipline#284, operator decision, 2026-11-19). See "Zode
   departure (#284)" below for the timing budget.
 
 And in `core/adapter/ph/src/config.rs`, `SHUTDOWN_DEREGISTER_TIMEOUT`
@@ -1621,7 +1656,7 @@ And in `core/adapter/ph/src/config.rs`, `SHUTDOWN_DEREGISTER_TIMEOUT`
   status"; [org-zpr/zipline#253](https://github.com/org-zpr/zipline/issues/253)).
 - A Zode's own address, the one ownership compares, is `zpr_addr[0]`. It must
   be IPv6, because the VS-API session to `vs.zpr` leaves from it (#229).
-- **The relay hosts the visa service** (#229, gate g117 q2). A relay lists
+- **The relay hosts the visa service** (#229, operator decision, 2026-11-13). A relay lists
   `fd5a:5052::1` (`vs.zpr`) in `zpr_addr`, and not first. No address may be
   listed twice, and a node that is not a relay never lists `vs.zpr`.
   `Config::check_valid` refuses each case and names the fix. The command
@@ -1671,16 +1706,16 @@ And in `core/adapter/ph/src/config.rs`, `SHUTDOWN_DEREGISTER_TIMEOUT`
 - **Rule 5 (replace).** The new inbound link keys alongside the established one.
   The old link is closed only once the new link's CN has passed rule 3, so a
   stray or refused dial cannot take down a working link. A redial from the
-  same substrate address takes over that address only then (gate g78 q5).
+  same substrate address takes over that address only then (operator decision, 2026-11-12).
 - **Rules 3 and 6 (refuse, then redial).** A link refused after keying gives
   up the peer's substrate address at once, then closes. Its close can wait
   up to `DEFAULT_TERMINATE_TIMEOUT` for a Terminate ack the dialer often
   cannot send, because it has already dropped its SA. Before #254 the
   address stayed with the dying link for that wait, and the owner's redial
   from the same address went to it and was lost, so the link ended
-  `failed` (gate g120, found by `zode-reroute-test.sh`). Now the redial
+  `failed` (operator decision, 2026-11-13, found by `zode-reroute-test.sh`). Now the redial
   starts a link of its own.
-- **Rule 6 (the window).** The window is 10 s, not 5 s (gate g123). If the
+- **Rule 6 (the window).** The window is 10 s, not 5 s (operator decision, 2026-11-14). If the
   owner already has a VSS session when the non-owner authenticates, the
   visa service sends the owner the link at once. The non-owner gets it
   only after the visa service's VSS start delay (3 s) and a NoRoute retry
@@ -1746,16 +1781,30 @@ lives beside the visas in `VisaTable`.
 
 Decided while building it:
 
-- **The F6 barrier releases when the report's RPC returns**, Ok or error. With
-  no VS-API session the report fails locally at once, so a visa request never
-  hangs on it. Each send is bounded by the RPC timeout, but snapshots go out one
-  at a time, in order, so the loss report can also wait behind earlier sends
-  still queued (at most `REPORT_QUEUE_MAX`, each bounded the same way). A
+- **The F6 barrier releases when the report is acknowledged, when the
+  VS-API session is over, or when the visa service refuses the report**
+  (zl-zipline#359). A report is resent until one of these
+  (Reporting contract), so a visa request waits for a report the visa service
+  has committed. With no VS-API session the report fails locally at once, so a
+  visa request never hangs on it. A refusal (`paramError`, `invalidOperation`)
+  says the report itself is wrong, so a resend would be refused again and
+  waiting for it would keep the barrier closed for good; the reporter gives up
+  on that report and the next change sends a fresh one. This matches the
+  behaviour before the journal. Only one refusal happens without a Zode bug:
+  the report lists more links than the policy now declares, because a policy
+  install dropped a peer and the snapshot was taken before the Zode applied the
+  new topology. That topology push heals it: forgetting the dropped peer's
+  listed record asks for a report (rule 12), and the fresh snapshot is within
+  the count. In the window before the push a visa request can pass the barrier
+  without the loss being committed; that costs liveness only, since the Zode
+  revokes visas over a lost link itself (F3). Each send is bounded by the RPC timeout, and the loss report
+  waits behind at most the send in flight and its retry: the next snapshot, taken
+  when that send ends, covers the loss. A
   waiting request rechecks the current loss epoch whenever the reported epoch
   moves, so a second loss registered while it waits holds it until that report
   has returned too (core#110 review). Each snapshot carries
-  the loss epoch read just before it was taken; the reporter publishes it once
-  the send returns.
+  the loss epoch read just before it was taken; the reporter publishes the epoch
+  of the last snapshot sent once sending ends, by any of the three.
 - **A loss is registered before any revocation.** `drop_peer` registers it
   first, then revokes and withdraws, so a visa request that a withdrawal
   triggers already waits. Only a connection serving an up link record counts as
@@ -1770,10 +1819,10 @@ Decided while building it:
   still there and still names that request's worker task, so it never answers
   a bind that is gone, or a newer request that reused the transaction ID
   (core#110 review).
-- Gate g88: **q2** a type 5 or 13 on a Zode link is refused through the strict
-  handler-error path, which closes the link. **q3** a type 13 from a node's own
+- Operator decisions, 2026-11-13: a type 5 or 13 on a Zode link is refused through the strict
+  handler-error path, which closes the link. A type 13 from a node's own
   adapter or local actor is refused too: type 13 runs only from the node to
-  its own adapter, over the local actor link (#283). **q4** a held visa ID is an idempotent
+  its own adapter, over the local actor link (#283). A held visa ID is an idempotent
   no-op with no content comparison (the tenet above).
 
 ### Relay join (#252)
@@ -1794,10 +1843,10 @@ merge set C, which merges together with this document.
 | J5 (connect only after a hand-off), J10 (`rejoin`), the `registerVss` retries, R16 | `core/adapter/ph/src/vs_worker.rs` |
 | J11 supersede in the visa table (`insert_superseding`, `commit_supersede`, `has_same_session_keys`) | `core/adapter/ph/src/visa_table.rs` |
 | J11 rebind at the ingress (`rebind_stream`, counted `RebindFailed`), started by `visa_mgmt.rs::insert_visa`; the in-place PFT swap | `core/adapter/ph/src/mgmt/node.rs`, `forwarding_tables.rs` |
-| `requestBootstrapVisas`: the handler, the rule (`request_bootstrap_visas`), the rejoin teardown (`end_previous_join`), the sweep recheck (`bootstrap_visa_authorized`) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/visa_bootstrap.rs` |
-| The bootstrap mint (`mint_bootstrap_visa`), ingress-last delivery (`deliverable_visas_for_node`), the by-ID fetch (`visas_for_node_by_ids`), no keys on node-to-VS flows (`session_key_for`, `is_node_vs_flow`), a rejoin's re-push (`forget_installs_on_node`) | `visaservice/vs/src/visa_mgr.rs` |
-| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); the issuance lock and its lock order (`lock_issuance`); a join's core-visa revocation (`revoke_previous_join`) | `visaservice/vs/src/core_visas.rs` |
-| The policy pass's pushes (`push_policy_to_nodes`) and the cut-off rule (`nodes_cut_off`); stopping a VSS worker without waiting (`ConnectionControl::stop_vss_worker`) | `visaservice/vs/src/event_mgr.rs`, `vs/src/connection_control.rs` |
+| `requestBootstrapVisas`: the handler, the rule (`request_bootstrap_visas`), the rejoin teardown (`journal::bootstrap`), the sweep recheck (`bootstrap_visa_authorized`) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/visa_bootstrap.rs` |
+| The bootstrap mint (`VisaMgr::bootstrap_visa`, stored in the bootstrap operation's commit), ingress-last delivery (`deliverable_visas_for_node`), the by-ID fetch (`visas_for_node_by_ids`), no keys on node-to-VS flows (`session_key_for`, `is_node_vs_flow`), a rejoin's re-push (`forget_installs_on_node`) | `visaservice/vs/src/visa_mgr.rs` |
+| J5a, J5b, J9 (`issue_vsapi_visas`, `issue_vss_visa`, `renew_core_visas`); none for the relay (`visa_bootstrap::is_relay`, #279); a session end between a caller's first read and the mint is caught by the visa request's mark reading (docs/VS_CONTROL_JOURNAL.md, "Keeping the two paths consistent") | `visaservice/vs/src/core_visas.rs`; a join's core-visa revocation is in the bootstrap operation's plan (`HeldVisaWrites::plan_rejoin`, `vs/src/db/visa.rs`) |
+| A policy install's pushes (`push_policy_to_nodes`) and the cut-off rule (`nodes_cut_off`); forgetting a cut-off node's registration and stopping its VSS worker without waiting (`NodeTopologies::forget`) | `visaservice/vs/src/journal/install.rs`, `vs/src/node_topology.rs` |
 | Topology without visas (`topology_links`) | `visaservice/vs/src/vss_worker.rs` |
 
 **Constants**, each with a comment:
@@ -1834,7 +1883,7 @@ rebind fails and nothing rejoins. Since #279 it also checks that the relay
 holds no VS-API or VSS visa. It also covers a restart and a forced link drop (a rejoin, with new
 IDs each time), a CN outside the relay's topology (no request), J7 (the relay
 cut off from its visa service closes zb's link), and the relay never dialing.
-Before the g101 fix, the policy scenario (a policy removes, then restores, the
+Before the fix decided on 2026-11-13 (a policy pass never waits on a node's VSS), the policy scenario (a policy removes, then restores, the
 relay-zb link) failed in about 2 of 8 local runs; with it, 7 of 7 passed.
 Since #254, `zode-join-test.sh` runs two joiners at once: each gets its own
 hand-off, none of whose IDs is the other's, holds only those before it
@@ -1848,11 +1897,11 @@ refuses the forward-only binds by design, so only zb and zc are checked.
 
 **Deviations** (each is flagged inline above):
 
-- J2: a separate call, not a `visaRequest` (gate g89 q2).
+- J2: a separate call, not a `visaRequest` (operator decision, 2026-11-13).
 - J5a: delivered by ordered VSS push, not in a call's answer; the switch is
   J11's supersede.
 - J11: only the ingress swaps its forwarding entry; other hops bind the new
-  visa beside the old (gate g89 q10). A key change refuses the rebind.
+  visa beside the old (operator decision, 2026-11-13). A key change refuses the rebind.
 - "`reconnect` after a link wipe": the previous join's VS-API and VSS visas
   are revoked and replaced, not pushed again. `vs.capnp`'s comment says the
   same since zl-zpr-vsapi#8 (#264, folding in #260).
@@ -1872,19 +1921,19 @@ since #264 they are policy's or the relay's observation, never the node's
 word (see "Observed substrate addresses (#264)" below). The schema is zl-zpr-vsapi#7 and
 zl-zpr-common#16 (tag `zl-v0.32.0-zodes.5`), both merged. The visa service's half
 (zl-zpr-visaservice#68), core (zl-zpr-core#121) and the compiler (zl-zpr-compiler#27,
-zplc 0.21.0) are p37's merge set, which merges together with this document.
+zplc 0.21.0) are #255's merge set, which merges together with this document.
 
 | Concern | Location |
 |---|---|
 | The one rule for a node's address on `connect` and `open` (`substrate_addr_for`, since #264; `require_dialable_substrate`) | `visaservice/vs/src/connection_control.rs`, called from `vs/src/vsapi_worker.rs` |
 | A node's known address (`known_substrate_addr`); which links are proposed and with which `peer` (`proposed_links`) | `visaservice/vs/src/vss_worker.rs` |
 | A peer with no policy address kept as `None` (`resolve_peers`) | `visaservice/vs/src/policy_mgr.rs` |
-| Re-proposal on session start (`repropose_links_to_peers`), and on a VSS worker's first topology sync, which also clears the node's failed pairs (`send_topology`, since #287) | `visaservice/vs/src/vsapi_worker.rs`, `vs/src/vss_worker.rs` |
+| Re-proposal on session start, and after a node's first topology acknowledgement under a VSS registration, which also clears its failed pairs: the topology refresh after each applied operation (`NodeTopologies::refresh`, since zl-zipline#359) | `visaservice/vs/src/node_topology.rs`, `vs/src/journal/topology.rs` |
 | `Link.peer: Option<SockAddr>`, the decoder's refusal of an unspecified IP or port 0 | `common/` `vsapi_types` |
 | An owned link with no `peer` skipped (`apply_topology`); `LinkRecord.dial_addr` is an `Option` | `core/adapter/ph/src/zode_links.rs`, `zode_link_record.rs` |
 
 **Tests.** Unit tests in each PR, written first. In netns, `zodes.zplc` gives zb
-no substrate address (gate g115 q6). `zode-link-test.sh` checks that the
+no substrate address (operator decision, 2026-11-13). `zode-link-test.sh` checks that the
 relay's topology names zb with `peer` unset before zb connects, that zb joins
 and authenticates, and that the relay's next topology carries zb's address
 (since #264, the one the relay observed). A direct link between two endpoints
@@ -1899,7 +1948,7 @@ while its node has a live session.
 ### Network change (#230)
 
 A Zode survives a change of its own substrate address by the rejoin above:
-rules 11, 11a and 16, with the keep-alive as the detector (gate g114 q2).
+rules 11, 11a and 16, with the keep-alive as the detector (operator decision, 2026-11-13).
 There is no new protocol and no visa-service change. Built in zl-zpr-core#119
 (Windows pktinfo, which lets a Windows Zode bind the wildcard) and
 zl-zpr-core#123.
@@ -1912,11 +1961,11 @@ zl-zpr-core#123.
 | netns scenario 8: zb, with a wildcard `self_addr`, moves to another subnet. It keeps running, drops its sends from the old address, rejoins with a new hand-off, the relay's bootstrap request carries zb's new observed address, and the relay's next topology carries it | `core/integration-test/zode-link-test.sh` |
 
 A concrete `self_addr` is still allowed for a Zode with a static address. It
-binds that address, so it does not follow a network change (gate g114 q5). Detection takes up to about
+binds that address, so it does not follow a network change (operator decision, 2026-11-13). Detection takes up to about
 12 s, plus the redial backoff (at most 30 s) after a long outage. Direct links
 to a Zode at its new address need peers to receive the new `Link.peer`, which
 the visa service sends with the topology it re-proposes on that Zode's session
-start (#255) and again at its VSS worker's first topology sync (#287). Windows and macOS were checked by hand before #264: a Zode with a wildcard `self_addr` starts, joins through
+start (#255) and again after its first topology acknowledgement under a VSS registration (#287). Windows and macOS were checked by hand before #264: a Zode with a wildcard `self_addr` starts, joins through
 the relay and is known at its real local address (`windows-zode-test.md` and
 `macos-zode-test.md`, section 2 "a Zode with a wildcard address", with the
 results under Findings). Network-change runs on those two hosts are
@@ -1930,7 +1979,7 @@ J2; ROUTING.md, "Substrate address changes"). The merge set is
 zl-zpr-vsapi#8, zl-zpr-common#17 (tag `zl-v0.32.0-zodes.6`),
 zl-zpr-visaservice#73 (pre-release `v0.22.0-zodes.11`), zl-zpr-core#139,
 zl-zpr-compiler#28 (common pin only), org-zpr/zipline#289 (package 2.0.9),
-zl-zpr-demo#11 and this document (pd plan p56).
+zl-zpr-demo#11 and this document.
 
 | Concern | Location |
 |---|---|
@@ -2094,12 +2143,12 @@ What the real machines showed beyond the netns test:
 Built in zl-zpr-core#128; no visa-service change. The design decision is "A
 Zode enforces visa expiry when it matches a flow, with no sweep" above.
 
-**The root cause** (pd plan p50, t300, reproduced on two Linux Zodes):
+**The root cause** (reproduced on two Linux Zodes):
 `ph` never enforced visa expiry when binding a flow (only J4's check of a
 bootstrap hand-off). `VisaTable::handle_expirations` had no
 production caller, and `match_traffic` did not check expiry. The visa
 service forgets a visa when it expires, so the revocations a rejoin or a
-link loss triggers (`end_previous_join`, `revoke_visas_over_link`) never
+link loss triggers (`journal::bootstrap`, `revoke_visas_over_link`) never
 include an expired one. A Zode kept matching every new flow to its expired
 copy. Once a next hop had lost its own copy (its link dropped, or it
 restarted), every bind was refused ("visa N not found", a refused `Stream
@@ -2117,7 +2166,7 @@ looks again, and the ejected visa's adapter streams are withdrawn;
 holds, without ejecting or fetching it. #274 then added the per-packet
 check and the sweep (next section). The same PR made
 a rebind superseded mid-flight an INFO line rather than a `RebindFailed`
-(J11, gate q5). On the real hosts that misleading warning had pointed the
+(J11, operator decision, 2026-11-18). On the real hosts that misleading warning had pointed the
 triage at J11.
 
 | Concern | Location (`core/`) |
@@ -2211,7 +2260,7 @@ visa removal (#283)".
 
 ### Visa expiry on the visa service's clock (#281)
 
-pd plan p88. The design decision is "Visa expiry is on the visa service's
+The design decision is "Visa expiry is on the visa service's
 clock" above. The visa service sets `vsNowMs` on every `ping` reply and on
 a successful `authenticate` reply (a refusal leaves it 0, which the Zode
 ignores). The Zode records `vsNowMs + 1 - sent_at` in milliseconds (the
@@ -2235,7 +2284,7 @@ unchanged: the visa service still refuses a Zode more than 180 s off.
 
 Built in org-zpr/zl-zpr-visaservice#72 (visa service pre-release
 `v0.22.0-zodes.10`, cut from its head `64df4c3`) and org-zpr/zl-zpr-core#138,
-pd plan p55. pd plan p54 found the gap while porting the
+for zl-zipline#284. The gap was found while porting the
 `dns-demo` to Zodes. After `demo-stop-ph web`, the visa service kept web's
 actor and its services for good, so CoreDNS kept answering `web.demo`. In
 the adapter era the docking node noticed a departed adapter and disconnected
@@ -2255,12 +2304,12 @@ scheduled only for a Zode that:
 
 The check records the actor's `zpr.session` and a token
 (`LinkStateTable::mark_departure`), then `remove_if_departed` sleeps
-`ZODE_DEPARTURE_GRACE`. After the sleep, under one topology guard
-(`TopoOps`), it removes the Zode only if all three of these hold:
+`ZODE_DEPARTURE_GRACE`. After the sleep it queues the Zode's removal, which
+the control journal's applier makes only if all three of these hold:
 
-1. Its token is still pending (`take_departure`).
-2. Its session is unchanged (`core_visas::require_current_session`). A
-   rejoin always stamps a new session, through `end_previous_join` on the
+1. Its token is still pending (`departure_pending`).
+2. Its session is unchanged (the disconnect names it). A
+   rejoin always stamps a new session, through the bootstrap operation (`journal::bootstrap`) on the
    relay's `requestBootstrapVisas` or any node `authenticate`, so a Zode that
    came back within the grace is kept, even before its new link is routable.
    A Zode that already disconnected fails this check too, and is left alone.
@@ -2268,17 +2317,19 @@ The check records the actor's `zpr.session` and a token
    last report is stale, but a link is up only while both ends report it so
    (rule 14), and the live end reports `down`.
 
-It then logs `Zode <addr>: every link down for 10s; removing it`, and runs
-`ConnectionControl::disconnect_locked` with `DisconnectReason::Timeout` under
-the same guard. This is the teardown `notify_disconnect` runs, so no removal
-code is new. The VSS worker is stopped after the guard is dropped, as
-`disconnect` does.
+In practice it queues a disconnect on the control journal
+(`journal::disconnect_session`, `DisconnectReason::Timeout`) that carries the
+check's token and the session it was scheduled for, and the applier makes
+all three checks in the removal's plan, so they stay atomic with it
+(docs/VS_CONTROL_JOURNAL.md); it takes the check when it removes the node. It logs
+`Zode <addr>: every link down for 10s; removed it` once it is applied. This is the teardown `notify_disconnect`
+queues, so no removal code is new.
 
 Three behaviours came out of the review of visaservice#72:
 
 - **A link coming up cancels the pending check**, whichever way it comes up:
   a report's refresh (`refresh_link`), an install (`install_router_link`) or a
-  policy pass (`revalidate_against_policy`) all call
+  policy install (`apply_policy_links`) all call
   `LinkStateTable::link_is_up`. So a link that recovers and drops again
   starts a new, full grace.
 - **Checks are coalesced per session.** A further loss in the same session
@@ -2297,7 +2348,7 @@ loss schedules finds no actor and does nothing. `VS2Command::Stop` lost its
 and then `stop()`, so there is **one deregistration path**
 (`do_notify_disconnect`).
 
-**Timing budget** (gate g193). A crash is noticed when the peers'
+**Timing budget** (operator decision, 2026-11-19). A crash is noticed when the peers'
 keep-alive gives up, about 9-12 s. Add the 10 s grace and one positive DNS
 cache period (the demo's 30 s), and a crashed service stops resolving
 within about 52 s, inside the 60 s that `test-dns.sh` section 3 allows. A
@@ -2309,14 +2360,14 @@ that is too long only keeps a departed Zode visible for longer.
 
 - **An actor-store error drops the check.** If reading the actor fails while
   scheduling the check, or the session check after the grace fails for a
-  store error, no removal happens and nothing retries (gate g195 q2). Only a
+  store error, no removal happens and nothing retries (operator decision, 2026-11-19). Only a
   later link report about that Zode schedules another check.
 - **A Zode that leaves while the visa service is down is never removed.** A
   restart restores its actor but schedules no check, since only a link
   report does that. A startup sweep would fix it; it is not built.
 - **Links lost without a report start no check.** That covers a rejoin's
   teardown, which forgets the old link reports, and a policy change that
-  removes a link (gate g195 q2).
+  removes a link (operator decision, 2026-11-19).
 - **ph does not treat SIGHUP as a graceful stop.** dns-demo's
   `demo-stop-ph` kills ph's tmux session, so the demo exercises the crash
   path, not the deregistration.
@@ -2340,7 +2391,7 @@ inside its 60 s deadline.
 
 ### DLT reclaimed on visa removal (#283)
 
-Built in org-zpr/zl-zpr-core#144, pd plan p59, gate g214. Since #234 the
+Built in org-zpr/zl-zpr-core#144, operator decision, 2026-11-20. Since #234 the
 in-process adapter half of a Zode still uses its Dock Lookup Table (DLT) on
 every packet delivered to the local actor: `actor_input` takes the
 decompression classifier and the A2A key from it. An entry is inserted when
@@ -2368,7 +2419,7 @@ nothing is sent there (F5). The unbind goes out:
   the replaced egress and `rebind_granted` unbinds it. A rebind starts at
   the stream's ingress Zode, whose egress is never local today, so this only
   guards that invariant;
-- when a grant goes unused (gate g214 q4): `install_tether` unbinds the
+- when a grant goes unused (operator decision, 2026-11-20): `install_tether` unbinds the
   granted ID after an abandoned next-hop bind, a grant
   `requested_tether_granted` cannot bind (the requestor is gone, the bind
   is refused), and a refused J11 commit.
@@ -2385,7 +2436,7 @@ reclaimed too, but a link ID is never reused ("Link IDs are never reused",
 above), so a worker stops once its peer is gone and never serves a later
 peer in the same slot.
 
-**No DLT ID quarantine** (operator, gate g214). A packet can reach a reused
+**No DLT ID quarantine** (operator decision, 2026-11-20). A packet can reach a reused
 slot: the fast path copies the DLT ID out of the PFT entry, and the slot can
 be unbound and granted to another binding before the DLT lookup. Since
 zl-zipline#367 the reused slot has a new ID ("DLT IDs are never reused",
@@ -2413,7 +2464,7 @@ could cause with a short body on a valid stream. See SECURITY_MODEL.md,
 **Removed:** `DockLookupTable::clear` and `EndpointLookupTable::clear`, dead
 since #234 dropped their only caller, and the "remote dock" wording on
 `bind_egress_stream`. Graceful Zode shutdown (process exit frees the table)
-and an occupancy counter are out of scope (gate g214 q6, q7).
+and an occupancy counter are out of scope (operator decision, 2026-11-20).
 
 | Concern | Location (`core/adapter/ph/src/`) |
 |---|---|
@@ -2475,10 +2526,10 @@ between answered pings.
   revoked locally, as F3 does for a link lost during a bind.
 - **#258** an index of the visa-table bindings by five-tuple, so a supersede
   finds the bindings to move in O(1). Today an insert skips the scan in O(1)
-  when this Zode holds no other visa for the five-tuple (gate g98), and scans
+  when this Zode holds no other visa for the five-tuple (operator decision, 2026-11-13), and scans
   the bindings otherwise.
 - **#335 (not planned)** end-to-end authentication of both ends of the VS-API
-  and VSS connections. Since gate g100 their TLS is the only end-to-end
+  and VSS connections. Since an operator decision of 2026-11-13 their TLS is the only end-to-end
   protection of a node's traffic to and from the visa service: its core visas
   carry no A2A keys. Not needed while the visa service runs on the relay and
   the relay is the only transit node; a second transit node, or the visa

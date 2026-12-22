@@ -4,6 +4,7 @@
 use dashmap::DashMap;
 use libeval::actor::Actor;
 use libeval::attribute::key;
+use libeval::policy::Policy;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -26,13 +27,28 @@ pub struct ActorMgr {
     actor_db: db::ActorRepo,
     node_db: db::NodeRepo,
     counters: Arc<Counters>,
-    connection_table: Arc<DashMap<IpAddr, IpAddr>>, // adapter_zpr_addr -> docking_node_zpr_addr
+    /// adapter_zpr_addr -> where the adapter is docked.
+    connection_table: Arc<DashMap<IpAddr, Docking>>,
 
     /// Maps AAA address → (docking_node, expiry). Registered on the request side when an
     /// unauthenticated adapter contacts an auth service. Looked up on the response side to
     /// find the correct docking node (which differs from job.requesting_node in multi-node
     /// setups). Evicted when the adapter authenticates or on lazy expiry at lookup time.
     aaa_table: DashMap<IpAddr, (IpAddr, SystemTime)>,
+}
+
+/// Where an adapter is docked, and which docking it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Docking {
+    /// The node the adapter is docked at.
+    pub node: IpAddr,
+    /// The adapter's session epoch: the log position of the connect that
+    /// docked it (`journal::connect`), which is also its `zpr.session`. An
+    /// adapter that docks again at the same address, at the same node or
+    /// another, has a later one, so a decision about one docking can tell it
+    /// from a later one, across a restart too. 0 for a docking no connect
+    /// made: the visa service's own adapter, before its dock joins.
+    pub epoch: u64,
 }
 
 pub struct ServiceDetail {
@@ -137,7 +153,7 @@ impl ActorMgr {
             match self.node_db.get_connected_adapters(node_addr).await {
                 Ok(adapters) => {
                     for adapter_addr in adapters {
-                        self.connection_table.insert(adapter_addr, *node_addr);
+                        self.dock(adapter_addr, *node_addr, self.session_epoch(&adapter_addr));
                     }
                 }
                 Err(StoreError::NotFound(_)) => {
@@ -174,15 +190,27 @@ impl ActorMgr {
     /// `main`'s `teardown_culled_nodes` only AFTER the node's docked adapters
     /// have been torn down (PR #46 review) — the connected-adapters set is the
     /// only durable record of those adapters, so deleting it earlier would
-    /// strand them if startup crashed before the teardown. Idempotent: both
-    /// removals are key deletions, so re-running after a partial failure is
-    /// safe.
+    /// strand them if startup crashed before the teardown. Both removals are
+    /// one transaction, and key deletions, so the next start re-culls a node
+    /// whose removal failed. See [db::HeldActorWrites::commit] for a failed
+    /// commit.
     pub async fn finish_cull(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
-        self.remove_actor_by_zpr_addr(node_addr).await?;
-        self.remove_node(node_addr).await?;
+        let held = self.actor_db.hold().await;
+        let removal = held.plan_removal(std::slice::from_ref(node_addr));
+        held.commit(
+            removal,
+            db::NodeRepo::removal_ops(node_addr),
+            &self.counters,
+        )
+        .await?;
+        self.forget_node(node_addr);
         Ok(())
     }
 
+    /// Test fixture: write the node `actor`, its node record and its
+    /// last-seen time, replacing what is stored for it unless `reconnect`,
+    /// as a join commits them (`journal::join`).
+    #[cfg(test)]
     pub async fn add_node(
         &self,
         actor: &Actor,
@@ -232,39 +260,25 @@ impl ActorMgr {
         Ok(())
     }
 
-    // TODO: This probably updates too much ... all we really need is to update the attributes.
-    // Only called from refresh_and_persist_actor, after an attribute refresh: from the
-    // visa request path and from the attribute reconcile sweep in event_mgr.
+    /// Write `actor` over the record at its address, outside the journal.
+    /// Test-only: sets an actor up for a test; an operation writes actors
+    /// through the held writes ([crate::db::HeldActorWrites]).
+    #[cfg(test)]
     pub async fn update_actor(
         &self,
         actor: &Actor,
         policy_service_names: &HashSet<String>,
     ) -> Result<(), ServiceError> {
-        self.update_actor_then(actor, policy_service_names, |_| {})
-            .await
-    }
-
-    /// As [Self::update_actor], with the post-commit step `after`, which runs
-    /// in the detached write task whatever the outcome, so a cancelled caller
-    /// cannot skip it (zl-zipline#327). It must be synchronous and in-memory
-    /// only; see [db::ActorRepo::update_actor_then].
-    pub async fn update_actor_then(
-        &self,
-        actor: &Actor,
-        policy_service_names: &HashSet<String>,
-        after: impl FnOnce(bool) + Send + 'static,
-    ) -> Result<(), ServiceError> {
         self.actor_db
-            .update_actor_then(actor, policy_service_names, &self.counters, after)
+            .update_actor(actor, policy_service_names, &self.counters)
             .await?;
         Ok(())
     }
 
     /// Rebuild the `host:<NAME>` hostname-claim index from persisted actor
-    /// attributes against `policy_service_names` (zipline#53, PR #24 review).
-    /// Called at startup (backfill for actors persisted before the index
-    /// existed) and on policy install (a new policy service name evicts a
-    /// matching held hostname).
+    /// attributes against `policy_service_names` (zipline#53, PR #24 review),
+    /// at startup: a backfill for actors persisted before the index existed
+    /// (see [db::ActorRepo::reconcile_hostname_claims]).
     pub async fn reconcile_hostname_claims(
         &self,
         policy_service_names: &HashSet<String>,
@@ -275,27 +289,86 @@ impl ActorMgr {
         Ok(())
     }
 
-    /// Use [ActorMgr::remove_actor_by_zpr_addr] to remove actor records which apply to both nodes and adapters.
-    /// Use this function here in addition to remove node state.
-    ///
-    /// Also updates our internal connection table.
+    /// Remove the node record of the node at `node_addr` and forget its
+    /// in-memory state ([Self::forget_node]). A test fixture: the journal's
+    /// operations and the startup cull ([Self::finish_cull]) remove a node
+    /// together with its actor record.
+    #[cfg(test)]
     pub async fn remove_node(&self, node_addr: &IpAddr) -> Result<(), ServiceError> {
         self.node_db.remove_node(node_addr).await?;
-
-        // Remove any connections that point to this node.  Could be slow to iterate if
-        // this is large, so this is run in spawn_blocking to avoid blocking the async runtime.
-        tokio::task::spawn_blocking({
-            let connection_table_ptr = self.connection_table.clone();
-            let node_addr = *node_addr;
-            move || {
-                connection_table_ptr.retain(|_, v| v != &node_addr);
-            }
-        })
-        .await
-        .unwrap();
-
-        self.counters.remove_node_info(node_addr);
+        self.forget_node(node_addr);
         Ok(())
+    }
+
+    /// Forget the in-memory state of the node at `node_addr` once its node
+    /// record is gone: the connection table's entries of the adapters docked at
+    /// it, and its counters.
+    pub fn forget_node(&self, node_addr: &IpAddr) {
+        self.connection_table.retain(|_, v| v.node != *node_addr);
+        self.counters.remove_node_info(node_addr);
+    }
+
+    /// The adapters docked at the node at `node_addr`, from the connection
+    /// table (loaded from the nodes' connected-adapter sets at startup).
+    pub fn adapters_docked_at(&self, node_addr: &IpAddr) -> Vec<IpAddr> {
+        self.connection_table
+            .iter()
+            .filter(|entry| entry.value().node == *node_addr)
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
+    /// Forget what memory holds of a node's previous session once a fresh
+    /// (`ctype=Reset`) join of it has committed: the dockings of the adapters
+    /// the join tore down (`removed`), and the node's counters.
+    pub fn forget_reset_node(&self, node_addr: &IpAddr, removed: &[IpAddr]) {
+        for adapter in removed {
+            self.connection_table.remove(adapter);
+        }
+        self.counters.remove_node_info(node_addr);
+    }
+
+    /// Record that the adapter at `adapter_addr` is docked at `node_addr`, in
+    /// the session `epoch` ([Docking::epoch]).
+    pub(crate) fn dock(&self, adapter_addr: IpAddr, node_addr: IpAddr, epoch: u64) {
+        self.connection_table.insert(
+            adapter_addr,
+            Docking {
+                node: node_addr,
+                epoch,
+            },
+        );
+    }
+
+    /// The session epoch the actor at `addr` carries (its `zpr.session`), or
+    /// 0 if it carries none or is not there.
+    fn session_epoch(&self, addr: &IpAddr) -> u64 {
+        self.actor_db
+            .get_actor_by_zpr_addr(addr)
+            .ok()
+            .and_then(|actor| {
+                crate::connection_control::actor_session(&actor).and_then(|s| s.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    /// Where the adapter at `adapter_addr` is docked, and which docking it is.
+    pub fn docking_of(&self, adapter_addr: &IpAddr) -> Option<Docking> {
+        self.connection_table
+            .get(adapter_addr)
+            .map(|entry| *entry.value())
+    }
+
+    /// Forget that the adapter at `adapter_addr` is docked anywhere, once the
+    /// op from [db::NodeRepo::undock_op] has landed.
+    pub fn forget_docking(&self, adapter_addr: &IpAddr) {
+        self.connection_table.remove(adapter_addr);
+    }
+
+    /// Hold off every other actor write, for a transaction the caller commits
+    /// itself ([db::HeldActorWrites]): the journal's applier.
+    pub async fn hold_actor_writes(&self) -> db::HeldActorWrites {
+        self.actor_db.hold().await
     }
 
     /// Update the last-seen time for given node.
@@ -311,16 +384,7 @@ impl ActorMgr {
         Ok(self.node_db.get_last_seen_time(node_addr).await?)
     }
 
-    /// Update vss socket for given node in the DB.
-    pub async fn set_node_vss(
-        &self,
-        node_addr: &IpAddr,
-        vss: &SocketAddr,
-    ) -> Result<(), ServiceError> {
-        self.node_db.set_node_vss(node_addr, vss).await?;
-        Ok(())
-    }
-
+    /// The VSS socket the node at `node_addr` registered, if any.
     pub async fn get_node_vss(
         &self,
         node_addr: &IpAddr,
@@ -329,8 +393,12 @@ impl ActorMgr {
         Ok(vss)
     }
 
-    /// Add an adapter that is connected to a node.
-    /// Also updates our in-memory connection table.
+    /// Test fixture: add an adapter that is connected to a node, and dock it
+    /// in a docking of its own, as a connect does in one commit
+    /// (`journal::connect`). Its docking epoch is its `zpr.session` if it
+    /// carries one, else a fresh one from a test-only counter that no log
+    /// position reaches.
+    #[cfg(test)]
     pub async fn add_adapter_via_node(
         &self,
         actor: &Actor,
@@ -372,8 +440,12 @@ impl ActorMgr {
             .add_connected_adater(connected_to_node, adapter_addr)
             .await?;
 
-        self.connection_table
-            .insert(*adapter_addr, *connected_to_node);
+        static FIXTURE_EPOCHS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1 << 62);
+        let epoch = crate::connection_control::actor_session(actor)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| FIXTURE_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        self.dock(*adapter_addr, *connected_to_node, epoch);
 
         Ok(())
     }
@@ -404,11 +476,10 @@ impl ActorMgr {
         Ok(())
     }
 
-    /// Hack: this sets the docking node for the visa service adapter.
-    /// TODO: Need a better way to do this. Perhaps talking to the local adapter directly? Perhaps our docking
-    /// node can send a message over the vsapi (like a connection_request?).
-    ///
-    /// See https://github.com/org-zpr/zpr-visaservice/issues/195
+    /// Test fixture: record the visa service's adapter as docked at
+    /// `node_zpr_addr`, as a join of the first node does (the docking hack in
+    /// `journal::join`, zpr-visaservice#195).
+    #[cfg(test)]
     pub async fn hack_set_vs_docking_node(
         &self,
         node_zpr_addr: &IpAddr,
@@ -418,13 +489,13 @@ impl ActorMgr {
             .add_connected_adater(node_zpr_addr, &vs_zpr_addr)
             .await?;
 
-        self.connection_table.insert(vs_zpr_addr, *node_zpr_addr);
+        self.dock(vs_zpr_addr, *node_zpr_addr, 0);
         Ok(())
     }
 
-    /// A read-only handle on the actor store: for a caller that must settle
-    /// actor writes in flight ([db::ActorReader::settle]), and for tests that
-    /// build a replacement policy manager over an existing assembly.
+    /// A read-only handle on the actor store: for readers of the image, and
+    /// for tests that build a replacement policy manager over an existing
+    /// assembly.
     pub fn actor_reader(&self) -> db::ActorReader {
         self.actor_db.reader()
     }
@@ -459,38 +530,24 @@ impl ActorMgr {
         Ok(self.actor_db.get_a2a_dh_pubkey_by_zpr_addr(zpra)?)
     }
 
-    /// Remove actor state from the database. If removing a node, also call [ActorMgr::remove_node].
-    ///
-    /// An adapter is also dropped from its docking node's persisted connections set, so
-    /// that set lists only adapters still docked there. A stale entry would let a later
-    /// teardown of that node (a Reset or a disconnect cascade) remove whichever actor
-    /// holds the address next, even one docked at another node (PR #45 review).
+    /// Remove the actor at `zpra` outside the journal, in one transaction:
+    /// its actor records and, for an adapter, its entry in its docking node's
+    /// persisted connections set, so that set lists only adapters still
+    /// docked there. A stale entry would let a later teardown of that node (a
+    /// Reset or a disconnect cascade) remove whichever actor holds the address
+    /// next, even one docked at another node (PR #45 review). For a node, use
+    /// [Self::finish_cull]. The startup cull's adapter teardown and test
+    /// fixtures use this; a running service removes actors through the
+    /// journal. See [db::HeldActorWrites::commit] for a failed commit.
     pub async fn remove_actor_by_zpr_addr(&self, zpra: &IpAddr) -> Result<(), ServiceError> {
-        self.remove_actor_by_zpr_addr_then(zpra, |_| {}).await
-    }
-
-    /// As [Self::remove_actor_by_zpr_addr], with the post-commit step `after`,
-    /// which runs in the detached removal task whatever the outcome and is
-    /// told whether the removal committed, so a cancelled caller cannot skip
-    /// it (zl-zipline#327). It must be synchronous and in-memory only; see
-    /// [db::ActorRepo::rm_actor_by_zpr_addr].
-    pub async fn remove_actor_by_zpr_addr_then(
-        &self,
-        zpra: &IpAddr,
-        after: impl FnOnce(bool) + Send + 'static,
-    ) -> Result<(), ServiceError> {
-        self.actor_db.rm_actor_by_zpr_addr(zpra, after).await?;
-        if let Some((_, node_addr)) = self.connection_table.remove(zpra) {
-            // The actor record is already gone, so report success either way; a
-            // leftover entry is logged rather than failing the removal.
-            if let Err(e) = self
-                .node_db
-                .remove_connected_adapter(&node_addr, zpra)
-                .await
-            {
-                warn!(target: ACTOR, "failed to drop adapter {zpra} from connections of node {node_addr}: {e}");
-            }
-        }
+        let undock = self
+            .docking_of(zpra)
+            .map(|docking| db::NodeRepo::undock_op(&docking.node, zpra));
+        let held = self.actor_db.hold().await;
+        let removal = held.plan_removal(std::slice::from_ref(zpra));
+        held.commit(removal, undock.into_iter().collect(), &self.counters)
+            .await?;
+        self.connection_table.remove(zpra);
         Ok(())
     }
 
@@ -498,13 +555,8 @@ impl ActorMgr {
     pub async fn get_adapters_connected_to_node(
         &self,
         node_addr: &IpAddr,
-    ) -> Result<Vec<IpAddr>, ServiceError> {
-        Ok(self
-            .node_db
-            .get_connected_adapters(node_addr)
-            .await?
-            .into_iter()
-            .collect())
+    ) -> Result<Vec<IpAddr>, StoreError> {
+        self.node_db.get_connected_adapters(node_addr).await
     }
 
     /// Get the node address that the actor is "docked" to.
@@ -527,9 +579,7 @@ impl ActorMgr {
     /// Docking node of an adapter identified by its ZPR address alone -- used where we
     /// have the address but no actor, e.g. the visa service's own adapter address.
     pub fn get_docking_node_for_adapter(&self, adapter_addr: &IpAddr) -> Option<IpAddr> {
-        self.connection_table
-            .get(adapter_addr)
-            .map(|entry| *entry.value())
+        self.docking_of(adapter_addr).map(|docking| docking.node)
     }
 
     /// Register the docking node for an AAA actor. Called on the request side when an
@@ -565,45 +615,6 @@ impl ActorMgr {
                 None
             }
         }
-    }
-
-    /// Get the list of authentication services to advertise to nodes: the
-    /// policy-declared off-net OIDC identity providers. They never appear in the
-    /// actor DB — they are not on the ZPR network — so the list comes from policy
-    /// alone.
-    pub async fn get_auth_services_list(
-        &self,
-        asm: Arc<Assembly>,
-    ) -> Result<Vec<ServiceDescriptor>, ServiceError> {
-        let mut services = Vec::new();
-        let pol = asm.policy_mgr.get_current();
-
-        for svc in pol.list_services_by_kind(ServiceType::Trusted(TS_API_OIDC.to_string())) {
-            let Some(record) = pol.trusted_service_by_id(&svc.id) else {
-                // trusted_service_definitions validated this at policy install.
-                continue;
-            };
-            let Some(cfg) = &record.oidc else {
-                continue; // same: rejected at install, fail soft here
-            };
-            services.push(ServiceDescriptor {
-                stype: zpr::vsapi_types::ServiceT::OidcAuthentication,
-                service_id: svc.id.clone(),
-                // An off-net identity provider is addressed by its issuer URL.
-                service_uri: cfg.issuer.clone(),
-                // Off-net services carry the unspecified address.
-                zpr_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                oidc: Some(OidcClientConfig {
-                    issuer: cfg.issuer.clone(),
-                    client_id: cfg.client_id.clone(),
-                    client_secret: cfg.client_secret.clone(),
-                    scopes: cfg.scopes.clone(),
-                    allow_offline_access: cfg.allow_offline_access,
-                }),
-            });
-        }
-
-        Ok(services)
     }
 
     pub async fn get_services_list(&self) -> Result<Vec<ServiceEntry>, ServiceError> {
@@ -699,9 +710,23 @@ impl ActorMgr {
         }
     }
 
-    pub async fn list_node_addrs(&self) -> Result<Vec<IpAddr>, ServiceError> {
-        let addrs = self.node_db.list_node_addrs().await?;
-        Ok(addrs)
+    /// The nodes of `node_addrs` that have a node record, in order, read in
+    /// one round trip.
+    pub async fn with_node_records(
+        &self,
+        node_addrs: &[IpAddr],
+    ) -> Result<Vec<IpAddr>, StoreError> {
+        let have = self.node_db.have_nodes(node_addrs).await?;
+        Ok(node_addrs
+            .iter()
+            .zip(have)
+            .filter_map(|(addr, has)| has.then_some(*addr))
+            .collect())
+    }
+
+    /// The addresses of the nodes with a node record.
+    pub async fn list_node_addrs(&self) -> Result<Vec<IpAddr>, StoreError> {
+        self.node_db.list_node_addrs().await
     }
 
     /// Return true if the actor exists and offers at least one on-net authentication
@@ -740,6 +765,40 @@ impl ActorMgr {
     }
 }
 
+/// The authentication services to advertise to nodes under `pol`: the
+/// policy-declared off-net OIDC identity providers. They never appear in the
+/// actor DB (they are not on the ZPR network), so the list comes from policy
+/// alone.
+pub fn auth_services_list(pol: &Policy) -> Vec<ServiceDescriptor> {
+    let mut services = Vec::new();
+    for svc in pol.list_services_by_kind(ServiceType::Trusted(TS_API_OIDC.to_string())) {
+        let Some(record) = pol.trusted_service_by_id(&svc.id) else {
+            // trusted_service_definitions validated this at policy install.
+            continue;
+        };
+        let Some(cfg) = &record.oidc else {
+            continue; // same: rejected at install, fail soft here
+        };
+        services.push(ServiceDescriptor {
+            stype: zpr::vsapi_types::ServiceT::OidcAuthentication,
+            service_id: svc.id.clone(),
+            // An off-net identity provider is addressed by its issuer URL.
+            service_uri: cfg.issuer.clone(),
+            // Off-net services carry the unspecified address.
+            zpr_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            oidc: Some(OidcClientConfig {
+                issuer: cfg.issuer.clone(),
+                client_id: cfg.client_id.clone(),
+                client_secret: cfg.client_secret.clone(),
+                scopes: cfg.scopes.clone(),
+                allow_offline_access: cfg.allow_offline_access,
+            }),
+        });
+    }
+
+    services
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -753,7 +812,7 @@ mod test {
 
     use bytes::Bytes;
     use libeval::policy::Policy;
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::IpAddr;
     use std::sync::Arc;
     use std::time::Duration;
     use zpr::policy::v1 as capnp_policy;
@@ -812,9 +871,6 @@ mod test {
             .unwrap();
         let loaded = mgr.get_actor_by_zpr_addr(&node_addr).await.unwrap();
         assert!(matches!(loaded, Some(a) if a.is_node()));
-
-        let vss_addr: SocketAddr = "[fd5a:5052::200]:4000".parse().unwrap();
-        mgr.set_node_vss(&node_addr, &vss_addr).await.unwrap();
     }
 
     #[tokio::test]
@@ -930,27 +986,12 @@ mod test {
         assert!(loaded.is_none());
     }
 
-    #[tokio::test]
-    async fn test_set_node_vss_missing_node() {
-        let mgr = make_mgr().await;
-        let node_addr: IpAddr = "fd5a:5052::8".parse().unwrap();
-        let vss_addr: SocketAddr = "[fd5a:5052::201]:4000".parse().unwrap();
-
-        let err = mgr.set_node_vss(&node_addr, &vss_addr).await.unwrap_err();
-        match err {
-            ServiceError::Store(StoreError::NotFound(_)) => {}
-            other => panic!("unexpected error: {:?}", other),
-        }
-    }
-
     /// A policy declaring an `api = "oidc"` trusted service yields an off-net IdP
     /// descriptor even though no actor provides the service: stype
     /// `OidcAuthentication`, `service_uri` = issuer, `zpr_addr` = `::`, and the
     /// `OidcClientConfig` carrying issuer/client_id/scopes.
     #[tokio::test]
     async fn test_auth_services_list_includes_oidc_descriptor() {
-        let mgr = make_mgr().await;
-
         let oidc_cfg = crate::test_helpers::make_test_oidc_config();
         let container_bytes = crate::test_helpers::make_oidc_policy(
             "google",
@@ -965,9 +1006,8 @@ mod test {
             .update_policy_from_container_bytes(container_bytes)
             .await
             .unwrap();
-        let asm = Arc::new(asm);
 
-        let services = mgr.get_auth_services_list(asm).await.unwrap();
+        let services = auth_services_list(&asm.policy_mgr.get_current());
         assert_eq!(services.len(), 1);
         let sdesc = &services[0];
         assert_eq!(sdesc.stype, zpr::vsapi_types::ServiceT::OidcAuthentication);
@@ -1356,10 +1396,7 @@ mod test {
         .unwrap();
 
         // Losing the node's actor record makes the reconnect's update fail.
-        mgr.actor_db
-            .rm_actor_by_zpr_addr(&node_addr, |_| {})
-            .await
-            .unwrap();
+        mgr.actor_db.rm_actor_by_zpr_addr(&node_addr).await.unwrap();
         assert!(
             mgr.add_node(&node_actor, true, &Default::default())
                 .await

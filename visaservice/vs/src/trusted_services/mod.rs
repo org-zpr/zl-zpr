@@ -1,9 +1,9 @@
 //! Trusted-service abstractions and implementations.
 
 use async_trait::async_trait;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+
+use crate::freshness::Identity;
+use std::time::{Duration, SystemTime};
 
 use libeval::attribute::{Attribute, AttributeSource, key};
 
@@ -40,43 +40,10 @@ pub(crate) const MIN_ATTRIBUTE_TTL: Duration = Duration::from_secs(60);
 const _: () =
     assert!(crate::config::ATTRIBUTE_REFRESH_AHEAD.as_secs() < MIN_ATTRIBUTE_TTL.as_secs());
 
-/// A revision no snapshot will ever carry (the counter is seeded above it). Recording
-/// it for an actor keeps a source relevant-and-stale, forcing a retry on the next
-/// request.
-pub const REVISION_NEVER: u64 = 0;
-
-/// The range the revision counter is seeded from at startup: never
-/// [REVISION_NEVER], and far below `u64::MAX`, so the counter cannot wrap however
-/// long the process runs.
-const REVISION_SEED_RANGE: std::ops::Range<u64> = (1 << 32)..(1 << 62);
-
-/// Process-wide source of snapshot revisions, seeded randomly at startup
-/// ([REVISION_SEED_RANGE]) so that revisions are unique across restarts: the
-/// revision persisted in an actor's claims stamp ([claims_stamp_key]) before a
-/// restart never equals a revision handed out after it, and the claims are
-/// withdrawn at the actor's first refresh, as the in-memory revision records of the
-/// queryable sources (reset on restart) force a refresh from those.
-static REVISION_COUNTER: LazyLock<AtomicU64> =
-    LazyLock::new(|| AtomicU64::new(rand::random_range(REVISION_SEED_RANGE)));
-
-/// Hand out the next process-wide trusted-service snapshot revision.
-pub(crate) fn next_revision() -> u64 {
-    REVISION_COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
-/// The key of the claims stamp for the trusted service `source`: the internal
-/// attribute recording the revision of `source` under which the credential
-/// carrying the actor's claims from `source` was validated. It lives in the
-/// reserved `zpr.` namespace, which neither a trusted service's mappings nor
-/// policy can write.
-pub(crate) fn claims_stamp_key(source: &str) -> String {
-    format!("zpr.claims_revision.{source}")
-}
-
 /// The key of the session anchor holding the provider subject (`sub`) the
 /// login whose claims from the OIDC provider `source` the actor carries
 /// authenticated: a renewal must present the same. Written, sourced and
-/// expiring with the claims and the claims stamp ([claims_stamp_key]).
+/// expiring with the claims.
 pub(crate) fn session_sub_key(source: &str) -> String {
     format!("zpr.session_sub.{source}")
 }
@@ -84,7 +51,7 @@ pub(crate) fn session_sub_key(source: &str) -> String {
 /// The key of the session anchor holding the `auth_time` (UNIX seconds) of the
 /// login whose claims from the OIDC provider `source` the actor carries: fixed
 /// for the session, a renewal must present the same. Written, sourced and
-/// expiring with the claims and the claims stamp ([claims_stamp_key]).
+/// expiring with the claims.
 pub(crate) fn session_auth_time_key(source: &str) -> String {
     format!("zpr.session_auth_time.{source}")
 }
@@ -92,7 +59,7 @@ pub(crate) fn session_auth_time_key(source: &str) -> String {
 /// The key of the session anchor holding the `iat` (UNIX seconds) of the latest
 /// token from the OIDC provider `source` whose claims the actor carries: a
 /// renewal must present a strictly newer one. Written, sourced and expiring
-/// with the claims and the claims stamp ([claims_stamp_key]).
+/// with the claims.
 pub(crate) fn session_iat_key(source: &str) -> String {
     format!("zpr.session_iat.{source}")
 }
@@ -171,8 +138,8 @@ pub(crate) fn derive_user_authority(
 }
 
 /// The base contract of every trusted service: it stamps its source id on what it
-/// vouches for, carries a revision, and withdraws everything it vouched for when the
-/// revision moves.
+/// vouches for, and can drop its cached data. Whether what an actor holds from it
+/// is current is decided by log positions (`crate::freshness`).
 ///
 /// Whether the service can also be asked for an arbitrary actor's attributes is a
 /// separate capability, [AttributeLookup], offered through [Self::lookup].
@@ -180,9 +147,6 @@ pub(crate) fn derive_user_authority(
 pub trait TrustedServiceInterface: Send + Sync {
     /// Drop cached attribute data so the next lookup fetches fresh data.
     async fn flush(&self) -> Result<(), ServiceError>;
-
-    /// Return the revision of the data the service currently serves.
-    fn current_revision(&self) -> u64;
 
     /// Return the stable source identifier stamped on this service's attributes.
     fn get_source_id(&self) -> &str;
@@ -212,30 +176,222 @@ pub trait AttributeLookup: Send + Sync {
         &self,
         identities: &[(String, String)],
     ) -> Result<Vec<Attribute>, ServiceError>;
+
+    /// The answer to [Self::get_attributes_for_actor], asked at `asked`,
+    /// with until when it holds ([Answer::valid_until]). The default reads
+    /// the store's answer lifetime after the lookup
+    /// ([Self::empty_answer_lifetime]); a store whose lifetime can change
+    /// between the two (a file store reloading its snapshot) answers both
+    /// from one read.
+    async fn get_answer_for_actor(
+        &self,
+        identities: &[(String, String)],
+        asked: SystemTime,
+    ) -> Result<Answer, ServiceError> {
+        let attrs = self.get_attributes_for_actor(identities).await?;
+        let lifetime = self.empty_answer_lifetime();
+        Ok(Answer::new(attrs, asked + lifetime))
+    }
+
+    /// How long, from now, an empty answer stays the store's answer: after
+    /// that, a record added for the actor may be vended, so the actor is
+    /// looked up again ([Answer::valid_until]). The default is the shortest
+    /// lifetime a declaration may configure ([MIN_ATTRIBUTE_TTL]): no store
+    /// holds an answer for less, so a store that does not say is asked again
+    /// too early, never too late.
+    fn empty_answer_lifetime(&self) -> Duration {
+        MIN_ATTRIBUTE_TTL
+    }
 }
 
-#[cfg(test)]
-mod revision_tests {
-    use super::*;
+/// One queryable trusted service's answer for an actor
+/// ([AttributeLookup::get_answer_for_actor]).
+#[derive(Debug, Clone)]
+pub struct Answer {
+    /// What it returned.
+    pub attrs: Vec<Attribute>,
+    /// Until when the answer holds: the soonest expiry of what it returned
+    /// or, for an empty answer, the end of the store's answer lifetime. Past
+    /// it, the actor is unknown as if it had been invalidated
+    /// (`crate::freshness`).
+    pub valid_until: SystemTime,
+}
 
-    /// Behaviour 14: revisions are seeded randomly at startup, so a revision
-    /// handed out by one run of the visa service is not handed out again
-    /// after a restart. A random seed lands far above the first few values a
-    /// counter starting at a fixed point would hand out, never on
-    /// [REVISION_NEVER], and with headroom left below `u64::MAX`.
-    #[test]
-    fn test_revisions_are_seeded_randomly() {
-        let revision = next_revision();
-        assert_ne!(revision, REVISION_NEVER);
-        assert!(
-            revision >= REVISION_SEED_RANGE.start,
-            "revision {revision} looks like an unseeded counter"
-        );
-        assert!(
-            revision < u64::MAX / 2,
-            "revision {revision} leaves no headroom"
-        );
+impl Answer {
+    /// The answer `attrs`, holding until the soonest of their expiries or,
+    /// if there are none, until `empty_until`.
+    pub fn new(attrs: Vec<Attribute>, empty_until: SystemTime) -> Self {
+        let valid_until = attrs
+            .iter()
+            .map(Attribute::get_expires)
+            .min()
+            .unwrap_or(empty_until);
+        Answer { attrs, valid_until }
     }
+}
+
+/// Whether `attr` is one of an actor's anchors (`crate::freshness`): an
+/// attribute no queryable trusted service vended, so it keys lookups and is
+/// carried over by an enrichment. The visa service's own attributes, and the
+/// claims of a service `credential` names (a credential-borne service the
+/// policy declares). An attribute of any other source, a queryable service
+/// or one the policy no longer declares, is not.
+pub(crate) fn is_anchor(attr: &Attribute, credential: impl Fn(&str) -> bool) -> bool {
+    attr.get_source() == libeval::attribute::SOURCE_ZPR || credential(attr.get_source())
+}
+
+/// Whether `source` is a credential-borne trusted service among `services`
+/// (one with no lookup, [TrustedServiceInterface::lookup]): the kind test of
+/// an enrichment and of what an enrichment must have used under a policy
+/// (`crate::attr_refresh::current_under`), so the two cannot drift.
+pub(crate) fn is_credential_borne(
+    services: &[std::sync::Arc<dyn TrustedServiceInterface>],
+    source: &str,
+) -> bool {
+    services
+        .iter()
+        .any(|service| service.get_source_id() == source && service.lookup().is_none())
+}
+
+/// The lookup identities of the anchors among `attrs` ([is_anchor]) under
+/// the policy's `lookup_keys` ([lookup_identities]), each with the source
+/// that issued it, sorted: what an enrichment asks by ([asked_by]), and what
+/// an actor's stamp must have been asked by to be fresh (`crate::freshness`).
+pub(crate) fn anchor_identities<'a>(
+    lookup_keys: &[&str],
+    attrs: impl Iterator<Item = &'a Attribute>,
+    credential: impl Fn(&str) -> bool,
+) -> Vec<Identity> {
+    let mut identities: Vec<Identity> = attrs
+        .filter(|attr| is_anchor(attr, &credential))
+        .flat_map(|attr| {
+            lookup_identities(lookup_keys, std::iter::once(attr))
+                .into_iter()
+                .map(|(key, value)| (attr.get_source().to_string(), key, value))
+        })
+        .collect();
+    identities.sort_unstable();
+    identities
+}
+
+/// What a trusted service is asked by for `identities`: each `(key, value)`
+/// pair, without its issuer.
+pub(crate) fn asked_by(identities: &[Identity]) -> Vec<(String, String)> {
+    identities
+        .iter()
+        .map(|(_, key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Enrich an actor whose anchors are `anchors` (`crate::freshness`): ask
+/// every queryable service among `services` by the lookup identities the
+/// anchors give under `lookup_keys` ([anchor_identities]), and derive the
+/// user authority the answers install ([derive_user_authority]): a service
+/// vending `user.*` attributes is the authority, unless an anchor or an
+/// earlier service in `services` already is (zipline#26). The enrichment is
+/// stamped with `fetched_at`, the position the journal had applied before
+/// the caller read the policy and the anchors. The one path by which a
+/// queryable service is asked: connect, join, reauthorize and the refresher
+/// all enrich, so no lookup is keyed on what a service vended.
+///
+/// The enrichment holds until the soonest validity of the answers and of
+/// the credential-borne claims among its lookup identities: past a claim's
+/// expiry the key it was asked by is not vouched for.
+///
+/// The visa service's own actor (its anchors carry the visa service's CN as
+/// the visa service's own attribute) is never looked up: its enrichment asks
+/// nothing, so a trusted service's outage does not keep it from authorizing
+/// itself (`crate::attr_refresh::never_looked_up`).
+///
+/// ## Errors
+/// [ServiceError::AttributesIndeterminate] if a service fails, whole:
+/// unknown means no, never "nothing", since some policy conditions are
+/// satisfied by a missing attribute. Also if a service is to be asked and a
+/// lookup identity is a claim of a credential-borne service that has
+/// expired: no lookup is made with it.
+pub(crate) async fn enrich(
+    services: &[std::sync::Arc<dyn TrustedServiceInterface>],
+    lookup_keys: &[&str],
+    anchors: &[Attribute],
+    fetched_at: u64,
+) -> Result<crate::freshness::Enrichment, ServiceError> {
+    let is_vs = anchors.iter().any(|attr| {
+        attr.get_source() == libeval::attribute::SOURCE_ZPR
+            && attr.get_key() == key::CN
+            && attr.get_value().iter().any(|cn| cn == crate::config::VS_CN)
+    });
+    if is_vs {
+        return Ok(crate::freshness::Enrichment {
+            fetched_at,
+            ..Default::default()
+        });
+    }
+    let credential = |source: &str| is_credential_borne(services, source);
+    let identities = anchor_identities(lookup_keys, anchors.iter(), credential);
+    let asks_any = services.iter().any(|service| service.lookup().is_some());
+    let identity_claims: Vec<&Attribute> = anchors
+        .iter()
+        .filter(|attr| {
+            credential(attr.get_source())
+                && identities
+                    .iter()
+                    .any(|(source, key, _)| source == attr.get_source() && key == attr.get_key())
+        })
+        .collect();
+    if let Some(expired) = identity_claims
+        .iter()
+        .filter(|_| asks_any)
+        .find(|attr| attr.is_expired())
+    {
+        return Err(ServiceError::AttributesIndeterminate(format!(
+            "the lookup identity {} has expired",
+            expired.get_key()
+        )));
+    }
+    let mut authority = anchors
+        .iter()
+        .find(|attr| attr.get_key() == key::USER_AUTHORITY)
+        .and_then(|attr| attr.get_value().first().cloned());
+    let asked = SystemTime::now();
+    let mut enrichment = crate::freshness::Enrichment {
+        fetched_at,
+        identities,
+        ..Default::default()
+    };
+    for (source, answer) in TrustedServicesMgr::get_attributes_for_actor_from(
+        services,
+        &asked_by(&enrichment.identities),
+        asked,
+    )
+    .await
+    {
+        let answer = answer.map_err(|e| {
+            ServiceError::AttributesIndeterminate(format!(
+                "trusted service {source} lookup failed: {e}"
+            ))
+        })?;
+        // Recomputed per service, so the first vouching service in `services`
+        // order wins.
+        if let Some(derived) = derive_user_authority(&source, &answer.attrs, authority.as_deref()) {
+            authority = Some(source.clone());
+            enrichment.attrs.push(derived);
+        }
+        enrichment.attrs.extend(answer.attrs);
+        enrichment.valid_until = Some(
+            enrichment
+                .valid_until
+                .map_or(answer.valid_until, |held| held.min(answer.valid_until)),
+        );
+        enrichment.sources.push(source);
+    }
+    enrichment.sources.sort_unstable();
+    enrichment.valid_until = enrichment.valid_until.map(|valid_until| {
+        identity_claims
+            .iter()
+            .map(|attr| attr.get_expires())
+            .fold(valid_until, SystemTime::min)
+    });
+    Ok(enrichment)
 }
 
 #[cfg(test)]
@@ -377,5 +533,122 @@ mod derive_tests {
                 .count(),
             1
         );
+    }
+
+    /// A store vending `attrs` from `source` whatever it is asked, recording
+    /// the identities it was asked by, or failing.
+    struct Store {
+        source: &'static str,
+        attrs: Vec<Attribute>,
+        fail: bool,
+        asked: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl AttributeLookup for Store {
+        async fn get_attributes_for_actor(
+            &self,
+            identities: &[(String, String)],
+        ) -> Result<Vec<Attribute>, ServiceError> {
+            *self.asked.lock().unwrap() = identities.to_vec();
+            if self.fail {
+                return Err(ServiceError::TrustedServiceInit("down".into()));
+            }
+            Ok(self.attrs.clone())
+        }
+    }
+
+    #[async_trait]
+    impl TrustedServiceInterface for Store {
+        async fn flush(&self) -> Result<(), ServiceError> {
+            Ok(())
+        }
+
+        fn get_source_id(&self) -> &str {
+            self.source
+        }
+
+        fn lookup(&self) -> Option<&dyn AttributeLookup> {
+            Some(self)
+        }
+    }
+
+    /// A store named `source` vending `attrs`, failing if `fail`.
+    fn store(source: &'static str, attrs: Vec<Attribute>, fail: bool) -> std::sync::Arc<Store> {
+        std::sync::Arc::new(Store {
+            source,
+            attrs,
+            fail,
+            asked: Default::default(),
+        })
+    }
+
+    /// The enrichment asks every queryable store by the anchors' lookup
+    /// identities alone, derives the user authority from the first store
+    /// vending `user.*`, holds until the soonest expiry, and fails whole if
+    /// one store fails.
+    #[tokio::test]
+    async fn test_enrich_asks_every_store_by_the_anchors() {
+        let hr = store("hr", vec![attr("hr", "user.dept", "eng", 60)], false);
+        let badges = store(
+            "badges",
+            vec![attr("badges", "device.badge", "b", 600)],
+            false,
+        );
+        let services: Vec<std::sync::Arc<dyn TrustedServiceInterface>> =
+            vec![hr.clone(), badges.clone()];
+        let anchors = vec![
+            Attribute::builder(key::CN).value("dev"),
+            attr("hr", "user.sub", "vended", 600),
+        ];
+        let enrichment = enrich(&services, &[key::CN, "user.sub"], &anchors, 7)
+            .await
+            .unwrap();
+        let by = vec![(key::CN.to_string(), "dev".to_string())];
+        assert_eq!(
+            *hr.asked.lock().unwrap(),
+            by,
+            "a vended attribute keys nothing"
+        );
+        assert_eq!(*badges.asked.lock().unwrap(), by);
+        assert_eq!(asked_by(&enrichment.identities), by);
+        assert_eq!(enrichment.fetched_at, 7);
+        assert_eq!(enrichment.sources, ["badges", "hr"]);
+        let authority = enrichment
+            .attrs
+            .iter()
+            .find(|attr| attr.get_key() == key::USER_AUTHORITY)
+            .expect("derived");
+        assert_eq!(authority.get_value(), ["hr"]);
+        let soonest = hr.attrs[0].get_expires();
+        assert_eq!(enrichment.valid_until, Some(soonest));
+
+        let down = store("down", Vec::new(), true);
+        let services: Vec<std::sync::Arc<dyn TrustedServiceInterface>> = vec![hr, down];
+        assert!(matches!(
+            enrich(&services, &[key::CN], &anchors, 7).await,
+            Err(ServiceError::AttributesIndeterminate(_))
+        ));
+    }
+
+    /// No store is asked by a credential-borne claim that has expired.
+    #[tokio::test]
+    async fn test_enrich_refuses_an_expired_credential_identity() {
+        let hr = store("hr", Vec::new(), false);
+        let services: Vec<std::sync::Arc<dyn TrustedServiceInterface>> = vec![
+            hr.clone(),
+            crate::trusted_services::test_support::CredentialBorneService::new("idp"),
+        ];
+        let expired = Attribute::new(
+            "user.sub".to_string(),
+            vec!["alice".to_string()],
+            SystemTime::now() - Duration::from_secs(1),
+            "idp".to_string(),
+        );
+        assert!(matches!(
+            enrich(&services, &["user.sub"], &[expired], 1).await,
+            Err(ServiceError::AttributesIndeterminate(_))
+        ));
+        assert!(hr.asked.lock().unwrap().is_empty(), "no store is asked");
     }
 }

@@ -40,8 +40,9 @@ use crate::admin_apikeys::Permission;
 use crate::apikey::ApiKey;
 use crate::assembly::Assembly;
 use crate::counters::CounterType;
-use crate::db::{Obligation, Role};
+use crate::db::Role;
 use crate::error::ServiceError;
+use crate::journal::{OpId, Outcome, Reply, Requester};
 use crate::listeners::{
     ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
 };
@@ -76,6 +77,14 @@ struct RoleFilter {
 struct DenyFilter {
     since: Option<u64>,
     limit: Option<usize>,
+}
+
+/// Query args for `GET /admin/journal`: at most `limit` operations, before
+/// log position `before`.
+#[derive(Deserialize, Debug)]
+struct JournalQuery {
+    limit: Option<usize>,
+    before: Option<u64>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -139,12 +148,12 @@ fn rustls_tls_acceptor(key_file: &Path, cert_file: &Path) -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(cfg))
 }
 
-/// Check the passed API key. Returns the key's permission level and, for
-/// notify keys (zipline#79), its bound trusted-service id.
+/// Check the passed API key. Returns the key's permission level, for notify
+/// keys (zipline#79) its bound trusted-service id, and its owner.
 async fn validate_api_key(
     state: &SharedState,
     api_key: &str,
-) -> Result<(Permission, Option<String>), StatusCode> {
+) -> Result<(Permission, Option<String>, String), StatusCode> {
     let rstate = state.read().await;
 
     let apikey = ApiKey::parse(api_key).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -154,7 +163,7 @@ async fn validate_api_key(
         .admin_api_keys
         .lookup_permission_and_service(&apikey)
     {
-        Ok(Some((perm, service))) => Ok((perm, service)),
+        Ok(Some(granted)) => Ok(granted),
         Ok(None) => Err(StatusCode::UNAUTHORIZED),
         Err(e) => {
             error!(target: ADMIN, "error validating API key {}: {}", apikey.key_id_hex(), e);
@@ -168,6 +177,54 @@ async fn validate_api_key(
 /// [Permission] extension; only the notification endpoint reads it.
 #[derive(Clone)]
 struct ApiKeyServiceBinding(Option<String>);
+
+/// The owner of the presented API key, from its record. Inserted by
+/// [require_api_key]; the operations an admin request queues are asked for
+/// by it ([Requester::Admin]), and their identities are scoped to it
+/// ([operation_id]).
+#[derive(Clone)]
+struct ApiKeyOwner(String);
+
+/// The header in which an admin request that changes state may name its
+/// operation, so that a retry of it is recognised: the caller sends the same
+/// value again and gets the first attempt's outcome, whether or not that one
+/// landed before the reply was lost (`docs/VS_CONTROL_JOURNAL.md`, "Operation
+/// identities and replies"). The name is the one the IETF draft for
+/// idempotent HTTP requests uses.
+pub const OPERATION_ID_HEADER: &str = "Idempotency-Key";
+
+/// The longest name [OPERATION_ID_HEADER] may carry: room for a UUID and
+/// then some.
+pub const OPERATION_ID_MAX_LEN: usize = 64;
+
+/// The identity of the operation an admin request asks for, by the key of
+/// `owner`: the name in [OPERATION_ID_HEADER], scoped to `owner`
+/// ([OpId::of_admin]), or, with no such header, a new one, so a retry is not
+/// recognised. Checked before anything is queued.
+///
+/// ## Errors
+/// `400 Bad Request` for a name that is empty, longer than
+/// [OPERATION_ID_MAX_LEN], or has a character other than an ASCII letter or
+/// digit, `-`, `_` or `.`; or for the header given twice.
+fn operation_id(headers: &axum::http::HeaderMap, owner: &str) -> Result<OpId, StatusCode> {
+    let mut values = headers.get_all(OPERATION_ID_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(OpId::mint());
+    };
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let name = value.as_bytes();
+    let allowed = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.');
+    if name.is_empty() || name.len() > OPERATION_ID_MAX_LEN || !name.iter().all(allowed) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Every byte is ASCII, checked above.
+    Ok(OpId::of_admin(
+        owner,
+        std::str::from_utf8(name).expect("ASCII"),
+    ))
+}
 
 // Check the API key and if all good inserts a Permission (and the key's
 // service binding) as request extensions.
@@ -184,12 +241,14 @@ async fn require_api_key(
 
     // TODO: Add exponential backoff on unauthorizied requests.
 
-    let (perm, service) = validate_api_key(&state, api_key).await?;
+    let (perm, service, owner) = validate_api_key(&state, api_key).await?;
     req.extensions_mut().insert(perm);
     req.extensions_mut().insert(ApiKeyServiceBinding(service));
+    req.extensions_mut().insert(ApiKeyOwner(owner));
     Ok(next.run(req).await)
 }
 
+/// The admin API's router: every route, behind the API-key check, over `state`.
 fn admin_app(state: SharedState) -> Router {
     Router::new()
         .route("/admin/policies", get(get_policies))
@@ -223,11 +282,19 @@ fn admin_app(state: SharedState) -> Router {
         .route("/admin/authrevoke/{capture}", delete(remove_revoke))
         .route("/admin/network", get(get_network))
         .route("/admin/stats", get(get_stats))
+        .route("/admin/journal", get(get_journal))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
         ))
         .with_state(state.clone())
+}
+
+/// The admin router over `asm`, for tests that drive the admin API in process
+/// (the decision-test harness, `test_harness`).
+#[cfg(test)]
+pub(crate) fn router_for_tests(asm: Arc<Assembly>) -> Router {
+    admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(asm))))
 }
 
 /// How long the admin server waits for a request's headers: the first
@@ -412,9 +479,23 @@ async fn get_policy_by_id(asm: &Assembly, id: u64) -> Result<Json<PolicyBundle>,
     Ok(Json(bundle))
 }
 
+/// POST /admin/policies: install the policy in the bundle. One operation on
+/// the journal (`journal::install`), which may be named by
+/// [OPERATION_ID_HEADER]: it returns once the policy is installed, with every
+/// node, link and visa brought in line with it.
+///
+/// ## Errors
+/// `400` for a bundle that does not decode or an identity header that is not
+/// valid; `409` if another install landed after this one was prepared (it can
+/// be sent again, under a new identity); `422` when the identity was used
+/// before for another policy ([Reply::answers_install]); `500` if the policy
+/// cannot be prepared or the journal cannot take the operation, or it was
+/// refused for another reason.
 async fn install_policy(
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
     State(state): State<SharedState>,
+    headers: axum::http::HeaderMap,
     EJson(body): EJson<PolicyBundle>,
 ) -> Result<Json<ListEntry>, StatusCode> {
     if !perm.can_write() {
@@ -426,40 +507,46 @@ async fn install_policy(
         error!(target: ADMIN, "error decoding policy bundle: {}", e);
         StatusCode::BAD_REQUEST
     })?;
-
-    let rstate = state.read().await;
-    match rstate
-        .asm
-        .policy_mgr
-        .update_policy_from_container_bytes(container_bytes)
+    let phash = crate::loaded_policy::hash_container(&container_bytes).map_err(|e| {
+        error!(target: ADMIN, "cannot hash the policy container: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let id = operation_id(&headers, &owner.0)?;
+    let asm = state.read().await.asm.clone();
+    let committed = crate::journal::install(&asm, container_bytes, id, Requester::Admin(owner.0))
         .await
-    {
-        Ok(vinst) => {
-            info!(target: ADMIN, "policy updated successfully, new vinst={vinst}");
-            // The install recorded its revocation obligation before it committed
-            // (zl-zipline#289); start the reconciler pass that satisfies it.
-            rstate.asm.event_mgr.kick_reconcile();
+        .map_err(|e| {
+            error!(target: ADMIN, "failed to install the policy: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    match (committed.outcome, committed.reply) {
+        (_, reply)
+            if !reply
+                .as_ref()
+                .is_some_and(|reply| reply.answers_install(&phash)) =>
+        {
+            warn!(target: ADMIN, "operation {id} was used before for another request than this policy install");
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
         }
-        Err(e) => {
-            error!(target: ADMIN, "failed to update policy: {}", e);
-            // The policy write may have landed although it returned an error (a lost
-            // reply): the reconciler publishes it then, or drops the obligation of a
-            // write that never landed (zl-zipline#290). Kick it now rather than at
-            // the next sweeper tick.
-            rstate.asm.event_mgr.kick_reconcile();
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        (Outcome::Applied, Some(Reply::PolicyInstall { vinst, .. })) => {
+            info!(target: ADMIN, "policy installed, vinst={vinst:?}");
+            // What do we use as the policy identifier? In the future it may be
+            // possible to add policies without activating them, or, in a
+            // delegating model, to hold several for different domains. For now
+            // it is always identifier 0.
+            Ok(Json(ListEntry {
+                id: DEFAULT_POLICY_ID,
+            }))
         }
-    };
-    drop(rstate);
-
-    // what do we use as the policy identifier?
-    // In the future maybe it will be possible to add policies to system without activating them.
-    // In delegating model we mave have several policies installed for different domains.
-    // For now we punt on this and just use identifier 0.
-    let le = ListEntry {
-        id: DEFAULT_POLICY_ID,
-    };
-    Ok(Json(le))
+        (Outcome::Superseded(why), _) => {
+            warn!(target: ADMIN, "the policy install was superseded: {why}");
+            Err(StatusCode::CONFLICT)
+        }
+        (outcome, _) => {
+            error!(target: ADMIN, "the policy install ended as {outcome:?}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 /// Returns a list of visa IDs in ListEntry structs or empty list.
@@ -804,14 +891,15 @@ async fn build_node_record_brief(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // vss_port comes from the node DB VSS record, which outlives the worker
-    // (ping uses it to start a new one). in_sync comes from the live worker
-    // map, so an exited worker reads false (zipline#187).
+    // (a ping's resumption uses it to start a new one). in_sync comes from the
+    // node's registration and its worker, so an exited worker reads false
+    // (zipline#187).
     let vss_port = actor_mgr
         .get_node_vss(zpr_addr)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .map(|socket_addr| socket_addr.port());
-    let in_sync = asm.vss_mgr.has_live_worker(zpr_addr);
+    let in_sync = asm.node_topologies.has_live_worker(zpr_addr);
 
     Ok(NodeRecordBrief {
         pending_install,
@@ -1087,15 +1175,16 @@ async fn get_host(
     }))
 }
 
-/// DELETE /admin/services/{id}/cache — reload a trusted service's attribute data and
-/// reconcile against it: the actors behind live visas are refreshed and their visas
-/// re-checked, so no visa keeps relying on the old data.
+/// DELETE /admin/services/{id}/cache — reload a trusted service's attribute data
+/// and invalidate what every actor holds from it ([crate::journal::notice::flush]):
+/// the refreshes that follow revoke the visas the new data no longer allows, and
+/// those that have not landed by the change deadline revoke what relied on it.
 ///
-/// The reload is synchronous (its failure is reported to the caller); the reconciliation
-/// runs on the event worker, so success returns `202 Accepted` and the outcome shows up
-/// in the log rather than the response.
+/// `202 Accepted` once the invalidation is applied; `404` for a service the policy
+/// does not declare; `409` if policy installs kept replacing the store meanwhile.
 async fn flush_service_cache(
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
     State(state): State<SharedState>,
     EPath(svc_id): EPath<String>,
 ) -> StatusCode {
@@ -1104,42 +1193,27 @@ async fn flush_service_cache(
     }
     debug!(target: ADMIN, "DELETE /admin/services/{}/cache", svc_id);
 
-    // Clone the Arcs and drop the read guard before awaiting the flush.
-    let (ts_mgr, event_mgr, revocations) = {
-        let rstate = state.read().await;
-        (
-            rstate.asm.ts_mgr.clone(),
-            rstate.asm.event_mgr.clone(),
-            rstate.asm.revocations.clone(),
-        )
-    };
-    if !ts_mgr.has_source(&svc_id) {
-        return StatusCode::NOT_FOUND;
-    }
+    // Clone the Arc and drop the read guard before awaiting the flush.
+    let asm = state.read().await.asm.clone();
+    let flushed = crate::journal::notice::flush(&asm, &svc_id, Requester::Admin(owner.0)).await;
+    change_status(&svc_id, flushed)
+}
 
-    // The reloaded data can make live visas unacceptable: record the obligation
-    // durably before the reload, and hold its guard across it (zl-zipline#289). A
-    // failed record fails the request: nothing would re-check the visas.
-    let obligation = match revocations.begin(Obligation::attributes(Vec::new())).await {
-        Ok(guard) => guard,
-        Err(e) => {
-            error!(target: ADMIN, "could not record the revocation obligation for flushing {}: {}", svc_id, e);
-            return StatusCode::INTERNAL_SERVER_ERROR;
+/// The status of a change notice or flush of the trusted service `svc_id`
+/// that ended as `result`.
+fn change_status(svc_id: &str, result: Result<Outcome, ServiceError>) -> StatusCode {
+    match result {
+        Ok(Outcome::Applied) => StatusCode::ACCEPTED,
+        Ok(Outcome::Superseded(reason)) if reason == crate::journal::notice::NOT_DECLARED => {
+            StatusCode::NOT_FOUND
         }
-    };
-    let flushed = ts_mgr.flush_one(&svc_id).await;
-    drop(obligation);
-    // Kick whatever the outcome: a failed reload may have changed part of the data.
-    event_mgr.kick_reconcile();
-
-    match flushed {
-        Ok(()) => {
-            info!(target: ADMIN, "flushed trusted service {}, revalidation queued", svc_id);
-            StatusCode::ACCEPTED
+        Ok(outcome) => {
+            warn!(target: ADMIN, "change of trusted service {svc_id} not applied: {outcome:?}");
+            StatusCode::CONFLICT
         }
         Err(ServiceError::TrustedServiceNotFound(_)) => StatusCode::NOT_FOUND,
         Err(e) => {
-            error!(target: ADMIN, "error flushing trusted service {}: {}", svc_id, e);
+            error!(target: ADMIN, "error changing trusted service {}: {}", svc_id, e);
             StatusCode::INTERNAL_SERVER_ERROR
         }
     }
@@ -1179,15 +1253,17 @@ where
 /// changed (zipline#79, spec ATTRIBUTE_SERVICE.md contract 4).
 ///
 /// Body `{}`: everything changed — same effect as `DELETE .../cache`
-/// ([flush_service_cache]): reload the service and queue the reconcile.
+/// ([flush_service_cache]).
 ///
 /// Body `{"identities": [{"<zpr key>": "<value>"}, ...]}`: only the actors
-/// carrying a listed identity pair changed — forget those actors' recorded
-/// revision for this source ([crate::trusted_services::TrustedServicesMgr::forget_source_revision])
-/// and queue the reconcile; the service's own snapshot is NOT flushed (an
-/// attribute service pushing a notification vends current data already). A
-/// service that cannot be queried (OIDC) refuses this form with 400: it can
-/// only be flushed as a whole (zl-zipline#322).
+/// carrying a listed identity pair changed — what they hold from this source
+/// is invalidated, with a change deadline ([crate::journal::notice]); the
+/// service's own snapshot is NOT flushed (an attribute service pushing a
+/// notification vends current data already). A service that cannot be
+/// queried (OIDC) refuses this form with 400: it can only be flushed as a
+/// whole (zl-zipline#322). Each notice is an operation of its own identity:
+/// a flush's reload is not part of its operation (see
+/// [crate::journal::notice::flush]).
 ///
 /// Auth: `can_notify()` (notify and readwrite). A notify key is bound to one
 /// service id; a mismatch is 403 checked BEFORE the 404 existence check, so a
@@ -1195,6 +1271,7 @@ where
 async fn service_changed(
     Extension(perm): Extension<Permission>,
     Extension(binding): Extension<ApiKeyServiceBinding>,
+    Extension(owner): Extension<ApiKeyOwner>,
     State(state): State<SharedState>,
     EPath(svc_id): EPath<String>,
     body: axum::body::Bytes,
@@ -1236,25 +1313,15 @@ async fn service_changed(
         }
     };
 
-    // Clone the Arcs and drop the read guard before awaiting.
-    let (ts_mgr, event_mgr, actor_mgr, revocations) = {
-        let rstate = state.read().await;
-        (
-            rstate.asm.ts_mgr.clone(),
-            rstate.asm.event_mgr.clone(),
-            rstate.asm.actor_mgr.clone(),
-            rstate.asm.revocations.clone(),
-        )
-    };
+    // Clone the Arc and drop the read guard before awaiting.
+    let asm = state.read().await.asm.clone();
+    let by = Requester::Admin(owner.0);
 
-    // One read of the configured services answers both whether the source
-    // exists and whether it can be queried, so a concurrent policy install
-    // cannot fall between the two. A source whose attributes arrive with a
-    // credential (OIDC) keeps nothing per identity: an actor's claims from it
-    // carry the revision they were validated under, so it can be invalidated
-    // only as a whole (a flush moves its revision for every actor at once). A
-    // targeted notification is refused and changes nothing (zl-zipline#322).
-    let Some(queryable) = ts_mgr.source_is_queryable(&svc_id) else {
+    // A source whose attributes arrive with a credential (OIDC) keeps nothing
+    // per identity: its claims can be invalidated only as a whole, and only a
+    // renewal replaces them. A targeted notification is refused and changes
+    // nothing (zl-zipline#322).
+    let Some(queryable) = asm.ts_mgr.source_is_queryable(&svc_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if identities.is_some() && !queryable {
@@ -1266,80 +1333,21 @@ async fn service_changed(
             .into_response();
     }
 
-    // The changed data can make live visas unacceptable: record the obligation
-    // durably before marking anything stale, and hold its guard until the marks are
-    // done (zl-zipline#289). A failed record fails the request.
-    let obligation = match revocations.begin(Obligation::attributes(Vec::new())).await {
-        Ok(guard) => guard,
-        Err(e) => {
-            error!(target: ADMIN, "could not record the revocation obligation for the change to {}: {}", svc_id, e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let result = match identities {
+        // "Everything changed": same effect as DELETE .../cache.
+        None => crate::journal::notice::flush(&asm, &svc_id, by).await,
+        // Targeted: the service vends current data already, so nothing is
+        // reloaded; the actors carrying a listed pair are invalidated.
+        Some(identities) => {
+            let request = crate::journal::ServiceChanged {
+                source: svc_id.clone(),
+                identities: Some(identities),
+                flushed: None,
+            };
+            crate::journal::service_changed(&asm, OpId::mint(), request, by).await
         }
     };
-
-    match identities {
-        // "Everything changed": same effect as DELETE .../cache.
-        None => match ts_mgr.flush_one(&svc_id).await {
-            Ok(()) => {
-                info!(target: ADMIN, "trusted service {} reported change, flushed, queueing revalidation", svc_id);
-            }
-            Err(ServiceError::TrustedServiceNotFound(_)) => {
-                return StatusCode::NOT_FOUND.into_response();
-            }
-            Err(e) => {
-                error!(target: ADMIN, "error flushing trusted service {}: {}", svc_id, e);
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        },
-        // Targeted: forget the revision for each connected actor carrying a
-        // listed pair, so the reconcile re-queries exactly those actors.
-        Some(identities) => {
-            let actors = match actor_mgr.list_actors(None).await {
-                Ok(actors) => actors,
-                Err(e) => {
-                    error!(target: ADMIN, "error listing actors for change notification: {}", e);
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-            let mut forgotten = 0usize;
-            for (zpr_addr, _cn) in actors {
-                let actor = match actor_mgr.get_actor_by_zpr_addr(&zpr_addr).await {
-                    Ok(Some(actor)) => actor,
-                    // Departed mid-listing, or a load error: skip — a missed
-                    // actor stays lazily protected by the TTL refresh.
-                    Ok(None) => continue,
-                    Err(e) => {
-                        warn!(target: ADMIN, "error loading actor {} for change notification: {}", zpr_addr, e);
-                        continue;
-                    }
-                };
-                // The actor "carries" a listed pair when its stored attributes
-                // contain that exact key=value.
-                let carries = actor.attrs_iter().any(|attr| {
-                    identities.iter().any(|pairs| {
-                        pairs
-                            .get(attr.get_key())
-                            .is_some_and(|v| attr.get_value().iter().any(|av| av == v))
-                    })
-                });
-                if carries {
-                    ts_mgr.forget_source_revision(&zpr_addr, &svc_id);
-                    forgotten += 1;
-                }
-            }
-            info!(
-                target: ADMIN,
-                "trusted service {} reported change for {} identity pair(s); {} actor(s) marked stale, queueing revalidation",
-                svc_id,
-                identities.len(),
-                forgotten
-            );
-        }
-    }
-
-    drop(obligation);
-    event_mgr.kick_reconcile();
-    StatusCode::ACCEPTED.into_response()
+    change_status(&svc_id, result).into_response()
 }
 
 fn service_endpoints_to_string(endpoints: &[Scope]) -> String {
@@ -1374,23 +1382,13 @@ async fn get_revokes(
     }
     debug!(target: ADMIN, "GET /admin/authrevoke");
     let asm = state.read().await.asm.clone();
-    match crate::db::BootstrapDenylist::new(asm.state_db.clone())
+    let list: Vec<ListEntry> = asm
+        .denylist
         .list()
-        .await
-    {
-        Ok(mut entries) => {
-            entries.sort();
-            let list: Vec<ListEntry> = entries
-                .into_iter()
-                .map(|(id, _cn)| ListEntry { id })
-                .collect();
-            (StatusCode::OK, Json(list)).into_response()
-        }
-        Err(e) => {
-            error!(target: ADMIN, "failed to list the bootstrap denylist: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
+        .into_iter()
+        .map(|(id, _cn)| ListEntry { id })
+        .collect();
+    (StatusCode::OK, Json(list)).into_response()
 }
 
 /// GET /admin/authrevoke/{id} (zipline#136): the descriptor behind one
@@ -1408,11 +1406,8 @@ async fn get_revoke(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let asm = state.read().await.asm.clone();
-    match crate::db::BootstrapDenylist::new(asm.state_db.clone())
-        .cn_by_id(id)
-        .await
-    {
-        Ok(Some(cn)) => (
+    match asm.denylist.cn_by_id(id) {
+        Some(cn) => (
             StatusCode::OK,
             Json(AuthRevokeDescriptor {
                 ty: AUTHREVOKE_TYPE_BOOTSTRAP.to_string(),
@@ -1420,55 +1415,86 @@ async fn get_revoke(
             }),
         )
             .into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            error!(target: ADMIN, "failed to read the bootstrap denylist: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Queue the denylist change `change` as the operation the request names
+/// ([operation_id]), asked for by `owner`, and return what it did: its
+/// reply. A retry under the same identity gets the first attempt's reply,
+/// so the applier, not this handler, logs a change that took effect.
+///
+/// ## Errors
+/// `400` for an identity header that is not valid; `404` for a removal of
+/// an entry that does not exist; `422` when the identity was used before for
+/// another request ([Reply::answers]); `500` if the journal
+/// cannot take the operation or it was refused for another reason.
+async fn change_denylist(
+    asm: &Arc<Assembly>,
+    headers: &axum::http::HeaderMap,
+    owner: ApiKeyOwner,
+    change: crate::journal::Denylist,
+) -> Result<Reply, StatusCode> {
+    let id = operation_id(headers, &owner.0)?;
+    let committed =
+        crate::journal::change_denylist(asm, change.clone(), id, Requester::Admin(owner.0))
+            .await
+            .map_err(|e| {
+                error!(target: ADMIN, "the denylist change {change:?} was not carried out: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+    match (committed.outcome, committed.reply) {
+        (_, reply) if !reply.as_ref().is_some_and(|reply| reply.answers(&change)) => {
+            warn!(target: ADMIN, "operation {id} was used before for another request than {change:?}");
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
+        }
+        (Outcome::Applied, Some(reply)) => Ok(reply),
+        (Outcome::Rejected(why), _) if why == crate::journal::denylist::NO_SUCH_ENTRY => {
+            Err(StatusCode::NOT_FOUND)
+        }
+        (outcome, _) => {
+            error!(target: ADMIN, "the denylist change {change:?} ended as {outcome:?}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
 
 /// POST /admin/authrevoke/clear (zipline#136): empty the denylist. Returns
 /// the removed entries as `ListEntry` ids. Revoked keys become connectable
-/// again wherever policy still carries them.
+/// again wherever policy still carries them. One operation on the journal,
+/// which may be named by [OPERATION_ID_HEADER].
 async fn clear_revokes(
     State(state): State<SharedState>,
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     if !perm.can_write() {
         return StatusCode::FORBIDDEN.into_response();
     }
     debug!(target: ADMIN, "POST /admin/authrevoke/clear");
     let asm = state.read().await.asm.clone();
-    let denylist = crate::db::BootstrapDenylist::new(asm.state_db.clone());
-    let entries = match denylist.list().await {
-        Ok(entries) => entries,
-        Err(e) => {
-            error!(target: ADMIN, "failed to list the bootstrap denylist: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let change = crate::journal::Denylist::Clear;
+    match change_denylist(&asm, &headers, owner, change).await {
+        Ok(Reply::DenylistCleared { ids }) => {
+            debug!(target: ADMIN, "denylist clear replied: entries {ids:?}");
+            let removed: Vec<ListEntry> = ids.into_iter().map(|id| ListEntry { id }).collect();
+            (StatusCode::OK, Json(removed)).into_response()
         }
-    };
-    if let Err(e) = denylist.clear().await {
-        error!(target: ADMIN, "failed to clear the bootstrap denylist: {e}");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        Ok(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(status) => status.into_response(),
     }
-    let mut removed: Vec<ListEntry> = entries
-        .into_iter()
-        .map(|(id, cn)| {
-            info!(target: ADMIN, "bootstrap denylist cleared: cn {cn} may authenticate again");
-            ListEntry { id }
-        })
-        .collect();
-    removed.sort_by_key(|e| e.id);
-    (StatusCode::OK, Json(removed)).into_response()
 }
 
 /// DELETE /admin/authrevoke/{id} (zipline#136): remove one denylist entry —
 /// the explicit un-revocation. 400 for a non-numeric id, 404 for an unknown
-/// one.
+/// one. One operation on the journal, which may be named by
+/// [OPERATION_ID_HEADER].
 async fn remove_revoke(
     State(state): State<SharedState>,
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
+    headers: axum::http::HeaderMap,
     EPath(id): EPath<String>,
 ) -> impl IntoResponse {
     if !perm.can_write() {
@@ -1479,19 +1505,13 @@ async fn remove_revoke(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let asm = state.read().await.asm.clone();
-    match crate::db::BootstrapDenylist::new(asm.state_db.clone())
-        .remove(id)
-        .await
-    {
-        Ok(Some(cn)) => {
-            info!(target: ADMIN, "bootstrap denylist entry {id} removed: cn {cn} may authenticate again");
+    let change = crate::journal::Denylist::Remove { id };
+    match change_denylist(&asm, &headers, owner, change).await {
+        Ok(_) => {
+            debug!(target: ADMIN, "denylist removal replied: entry {id}");
             (StatusCode::OK, Json(ListEntry { id })).into_response()
         }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            error!(target: ADMIN, "failed to remove bootstrap denylist entry {id}: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+        Err(status) => status.into_response(),
     }
 }
 
@@ -1501,16 +1521,17 @@ async fn remove_revoke(
 const AUTHREVOKE_TYPE_BOOTSTRAP: &str = "bootstrap";
 
 /// POST /admin/authrevoke/{cn} (zipline#136): revoke a bootstrap
-/// authentication root. The CN goes on the persisted denylist — consulted by
-/// the connect and SS-renewal paths, surviving policy installs until
-/// explicitly removed — and every connected actor the key admitted is revoked
-/// immediately through the zipline#123 pipeline: nodes are disconnected with
-/// their docked adapters, adapters are revoked on their docking node and
-/// removed on the positive ack. A revocation the node did not ack is retried
-/// by the periodic sweep; the response lists only what was revoked now.
+/// authentication root. One operation on the journal, which may be named by
+/// [OPERATION_ID_HEADER]: its commit puts the CN on the denylist --
+/// consulted by every admission, surviving policy installs until explicitly
+/// removed -- and removes every actor the key admitted, a node with the
+/// adapters docked at it, revoking their visas (`journal::denylist`). The
+/// response lists the actors the key admitted that it removed.
 async fn add_revoke(
     State(state): State<SharedState>,
     Extension(perm): Extension<Permission>,
+    Extension(owner): Extension<ApiKeyOwner>,
+    headers: axum::http::HeaderMap,
     EPath(cn): EPath<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<AuthRevokeResult>, StatusCode> {
@@ -1532,30 +1553,18 @@ async fn add_revoke(
     }
 
     let asm = state.read().await.asm.clone();
-    let id = crate::db::BootstrapDenylist::new(asm.state_db.clone())
-        .add(&cn)
-        .await
-        .map_err(|e| {
-            error!(target: ADMIN, "failed to add {cn} to the bootstrap denylist: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    info!(target: ADMIN, "bootstrap key revoked for cn {cn} (denylist entry {id}); revoking admitted actors");
-
-    // Enforce immediately — no policy install, no reauth_deadline wait. The
-    // sweep covers every denylisted CN; report the actors revoked under THIS
-    // one. Deferred entries (VSS outage) are retried by the periodic sweep.
-    let stats = crate::auth_sweep::sweep_denylisted_actors(&asm).await;
-    let revoked: Vec<String> = stats
-        .revoked
-        .into_iter()
-        .filter(|(_, revoked_cn)| revoked_cn == &cn)
-        .map(|(addr, _)| addr.to_string())
-        .collect();
+    let change = crate::journal::Denylist::Add { cn: cn.clone() };
+    let Reply::DenylistAdded { id, revoked, .. } =
+        change_denylist(&asm, &headers, owner, change).await?
+    else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    debug!(target: ADMIN, "denylist add replied: cn {cn}, entry {id}, removed {revoked:?}");
     Ok(Json(AuthRevokeResult {
         id,
         ty: AUTHREVOKE_TYPE_BOOTSTRAP.to_string(),
         cn,
-        revoked,
+        revoked: revoked.iter().map(IpAddr::to_string).collect(),
     }))
 }
 
@@ -1699,6 +1708,24 @@ async fn get_stats(
     Ok(Json(Stats { stats: stat_map }))
 }
 
+/// Returns the control journal's kept operation summaries, newest first: up
+/// to `limit` ([crate::journal::PAGE_DEFAULT] if absent, at most
+/// [crate::journal::PAGE_MAX]) before log position `before`, with the current
+/// position and the queue depth (`docs/VS_CONTROL_JOURNAL.md`).
+async fn get_journal(
+    Extension(perm): Extension<Permission>,
+    State(state): State<SharedState>,
+    Query(q): Query<JournalQuery>,
+) -> Result<Json<admin_api_types::JournalPage>, StatusCode> {
+    if !perm.can_read() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    debug!(target: ADMIN, "GET /admin/journal limit={:?} before={:?}", q.limit, q.before);
+    let rstate = state.read().await;
+    let limit = q.limit.unwrap_or(crate::journal::PAGE_DEFAULT);
+    Ok(Json(rstate.asm.journal.page(limit, q.before)))
+}
+
 fn to_api_attribute(attr: &Attribute) -> ApiAttribute {
     ApiAttribute {
         key: attr.get_key().to_string(),
@@ -1722,7 +1749,7 @@ fn to_api_keyformat(kf: &KeyFormat) -> ApiKeyFormat {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     use super::*;
 
@@ -1741,7 +1768,7 @@ mod tests {
     use zpr::vsapi_types::{DenyCode, PacketDesc};
 
     use crate::admin_apikeys::{ApiKeyRecord, KeyStatus};
-    use crate::assembly::tests::{new_assembly_for_tests, new_assembly_with_event_rx};
+    use crate::assembly::tests::new_assembly_for_tests;
     use crate::test_helpers::{
         make_actor_with_services_defexp, make_adapter_actor_defexp, make_node_actor_defexp,
         make_oidc_only_adapter_defexp, make_peering, policy_with_peerings,
@@ -1767,7 +1794,10 @@ mod tests {
 
     /// Insert a test key with the given permission into the assembly's key store
     /// and return the key string to use in the X-API-Key header.
-    fn setup_test_api_key_with_perm(asm: &Arc<Assembly>, permission: Permission) -> String {
+    pub(crate) fn setup_test_api_key_with_perm(
+        asm: &Arc<Assembly>,
+        permission: Permission,
+    ) -> String {
         setup_test_api_key_full(asm, permission, None, 0xaabbccdd)
     }
 
@@ -1787,10 +1817,21 @@ mod tests {
         service: Option<String>,
         key_id: u32,
     ) -> String {
+        setup_test_api_key_owned(asm, permission, service, key_id, "test")
+    }
+
+    /// As [setup_test_api_key_full], for a key of `owner`.
+    fn setup_test_api_key_owned(
+        asm: &Arc<Assembly>,
+        permission: Permission,
+        service: Option<String>,
+        key_id: u32,
+        owner: &str,
+    ) -> String {
         let secret_bytes: [u8; 32] = (0u8..32).collect::<Vec<_>>().try_into().unwrap();
         let apikey = ApiKey::new(key_id, secret_bytes);
         let record = ApiKeyRecord {
-            owner: "test".to_string(),
+            owner: owner.to_string(),
             permission,
             status: KeyStatus::Active,
             created: "2026-01-01".to_string(),
@@ -1807,11 +1848,17 @@ mod tests {
     /// FakeResolver in the test assembly resolves it cleanly) at the minimum
     /// supported compiler version, for use as `install_policy` request input.
     fn make_valid_policy_bundle() -> PolicyBundle {
+        make_policy_bundle_version(1)
+    }
+
+    /// As [make_valid_policy_bundle], with the policy at `version`: bundles
+    /// of two versions carry different policies.
+    fn make_policy_bundle_version(version: u64) -> PolicyBundle {
         let mut msg = capnp::message::Builder::new_default();
         {
             let mut policy = msg.init_root::<zpr::policy::v1::policy::Builder>();
             policy.set_created("2026-01-01T00:00:00Z");
-            policy.set_version(1);
+            policy.set_version(version);
             policy.set_metadata("");
         }
         let mut inner = Vec::new();
@@ -1972,6 +2019,116 @@ mod tests {
         assert_eq!(curr.decode().unwrap(), bundle.decode().unwrap());
     }
 
+    /// POST /admin/policies with `bundle` through `app`, under the identity
+    /// `name` if given. Returns the status and the body.
+    async fn post_policy(
+        app: &Router,
+        api_key: &str,
+        bundle: &PolicyBundle,
+        name: Option<&str>,
+    ) -> (StatusCode, axum::body::Bytes) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/admin/policies")
+            .header("X-API-Key", api_key)
+            .header("Content-Type", "application/json");
+        if let Some(name) = name {
+            builder = builder.header(OPERATION_ID_HEADER, name);
+        }
+        let body = Body::from(serde_json::to_vec(bundle).unwrap());
+        let response = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        (
+            status,
+            response.into_body().collect().await.unwrap().to_bytes(),
+        )
+    }
+
+    /// POST /admin/policies sent again with the same identity and bundle gets
+    /// the first reply and installs nothing more; the same identity with
+    /// another bundle is refused (422) and installs nothing.
+    #[tokio::test]
+    async fn test_install_policy_retried_with_the_same_identity() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let api_key = setup_test_api_rw_key(&asm);
+        let app = admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(
+            asm.clone(),
+        ))));
+        let bundle = make_valid_policy_bundle();
+        let before = asm.journal.position();
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+
+        let first = post_policy(&app, &api_key, &bundle, Some("p1")).await;
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(
+            post_policy(&app, &api_key, &bundle, Some("p1")).await,
+            first
+        );
+        assert_eq!(asm.journal.position(), before + 1, "installed once");
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), vinst + 1);
+
+        let other = make_policy_bundle_version(2);
+        let reused = post_policy(&app, &api_key, &other, Some("p1")).await;
+        assert_eq!(reused.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            asm.journal.position(),
+            before + 1,
+            "nothing more is installed"
+        );
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), vinst + 1);
+    }
+
+    /// POST /admin/policies answers 409 when another install landed after
+    /// this one was prepared: here the other install holds the applier,
+    /// parked after its plan, while this one is prepared and queued.
+    #[tokio::test]
+    async fn test_install_policy_superseded_is_a_conflict() {
+        use crate::journal::{OpId, Requester};
+        use crate::visareq_worker::race_gate;
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let api_key = setup_test_api_rw_key(&asm);
+        let app = admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(
+            asm.clone(),
+        ))));
+        let vinst = asm.policy_mgr.get_current_snapshot().vinst();
+
+        let id = OpId::mint();
+        let (parked, resume) = race_gate::arm(id.gate_addr(), race_gate::Point::AfterPlan);
+        let landing = tokio::spawn({
+            let asm = asm.clone();
+            let container = make_policy_bundle_version(2).decode().unwrap();
+            async move { crate::journal::install(&asm, container, id, Requester::Service("test")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), parked.notified())
+            .await
+            .expect("the other install must reach its plan");
+        race_gate::disarm(&id.gate_addr());
+
+        let request = tokio::spawn({
+            let app = app.clone();
+            let api_key = api_key.clone();
+            async move { post_policy(&app, &api_key, &make_valid_policy_bundle(), None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while asm.journal.page(0, None).queued == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request's install must be queued");
+        resume.notify_one();
+
+        let landed = landing.await.unwrap().unwrap();
+        assert_eq!(landed.outcome, crate::journal::Outcome::Applied);
+        let (status, _) = request.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(asm.policy_mgr.get_current_snapshot().vinst(), vinst + 1);
+    }
+
     /// POST /admin/policies rejects a bundle whose container can't be decoded.
     #[tokio::test]
     async fn test_install_policy_bad_bundle() {
@@ -2080,7 +2237,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2156,6 +2313,152 @@ mod tests {
             Vec::new()
         };
         (status, records)
+    }
+
+    /// Drives `GET /admin/journal` with the given query string and returns the
+    /// status plus the raw JSON body (`Null` for a non-OK response).
+    async fn fetch_journal(
+        asm: &Arc<Assembly>,
+        api_key: &str,
+        query: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router_for_tests(asm.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/admin/journal{query}"))
+                    .header("X-API-Key", api_key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json = if status == StatusCode::OK {
+            serde_json::from_slice(&body).unwrap()
+        } else {
+            serde_json::Value::Null
+        };
+        (status, json)
+    }
+
+    /// Commit `n` operations on `asm`'s journal: disconnects of addresses with
+    /// no actor, each superseded.
+    async fn commit_superseded_disconnects(asm: &Arc<Assembly>, n: u16) {
+        for i in 0..n {
+            let addr: IpAddr = format!("fd5a:5052::9{i:03x}").parse().unwrap();
+            crate::journal::disconnect(
+                asm,
+                addr,
+                zpr::vsapi::v1::DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// `GET /admin/journal` needs the read permission.
+    #[tokio::test]
+    async fn test_journal_needs_read_permission() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let read = setup_test_api_r_key(&asm);
+        assert_eq!(fetch_journal(&asm, &read, "").await.0, StatusCode::OK);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let resolve = setup_test_api_resolve_key(&asm);
+        assert_eq!(
+            fetch_journal(&asm, &resolve, "").await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Paging back with `before` set to each page's last position returns every
+    /// operation once, newest first, and the response gives the position.
+    #[tokio::test]
+    async fn test_journal_paging_loses_and_repeats_nothing() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let key = setup_test_api_r_key(&asm);
+        commit_superseded_disconnects(&asm, 7).await;
+
+        let mut seen = Vec::new();
+        let mut query = "?limit=3".to_string();
+        loop {
+            let (status, page) = fetch_journal(&asm, &key, &query).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["position"], 7);
+            assert_eq!(page["queued"], 0);
+            let positions: Vec<u64> = page["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["position"].as_u64().unwrap())
+                .collect();
+            let Some(last) = positions.last().copied() else {
+                break;
+            };
+            seen.extend(positions);
+            query = format!("?limit=3&before={last}");
+        }
+        assert_eq!(seen, vec![7, 6, 5, 4, 3, 2, 1]);
+    }
+
+    /// A summary is the fixed list of fields, whatever the operation carries:
+    /// a disconnect's entry names the actor, its session's generation and the
+    /// reason, and holds no attribute value of the actor.
+    #[tokio::test]
+    async fn test_journal_summary_is_the_fixed_fields() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let key = setup_test_api_r_key(&asm);
+        let node =
+            make_node_actor_defexp("fd5a:5052::356", "node-secret-cn", "[fd5a:5052::1356]:1234");
+        asm.actor_mgr
+            .add_node(&node, false, &Default::default())
+            .await
+            .unwrap();
+        let addr: IpAddr = "fd5a:5052::356".parse().unwrap();
+        crate::journal::disconnect(
+            &asm,
+            addr,
+            zpr::vsapi::v1::DisconnectReason::Admin,
+            crate::journal::Requester::Service("test"),
+        )
+        .await
+        .unwrap();
+
+        let (_, page) = fetch_journal(&asm, &key, "").await;
+        let entry = &page["operations"][0];
+        let mut fields: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            vec![
+                "actors",
+                "cause",
+                "epoch",
+                "id",
+                "invalidated",
+                "kind",
+                "outcome",
+                "position",
+                "reason",
+                "requested_by",
+                "time"
+            ]
+        );
+        assert_eq!(entry["kind"], "disconnect");
+        assert_eq!(entry["actors"], serde_json::json!(["fd5a:5052::356"]));
+        assert_eq!(entry["outcome"], "applied");
+        assert_eq!(entry["requested_by"], "service test");
+        assert!(
+            !page.to_string().contains("node-secret-cn"),
+            "no attribute value of the actor"
+        );
     }
 
     /// Records three denies at known times so the ordering and query-filter
@@ -2315,7 +2618,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2331,7 +2634,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2347,7 +2650,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2674,7 +2977,7 @@ mod tests {
                 policy_version,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2731,7 +3034,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2786,7 +3089,7 @@ mod tests {
                 0,
                 0,
                 SystemTime::now() + DEFAULT_VISA_EXPIRATION,
-                asm.revocations.generation(),
+                asm.journal.mark.read().start(),
             )
             .await
             .unwrap();
@@ -2926,13 +3229,8 @@ mod tests {
             .add_link(addr_a, addr_b, LinkId("link-ab".into()), vec![], 1)
             .unwrap();
         // A reports an empty snapshot: its link to B is not up.
-        asm.topo_mgr.record_link_states_with_cns(
-            &asm.topo_mgr.ops_now(),
-            &addr_a,
-            None,
-            vec![],
-            &|_: &IpAddr| None,
-        );
+        asm.topo_mgr
+            .record_link_states_with_cns(&addr_a, None, vec![], &|_: &IpAddr| None);
 
         let details = fetch_network(&asm).await;
 
@@ -3195,11 +3493,6 @@ mod tests {
             Ok(())
         }
 
-        // Holds no snapshot; its flush count doubles as the revision.
-        fn current_revision(&self) -> u64 {
-            self.flushes.load(std::sync::atomic::Ordering::SeqCst) as u64
-        }
-
         fn get_source_id(&self) -> &str {
             FLUSH_TS_ID
         }
@@ -3219,11 +3512,11 @@ mod tests {
         svc
     }
 
-    /// DELETE /admin/services/{id}/cache flushes the named trusted service.
+    /// DELETE /admin/services/{id}/cache flushes the named trusted service and
+    /// invalidates what every actor holds from it, on the journal.
     #[tokio::test]
     async fn test_flush_service_cache_ok() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3241,35 +3534,23 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // The revalidation of existing visas is queued for the event worker.
-        assert_obligation_recorded_and_kicked(&asm, &mut event_rx).await;
+        assert_source_invalidated(&asm);
     }
 
-    /// A trusted-service change recorded one attribute revocation obligation and
-    /// kicked the reconciler (zl-zipline#289).
-    async fn assert_obligation_recorded_and_kicked(
-        asm: &Arc<Assembly>,
-        event_rx: &mut tokio::sync::mpsc::Receiver<crate::event_mgr::VsEvent>,
-    ) {
-        let pending = asm.revocations.start_pass().await.unwrap();
+    /// A change to the whole of [FLUSH_TS_ID] was applied: what every actor
+    /// holds from it is invalidated at the operation's log position.
+    fn assert_source_invalidated(asm: &Assembly) {
         assert_eq!(
-            pending.len(),
-            1,
-            "one obligation must be pending: {:?}",
-            *pending
+            asm.freshness.source_invalidated_at(FLUSH_TS_ID),
+            asm.journal.position(),
+            "the source is invalidated at the change's position"
         );
-        assert_eq!(pending[0].1.kind, crate::db::ObligationKind::Attributes);
-        match event_rx.try_recv() {
-            Ok(crate::event_mgr::VsEvent::Reconcile) => {}
-            other => panic!("expected a Reconcile kick, got {other:?}"),
-        }
     }
 
     /// DELETE /admin/services/{id}/cache for an unregistered service returns NOT_FOUND.
     #[tokio::test]
     async fn test_flush_service_cache_unknown_not_found() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3286,8 +3567,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        // Nothing was invalidated, so nothing needs revalidating.
-        assert!(event_rx.try_recv().is_err());
+        assert_eq!(asm.journal.position(), 0, "nothing was invalidated");
     }
 
     /// POST /admin/services/{id}/changed with the given key and body
@@ -3388,12 +3668,11 @@ mod tests {
     }
 
     /// `{}` means "everything changed": same effect as DELETE .../cache —
-    /// the service is flushed and the unscoped revalidation is queued
+    /// the service is flushed and what every actor holds from it invalidated
     /// (zipline#79).
     #[tokio::test]
-    async fn test_service_changed_empty_body_flushes_and_queues_event() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+    async fn test_service_changed_empty_body_flushes_and_invalidates() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3403,16 +3682,15 @@ mod tests {
 
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_obligation_recorded_and_kicked(&asm, &mut event_rx).await;
+        assert_source_invalidated(&asm);
     }
 
-    /// A targeted body forgets the listed actor's revision for this source
-    /// and leaves an unlisted actor's record intact (zipline#79); the
-    /// reconcile event is still queued.
+    /// A targeted body invalidates what the listed actor holds from this
+    /// source, with a change deadline, and leaves an unlisted actor fresh
+    /// (zipline#79).
     #[tokio::test]
-    async fn test_service_changed_targeted_forgets_listed_actor_only() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+    async fn test_service_changed_targeted_invalidates_listed_actor_only() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
 
@@ -3429,12 +3707,8 @@ mod tests {
             .unwrap();
         let alice_addr: IpAddr = "fd5a:5052::61".parse().unwrap();
         let bob_addr: IpAddr = "fd5a:5052::62".parse().unwrap();
-        let rev = {
-            use crate::trusted_services::TrustedServiceInterface;
-            svc.current_revision()
-        };
-        asm.ts_mgr.record_revision(&alice_addr, FLUSH_TS_ID, rev);
-        asm.ts_mgr.record_revision(&bob_addr, FLUSH_TS_ID, rev);
+        crate::test_helpers::stamp_fresh(&asm, alice_addr, 0);
+        crate::test_helpers::stamp_fresh(&asm, bob_addr, 0);
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);
@@ -3442,32 +3716,29 @@ mod tests {
         let status = post_service_changed(app, &api_key, FLUSH_TS_ID, body).await;
 
         assert_eq!(status, StatusCode::ACCEPTED);
-        // Alice's record for this source is gone (source now stale for her)...
-        assert_eq!(
-            asm.ts_mgr.stale_sources_for_actor(&alice_addr),
-            vec![(FLUSH_TS_ID.to_string(), rev)],
-            "listed actor's revision for this source must be forgotten"
-        );
-        // ...Bob's is intact.
         assert!(
-            asm.ts_mgr.stale_sources_for_actor(&bob_addr).is_empty(),
-            "unlisted actor's revision must be left alone"
+            !crate::test_helpers::fresh(&asm, &alice_addr),
+            "what the listed actor holds from the source is unknown"
         );
+        assert!(asm.freshness.deadline(&alice_addr).is_some());
+        assert!(
+            crate::test_helpers::fresh(&asm, &bob_addr),
+            "the unlisted actor stays fresh"
+        );
+        assert_eq!(asm.freshness.deadline(&bob_addr), None);
         // Targeted notification does NOT flush the whole service.
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_obligation_recorded_and_kicked(&asm, &mut event_rx).await;
+        assert_eq!(asm.freshness.source_invalidated_at(FLUSH_TS_ID), 0);
     }
 
     /// Behaviour 12: a targeted change notification for a trusted service
     /// whose attributes arrive with a credential (OIDC) is refused with 400:
     /// such a source can only be flushed as a whole. Nothing changes: no
-    /// revision moves, no actor is marked, no obligation or event is queued.
+    /// operation is queued, and nothing is invalidated.
     #[tokio::test]
     async fn test_service_changed_targeted_refused_for_credential_borne_source() {
-        use crate::trusted_services::TrustedServiceInterface;
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
-        let svc = crate::trusted_services::test_support::CredentialBorneService::new("google", 3);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let svc = crate::trusted_services::test_support::CredentialBorneService::new("google");
         asm.ts_mgr.update_services(vec![svc.clone()]);
         let api_key = setup_test_api_rw_key(&asm);
         let alice = make_node_actor_defexp("fd5a:5052::63", "alice", "[fd5a:5052::163]:1234");
@@ -3485,18 +3756,15 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(reply.contains("flushed as a whole"), "reply: {reply}");
-        assert_eq!(svc.current_revision(), 3, "nothing is flushed");
-        assert_eq!(asm.ts_mgr.invalidation_generation(&alice_addr, "google"), 0);
-        assert!(asm.revocations.start_pass().await.unwrap().is_empty());
-        assert!(event_rx.try_recv().is_err(), "no reconcile is queued");
+        assert_eq!(asm.journal.position(), 0, "no operation is queued");
+        assert_eq!(asm.freshness.deadline(&alice_addr), None);
     }
 
     /// Malformed bodies are 400 (zipline#79): non-JSON, an unknown field, and
     /// an empty identity object. Nothing is flushed and no event is queued.
     #[tokio::test]
     async fn test_service_changed_malformed_body_bad_request() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_rw_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3518,7 +3786,7 @@ mod tests {
             );
         }
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(event_rx.try_recv().is_err());
+        assert_eq!(asm.journal.position(), 0, "nothing was invalidated");
     }
 
     /// GET /admin/actors/{addr} returns the actor's descriptor, keyed on the
@@ -3663,8 +3931,8 @@ mod tests {
     }
 
     /// zipline#187: a node that has gone silent -- its VSS worker exited after
-    /// its ping failures and the handle was cleared, and no vsapi `ping` from
-    /// the node follows to start a new worker -- must report `in_sync: false`.
+    /// its ping failures, and no vsapi `ping` from the node follows to start a
+    /// new worker -- must report `in_sync: false`.
     /// The node DB VSS record is kept (Q1), so `vss_port` still reports the
     /// port, and `last_contact` does not advance across the exit.
     #[tokio::test]
@@ -3678,21 +3946,20 @@ mod tests {
             .await
             .unwrap();
         let vss_addr: SocketAddr = "[fd5a:5052::146]:9877".parse().unwrap();
-        asm.actor_mgr
-            .set_node_vss(&node_addr, &vss_addr)
+        asm.state_db
+            .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&node_addr, &vss_addr).unwrap()])
             .await
             .unwrap();
 
         // A live worker: the handle's command channel is open.
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<crate::vss::VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node_addr, cmd_tx);
+        asm.node_topologies.serve_for_test(&asm, node_addr, cmd_tx);
         let before = get_node_brief(&asm, &api_key, "fd5a:5052::46").await;
         assert!(before.in_sync, "a live worker reports in_sync");
 
-        // The worker exits (its receiver drops) and run_vss_job clears the
-        // handle. The node is silent: no ping follows, nothing restarts it.
+        // The worker exits: its receiver drops. The node is silent: no ping
+        // follows, nothing restarts it.
         drop(cmd_rx);
-        asm.vss_mgr.clear_handle_for_test(&node_addr);
 
         let after = get_node_brief(&asm, &api_key, "fd5a:5052::46").await;
         assert!(
@@ -3711,9 +3978,9 @@ mod tests {
     }
 
     /// zipline#187: a live worker reports `in_sync: true`, and a worker restart
-    /// (`restart_vss_worker`) does not cause a false `false`: the old worker
-    /// exits and runs `clear_handle` after the replacement is installed. The
-    /// replacement sits in its start delay, which counts as running (Q2).
+    /// (a new registration) does not cause a false `false`: the old worker
+    /// exits after the replacement is installed. The replacement sits in its
+    /// start delay, which counts as running (Q2).
     #[tokio::test]
     async fn test_node_brief_in_sync_true_live_and_across_restart() {
         let asm = Arc::new(new_assembly_for_tests(None).await);
@@ -3725,26 +3992,25 @@ mod tests {
             .await
             .unwrap();
         let vss_addr: SocketAddr = "[fd5a:5052::148]:9877".parse().unwrap();
-        asm.actor_mgr
-            .set_node_vss(&node_addr, &vss_addr)
+        asm.state_db
+            .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&node_addr, &vss_addr).unwrap()])
             .await
             .unwrap();
 
         let (old_tx, old_rx) = tokio::sync::mpsc::channel::<crate::vss::VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node_addr, old_tx);
+        asm.node_topologies.serve_for_test(&asm, node_addr, old_tx);
         let live = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(live.in_sync, "a live worker reports in_sync");
 
         // Restart: the replacement waits an hour before it connects, so it
         // never touches the network in this test.
-        asm.vss_mgr
-            .restart_vss_worker(
-                asm.clone(),
-                &node_addr,
-                &vss_addr,
-                std::time::Duration::from_secs(3600),
-            )
-            .unwrap();
+        asm.node_topologies.register(
+            &asm,
+            node_addr,
+            asm.journal.position() + 2,
+            vss_addr,
+            std::time::Duration::from_secs(3600),
+        );
         let mid = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(
             mid.in_sync,
@@ -3753,7 +4019,6 @@ mod tests {
 
         // The old worker exits after the replacement is installed.
         drop(old_rx);
-        asm.vss_mgr.clear_handle_for_test(&node_addr);
         let after = get_node_brief(&asm, &api_key, "fd5a:5052::48").await;
         assert!(
             after.in_sync,
@@ -3776,8 +4041,8 @@ mod tests {
             .await
             .unwrap();
         let vss_addr: SocketAddr = "[fd5a:5052::147]:9877".parse().unwrap();
-        asm.actor_mgr
-            .set_node_vss(&node_addr, &vss_addr)
+        asm.state_db
+            .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&node_addr, &vss_addr).unwrap()])
             .await
             .unwrap();
 
@@ -3887,8 +4152,7 @@ mod tests {
     /// A read-only key may not flush a trusted service.
     #[tokio::test]
     async fn test_flush_service_cache_read_key_forbidden() {
-        let (asm, mut event_rx) = new_assembly_with_event_rx(None).await;
-        let asm = Arc::new(asm);
+        let asm = Arc::new(new_assembly_for_tests(None).await);
         let svc = register_flush_counting_service(&asm);
         let api_key = setup_test_api_r_key(&asm);
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
@@ -3906,7 +4170,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(svc.flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(event_rx.try_recv().is_err());
+        assert_eq!(asm.journal.position(), 0, "nothing was invalidated");
     }
 
     /// GET /admin/services returns the service list with a resolve-only key
@@ -4400,12 +4664,8 @@ mod tests {
 
     // ---- bootstrap-key revocation endpoints (zipline#136) ----
 
-    use crate::db::BootstrapDenylist;
     use crate::test_helpers::make_adapter_actor;
-    use crate::vss::VssCmd;
-    use std::sync::Mutex;
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     /// Add an adapter docked at `node`, admitted by bootstrap under `cn`.
     async fn add_bootstrap_adapter(asm: &Arc<Assembly>, zpr_addr: &str, node: &IpAddr, cn: &str) {
@@ -4421,30 +4681,6 @@ mod tests {
             .add_adapter_via_node(&actor, node, &Default::default())
             .await
             .unwrap();
-    }
-
-    /// Install a fake VSS handle for `node` that acks every revoke, recording
-    /// the address batches it saw.
-    fn install_acking_vss(asm: &Arc<Assembly>, node: IpAddr) -> Arc<Mutex<Vec<Vec<IpAddr>>>> {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<VssCmd>(8);
-        asm.vss_mgr.insert_test_handle(node, cmd_tx);
-        let revokes = Arc::new(Mutex::new(Vec::new()));
-        let revokes_task = revokes.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    VssCmd::RevokeAuthsByZprAddr(addrs, resp_tx) => {
-                        revokes_task.lock().unwrap().push(addrs.clone());
-                        let _ = resp_tx.send(Ok(addrs.len()));
-                    }
-                    VssCmd::RequestAuthsByZprAddr(addrs, resp_tx) => {
-                        let _ = resp_tx.send(Ok(addrs.len()));
-                    }
-                    _ => {}
-                }
-            }
-        });
-        revokes
     }
 
     /// One admin request with an optional JSON body; returns the response.
@@ -4489,7 +4725,6 @@ mod tests {
             .unwrap();
         add_bootstrap_adapter(&asm, "fd5a:5052::62", &node, "laptop-7.zpr").await;
         add_bootstrap_adapter(&asm, "fd5a:5052::63", &node, "innocent.zpr").await;
-        let revokes = install_acking_vss(&asm, node);
 
         let shared_state = Arc::new(tokio::sync::RwLock::new(AdminState::new(asm.clone())));
         let app = admin_app(shared_state);
@@ -4520,9 +4755,16 @@ mod tests {
             "the response lists exactly the actors the CN admitted"
         );
 
-        // The revoke went through the pipeline (no deadline wait) and only
-        // the denylisted CN's actor is gone.
-        assert_eq!(revokes.lock().unwrap().as_slice(), &[vec![bad]]);
+        // The add removed the actor in its commit, and the docking node is to
+        // be asked to drop its authentication: pending for the node, which its
+        // VSS worker sends until it acks; only the denylisted CN's actor is gone.
+        let pending: Vec<IpAddr> = asm
+            .auth_requests
+            .pending(crate::node_auth::AuthRequest::Revoke, &node)
+            .into_iter()
+            .map(|(addr, _)| addr)
+            .collect();
+        assert_eq!(pending, vec![bad]);
         assert!(
             asm.actor_mgr
                 .get_actor_by_zpr_addr(&bad)
@@ -4542,10 +4784,7 @@ mod tests {
 
         // And the CN is persisted on the denylist.
         assert!(
-            BootstrapDenylist::new(asm.state_db.clone())
-                .contains("laptop-7.zpr")
-                .await
-                .unwrap(),
+            asm.denylist.contains("laptop-7.zpr"),
             "the CN must be on the persisted denylist"
         );
     }
@@ -4636,12 +4875,7 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let entries: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
         assert!(entries.is_empty(), "clear must empty the denylist");
-        assert!(
-            !BootstrapDenylist::new(asm.state_db.clone())
-                .contains("sensor-3.zpr")
-                .await
-                .unwrap()
-        );
+        assert!(!asm.denylist.contains("sensor-3.zpr"));
     }
 
     /// Error shapes (zipline#136): a body whose `ty` is not `bootstrap` or
@@ -4682,11 +4916,7 @@ mod tests {
 
         // Nothing was added by the rejected requests.
         assert!(
-            BootstrapDenylist::new(asm.state_db.clone())
-                .list()
-                .await
-                .unwrap()
-                .is_empty(),
+            asm.denylist.list().is_empty(),
             "a rejected add must not touch the denylist"
         );
 
@@ -4707,6 +4937,116 @@ mod tests {
             let response = admin_request(&app, method, path, &api_key, None).await;
             assert_eq!(response.status(), expected, "for {method} {path}");
         }
+    }
+
+    /// An admin request sent again with the same identity header gets the
+    /// first attempt's reply and is not carried out again; the same name under
+    /// another owner's key is another operation; and a name used before for
+    /// another request is refused (422).
+    #[tokio::test]
+    async fn test_authrevoke_retried_with_the_same_identity_gets_the_same_reply() {
+        let asm = Arc::new(new_assembly_for_tests(None).await);
+        let alice = setup_test_api_key_owned(&asm, Permission::ReadWrite, None, 0xa1, "alice");
+        let bob = setup_test_api_key_owned(&asm, Permission::ReadWrite, None, 0xb0, "bob");
+        let app = admin_app(Arc::new(tokio::sync::RwLock::new(AdminState::new(
+            asm.clone(),
+        ))));
+        let send = |key: &str, method: &'static str, path: String, name: &'static str| {
+            let builder = Request::builder()
+                .method(method)
+                .uri(path.clone())
+                .header("X-API-Key", key)
+                .header(OPERATION_ID_HEADER, name)
+                .header("content-type", "application/json");
+            let cn = path.rsplit('/').next().unwrap().to_string();
+            let body = serde_json::json!({"ty": "bootstrap", "cn": cn}).to_string();
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(builder.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, body)
+            }
+        };
+        let add = |cn: &str| format!("/admin/authrevoke/{cn}");
+
+        let first = send(&alice, "POST", add("laptop-7.zpr"), "k1").await;
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(send(&alice, "POST", add("laptop-7.zpr"), "k1").await, first);
+        assert_eq!(asm.journal.position(), 1, "carried out once");
+
+        let other_owner = send(&bob, "POST", add("laptop-7.zpr"), "k1").await;
+        assert_eq!(other_owner.0, StatusCode::OK);
+        assert_eq!(
+            asm.journal.position(),
+            2,
+            "another owner's is another operation"
+        );
+
+        let reused = send(&alice, "POST", add("sensor-3.zpr"), "k1").await;
+        assert_eq!(reused.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!asm.denylist.contains("sensor-3.zpr"));
+
+        let id = asm.denylist.id_of("laptop-7.zpr").unwrap();
+        let remove = || format!("/admin/authrevoke/{id}");
+        let removed = send(&alice, "DELETE", remove(), "k2").await;
+        assert_eq!(removed.0, StatusCode::OK);
+        assert_eq!(send(&alice, "DELETE", remove(), "k2").await, removed);
+        assert_eq!(
+            send(&alice, "DELETE", remove(), "k3").await.0,
+            StatusCode::NOT_FOUND
+        );
+        // A refused request's name, too, is bound to that request.
+        assert_eq!(
+            send(&alice, "POST", add("sensor-3.zpr"), "k3").await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(!asm.denylist.contains("sensor-3.zpr"));
+    }
+
+    /// An administrative operation's identity: with the identity header, the
+    /// caller's name under its key's owner; without it, a new one each time,
+    /// so a retry is not recognised. A name that is empty, too long or has a
+    /// character outside the allowed set is refused before anything is
+    /// queued.
+    #[test]
+    fn test_an_admin_operation_identity_comes_from_its_header() {
+        let named = |value: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(OPERATION_ID_HEADER, value.parse().unwrap());
+            headers
+        };
+        assert_eq!(
+            operation_id(&named("retry-1"), "alice"),
+            Ok(OpId::of_admin("alice", "retry-1"))
+        );
+        assert_eq!(
+            operation_id(&named("3f2a.b_C-9"), "alice"),
+            Ok(OpId::of_admin("alice", "3f2a.b_C-9"))
+        );
+        let none = axum::http::HeaderMap::new();
+        assert_ne!(
+            operation_id(&none, "alice").unwrap(),
+            operation_id(&none, "alice").unwrap(),
+            "without the header each request is a new operation"
+        );
+        let too_long = "a".repeat(OPERATION_ID_MAX_LEN + 1);
+        for bad in ["", "two words", "slash/y", "é", too_long.as_str()] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                OPERATION_ID_HEADER,
+                axum::http::HeaderValue::from_bytes(bad.as_bytes()).unwrap(),
+            );
+            assert_eq!(
+                operation_id(&headers, "alice"),
+                Err(StatusCode::BAD_REQUEST),
+                "{bad:?}"
+            );
+        }
+        assert!(operation_id(&named(&"a".repeat(OPERATION_ID_MAX_LEN)), "alice").is_ok());
     }
 
     /// zl-zipline#267: the admin listener's deadlines and connection cap,
@@ -5090,11 +5430,11 @@ mod e2e_actor_guard {
 
         let authenticated = asm
             .cc
-            .authenticate_adapter_or_node(asm.clone(), req, &node_addr)
+            .authenticate_and_fetch(asm.clone(), req, &node_addr)
             .await
             .expect("OIDC-only connect must authorize");
         assert!(
-            authenticated.get_attribute(key::CN).is_none(),
+            authenticated.0.get_attribute(key::CN).is_none(),
             "fixture must be CN-less; the defect class is a CN-less actor"
         );
         // Store it exactly the way vsapi_worker::authorize_connect does.

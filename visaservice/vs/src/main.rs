@@ -21,6 +21,7 @@ mod admin_apikeys;
 mod admin_service;
 mod apikey;
 mod assembly;
+mod attr_refresh;
 mod auth;
 mod auth_sweep;
 mod config;
@@ -32,7 +33,9 @@ mod db_worker;
 mod deny_log;
 mod error;
 mod event_mgr;
+mod freshness;
 mod http_util;
+mod journal;
 mod lan_candidates;
 mod link_state;
 mod listeners;
@@ -40,13 +43,14 @@ mod loaded_policy;
 mod logging;
 mod login_nonce;
 mod net_mgr;
+mod node_auth;
+mod node_topology;
 /// Offline OIDC id_token validation (consumed by the connect path in
 /// OIDC-C4/C5; until then only its own tests exercise it).
 #[allow(dead_code)]
 mod oidc;
 mod packet;
 mod policy_mgr;
-mod revocation;
 mod router;
 mod signal_worker;
 mod topology_mgr;
@@ -62,6 +66,10 @@ mod vss_mgr;
 mod vss_worker;
 
 #[cfg(test)]
+mod decision_tests;
+#[cfg(test)]
+mod test_harness;
+#[cfg(test)]
 mod test_helpers;
 
 use crate::actor_mgr::ActorMgr;
@@ -71,7 +79,7 @@ use crate::assembly::Assembly;
 use crate::config::VSConfig;
 use crate::connection_control::ConnectionControl;
 use crate::counters::Counters;
-use crate::db::{DbConnection, LockDescriptor, LockType};
+use crate::db::{DbConnection, LockAcquired, LockDescriptor, LockType};
 use crate::error::ServiceError;
 use crate::event_mgr::EventMgr;
 use crate::event_mgr::VsEvent;
@@ -79,7 +87,6 @@ use crate::logging::enable_logging;
 use crate::logging::targets::MAIN;
 use crate::net_mgr::NetMgr;
 use crate::policy_mgr::{PolicyMgr, SystemResolver};
-use crate::revocation::RevocationLedger;
 use crate::topology_mgr::TopologyMgr;
 use crate::trusted_services::TrustedServicesMgr;
 use crate::visa_mgr::VisaMgr;
@@ -205,8 +212,8 @@ async fn main() -> std::process::ExitCode {
     };
     info!("visa service identity: {}", identity);
 
-    // If a policy path was provided, attempt to load it here. If not provided, we set this None
-    // and then later the policy_mgr will attempt to load the current policy from the database.
+    // The policy file, if one was named. The start comes up on the stored policy if
+    // there is one, and installs the file's if it differs (`PolicyMgr::start`).
     let initial_policy_bytes = if let Some(policy_path) = &cli.policy {
         match std::fs::read(policy_path) {
             Ok(bytes) => Some(bytes),
@@ -233,14 +240,14 @@ async fn main() -> std::process::ExitCode {
     let vk_client = redis::Client::open(vk_uri).expect("failed to create ValKey redis client");
     debug!(target: MAIN, "connecting to ValKey at {}...", vk_uri);
 
-    let mut vk_conn = redis::aio::ConnectionManager::new(vk_client)
+    let mut vk_conn = redis::aio::ConnectionManager::new(vk_client.clone())
         .await
         .expect("failed to get redis connection");
 
     let res: String = vk_conn.ping().await.expect("failed to ping ValKey server");
     info!(target: MAIN, "connected to ValKey at {vk_uri}, ping response: {}", res);
 
-    let db_handle = Arc::new(db::RedisDb::new(vk_conn));
+    let db_handle = Arc::new(db::RedisDb::new(vk_client, vk_conn));
 
     let vslock_desc = LockDescriptor::new(
         LockType::VsInstance,
@@ -256,20 +263,13 @@ async fn main() -> std::process::ExitCode {
         info!(target: MAIN, "database state cleared successfully");
     }
 
-    match db_handle.acquire_or_renew_lock(&vslock_desc).await {
-        Ok(acquired) => {
-            if acquired {
-                info!(target: MAIN, "acquired visa service lock in the database, starting up");
-            } else {
-                error!(target: MAIN, "visa service lock is currently held by another instance, exiting");
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-        Err(e) => {
-            error!(target: MAIN, "failed to acquire visa service lock on the database: {}", e);
-            return std::process::ExitCode::FAILURE;
-        }
-    };
+    // Taken before any state is loaded, so what is loaded follows the last
+    // commit of any earlier process of this identity: a takeover stops its
+    // commits (docs/VS_CONTROL_JOURNAL.md).
+    if let Err(e) = take_instance_lock(db_handle.as_ref(), &vslock_desc).await {
+        error!(target: MAIN, "{e}, exiting");
+        return std::process::ExitCode::FAILURE;
+    }
 
     let mut js = JoinSet::new();
 
@@ -293,10 +293,17 @@ async fn main() -> std::process::ExitCode {
     let actor_repo = match db::ActorRepo::new(db_handle.clone()).await {
         Ok(repo) => repo,
         Err(e) => {
-            error!(target: MAIN, "failed to instantiate actor database: {}", e);
-            return std::process::ExitCode::FAILURE;
+            return exit_after_startup_error(
+                &format!("failed to instantiate actor database: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
         }
     };
+    // The housekeeper's wake: the actor store wakes it for an earlier
+    // authentication expiry at every write (zl-zipline#360).
+    let housekeeper = auth_sweep::Wake::for_store(&actor_repo);
     let actor_mgr = ActorMgr::new(
         actor_repo.clone(),
         db::NodeRepo::new(db_handle.clone()),
@@ -328,45 +335,35 @@ async fn main() -> std::process::ExitCode {
         .map(std::time::Duration::from_secs);
 
     // Initialize the policy manager either from provided policy-container or from database.
-    let policy_mgr = {
+    // A policy file to install is prepared here, before anything below writes the
+    // store, so an install refused from its inputs fails the start with the store
+    // as it was (`docs/VS_CONTROL_JOURNAL.md`, "The start refuses before it writes").
+    let (policy_mgr, start_policy) = {
         // The policy manager reads actor state only: the JWKS proxy resolver
         // looks up the actor providing a policy-named proxy service on every
         // refresh.
         let actor_reader = actor_repo.reader();
-        let policy_mgr_res = match initial_policy_bytes {
-            Some(p) => {
-                PolicyMgr::new_with_initial_policy(
-                    p,
-                    db::PolicyRepo::new(db_handle.clone()),
-                    Arc::new(SystemResolver),
-                    ts_mgr.clone(),
-                    file_ts_dir,
-                    ts_secrets_dir,
-                    actor_reader,
-                    oidc_refresh,
-                    cfg.get_vs_addr(),
-                )
-                .await
-            }
-            None => {
-                PolicyMgr::new_from_state(
-                    db::PolicyRepo::new(db_handle.clone()),
-                    Arc::new(SystemResolver),
-                    ts_mgr.clone(),
-                    file_ts_dir,
-                    ts_secrets_dir,
-                    actor_reader,
-                    oidc_refresh,
-                    cfg.get_vs_addr(),
-                )
-                .await
-            }
-        };
+        let policy_mgr_res = PolicyMgr::start(
+            initial_policy_bytes,
+            db::PolicyRepo::new(db_handle.clone()),
+            Arc::new(SystemResolver),
+            ts_mgr.clone(),
+            file_ts_dir,
+            ts_secrets_dir,
+            actor_reader,
+            oidc_refresh,
+            cfg.get_vs_addr(),
+        )
+        .await;
         match policy_mgr_res {
-            Ok(pm) => pm,
+            Ok(started) => started,
             Err(e) => {
-                error!(target: MAIN, "failed to instantiate policy manager: {}", e);
-                return std::process::ExitCode::FAILURE;
+                return exit_after_startup_error(
+                    &format!("failed to instantiate policy manager: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
             }
         }
     };
@@ -389,20 +386,29 @@ async fn main() -> std::process::ExitCode {
         match synchronize_state(&actor_mgr, &net_mgr, &policy_service_names).await {
             Ok(culled) => culled_nodes = culled,
             Err(e) => {
-                error!(target: MAIN, "error during state synchronization: {}", e);
                 // For now treat this as a fail.  Force user to reset state.
-                return std::process::ExitCode::FAILURE;
+                return exit_after_startup_error(
+                    &format!("error during state synchronization: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
             }
         }
     }
 
-    let visa_repo = match db::VisaRepo::new(db_handle.clone(), config::INITIAL_VISA_ID).await {
-        Ok(vr) => vr,
-        Err(e) => {
-            error!(target: MAIN, "failed to instantiate visa repository: {}", e);
-            return std::process::ExitCode::FAILURE;
-        }
-    };
+    let visa_repo =
+        match db::VisaRepo::new(db_handle.clone(), config::INITIAL_VISA_ID, &vslock_desc).await {
+            Ok(vr) => vr,
+            Err(e) => {
+                return exit_after_startup_error(
+                    &format!("failed to instantiate visa repository: {e}"),
+                    || local_set.run_until(js.shutdown()),
+                    || release_held_locks(db_handle.as_ref()),
+                )
+                .await;
+            }
+        };
 
     let (event_tx, event_rx) = mpsc::channel(config::EVENT_QUEUE_DEPTH);
 
@@ -415,8 +421,12 @@ async fn main() -> std::process::ExitCode {
     ) {
         Ok(keys) => keys,
         Err(e) => {
-            error!(target: MAIN, "failed to load admin API keys: {e}");
-            return std::process::ExitCode::FAILURE;
+            return exit_after_startup_error(
+                &format!("failed to load admin API keys: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
         }
     };
     if admin_api_keys.is_empty() {
@@ -424,10 +434,28 @@ async fn main() -> std::process::ExitCode {
             admin_api_keys.get_path().display());
     }
 
-    let revocations = Arc::new(RevocationLedger::new(
-        db_handle.clone(),
-        actor_repo.reader(),
-    ));
+    let journal = match journal::Journal::load(db_handle.clone(), vslock_desc.clone()).await {
+        Ok(journal) => journal,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to load the control journal: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
+    let denylist = match db::BootstrapDenylist::load(db_handle.as_ref()).await {
+        Ok(denylist) => denylist,
+        Err(e) => {
+            return exit_after_startup_error(
+                &format!("failed to load the bootstrap denylist: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || release_held_locks(db_handle.as_ref()),
+            )
+            .await;
+        }
+    };
     let asm = Arc::new(Assembly {
         config: cfg.clone(),
         counters,
@@ -447,18 +475,27 @@ async fn main() -> std::process::ExitCode {
         deny_log: Default::default(),
         observed_substrate: Default::default(),
         lan_candidates: Default::default(),
-        revocations,
+        node_topologies: Default::default(),
+        auth_requests: Default::default(),
+        housekeeper,
+        journal,
+        freshness: Default::default(),
+        refresher: Default::default(),
+        denylist,
     });
-    // Policy installs commit under the topology operation lock (TopoOps invariant),
-    // and record their revocation obligation first (zl-zipline#289).
-    asm.policy_mgr.bind_topology_lock(asm.topo_mgr.ops_lock());
-    asm.policy_mgr.bind_revocations(asm.revocations.clone());
 
     // Tear down what the startup cull left for us, now that the Assembly
     // exists: the culled nodes' adapters (records, visas, pool addresses),
     // their visa refs and router entries (zipline#145). Runs before the
     // topology restore below so a culled node's persisted edges are GC'd.
-    teardown_culled_nodes(&asm, &culled_nodes).await;
+    if let Err(e) = teardown_culled_nodes(&asm, &culled_nodes).await {
+        return exit_after_startup_error(
+            &format!("failed to tear down a node culled at startup: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
+    }
 
     // Rebuild the in-memory router topology from persisted state. This runs after
     // synchronize_state/refresh_state (above) has pruned expired nodes, so those nodes
@@ -468,13 +505,21 @@ async fn main() -> std::process::ExitCode {
     let node_addrs = match asm.actor_mgr.list_node_addrs().await {
         Ok(addrs) => addrs,
         Err(e) => {
-            error!(target: MAIN, "failed to list node addresses for topology restore: {}", e);
-            return std::process::ExitCode::FAILURE;
+            return exit_after_startup_error(
+                &format!("failed to list node addresses for topology restore: {e}"),
+                || local_set.run_until(js.shutdown()),
+                || asm.shutdown(),
+            )
+            .await;
         }
     };
-    if let Err(e) = restore_topology(&asm, &node_addrs).await {
-        error!(target: MAIN, "failed to restore topology state: {}", e);
-        return std::process::ExitCode::FAILURE;
+    if let Err(e) = visa_reconciler::restore_topology(&asm, &node_addrs).await {
+        return exit_after_startup_error(
+            &format!("failed to restore topology state: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
     }
 
     // Revoke every visa the previous run stored but never commit-checked: it crashed in
@@ -487,11 +532,27 @@ async fn main() -> std::process::ExitCode {
     }
     js.spawn_local(signal_worker::launch(asm.clone()));
     js.spawn_local(event_mgr::launch(asm.clone(), event_rx));
-    // Satisfy the revocation obligations a previous run left pending (a crash, or a
-    // sweep that had not completed), including a policy pass it cut short
-    // (zl-zipline#289). The auth-expiry sweeper re-kicks from
-    // here on.
-    asm.event_mgr.kick_reconcile();
+    // Attribute freshness is held in memory only, so a start trusts none of it:
+    // what every actor holds from a trusted service is unknown until refreshed,
+    // and the visas that rely on it are judged at a change deadline unless a
+    // refresh lands first (`docs/VS_CONTROL_JOURNAL.md`, "A start trusts no
+    // in-memory freshness").
+    // A policy file whose container differs from the stored policy is
+    // installed now, through the install operation, before the start's change
+    // deadlines are computed under it and before the service listens
+    // (`docs/VS_CONTROL_JOURNAL.md`, "A policy change at start is an install").
+    // Under the fallback, the file's policy, which the start came up on, is
+    // installed the same way, over the stored policy's declarations. Both
+    // were prepared when the policy manager came up; this submits them.
+    if let Err(e) = journal::install::install_at_start(&asm, start_policy).await {
+        return exit_after_startup_error(
+            &format!("failed to install the policy file: {e}"),
+            || local_set.run_until(js.shutdown()),
+            || asm.shutdown(),
+        )
+        .await;
+    }
+    auth_sweep::start_change_deadlines(&asm).await;
 
     // zl-zipline#285: hydration is done. Perform the initial
     // self-authorization, with a time limit, and only then start listening
@@ -512,22 +573,21 @@ async fn main() -> std::process::ExitCode {
         Err(e) => {
             // Stop the lock renewal before the release, so it cannot take the
             // lock again. The LocalSet must run for its tasks to be stopped.
-            exit_after_startup_error(
+            return exit_after_startup_error(
                 &e,
                 || local_set.run_until(js.shutdown()),
-                || release_instance_lock(asm.state_db.as_ref(), &vslock_desc),
+                || asm.shutdown(),
             )
             .await;
-            return std::process::ExitCode::FAILURE;
         }
     };
     let vsapi_addr = listening.vsapi.local_addr();
     let admin_addr = listening.admin.local_addr();
 
-    // zl-zipline#266: the listener tasks are kept apart from `js`. If either
-    // one ends, the service stops (see `listeners::supervise` below).
-    let mut listener_tasks: Vec<listeners::ListenerTask> = Vec::new();
-    listener_tasks.push((
+    // zl-zipline#266: the critical tasks are kept apart from `js`. If one
+    // ends, the service stops (see `listeners::supervise` below).
+    let mut critical: Vec<listeners::CriticalTask> = Vec::new();
+    critical.push(listeners::CriticalTask::listener(
         listeners::ListenerRole::VsApi,
         tokio::task::spawn_local(vsapi_worker::launch(asm.clone(), listening.vsapi)),
     ));
@@ -540,7 +600,7 @@ async fn main() -> std::process::ExitCode {
         // The admin server returns only when its listener breaks, with the
         // error, or ends by a panic (for example an unreadable cert file);
         // `supervise` reports either.
-        listener_tasks.push((
+        critical.push(listeners::CriticalTask::listener(
             listeners::ListenerRole::Admin,
             tokio::task::spawn_local(async move {
                 start_admin_server(&admin_key, &admin_cert, admin_listener, &admin_asm).await
@@ -548,18 +608,24 @@ async fn main() -> std::process::ExitCode {
         ));
     }
 
+    // The journal's applier started with the first operation, during
+    // startup; a failure it met since is kept, and ends supervision at once.
+    critical.push(listeners::CriticalTask::applier(asm.journal.failed()));
+
     js.spawn_local(visareq_worker::launch_arena(
         asm.clone(),
         vreq_rx,
         config::MAX_VISA_REQUEST_WORKERS,
     ));
 
-    // Periodic authentication-expiry sweep (zipline#44): notice actors whose
-    // authentication ran out, revoke on the docking node, drop them from the
-    // store. MIN_VISA_LIFETIME is fine-grained enough that a revocation lands
-    // inside the shortest possible visa lifetime.
-    let _auth_sweeper =
-        auth_sweep::spawn_auth_expiry_sweeper(asm.clone(), config::MIN_VISA_LIFETIME);
+    // The housekeeper (zl-zipline#360): disconnects adapters whose
+    // authentication ran out (zipline#44) and actors that missed a policy
+    // install's re-authentication deadline (zipline#123), each at its
+    // deadline. MIN_VISA_LIFETIME is its cadence, at which it also kicks the
+    // revocation reconciler.
+    critical.push(listeners::CriticalTask::housekeeper(
+        auth_sweep::spawn_housekeeper(asm.clone(), config::MIN_VISA_LIFETIME),
+    ));
 
     // zl-zipline#285, Q3: one line that says the visa service is ready.
     info!(
@@ -572,16 +638,16 @@ async fn main() -> std::process::ExitCode {
     // TODO: Setup/launch the workers for the visa service. Those that will do the actual work
     // of generating visas, and all the housekeeping.
 
-    // Run until a listener ends (zl-zipline#266). A visa service without its
-    // VS-API or admin listener must not keep running: stop the other tasks,
-    // release the instance lock so a supervisor's restart is not refused,
-    // and exit with a failure status.
-    let listener_exit = local_set
-        .run_until(listeners::supervise(listener_tasks, &mut js, || {
-            release_instance_lock(asm.state_db.as_ref(), &vslock_desc)
-        }))
+    // Run until a critical task ends (zl-zipline#266). A visa service
+    // without its VS-API or admin listener, its journal's applier or its
+    // housekeeper must not keep running: stop the other tasks, release the
+    // instance lock so a supervisor's restart is not refused, and exit with
+    // a failure status. A signal's clean shutdown exits 0 on its own
+    // (`signal_worker`).
+    let critical_exit = local_set
+        .run_until(listeners::supervise(critical, &mut js, || asm.shutdown()))
         .await;
-    if listener_exit.is_some() {
+    if critical_exit.is_some() {
         return std::process::ExitCode::FAILURE;
     }
 
@@ -589,14 +655,51 @@ async fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-/// Release the visa service instance lock, best effort, before an error exit
-/// (zl-zipline#266). Without this the lock outlives the process until
-/// `VALKEY_LOCK_TIMEOUT`, and a supervisor's restart fails with "lock is
-/// currently held by another instance" until it expires. A failure, or no
-/// answer within [LOCK_RELEASE_TIMEOUT], is logged and otherwise ignored:
-/// the process exits either way.
-async fn release_instance_lock(db: &dyn DbConnection, desc: &LockDescriptor) {
-    release_lock_within(db.release_lock(desc), LOCK_RELEASE_TIMEOUT).await;
+/// Release the locks `db` holds -- the visa service instance lock -- best
+/// effort, before the process exits (zl-zipline#266). Without this the lock
+/// outlives the process until `VALKEY_LOCK_TIMEOUT`, and a supervisor's
+/// restart fails with "lock is currently held by another instance" until it
+/// expires. A failure, or no answer within [LOCK_RELEASE_TIMEOUT], is logged
+/// and otherwise ignored: the process exits either way. Once the [Assembly]
+/// exists, exits go through [Assembly::shutdown], which stops the control
+/// journal's applier before it calls this.
+pub(crate) async fn release_held_locks(db: &dyn DbConnection) {
+    release_lock_within(db.shutdown_cleanup(), LOCK_RELEASE_TIMEOUT).await;
+}
+
+/// Take the instance lock at startup ([DbConnection::acquire_lock]). A lock
+/// an earlier process of this identity holds is taken over at once, so a
+/// restart after a crash does not wait for it to expire; the earlier
+/// process, if it still runs, loses the lock at its next renewal and its
+/// journal commits stop at once (the takeover fires their WATCH).
+///
+/// A takeover does not wait for a confirmed handoff, by design
+/// (docs/VS_CONTROL_JOURNAL.md, Design decisions): waiting for the old lock to
+/// expire would add up to `VALKEY_LOCK_TIMEOUT` to every crash restart. Two
+/// live processes of one identity are an operator error; until this change
+/// both kept the lock for as long as they ran, while now the earlier one
+/// stops within one renewal period (`VALKEY_LOCK_REFRESH_SECS`).
+///
+/// ## Errors
+/// A message to exit with: another identity holds the lock, or the store
+/// failed.
+async fn take_instance_lock(db: &dyn DbConnection, lock: &LockDescriptor) -> Result<(), String> {
+    match db.acquire_lock(lock).await {
+        Ok(LockAcquired::Taken) => {
+            info!(target: MAIN, "acquired visa service lock in the database, starting up");
+            Ok(())
+        }
+        Ok(LockAcquired::TakenOver) => {
+            warn!(target: MAIN, "took over the instance lock from an earlier process of this identity, starting up");
+            Ok(())
+        }
+        Ok(LockAcquired::Refused) => {
+            Err("visa service lock is currently held by another instance".to_string())
+        }
+        Err(e) => Err(format!(
+            "failed to acquire visa service lock on the database: {e}"
+        )),
+    }
 }
 
 /// How long an error exit waits for ValKey to answer the instance lock
@@ -623,13 +726,13 @@ enum LockRelease {
     TimedOut,
 }
 
-/// Wait for `release` (a `release_lock` call) for at most `deadline`, and
+/// Wait for `release` (a lock release) for at most `deadline`, and
 /// log the outcome: success at `info!`, an error or a timeout at `warn!` as
 /// a failed release. `deadline` is a parameter so that a test can pass any
 /// value; production passes [LOCK_RELEASE_TIMEOUT].
 async fn release_lock_within<F>(release: F, deadline: std::time::Duration) -> LockRelease
 where
-    F: std::future::Future<Output = db::DbResult<bool>>,
+    F: std::future::Future<Output = db::DbResult<()>>,
 {
     // On timeout the release future is dropped; the lock then expires on its
     // own after `VALKEY_LOCK_TIMEOUT`, as it did before zl-zipline#266.
@@ -795,15 +898,21 @@ where
     Ok(Listening { vsapi, admin })
 }
 
-/// The error exit of startup when the listeners cannot come up
-/// (zl-zipline#285): self-authorization failed or timed out, or a reserved
-/// socket could not listen. Log `err`, run `shutdown` (which stops every
-/// task in `main`'s join set, the lock renewal among them), and only then
-/// run `release` (which releases the ValKey instance lock). The order
-/// matters: a renewal after the release would take the lock again, and a
-/// lock that is not released blocks a supervisor's restart until it
-/// expires. The caller then exits with a failure status.
-async fn exit_after_startup_error<S, SF, R, RF>(err: &StartupError, shutdown: S, release: R)
+/// The error exit of startup once the instance lock is taken
+/// (zl-zipline#285): state could not be loaded, self-authorization failed or
+/// timed out, or a reserved socket could not listen. Log `err`, run
+/// `shutdown` (which stops every task in `main`'s join set, the lock renewal
+/// among them), and only then run `release` (which releases the ValKey
+/// instance lock: [release_held_locks], or [Assembly::shutdown] once the
+/// assembly exists). The order matters: a renewal after the release would
+/// take the lock again, and a lock that is not released blocks a
+/// supervisor's restart until it expires. Returns the failure status the
+/// caller exits with.
+async fn exit_after_startup_error<S, SF, R, RF>(
+    err: &dyn std::fmt::Display,
+    shutdown: S,
+    release: R,
+) -> std::process::ExitCode
 where
     S: FnOnce() -> SF,
     SF: std::future::Future<Output = ()>,
@@ -813,6 +922,7 @@ where
     error!(target: MAIN, "{err}; the visa service stops");
     shutdown().await;
     release().await;
+    std::process::ExitCode::FAILURE
 }
 
 /// Load configuration from an explicit path, the default path, or fall back to defaults.
@@ -951,9 +1061,6 @@ fn initialize_identity(
 /// pool-grab below reserves the culled node's and its orphaned adapters'
 /// addresses first (their actor records are still present); the teardown then
 /// releases them.
-///
-/// TODO: If we have state in the db, and we are loading a policy that differs from
-/// the saved "curent" policy, we may have visas that are not longer valid.
 async fn synchronize_state(
     actor_mgr: &ActorMgr,
     net_mgr: &NetMgr,
@@ -987,8 +1094,7 @@ async fn synchronize_state(
 /// Tear down what a node culled by [ActorMgr::refresh_state] leaves behind,
 /// once the `Assembly` exists (zipline#145). `refresh_state` deleted nothing
 /// (PR #46 review), so this owns the whole removal, adapters first:
-/// - the adapters' actor records, trusted-service revisions and pool
-///   addresses (`ConnectionControl::remove_departed_adapters`); that helper
+/// - the adapters' actor records and pool addresses (`ConnectionControl::remove_departed_adapters`); that helper
 ///   itself spares the VS's own adapter (zipline#167): the VS is running
 ///   right now, and its record is re-created only at startup or when its
 ///   adapter re-docks;
@@ -1005,70 +1111,31 @@ async fn synchronize_state(
 ///   are gone, so a surviving record can never collide with a recycled
 ///   address.
 ///
-/// Failures are logged, not fatal: startup proceeds with whatever teardown
-/// succeeded, same as the disconnect path. Every step is idempotent (key
-/// deletions and logged-and-skipped releases), so a partial run is completed
-/// by the re-cull on the next startup.
-async fn teardown_culled_nodes(asm: &Assembly, culled: &[crate::actor_mgr::CulledNode]) {
+/// A failure fails the start: these writes run outside the journal, and
+/// nothing repairs one that failed or whose reply was lost while the service
+/// runs ([db::HeldActorWrites::commit]). Every step is idempotent (key
+/// deletions and logged-and-skipped releases), so the next start re-culls the
+/// node and completes the teardown.
+///
+/// ## Errors
+/// The first step that fails.
+async fn teardown_culled_nodes(
+    asm: &Assembly,
+    culled: &[crate::actor_mgr::CulledNode],
+) -> Result<(), ServiceError> {
     for node in culled {
         let removed = asm
             .cc
             .remove_departed_adapters(asm, &node.adapter_addrs)
-            .await;
-        if let Err(e) = asm.visa_mgr.remove_visas_for_actors(&removed).await {
-            error!(target: MAIN, "failed to remove visas for adapters of culled node {}: {e}", node.node_addr);
-        }
-        if let Err(e) = asm.visa_mgr.clear_node_state(&node.node_addr).await {
-            error!(target: MAIN, "failed to clear visa state for culled node {}: {e}", node.node_addr);
-        }
-        {
-            let ops = asm.topo_mgr.ops().await;
-            asm.topo_mgr.remove_node(&ops, &node.node_addr).await;
-        }
-        match asm.actor_mgr.finish_cull(&node.node_addr).await {
-            Ok(()) => {
-                if asm.net_mgr.is_managed_address(&node.node_addr) {
-                    if let Err(e) = asm.net_mgr.release_zpr_addr(node.node_addr) {
-                        error!(target: MAIN, "failed to release ZPR addr {} for culled node: {e}", node.node_addr);
-                    }
-                }
-            }
-            Err(e) => {
-                // The records may have survived; keep the address allocated so a
-                // recycled address cannot collide with them (same rationale as
-                // remove_departed_adapters). The next startup re-culls the node.
-                error!(target: MAIN, "failed to remove records of culled node {}: {e}", node.node_addr);
-            }
+            .await?;
+        asm.visa_mgr.remove_visas_for_actors(&removed).await?;
+        asm.visa_mgr.clear_node_state(&node.node_addr).await?;
+        asm.topo_mgr.remove_node(&node.node_addr).await;
+        asm.actor_mgr.finish_cull(&node.node_addr).await?;
+        if let Err(e) = asm.net_mgr.release_assigned(node.node_addr) {
+            error!(target: MAIN, "failed to release ZPR addr {} for culled node: {e}", node.node_addr);
         }
     }
-}
-
-/// Rebuild the in-memory router from persisted state, and revoke the restored visas
-/// it can no longer carry, all in one [crate::topology_mgr::TopoOps] section.
-///
-/// One policy snapshot is captured for the whole restore, so every edge is validated
-/// against the same policy and links. Then:
-/// - R14: no node has reported since the restart, so every restored link is down
-///   until both its ends report it up again. R15: the persisted visas that cross a
-///   down link are revoked, as a link-state report would.
-/// - zl-zipline#255: the visas whose path passes through a node that is no longer
-///   transit-capable are revoked. This covers a policy pass the service did not finish
-///   before it stopped: the restored router starts with the new transit set, so no
-///   later pass would see the change.
-///
-/// A revocation write that fails quarantines the visa and is retried per visa
-/// (VisaMgr), so it does not fail startup.
-async fn restore_topology(asm: &Arc<Assembly>, node_addrs: &[IpAddr]) -> Result<(), ServiceError> {
-    let ops = asm.topo_mgr.ops().await;
-    let psnap = asm.policy_mgr.get_current_snapshot();
-    let down_links = asm
-        .topo_mgr
-        .restore_from_state(&ops, &psnap, node_addrs)
-        .await?;
-    for (a, b) in down_links {
-        let _ = visa_reconciler::revoke_visas_over_link(asm, &a, &b).await;
-    }
-    let _ = visa_reconciler::revoke_visas_through_non_transit(asm).await;
     Ok(())
 }
 
@@ -1211,7 +1278,7 @@ mod culled_node_teardown_tests {
             node_addr: node_b,
             adapter_addrs: vec![dst, pooled],
         }];
-        teardown_culled_nodes(&asm, &culled).await;
+        teardown_culled_nodes(&asm, &culled).await.unwrap();
 
         for addr in [dst, pooled] {
             assert!(
@@ -1258,8 +1325,48 @@ mod culled_node_teardown_tests {
         );
     }
 
-    /// The visa service's own adapter is spared, mirroring `reset_node_state`
-    /// (vsapi_worker.rs): the VS keeps running across a startup cull of its
+    /// A culled node's record that the store refuses to remove fails the
+    /// start: nothing outside the journal repairs a write that failed, so
+    /// the service must not run on with memory and the store apart. The
+    /// node's address stays allocated, and its records stay for the next
+    /// start to cull again.
+    #[tokio::test]
+    async fn test_a_refused_cull_write_fails_the_start() {
+        use crate::db::FaultMode;
+        use crate::test_helpers::make_node_actor_defexp;
+
+        let (asm, _rx, db) = crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+        let node_addr: IpAddr = "fd5a:5052::11".parse().unwrap();
+        asm.actor_mgr
+            .add_node(
+                &make_node_actor_defexp("fd5a:5052::11", "node-1", "[fd5a:5052::100]:1234"),
+                false,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let culled = vec![CulledNode {
+            node_addr,
+            adapter_addrs: vec![],
+        }];
+
+        db.set_key_fault("actor:", FaultMode::Reject);
+        let started = teardown_culled_nodes(&asm, &culled).await;
+        db.set_key_fault("actor:", FaultMode::None);
+
+        assert!(started.is_err(), "a refused cull write must fail the start");
+        assert!(
+            asm.actor_mgr
+                .get_actor_by_zpr_addr(&node_addr)
+                .await
+                .unwrap()
+                .is_some(),
+            "the refused removal leaves the node's record"
+        );
+    }
+
+    /// The visa service's own adapter is spared, mirroring a node's fresh
+    /// join (`journal::join`): the VS keeps running across a startup cull of its
     /// docking node's stale record.
     #[tokio::test]
     async fn test_teardown_culled_nodes_spares_vs_own_adapter() {
@@ -1277,7 +1384,7 @@ mod culled_node_teardown_tests {
             node_addr: node_a,
             adapter_addrs: vec![vs_addr],
         }];
-        teardown_culled_nodes(&asm, &culled).await;
+        teardown_culled_nodes(&asm, &culled).await.unwrap();
 
         assert!(
             asm.actor_mgr
@@ -1292,23 +1399,21 @@ mod culled_node_teardown_tests {
 
 #[cfg(test)]
 mod restore_tests {
-    use super::*;
     use crate::test_helpers::{build_transit_asm, create_sweep_visa_on_route, transit_policy};
 
     /// Review on visaservice#65 (Copilot): the service stopped after installing a policy
     /// that took C's transit flag away and before that policy's pass revoked the visas
     /// through C. At the next start the router is rebuilt with the new transit set, so it
-    /// reports no change; the restore itself must revoke them. A visa that does not pass
-    /// through C is kept.
+    /// reports no change; the restore itself must revoke them. (That a visa not through C
+    /// survives the transit check is `visa_reconciler`'s test: at a start the policy
+    /// judgment revokes this fixture's other visas too, as their flow is not allowed.)
     #[tokio::test]
     async fn test_restore_revokes_restored_visas_through_a_node_that_lost_transit() {
         let (asm, a, b, c) = build_transit_asm().await;
         asm.topo_mgr.set_transit_nodes(&[c]);
         let routes = asm.topo_mgr.get_routes(&a, &b, None);
         let via_c = routes.iter().find(|r| r.links.len() == 2).unwrap();
-        let direct = routes.iter().find(|r| r.links.len() == 1).unwrap();
         let through_c = create_sweep_visa_on_route(&asm, &a, 0, via_c).await;
-        let a_to_b = create_sweep_visa_on_route(&asm, &a, 0, direct).await;
 
         // The install commits; the service stops before the pass runs.
         asm.policy_mgr
@@ -1317,14 +1422,15 @@ mod restore_tests {
             .unwrap();
         // Restart: the router comes back empty, with no transit flags.
         {
-            let ops = asm.topo_mgr.ops().await;
             for n in [a, b, c] {
-                asm.topo_mgr.remove_node(&ops, &n).await;
+                asm.topo_mgr.remove_node(&n).await;
             }
         }
         asm.topo_mgr.set_transit_nodes(&[]);
 
-        restore_topology(&asm, &[a, b, c]).await.unwrap();
+        crate::visa_reconciler::restore_topology(&asm, &[a, b, c])
+            .await
+            .unwrap();
 
         let revoked = asm
             .visa_mgr
@@ -1335,7 +1441,39 @@ mod restore_tests {
             revoked.contains(&through_c),
             "the visa through C is revoked"
         );
-        assert!(!revoked.contains(&a_to_b), "a visa not through C is kept");
+    }
+
+    /// A start judges every visa it restores under the policy it loaded, as
+    /// an install judges them, before it listens: a visa issued under the
+    /// policy the store held, which the loaded one denies, is revoked.
+    #[tokio::test]
+    async fn test_a_start_revokes_restored_visas_its_policy_denies() {
+        use crate::journal::install::tests::{attr_visa_fixture, attrfile_spec, revoked};
+        let dir = tempfile::tempdir().unwrap();
+        let (asm, _attrs, node, visa) =
+            attr_visa_fixture(std::sync::Arc::new(crate::db::FakeDb::new()), dir.path()).await;
+        // The start loads a policy that allows only a blue client.
+        asm.policy_mgr
+            .update_policy_from_container_bytes(
+                crate::test_helpers::make_trusted_services_policy_allowing(
+                    &[attrfile_spec(3600)],
+                    &[("svc:web", 80)],
+                    Some(("user.color", "blue")),
+                ),
+            )
+            .await
+            .unwrap();
+        // Restart: the router comes back empty.
+        {
+            asm.topo_mgr.remove_node(&node).await;
+        }
+        crate::visa_reconciler::restore_topology(&asm, &[node])
+            .await
+            .unwrap();
+        assert!(
+            revoked(&asm, node, visa).await,
+            "a restored visa its policy denies is kept"
+        );
     }
 }
 
@@ -1351,7 +1489,7 @@ mod lock_release_tests {
     /// ends at the deadline as `TimedOut`, so `vs` goes on to exit.
     #[tokio::test]
     async fn release_that_never_answers_ends_at_the_deadline() {
-        let silent = std::future::pending::<db::DbResult<bool>>();
+        let silent = std::future::pending::<db::DbResult<()>>();
         let outcome = tokio::time::timeout(
             Duration::from_secs(3),
             release_lock_within(silent, Duration::from_millis(100)),
@@ -1365,7 +1503,7 @@ mod lock_release_tests {
     /// answer as a failed release; neither waits for the deadline.
     #[tokio::test]
     async fn answered_release_reports_its_outcome() {
-        let ok = release_lock_within(async { Ok(true) }, Duration::from_secs(60)).await;
+        let ok = release_lock_within(async { Ok(()) }, Duration::from_secs(60)).await;
         assert_eq!(ok, LockRelease::Released);
         let err = release_lock_within(
             async { Err(redis::RedisError::from((redis::ErrorKind::Io, "gone"))) },
@@ -1373,6 +1511,33 @@ mod lock_release_tests {
         )
         .await;
         assert_eq!(err, LockRelease::Failed);
+    }
+
+    /// A restart after a crash, which left the lock of the same identity
+    /// behind, takes the lock at once (no wait for it to expire); a lock of
+    /// another identity is refused.
+    #[tokio::test]
+    async fn a_restart_after_a_crash_takes_the_lock_at_once() {
+        let db = db::FakeDb::new();
+        let lock = |ident: &str| {
+            LockDescriptor::new(
+                LockType::VsInstance,
+                ident.to_string(),
+                config::VALKEY_LOCK_TIMEOUT,
+            )
+        };
+        take_instance_lock(&db, &lock("vs-1")).await.unwrap();
+        // The process crashes: its lock stays. A restart of the same identity:
+        let restarted = lock("vs-1");
+        tokio::time::timeout(Duration::from_secs(1), take_instance_lock(&db, &restarted))
+            .await
+            .expect("no wait for the old lock to expire")
+            .unwrap();
+        assert_eq!(
+            db.get(restarted.key()).await.unwrap().as_deref(),
+            Some(restarted.value())
+        );
+        assert!(take_instance_lock(&db, &lock("vs-2")).await.is_err());
     }
 
     /// The production deadline stays well under the lock timeout, so a
@@ -1398,6 +1563,19 @@ mod self_authorize_within_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+
+    /// The visa service's own actor is never looked up: its
+    /// self-authorization asks no trusted service, so an outage of one does
+    /// not keep the visa service from starting.
+    #[tokio::test]
+    async fn the_self_authorization_asks_no_trusted_service() {
+        let asm = Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await);
+        let svc = crate::test_helpers::register_ts(&asm, &[("user.dept", "eng")]);
+        svc.fail.store(true, Ordering::SeqCst);
+        let me = authenticate_self(asm.clone(), asm.config.get_vs_addr()).await;
+        assert!(me.is_ok(), "{me:?}");
+        assert_eq!(svc.lookups.load(Ordering::SeqCst), 0, "a lookup was made");
+    }
 
     /// A self-authorization that succeeds is `Ok`.
     #[tokio::test]
@@ -1700,12 +1878,13 @@ mod startup_exit_tests {
     async fn exit_steps(err: StartupError) -> Vec<&'static str> {
         let steps = Arc::new(Mutex::new(Vec::new()));
         let (s1, s2) = (steps.clone(), steps.clone());
-        exit_after_startup_error(
+        let status = exit_after_startup_error(
             &err,
             || async move { s1.lock().unwrap().push("shutdown") },
             || async move { s2.lock().unwrap().push("release") },
         )
         .await;
+        assert_eq!(status, std::process::ExitCode::FAILURE);
         let recorded = steps.lock().unwrap().clone();
         recorded
     }
@@ -1753,6 +1932,6 @@ mod version_tests {
             version.starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")),
             "version is not '<vs version> (<suffix>)': {version}"
         );
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.23.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.24.0");
     }
 }

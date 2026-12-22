@@ -22,14 +22,10 @@ use zpr::write_to::WriteTo;
 
 use crate::assembly::Assembly;
 use crate::config;
-use crate::connection_control::{
-    CommitRecheck, ConnectionControl, Expect, actor_prepared_vinst, attributes_dropped,
-    policy_moved_error, recheck_before_commit,
-};
 use crate::counters::CounterType;
-use crate::db::Obligation;
-use crate::error::ServiceError;
+use crate::error::{ServiceError, StoreError};
 use crate::event_mgr::VsEvent;
+use crate::journal::{OpId, Outcome};
 use crate::link_state::validate_snapshot;
 use crate::listeners::{
     ListenerError, ListenerRole, TLS_HANDSHAKE_TIMEOUT, accept_loop, accept_tls_within,
@@ -39,93 +35,8 @@ use crate::logging::targets::API;
 use crate::login_nonce::MintError;
 use crate::net_mgr;
 use crate::packet::describe_five_tuple;
-use crate::topology_mgr::{AddLinkedNodeError, TopoOps, TopologyMgr};
-use crate::visa_reconciler::revoke_visas_over_link;
+use crate::topology_mgr::TopologyMgr;
 use crate::visareq_worker::{VisaDecision, request_visa_wait_response};
-
-// During node authentication we keep track in here of what state we have
-// changed so that we can do an undo in case of an error in the sequence.
-#[derive(Default)]
-struct AuthenticateUndo {
-    taken_zpr_addr: Option<IpAddr>,
-    actor_mgr_add_node: Option<IpAddr>,
-    added_node_to_router: Option<IpAddr>,
-}
-
-impl AuthenticateUndo {
-    /// We checked out one of our ZPR addresses.
-    fn took_zpr_addr(&mut self, addr: &IpAddr) {
-        self.taken_zpr_addr = Some(addr.clone());
-    }
-
-    /// We added a node to state.
-    fn added_node_to_actor_mgr(&mut self, addr: &IpAddr) {
-        self.actor_mgr_add_node = Some(addr.clone());
-    }
-
-    /// Add a node to the router. If it was not already there then note the fact that we
-    /// added it in our undo state.
-    ///
-    /// Returns `true` if the node was added. False if it already existed.
-    fn add_node_to_router_and_track_if_added(
-        &mut self,
-        topo_mgr: &TopologyMgr,
-        ops: &TopoOps<'_>,
-        addr: IpAddr,
-    ) -> bool {
-        let added_node_to_router = topo_mgr.add_node_if_not_exists(ops, addr);
-        if added_node_to_router {
-            self.added_node_to_router = Some(addr);
-        }
-        added_node_to_router
-    }
-
-    /// Undo what authentication changed. `ops` is the caller's topology guard if it
-    /// holds one (the lock is not re-entrant); otherwise one is taken here if the router
-    /// must be touched.
-    async fn undo(self, asm: &Assembly, ops: Option<&TopoOps<'_>>) {
-        if let Some(addr) = self.added_node_to_router {
-            match ops {
-                Some(ops) => asm.topo_mgr.remove_node(ops, &addr).await,
-                None => {
-                    let ops = asm.topo_mgr.ops().await;
-                    asm.topo_mgr.remove_node(&ops, &addr).await;
-                }
-            }
-        }
-        if let Some(addr) = self.actor_mgr_add_node {
-            // Removing a committed node leaves its visas (a reconnect keeps the old
-            // ones) to no sweep: the sweep skips visas of an actor it cannot resolve,
-            // and a pass may already have run. Record an obligation naming the node
-            // first, held across the removal (innermost, after the caller's topology
-            // guard), so the reconciler revokes the vanished actor's visas (g234 q6,
-            // zl-zipline#289). A failed record is logged and the removal goes ahead:
-            // keeping a half-authenticated node would be worse.
-            let obligation = match asm
-                .revocations
-                .begin(Obligation::attributes(vec![addr]))
-                .await
-            {
-                Ok(guard) => Some(guard),
-                Err(e) => {
-                    error!(target: API, "failed to record the revocation obligation for undone node {addr}: {e}");
-                    None
-                }
-            };
-            let _ = asm.actor_mgr.remove_node(&addr).await;
-            let _ = asm.actor_mgr.remove_actor_by_zpr_addr(&addr).await;
-            // A rolled-back session has no LAN candidate; its change history stays (H5).
-            asm.lan_candidates.forget(&addr);
-            if obligation.is_some() {
-                drop(obligation);
-                asm.event_mgr.kick_reconcile();
-            }
-        }
-        if let Some(addr) = self.taken_zpr_addr {
-            let _ = asm.net_mgr.release_zpr_addr(addr);
-        }
-    }
-}
 
 /// Serve the capnp VS-API on `listener`, which `main` has already bound to
 /// `vs_addr` and put into the listening state (zl-zipline#266).
@@ -188,7 +99,17 @@ async fn serve_vsapi_connection(
         return;
     };
     info!(target: API, "TLS connection from {addr}");
-    let (reader, writer) = tokio::io::split(tls);
+    serve_vsapi_rpc(asm, tls, addr).await;
+}
+
+/// Serve the capnp VS-API over `stream`, an established connection from the node
+/// at `addr`, until the peer goes away. Production passes the TLS stream; the
+/// decision-test harness passes an in-memory pipe (`test_harness`).
+pub(crate) async fn serve_vsapi_rpc<S>(asm: Arc<Assembly>, stream: S, addr: SocketAddr)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + 'static,
+{
+    let (reader, writer) = tokio::io::split(stream);
 
     let network = capnp_rpc::twoparty::VatNetwork::new(
         tokio::io::BufReader::new(reader).compat(),
@@ -251,6 +172,12 @@ struct VSGateImpl {
     lan_addr: Option<SocketAddr>,
 }
 
+/// The answer to a call from a handle whose session has ended.
+const NOT_CONNECTED: (vsapi::ErrorCode, &str) = (
+    vsapi::ErrorCode::AuthRequired,
+    "node is no longer connected; re-authenticate",
+);
+
 #[allow(dead_code)]
 struct VSHandleImpl {
     asm: Arc<Assembly>,
@@ -296,29 +223,6 @@ fn vs_now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Mint a fresh session id and stamp it on `actor` (zipline#123, PR #41
-/// review). The authenticate and reconnect paths call this BEFORE
-/// persisting the actor and before building its handle: the persisted
-/// session is the current generation, the handle captures it, and every
-/// handle bound to an earlier generation fails [VSHandleImpl::node_is_live].
-/// A rejoin (`visa_bootstrap::end_previous_join`) stamps one to end a session
-/// nobody holds a handle for yet.
-///
-/// The id is `"<generation>-<uuid>"`. The generation comes from a process-wide
-/// counter that only goes up, so link-state reports can tell a newer session from
-/// an older one (zl-zipline#224, `link_state::session_generation`); the uuid keeps
-/// ids unpredictable. Session checks elsewhere compare the whole string.
-pub(crate) fn stamp_new_session(actor: &mut Actor) {
-    static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let generation = SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    actor
-        .add_attribute(
-            Attribute::builder(key::SESSION)
-                .value(format!("{generation}-{}", uuid::Uuid::new_v4())),
-        )
-        .expect("session attribute is unvalidated and cannot fail");
-}
-
 /// Set `actor`'s substrate address claim to `addr` (the address its peers dial), logging a
 /// change. `addr` is [crate::connection_control::substrate_addr_for]'s answer, never the
 /// node's own word (zl-zipline#264). The caller persists the actor.
@@ -340,46 +244,26 @@ impl VSHandleImpl {
         VSHandleImpl { asm, node, session }
     }
 
-    /// Admission checks `authorize_connect` makes under the caller's [TopoOps],
-    /// after authenticating the connecting `actor` outside it: the calling handle
-    /// must still be live (an `open` may have replaced its session meanwhile), and
-    /// `actor` must have been approved under the current policy. Returns the error
-    /// code and message to refuse with.
-    async fn admit_under_guard(
-        &self,
-        _ops: &TopoOps<'_>,
-        actor: &Actor,
-    ) -> Result<(), (vsapi::ErrorCode, &'static str)> {
-        if !self.node_is_live().await {
-            return Err((
-                vsapi::ErrorCode::AuthRequired,
-                "node is no longer connected; re-authenticate",
-            ));
-        }
-        if !approved_under_current_policy(&self.asm, actor) {
-            return Err((
-                vsapi::ErrorCode::TemporarilyUnavailable,
-                "policy changed during authorization; retry",
-            ));
-        }
-        Ok(())
-    }
-
     /// Capability-liveness gate (zipline#123, K2): a `VSHandleImpl` holds a
     /// snapshot of the node actor, and capnp keeps the capability alive for as
-    /// long as the client holds it — so a node dropped by `cc.disconnect`
+    /// long as the client holds it — so a node dropped by a disconnect
     /// could keep using its old handle indefinitely. Every handler consults
     /// this first: the stored actor must still exist at the handle's address,
     /// still be a node, and — because an address can be reused or reconnected
     /// at (PR #41 review, Codex P1) — carry the SAME session generation this
     /// handle was minted under. A dropped node gets `authRequired` and must
     /// re-authenticate through `connect`.
-    async fn node_is_live(&self) -> bool {
+    fn node_is_live(&self) -> bool {
         let Some(addr) = self.node.get_zpr_addr() else {
             return false;
         };
-        let stored = match self.asm.actor_mgr.get_actor_by_zpr_addr(addr).await {
-            Ok(Some(actor)) if actor.is_node() => actor,
+        let stored = match self
+            .asm
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(addr)
+        {
+            Ok(actor) if actor.is_node() => actor,
             _ => return false,
         };
         // Session binding: the stored actor's generation must match the one
@@ -393,6 +277,102 @@ impl VSHandleImpl {
         stored_session == self.session
     }
 
+    /// The identity of a request this handle's node named `wire` (its
+    /// `opId`): scoped to the node's CN ([OpId::of_node]). Refused unless
+    /// `wire` is 16 bytes.
+    fn request_id(&self, wire: &[u8]) -> Result<OpId, &'static str> {
+        let wire: &[u8; 16] = wire.try_into().map_err(|_| "opId must be 16 bytes")?;
+        let cn = self.node.get_cn().ok_or("node has no CN")?;
+        Ok(OpId::of_node(cn, wire))
+    }
+
+    /// The first try of a `registerVss` named `id`: prepare the node's VSS
+    /// visa, then register the VSS at `vss` on the applier. Returns the
+    /// visas to grant, or the error to answer with.
+    async fn register_vss_once(
+        &self,
+        id: OpId,
+        node: &IpAddr,
+        vss: SocketAddr,
+    ) -> Result<Vec<zpr::vsapi_types::Visa>, (vsapi::ErrorCode, &'static str)> {
+        // The node's VSS visa, on the visa path, prepared first so a registration
+        // whose visa cannot be issued replaces nothing: issued only while this
+        // handle's session is still current.
+        let prepared = self
+            .asm
+            .visa_mgr
+            .post_register_vss_visas_for_node(self.asm.clone(), node, &vss, self.session.as_deref())
+            .await;
+
+        // Test seam (zl-zipline#248): a revoke landing between the preparation and
+        // the grant. Compiled out of release.
+        #[cfg(test)]
+        crate::visareq_worker::race_gate::pause_if_gated(
+            node,
+            crate::visareq_worker::race_gate::Point::BeforeGrant,
+        )
+        .await;
+
+        // A visa that cannot be issued leaves the registration as it is. A superseded
+        // handle is told to re-authenticate rather than hear about the failure.
+        let initial_visas = match prepared {
+            Ok(visas) => visas,
+            Err(e) if self.node_is_live() => {
+                error!(target: API, "failed to initialize node VSS for {:?}: {}", self.node.get_cn(), e);
+                return Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"));
+            }
+            Err(_) => {
+                warn!(target: API, "register_vss from superseded handle {:?}: refused", self.node.get_cn());
+                return Err(NOT_CONNECTED);
+            }
+        };
+
+        // The registration itself is a control operation on the journal's applier: it
+        // records the VSS address and starts the node's VSS worker, if the node is still
+        // in this handle's session. Its outcome record keeps the VSS visa's id, so a
+        // retry is answered with the same visa.
+        let request = crate::journal::RegisterVss {
+            addr: *node,
+            session: self.session.clone(),
+            vss,
+            vss_visa: initial_visas.first().map(|visa| visa.issuer_id),
+        };
+        match crate::journal::register_vss(&self.asm, id, request).await {
+            Ok(committed) => self.registered_vss_visas(node, committed).await,
+            Err(e) => {
+                error!(target: API, "failed to register VSS for {:?}: {}", self.node.get_cn(), e);
+                Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"))
+            }
+        }
+    }
+
+    /// The visas to grant for the `registerVss` of `node` that ended as
+    /// `committed`: the VSS visa its outcome record names, read from the
+    /// store, if it applied. One that did not apply was superseded: the
+    /// node's session ended, so it re-authenticates. The visa is gone if it
+    /// was revoked or purged since: the node registers again.
+    async fn registered_vss_visas(
+        &self,
+        node: &IpAddr,
+        committed: crate::journal::Committed,
+    ) -> Result<Vec<zpr::vsapi_types::Visa>, (vsapi::ErrorCode, &'static str)> {
+        let visa = match (committed.outcome, committed.reply) {
+            (Outcome::Applied, Some(crate::journal::Reply::VssRegistered { visa })) => visa,
+            (outcome, _) => {
+                warn!(target: API, "register_vss from superseded handle {:?}: refused ({outcome:?})", self.node.get_cn());
+                return Err(NOT_CONNECTED);
+            }
+        };
+        self.asm
+            .visa_mgr
+            .vss_visas_by_id(node, visa)
+            .await
+            .map_err(|e| {
+                error!(target: API, "failed to read the VSS visa of {:?}: {}", self.node.get_cn(), e);
+                (vsapi::ErrorCode::Internal, "failed to initialize node VSS")
+            })
+    }
+
     /// Squash (but log) any errors.
     async fn update_last_seen_time(&self, node_addr: &IpAddr) {
         match self.asm.actor_mgr.update_node_last_seen(node_addr).await {
@@ -403,10 +383,13 @@ impl VSHandleImpl {
         }
     }
 
-    // Helper to process a visa request and either return an API error or a visa decision.
+    /// Process a visa request and either return an API error or a visa decision.
+    /// `reading` is the in-progress mark as the handler read it, first thing: the
+    /// request carries it to its commit check ([crate::journal::mark]).
     async fn do_visa_request(
         &self,
         args: vsapi::v_s_handle::VisaRequestParams,
+        reading: crate::journal::mark::Reading,
         timeout: Duration,
     ) -> Result<VisaDecision, (vsapi::ErrorCode, String)> {
         let Some(requestor_ip) = self.node.get_zpr_addr() else {
@@ -470,7 +453,7 @@ impl VSHandleImpl {
         debug!(target: API, "preparing visa request from node {} for packet {}", requestor_ip, describe_five_tuple(&pdesc.five_tuple));
 
         // Note that we assume that everything above this has taken no time.
-        match request_visa_wait_response(&self.asm, requestor_ip, pdesc, timeout).await {
+        match request_visa_wait_response(&self.asm, requestor_ip, pdesc, reading, timeout).await {
             Ok(vd) => Ok(vd),
             Err(e) => {
                 error!(target: API, "error processing visa request: {}", e);
@@ -483,83 +466,19 @@ impl VSHandleImpl {
     }
 }
 
-/// The state half of `open` (a node resuming its VS-API session over an existing
-/// link): load the node's own actor, keep its substrate address current, stamp
-/// a NEW session generation and persist it -- all under the self-renewal lock
-/// (`PolicyMgr::node_commit_lock`, #63 review audit), the lock every
-/// writer of a node's own actor takes, so a concurrent login, logout or
-/// re-authentication cannot land between this load and these writes and be
-/// overwritten with the stale copy. Errors carry the `open` reply code and
-/// message.
-async fn resume_node_actor_for_open(
-    asm: &Assembly,
-    node_zpr_addr: IpAddr,
-    cn: &str,
-) -> Result<Actor, (vsapi::ErrorCode, String)> {
-    let internal = || {
-        (
-            vsapi::ErrorCode::Internal,
-            "internal error during open".to_string(),
-        )
-    };
-    let _guard = asm.policy_mgr.lock_node_commit().await;
-    let mut existing_actor = match asm.actor_mgr.get_actor_by_zpr_addr(&node_zpr_addr).await {
-        Ok(Some(actor)) => actor,
-        Ok(None) => return Err((vsapi::ErrorCode::OutOfSync, "no state".to_string())),
-        Err(e) => {
-            error!(target: API, "error checking existing state for node calling open {}: {}", node_zpr_addr, e);
-            return Err(internal());
-        }
-    };
-    if !existing_actor.is_node() {
-        warn!(target: API, "reconnect attempt denied for {}: found {:?}", node_zpr_addr, existing_actor.get_cn());
-        return Err((
-            vsapi::ErrorCode::InvalidOperation,
-            "address in use".to_string(),
-        ));
-    }
-
-    // The same substrate rule as `connect` (zl-zipline#264): a rejoin through the relay
-    // may have moved the node, so keep the stored claim current.
-    match crate::connection_control::substrate_addr_for(asm, &node_zpr_addr).await {
-        Ok(Some(addr)) => set_substrate_claim(&mut existing_actor, addr),
-        Ok(None) => {}
-        Err(e) => {
-            error!(target: API, "failed to look up the substrate address of {}: {}", cn, e);
-            return Err(internal());
-        }
-    }
-
-    // A reconnect mints a NEW session generation (zipline#123, PR #41
-    // review): stamp and persist it before building the handle, so every
-    // handle from before this open fails the liveness gate — an old
-    // revoked capability cannot ride the reconnect back to life. One write
-    // carries both the substrate update and the new session.
-    stamp_new_session(&mut existing_actor);
-    if let Err(e) = asm
-        .actor_mgr
-        .update_actor(&existing_actor, &asm.policy_service_names())
-        .await
-    {
-        error!(target: API, "failed to persist session for {}: {}", cn, e);
-        return Err(internal());
-    }
-    Ok(existing_actor)
-}
-
 /// Mint a login nonce for the node at `node_addr` whose handle was minted under
-/// VS-API session `session`. Under the self-renewal lock -- which a node's
-/// authenticate holds while it persists a new session -- the stored session is
-/// re-checked first, so a stale handle that passed the liveness gate just before
-/// a reconnect cannot mint, and cannot sweep away the new session's nonces
-/// (#63 review). A mismatch is [MintError::StaleSession].
+/// VS-API session `session`. The stored session (memory the applier writes) is
+/// checked first, so a stale handle that passed the liveness gate just before a
+/// reconnect cannot mint (#63 review). A reconnect that applies after the check
+/// is caught by the store: a mint for a session older than one the node already
+/// holds nonces under is refused and sweeps nothing, so a stale handle cannot
+/// sweep away the new session's nonces. A mismatch is [MintError::StaleSession].
 async fn mint_login_nonce_for_handle(
     asm: &Assembly,
     node_addr: IpAddr,
     session: &str,
 ) -> Result<(String, SystemTime), MintError> {
-    let _guard = asm.policy_mgr.lock_node_commit().await;
-    if recheck_before_commit(asm, &node_addr, Expect::Session(session), None)
+    if crate::core_visas::require_current_session(asm, &node_addr, Some(session))
         .await
         .is_err()
     {
@@ -570,100 +489,8 @@ async fn mint_login_nonce_for_handle(
         .mint(node_addr, session, SystemTime::now())
 }
 
-/// Persist an authenticated node (its fresh `zpr.session` included) while
-/// holding the self-renewal lock (`PolicyMgr::node_commit_lock`). A
-/// node's reauthorization of its own actor rechecks the stored session under
-/// the same lock right before its write, so this write can never land between
-/// that recheck and the renewal's write and be overwritten with the old
-/// session (#63 review, zl-zipline#247). The lock is held only for the write,
-/// not for authentication.
-///
-/// Before the write, the shared commit-time recheck (#63 review audit): the
-/// actor was authorized under the policy generation stamped in its
-/// `zpr.vinst`; if an install landed since, the authentication is refused
-/// (`temporarilyUnavailable`) and the node authenticates again under the new
-/// policy, rather than persisting an admission that install's reconciliation
-/// never saw. A fresh (`Reset`, `!reconnect`) connect tears the node's old
-/// state down ([reset_node_state]) only after that recheck and under the same
-/// lock, so a refused authentication never leaves the old node with its
-/// adapters, visas and topology destroyed (#63 review).
-///
-/// When the write replaces a stored actor holding attributes the new one lacks
-/// ([attributes_dropped], zl-zipline#265) -- the fresh node actor is device-only,
-/// so a session replacement drops a logged-in user's login -- the live visas must
-/// be re-checked. A first connect (no stored actor) drops nothing. The revocation
-/// obligation is recorded before the write and stays when the write then fails:
-/// an actor update commits the attributes before its other writes, so a failed
-/// write may already have dropped them, and a later authentication would compare
-/// against the reduced actor and see no loss. The reconciler, kicked here, runs
-/// the sweep on the event worker (zl-zipline#289); the caller does nothing more.
-///
-/// The caller holds the topology guard (`ops`, #224's [TopoOps]); this takes
-/// the node commit lock inside it. Lock order: topology lock, then node commit
-/// lock (see `PolicyMgr::node_commit_lock`).
-async fn add_node_serialized(
-    asm: &Assembly,
-    ops: &TopoOps<'_>,
-    node_actor: &Actor,
-    reconnect: bool,
-) -> Result<(), ServiceError> {
-    let _guard = asm.policy_mgr.lock_node_commit().await;
-    if let Some(addr) = node_actor.get_zpr_addr()
-        && recheck_before_commit(asm, addr, Expect::None, actor_prepared_vinst(node_actor)).await?
-            == CommitRecheck::PolicyMoved
-    {
-        return Err(policy_moved_error());
-    }
-    // The substrate claim was resolved before authentication. Resolve it again here,
-    // under the topology guard the relay's bootstrap request also holds when it records
-    // an observation, so a rejoin observed meanwhile is not overwritten by the address
-    // read before, and a claim nothing vouches for any more (the node was disconnected
-    // meanwhile) is dropped, not persisted (zl-zipline#264).
-    let mut node_actor = node_actor.clone();
-    if let Some(addr) = node_actor.get_zpr_addr().copied() {
-        match crate::connection_control::substrate_addr_for(asm, &addr).await? {
-            Some(substrate) => set_substrate_claim(&mut node_actor, substrate),
-            None => {
-                node_actor.remove_attribute(key::SUBSTRATE_ADDR);
-            }
-        }
-    }
-    // Read the actor this write replaces before a Reset tears the node down.
-    let stored = match node_actor.get_zpr_addr() {
-        Some(addr) => asm.actor_mgr.get_actor_by_zpr_addr(addr).await?,
-        None => None,
-    };
-    let attrs_dropped = stored.is_some_and(|stored| attributes_dropped(&stored, &node_actor));
-    if !reconnect && let Some(addr) = node_actor.get_zpr_addr() {
-        reset_node_state(asm, ops, addr).await?;
-    }
-    // A write that drops attributes records its revocation obligation first and
-    // holds the guard across the write only -- innermost, inside the topology guard
-    // and the node commit lock (zl-zipline#289). The obligation names the node. A
-    // failed write needs none: an actor write is one transaction (zl-zipline#327),
-    // so a failed one, a replacing write included, leaves the stored actor as it
-    // was.
-    let obligation = match node_actor.get_zpr_addr() {
-        Some(addr) if attrs_dropped => Some(
-            asm.revocations
-                .begin(Obligation::attributes(vec![*addr]))
-                .await?,
-        ),
-        _ => None,
-    };
-    let written = asm
-        .actor_mgr
-        .add_node(&node_actor, reconnect, &asm.policy_service_names())
-        .await;
-    if obligation.is_some() {
-        drop(obligation);
-        asm.event_mgr.kick_reconcile();
-    }
-    written
-}
-
 /// The steps of a VS-API session start (`authenticate`, or `open`) of `node` that must
-/// precede any topology built for the session, run under the caller's topology guard.
+/// precede any topology built for the session, run on the journal's applier.
 /// In order:
 /// - clear `node`'s failed pairs (R13a: the pair changed);
 /// - rotate the ZBOLT pair keys of `node`'s pairs, so a Zode that left or rejoined
@@ -671,153 +498,70 @@ async fn add_node_serialized(
 /// - record the session's LAN candidate `lan_addr`, subject to the change limit
 ///   ([crate::lan_candidates::LanCandidates::start_session]).
 ///
-/// Returns the other ends of the cleared pairs, for [repropose_links_to_peers], which the
-/// caller runs once the session is committed; that re-proposal is also what hands the
-/// peers the new key. The VSS worker's first sync is a pair change too, but it only
-/// clears failed pairs and never rotates: it sends the node its topology before
-/// re-proposing to the peers, so a rotation there would split the keys.
+/// The topology refresh after the operation proposes the changed links to the peers,
+/// and hands them the new keys. The node's VSS registration stays: a reconnect keeps
+/// the node's state and its VSS worker, and a fresh connect forgets it in its own apply
+/// ([crate::journal::join]).
 pub(crate) fn session_start_pair_change(
     asm: &Assembly,
-    ops: &TopoOps<'_>,
     node: &IpAddr,
     lan_addr: Option<SocketAddr>,
-) -> Vec<IpAddr> {
-    let cleared = asm.topo_mgr.clear_failed_pairs_for(ops, node);
-    asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
+) {
+    asm.topo_mgr.clear_failed_pairs_for(node);
+    asm.topo_mgr.rotate_zbolt_keys_for(node);
     asm.lan_candidates
         .start_session(*node, lan_addr, std::time::Instant::now());
-    cleared
 }
 
-/// The ZBOLT v1.1 steps of a VS-API session end of `node` (a disconnect, or a rejoin that
-/// ends the previous session), run under the caller's topology guard: forget the
-/// session's LAN candidate (its change history stays, H5) and drop the pair keys of
-/// `node`'s pairs, so the map holds no key of a session that is gone. The next session
-/// start mints fresh ones ([session_start_pair_change]).
-pub(crate) fn session_end_pair_change(asm: &Assembly, ops: &TopoOps<'_>, node: &IpAddr) {
+/// The steps of a VS-API session end of `node` (a disconnect, or a rejoin that ends the
+/// previous session), run on the journal's applier: forget the session's LAN
+/// candidate (its change history stays, H5), its VSS registration and the
+/// authentication requests pending for it, and drop the pair keys of `node`'s pairs, so
+/// the map holds no key of a session that is gone. The next session start mints fresh
+/// ones ([session_start_pair_change]).
+pub(crate) fn session_end_pair_change(asm: &Assembly, node: &IpAddr) {
     asm.lan_candidates.forget(node);
-    asm.topo_mgr.rotate_zbolt_keys_for(ops, node);
-}
-
-/// Something about `node`'s pairs has changed, so its peers may now be able to make a
-/// link to it they could not before. The two callers:
-/// - a VS-API session of `node` has just started (`authenticate`, or `open` for a
-///   reconnect): a direct link is proposed only when both ends' addresses are known,
-///   and the node's address (policy's, or the relay's observation) has just become
-///   known, or changed (ZODE_LINKS.md rule 13b, zl-zipline#255);
-/// - `node`'s VSS worker has just delivered its first topology
-///   (`vss_worker::send_topology`; zl-zipline#287, pd plan p89).
-///
-/// `cleared` are the other ends of the failed pairs the caller cleared under the
-/// topology guard (R13a: it counts as "something about the pair changed";
-/// [TopologyMgr::clear_failed_pairs_for]).
-///
-/// Sends `setTopology` to every policy peer of `node` with a live VSS worker, and to
-/// every node in `cleared`. `node` itself gets its topology through its normal connect
-/// sync. Nothing is sent when a session ends: the next topology built for any reason
-/// simply leaves out what can no longer work.
-///
-/// Call it only once the session is committed -- after the last step that can fail and
-/// roll it back -- and never under the topology guard: the sends wait on node RPCs
-/// ([TopoOps] rules), so they run in a spawned task. A session that is rolled back must
-/// not have told its peers its address (visaservice#68 review).
-pub(crate) fn repropose_links_to_peers(asm: &Arc<Assembly>, node: &IpAddr, cleared: Vec<IpAddr>) {
-    let asm = asm.clone();
-    let node = *node;
-    tokio::spawn(async move {
-        let psnap = asm.policy_mgr.get_current_snapshot();
-        let mut peers: Vec<IpAddr> = psnap
-            .policy()
-            .get_peers_for_node(&node)
-            .unwrap_or_default()
-            .iter()
-            .map(|peer| peer.remote_zpr_addr)
-            .chain(cleared)
-            .filter(|peer| asm.vss_mgr.has_live_worker(peer))
-            .collect();
-        peers.sort();
-        peers.dedup();
-        if peers.is_empty() {
-            return;
-        }
-        info!(target: API, "pairs of node {node} changed: proposing links to its peers {peers:?} again");
-        crate::event_mgr::send_topology_to(&asm, &psnap, &peers).await;
-    });
+    asm.node_topologies.forget(node);
+    asm.auth_requests.forget(node);
+    asm.topo_mgr.rotate_zbolt_keys_for(node);
 }
 
 /// An end of the direct link between `reporter` and `peer` has newly reported it `down`
-/// (zl-zipline#268; ZODE_LINKS.md rules 10, 13 and 13a). Unless a re-proposal of this
-/// pair is already pending, mark one under `ops` and spawn [repropose_link_after_down] to
-/// send it after [config::LINK_REPROPOSE_DELAY]. Spawning does not wait, so this is safe
-/// under the guard.
+/// (zl-zipline#268; ZODE_LINKS.md rules 10, 13 and 13a): after
+/// [config::LINK_REPROPOSE_DELAY], queue its re-proposal to its owner
+/// ([crate::journal::Repropose]), which the applier supersedes if the link came up, was
+/// reported failed, left policy, or was proposed again since the report. Reports from
+/// both ends of the pair therefore lead to one re-proposal. Spawning does not wait, so
+/// this is safe on the applier.
 ///
 /// A relay link is left alone: its endpoint redials its initial link itself (rule 11),
 /// and losing it ends the endpoint's VS-API session, whose rejoin proposes its links
-/// again ([repropose_links_to_peers]).
-fn schedule_link_repropose(asm: &Arc<Assembly>, ops: &TopoOps<'_>, reporter: IpAddr, peer: IpAddr) {
+/// again.
+pub(crate) fn schedule_link_repropose(asm: &Arc<Assembly>, reporter: IpAddr, peer: IpAddr) {
     if crate::visa_bootstrap::is_relay(asm, &reporter)
         || crate::visa_bootstrap::is_relay(asm, &peer)
     {
         debug!(target: API, "relay link {reporter} <-> {peer} reported down: not proposed again");
         return;
     }
-    if !asm.topo_mgr.mark_repropose(ops, &reporter, &peer) {
-        debug!(target: API, "link {reporter} <-> {peer} reported down: a re-proposal is already pending");
-        return;
-    }
-    info!(target: API, "link {reporter} <-> {peer} reported down: proposing it again in {:?}", config::LINK_REPROPOSE_DELAY);
-    tokio::spawn(repropose_link_after_down(
-        asm.clone(),
-        reporter,
-        peer,
-        config::LINK_REPROPOSE_DELAY,
-    ));
-}
-
-/// The delayed half of [schedule_link_repropose]: after `delay`, send `setTopology` to
-/// both ends of the direct link `a`-`b`, so its owner makes one more attempt (rules 6
-/// and 13). If that attempt fails, the owner reports `failed` and rule 13a stops any
-/// further proposal, so the retries are bounded: each re-proposal needs a new `down`,
-/// and a new `down` needs the link to have come up in between.
-///
-/// Under the topology guard it takes the pending mark, so a later `down` schedules
-/// anew, and decides whether the send is still wanted. It is not if the pair has been
-/// marked failed meanwhile, the link is up again (a session start re-proposed it, say),
-/// or policy no longer declares it. After dropping the guard, both ends need a live VSS
-/// worker: an end without one gets one again, and that worker's first topology sync
-/// proposes its links to its peers again (`vss_worker::send_topology`, zl-zipline#287).
-/// The send waits on node RPCs, so it never runs under the guard ([TopoOps]).
-async fn repropose_link_after_down(asm: Arc<Assembly>, a: IpAddr, b: IpAddr, delay: Duration) {
-    tokio::time::sleep(delay).await;
-    let ops = asm.topo_mgr.ops().await;
-    asm.topo_mgr.take_repropose(&ops, &a, &b);
-    let psnap = asm.policy_mgr.get_current_snapshot();
-    let in_policy = psnap
-        .policy()
-        .get_peers_for_node(&a)
-        .unwrap_or_default()
-        .iter()
-        .any(|p| p.remote_zpr_addr == b);
-    let skip = if !in_policy {
-        Some("no longer in policy")
-    } else if asm.topo_mgr.is_failed_pair(&a, &b) {
-        Some("reported failed meanwhile")
-    } else if asm.topo_mgr.link_up(&a, &b) {
-        Some("up again")
+    let owner = if crate::node_topology::owns(asm, &reporter, &peer) {
+        reporter
     } else {
-        None
+        peer
     };
-    drop(ops);
-    if let Some(why) = skip {
-        debug!(target: API, "link {a} <-> {b}: not proposed again after its down report: {why}");
-        return;
-    }
-    if !(asm.vss_mgr.has_live_worker(&a) && asm.vss_mgr.has_live_worker(&b)) {
-        debug!(target: API, "link {a} <-> {b}: not proposed again after its down report: an end has no live VSS worker");
-        return;
-    }
-    info!(target: API, "proposing link {a} <-> {b} again after a down report");
-    crate::event_mgr::send_topology_to(&asm, &psnap, &[a, b]).await;
+    let request = crate::journal::Repropose {
+        a: reporter,
+        b: peer,
+        after: asm.node_topologies.desired_version(&owner).unwrap_or(0),
+    };
+    info!(target: API, "link {reporter} <-> {peer} reported down: proposing it again in {:?}", config::LINK_REPROPOSE_DELAY);
+    let asm = asm.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(config::LINK_REPROPOSE_DELAY).await;
+        if let Err(e) = crate::journal::repropose(&asm, request).await {
+            warn!(target: API, "re-proposal of link {reporter} <-> {peer} failed: {e}");
+        }
+    });
 }
 
 /// A link of `node` has just gone down, or a peer has newly reported it `down`
@@ -842,13 +586,13 @@ async fn repropose_link_after_down(asm: Arc<Assembly>, a: IpAddr, b: IpAddr, del
 /// ponytail: only link-state reports schedule checks, so the actor of a Zode that departs
 /// while the visa service is down is restored at startup and stays. Add a startup sweep
 /// if that ever matters.
-async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: IpAddr) {
-    if crate::visa_bootstrap::is_relay(asm, &node) || has_a_link_up(asm, &node) {
+pub(crate) fn schedule_departure_check(asm: &Arc<Assembly>, node: IpAddr) {
+    if crate::visa_bootstrap::is_relay(asm, &node) || asm.topo_mgr.has_a_link_up(&node) {
         return;
     }
-    let actor = match asm.actor_mgr.get_actor_by_zpr_addr(&node).await {
-        Ok(Some(actor)) if actor.is_node() => actor,
-        Ok(_) => return, // already gone (a disconnect), or not a node
+    let actor = match asm.actor_mgr.actor_reader().get_actor_by_zpr_addr(&node) {
+        Ok(actor) if actor.is_node() => actor,
+        Ok(_) | Err(StoreError::NotFound(_)) => return, // already gone (a disconnect), or not a node
         Err(e) => {
             warn!(target: API, "Zode {node}: cannot read its actor to schedule a departure check: {e}");
             return;
@@ -857,7 +601,7 @@ async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: 
     let session = actor
         .get_attribute(key::SESSION)
         .and_then(|a| a.get_single_value().ok().map(str::to_string));
-    let Some(token) = asm.topo_mgr.mark_departure(ops, &node, session.as_deref()) else {
+    let Some(token) = asm.topo_mgr.mark_departure(&node, session.as_deref()) else {
         return; // the pending check for this session covers this loss
     };
     debug!(target: API, "Zode {node}: no link up; checking for departure in {:?}", config::ZODE_DEPARTURE_GRACE);
@@ -868,14 +612,6 @@ async fn schedule_departure_check(asm: &Arc<Assembly>, ops: &TopoOps<'_>, node: 
         token,
         config::ZODE_DEPARTURE_GRACE,
     ));
-}
-
-/// Whether any router link of `node` is up (both ends report it up).
-fn has_a_link_up(asm: &Assembly, node: &IpAddr) -> bool {
-    asm.topo_mgr
-        .get_peers(node)
-        .iter()
-        .any(|peer| asm.topo_mgr.link_up(node, peer))
 }
 
 /// The delayed half of [schedule_departure_check]: after `grace`, remove `node` if its
@@ -889,10 +625,11 @@ fn has_a_link_up(asm: &Assembly, node: &IpAddr) -> bool {
 /// is up again: a link is up only while both ends report it up, and a departed Zode's
 /// surviving peer reports it `down`.
 ///
-/// Both checks and the removal run under one topology guard, so they are atomic against a
-/// rejoin, `notify_disconnect` and a policy pass. The removal is the disconnect teardown
-/// (actor, services, router node, visas, managed address); the node's VSS worker is
-/// stopped after the guard is released, as [ConnectionControl::disconnect] does.
+/// All three checks are the disconnect's own: it names the session and the check's token,
+/// and the applier judges them in the removal's plan, so they are atomic against a
+/// rejoin, a link coming up, `notify_disconnect` and a policy install. The applier takes
+/// the check when it removes the node, or when it refuses the removal; a removal that
+/// fails before the applier judges it takes its own check.
 async fn remove_if_departed(
     asm: Arc<Assembly>,
     node: IpAddr,
@@ -901,31 +638,35 @@ async fn remove_if_departed(
     grace: Duration,
 ) {
     tokio::time::sleep(grace).await;
-    let ops = asm.topo_mgr.ops().await;
-    if !asm.topo_mgr.take_departure(&ops, &node, token) {
-        debug!(target: API, "Zode {node}: a link came up meanwhile, or a newer check is pending");
-        return;
-    }
-    if crate::core_visas::require_current_session(&asm, &node, session.as_deref())
-        .await
-        .is_err()
+    let request = crate::journal::Disconnect {
+        departure: Some(token),
+        ..crate::journal::Disconnect::of(node, session, vsapi::DisconnectReason::Timeout)
+    };
+    match crate::journal::disconnect_session(
+        &asm,
+        request,
+        crate::journal::Requester::Service("departure check"),
+    )
+    .await
     {
-        debug!(target: API, "Zode {node}: rejoined or disconnected within the grace: kept");
-        return;
-    }
-    if has_a_link_up(&asm, &node) {
-        debug!(target: API, "Zode {node}: a link is up again: kept");
-        return;
-    }
-    info!(target: API, "Zode {node}: every link down for {grace:?}; removing it (zl-zipline#284)");
-    let (vss, result) = asm
-        .cc
-        .disconnect_locked(&ops, &asm, node, vsapi::DisconnectReason::Timeout)
-        .await;
-    drop(ops);
-    ConnectionControl::stop_vss_worker(vss, &node);
-    if let Err(e) = result {
-        warn!(target: API, "Zode {node}: removal after its departure failed: {e}");
+        Ok(crate::journal::Outcome::Applied) => {
+            info!(target: API, "Zode {node}: every link down for {grace:?}; removed it (zl-zipline#284)");
+        }
+        Ok(crate::journal::Outcome::Superseded(why)) => {
+            debug!(target: API, "Zode {node}: kept: {why}");
+        }
+        // The applier dropped the check's token if it refused the removal, so the
+        // next link report that finds every link down schedules a new one.
+        Ok(rejected) => {
+            warn!(target: API, "Zode {node}: removal after its departure failed: {rejected:?}");
+        }
+        // A removal that failed before the applier judged it drops its own check
+        // here, for the same reason. Only this check's token is taken: a newer
+        // check, or one a link coming up already dropped, is left alone.
+        Err(e) => {
+            warn!(target: API, "Zode {node}: removal after its departure failed: {e}");
+            asm.topo_mgr.take_departure(&node, token);
+        }
     }
 }
 
@@ -990,124 +731,11 @@ fn write_error(bldr: &mut vsapi::error::Builder, code: vsapi::ErrorCode, message
     bldr.set_retry_in(0);
 }
 
-/// Tear down the state a node held before a fresh (`ctype=Reset`) connect.
-///
-/// A resetting node has discarded everything it knew, so what we recorded for
-/// it is stale:
-/// - the adapters docked through it are removed and their visas revoked from
-///   every other node (zipline#138: previously their actor records were
-///   orphaned, blocking a re-dock at the same address). The visa service's own
-///   adapter is spared by [crate::connection_control::ConnectionControl::remove_departed_adapters]
-///   itself (zipline#167): the VS keeps running across its
-///   docking node's reset, and its record is otherwise re-created only at VS
-///   startup or when its adapter re-docks;
-/// - its own visa refs are cleared;
-/// - it is removed from the router, persisted edges included.
-///
-/// Must run before [crate::actor_mgr::ActorMgr::add_node] replaces the node
-/// record, which drops the node's connected-adapters set.
 /// Whether `actor` was approved (its `zpr.vinst`, stamped by `approve_connection`)
-/// under the policy that is current now. Call under a [TopoOps]: policy installs
-/// commit under it, so the answer holds until the guard is dropped.
-fn approved_under_current_policy(asm: &Assembly, actor: &Actor) -> bool {
+/// under the policy that is current now. Call on the journal's applier: policy installs
+/// are operations there too, so the answer holds until the operation applies.
+pub(crate) fn approved_under_current_policy(asm: &Assembly, actor: &Actor) -> bool {
     crate::auth_sweep::actor_vinst(actor) == asm.policy_mgr.get_current_snapshot().vinst()
-}
-
-async fn reset_node_state(
-    asm: &Assembly,
-    ops: &TopoOps<'_>,
-    node_addr: &IpAddr,
-) -> Result<(), ServiceError> {
-    let departed: Vec<IpAddr> = asm
-        .actor_mgr
-        .get_adapters_connected_to_node(node_addr)
-        .await?;
-    let removed_adapters = asm.cc.remove_departed_adapters(asm, &departed).await;
-    if let Err(e) = asm
-        .visa_mgr
-        .remove_visas_for_actors(&removed_adapters)
-        .await
-    {
-        // Same as disconnect: log, the teardown proceeds regardless.
-        error!(target: API, "failed to remove visas for adapters of reset node {node_addr}: {e}");
-    }
-    asm.visa_mgr.clear_node_state(node_addr).await?;
-    asm.topo_mgr.remove_node(ops, node_addr).await;
-    Ok(())
-}
-
-/// Install router edges for every policy-declared peering between `node_addr` and a node
-/// that is already connected, persisting each edge.
-///
-/// A node that joins by calling `connect` over a link never passes through its peer's
-/// `authorize_connect`, so nothing else installs its links: it would land in the router
-/// with no edges at all and every visa request involving it would deny `NoRoute`.
-///
-/// Failures are logged, not fatal -- the node is authenticated either way. Nothing
-/// reconciles the missing edge afterwards: every `add_linked_node` failure path leaves it
-/// in neither the router nor persisted state, and `revalidate_against_policy` only works
-/// the union of those two stores, so it never installs a policy-declared edge absent from
-/// both. The link stays missing until one of its endpoints reconnects and re-runs this or
-/// `authorize_connect`. Meanwhile the node is still *told* the link exists -- topology
-/// sends come from policy, not the router -- so its visa requests over that link deny
-/// `NoRoute` with nothing on the node side to explain why.
-///
-/// TODO: retry instead of just logging. `add_linked_node` is idempotent (tolerates
-/// `LinkExists`, re-persists on the already-connected path), so a "links dirty" flag on
-/// `VssState` next to `needs_set_topology` would let `do_housekeeping` re-run this on the
-/// next tick -- no new machinery required.
-/// See: https://github.com/org-zpr/zpr-visaservice/issues/302
-///
-/// TODO: a declared peering between two connected nodes is taken as evidence that the
-/// link is up. VS cannot see which peer forwarded the VSAPI connection, so a node with
-/// more than one connected peer gets edges for all of them. Upgrade path: have the node
-/// report the link it came in over as a connect param.
-///
-/// TODO: Rethink this: do we really node connect and open in VSAPI?
-/// See: https://github.com/org-zpr/zpr-visaservice/issues/302
-async fn install_policy_links_for_node(
-    asm: &Assembly,
-    ops: &TopoOps<'_>,
-    node_actor: &Actor,
-    node_addr: &IpAddr,
-) {
-    let psnap = asm.policy_mgr.get_current_snapshot();
-    let Some(peers) = psnap.policy().get_peers_for_node(node_addr) else {
-        return; // No peerings declared for this node.
-    };
-    let connected = match asm.actor_mgr.list_node_addrs().await {
-        Ok(addrs) => addrs,
-        Err(e) => {
-            warn!(target: API, "cannot install links for node {node_addr}: node list unavailable: {e}");
-            return;
-        }
-    };
-    for peer in peers {
-        if !connected.contains(&peer.remote_zpr_addr) {
-            debug!(target: API, "peer {} of node {node_addr} is not connected: link {} deferred", peer.remote_zpr_addr, peer.link_id);
-            continue;
-        }
-        match asm
-            .topo_mgr
-            .add_linked_node(
-                ops,
-                &psnap,
-                &asm.actor_mgr,
-                node_actor,
-                &peer.remote_zpr_addr,
-                node_addr,
-            )
-            .await
-        {
-            Ok(()) => {
-                info!(target: API, "installed link {} between node {node_addr} and peer {}", peer.link_id, peer.remote_zpr_addr)
-            }
-            Err(e) => {
-                error!(target: API, "failed to install link {} between node {node_addr} and peer {}: {e} -- node has no route over that link until an endpoint reconnects", peer.link_id, peer.remote_zpr_addr);
-                asm.counters.incr(CounterType::LinkInstallFailed);
-            }
-        }
-    }
 }
 
 /// Convert a vsapi schema IpAddr into a rust ip address.
@@ -1387,35 +1015,47 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
         let node_zpr_addr = self.remote.ip();
         info!(target: API, "node {} requests open from addr {} (CONNECT_TYPE={:?})", vs_connect_request.cn, node_zpr_addr, vs_connect_request.ctype);
 
-        // Topology operation lock (see TopoOps): held from the actor lookup through
-        // the session persist, so an overlapping authenticate, open, disconnect or
-        // link-state report sees this node's session either before or after it, and
-        // session generations are persisted in the order they are minted. Inside
-        // it, the load -> write of the node's own actor also runs under the node
-        // commit lock (#63 review audit): a concurrent login/logout of this node
-        // cannot land between them. Order: topology lock, then node commit lock.
-        let ops = self.asm.topo_mgr.ops().await;
-        let existing_actor = match resume_node_actor_for_open(
-            &self.asm,
-            node_zpr_addr,
-            &vs_connect_request.cn,
-        )
-        .await
-        {
-            Ok(actor) => actor,
-            Err((code, message)) => return self.ok_with_open_error(results, code, &message),
-        };
         if matches!(vs_connect_request.ctype, ConnectType::Reset) {
             warn!(target: API, "{} requests RESET: not yet implemented", vs_connect_request.cn);
         }
-        // A session reconnect: a pair change under the guard (failed pairs cleared, R13a;
-        // pair keys rotated; the LAN candidate recorded).
-        let cleared_pairs = session_start_pair_change(&self.asm, &ops, &node_zpr_addr, lan_addr);
-
-        drop(ops);
-
-        // The session is committed: tell the node's peers.
-        repropose_links_to_peers(&self.asm, &node_zpr_addr, cleared_pairs);
+        // The session's state is the open's, on the journal's applier: the
+        // node's actor with a new session (the open's log position) and its
+        // substrate claim kept current, committed at once (zl-zipline#357).
+        let request = crate::journal::Open::new(node_zpr_addr, lan_addr);
+        let opened = match crate::journal::open(&self.asm, request).await {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(crate::journal::Outcome::Rejected(why))) => {
+                let code = match why.as_str() {
+                    crate::journal::open::NO_STATE => vsapi::ErrorCode::OutOfSync,
+                    crate::journal::open::NOT_A_NODE => {
+                        warn!(target: API, "reconnect attempt denied for {node_zpr_addr}: not a node");
+                        vsapi::ErrorCode::InvalidOperation
+                    }
+                    _ => {
+                        error!(target: API, "open of {node_zpr_addr} refused: {why}");
+                        vsapi::ErrorCode::Internal
+                    }
+                };
+                return self.ok_with_open_error(results, code, &why);
+            }
+            Ok(Err(outcome)) => {
+                error!(target: API, "open of {node_zpr_addr}: {outcome:?}");
+                return self.ok_with_open_error(
+                    results,
+                    vsapi::ErrorCode::Internal,
+                    "internal error during open",
+                );
+            }
+            Err(e) => {
+                error!(target: API, "open of {node_zpr_addr} failed: {e}");
+                return self.ok_with_open_error(
+                    results,
+                    vsapi::ErrorCode::Internal,
+                    "internal error during open",
+                );
+            }
+        };
+        let existing_actor = opened.actor;
 
         start_session_core_visas(&self.asm, &existing_actor).await;
 
@@ -1512,7 +1152,7 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
 
         // Perform the authentication
         //
-        let mut node_actor = match self
+        let approved = match self
             .asm
             .cc
             .authenticate_node(
@@ -1526,7 +1166,7 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
             )
             .await
         {
-            Ok(node_id) => node_id,
+            Ok(approved) => approved,
             Err(ServiceError::AuthenticationFailed(reason)) => {
                 warn!(target: API, "authentication failed for {}: {}", self.remote_cn, reason);
                 return self.ok_with_authenticate_error(
@@ -1553,216 +1193,81 @@ impl vsapi::v_s_gate::Server for VSGateImpl {
             }
         };
 
-        // At this point we may have taken an IP addr and assigned it to the actor.
-        let mut undo = AuthenticateUndo::default();
-
-        // Sanity check - every node has a CN and a ZPR address.
-        // If this fails it means our authentication code is broken.
-        let node_zpr_addr = match node_actor.get_zpr_addr() {
-            Some(addr) => addr.clone(),
-            None => {
-                error!(target: API, "auth subsystem failed to set a ZPR address on an authenticated node");
-                undo.undo(&self.asm, None).await;
-                return self.ok_with_authenticate_error(
-                    results,
-                    vsapi::ErrorCode::Internal,
-                    "assertion failed (ADDR)",
-                );
-            }
-        };
-        // Release-on-failure for a pool-allocated address. After zipline#98 a
-        // STATIC (policy-pinned) node address can never be in-pool -- the
-        // authorize path rejects it -- so reaching here with a managed address
-        // means authorize_connection just allocated it from the node pool
-        // (the request was scrubbed or absent). If a later step fails, the
-        // undo returns that fresh allocation to the pool. The zipline#98 plan
-        // slated this branch for removal as dead; it is dead for static
-        // addresses but still live for pool-allocated ones, so it stays (see
-        // the note on the issue).
-        if self.asm.net_mgr.is_managed_address(&node_zpr_addr) {
-            undo.took_zpr_addr(&node_zpr_addr);
-        }
-
-        // Policy can hand back a different address than the node asked for: the requested
-        // address is an unauthenticated claim, scrubbed unless a join policy matched it, in
-        // which case an address is allocated instead. A node that joined over a link is only
-        // reachable at the address it claimed -- its bootstrap visa and its peering are keyed
-        // to it -- so a substitution leaves it unroutable. Fail rather than authenticate it
-        // at an address it cannot use.
-        if node_zpr_addr != self.req_zpr_addr && zpr::addrs::is_zpr_addr(&self.remote.ip()) {
-            warn!(target: API, "node {} requested addr {} but policy granted {}: rejecting, it joined over a link at the requested addr", self.remote_cn, self.req_zpr_addr, node_zpr_addr);
-            undo.undo(&self.asm, None).await;
+        let Some(node_cn) = approved.actor.get_cn().map(str::to_owned) else {
+            error!(target: API, "auth subsystem failed to set a CN on an authenticated node");
             return self.ok_with_authenticate_error(
                 results,
-                vsapi::ErrorCode::AuthError,
-                "requested zpr address not granted by policy",
+                vsapi::ErrorCode::Internal,
+                "assertion failed (CN)",
             );
-        }
+        };
 
-        let node_cn = match node_actor.get_cn() {
-            Some(cn) => cn.to_owned(),
-            None => {
-                error!(target: API, "auth subsystem failed to set a CN on an authenticated node");
-                undo.undo(&self.asm, None).await;
+        // The rest is the join's, on the journal's applier: the address, the
+        // session, the node's state and, for a Reset, the teardown of its
+        // previous session, all committed at once (zl-zipline#357). A node
+        // that reached us over a link is reachable only at the address it
+        // asked for.
+        let request = crate::journal::Join::new(
+            approved,
+            self.req_zpr_addr,
+            zpr::addrs::is_zpr_addr(&self.remote.ip()),
+            self.reconnect,
+            self.lan_addr,
+        );
+        let joined = match crate::journal::join(
+            &self.asm,
+            request,
+            crate::journal::Requester::Node(self.req_zpr_addr),
+        )
+        .await
+        {
+            Ok(Ok(joined)) => joined,
+            Ok(Err(crate::journal::Outcome::Superseded(why))) => {
+                warn!(target: API, "join of {node_cn} superseded: {why}; node to retry");
+                return self.ok_with_authenticate_error(
+                    results,
+                    vsapi::ErrorCode::TemporarilyUnavailable,
+                    "policy changed during authentication; retry",
+                );
+            }
+            Ok(Err(outcome)) => {
+                info!(target: API, "join of {node_cn} refused: {outcome:?}");
+                let why = match outcome {
+                    crate::journal::Outcome::Rejected(why) => why,
+                    other => format!("{other:?}"),
+                };
+                return self.ok_with_authenticate_error(results, vsapi::ErrorCode::AuthError, &why);
+            }
+            Err(e) => {
+                error!(target: API, "failed to join authenticated node {node_cn}: {e}");
                 return self.ok_with_authenticate_error(
                     results,
                     vsapi::ErrorCode::Internal,
-                    "assertion failed (CN)",
+                    "state update failed",
                 );
             }
         };
-
-        let node_aaa_net = net_mgr::aaa_network_for_node(&node_zpr_addr);
-
+        let node_actor = joined.actor;
+        let node_zpr_addr = *node_actor
+            .get_zpr_addr()
+            .expect("a joined node has an address");
         info!(
             target: API,
-            "successfully authenticated node {node_cn} from {:?} and assigned ip {node_zpr_addr} and AAA net {node_aaa_net}",
+            "successfully authenticated node {node_cn} from {:?} and assigned ip {node_zpr_addr} and AAA net {}",
             self.remote,
+            net_mgr::aaa_network_for_node(&node_zpr_addr),
         );
 
-        // Ok, we have verified the credentials and checked with policy. Time to
-        // update our state and return success.
-
-        node_actor
-            .add_attribute(Attribute::builder(key::AAA_NET).value(node_aaa_net.to_string()))
-            .unwrap();
-
-        // Note that the node may have services on it in addition to its node-ness.
-
-        // Topology operation lock (see TopoOps): held from the policy recheck and the
-        // session stamp through the policy link install, so a policy install or
-        // revalidation, a link-state report, an `open` or a disconnect cannot
-        // interleave with this node's state being rebuilt. Undo calls inside this
-        // span pass the guard; the lock is not re-entrant.
-        let ops = self.asm.topo_mgr.ops().await;
-
-        // The node was approved (above, outside the lock: authentication can query
-        // trusted services) under the policy current then. If a newer policy has
-        // been installed since, its pass may already have run without this node, so
-        // refuse; the node retries and is judged under the current policy. Installs
-        // commit under the guard, so the answer holds until it is dropped.
-        if !approved_under_current_policy(&self.asm, &node_actor) {
-            warn!(target: API, "policy changed while authenticating {:?}; refusing, node to retry", &node_cn);
-            undo.undo(&self.asm, Some(&ops)).await;
-            return self.ok_with_authenticate_error(
-                results,
-                vsapi::ErrorCode::TemporarilyUnavailable,
-                "policy changed during authentication; retry",
-            );
-        }
-
-        // Bind the handle we are about to mint to THIS authentication
-        // (zipline#123, PR #41 review): a fresh session generation is stamped
-        // before the actor is persisted, so any handle from a previous
-        // session at this address fails the liveness gate from here on. Stamped
-        // under the guard, so generations are persisted in the order minted.
-        stamp_new_session(&mut node_actor);
-
-        // A Reset's teardown of the node's old state runs inside
-        // add_node_serialized, under the topology guard held here and the node
-        // commit lock it takes, after the generation recheck (#63 review).
-        // A failed add_node leaves the stored actor as it was (zl-zipline#327).
-        if let Err(e) = add_node_serialized(&self.asm, &ops, &node_actor, self.reconnect).await {
-            undo.undo(&self.asm, Some(&ops)).await;
-            drop(ops);
-            if let ServiceError::ApiResponse(api) = e {
-                info!(target: API, "authentication of node {:?} refused at commit: {}", &node_cn, api.message);
-                return self.ok_with_authenticate_error(results, api.code.into(), &api.message);
-            }
-            error!(target: API, "failed to add authenticated node {:?} to actor db: {}", &node_cn, e);
-            return self.ok_with_authenticate_error(
-                results,
-                vsapi::ErrorCode::Internal,
-                "state update failed",
-            );
-        }
-        undo.added_node_to_actor_mgr(&node_zpr_addr);
-
-        // TODO: This is a hack: the visa service "actor" needs to know what node it's adapter is docked to.
-        //       Ideally we would query our adapter directly.
-        {
-            let vs_zpr_addr = self.asm.config.get_vs_addr();
-            if let Ok(maybe_visa_service_actor) =
-                self.asm.actor_mgr.get_actor_by_zpr_addr(&vs_zpr_addr).await
-            {
-                if let Some(visa_service_actor) = maybe_visa_service_actor {
-                    if self
-                        .asm
-                        .actor_mgr
-                        .get_docking_node_for_actor(&visa_service_actor)
-                        .is_none()
-                    {
-                        // VS does not yet have a docking address.  ASSUME this node is our dock.
-                        // This does not update the 'connect_via' attribute on the vs actor. (TODO - rethink that)
-
-                        if let Err(e) = self
-                            .asm
-                            .actor_mgr
-                            .hack_set_vs_docking_node(&node_zpr_addr)
-                            .await
-                        {
-                            error!(target: API, "failed to set VS docking node to {:?}: {}", &node_cn, e);
-                            undo.undo(&self.asm, Some(&ops)).await;
-                            return self.ok_with_authenticate_error(
-                                results,
-                                vsapi::ErrorCode::Internal,
-                                "vs docking node update failed",
-                            );
-                        }
-                        // No need to update the `undo` here since undoing the node-add will also remove the vs docking mapping.
-                    }
-                }
-            }
-        }
-
-        // Add the node to the router, preserving restored links if it already exists.
-        if !undo.add_node_to_router_and_track_if_added(&self.asm.topo_mgr, &ops, node_zpr_addr) {
-            // Node exists already.
-            info!(target: API, "node {:?} already present in router on (re)connect; keeping existing node and links", &node_cn);
-        }
-
-        // Install the node's policy-declared links to already-connected peers. Must happen
-        // before ActorJoins: that event drives the topology fan-out, which reads the router.
-        install_policy_links_for_node(&self.asm, &ops, &node_actor, &node_zpr_addr).await;
-        // A new connect, reconnect or reset: a pair change under the guard (failed pairs
-        // cleared, R13a; pair keys rotated; the LAN candidate recorded). The peers are told
-        // once the session is committed, below.
-        let cleared_pairs =
-            session_start_pair_change(&self.asm, &ops, &node_zpr_addr, self.lan_addr);
-        drop(ops);
-
-        let evt = VsEvent::ActorJoins(node_zpr_addr);
-        if let Err(e) = self.asm.event_mgr.record_event(evt).await {
-            error!(target: API, "failed to record actor joins event for node {:?}: {}", &node_cn, e);
-            undo.undo(&self.asm, None).await;
-            return self.ok_with_authenticate_error(
-                results,
-                vsapi::ErrorCode::Internal,
-                "event enqueue failed",
-            );
-        }
-        self.asm.counters.incr(CounterType::NodeConnectionsSuccess);
-
-        // PR #42 review (P1): the node is persisted — re-check the denylist to
-        // close the check-then-persist race with an admin revocation. The gate
-        // disconnects the node (its state teardown is the full disconnect
-        // path, which the undo tracker does not model), so no undo here.
+        // The join has committed: announce it and tell the node's peers.
         if let Err(e) = self
             .asm
-            .cc
-            .enforce_denylist_after_persist(&self.asm, &node_actor)
+            .event_mgr
+            .record_event(VsEvent::ActorJoins(node_zpr_addr))
             .await
         {
-            warn!(target: API, "node authentication revoked post-persist for {}: {}", node_cn, e);
-            return self.ok_with_authenticate_error(
-                results,
-                vsapi::ErrorCode::AuthError,
-                "authentication failed: not authorized",
-            );
+            error!(target: API, "failed to record actor joins event for node {node_cn}: {e}");
         }
-
-        // The session is committed (nothing below rolls it back): tell the node's peers.
-        repropose_links_to_peers(&self.asm, &node_zpr_addr, cleared_pairs);
+        self.asm.counters.incr(CounterType::NodeConnectionsSuccess);
 
         start_session_core_visas(&self.asm, &node_actor).await;
 
@@ -1783,7 +1288,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     ///
     /// The VS mints a NEW visa for VS->VSS communications every time (J5b) and hands the
     /// node its copy with this call. Everything else pending for the node is pushed over
-    /// VSS once the connection is up (gate g89 q4).
+    /// VSS once the connection is up (operator decision, 2026-11-13).
     ///
     async fn register_vss(
         self: Rc<Self>,
@@ -1791,7 +1296,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut res: vsapi::v_s_handle::RegisterVssResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "register_vss from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "register_vss from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = res.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -1836,69 +1341,41 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         }
 
         let saddr: SocketAddr = vss_sockaddr.into();
-        let amgr_asm = self.asm.clone();
-
-        let prepared = self
-            .asm
-            .visa_mgr
-            .post_register_vss_visas_for_node(
-                amgr_asm,
-                node_zpr_addr,
-                &saddr,
-                self.session.as_deref(),
-            )
-            .await;
-
-        // Test seam (zl-zipline#248): a revoke landing between the preparation and
-        // the grant. Compiled out of release.
-        #[cfg(test)]
-        crate::visareq_worker::race_gate::pause_if_gated(
-            node_zpr_addr,
-            crate::visareq_worker::race_gate::Point::BeforeGrant,
-        )
-        .await;
-
-        // Topology operation lock (see TopoOps), taken after the visa preparation
-        // above (which can wait on the visa request queue and remote attribute
-        // services, so it stays outside): the caller's liveness is rechecked under it
-        // and it is held through the local registration and worker start, so a
-        // handle whose node reconnected or disconnected meanwhile cannot register a
-        // VSS for the new session or for a node that is gone.
-        let ops = self.asm.topo_mgr.ops().await;
-        if !self.node_is_live().await {
-            warn!(target: API, "register_vss from superseded handle {:?}: refused", self.node.get_cn());
-            let res_builder = res.get().init_res();
-            let mut err_builder = res_builder.init_error();
-            write_error(
-                &mut err_builder,
-                vsapi::ErrorCode::AuthRequired,
-                "node is no longer connected; re-authenticate",
-            );
-            return Ok(());
-        }
-        // A superseded handle is told to re-authenticate (above) before it hears
-        // about a preparation failure.
-        let initial_visas = match prepared {
-            Ok(visas) => visas,
-            Err(e) => {
-                error!(target: API, "failed to initialize node VSS for {:?}: {}", self.node.get_cn(), e);
-                let res_builder = res.get().init_res();
-                let mut err_builder = res_builder.init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::Internal,
-                    "failed to initialize node VSS",
-                );
+        let id = match self.request_id(params.get()?.get_op_id()?) {
+            Ok(id) => id,
+            Err(why) => {
+                let mut err_builder = res.get().init_res().init_error();
+                write_error(&mut err_builder, vsapi::ErrorCode::ParamError, why);
                 return Ok(());
             }
         };
 
-        // The atomic grant (zl-zipline#248): the visas were prepared before the guard,
-        // and one may have been revoked, acknowledged or quarantined meanwhile (a
+        // A retry of a registration that got no answer is answered from its
+        // outcome record, with the VSS visa the first try prepared, read again
+        // from the store; otherwise this is the first try.
+        let registered = match self.asm.journal.outcome_of(&id).await {
+            Ok(Some(committed)) => self.registered_vss_visas(node_zpr_addr, committed).await,
+            Ok(None) => self.register_vss_once(id, node_zpr_addr, saddr).await,
+            Err(e) => {
+                error!(target: API, "failed to read the registerVss outcome for {:?}: {}", self.node.get_cn(), e);
+                Err((vsapi::ErrorCode::Internal, "failed to initialize node VSS"))
+            }
+        };
+        let initial_visas = match registered {
+            Ok(visas) => visas,
+            Err((code, msg)) => {
+                let mut err_builder = res.get().init_res().init_error();
+                write_error(&mut err_builder, code, msg);
+                return Ok(());
+            }
+        };
+
+        // The atomic grant (zl-zipline#248): the visas were prepared before the
+        // registration applied, and one may have been revoked, acknowledged or quarantined meanwhile (a
         // link-down report can revoke one while preparation waits). One store step per
         // visa decides whether it goes out, before the reply is built; it also releases
         // the ingress (relay-side) copy of the VSS visa to the relay's VSS push (ingress
-        // last, gate g89 q4). If any is refused, the call fails with an internal error,
+        // last, operator decision, 2026-11-13). If any is refused, the call fails with an internal error,
         // as a visa revoked at commit does: the node calls register_vss again and gets a
         // new VSS visa (J5b).
         //
@@ -1930,6 +1407,20 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         }
 
+        // An `open` or a join may have replaced the session since the registration
+        // applied: the superseded handle is told to re-authenticate. Checked last,
+        // with nothing awaited between the check and the reply.
+        if !self.node_is_live() {
+            warn!(target: API, "register_vss from superseded handle {:?}: refused at its grant", self.node.get_cn());
+            let res_builder = res.get().init_res();
+            let mut err_builder = res_builder.init_error();
+            write_error(
+                &mut err_builder,
+                vsapi::ErrorCode::AuthRequired,
+                "node is no longer connected; re-authenticate",
+            );
+            return Ok(());
+        }
         let res_builder = res.get().init_res();
         let mut ok_builder = res_builder.initn_ok(initial_visas.len() as u32);
 
@@ -1938,45 +1429,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
             let vop = VisaOp::Grant(visa.clone());
             vop.write_to(&mut vop_builder);
-        }
-
-        // Finally, update DB with node vss
-        self.asm
-            .actor_mgr
-            .set_node_vss(&self.node.get_zpr_addr().unwrap(), &saddr)
-            .await
-            .unwrap_or_else(|e| {
-                error!(target: API, "failed to set VSS for node {:?}: {}", self.node.get_cn(), e);
-            });
-
-        // As we return we kick off the vss worker for this node which will send config and list of services.
-        // but will not work until visas are installed... So start it with small delay.
-        //
-        // A worker may already be running for this node — a reconnecting node
-        // re-registers its VSS while the previous session's worker is still
-        // around (zipline#123, K2). The node just restarted its listener, so
-        // the old worker's connection is dead: replace it rather than warn and
-        // leave the node without a live VSS channel.
-        let node_zpr_addr = self.node.get_zpr_addr().unwrap();
-        let start_result = if self.asm.vss_mgr.get_handle(node_zpr_addr).is_some() {
-            info!(target: API, "VSS worker already running for node {:?}; restarting it for the re-registered VSS", self.node.get_cn());
-            self.asm.vss_mgr.restart_vss_worker(
-                self.asm.clone(),
-                node_zpr_addr,
-                &saddr,
-                config::VSS_START_DELAY,
-            )
-        } else {
-            self.asm.vss_mgr.start_vss_worker(
-                self.asm.clone(),
-                node_zpr_addr,
-                &saddr,
-                config::VSS_START_DELAY,
-            )
-        };
-        drop(ops);
-        if let Err(e) = start_result {
-            warn!(target: API, "failed to start VSS worker for node {:?}: {}", self.node.get_cn(), e);
         }
 
         Ok(())
@@ -1993,7 +1445,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut results: vsapi::v_s_handle::AuthorizeConnectResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "authorize_connect from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "authorize_connect from disconnected node {:?}: refused", self.node.get_cn());
             let mut err_builder = results.get().init_resp().init_error();
             write_error(
@@ -2011,13 +1463,13 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 
         let connect_via = self.node.get_zpr_addr().unwrap();
         self.update_last_seen_time(connect_via).await;
-        let actor = match self
+        let approved = match self
             .asm
             .cc
-            .authenticate_adapter_or_node(self.asm.clone(), creq, connect_via)
+            .approve_adapter_or_node(self.asm.clone(), creq, connect_via)
             .await
         {
-            Ok(actor) => actor,
+            Ok(approved) => approved,
             Err(e) => {
                 warn!(target: API, "connection authorization failed for node {:?}: {}", connect_via, e);
                 let mut err_builder = results.get().init_resp().init_error();
@@ -2041,119 +1493,54 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         };
 
-        let actor_addr = actor.get_zpr_addr().unwrap().clone(); // MUST have an addr by now.
-
-        // Topology operation lock (see TopoOps): from the admission recheck through
-        // the node's link install or the adapter's actor write. Authentication above
-        // ran outside it (it can query trusted services), so recheck here that the
-        // calling session is still live and the policy is still the one `actor` was
-        // approved under; a superseded handle must not mutate the new session's state.
-        let ops = self.asm.topo_mgr.ops().await;
-        if let Err((code, msg)) = self.admit_under_guard(&ops, &actor).await {
-            warn!(target: API, "authorize_connect for {:?} via {:?} refused under lock: {msg}", actor.get_cn(), connect_via);
-            // Release the address only if it is not live elsewhere (a node already in
-            // the router keeps it).
-            if !self.asm.topo_mgr.has_node(&actor_addr)
-                && self.asm.net_mgr.is_managed_address(&actor_addr)
+        // The rest is the connect's, on the journal's applier: whether this
+        // handle's session and the approval still hold, the actor's address,
+        // and its state, all committed at once (zl-zipline#357).
+        let cn = approved.actor.get_cn().map(str::to_owned);
+        let request = crate::journal::Connect::new(approved, *connect_via, self.session.clone());
+        let connected = match crate::journal::connect(&self.asm, request).await {
+            Ok(Ok(actor)) => Ok(actor),
+            Ok(Err(crate::journal::Outcome::Superseded(why)))
+                if why == crate::journal::connect::CALLER_GONE =>
             {
-                if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
-                    warn!(target: API, "failed to release address, actor={}: {}", actor_addr, e);
-                }
+                Err((
+                    vsapi::ErrorCode::AuthRequired,
+                    "node is no longer connected; re-authenticate".to_string(),
+                ))
             }
-            let mut err_builder = results.get().init_resp().init_error();
-            write_error(&mut err_builder, code, msg);
-            self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
-            return Ok(());
-        }
-
-        if actor.is_node() {
-            let psnap = self.asm.policy_mgr.get_current_snapshot();
-            if let Err(add_err) = self
-                .asm
-                .topo_mgr
-                .add_linked_node(
-                    &ops,
-                    &psnap,
-                    &self.asm.actor_mgr,
-                    &actor,
-                    &connect_via,
-                    &actor_addr,
-                )
-                .await
-            {
-                warn!(target: API, "failed to add connecting node {:?} to during authorize_connect: {}", actor.get_cn(), add_err);
-
-                // Only release the address if THIS call created the node. For a
-                // pre-existing node the address is still live in actor/router state, so
-                // releasing it would corrupt the allocator.
-                if matches!(add_err, AddLinkedNodeError::NewNodeFailed(_))
-                    && self.asm.net_mgr.is_managed_address(&actor_addr)
-                {
-                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
-                        warn!(target: API, "failed to release node address in error handler, actor={}: {}", actor_addr, e);
-                    }
-                }
-
-                let mut err_builder = results.get().init_resp().init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::Internal,
-                    "state update failed",
-                );
-                self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
-                return Ok(());
-            }
-        } else {
-            // Have an actor. Will have a ZPR address at this point.
-            if let Err(e) = self
-                .asm
-                .actor_mgr
-                .add_adapter_via_node(&actor, &connect_via, &self.asm.policy_service_names())
-                .await
-            {
-                error!(target: API, "failed to add authenticated adapter {:?} to actor db: {}", actor.get_cn(), e);
-
-                if self.asm.net_mgr.is_managed_address(&actor_addr) {
-                    if let Err(e) = self.asm.net_mgr.release_zpr_addr(actor_addr) {
-                        warn!(target: API, "failed to release adapter address {}: {}", actor_addr, e);
-                    }
-                }
-
-                let mut err_builder = results.get().init_resp().init_error();
-                write_error(
-                    &mut err_builder,
-                    vsapi::ErrorCode::Internal,
-                    "state update failed",
-                );
-                self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
-                return Ok(());
-            }
-        }
-
-        // Released before the denylist re-check, which may disconnect (and so take
-        // the lock itself), and before the event-queue send below.
-        drop(ops);
-
-        // PR #42 review (P1): the actor is persisted — re-check the denylist
-        // to close the check-then-persist race with an admin revocation. On a
-        // hit the gate has already disconnected the actor; report the same
-        // uniform credential rejection a pre-check hit gets.
-        if let Err(e) = self
-            .asm
-            .cc
-            .enforce_denylist_after_persist(&self.asm, &actor)
-            .await
-        {
-            warn!(target: API, "connection authorization revoked post-persist for node {:?}: {}", connect_via, e);
-            let mut err_builder = results.get().init_resp().init_error();
-            write_error(
-                &mut err_builder,
+            Ok(Err(crate::journal::Outcome::Superseded(_))) => Err((
+                vsapi::ErrorCode::TemporarilyUnavailable,
+                "policy changed during authorization; retry".to_string(),
+            )),
+            Ok(Err(crate::journal::Outcome::Rejected(why))) => Err((
                 vsapi::ErrorCode::AuthError,
-                "adapter authorization failed: not authorized",
-            );
-            self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
-            return Ok(());
-        }
+                format!("adapter authorization failed: {why}"),
+            )),
+            Ok(Err(outcome)) => Err((
+                vsapi::ErrorCode::Internal,
+                format!("connect ended as {outcome:?}"),
+            )),
+            Err(e) => {
+                error!(target: API, "failed to connect {cn:?} through {connect_via}: {e}");
+                Err((
+                    vsapi::ErrorCode::Internal,
+                    "state update failed".to_string(),
+                ))
+            }
+        };
+        let actor = match connected {
+            Ok(actor) => actor,
+            Err((code, msg)) => {
+                warn!(target: API, "authorize_connect for {cn:?} via {connect_via} refused: {msg}");
+                let mut err_builder = results.get().init_resp().init_error();
+                write_error(&mut err_builder, code, &msg);
+                self.asm.counters.incr(CounterType::AuthorizeConnectFailed);
+                return Ok(());
+            }
+        };
+        let actor_addr = *actor
+            .get_zpr_addr()
+            .expect("a connected actor has an address");
 
         {
             let expires_val = if let Some(exp) = actor.get_authentication_expiration() {
@@ -2199,7 +1586,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut results: vsapi::v_s_handle::ReauthorizeResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "reauthorize from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "reauthorize from disconnected node {:?}: refused", self.node.get_cn());
             let mut err_builder = results.get().init_resp().init_error();
             write_error(
@@ -2210,27 +1597,60 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             return Ok(());
         }
 
-        let req = ReauthRequest::try_from(params.get()?.get_req()?)
+        let params = params.get()?;
+        let req = ReauthRequest::try_from(params.get_req()?)
             .map_err(|e| capnp::Error::failed(format!("failed to parse ReauthRequest: {}", e)))?;
         let zpr_addr = req.zpr_addr;
         let blobs = req.blobs;
+        let id = match self.request_id(params.get_op_id()?) {
+            Ok(id) => id,
+            Err(why) => {
+                let mut err_builder = results.get().init_resp().init_error();
+                write_error(&mut err_builder, vsapi::ErrorCode::ParamError, why);
+                return Ok(());
+            }
+        };
 
         let connect_via = self.node.get_zpr_addr().unwrap();
         self.update_last_seen_time(connect_via).await;
 
-        let actor = match self
-            .asm
-            .cc
-            .reauthorize_actor(
-                self.asm.clone(),
-                zpr_addr,
-                blobs,
-                connect_via,
-                self.session.as_deref(),
-            )
-            .await
-        {
-            Ok(actor) => actor,
+        // A retry of a reauthorize that got no answer is answered from its
+        // outcome record: its blobs are not checked again (a login's nonce is
+        // spent), and it is not applied again. Otherwise this is the first try.
+        let auth_expires = match self.asm.journal.outcome_of(&id).await {
+            Ok(Some(committed)) => match (committed.outcome, committed.reply) {
+                (Outcome::Applied, Some(crate::journal::Reply::Reauthorized { auth_expires })) => {
+                    Ok(auth_expires)
+                }
+                (outcome, _) => Err(crate::connection_control::reauthorize_refusal(outcome)),
+            },
+            Ok(None) => self
+                .asm
+                .cc
+                .reauthorize_actor_as(
+                    id,
+                    self.asm.clone(),
+                    zpr_addr,
+                    blobs,
+                    connect_via,
+                    self.session.as_deref(),
+                )
+                .await
+                .map(|actor| {
+                    let dt: DateTime<Utc> = connect_auth_expires(&actor).into();
+                    info!(
+                        target: API,
+                        "reauthorized {} {:?} at address {zpr_addr} (expires {})",
+                        if actor.is_node() { "node" } else { "adapter" },
+                        actor.get_cn(),
+                        dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    );
+                    connect_auth_expires_secs(&actor)
+                }),
+            Err(e) => Err(e),
+        };
+        let auth_expires = match auth_expires {
+            Ok(auth_expires) => auth_expires,
             Err(e) => {
                 info!(target: API, "reauthorize failed for actor {zpr_addr} via node {:?}: {}", self.node.get_cn(), e);
                 let mut err_builder = results.get().init_resp().init_error();
@@ -2254,18 +1674,10 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         };
 
-        let auth_expires = connect_auth_expires(&actor);
-        {
-            let dt: DateTime<Utc> = auth_expires.into();
-            info!(
-                target: API,
-                "reauthorized {} {:?} at address {zpr_addr} (expires {})",
-                if actor.is_node() { "node" } else { "adapter" },
-                actor.get_cn(),
-                dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            );
-        }
-        let zpr_con = Connection::new(zpr_addr, auth_expires);
+        let zpr_con = Connection {
+            zpr_addr,
+            auth_expires,
+        };
         let mut resp_builder = results.get().init_resp().init_ok();
         zpr_con.write_to(&mut resp_builder);
         Ok(())
@@ -2278,10 +1690,10 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "notify_disconnect from {:?}", self.node.get_cn());
         // Liveness gate BEFORE parsing or acting on the notice (PR #41 review,
-        // Codex P1): a node dropped by `cc.disconnect` retains its capnp
+        // Codex P1): a node dropped by a disconnect retains its capnp
         // capability, and without this gate that dead handle could still
-        // drive `cc.disconnect` for any address and remove live actor state.
-        if !self.node_is_live().await {
+        // drive a disconnect for any address and remove live actor state.
+        if !self.node_is_live() {
             warn!(target: API, "notify_disconnect from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = resp.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -2320,38 +1732,36 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // Scope the disconnect to the calling node (zipline#182): a live node
         // may disconnect only itself, an adapter docked to it, or an AAA actor
         // whose registered docking node is the caller. Without this check any
-        // live node could name any actor or node and `cc.disconnect` would
+        // live node could name any actor or node and a disconnect would
         // tear it down — one subverted node could deny the whole ZPRnet,
         // breaking the SECURITY_MODEL.md Case 2 containment. An unknown target
         // has no docking entry and so falls out here as a refusal, which is
         // the safe default. Mirrors the session bindings `reauthorize` has.
         //
-        // Topology operation lock (see TopoOps): the caller's liveness is rechecked
-        // and the scope decided under it, and the teardown runs under it, so a handle
-        // whose node reconnected meanwhile cannot tear down the new session's state.
-        let ops = self.asm.topo_mgr.ops().await;
-        if !self.node_is_live().await {
-            warn!(target: API, "notify_disconnect from superseded handle {:?}: refused", self.node.get_cn());
-            let res_builder = resp.get().init_res();
-            let mut err_builder = res_builder.init_error();
-            write_error(
-                &mut err_builder,
-                vsapi::ErrorCode::AuthRequired,
-                "node is no longer connected; re-authenticate",
-            );
-            return Ok(());
+        // This is the handler's early check, on the memory the applier writes. The
+        // disconnect names the session this handle is bound to (never the one
+        // stored now, which may be a reconnect's), the caller's authority and the
+        // target's session as read here, and the applier judges all three again
+        // in its plan: a handle whose node
+        // reconnected meanwhile, or a target that rejoined or re-docked, finds the
+        // disconnect superseded, and nothing of the new session is torn down.
+        // A caller with no ZPR address cannot own anything; refuse.
+        #[cfg(test)]
+        if let Some(caller) = self.node.get_zpr_addr() {
+            crate::visareq_worker::race_gate::pause_if_gated(
+                caller,
+                crate::visareq_worker::race_gate::Point::BeforeDisconnectQueued,
+            )
+            .await;
         }
-        let caller_addr = self.node.get_zpr_addr();
-        let in_scope = match caller_addr {
-            Some(caller) => {
-                zpr_addr == *caller
-                    || self.asm.actor_mgr.get_docking_node_for_adapter(&zpr_addr) == Some(*caller)
-                    || self.asm.actor_mgr.get_docking_node_for_aaa(&zpr_addr) == Some(*caller)
-            }
-            // A caller with no ZPR address cannot own anything; refuse.
-            None => false,
-        };
-        if !in_scope {
+        let Some(asked_by) = self.node.get_zpr_addr().and_then(|caller| {
+            crate::journal::disconnect::AskedBy::now(
+                &self.asm,
+                *caller,
+                self.session.clone(),
+                zpr_addr,
+            )
+        }) else {
             warn!(
                 target: API,
                 "notify_disconnect from node {:?} for out-of-scope target {}: refused",
@@ -2365,7 +1775,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 "disconnect target is not the calling node or docked to it",
             );
             return Ok(());
-        }
+        };
 
         let reason = dnotice.get_reason_code()?;
         debug!(
@@ -2374,18 +1784,46 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             self.node.get_cn(), zpr_addr, reason
         );
 
-        // The disconnect call updates our state database. The VSS worker of a
-        // disconnected node is stopped after the guard is released.
-        let (vss, result) = self
+        // The disconnect ends the target's session as it is now. The applier checks
+        // the caller's authority and the session again in its plan: a target that
+        // rejoins or re-docks meanwhile is a new session or docking, which the
+        // disconnect leaves alone.
+        let session = self
             .asm
-            .cc
-            .disconnect_locked(&ops, &self.asm, zpr_addr, reason)
-            .await;
-        drop(ops);
-        crate::connection_control::ConnectionControl::stop_vss_worker(vss, &zpr_addr);
-        match result {
-            Ok(()) => (),
-            Err(e) => {
+            .actor_mgr
+            .actor_reader()
+            .get_actor_by_zpr_addr(&zpr_addr)
+            .ok()
+            .and_then(|actor| crate::connection_control::actor_session(&actor).map(str::to_string));
+        let by = crate::journal::Requester::Node(asked_by.node);
+        let request = crate::journal::Disconnect {
+            asked_by: Some(asked_by),
+            ..crate::journal::Disconnect::of(zpr_addr, session, reason)
+        };
+        let result = crate::journal::disconnect_session(&self.asm, request, by)
+            .await
+            .map_err(|e| e.to_string());
+        let applied = match result {
+            Ok(crate::journal::Outcome::Applied) => true,
+            // A handle whose node reconnected before the plan finds its disconnect
+            // superseded, and is told to re-authenticate, as one refused at the
+            // liveness gate above is.
+            Ok(crate::journal::Outcome::Superseded(why)) if !self.node_is_live() => {
+                warn!(target: API, "notify_disconnect from superseded handle {:?}: refused ({why})", self.node.get_cn());
+                let res_builder = resp.get().init_res();
+                let mut err_builder = res_builder.init_error();
+                write_error(
+                    &mut err_builder,
+                    vsapi::ErrorCode::AuthRequired,
+                    "node is no longer connected; re-authenticate",
+                );
+                return Ok(());
+            }
+            Ok(crate::journal::Outcome::Superseded(why)) => {
+                debug!(target: API, "disconnect of {zpr_addr}: nothing to do: {why}");
+                false
+            }
+            Ok(crate::journal::Outcome::Rejected(e)) | Err(e) => {
                 warn!(target: API, "error processing disconnect of {}: {}", zpr_addr, e);
                 let res_builder = resp.get().init_res();
                 let mut err_builder = res_builder.init_error();
@@ -2396,10 +1834,12 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                 );
                 return Ok(());
             }
-        }
-        let evt = VsEvent::ActorLeaves(zpr_addr, reason);
-        if let Err(e) = self.asm.event_mgr.record_event(evt).await {
-            warn!(target: API, "failed to record actor leaves event for {}: {}", zpr_addr, e);
+        };
+        if applied {
+            let evt = VsEvent::ActorLeaves(zpr_addr, reason);
+            if let Err(e) = self.asm.event_mgr.record_event(evt).await {
+                warn!(target: API, "failed to record actor leaves event for {}: {}", zpr_addr, e);
+            }
         }
         let mut res_builder = resp.get().init_res();
         res_builder.set_ok(());
@@ -2412,12 +1852,17 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     /// that goes down has the visas crossing it revoked, so their flows re-request and
     /// get a route around it. A link coming up affects new visas only. A `failed` entry
     /// marks the pair, which is then left out of both ends' topology until either end
-    /// reconnects (R13a), and never sends topology. A `down` entry newly listed for a
-    /// direct link schedules one delayed `setTopology` to both ends
-    /// ([repropose_link_after_down], zl-zipline#268), so the owner tries once more.
+    /// reconnects or registers a new VSS (R13a). A `down` entry newly listed for a
+    /// direct link schedules one delayed re-proposal to its owner
+    /// ([schedule_link_repropose], zl-zipline#268), so the owner tries once more.
+    ///
+    /// The report is an operation on the journal applier ([crate::journal::link_state]):
+    /// one numbered at or below the session's last applied report is superseded and
+    /// answered `ok`, so the node stops resending it.
     ///
     /// Errors: `authRequired` on a dead handle; `paramError` for more entries than the
-    /// node's policy-declared links, an empty peerCn, or a peerCn listed twice.
+    /// node's policy-declared links, an empty peerCn, or a peerCn listed twice;
+    /// `internal` if the report could not be recorded.
     async fn report_link_states(
         self: Rc<Self>,
         params: vsapi::v_s_handle::ReportLinkStatesParams,
@@ -2433,22 +1878,6 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             write_error(&mut err_builder, code, msg);
         }
 
-        // Topology operation lock (see TopoOps), taken before this call's first await
-        // and held through the last revocation. Taking it first keeps reports a node
-        // pipelines on one handle in the order they arrived: the lock is FIFO and the
-        // RPC system starts handlers in arrival order, so a later snapshot can never
-        // apply before an earlier one. Under it, the liveness check, validation and
-        // application cannot interleave with a disconnect, reconnect or policy pass.
-        let ops = self.asm.topo_mgr.ops().await;
-        if !self.node_is_live().await {
-            warn!(target: API, "report_link_states from disconnected node {:?}: refused", self.node.get_cn());
-            refuse(
-                &mut results,
-                vsapi::ErrorCode::AuthRequired,
-                "node is no longer connected; re-authenticate",
-            );
-            return Ok(());
-        }
         let Some(reporter) = self.node.get_zpr_addr().cloned() else {
             refuse(
                 &mut results,
@@ -2459,8 +1888,10 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         };
 
         // Decode, then validate at the trust boundary before storing anything.
+        let params = params.get()?;
+        let seq = params.get_seq();
         let mut entries = Vec::new();
-        for reader in params.get()?.get_links()?.iter() {
+        for reader in params.get_links()?.iter() {
             match LinkStateReport::try_from(reader) {
                 Ok(e) => entries.push(e),
                 Err(e) => {
@@ -2497,42 +1928,42 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             }
         }
 
-        // Apply the report with the CNs of the policy current at application time, not
-        // the snapshot captured above: a policy update whose revalidation finishes in
-        // between would otherwise be overwritten with old-policy CNs. record_link_states
-        // loads that snapshot once, inside its table lock (which revalidation also
-        // holds), and evaluates every CN against it. `get_current_snapshot` is a
-        // lock-free load, so there is no lock-order concern.
-        let current_policy = || self.asm.policy_mgr.get_current_snapshot();
-        let changes = self.asm.topo_mgr.record_link_states(
-            &ops,
-            &reporter,
-            self.session.as_deref(),
+        // The report is an operation on the journal applier, which stores it with
+        // the CNs of the policy current then, and revokes the visas over the links
+        // it takes down in its commit (crate::journal::link_state). The applier
+        // orders reports by `seq`: a pipelined older snapshot that arrives after a
+        // newer one is superseded, and acked all the same.
+        let report = crate::journal::LinkStates {
+            reporter,
+            session: self.session.clone(),
+            seq,
             entries,
-            &current_policy,
-        );
-        // zl-zipline#268: propose each newly-down direct link again after a delay. The
-        // mark is set under the guard, so reports from both ends coalesce into one
-        // re-proposal; the delayed task sends outside it.
-        for peer in &changes.newly_down {
-            schedule_link_repropose(&self.asm, &ops, reporter, *peer);
+        };
+        match crate::journal::report_link_states(&self.asm, report).await {
+            Ok(Outcome::Superseded(why)) if why == crate::journal::link_state::STALE_SESSION => {
+                warn!(target: API, "report_link_states from disconnected node {:?}: refused", self.node.get_cn());
+                refuse(
+                    &mut results,
+                    vsapi::ErrorCode::AuthRequired,
+                    "node is no longer connected; re-authenticate",
+                );
+            }
+            Ok(Outcome::Applied | Outcome::Superseded(_)) => {
+                results.get().init_res().set_ok(());
+            }
+            Ok(Outcome::Rejected(why)) => {
+                warn!(target: API, "report_link_states from {reporter}: rejected: {why}");
+                refuse(&mut results, vsapi::ErrorCode::Internal, &why);
+            }
+            Err(e) => {
+                warn!(target: API, "report_link_states from {reporter}: {e}");
+                refuse(
+                    &mut results,
+                    vsapi::ErrorCode::Internal,
+                    "internal error recording the report",
+                );
+            }
         }
-        // Revoke the visas crossing every link that just went down. A visa whose
-        // revocation write fails is quarantined and retried per visa (VisaMgr), so the
-        // report itself succeeds either way.
-        for (a, b) in &changes.went_down {
-            let _ = revoke_visas_over_link(&self.asm, a, b).await;
-        }
-        // zl-zipline#284: each end of a link that went down, and each peer newly reported
-        // `down`, may have departed. Its session is read here, under the guard, and
-        // checked again after a grace.
-        let lost = changes.went_down.iter().flat_map(|(a, b)| [*a, *b]);
-        for node in lost.chain(changes.newly_down.iter().copied()) {
-            schedule_departure_check(&self.asm, &ops, node).await;
-        }
-        drop(ops);
-
-        results.get().init_res().set_ok(());
         Ok(())
     }
 
@@ -2541,8 +1972,11 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         args: vsapi::v_s_handle::VisaRequestParams,
         mut response: vsapi::v_s_handle::VisaRequestResults,
     ) -> Result<(), capnp::Error> {
+        // The in-progress mark, read before anything the decision rests on, the
+        // node's liveness and the request itself included ([crate::journal::mark]).
+        let reading = self.asm.journal.mark.read();
         debug!(target: API, "visa_request from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "visa_request from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = response.get().init_resp();
             let mut err_builder = res_builder.init_error();
@@ -2564,7 +1998,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         self.update_last_seen_time(requestor_addr).await;
 
         match self
-            .do_visa_request(args, config::DEFAULT_VISA_REQ_TIMEOUT)
+            .do_visa_request(args, reading, config::DEFAULT_VISA_REQ_TIMEOUT)
             .await
         {
             Ok(decision) => match decision {
@@ -2636,7 +2070,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         // Our clock, on every reply, so the node can keep its offset from it
         // current (zl-zipline#281).
         results.get().set_vs_now_ms(vs_now_ms());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "ping from disconnected node {node_cn}: refused");
             let res_builder = results.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -2652,30 +2086,28 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         }
         self.asm.counters.incr(CounterType::VsApiPings);
 
-        if let Some(node_addr) = self.node.get_zpr_addr() {
-            if let Some(vssaddr) = self
-                .asm
-                .actor_mgr
-                .get_node_vss(&node_addr)
-                .await
-                .unwrap_or(None)
-            {
-                match self.asm.vss_mgr.start_vss_worker_if_none(
-                    self.asm.clone(),
-                    &node_addr,
-                    &vssaddr,
-                    Duration::from_secs(0),
-                ) {
-                    Ok(true) => {
-                        info!(
-                            "found no VSS worker running for node {node_cn} @ {node_addr} - started one"
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        warn!(target: API, "failed to start VSS worker for node {node_cn}: {}", e);
-                    }
-                }
+        // A node that registered a VSS and has no live worker for it, as
+        // after a restart, a cut-off or a worker that gave up, asks for one:
+        // an operation, so only the applier registers the node, and the
+        // applier checks this session and re-reads the VSS address in order.
+        // Not waited for: the ping has nothing to reply with.
+        if let Some(node_addr) = self.node.get_zpr_addr()
+            && let Ok(Some(_)) = self.asm.actor_mgr.get_node_vss(node_addr).await
+        {
+            #[cfg(test)]
+            crate::visareq_worker::race_gate::pause_if_gated(
+                node_addr,
+                crate::visareq_worker::race_gate::Point::BeforePingRegistration,
+            )
+            .await;
+            if !self.asm.node_topologies.has_live_worker(node_addr) {
+                crate::journal::resume_vss(
+                    &self.asm,
+                    crate::journal::ResumeVss {
+                        addr: *node_addr,
+                        session: self.session.clone(),
+                    },
+                );
             }
         }
 
@@ -2699,8 +2131,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "get_login_nonce from {:?}", self.node.get_cn());
         let addr_and_session = self.node.get_zpr_addr().copied().zip(self.session.clone());
-        let (true, Some((node_addr, session))) = (self.node_is_live().await, addr_and_session)
-        else {
+        let (true, Some((node_addr, session))) = (self.node_is_live(), addr_and_session) else {
             warn!(target: API, "get_login_nonce from disconnected node {:?}: refused", self.node.get_cn());
             write_error(
                 &mut results.get().init_res().init_error(),
@@ -2771,8 +2202,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
                       message: &str| {
             write_error(&mut results.get().init_res().init_error(), code, message);
         };
-        let (true, Some(relay)) = (self.node_is_live().await, self.node.get_zpr_addr().copied())
-        else {
+        let (true, Some(relay)) = (self.node_is_live(), self.node.get_zpr_addr().copied()) else {
             warn!(target: API, "request_bootstrap_visas from disconnected node {:?}: refused", self.node.get_cn());
             refuse(
                 &mut results,
@@ -2782,7 +2212,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
             return Ok(());
         };
         self.update_last_seen_time(&relay).await;
-        // Handed over undecoded: it is decoded only after the relay check (g94 q3), so a
+        // Handed over undecoded: it is decoded only after the relay check (operator decision, 2026-11-13), so a
         // caller that may not ask gets `invalidOperation` whatever bytes it sent.
         let peer_cn = params.get()?.get_peer_cn()?.as_bytes();
         // For logging only: the decoded CN is never used for a decision here.
@@ -2847,7 +2277,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut res: vsapi::v_s_handle::VisaIdsRequestResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "visa_ids_request from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "visa_ids_request from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = res.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -2907,7 +2337,7 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
         mut res: vsapi::v_s_handle::VisaRequestByIdResults,
     ) -> Result<(), capnp::Error> {
         debug!(target: API, "visa_request_by_id from {:?}", self.node.get_cn());
-        if !self.node_is_live().await {
+        if !self.node_is_live() {
             warn!(target: API, "visa_request_by_id from disconnected node {:?}: refused", self.node.get_cn());
             let res_builder = res.get().init_res();
             let mut err_builder = res_builder.init_error();
@@ -2982,13 +2412,20 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
 /// lease here (previous behaviour of `authorize_connect`) told the node its
 /// authentication lasted ~100 years, so it never scheduled silent OIDC
 /// renewal.
-fn connect_auth_expires(actor: &Actor) -> SystemTime {
+pub(crate) fn connect_auth_expires(actor: &Actor) -> SystemTime {
     actor.get_authentication_expiration().unwrap_or_else(|| {
         actor
             .get_attribute(key::ZPR_ADDR)
             .expect("connected actor must carry a zpr.addr attribute")
             .get_expires()
     })
+}
+
+/// [connect_auth_expires] in Unix seconds, as a `Connection` carries it.
+pub(crate) fn connect_auth_expires_secs(actor: &Actor) -> u64 {
+    connect_auth_expires(actor)
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -2998,7 +2435,7 @@ mod tests {
 
     /// zl-zipline#248 window 1: a visa revoked between its commit and the grant is
     /// not handed out. The `visaRequest` reply carries no visa: it is the internal
-    /// error a visa revoked at commit gets (gate q5), and the node re-requests.
+    /// error a visa revoked at commit gets (operator decision, 2026-11-20), and the node re-requests.
     #[tokio::test]
     async fn visa_request_revoked_before_the_grant_carries_no_visa() {
         use crate::connection_control::tests::{
@@ -3054,10 +2491,10 @@ mod tests {
 
     /// Behaviour 15 (zl-zipline#322): a node reconnecting at its live address
     /// through `authorize_connect` only gains a link. Its stored actor --
-    /// OIDC claims, their stamp and the session anchors included -- is left
-    /// exactly as it was.
+    /// OIDC claims and the session anchors included -- is left exactly as it
+    /// was, and so is what the visa service holds of its freshness.
     #[tokio::test]
-    async fn link_only_reconnect_changes_no_claims_stamp_or_anchors() {
+    async fn link_only_reconnect_changes_no_claims_or_anchors() {
         use crate::connection_control::tests::{
             oidc_base_claims, pinned_node_connect_request, pinned_oidc_node_fixture,
         };
@@ -3081,12 +2518,7 @@ mod tests {
                         .unwrap()
                 };
                 let before = stored().await;
-                assert!(
-                    before
-                        .get_attribute(&crate::trusted_services::claims_stamp_key("google"))
-                        .is_some(),
-                    "the node's claims are stamped"
-                );
+                let fetched_before = asm.freshness.fetched_at(&addr);
                 assert!(
                     before
                         .get_attribute(&crate::trusted_services::session_iat_key("google"))
@@ -3096,7 +2528,7 @@ mod tests {
 
                 // The calling node, live under its current session.
                 let mut caller = make_node_actor_defexp(via, "via.zpr", "[fd5a:5052::1215]:1234");
-                stamp_new_session(&mut caller);
+                crate::test_helpers::stamp_test_session(&mut caller);
                 asm.actor_mgr
                     .add_node(&caller, false, &Default::default())
                     .await
@@ -3124,7 +2556,12 @@ mod tests {
                 assert_eq!(
                     stored().await,
                     before,
-                    "the stored node, its claims, stamp and anchors included, is unchanged"
+                    "the stored node, its claims and anchors included, is unchanged"
+                );
+                assert_eq!(
+                    asm.freshness.fetched_at(&addr),
+                    fetched_before,
+                    "a connect that writes no actor records no fetch"
                 );
             })
             .await;
@@ -3148,6 +2585,7 @@ mod tests {
                 let handle: vsapi::v_s_handle::Client =
                     capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), actor));
                 let mut req = handle.register_vss_request();
+                req.get().set_op_id(&crate::test_harness::new_op_id());
                 {
                     let mut sa = req.get().init_addr();
                     zode.write_to(&mut sa.reborrow().init_addr());
@@ -3229,7 +2667,7 @@ mod tests {
         );
     }
 
-    /// Authentication's policy recheck under the topology lock (round 13): an
+    /// Authentication's policy recheck on the applier (round 13): an
     /// actor approved under the current policy passes; one approved under an older
     /// policy, or carrying no `zpr.vinst`, does not.
     #[tokio::test]
@@ -3380,9 +2818,11 @@ mod tests {
                 .unwrap();
             asm.topo_mgr.add_node(addr).unwrap();
         }
-        let actor_b = make_node_actor_defexp(&b.to_string(), "node-b", "[fd5a:5052::100]:1234");
-
-        install_policy_links_for_node(&asm, &asm.topo_mgr.ops_now(), &actor_b, &b).await;
+        let snapshot = asm.policy_mgr.get_current_snapshot();
+        let connected = asm.actor_mgr.list_node_addrs().await.unwrap();
+        let (links, undescribed) = asm.topo_mgr.join_links(&snapshot, &b, &connected);
+        assert_eq!(undescribed, 0);
+        asm.topo_mgr.install_join_links(&snapshot, b, links);
 
         assert_eq!(
             asm.topo_mgr.get_peers(&b),
@@ -3647,183 +3087,6 @@ mod tests {
         }
     }
 
-    mod authenticate_undo {
-        use super::*;
-        use crate::assembly::tests::new_assembly_for_tests;
-        use crate::test_helpers::make_node_actor_defexp;
-        use libeval::actor::Role;
-        use std::sync::Arc;
-
-        #[tokio::test]
-        async fn test_noop() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let undo = AuthenticateUndo::default();
-            undo.undo(&asm, None).await; // must not panic
-        }
-
-        #[tokio::test]
-        async fn test_releases_zpr_addr() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let addr = asm.net_mgr.get_next_zpr_addr(&Role::Node).unwrap();
-
-            let mut undo = AuthenticateUndo::default();
-            undo.took_zpr_addr(&addr);
-            undo.undo(&asm, None).await;
-
-            // Address was released back to the pool, so take_zpr_addr should succeed.
-            assert!(
-                asm.net_mgr.take_zpr_addr(&addr).is_ok(),
-                "address should have been released by undo"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_removes_node_from_router() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let addr: IpAddr = "fd5a:5052:90de:1::1".parse().unwrap();
-
-            let mut undo = AuthenticateUndo::default();
-            assert!(
-                undo.add_node_to_router_and_track_if_added(
-                    &asm.topo_mgr,
-                    &asm.topo_mgr.ops_now(),
-                    addr
-                ),
-                "new router node should be reported as added"
-            );
-            undo.undo(&asm, None).await;
-
-            // Node was removed, so add_node must succeed again.
-            assert!(
-                asm.topo_mgr.add_node(addr).is_ok(),
-                "node should have been removed from router by undo"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_add_node_to_router_does_not_undo_preexisting_node() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let addr: IpAddr = "fd5a:5052:90de:1::3".parse().unwrap();
-
-            asm.topo_mgr.add_node(addr).unwrap();
-
-            let mut undo = AuthenticateUndo::default();
-            let added = undo.add_node_to_router_and_track_if_added(
-                &asm.topo_mgr,
-                &asm.topo_mgr.ops_now(),
-                addr,
-            );
-
-            assert!(
-                !added,
-                "pre-existing router node should not be reported as newly added"
-            );
-            undo.undo(&asm, None).await;
-            assert!(
-                asm.topo_mgr.add_node(addr).is_err(),
-                "undo must not remove a node it did not add"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_removes_node_from_actor_mgr() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let addr: IpAddr = "fd5a:5052:90de:1::2".parse().unwrap();
-            let actor =
-                make_node_actor_defexp("fd5a:5052:90de:1::2", "test-node", "[fd5a:5052::100]:1234");
-
-            asm.actor_mgr
-                .add_node(&actor, false, &Default::default())
-                .await
-                .unwrap();
-
-            let mut undo = AuthenticateUndo::default();
-            undo.added_node_to_actor_mgr(&addr);
-            undo.undo(&asm, None).await;
-
-            let result = asm.actor_mgr.get_actor_by_zpr_addr(&addr).await.unwrap();
-            assert!(
-                result.is_none(),
-                "node should have been removed from actor_mgr by undo"
-            );
-        }
-
-        /// Undoing a committed node add removes the actor, so a reconciler pass
-        /// that already ran cannot have judged its visas (a reconnect keeps the
-        /// node's old ones). The undo records an obligation naming the node
-        /// before it removes it; the pass then revokes the visas of the vanished
-        /// actor (g234 q6, zl-zipline#289).
-        #[tokio::test]
-        async fn test_removing_the_node_records_an_obligation() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let addr: IpAddr = "fd5a:5052:90de:1::4".parse().unwrap();
-            let actor = make_node_actor_defexp(
-                "fd5a:5052:90de:1::4",
-                "test-node-4",
-                "[fd5a:5052::104]:1234",
-            );
-            asm.actor_mgr
-                .add_node(&actor, false, &Default::default())
-                .await
-                .unwrap();
-            assert!(asm.revocations.start_pass().await.unwrap().is_empty());
-
-            let mut undo = AuthenticateUndo::default();
-            undo.added_node_to_actor_mgr(&addr);
-            undo.undo(&asm, None).await;
-
-            let pending = asm.revocations.start_pass().await.unwrap();
-            assert_eq!(pending.len(), 1, "the undo must record one obligation");
-            assert_eq!(pending[0].1.kind, crate::db::ObligationKind::Attributes);
-            assert_eq!(pending[0].1.actors, vec![addr]);
-        }
-
-        #[tokio::test]
-        async fn test_all_three_undone() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let addr = asm.net_mgr.get_next_zpr_addr(&Role::Node).unwrap();
-            let actor =
-                make_node_actor_defexp(&addr.to_string(), "test-node-2", "[fd5a:5052::101]:1234");
-
-            asm.actor_mgr
-                .add_node(&actor, false, &Default::default())
-                .await
-                .unwrap();
-
-            let mut undo = AuthenticateUndo::default();
-            undo.took_zpr_addr(&addr);
-            undo.added_node_to_actor_mgr(&addr);
-            assert!(
-                undo.add_node_to_router_and_track_if_added(
-                    &asm.topo_mgr,
-                    &asm.topo_mgr.ops_now(),
-                    addr
-                ),
-                "new router node should be reported as added"
-            );
-            undo.undo(&asm, None).await;
-
-            assert!(
-                asm.topo_mgr.add_node(addr).is_ok(),
-                "node should have been removed from router"
-            );
-            asm.topo_mgr
-                .remove_node(&asm.topo_mgr.ops_now(), &addr)
-                .await;
-
-            let actor_result = asm.actor_mgr.get_actor_by_zpr_addr(&addr).await.unwrap();
-            assert!(
-                actor_result.is_none(),
-                "node should have been removed from actor_mgr"
-            );
-
-            assert!(
-                asm.net_mgr.take_zpr_addr(&addr).is_ok(),
-                "zpr address should have been released"
-            );
-        }
-    }
-
     // ---- K2 VS side (zipline#123) ----
 
     /// zipline#138: a fresh (`ctype=Reset`) connect must tear down the
@@ -3833,6 +3096,20 @@ mod tests {
         use crate::test_helpers::{build_sweep_asm, create_sweep_visa, make_adapter_actor_defexp};
         use libeval::actor::Role;
         use zpr::vsapi::v1::DisconnectReason;
+
+        /// A fresh (`ctype=Reset`) join of the node stored at `node`.
+        async fn reset(asm: &Arc<Assembly>, node: IpAddr) {
+            let actor = asm
+                .actor_mgr
+                .get_actor_by_zpr_addr(&node)
+                .await
+                .unwrap()
+                .unwrap();
+            crate::journal::join::tests::join_actor(asm, &actor, false)
+                .await
+                .unwrap()
+                .unwrap();
+        }
 
         /// Node B resets. Before the fix its adapter actor records survived
         /// `add_node`'s replacement of the node record, so re-docking them was
@@ -3855,20 +3132,8 @@ mod tests {
             // A visa held by node A from its adapter to node B's adapter.
             let visa_id = create_sweep_visa(&asm, &node_a, 0).await;
 
-            // What the authenticate handler does for a Reset connect.
-            reset_node_state(&asm, &asm.topo_mgr.ops_now(), &node_b)
-                .await
-                .unwrap();
-            let node_b_actor = asm
-                .actor_mgr
-                .get_actor_by_zpr_addr(&node_b)
-                .await
-                .unwrap()
-                .unwrap();
-            asm.actor_mgr
-                .add_node(&node_b_actor, false, &Default::default())
-                .await
-                .unwrap();
+            // A Reset connect of node B.
+            reset(&asm, node_b).await;
 
             for addr in [dst, pooled] {
                 assert!(
@@ -3927,10 +3192,14 @@ mod tests {
             let src: IpAddr = "fd5a:5052:4000::a".parse().unwrap();
 
             // The adapter leaves node A alone, then docks at node B.
-            asm.cc
-                .disconnect(asm.clone(), src, DisconnectReason::Admin)
-                .await
-                .unwrap();
+            crate::journal::disconnect(
+                &asm,
+                src,
+                DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
             asm.actor_mgr
                 .add_adapter_via_node(
                     &make_adapter_actor_defexp("fd5a:5052:4000::a", "src"),
@@ -3940,9 +3209,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            reset_node_state(&asm, &asm.topo_mgr.ops_now(), &node_a)
-                .await
-                .unwrap();
+            reset(&asm, node_a).await;
 
             assert!(
                 asm.actor_mgr
@@ -3977,9 +3244,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            reset_node_state(&asm, &asm.topo_mgr.ops_now(), &node_a)
-                .await
-                .unwrap();
+            reset(&asm, node_a).await;
 
             assert!(
                 asm.actor_mgr
@@ -3997,6 +3262,351 @@ mod tests {
                     .is_none(),
                 "other adapters on the node are still torn down"
             );
+        }
+    }
+
+    /// `authorizeConnect` (zl-zipline#357): a connect lands whole or not at
+    /// all, whichever await its caller goes away at (zl-zipline#350, the
+    /// adapter case), and an adapter's session epoch is its connect's log
+    /// position.
+    mod authorize_connect_op {
+        use super::*;
+        use crate::assembly::tests::new_assembly_with_event_rx_and_db;
+        use crate::connection_control::tests::{
+            OIDC_LIFETIME_SECS, gen_rsa_test_keypair, install_bootstrap_policy,
+            make_connect_request, make_valid_ss_blob, make_zode_oidc_policy_full, oidc_base_claims,
+            pinned_node_connect_request, poll_then_drop,
+        };
+        use crate::db::FakeDb;
+        use crate::test_helpers::make_node_actor_defexp;
+        use std::sync::Arc;
+
+        /// The CN of the adapter that connects.
+        const ADAPTER_CN: &str = "adapter-357.zpr";
+
+        /// A visa service with the live node `via` and a handle on its
+        /// session, before any connect through it.
+        async fn with_caller(via: &str) -> (Arc<Assembly>, Arc<FakeDb>, vsapi::v_s_handle::Client) {
+            let (asm, event_rx, db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let asm = Arc::new(asm);
+            let mut caller = make_node_actor_defexp(via, "via-357.zpr", "[fd5a:5052::1357]:1234");
+            crate::test_helpers::stamp_test_session(&mut caller);
+            asm.actor_mgr
+                .add_node(&caller, false, &Default::default())
+                .await
+                .unwrap();
+            asm.topo_mgr.add_node(via.parse().unwrap()).unwrap();
+            let handle = capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), caller));
+            (asm, db, handle)
+        }
+
+        /// [with_caller], with a policy that admits [ADAPTER_CN] and its
+        /// connect request.
+        async fn adapter_fixture(
+            via: &str,
+        ) -> (
+            Arc<Assembly>,
+            Arc<FakeDb>,
+            vsapi::v_s_handle::Client,
+            ConnectRequest,
+        ) {
+            let (asm, db, handle) = with_caller(via).await;
+            let (privkey, pubkey_der) = gen_rsa_test_keypair();
+            install_bootstrap_policy(&asm, ADAPTER_CN, &pubkey_der).await;
+            let request =
+                make_connect_request(vec![make_valid_ss_blob(&privkey, ADAPTER_CN)], ADAPTER_CN);
+            (asm, db, handle, request)
+        }
+
+        /// The `authorizeConnect` of `request` on `handle`, sent.
+        fn send(
+            handle: &vsapi::v_s_handle::Client,
+            request: &ConnectRequest,
+        ) -> capnp::capability::RemotePromise<vsapi::v_s_handle::authorize_connect_results::Owned>
+        {
+            let mut req = handle.authorize_connect_request();
+            request.write_to(&mut req.get().init_req());
+            req.send()
+        }
+
+        /// The address `authorizeConnect` answered with, or the error code.
+        async fn connect(
+            handle: &vsapi::v_s_handle::Client,
+            request: &ConnectRequest,
+        ) -> Result<IpAddr, vsapi::ErrorCode> {
+            let reply = send(handle, request).promise.await.unwrap();
+            match reply.get().unwrap().get_resp().unwrap().which().unwrap() {
+                vsapi::result::Which::Ok(conn) => {
+                    Ok(ipaddr_from_capnp(conn.unwrap().get_zpr_addr().unwrap()).unwrap())
+                }
+                vsapi::result::Which::Error(e) => Err(e.unwrap().get_code().unwrap()),
+            }
+        }
+
+        /// How much of a connected adapter there is, part by part, beyond
+        /// what the fixture had (`before`, from [adapter_counts]): its actor
+        /// in memory and in the store, its docking in the store and in
+        /// memory, and its pool address. A connect leaves all or none.
+        fn adapter_parts(
+            asm: &Assembly,
+            db: &FakeDb,
+            via: IpAddr,
+            before: [usize; 3],
+        ) -> [bool; 5] {
+            let now = adapter_counts(asm, db);
+            let docked_in_store = db
+                .dump(&["node:"])
+                .iter()
+                .any(|(key, members)| key.ends_with(":connections") && members != "{}");
+            [
+                now[0] > before[0],
+                now[1] > before[1],
+                docked_in_store,
+                !asm.actor_mgr.adapters_docked_at(&via).is_empty(),
+                now[2] > before[2],
+            ]
+        }
+
+        /// The actors in memory, the actor keys in the store and the adapter
+        /// addresses taken from the pool.
+        fn adapter_counts(asm: &Assembly, db: &FakeDb) -> [usize; 3] {
+            [
+                asm.actor_mgr.actor_reader().list_actors(None).len(),
+                db.dump(&["actor:"]).len(),
+                asm.net_mgr.adapter_addrs_allocated(),
+            ]
+        }
+
+        /// zl-zipline#350, the adapter case: an adapter connect whose caller
+        /// goes away at any await leaves the adapter connected whole or not
+        /// at all -- never its actor without its docking, or its address
+        /// taken with no actor to hold it.
+        #[tokio::test]
+        async fn test_a_cancelled_adapter_connect_never_leaves_a_partial_adapter() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let via = "fd5a:5052:c0::11";
+                    let (mut partial, mut connected) = (Vec::new(), 0);
+                    for polls in 1..80 {
+                        let (asm, db, handle, request) = adapter_fixture(via).await;
+                        let before = adapter_counts(&asm, &db);
+                        let sent = send(&handle, &request);
+                        poll_then_drop(sent.promise, polls).await;
+                        drop(sent.pipeline);
+                        for _ in 0..100 {
+                            tokio::task::yield_now().await;
+                        }
+                        drop(asm.actor_mgr.actor_reader().hold_writes().await);
+                        let parts = adapter_parts(&asm, &db, via.parse().unwrap(), before);
+                        if parts.iter().any(|p| *p) && !parts.iter().all(|p| *p) {
+                            partial.push(format!("dropped after {polls} poll(s): {parts:?}"));
+                        }
+                        connected += usize::from(parts.iter().all(|p| *p));
+                    }
+                    assert!(connected > 0, "a late enough drop leaves the adapter connected");
+                    assert!(
+                        partial.is_empty(),
+                        "[actor in memory, actor in store, docking in store, docking in memory, address]: {partial:#?}"
+                    );
+                })
+                .await;
+        }
+
+        /// A connect whose commit lands but whose reply is lost is found
+        /// landed: the adapter is connected whole, once, and a restart over
+        /// the store loads it docked where memory has it.
+        #[tokio::test]
+        async fn test_an_adapter_connect_with_a_lost_reply_connects_once() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let via: IpAddr = "fd5a:5052:c0::12".parse().unwrap();
+                    let (asm, db, handle, request) = adapter_fixture(&via.to_string()).await;
+                    let before = adapter_counts(&asm, &db);
+                    db.set_key_fault("journal:", crate::db::FaultMode::ApplyThenErrorOnce);
+                    let addr = connect(&handle, &request)
+                        .await
+                        .expect("the adapter connects");
+                    assert_eq!(adapter_parts(&asm, &db, via, before), [true; 5]);
+                    assert_eq!(asm.journal.position(), 1, "one commit");
+                    let (restarted, _rx) = crate::assembly::tests::new_assembly_on_db(db).await;
+                    assert!(
+                        restarted
+                            .actor_mgr
+                            .get_actor_by_zpr_addr(&addr)
+                            .await
+                            .unwrap()
+                            .is_some(),
+                        "a restart loads the connected adapter"
+                    );
+                })
+                .await;
+        }
+
+        /// An adapter's session epoch is the log position of its connect, and
+        /// its docking is that epoch, before and after a restart: a
+        /// `notifyDisconnect` decided against one docking has no authority
+        /// over a later one, across a restart too.
+        #[tokio::test]
+        async fn test_an_adapters_session_and_docking_are_its_connects_position() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let via: IpAddr = "fd5a:5052:c0::13".parse().unwrap();
+                    let (asm, db, handle, request) = adapter_fixture(&via.to_string()).await;
+                    let addr = connect(&handle, &request)
+                        .await
+                        .expect("the adapter connects");
+                    let position = asm.journal.position();
+                    let actor = asm
+                        .actor_mgr
+                        .get_actor_by_zpr_addr(&addr)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        crate::connection_control::actor_session(&actor),
+                        Some(position.to_string().as_str())
+                    );
+                    let docking = asm.actor_mgr.docking_of(&addr).unwrap();
+                    assert_eq!((docking.node, docking.epoch), (via, position));
+
+                    let (restarted, _rx) = crate::assembly::tests::new_assembly_on_db(db).await;
+                    restarted.actor_mgr.refresh_state().await.unwrap();
+                    assert_eq!(restarted.actor_mgr.docking_of(&addr), Some(docking));
+                })
+                .await;
+        }
+
+        /// A visa service with the live node `via`, a policy that pins the
+        /// node `cn` to `pinned` with a link to `via`, and the node's connect
+        /// request through it. The node has joined if `joined`: its actor,
+        /// node record and router node are there, with no link to `via` yet.
+        async fn linked_node_fixture(
+            via: IpAddr,
+            cn: &str,
+            pinned: &str,
+            joined: bool,
+        ) -> (
+            Arc<Assembly>,
+            Arc<FakeDb>,
+            vsapi::v_s_handle::Client,
+            ConnectRequest,
+        ) {
+            let (asm, db, handle) = with_caller(&via.to_string()).await;
+            let (privkey, pubkey_der) = gen_rsa_test_keypair();
+            asm.policy_mgr
+                .update_policy_from_container_bytes(make_zode_oidc_policy_full(
+                    cn,
+                    &pubkey_der,
+                    None,
+                    OIDC_LIFETIME_SECS,
+                    Some((pinned, via)),
+                    None,
+                ))
+                .await
+                .unwrap();
+            if joined {
+                let node = make_node_actor_defexp(pinned, cn, "[fd5a:5052::2357]:1234");
+                asm.actor_mgr
+                    .add_node(&node, false, &Default::default())
+                    .await
+                    .unwrap();
+                asm.topo_mgr.add_node(pinned.parse().unwrap()).unwrap();
+            }
+            let request = pinned_node_connect_request(&privkey, cn, pinned, oidc_base_claims());
+            (asm, db, handle, request)
+        }
+
+        /// Whether the link between `a` and `b` is in the store.
+        fn edge_stored(db: &FakeDb, a: IpAddr, b: IpAddr) -> bool {
+            let key = |addr: IpAddr| addr.to_string().replace(':', "-");
+            db.dump(&["topology:edges"])
+                .values()
+                .any(|v| v.contains(&key(a)) && v.contains(&key(b)))
+        }
+
+        /// A node that has not joined is refused when it connects over a
+        /// link (a node joins through `authenticate`, which records its
+        /// dialable substrate address; a connect carries none), and nothing
+        /// of it is left behind: no actor, no router node.
+        #[tokio::test]
+        async fn test_a_node_not_joined_connecting_over_a_link_leaves_nothing() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let via: IpAddr = "fd5a:5052:c0::16".parse().unwrap();
+                    let pinned = "fd5a:5052:90de::3576";
+                    let addr: IpAddr = pinned.parse().unwrap();
+                    let (asm, db, handle, request) =
+                        linked_node_fixture(via, "zode-357n.zpr", pinned, false).await;
+                    assert!(connect(&handle, &request).await.is_err());
+                    drop(asm.actor_mgr.actor_reader().hold_writes().await);
+                    assert!(
+                        asm.actor_mgr
+                            .get_actor_by_zpr_addr(&addr)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(!asm.topo_mgr.has_node(&addr));
+                    assert!(!edge_stored(&db, via, addr));
+                })
+                .await;
+        }
+
+        /// A node connecting over a link is added with its link, at the
+        /// address policy pins for it.
+        #[tokio::test]
+        async fn test_a_linked_node_connects_with_its_link() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let via: IpAddr = "fd5a:5052:c0::15".parse().unwrap();
+                    let pinned = "fd5a:5052:90de::3575";
+                    let (asm, db, handle, request) =
+                        linked_node_fixture(via, "zode-357m.zpr", pinned, true).await;
+                    let addr = connect(&handle, &request).await.expect("the node connects");
+                    assert_eq!(addr, pinned.parse::<IpAddr>().unwrap());
+                    assert!(asm.topo_mgr.get_peers(&addr).contains(&via));
+                    assert!(edge_stored(&db, via, addr));
+                })
+                .await;
+        }
+
+        /// The node-actor branch: a joined node connecting over a link whose
+        /// caller goes away at any await gets the link whole -- in the router
+        /// and in the store -- or not at all.
+        #[tokio::test]
+        async fn test_a_cancelled_linked_node_connect_never_leaves_a_partial_link() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let via: IpAddr = "fd5a:5052:c0::14".parse().unwrap();
+                    let pinned = "fd5a:5052:90de::3574";
+                    let addr: IpAddr = pinned.parse().unwrap();
+                    let (mut partial, mut connected) = (Vec::new(), 0);
+                    for polls in 1..80 {
+                        let (asm, db, handle, request) =
+                            linked_node_fixture(via, "zode-357l.zpr", pinned, true).await;
+                        let sent = send(&handle, &request);
+                        poll_then_drop(sent.promise, polls).await;
+                        drop(sent.pipeline);
+                        for _ in 0..100 {
+                            tokio::task::yield_now().await;
+                        }
+                        let parts = [
+                            asm.topo_mgr.get_peers(&addr).contains(&via),
+                            edge_stored(&db, via, addr),
+                        ];
+                        if parts.iter().any(|p| *p) && !parts.iter().all(|p| *p) {
+                            partial.push(format!("dropped after {polls} poll(s): {parts:?}"));
+                        }
+                        connected += usize::from(parts.iter().all(|p| *p));
+                    }
+                    assert!(connected > 0, "a late enough drop leaves the link up");
+                    assert!(
+                        partial.is_empty(),
+                        "[router link, edge in store]: {partial:#?}"
+                    );
+                })
+                .await;
         }
     }
 
@@ -4072,7 +3682,7 @@ mod tests {
             );
         }
 
-        /// A node dropped by `cc.disconnect` is refused on its next VS-API
+        /// A node dropped by a disconnect is refused on its next VS-API
         /// call (K2): the handle's liveness gate goes false, so every
         /// `VSHandleImpl` method answers `authRequired` instead of serving
         /// the stale capability.
@@ -4090,24 +3700,28 @@ mod tests {
             // The handle the node held from its authenticate call.
             let handle = VSHandleImpl::new(asm.clone(), node);
             assert!(
-                handle.node_is_live().await,
+                handle.node_is_live(),
                 "a connected node's handle must be live"
             );
 
-            asm.cc
-                .disconnect(asm.clone(), node_addr, DisconnectReason::Admin)
-                .await
-                .unwrap();
+            crate::journal::disconnect(
+                &asm,
+                node_addr,
+                DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
 
             assert!(
-                !handle.node_is_live().await,
+                !handle.node_is_live(),
                 "a disconnected node's handle must be refused"
             );
         }
 
         /// PR #41 review (Codex P1, zipline#123): `notify_disconnect` must apply
         /// the same liveness gate as every other `VSHandleImpl` handler. A node
-        /// dropped by `cc.disconnect` retains its capnp capability; without the
+        /// dropped by a disconnect retains its capnp capability; without the
         /// gate that dead handle can still submit a disconnect notice for any
         /// address and remove live actor state.
         #[tokio::test]
@@ -4146,10 +3760,14 @@ mod tests {
                         capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node));
 
                     // Drop the first node; its retained capability must go dead.
-                    asm.cc
-                        .disconnect(asm.clone(), node_addr, DisconnectReason::Admin)
-                        .await
-                        .unwrap();
+                    crate::journal::disconnect(
+                        &asm,
+                        node_addr,
+                        DisconnectReason::Admin,
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
 
                     let mut req = handle.notify_disconnect_request();
                     {
@@ -4194,37 +3812,41 @@ mod tests {
             let node_addr: std::net::IpAddr = NODE.parse().unwrap();
 
             let mut node_a = make_node_actor_defexp(NODE, "node-a", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node_a);
+            crate::test_helpers::stamp_test_session(&mut node_a);
             asm.actor_mgr
                 .add_node(&node_a, false, &Default::default())
                 .await
                 .unwrap();
             let handle_a = VSHandleImpl::new(asm.clone(), node_a);
-            assert!(handle_a.node_is_live().await, "precondition: A is live");
+            assert!(handle_a.node_is_live(), "precondition: A is live");
 
             // A is revoked; its address goes back to the pool.
-            asm.cc
-                .disconnect(asm.clone(), node_addr, DisconnectReason::Admin)
-                .await
-                .unwrap();
-            assert!(!handle_a.node_is_live().await);
+            crate::journal::disconnect(
+                &asm,
+                node_addr,
+                DisconnectReason::Admin,
+                crate::journal::Requester::Service("test"),
+            )
+            .await
+            .unwrap();
+            assert!(!handle_a.node_is_live());
 
             // A different node authenticates at the reused address (fresh
             // session stamped, as the authenticate path does).
             let mut node_b = make_node_actor_defexp(NODE, "node-b", "[fd5a:5052:3000::102]:1234");
-            stamp_new_session(&mut node_b);
+            crate::test_helpers::stamp_test_session(&mut node_b);
             asm.actor_mgr
                 .add_node(&node_b, false, &Default::default())
                 .await
                 .unwrap();
 
             assert!(
-                !handle_a.node_is_live().await,
+                !handle_a.node_is_live(),
                 "address reuse must not revive a revoked handle"
             );
             let handle_b = VSHandleImpl::new(asm.clone(), node_b);
             assert!(
-                handle_b.node_is_live().await,
+                handle_b.node_is_live(),
                 "the current occupant's own handle must be live"
             );
         }
@@ -4238,44 +3860,44 @@ mod tests {
             let asm = Arc::new(new_assembly_for_tests(None).await);
 
             let mut node = make_node_actor_defexp(NODE, "node-k2", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
                 .unwrap();
             let old_handle = VSHandleImpl::new(asm.clone(), node);
-            assert!(old_handle.node_is_live().await, "precondition: live");
+            assert!(old_handle.node_is_live(), "precondition: live");
 
             // The node reconnects at its pinned address: same CN, fresh
             // session stamped and persisted (what authenticate/open do).
             let mut renewed = make_node_actor_defexp(NODE, "node-k2", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut renewed);
+            crate::test_helpers::stamp_test_session(&mut renewed);
             asm.actor_mgr
                 .add_node(&renewed, true, &Default::default())
                 .await
                 .unwrap();
 
             assert!(
-                !old_handle.node_is_live().await,
+                !old_handle.node_is_live(),
                 "a reconnect must invalidate every pre-reconnect handle"
             );
             let new_handle = VSHandleImpl::new(asm.clone(), renewed);
             assert!(
-                new_handle.node_is_live().await,
+                new_handle.node_is_live(),
                 "the reconnect's own handle must be live"
             );
         }
 
         /// Round 14 (Codex P1): `authorize_connect` rechecks the calling handle's
-        /// session under the topology lock. A handle superseded by a reconnect while
-        /// it authenticated the newcomer is refused with `authRequired`, so it cannot
-        /// install the newcomer through the reconnected node's router entry; the live
-        /// handle is admitted.
+        /// session where it commits, in the connect's plan (zl-zipline#357). A
+        /// handle superseded by a reconnect while it authenticated the newcomer
+        /// is refused (`authRequired` on the wire), so it cannot install the
+        /// newcomer through the reconnected node; the live handle is admitted.
         #[tokio::test]
         async fn test_admission_under_guard_rejects_a_superseded_handle() {
             let asm = Arc::new(new_assembly_for_tests(None).await);
             let mut node = make_node_actor_defexp(NODE, "node-k3", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
@@ -4288,21 +3910,37 @@ mod tests {
             newcomer
                 .add_attribute(Attribute::builder(key::VINST).value(vinst.to_string()))
                 .unwrap();
+            let approved = crate::connection_control::Approved {
+                actor: newcomer,
+                addr_source: "static",
+                enrichment: Default::default(),
+            };
 
             let mut renewed = make_node_actor_defexp(NODE, "node-k3", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut renewed);
+            crate::test_helpers::stamp_test_session(&mut renewed);
             asm.actor_mgr
                 .add_node(&renewed, true, &Default::default())
                 .await
                 .unwrap();
             let new_handle = VSHandleImpl::new(asm.clone(), renewed);
 
-            let ops = asm.topo_mgr.ops().await;
-            assert!(matches!(
-                old_handle.admit_under_guard(&ops, &newcomer).await,
-                Err((vsapi::ErrorCode::AuthRequired, _))
-            ));
-            assert!(new_handle.admit_under_guard(&ops, &newcomer).await.is_ok());
+            let node_addr: IpAddr = NODE.parse().unwrap();
+            let connect = |handle: &VSHandleImpl| {
+                crate::journal::Connect::new(approved.clone(), node_addr, handle.session.clone())
+            };
+            let from_old = crate::journal::connect(&asm, connect(&old_handle))
+                .await
+                .unwrap();
+            assert_eq!(
+                from_old.err(),
+                Some(crate::journal::Outcome::Superseded(
+                    crate::journal::connect::CALLER_GONE.into()
+                ))
+            );
+            let from_new = crate::journal::connect(&asm, connect(&new_handle))
+                .await
+                .unwrap();
+            assert!(from_new.is_ok(), "{:?}", from_new.err());
         }
     }
 
@@ -4322,19 +3960,6 @@ mod tests {
         const NODE_B: &str = "fd5a:5052:3000::2";
         const ADAPTER: &str = "fd5a:5052:4000::a";
         const AAA: &str = "fd5a:5052:5000::1";
-
-        /// The next queued event that is not a reconciler kick: a disconnect kicks
-        /// the reconciler for the revocation obligation it records (zl-zipline#290).
-        fn try_recv_skipping_reconcile(
-            rx: &mut tokio::sync::mpsc::Receiver<VsEvent>,
-        ) -> Result<VsEvent, tokio::sync::mpsc::error::TryRecvError> {
-            loop {
-                match rx.try_recv() {
-                    Ok(VsEvent::Reconcile) => continue,
-                    other => return other,
-                }
-            }
-        }
 
         /// Assembly with event receiver, nodes A and B in the actor db, and
         /// the capnp handle node A holds from its authenticate call.
@@ -4387,33 +4012,32 @@ mod tests {
             }
         }
 
-        /// Round 14: `registerVss` rechecks the caller's session under the topology
-        /// lock: a handle whose node reconnected while the call waited is refused
-        /// with `authRequired`.
+        /// Round 14: `registerVss` rechecks the caller's session when its operation
+        /// is planned: a handle whose node reconnected after its VSS visa was
+        /// prepared is refused with `authRequired`.
         #[tokio::test]
         async fn register_vss_from_a_superseded_handle_is_refused() {
+            use crate::visareq_worker::race_gate;
             tokio::task::LocalSet::new()
                 .run_until(async {
-                    let (asm, _rx) = new_assembly_with_event_rx(None).await;
-                    let asm = Arc::new(asm);
-                    let node_addr: std::net::IpAddr = NODE_A.parse().unwrap();
-                    let mut node_a =
-                        make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut node_a);
-                    asm.actor_mgr
-                        .add_node(&node_a, false, &Default::default())
+                    let (asm, _relay, zode) = crate::core_visas::tests::build_net().await;
+                    let actor = asm
+                        .actor_mgr
+                        .get_actor_by_zpr_addr(&zode)
                         .await
+                        .unwrap()
                         .unwrap();
                     let handle: vsapi::v_s_handle::Client =
-                        capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node_a));
+                        capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), actor.clone()));
                     let mut req = handle.register_vss_request();
+                    req.get().set_op_id(&crate::test_harness::new_op_id());
                     {
                         let mut sa = req.get().init_addr();
-                        node_addr.write_to(&mut sa.reborrow().init_addr());
-                        sa.set_port(8183);
+                        zode.write_to(&mut sa.reborrow().init_addr());
+                        sa.set_port(crate::core_visas::tests::VSS_PORT);
                     }
 
-                    let held = asm.topo_mgr.ops().await;
+                    let (parked, resume) = race_gate::arm(zode, race_gate::Point::BeforeGrant);
                     let call = tokio::task::spawn_local(async move {
                         let resp = req.send().promise.await.unwrap();
                         let res = resp.get().unwrap().get_res().unwrap();
@@ -4424,25 +4048,68 @@ mod tests {
                             }
                         }
                     });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    let mut renewed =
-                        make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut renewed);
+                    tokio::time::timeout(Duration::from_secs(5), parked.notified())
+                        .await
+                        .expect("the call must reach the grant");
+                    race_gate::disarm(&zode);
+                    let mut renewed = actor;
+                    crate::test_helpers::stamp_test_session(&mut renewed);
                     asm.actor_mgr
                         .add_node(&renewed, true, &Default::default())
                         .await
                         .unwrap();
-                    drop(held);
+                    resume.notify_one();
 
                     assert_eq!(call.await.unwrap(), Err(vsapi::ErrorCode::AuthRequired));
                 })
                 .await;
         }
 
-        /// Round 14: `notifyDisconnect` checks the caller's session under the
-        /// topology lock, right before the teardown. A handle whose node reconnected
-        /// while the call waited is refused with `authRequired` and cannot tear down
-        /// the new session's state.
+        /// A VSS visa that cannot be issued (here: the node is docked nowhere) fails a
+        /// live handle's `registerVss` with `internal` and records no registration.
+        #[tokio::test]
+        async fn register_vss_whose_visa_cannot_be_issued_registers_nothing() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, _rx) = new_assembly_with_event_rx(None).await;
+                    let asm = Arc::new(asm);
+                    let node_addr: std::net::IpAddr = NODE_A.parse().unwrap();
+                    let mut node_a =
+                        make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
+                    crate::test_helpers::stamp_test_session(&mut node_a);
+                    asm.actor_mgr
+                        .add_node(&node_a, false, &Default::default())
+                        .await
+                        .unwrap();
+                    let handle: vsapi::v_s_handle::Client =
+                        capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node_a));
+                    let mut req = handle.register_vss_request();
+                    req.get().set_op_id(&crate::test_harness::new_op_id());
+                    {
+                        let mut sa = req.get().init_addr();
+                        node_addr.write_to(&mut sa.reborrow().init_addr());
+                        sa.set_port(8183);
+                    }
+
+                    let resp = req.send().promise.await.unwrap();
+                    let res = resp.get().unwrap().get_res().unwrap();
+                    let code = match res.which().unwrap() {
+                        vsapi::result::Which::Ok(_) => None,
+                        vsapi::result::Which::Error(err) => Some(err.unwrap().get_code().unwrap()),
+                    };
+                    assert_eq!(code, Some(vsapi::ErrorCode::Internal));
+                    assert_eq!(asm.actor_mgr.get_node_vss(&node_addr).await.unwrap(), None);
+                })
+                .await;
+        }
+
+        /// Round 14, on the journal (J6): a handle whose node reconnected after
+        /// the `notifyDisconnect` handler's liveness gate, before it reads the
+        /// caller's authority, is refused with `authRequired`: the disconnect
+        /// names the session the handle is bound to, not the one stored when
+        /// the handler reads, so the plan finds that session ended and
+        /// supersedes the disconnect, and nothing of the new session is torn
+        /// down.
         #[tokio::test]
         async fn notify_disconnect_from_a_superseded_handle_is_refused() {
             tokio::task::LocalSet::new()
@@ -4452,7 +4119,7 @@ mod tests {
                     let node_addr: std::net::IpAddr = NODE_A.parse().unwrap();
                     let mut node_a =
                         make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut node_a);
+                    crate::test_helpers::stamp_test_session(&mut node_a);
                     asm.actor_mgr
                         .add_node(&node_a, false, &Default::default())
                         .await
@@ -4460,21 +4127,27 @@ mod tests {
                     let handle: vsapi::v_s_handle::Client =
                         capnp_rpc::new_client(VSHandleImpl::new(asm.clone(), node_a));
 
-                    let held = asm.topo_mgr.ops().await;
+                    let (parked, resume) = crate::visareq_worker::race_gate::arm(
+                        node_addr,
+                        crate::visareq_worker::race_gate::Point::BeforeDisconnectQueued,
+                    );
                     let call = tokio::task::spawn_local({
                         let handle = handle.clone();
                         async move { send_notify_disconnect(&handle, None).await }
                     });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    tokio::time::timeout(std::time::Duration::from_secs(5), parked.notified())
+                        .await
+                        .expect("the handler must read the session it names");
+                    crate::visareq_worker::race_gate::disarm(&node_addr);
                     // The node reconnects meanwhile: a new session is persisted.
                     let mut renewed =
                         make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
-                    stamp_new_session(&mut renewed);
+                    crate::test_helpers::stamp_test_session(&mut renewed);
                     asm.actor_mgr
                         .add_node(&renewed, true, &Default::default())
                         .await
                         .unwrap();
-                    drop(held);
+                    resume.notify_one();
 
                     assert_eq!(call.await.unwrap(), Err(vsapi::ErrorCode::AuthRequired));
                     assert!(
@@ -4610,7 +4283,7 @@ mod tests {
                             .is_none(),
                         "the self-disconnected node must be removed"
                     );
-                    match try_recv_skipping_reconcile(&mut event_rx) {
+                    match event_rx.try_recv() {
                         Ok(VsEvent::ActorLeaves(addr, _)) => assert_eq!(addr, node_a_addr),
                         other => panic!("expected ActorLeaves for the node, got {other:?}"),
                     }
@@ -4641,7 +4314,7 @@ mod tests {
                             .is_none(),
                         "the self-disconnected node must be removed"
                     );
-                    match try_recv_skipping_reconcile(&mut event_rx) {
+                    match event_rx.try_recv() {
                         Ok(VsEvent::ActorLeaves(addr, _)) => assert_eq!(addr, node_a_addr),
                         other => panic!("expected ActorLeaves for the node, got {other:?}"),
                     }
@@ -4685,7 +4358,7 @@ mod tests {
                         None,
                         "the adapter's docking entry must be gone"
                     );
-                    match try_recv_skipping_reconcile(&mut event_rx) {
+                    match event_rx.try_recv() {
                         Ok(VsEvent::ActorLeaves(addr, _)) => assert_eq!(addr, adapter_addr),
                         other => panic!("expected ActorLeaves for the adapter, got {other:?}"),
                     }
@@ -4755,6 +4428,76 @@ mod tests {
 
     /// zl-zipline#224: `reportLinkStates` validates the snapshot, refuses a dead
     /// handle, and drives the router's link flag.
+    /// The delayed half of the departure check ([remove_if_departed]).
+    mod departure_removal {
+        use super::*;
+        use crate::assembly::tests::new_assembly_with_event_rx_and_db;
+        use crate::db::DbConnection;
+        use crate::test_helpers::{make_adapter_actor_defexp, make_node_actor_defexp};
+
+        /// A departure removal the applier rejects (here: the node's docking set
+        /// does not decode) drops its check, so a later outage can schedule
+        /// another; a token left pending kept every later check of the session
+        /// off (PR review).
+        #[tokio::test]
+        async fn a_rejected_removal_drops_its_check() {
+            let (asm, event_rx, db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let asm = Arc::new(asm);
+            let node: IpAddr = "fd5a:5052:3561::1".parse().unwrap();
+            asm.actor_mgr
+                .add_node(
+                    &make_node_actor_defexp(
+                        "fd5a:5052:3561::1",
+                        "node-d",
+                        "[fd5a:5052::3611]:1234",
+                    ),
+                    false,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            asm.topo_mgr.add_node(node).unwrap();
+            asm.actor_mgr
+                .add_adapter_via_node(
+                    &make_adapter_actor_defexp("fd5a:5052:3561::2", "adapter-d"),
+                    &node,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            let docking_key = db
+                .dump(&["node:"])
+                .into_keys()
+                .find(|key| key.ends_with(":connections"))
+                .unwrap();
+            db.sadd(&docking_key, "not-an-address").await.unwrap();
+            let token = { asm.topo_mgr.mark_departure(&node, None).unwrap() };
+
+            remove_if_departed(asm.clone(), node, None, token, Duration::ZERO).await;
+
+            assert!(!asm.topo_mgr.departure_pending(&node, token));
+            assert!(asm.topo_mgr.mark_departure(&node, None).is_some());
+        }
+
+        /// A departure removal that never reaches the applier (here: the
+        /// journal has stopped) drops its own check too, so a later outage can
+        /// schedule another.
+        #[tokio::test]
+        async fn a_removal_that_is_never_queued_drops_its_check() {
+            let (asm, event_rx, _db) = new_assembly_with_event_rx_and_db(None).await;
+            std::mem::forget(event_rx);
+            let asm = Arc::new(asm);
+            let node: IpAddr = "fd5a:5052:3561::5".parse().unwrap();
+            let token = asm.topo_mgr.mark_departure(&node, None).unwrap();
+            asm.journal.stop().await;
+
+            remove_if_departed(asm.clone(), node, None, token, Duration::ZERO).await;
+
+            assert!(!asm.topo_mgr.departure_pending(&node, token));
+        }
+    }
+
     mod link_state_reports {
         use super::*;
         use crate::assembly::tests::new_assembly_for_tests;
@@ -4862,6 +4605,7 @@ mod tests {
             entries: &[LinkStateReport],
         ) -> Result<(), vsapi::ErrorCode> {
             let mut req = handle.report_link_states_request();
+            req.get().set_seq(crate::test_harness::next_report_seq());
             {
                 let mut list = req.get().init_links(entries.len() as u32);
                 for (i, e) in entries.iter().enumerate() {
@@ -4880,6 +4624,8 @@ mod tests {
             LinkStateReport {
                 peer_cn: cn.to_string(),
                 state,
+                attempt: 0,
+                lost: 0,
             }
         }
 
@@ -4889,69 +4635,10 @@ mod tests {
                 .is_some()
         }
 
-        /// The report handler runs under the topology operation lock (TopoOps): while
-        /// another operation holds it, the report applies nothing; once released, it
-        /// applies. Guards the round-12 class -- a report interleaving a policy pass,
-        /// disconnect or reconnect between that operation's read and its write.
-        #[tokio::test]
-        async fn report_waits_for_the_topology_operation_lock() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, handle) = build().await;
-                    let held = asm.topo_mgr.ops().await;
-                    let report = tokio::task::spawn_local({
-                        let handle = handle.clone();
-                        async move { send_report(&handle, &[]).await }
-                    });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    assert!(!report.is_finished(), "report must wait for the lock");
-                    assert!(
-                        ab_route_exists(&asm),
-                        "nothing applied while the lock is held"
-                    );
-                    drop(held);
-                    assert_eq!(report.await.unwrap(), Ok(()));
-                    assert!(!ab_route_exists(&asm));
-                })
-                .await;
-        }
-
-        /// `open` reads the node's actor and persists its new session under the
-        /// topology operation lock (round 13, Copilot): while another operation holds
-        /// it, `open` does not complete, so overlapping opens, authentications and
-        /// report applications cannot persist sessions out of order.
-        #[tokio::test]
-        async fn open_waits_for_the_topology_operation_lock() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, _handle) = build().await;
-                    let vs: vsapi::visa_service::Client = capnp_rpc::new_client(VisaServiceImpl {
-                        asm: asm.clone(),
-                        remote: SocketAddr::new(NODE_A.parse().unwrap(), 1234),
-                    });
-                    let mut req = vs.open_request();
-                    {
-                        let mut r = req.get().init_req();
-                        r.set_cn("node-a");
-                        r.set_ctype(vsapi::VSConnT::Reconnect);
-                    }
-                    let held = asm.topo_mgr.ops().await;
-                    let open =
-                        tokio::task::spawn_local(
-                            async move { req.send().promise.await.map(|_| ()) },
-                        );
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    assert!(!open.is_finished(), "open must wait for the lock");
-                    drop(held);
-                    open.await.unwrap().unwrap();
-                })
-                .await;
-        }
-
-        /// Round 15 (Codex P1): reports pipelined on one handle apply in the order
-        /// they were sent. The handler takes the topology lock before its first await
-        /// (the lock is FIFO), so a later "down" snapshot cannot overtake an earlier
-        /// "up" one and leave the stale "up" applied last.
+        /// Round 15 (Codex P1): of reports pipelined on one handle, the latest sent
+        /// wins. Each is numbered (`seq`) and the applier supersedes one at or below
+        /// the last applied, so a later "down" snapshot cannot be undone by an
+        /// earlier "up" one applied after it.
         #[tokio::test]
         async fn pipelined_reports_apply_in_order() {
             tokio::task::LocalSet::new()
@@ -4959,6 +4646,7 @@ mod tests {
                     let (asm, handle) = build_with_cns(true).await;
                     let send = |entries: Vec<LinkStateReport>| {
                         let mut req = handle.report_link_states_request();
+                        req.get().set_seq(crate::test_harness::next_report_seq());
                         {
                             let mut list = req.get().init_links(entries.len() as u32);
                             for (i, e) in entries.iter().enumerate() {
@@ -4970,28 +4658,21 @@ mod tests {
                     // B reports its end up, so A's snapshots alone decide the link
                     // (R14: both ends must report up).
                     asm.topo_mgr.record_link_states(
-                        &asm.topo_mgr.ops().await,
                         &NODE_B.parse().unwrap(),
                         None,
                         vec![entry("node-a", LinkState::Up)],
                         &|| asm.policy_mgr.get_current_snapshot(),
                     );
                     // Down, then up: the up snapshot is the node's latest word.
-                    let held = asm.topo_mgr.ops().await;
                     let down = send(vec![]);
                     let up = send(vec![entry("node-b", LinkState::Up)]);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    drop(held);
                     down.await.unwrap();
                     up.await.unwrap();
                     assert!(ab_route_exists(&asm), "the later (up) snapshot wins");
 
                     // Up, then down: the down snapshot wins.
-                    let held = asm.topo_mgr.ops().await;
                     let up = send(vec![entry("node-b", LinkState::Up)]);
                     let down = send(vec![]);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    drop(held);
                     up.await.unwrap();
                     down.await.unwrap();
                     assert!(!ab_route_exists(&asm), "the later (down) snapshot wins");
@@ -5061,14 +4742,14 @@ mod tests {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, handle) = build().await;
-                    asm.cc
-                        .disconnect(
-                            asm.clone(),
-                            NODE_A.parse().unwrap(),
-                            DisconnectReason::Admin,
-                        )
-                        .await
-                        .unwrap();
+                    crate::journal::disconnect(
+                        &asm,
+                        NODE_A.parse().unwrap(),
+                        DisconnectReason::Admin,
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         send_report(&handle, &[]).await,
                         Err(vsapi::ErrorCode::AuthRequired)
@@ -5083,13 +4764,20 @@ mod tests {
         const R13A_PORT: u16 = 7000;
 
         /// A capnp `VSSHandle` stand-in for `node`: the returned receiver gets every
-        /// command the visa service sends to the node's VSS.
+        /// command the visa service sends to the node's VSS. The node's VSS is
+        /// registered, and holds the topology it is given ([crate::node_topology]).
         fn capture_vss(
             asm: &Assembly,
             node: &str,
         ) -> tokio::sync::mpsc::Receiver<crate::vss::VssCmd> {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
-            asm.vss_mgr.insert_test_handle(node.parse().unwrap(), tx);
+            asm.node_topologies
+                .serve_for_test(&asm, node.parse().unwrap(), tx);
+            asm.node_topologies.register_acked(
+                asm,
+                node.parse().unwrap(),
+                asm.journal.position() + 1,
+            );
             rx
         }
 
@@ -5108,11 +4796,11 @@ mod tests {
             }
         }
 
-        /// True if `rx` receives a `SetTopology` within a second.
+        /// True if `rx` receives a `Push` within a second.
         async fn gets_topology(rx: &mut tokio::sync::mpsc::Receiver<crate::vss::VssCmd>) -> bool {
             matches!(
                 tokio::time::timeout(Duration::from_secs(1), recv_skipping_stops(rx)).await,
-                Ok(Some(crate::vss::VssCmd::SetTopology(..)))
+                Ok(Some(crate::vss::VssCmd::Push))
             )
         }
 
@@ -5145,33 +4833,44 @@ mod tests {
             );
         }
 
-        /// A, the owner, reports its link to B `failed` through its handle.
+        /// A, the owner, reports its link to B `failed` through its handle, for
+        /// the attempt its current topology opened.
         async fn a_reports_b_failed(asm: &Assembly, handle: &vsapi::v_s_handle::Client) {
-            assert_eq!(
-                send_report(handle, &[entry("node-b", LinkState::Failed)]).await,
-                Ok(())
-            );
+            let failed = LinkStateReport {
+                attempt: asm
+                    .node_topologies
+                    .desired_version(&NODE_A.parse().unwrap())
+                    .unwrap_or(0),
+                lost: 0,
+                ..entry("node-b", LinkState::Failed)
+            };
+            assert_eq!(send_report(handle, &[failed]).await, Ok(()));
             assert!(
                 asm.topo_mgr
                     .is_failed_pair(&NODE_A.parse().unwrap(), &NODE_B.parse().unwrap())
             );
         }
 
-        /// A `failed` report marks the pair and never itself sends topology (R13a: the
-        /// owner has already stopped; sending would only loop).
+        /// A `failed` report marks the pair, and the topology either end is given
+        /// next leaves the link out (R13a): the owner has already stopped, and a
+        /// topology without the link opens no attempt, so nothing loops.
         #[tokio::test]
-        async fn failed_report_marks_the_pair_and_sends_no_topology() {
+        async fn failed_report_marks_the_pair_and_leaves_it_out_of_topology() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, handle) = build_with(true, R13A_PORT).await;
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
+                    let _b_vss = capture_vss(&asm, NODE_B);
                     a_reports_b_failed(&asm, &handle).await;
-                    assert!(
-                        gets_nothing(&mut a_vss).await,
-                        "no topology to the reporter"
-                    );
-                    assert!(gets_nothing(&mut b_vss).await, "no topology to the peer");
+                    for (node, peer) in [(NODE_A, NODE_B), (NODE_B, NODE_A)] {
+                        let (_, links) =
+                            asm.node_topologies.desired(&node.parse().unwrap()).unwrap();
+                        let peer: IpAddr = peer.parse().unwrap();
+                        assert!(
+                            links.iter().all(|link| link.zpr_addr != peer),
+                            "{node}'s topology leaves the failed link out"
+                        );
+                    }
                 })
                 .await;
         }
@@ -5195,9 +4894,9 @@ mod tests {
         }
 
         /// A session reconnect of either end clears the mark and sends `setTopology`
-        /// to the other end, which now names the link again; R13 then makes the owner
-        /// try once more. The reconnecting end gets topology from its own connect
-        /// sync, not from here.
+        /// to both ends, which now name the link again; R13 then makes the owner
+        /// try once more. The reconnecting end keeps its VSS registration (a
+        /// reconnect keeps the Zode's state and VSS worker), so it is told too.
         #[tokio::test]
         async fn reconnect_of_either_end_clears_the_pair_and_tells_the_other_end() {
             for (reconnecting, cn, other) in
@@ -5219,15 +4918,18 @@ mod tests {
                             gets_topology(&mut other_vss).await,
                             "{other} is sent topology with the link again"
                         );
-                        assert!(gets_nothing(&mut reconnecting_vss).await);
+                        assert!(
+                            gets_topology(&mut reconnecting_vss).await,
+                            "{reconnecting} is sent topology with the link again"
+                        );
                     })
                     .await;
             }
         }
 
-        /// A reconnect of a node outside the pair leaves the mark alone. Of the pair's
-        /// ends only A, which is C's policy peer, is sent topology (the session-start
-        /// re-proposal, zl-zipline#255); B, which is not, gets nothing.
+        /// A reconnect of a node outside the pair leaves the mark alone, and changes
+        /// nothing either end of the pair is given: A's link to C, which A owns, was
+        /// already held back until C holds it, and B is not C's peer.
         #[tokio::test]
         async fn reconnect_of_an_unrelated_node_keeps_the_mark() {
             tokio::task::LocalSet::new()
@@ -5249,7 +4951,7 @@ mod tests {
                         asm.topo_mgr
                             .is_failed_pair(&NODE_A.parse().unwrap(), &NODE_B.parse().unwrap())
                     );
-                    assert!(gets_topology(&mut a_vss).await, "A is C's policy peer");
+                    assert!(gets_nothing(&mut a_vss).await);
                     assert!(gets_nothing(&mut b_vss).await);
                 })
                 .await;
@@ -5290,7 +4992,7 @@ mod tests {
         }
 
         /// True if `rx` receives nothing for just under [config::LINK_REPROPOSE_DELAY],
-        /// then a `SetTopology` within a second after it.
+        /// then a `Push` within a second after it.
         async fn gets_topology_after_the_delay(
             rx: &mut tokio::sync::mpsc::Receiver<crate::vss::VssCmd>,
         ) -> bool {
@@ -5304,48 +5006,45 @@ mod tests {
             gets_topology(rx).await
         }
 
-        /// True if nothing reaches `rx` for twice [config::LINK_REPROPOSE_DELAY].
-        async fn gets_nothing_past_the_delay(
-            rx: &mut tokio::sync::mpsc::Receiver<crate::vss::VssCmd>,
-        ) -> bool {
-            tokio::time::timeout(config::LINK_REPROPOSE_DELAY * 2, recv_skipping_stops(rx))
-                .await
-                .is_err()
+        /// The number of re-proposals applied once twice [config::LINK_REPROPOSE_DELAY]
+        /// has passed. Counted from the journal, since a node may be sent topology for
+        /// other reasons meanwhile: its peer's departure, or a failed pair leaving it.
+        async fn reproposals_past_the_delay(asm: &Assembly) -> usize {
+            tokio::time::sleep(config::LINK_REPROPOSE_DELAY * 2).await;
+            asm.journal
+                .page(crate::journal::PAGE_MAX, None)
+                .operations
+                .iter()
+                .filter(|entry| entry.kind == "linkRepropose" && entry.outcome == "applied")
+                .count()
         }
 
-        /// One end's `down` sends `setTopology` to both ends once the delay has passed,
-        /// and not before; the send happens with the topology guard free.
+        /// One end's `down` re-proposes the link to its owner, A, once the delay has
+        /// passed, and not before; B, which answers, already holds the link and is
+        /// sent nothing. The re-proposal runs on the applier.
         #[tokio::test(start_paused = true)]
-        async fn down_report_re_proposes_the_link_to_both_ends_after_the_delay() {
+        async fn down_report_re_proposes_the_link_to_its_owner_after_the_delay() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, a) = build_with(true, R13A_PORT).await;
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
                     let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _b_vss = capture_vss(&asm, NODE_B);
 
                     assert_eq!(
-                        send_report(&a, &[entry("node-b", LinkState::Down)]).await,
+                        send_report(&b, &[entry("node-a", LinkState::Down)]).await,
                         Ok(())
                     );
 
                     assert!(gets_topology_after_the_delay(&mut a_vss).await, "A is told");
-                    assert!(gets_topology(&mut b_vss).await, "B is told");
-                    assert!(
-                        tokio::time::timeout(Duration::from_secs(1), asm.topo_mgr.ops())
-                            .await
-                            .is_ok(),
-                        "the send does not hold the topology guard"
-                    );
-                    assert!(gets_nothing_past_the_delay(&mut a_vss).await, "only once");
-                    assert!(gets_nothing_past_the_delay(&mut b_vss).await, "only once");
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 1, "only once");
                 })
                 .await;
         }
 
-        /// Repeated `down` snapshots from one end, and the other end's own `down`, while
-        /// a re-proposal is pending give one send per end.
+        /// Repeated `down` snapshots from one end, and the other end's own `down`, give
+        /// one re-proposal: the later ones find the link proposed since their report.
         #[tokio::test(start_paused = true)]
         async fn down_reports_during_the_delay_are_coalesced() {
             tokio::task::LocalSet::new()
@@ -5354,7 +5053,6 @@ mod tests {
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
                     let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
 
                     assert_eq!(
                         send_report(&a, &[entry("node-b", LinkState::Down)]).await,
@@ -5378,25 +5076,17 @@ mod tests {
                                 recv_skipping_stops(&mut a_vss)
                             )
                             .await,
-                            Ok(Some(crate::vss::VssCmd::SetTopology(..)))
+                            Ok(Some(crate::vss::VssCmd::Push))
                         ),
                         "A is told"
                     );
-                    assert!(gets_topology(&mut b_vss).await, "B is told");
-                    assert!(
-                        gets_nothing_past_the_delay(&mut a_vss).await,
-                        "one send to A"
-                    );
-                    assert!(
-                        gets_nothing_past_the_delay(&mut b_vss).await,
-                        "one send to B"
-                    );
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 1, "one re-proposal");
                 })
                 .await;
         }
 
         /// The owner's attempt after the re-proposal fails: its `failed` report marks the
-        /// pair (R13a) and nothing more is sent. The retry is bounded.
+        /// pair (R13a) and nothing more is proposed. The retry is bounded.
         #[tokio::test(start_paused = true)]
         async fn failed_after_the_re_proposal_sends_nothing_more() {
             tokio::task::LocalSet::new()
@@ -5405,22 +5095,16 @@ mod tests {
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
                     let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _b_vss = capture_vss(&asm, NODE_B);
                     assert_eq!(
                         send_report(&a, &[entry("node-b", LinkState::Down)]).await,
                         Ok(())
                     );
-                    assert_eq!(
-                        send_report(&b, &[entry("node-a", LinkState::Down)]).await,
-                        Ok(())
-                    );
                     assert!(gets_topology_after_the_delay(&mut a_vss).await);
-                    assert!(gets_topology(&mut b_vss).await);
 
                     a_reports_b_failed(&asm, &a).await;
 
-                    assert!(gets_nothing_past_the_delay(&mut a_vss).await);
-                    assert!(gets_nothing_past_the_delay(&mut b_vss).await);
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 1, "no more");
                 })
                 .await;
         }
@@ -5434,16 +5118,14 @@ mod tests {
                     let (asm, a) = build_with(true, R13A_PORT).await;
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
                     assert_eq!(
                         send_report(&a, &[entry("node-b", LinkState::Down)]).await,
                         Ok(())
                     );
                     a_reports_b_failed(&asm, &a).await;
 
-                    assert!(gets_nothing_past_the_delay(&mut a_vss).await);
-                    assert!(gets_nothing_past_the_delay(&mut b_vss).await);
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 0);
                 })
                 .await;
         }
@@ -5456,8 +5138,7 @@ mod tests {
                     let (asm, a) = build_with(true, R13A_PORT).await;
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
                     assert_eq!(
                         send_report(&a, &[entry("node-b", LinkState::Down)]).await,
                         Ok(())
@@ -5477,30 +5158,29 @@ mod tests {
                         &crate::policy_mgr::PolicySnapshot::for_tests(Arc::new(without_ab), vec![]),
                     );
 
-                    assert!(gets_nothing_past_the_delay(&mut a_vss).await);
-                    assert!(gets_nothing_past_the_delay(&mut b_vss).await);
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 0);
                 })
                 .await;
         }
 
-        /// An end with no live VSS worker when the delay ends means no send to either
-        /// end: that end is rejoining, and its session start proposes its links again.
+        /// An owner whose VSS is not registered when the delay ends is not proposed
+        /// the link: it is rejoining, and the topology its new registration acks
+        /// gives it its links.
         #[tokio::test(start_paused = true)]
-        async fn end_without_a_live_vss_worker_gets_no_re_proposal_nor_does_the_other() {
+        async fn an_owner_without_a_registered_vss_gets_no_re_proposal() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, a) = build_with(true, R13A_PORT).await;
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
                     assert_eq!(
-                        send_report(&a, &[entry("node-b", LinkState::Down)]).await,
+                        send_report(&b, &[entry("node-a", LinkState::Down)]).await,
                         Ok(())
                     );
-                    drop(b_vss); // B's worker is gone: its command channel is closed.
+                    asm.node_topologies.forget(&NODE_A.parse().unwrap());
 
-                    assert!(gets_nothing_past_the_delay(&mut a_vss).await);
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 0);
                 })
                 .await;
         }
@@ -5513,16 +5193,15 @@ mod tests {
                     let (asm, a) = build_with(true, R13A_PORT).await;
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
+                    let _b_vss = capture_vss(&asm, NODE_B);
                     assert_eq!(
                         send_report(&a, &[entry("node-b", LinkState::Down)]).await,
                         Ok(())
                     );
                     ab_reported_up(&asm, &a, &b).await;
 
-                    assert!(gets_nothing_past_the_delay(&mut a_vss).await);
-                    assert!(gets_nothing_past_the_delay(&mut b_vss).await);
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 0);
                 })
                 .await;
         }
@@ -5544,15 +5223,14 @@ mod tests {
                         &asm,
                         &NODE_A.parse().unwrap()
                     ));
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
+                    let _b_vss = capture_vss(&asm, NODE_B);
                     assert_eq!(
                         send_report(&b, &[entry("node-a", LinkState::Down)]).await,
                         Ok(())
                     );
 
-                    assert!(gets_nothing_past_the_delay(&mut a_vss).await);
-                    assert!(gets_nothing_past_the_delay(&mut b_vss).await);
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 0);
                 })
                 .await;
         }
@@ -5565,18 +5243,18 @@ mod tests {
                     let (asm, a) = build_with(true, R13A_PORT).await;
                     let b = b_handle(&asm);
                     ab_reported_up(&asm, &a, &b).await;
-                    let mut a_vss = capture_vss(&asm, NODE_A);
-                    let mut b_vss = capture_vss(&asm, NODE_B);
+                    let _a_vss = capture_vss(&asm, NODE_A);
+                    let _b_vss = capture_vss(&asm, NODE_B);
                     for round in 0..2 {
                         assert_eq!(
                             send_report(&a, &[entry("node-b", LinkState::Down)]).await,
                             Ok(())
                         );
-                        assert!(
-                            gets_topology_after_the_delay(&mut a_vss).await,
+                        assert_eq!(
+                            reproposals_past_the_delay(&asm).await,
+                            round + 1,
                             "round {round}: A is told"
                         );
-                        assert!(gets_topology(&mut b_vss).await, "round {round}: B is told");
                         ab_reported_up(&asm, &a, &b).await;
                     }
                 })
@@ -5612,7 +5290,7 @@ mod tests {
                 .await
                 .unwrap()
                 .expect("a stored node actor");
-            stamp_new_session(&mut actor);
+            crate::test_helpers::stamp_test_session(&mut actor);
             asm.actor_mgr
                 .update_actor(&actor, &Default::default())
                 .await
@@ -5921,10 +5599,7 @@ mod tests {
                     ab_reported_up(&asm, &a, &b).await;
                     tokio::time::sleep(Duration::from_secs(6)).await;
                     {
-                        let ops = asm.topo_mgr.ops().await;
-                        asm.topo_mgr
-                            .remove_node(&ops, &NODE_A.parse().unwrap())
-                            .await;
+                        asm.topo_mgr.remove_node(&NODE_A.parse().unwrap()).await;
                     }
 
                     tokio::time::sleep(config::ZODE_DEPARTURE_GRACE).await;
@@ -6014,7 +5689,7 @@ mod tests {
 
                     let mut back =
                         make_node_actor_defexp(NODE_B, "node-b", "[fd5a:5052::102]:1234");
-                    stamp_new_session(&mut back);
+                    crate::test_helpers::stamp_test_session(&mut back);
                     asm.actor_mgr
                         .add_node(&back, false, &Default::default())
                         .await
@@ -6051,7 +5726,9 @@ mod tests {
         /// The re-proposal carries what the peer needs to propose the link: here a
         /// policy that declares no address for A or B, so the A-B link is direct and
         /// needs both ends' stored addresses. After the relay observes B at a new address
-        /// and B opens, the topology sent to A names the link to B at that address.
+        /// and B opens, A is sent its topology at once (the link to B is held back
+        /// until B holds it), and once B's new VSS registration holds the link, A's
+        /// topology names the link to B at that address.
         #[tokio::test]
         async fn a_peer_is_re_proposed_the_link_at_the_new_address_on_open() {
             tokio::task::LocalSet::new()
@@ -6074,14 +5751,11 @@ mod tests {
                     let moved = SocketAddr::new("192.0.2.20".parse().unwrap(), R13A_PORT);
                     asm.observed_substrate.insert(b, moved);
                     reopen(&asm, NODE_B, "node-b").await;
-                    let Ok(Some(crate::vss::VssCmd::SetTopology(psnap, _))) =
-                        tokio::time::timeout(Duration::from_secs(1), a_vss.recv()).await
-                    else {
-                        panic!("A is sent topology");
-                    };
-                    let links = crate::vss_worker::proposed_links(&asm, &psnap, &a)
-                        .await
-                        .unwrap();
+                    assert!(gets_topology(&mut a_vss).await, "A is sent topology");
+                    let position = asm.journal.position() + 1;
+                    asm.node_topologies.register_acked(&asm, b, position);
+                    asm.node_topologies.refresh(&asm, position);
+                    let (_, links) = asm.node_topologies.desired(&a).unwrap();
                     assert_eq!(links.len(), 1, "{links:?}");
                     assert_eq!(links[0].zpr_addr, b);
                     assert_eq!(
@@ -6122,31 +5796,27 @@ mod tests {
             (asm, relay_vss, observed)
         }
 
-        /// The links of the next topology `relay_vss` receives within a second, as
-        /// proposed to the relay; skips other commands (the relay is also pushed the
+        /// The relay's desired links once the next topology nudge reaches `relay_vss`
+        /// within a second; skips other commands (the relay is also pushed the
         /// ingress copy of a Zode's VSS visa). Panics with `why` if none arrives.
         async fn next_relay_links(
             asm: &Assembly,
             relay_vss: &mut tokio::sync::mpsc::Receiver<crate::vss::VssCmd>,
             why: &str,
         ) -> Vec<zpr::vsapi_types::Link> {
-            let topology = tokio::time::timeout(Duration::from_secs(1), async {
+            let nudged = tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
                     match relay_vss.recv().await {
-                        Some(crate::vss::VssCmd::SetTopology(psnap, _)) => return psnap,
+                        Some(crate::vss::VssCmd::Push) => return,
                         Some(_) => continue,
                         None => std::future::pending().await,
                     }
                 }
             })
             .await;
-            let Ok(psnap) = topology else {
-                panic!("{why}");
-            };
+            assert!(nudged.is_ok(), "{why}");
             let relay: IpAddr = crate::core_visas::tests::RELAY.parse().unwrap();
-            crate::vss_worker::proposed_links(asm, &psnap, &relay)
-                .await
-                .unwrap()
+            asm.node_topologies.desired(&relay).unwrap().1
         }
 
         /// zl-zipline#287 (netns zode-link-test): a node with no policy address is known
@@ -6173,8 +5843,8 @@ mod tests {
         /// Hosted (Copilot) and local (Codex) review: `connect` resolves the substrate
         /// claim before it authenticates. A relay observation recorded meanwhile (a
         /// rejoin from a new address) must not be overwritten by the address read
-        /// before, so the commit resolves the claim again, under the topology guard the
-        /// relay's bootstrap request also takes.
+        /// before, so the commit resolves the claim again, on the applier, where the
+        /// relay's bootstrap request records it.
         #[tokio::test]
         async fn the_commit_resolves_the_substrate_claim_again() {
             let (asm, _relay, zode) = crate::core_visas::tests::build_net().await;
@@ -6187,11 +5857,10 @@ mod tests {
             let moved: SocketAddr = "192.0.2.20:5000".parse().unwrap();
             asm.observed_substrate.insert(zode, moved);
 
-            let ops = asm.topo_mgr.ops().await;
-            add_node_serialized(&asm, &ops, &prepared, true)
+            crate::journal::join::tests::join_actor(&asm, &prepared, true)
                 .await
+                .unwrap()
                 .unwrap();
-            drop(ops);
 
             let stored = asm
                 .actor_mgr
@@ -6212,7 +5881,7 @@ mod tests {
         /// back.
         async fn reauthenticate_zode(
             asm: &Arc<Assembly>,
-            cc: &ConnectionControl,
+            cc: &crate::connection_control::ConnectionControl,
             privkey: &openssl::pkey::PKey<openssl::pkey::Private>,
             cn: &str,
             addr: IpAddr,
@@ -6231,25 +5900,13 @@ mod tests {
             fresh
         }
 
-        /// The actors named by the pending attribute obligations (zl-zipline#289).
-        async fn attribute_obligation_actors(asm: &Assembly) -> Vec<IpAddr> {
-            crate::db::RevocationRepo::new(asm.state_db.clone())
-                .list()
-                .await
-                .unwrap()
-                .into_iter()
-                .filter(|(_, ob)| ob.kind == crate::db::ObligationKind::Attributes)
-                .flat_map(|(_, ob)| ob.actors)
-                .collect()
-        }
-
         /// zl-zipline#265, gap 1: a logged-in Zode's session is replaced by a fresh,
         /// device-only authentication -- a reconnect (`reconnect`) or a `Reset` (a VS
-        /// restart, a J10 rejoin). The write reports that it dropped attributes, the
-        /// stored actor loses the login, and the sweep `authenticate` then runs
-        /// revokes the visa that needed the login. A `Reset` already tears the Zode's
-        /// own visa state down, so for it the test checks the flag that triggers the
-        /// sweep, which is what revokes such a visa at the other nodes on its route.
+        /// restart, a J10 rejoin). The stored actor loses the login, and the join
+        /// revokes the visa that needed it in its own commit, judged as a
+        /// reauthorize judges (zl-zipline#358): no obligation is left for a
+        /// reconciler. A `Reset` drops the Zode's own copy of every visa, so for it
+        /// the test checks that the visa is no longer live.
         async fn session_replacement_drops_the_login(reconnect: bool) {
             use crate::connection_control::tests::{
                 create_zode_files_visa, has_user_attrs, zode_fixture, zode_login,
@@ -6259,24 +5916,12 @@ mod tests {
             zode_login(&asm, &cc, addr, &privkey, cn).await;
             let id = create_zode_files_visa(&asm, addr).await;
 
-            crate::event_mgr::reconcile_obligations(&asm).await;
-
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            let ops = asm.topo_mgr.ops().await;
-            add_node_serialized(&asm, &ops, &fresh, reconnect)
+            crate::journal::join::tests::join_actor(&asm, &fresh, reconnect)
                 .await
+                .unwrap()
                 .unwrap();
-            drop(ops);
 
-            // The write recorded an obligation naming the Zode (zl-zipline#289);
-            // `authenticate` does nothing more, so a cancellation after the write
-            // loses nothing. The reconciler's pass revokes.
-            assert_eq!(
-                attribute_obligation_actors(&asm).await,
-                vec![addr],
-                "replacing the login drops attributes"
-            );
-            crate::event_mgr::reconcile_obligations(&asm).await;
             let stored = asm
                 .actor_mgr
                 .get_actor_by_zpr_addr(&addr)
@@ -6284,8 +5929,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(!has_user_attrs(&stored), "the fresh actor has no login");
-            // A Reset clears the Zode's own refs on the visa, so only a reconnect
-            // leaves it here to observe; the sweep that revokes it is the same call.
             if reconnect {
                 assert_eq!(
                     asm.visa_mgr
@@ -6293,7 +5936,13 @@ mod tests {
                         .await
                         .unwrap(),
                     vec![id],
-                    "the sweep must revoke the visa that needed the login"
+                    "the join must revoke the visa that needed the login"
+                );
+            } else {
+                let live = asm.visa_mgr.hold_visa_writes().await.live_visas_of(&addr);
+                assert!(
+                    live.iter().all(|(live, _)| *live != id),
+                    "the visa that needed the login is no longer live"
                 );
             }
         }
@@ -6308,32 +5957,105 @@ mod tests {
             session_replacement_drops_the_login(false).await;
         }
 
-        /// Local review (Codex P1), restated for atomic actor writes
-        /// (zl-zipline#327): a reconnect whose write fails commits nothing, so
-        /// the stored actor keeps its login. It still reports the possible
-        /// drop, so `authenticate` sweeps on its error path too: the sweep
-        /// judges the stored actor, and a pass with nothing to revoke is
-        /// harmless.
+        /// A reconnect that drops the login judges the Zode's visas as a
+        /// reauthorize does (zl-zipline#358): it revokes the one that needed
+        /// the login, and keeps its core visas -- the VS-API flow, and the VSS
+        /// flow at the port it registered -- whatever policy says of them. A
+        /// VSS-shaped flow at another port is not a core visa.
         #[tokio::test]
-        async fn test_failed_reconnect_write_still_reports_the_drop() {
+        async fn test_a_join_that_drops_the_login_keeps_the_core_visas() {
             use crate::connection_control::tests::{
-                create_zode_files_visa, has_user_attrs, zode_fixture_on, zode_login,
+                create_zode_files_visa, create_zode_visa_read_at, zode_fixture, zode_login,
             };
-            let (asm, _event_rx, db) =
-                crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
+            let cn = "zode-358j.zpr";
+            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
+            zode_login(&asm, &cc, addr, &privkey, cn).await;
+            let files = create_zode_files_visa(&asm, addr).await;
+            let vss_port = 9877;
+            let registered = std::net::SocketAddr::new(addr, vss_port);
+            asm.state_db
+                .atomic_pipeline(&[crate::db::NodeRepo::vss_op(&addr, &registered).unwrap()])
+                .await
+                .unwrap();
+            let vs_addr = asm.config.get_vs_addr();
+            // The visa service's actor is stored, so policy judges the flows
+            // to and from it (none is allowed), rather than skipping them.
+            asm.actor_mgr
+                .add_adapter_via_node(
+                    &crate::test_helpers::make_adapter_actor_defexp(&vs_addr.to_string(), "vs"),
+                    &addr,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            let vsapi_port = asm
+                .config
+                .core
+                .vsapi_port
+                .unwrap_or(crate::config::VSAPI_PORT);
+            let generation = asm.journal.mark.read().start();
+            let mut ids = Vec::new();
+            for (from, to) in [
+                ((addr, 0), (vs_addr, vsapi_port)),
+                ((vs_addr, 0), (addr, vss_port)),
+                ((vs_addr, 0), (addr, vss_port + 1)),
+            ] {
+                let stored = create_zode_visa_read_at(&asm, addr, from, to, "", generation)
+                    .await
+                    .expect("the visa is stored");
+                ids.push(stored.visa.issuer_id);
+            }
+            let [vsapi, vss, not_vss] = ids[..] else {
+                unreachable!()
+            };
+
+            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
+            crate::journal::join::tests::join_actor(&asm, &fresh, true)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let revoked = asm
+                .visa_mgr
+                .get_pending_revoke_visa_ids_for_node(&addr)
+                .await
+                .unwrap();
+            assert!(revoked.contains(&files), "the login's visa is revoked");
+            assert!(!revoked.contains(&vsapi), "the VS-API visa is kept");
+            assert!(!revoked.contains(&vss), "the VSS visa is kept");
+            assert!(revoked.contains(&not_vss), "another port is not the VSS");
+        }
+
+        /// A fresh actor with `zpr.vinst` set to a policy generation after the
+        /// current one, so its join is refused in the plan.
+        fn with_stale_vinst(asm: &Assembly, mut actor: Actor) -> Actor {
+            let stale = asm.policy_mgr.get_current_snapshot().vinst() + 1;
+            actor
+                .add_attribute(Attribute::builder(key::VINST).value(stale.to_string()))
+                .unwrap();
+            actor
+        }
+
+        /// Local review (Codex P1), restated for the join on the applier
+        /// (zl-zipline#357): a reconnect that would drop the login but is
+        /// refused commits nothing, so the stored actor keeps its login and its
+        /// visa stands.
+        #[tokio::test]
+        async fn test_refused_reconnect_keeps_the_login() {
+            use crate::connection_control::tests::{
+                create_zode_files_visa, has_user_attrs, zode_fixture, zode_login,
+            };
             let cn = "zode-265c.zpr";
-            let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
+            let (asm, cc, addr, privkey) = zode_fixture(cn).await;
             zode_login(&asm, &cc, addr, &privkey, cn).await;
             let id = create_zode_files_visa(&asm, addr).await;
 
-            crate::event_mgr::reconcile_obligations(&asm).await;
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            db.set_key_fault("actor:", crate::db::FaultMode::Reject);
-            let ops = asm.topo_mgr.ops().await;
-            let result = add_node_serialized(&asm, &ops, &fresh, true).await;
-            drop(ops);
-            db.set_key_fault("actor:", crate::db::FaultMode::None);
-            assert!(result.is_err(), "the injected fault fails the write");
+            let fresh = with_stale_vinst(&asm, fresh);
+            let result = crate::journal::join::tests::join_actor(&asm, &fresh, true)
+                .await
+                .unwrap();
+            assert!(result.is_err(), "the stale admission is refused");
             let stored = asm
                 .actor_mgr
                 .get_actor_by_zpr_addr(&addr)
@@ -6341,13 +6063,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(has_user_attrs(&stored), "nothing was committed");
-            assert_eq!(
-                attribute_obligation_actors(&asm).await,
-                vec![addr],
-                "the failed write still leaves its obligation"
-            );
-
-            crate::event_mgr::reconcile_obligations(&asm).await;
             assert!(
                 !asm.visa_mgr
                     .get_pending_revoke_visa_ids_for_node(&addr)
@@ -6355,41 +6070,6 @@ mod tests {
                     .unwrap()
                     .contains(&id),
                 "the login is still stored, so its visa stands"
-            );
-        }
-
-        /// zl-zipline#289 (VS#79 Copilot r2), zl-zipline#327: a Reset whose replacing
-        /// write fails leaves the stored actor as it was, since an actor write is one
-        /// transaction. A Reset that drops no attribute therefore records no
-        /// obligation: there is no vanished actor whose visas need revoking.
-        #[tokio::test]
-        async fn test_failed_reset_without_a_drop_records_no_obligation() {
-            use crate::connection_control::tests::{create_zode_files_visa, zode_fixture_on};
-            let (asm, _event_rx, db) =
-                crate::assembly::tests::new_assembly_with_event_rx_and_db(None).await;
-            let cn = "zode-289r.zpr";
-            let (asm, cc, addr, privkey) = zode_fixture_on(Arc::new(asm), cn).await;
-            create_zode_files_visa(&asm, addr).await;
-            crate::event_mgr::reconcile_obligations(&asm).await;
-
-            let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            db.set_key_fault("actor:", crate::db::FaultMode::Reject); // the replacing write fails
-            let ops = asm.topo_mgr.ops().await;
-            let result = add_node_serialized(&asm, &ops, &fresh, false).await;
-            drop(ops);
-            db.set_key_fault("actor:", crate::db::FaultMode::None);
-            assert!(result.is_err(), "the injected fault fails the write");
-            assert!(
-                asm.actor_mgr
-                    .get_actor_by_zpr_addr(&addr)
-                    .await
-                    .unwrap()
-                    .is_some(),
-                "the failed replacing write leaves the stored actor as it was"
-            );
-            assert!(
-                attribute_obligation_actors(&asm).await.is_empty(),
-                "a Reset that drops nothing records no obligation"
             );
         }
 
@@ -6404,14 +6084,11 @@ mod tests {
             create_zode_files_visa(&asm, addr).await;
 
             let fresh = reauthenticate_zode(&asm, &cc, &privkey, cn, addr).await;
-            let ops = asm.topo_mgr.ops().await;
-            add_node_serialized(&asm, &ops, &fresh, true).await.unwrap();
-            drop(ops);
+            crate::journal::join::tests::join_actor(&asm, &fresh, true)
+                .await
+                .unwrap()
+                .unwrap();
 
-            assert!(
-                attribute_obligation_actors(&asm).await.is_empty(),
-                "a device-only actor replacing a device-only one records no obligation"
-            );
             assert!(
                 asm.visa_mgr
                     .get_pending_revoke_visa_ids_for_node(&addr)
@@ -6437,11 +6114,10 @@ mod tests {
             asm.actor_mgr.remove_actor_by_zpr_addr(&zode).await.unwrap();
 
             // A fresh (`Reset`) connect: there is no stored actor to update.
-            let ops = asm.topo_mgr.ops().await;
-            add_node_serialized(&asm, &ops, &prepared, false)
+            crate::journal::join::tests::join_actor(&asm, &prepared, false)
                 .await
+                .unwrap()
                 .unwrap();
-            drop(ops);
 
             let stored = asm
                 .actor_mgr
@@ -6450,21 +6126,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(crate::connection_control::substrate_claim(&stored), None);
-        }
-
-        /// A peer whose VSS worker has exited is skipped; the other peers are still told.
-        #[tokio::test]
-        async fn a_peer_without_a_live_vss_is_skipped() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, _handle) = build_with(true, R13A_PORT).await;
-                    let mut b_vss = capture_vss(&asm, NODE_B);
-                    drop(capture_vss(&asm, NODE_C)); // C's worker has exited
-                    reopen(&asm, NODE_A, "node-a").await;
-                    assert!(gets_topology(&mut b_vss).await);
-                    assert!(!asm.vss_mgr.has_live_worker(&NODE_C.parse().unwrap()));
-                })
-                .await;
         }
     }
 
@@ -6481,7 +6142,7 @@ mod tests {
         /// Persist a live node with a fresh session and return its handle.
         async fn live_node(asm: &Arc<Assembly>) -> vsapi::v_s_handle::Client {
             let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
@@ -6544,12 +6205,10 @@ mod tests {
                         .unwrap()
                         .to_string();
                     assert!(
-                        asm.cc.login_nonces.consume(
-                            &nonce,
-                            NODE.parse().unwrap(),
-                            &session,
-                            SystemTime::now()
-                        ),
+                        asm.cc
+                            .login_nonces
+                            .consume(&nonce, NODE.parse().unwrap(), &session, SystemTime::now())
+                            .is_some(),
                         "the nonce must be bound to this node and its session"
                     );
                 })
@@ -6574,33 +6233,6 @@ mod tests {
                 .await;
         }
 
-        /// #63 review (Codex P1): a node's authenticate persists its new
-        /// session under the self-renewal lock, so a reconnect's session write
-        /// cannot land between a self-renewal's session check and its write.
-        #[tokio::test]
-        async fn test_node_persist_waits_for_self_renewal_lock() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
-            let guard = asm.policy_mgr.lock_node_commit().await;
-            let task = tokio::spawn({
-                let asm = asm.clone();
-                async move {
-                    let ops = asm.topo_mgr.ops().await;
-                    add_node_serialized(&asm, &ops, &node, false).await
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(
-                !task.is_finished(),
-                "the node persist must wait for the lock"
-            );
-            drop(guard);
-            task.await
-                .unwrap()
-                .expect("the persist completes once the lock is free");
-        }
-
         /// #63 round 4 (Codex P2): a handle whose session is no longer the
         /// stored one (the node reconnected after its liveness check) mints
         /// nothing and leaves the new session's nonces alone.
@@ -6608,7 +6240,7 @@ mod tests {
         async fn test_stale_handle_mint_refused_and_keeps_new_nonces() {
             let asm = Arc::new(new_assembly_for_tests(None).await);
             let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
+            crate::test_helpers::stamp_test_session(&mut node);
             asm.actor_mgr
                 .add_node(&node, false, &Default::default())
                 .await
@@ -6632,7 +6264,8 @@ mod tests {
             assert!(
                 asm.cc
                     .login_nonces
-                    .consume(&fresh, addr, &current, SystemTime::now()),
+                    .consume(&fresh, addr, &current, SystemTime::now())
+                    .is_some(),
                 "the current session's nonce must survive the stale mint"
             );
         }
@@ -6644,16 +6277,15 @@ mod tests {
         async fn test_node_persist_refused_when_policy_moved() {
             let asm = Arc::new(new_assembly_for_tests(None).await);
             let mut node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut node);
             let stale = asm.policy_mgr.get_current_snapshot().vinst() + 1;
             node.add_attribute(Attribute::builder(key::VINST).value(stale.to_string()))
                 .unwrap();
-            let err = add_node_serialized(&asm, &asm.topo_mgr.ops().await, &node, false)
+            let outcome = crate::journal::join::tests::join_actor(&asm, &node, false)
                 .await
-                .expect_err("a stale admission must not persist");
+                .unwrap();
             assert!(
-                matches!(&err, ServiceError::ApiResponse(api) if matches!(api.code, zpr::vsapi_types::ErrorCode::TemporarilyUnavailable)),
-                "got {err:?}"
+                matches!(&outcome, Err(crate::journal::Outcome::Superseded(_))),
+                "a stale admission must not persist: {outcome:?}"
             );
             assert!(
                 asm.actor_mgr
@@ -6667,40 +6299,10 @@ mod tests {
             let current = asm.policy_mgr.get_current_snapshot().vinst();
             node.add_attribute(Attribute::builder(key::VINST).value(current.to_string()))
                 .unwrap();
-            add_node_serialized(&asm, &asm.topo_mgr.ops().await, &node, false)
+            crate::journal::join::tests::join_actor(&asm, &node, false)
                 .await
-                .expect("a current admission persists");
-        }
-
-        /// #63 audit: `open`'s load -> write of the node's own actor runs under
-        /// the self-renewal lock.
-        #[tokio::test]
-        async fn test_open_state_update_waits_for_self_renewal_lock() {
-            let asm = Arc::new(new_assembly_for_tests(None).await);
-            let node = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            asm.actor_mgr
-                .add_node(&node, false, &Default::default())
-                .await
-                .unwrap();
-            let guard = asm.policy_mgr.lock_node_commit().await;
-            let task = tokio::spawn({
-                let asm = asm.clone();
-                async move {
-                    resume_node_actor_for_open(&asm, NODE.parse().unwrap(), "zode")
-                        .await
-                        .map(|_| ())
-                        .map_err(|(code, msg)| format!("{code:?}: {msg}"))
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(
-                !task.is_finished(),
-                "open's state update must wait for the lock"
-            );
-            drop(guard);
-            task.await
                 .unwrap()
-                .expect("open's state update completes once the lock is free");
+                .expect("a current admission persists");
         }
 
         /// `open` applies the same substrate rule as `connect` (zl-zipline#264): with no
@@ -6720,10 +6322,11 @@ mod tests {
             let open = |addr| {
                 let asm = asm.clone();
                 async move {
-                    resume_node_actor_for_open(&asm, addr, "zode")
+                    crate::journal::open(&asm, crate::journal::Open::new(addr, None))
                         .await
-                        .map_err(|(code, msg)| format!("{code:?}: {msg}"))
+                        .unwrap()
                         .expect("open succeeds")
+                        .actor
                 }
             };
 
@@ -6979,14 +6582,14 @@ mod tests {
             };
 
             let mut fresh = make_node_actor_defexp(NODE, "zode", "[fd5a:5052:3000::101]:1234");
-            stamp_new_session(&mut fresh);
             let stale = asm.policy_mgr.get_current_snapshot().vinst() + 1;
             fresh
                 .add_attribute(Attribute::builder(key::VINST).value(stale.to_string()))
                 .unwrap();
             assert!(
-                add_node_serialized(&asm, &asm.topo_mgr.ops().await, &fresh, false)
+                crate::journal::join::tests::join_actor(&asm, &fresh, false)
                     .await
+                    .unwrap()
                     .is_err()
             );
             assert!(
@@ -6998,8 +6601,9 @@ mod tests {
             fresh
                 .add_attribute(Attribute::builder(key::VINST).value(current.to_string()))
                 .unwrap();
-            add_node_serialized(&asm, &asm.topo_mgr.ops().await, &fresh, false)
+            crate::journal::join::tests::join_actor(&asm, &fresh, false)
                 .await
+                .unwrap()
                 .expect("a current Reset commits");
             assert!(
                 !adapter_present().await,
@@ -7014,10 +6618,14 @@ mod tests {
                 .run_until(async {
                     let asm = Arc::new(new_assembly_for_tests(None).await);
                     let handle = live_node(&asm).await;
-                    asm.cc
-                        .disconnect(asm.clone(), NODE.parse().unwrap(), DisconnectReason::Admin)
-                        .await
-                        .unwrap();
+                    crate::journal::disconnect(
+                        &asm,
+                        NODE.parse().unwrap(),
+                        DisconnectReason::Admin,
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         get_nonce(&handle).await,
                         Err(vsapi::ErrorCode::AuthRequired)
@@ -7216,7 +6824,7 @@ mod tests {
                 .await;
         }
 
-        /// The bootstrap visas are short-lived (gate g89 q3): they expire
+        /// The bootstrap visas are short-lived (operator decision, 2026-11-13): they expire
         /// [BOOTSTRAP_VISA_LIFETIME] after they were minted.
         #[tokio::test]
         async fn bootstrap_visas_expire_at_the_short_lifetime() {
@@ -7280,12 +6888,13 @@ mod tests {
                         let asm = asm.clone();
                         async move {
                             asm.topo_mgr.record_link_states(
-                                &asm.topo_mgr.ops().await,
                                 &node,
                                 None,
                                 vec![LinkStateReport {
                                     peer_cn: peer_cn.to_string(),
                                     state: LinkState::Up,
+                                    attempt: 0,
+                                    lost: 0,
                                 }],
                                 &|| asm.policy_mgr.get_current_snapshot(),
                             );
@@ -7300,7 +6909,7 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
-                    stamp_new_session(&mut actor);
+                    crate::test_helpers::stamp_test_session(&mut actor);
                     asm.actor_mgr
                         .update_actor(&actor, &Default::default())
                         .await
@@ -7372,7 +6981,7 @@ mod tests {
         /// J3: the relay check comes before `peerCn` is even decoded. A caller that is not
         /// the relay gets `invalidOperation` whatever its `peerCn` bytes are -- even bytes
         /// that are not valid UTF-8, which the relay itself gets `notFound` for -- so how
-        /// its CN parses tells it nothing (g94 q3).
+        /// its CN parses tells it nothing (operator decision, 2026-11-13).
         #[tokio::test]
         async fn a_caller_that_is_not_the_relay_is_invalid_operation_whatever_its_peer_cn() {
             tokio::task::LocalSet::new()
@@ -7423,12 +7032,13 @@ mod tests {
                         );
                     }
                     asm.topo_mgr.record_link_states(
-                        &asm.topo_mgr.ops().await,
                         &relay,
                         None,
                         vec![LinkStateReport {
                             peer_cn: "zode.zpr".to_string(),
                             state: LinkState::Failed,
+                            attempt: 0,
+                            lost: 0,
                         }],
                         &|| asm.policy_mgr.get_current_snapshot(),
                     );
@@ -7462,7 +7072,7 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
-                    stamp_new_session(&mut actor);
+                    crate::test_helpers::stamp_test_session(&mut actor);
                     asm.actor_mgr
                         .update_actor(&actor, &Default::default())
                         .await
@@ -7479,40 +7089,6 @@ mod tests {
                             .unwrap()
                             .is_empty()
                     );
-                })
-                .await;
-        }
-
-        /// zl-zipline#248: a bootstrap mint is not policy-evaluated, so the request path's
-        /// commit check does not cover it. It is judged on the peering instead, and
-        /// `requestBootstrapVisas` holds the topology lock ([TopoOps]) from that check through
-        /// the mint: a policy install or a revocation pass, which commit under the same lock,
-        /// lands wholly before it or wholly after it. While another holder has the lock, the
-        /// request mints nothing.
-        #[tokio::test]
-        async fn bootstrap_mint_waits_for_the_topology_lock() {
-            tokio::task::LocalSet::new()
-                .run_until(async {
-                    let (asm, relay, zode) = join_net_unconnected_joiner().await;
-                    let handle = handle_for(&asm, &relay).await;
-                    let held = asm.topo_mgr.ops().await;
-                    let call =
-                        tokio::task::spawn_local(async move { request(&handle, "zode.zpr").await });
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    assert!(
-                        !call.is_finished(),
-                        "the request waits for the topology lock"
-                    );
-                    assert!(
-                        asm.visa_mgr
-                            .get_visa_ids_for_actors(&[zode])
-                            .await
-                            .unwrap()
-                            .is_empty(),
-                        "nothing is minted while another holder has the lock"
-                    );
-                    drop(held);
-                    assert!(call.await.unwrap().is_ok(), "then the mint goes ahead");
                 })
                 .await;
         }
@@ -7590,7 +7166,7 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
-                    stamp_new_session(&mut actor);
+                    crate::test_helpers::stamp_test_session(&mut actor);
                     asm.actor_mgr
                         .update_actor(&actor, &Default::default())
                         .await
@@ -7609,8 +7185,12 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    asm.actor_mgr
-                        .set_node_vss(&zode, &SocketAddr::new(zode, VSS_PORT))
+                    asm.state_db
+                        .atomic_pipeline(&[crate::db::NodeRepo::vss_op(
+                            &zode,
+                            &SocketAddr::new(zode, VSS_PORT),
+                        )
+                        .unwrap()])
                         .await
                         .unwrap();
                     let [fwd, rev] =
@@ -7635,6 +7215,7 @@ mod tests {
                             VSS_PORT,
                         )
                         .unwrap(),
+                        asm.journal.mark.read(),
                         config::DEFAULT_VISA_REQ_TIMEOUT,
                     )
                     .await
@@ -7647,16 +7228,17 @@ mod tests {
                         asm.visa_mgr.visa_installed(id, &zode).await.unwrap();
                     }
                     let (vss_tx, mut vss_rx) = tokio::sync::mpsc::channel(8);
-                    asm.vss_mgr.insert_test_handle(zode, vss_tx);
+                    asm.node_topologies.serve_for_test(&asm, zode, vss_tx);
                     // Both ends have reported their link up.
                     for (node, peer_cn) in [(relay, "zode.zpr"), (zode, "relay.zpr")] {
                         asm.topo_mgr.record_link_states(
-                            &asm.topo_mgr.ops().await,
                             &node,
                             None,
                             vec![LinkStateReport {
                                 peer_cn: peer_cn.to_string(),
                                 state: LinkState::Up,
+                                attempt: 0,
+                                lost: 0,
                             }],
                             &|| asm.policy_mgr.get_current_snapshot(),
                         );
@@ -7668,7 +7250,7 @@ mod tests {
                         .expect("a live peer's rejoin is granted");
 
                     assert!(
-                        !old_handle.node_is_live().await,
+                        !old_handle.node_is_live(),
                         "the old session's handle is dead"
                     );
                     assert!(
@@ -7723,15 +7305,73 @@ mod tests {
                 .await;
         }
 
-        /// A policy or attribute sweep rechecks a bootstrap visa against what authorised it
-        /// -- the relay's policy peering with the joiner, and the joiner's CN -- never
-        /// against the route (g94 q1). A live peer's rejoin forgets its link reports, so the
-        /// joiner has no route until it reports again: a sweep in that window must keep the
-        /// new pair. Once policy drops the peering, or the joiner's CN, the next sweep
-        /// revokes the pair.
+        /// A change deadline that passes with the joiner's attributes from a queryable
+        /// trusted service unknown revokes its visas unjudged, but a bootstrap pair is
+        /// judged by its peering, never revoked unjudged: the peering holds, so the pair
+        /// is kept.
         #[tokio::test]
-        async fn a_sweep_keeps_a_bootstrap_pair_while_its_peering_holds() {
-            use crate::visa_reconciler::revalidate_visas;
+        async fn a_deadline_keeps_a_bootstrap_pair_its_peering_holds() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, relay, zode) = join_net().await;
+                    let bv = request(&handle_for(&asm, &relay).await, "zode.zpr")
+                        .await
+                        .expect("the bootstrap visas are granted");
+                    crate::test_helpers::register_ts(&asm, &[]);
+                    let deadline = std::time::SystemTime::now();
+                    asm.freshness.set_deadline(zode, deadline);
+                    let stored = asm.actor_mgr.get_actor_by_zpr_addr(&zode).await.unwrap();
+                    let session = stored
+                        .as_ref()
+                        .and_then(|actor| crate::connection_control::actor_session(actor))
+                        .map(str::to_string);
+                    let outcome = crate::journal::attributes_unknown(
+                        &asm,
+                        crate::journal::AttributesUnknown {
+                            actor: zode,
+                            session,
+                            deadline,
+                        },
+                        crate::journal::Requester::Service("test"),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(outcome, crate::journal::Outcome::Applied);
+                    for id in ids(&bv.peer).into_iter().chain(ids(&bv.relay)) {
+                        for node in [&relay, &zode] {
+                            assert!(
+                                !revoked_on(&asm, id, node).await,
+                                "bootstrap visa {id} is kept on {node}: its peering holds"
+                            );
+                        }
+                    }
+                })
+                .await;
+        }
+
+        /// An operation that judges live visas rechecks a bootstrap visa against what
+        /// authorised it -- the relay's policy peering with the joiner, and the joiner's
+        /// CN -- never against the route (operator decision, 2026-11-13). A live peer's rejoin forgets its link
+        /// reports, so the joiner has no route until it reports again: a verdict in that
+        /// window must keep the new pair. Once policy drops the peering, or the joiner's
+        /// CN, the verdict revokes the pair.
+        #[tokio::test]
+        async fn a_verdict_keeps_a_bootstrap_pair_while_its_peering_holds() {
+            use crate::visa_mgr::VisaRecheck;
+            /// The verdict on each live visa among `wanted` under the current
+            /// policy, with the actors as held.
+            async fn verdicts(asm: &Arc<Assembly>, wanted: &[u64]) -> Vec<(u64, VisaRecheck)> {
+                let psnap = asm.policy_mgr.get_current_snapshot();
+                let mut verdicts = Vec::new();
+                for (id, md) in asm.visa_mgr.list_visa_metadata().await {
+                    if wanted.contains(&id) {
+                        let verdict = asm.visa_mgr.recheck_visa_allowed(asm, &md, &psnap).await;
+                        verdicts.push((id, verdict.unwrap()));
+                    }
+                }
+                assert_eq!(verdicts.len(), wanted.len(), "every visa is live");
+                verdicts
+            }
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let relay: IpAddr = RELAY.parse().unwrap();
@@ -7761,12 +7401,10 @@ mod tests {
                             .expect("a live peer's rejoin is granted");
                         assert!(!asm.topo_mgr.link_up(&relay, &zode));
 
-                        let psnap = asm.policy_mgr.get_current_snapshot();
-                        assert_eq!(revalidate_visas(&asm, &psnap).await, 0);
-                        for id in ids(&bv.peer) {
+                        for (id, verdict) in verdicts(&asm, &ids(&bv.peer)).await {
                             assert!(
-                                !revoked_on(&asm, id, &relay).await,
-                                "the sweep kept bootstrap visa {id}: its peering holds"
+                                matches!(verdict, VisaRecheck::AllowSameRoute),
+                                "bootstrap visa {id} is kept: its peering holds"
                             );
                         }
 
@@ -7774,11 +7412,9 @@ mod tests {
                             .update_policy_from_container_bytes(withdrawn)
                             .await
                             .unwrap();
-                        let psnap = asm.policy_mgr.get_current_snapshot();
-                        assert_eq!(revalidate_visas(&asm, &psnap).await, 0);
-                        for id in ids(&bv.peer) {
+                        for (id, verdict) in verdicts(&asm, &ids(&bv.peer)).await {
                             assert!(
-                                revoked_on(&asm, id, &relay).await,
+                                matches!(verdict, VisaRecheck::Revoke),
                                 "bootstrap visa {id} revoked once policy withdrew it"
                             );
                         }

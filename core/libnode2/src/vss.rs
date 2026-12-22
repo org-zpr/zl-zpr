@@ -35,14 +35,49 @@ pub type SetServicesResponse = Result<(), ApiResponseError>;
 pub type ConfigureResponse = Result<(), ApiResponseError>;
 pub type SetTopologyResponse = Result<(), ApiResponseError>;
 
-/// VSS Messages arrive from the visa service.
+/// The answer to a [VSSMessage::Connect]: the node's VS-API session counter
+/// the new handle is stamped with, or why the connect is refused.
+pub type ConnectResponse = Result<u64, ApiResponseError>;
+
+/// What the node's handler knows about the handle a call came on: the
+/// registration its connect named, and the node's VS-API session counter
+/// when that connect was accepted. The node judges every call by it
+/// (vs.capnp `VSSConnectRequest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandleFence {
+    pub registration: u64,
+    pub session: u64,
+}
+
+/// VSS messages arrive from the visa service, each from one handle: a
+/// `connect`, which creates a handle, or a call on a handle. The node's own
+/// VS-API worker adds the end of each VS-API session. All go through the
+/// one queue, so the handler judges them in the order it reads them.
 #[derive(Debug)]
 pub enum VSSMessage {
+    /// A `connect` naming the registration the visa service's worker serves.
+    Connect(u64, oneshot::Sender<ConnectResponse>),
+    /// A call on the handle `HandleFence` describes.
+    Call(HandleFence, VSSCall),
+    /// The VS-API session has ended (sent by the node itself, before it
+    /// changes any state on a session transition): every connect and call
+    /// queued before it is judged in the old session, every one after it in
+    /// the next. The handler answers once it has closed the session, and
+    /// the node waits for that answer.
+    EndSession(oneshot::Sender<()>),
+}
+
+/// The calls on a VSS handle that reach the handler (`ping` is answered
+/// by the handle itself and changes nothing on the node).
+#[derive(Debug)]
+pub enum VSSCall {
     PushVisaOp(Vec<VisaOp>, oneshot::Sender<ListProcessingResponse>),
     RevokeAuth(Vec<IpAddr>, oneshot::Sender<ListProcessingResponse>),
     SetServices(Vec<ServiceDescriptor>, oneshot::Sender<SetServicesResponse>),
     Configure(Vec<Param>, oneshot::Sender<ConfigureResponse>),
-    SetTopology(Vec<Link>, oneshot::Sender<SetTopologyResponse>),
+    /// The links of a `setTopology`, and its topology version (vs.capnp
+    /// `VSSHandle.setTopology`). The answer echoes the version.
+    SetTopology(Vec<Link>, u64, oneshot::Sender<SetTopologyResponse>),
     /// The visa service asks the node to re-authenticate the listed actors
     /// (zipline#121, contract K1): the node's own address means "re-prove
     /// yourself to the VS over the existing session"; a docked adapter's
@@ -203,6 +238,9 @@ use std::cell::RefCell;
 struct VSSHandleImpl {
     msg_tx: mpsc::Sender<VSSMessage>,
     remote: SocketAddr,
+    /// The registration and session this handle was connected under; every
+    /// call carries it to the handler.
+    fence: HandleFence,
     data: RefCell<ClientData>,
 }
 
@@ -218,9 +256,10 @@ impl ClientData {
 }
 
 impl VSSHandleImpl {
+    /// Queue `call` for the handler, stamped with this handle's fence.
     /// Returns VsApiError::ConnClosed if the message could not be sent.
-    async fn send_message(&self, msg: VSSMessage) -> Result<(), VSApiError> {
-        if let Err(e) = self.msg_tx.send(msg).await {
+    async fn send_message(&self, call: VSSCall) -> Result<(), VSApiError> {
+        if let Err(e) = self.msg_tx.send(VSSMessage::Call(self.fence, call)).await {
             error!(target: VSS_RPC, "failed to send incoming VSS message to handler: {}", e);
             return Err(VSApiError::ConnClosed);
         }
@@ -280,7 +319,7 @@ impl VSSHandleImpl {
     /// Logs and returns an Internal error if sending or receiving fails.
     async fn dispatch_and_recv_result(
         &self,
-        msg: VSSMessage,
+        msg: VSSCall,
         resp_rx: oneshot::Receiver<Result<(), ApiResponseError>>,
         op_name: &str,
     ) -> Result<(), ApiResponseError> {
@@ -319,28 +358,59 @@ fn write_api_result(
 }
 
 impl v1::visa_support_service::Server for VisaSupportServiceImpl {
+    /// Open a VSS handle for the worker serving the registration the
+    /// request names. The handler decides, in queue order with every call,
+    /// whether to accept it (vs.capnp `VSSConnectRequest`); a refused
+    /// connect is answered with the handler's error and no handle.
     async fn connect(
         self: Rc<Self>,
-        _params: v1::visa_support_service::ConnectParams,
+        params: v1::visa_support_service::ConnectParams,
         mut results: v1::visa_support_service::ConnectResults,
     ) -> Result<(), capnp::Error> {
-        debug!(target: VSS_RPC, "connect called by {}", self.remote);
+        let registration = params.get()?.get_req()?.get_registration();
+        debug!(target: VSS_RPC, "connect called by {} under registration {registration}", self.remote);
 
-        // The connect request params is just a formality for now, so we don't bother reading it.
-
-        // Our logic should be: permit a connection from the VS to this VSS if we don't already
-        // have one open. Or maybe better, if this is a new request from same VS, drop the old one.
-        // TODO: Add logic around connecting multiple times.
-
-        let vss_handle: v1::v_s_s_handle::Client = capnp_rpc::new_client(VSSHandleImpl {
-            msg_tx: self.msg_tx.clone(),
-            remote: self.remote.clone(),
-            data: RefCell::new(ClientData::new()),
-        });
+        let (resp_tx, resp_rx) = oneshot::channel();
+        let accepted = match self
+            .msg_tx
+            .send(VSSMessage::Connect(registration, resp_tx))
+            .await
+        {
+            Ok(()) => resp_rx.await.unwrap_or_else(|e| {
+                error!(target: VSS_RPC, "failed to receive connect response from handler: {e}");
+                Err(ApiResponseError::new_code_msg(
+                    ErrorCode::Internal,
+                    "failed to receive response from VSS handler",
+                ))
+            }),
+            Err(e) => {
+                error!(target: VSS_RPC, "failed to send connect message to handler: {e}");
+                Err(ApiResponseError::new_code_msg(
+                    ErrorCode::Internal,
+                    "message processing failed",
+                ))
+            }
+        };
 
         let mut resp_builder = results.get().init_resp();
-        resp_builder.set_ok(vss_handle)?;
-
+        match accepted {
+            Ok(session) => {
+                let vss_handle: v1::v_s_s_handle::Client = capnp_rpc::new_client(VSSHandleImpl {
+                    msg_tx: self.msg_tx.clone(),
+                    remote: self.remote,
+                    fence: HandleFence {
+                        registration,
+                        session,
+                    },
+                    data: RefCell::new(ClientData::new()),
+                });
+                resp_builder.set_ok(vss_handle)?;
+            }
+            Err(api_err) => {
+                let mut err_builder = resp_builder.init_error();
+                api_err.write_to(&mut err_builder);
+            }
+        }
         Ok(())
     }
 }
@@ -388,10 +458,7 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
         }
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        if let Err(e) = self
-            .send_message(VSSMessage::PushVisaOp(ops, resp_tx))
-            .await
-        {
+        if let Err(e) = self.send_message(VSSCall::PushVisaOp(ops, resp_tx)).await {
             // Probably our handler has gone away.
             // TODO: Shut down this VSS service connection. How?
             error!("failed to send PushVisaOp message to handler: {}", e);
@@ -452,10 +519,7 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
         }
 
         let (resp_tx, resp_rx) = oneshot::channel();
-        if let Err(e) = self
-            .send_message(VSSMessage::RevokeAuth(addrs, resp_tx))
-            .await
-        {
+        if let Err(e) = self.send_message(VSSCall::RevokeAuth(addrs, resp_tx)).await {
             // Probably our handler has gone away.
             // TODO: Shut down this VSS service connection. How?
             error!("failed to send RevokeAuth message to handler: {}", e);
@@ -477,7 +541,7 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
     /// VSS `requestAuthentication @6` (zipline#121, contract K1): the VS asks
     /// the node to re-authenticate the listed actors. Modeled on
     /// [Self::revoke_authentication]: parse the address list, forward it to
-    /// the handler as [VSSMessage::RequestAuthentication], and ack with the
+    /// the handler as [VSSCall::RequestAuthentication], and ack with the
     /// count of addresses for which re-auth was *started* — the ack reports
     /// the request, never the outcome.
     async fn request_authentication(
@@ -523,7 +587,7 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
 
         let (resp_tx, resp_rx) = oneshot::channel();
         if let Err(e) = self
-            .send_message(VSSMessage::RequestAuthentication(addrs, resp_tx))
+            .send_message(VSSCall::RequestAuthentication(addrs, resp_tx))
             .await
         {
             // Probably our handler has gone away.
@@ -578,7 +642,7 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
         let (resp_tx, resp_rx) = oneshot::channel();
         let result = self
             .dispatch_and_recv_result(
-                VSSMessage::SetServices(services, resp_tx),
+                VSSCall::SetServices(services, resp_tx),
                 resp_rx,
                 "SetServices",
             )
@@ -618,7 +682,7 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
         let (resp_tx, resp_rx) = oneshot::channel();
         let result = self
             .dispatch_and_recv_result(
-                VSSMessage::Configure(cfg_params, resp_tx),
+                VSSCall::Configure(cfg_params, resp_tx),
                 resp_rx,
                 "Configure",
             )
@@ -648,15 +712,19 @@ impl v1::v_s_s_handle::Server for VSSHandleImpl {
 
         let params_rdr = params.get()?;
         let links = decode_topology_links(params_rdr.get_links()?);
+        let version = params_rdr.get_version();
 
         let (resp_tx, resp_rx) = oneshot::channel();
         let result = self
             .dispatch_and_recv_result(
-                VSSMessage::SetTopology(links, resp_tx),
+                VSSCall::SetTopology(links, version, resp_tx),
                 resp_rx,
                 "SetTopology",
             )
             .await;
+        // The answer names the version it acknowledges, so the visa service
+        // records exactly what this node now holds.
+        results.get().set_version(version);
         write_api_result(result, results.get().init_res());
         Ok(())
     }

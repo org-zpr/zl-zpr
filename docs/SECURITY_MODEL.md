@@ -139,6 +139,9 @@ trusted services is named in policy rather than discovered.
 - **Attributes expire.** The system tracks lifetimes and will not grant or
   sustain a visa on expired attributes. Expirations are usually set by the
   source; **policy can shorten them but not extend them**.
+- **Only a declared source vouches.** An attribute from a trusted service
+  the policy does not declare (one a later policy dropped, say) is treated
+  as expired: it grants nothing, and a deny keyed on it still fires.
 - **An identity has a lifetime too** — the minimum across all the
   authentications composing it, again reducible by policy. On expiry the
   endpoint must re-authenticate to keep using the network. Bootstrap (RSA)
@@ -271,10 +274,10 @@ issued through `getLoginNonce`:
 |---|---|
 | the calling node's actor address | a nonce issued to one node never serves another |
 | its VS-API session generation (`zpr.session`) | a re-authenticated node starts with no usable nonces |
-| one use, spent as soon as the request is classified as a login — before its own binding and expiry checks, the device proof and the token | a login that fails on any of them cannot be retried with it |
+| one use, taken as soon as the request is classified as a login — before its own binding and expiry checks, the device proof and the token — and spent once the login reaches a verdict or is handed to the journal; handed back only if the call is cancelled before either | a login that fails on any of them cannot be retried with it; a login whose call timed out can (the caller learned no verdict, so the hand-back is no oracle) |
 | a short lifetime (300 s) and at most 4 outstanding per node session | bounds what the visa service holds; `quotaExceeded` past it |
 
-Only the namespace-set check runs before the nonce is spent; a request with
+Only the namespace-set check runs before the nonce is taken; a request with
 the wrong blob set leaves it unspent. After the nonce, the device proof and
 the token are checked, the token exactly as on the connect path. Only the
 node renewing its own actor may gain or drop the namespace; an adapter keeps
@@ -321,42 +324,36 @@ service has no expiry sweep for a node's own actor.
 authentication that replaces a stored actor holding attributes the new one
 lacks (so every session replacement of a logged-in Zode), and every renewal
 that keeps the login but lost an attribute value (a claim missing from the
-renewed token, a trusted-service attribute missing at re-enrichment), runs
-the visa sweep over every live visa, as an explicit logout and the expiry
-logout do. So visas granted on the dropped attributes are marked for
-revocation instead of living until they expire. The revocation is durable:
-the write records a revocation obligation in the state store before it
-writes, and the reconciler on the event worker sweeps and deletes the
-obligation only once a pass completed, retrying every 30 s and at startup.
-A cancelled RPC, a failed sweep or a visa-service crash cannot lose it. The
-RPC does not wait for the sweep: the revocation follows asynchronously, and
-VSS housekeeping then delivers it to the nodes. The check ignores the
-attributes the visa service stamps itself (`zpr.*`, which change on every
-authentication) and ignores gains: a renewal that only gained a claim is not
-re-checked, so a `never allow` on a newly gained claim waits for the next
-policy or attribute event. When a write leaves no actor behind (a Reset
-whose replacing write fails after deleting the old one, an `authenticate`
-undo, any disconnect), the reconciler revokes every visa of the vanished
-actor (except its bootstrap visas, old or new, which the sweep re-checks
-against the relay's peering and which expire quickly), so a disconnect's revocations survive a failed write and a restart
-([zl-zipline#289](https://github.com/org-zpr/zl-zipline/issues/289),
-[zl-zipline#290](https://github.com/org-zpr/zl-zipline/issues/290);
-VISA_SERVICE.md, "Revocation obligations are durable (#289)" and "A
-disconnect's revocation is durable; a policy obligation waits for its policy
-(#290)"). A policy install's pass never runs against a policy older than the
-one it installed: its obligation names its vinst, and a write that landed
-without being published is published before the pass, which then runs
-against the current policy (one pass can cover several installs). A grant that
-read state before the write and stores its visa after the sweep listed the
-visas is caught by its commit check, which revokes the visa and refuses the
-request whenever a revocation pass overlapped it (the node re-requests)
-([zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248)). Unit
+renewed token, a trusted-service attribute missing at re-enrichment),
+judges every live visa of the actor against the actor it writes, as an
+explicit logout and the expiry logout do, and revokes in the same commit
+those the new actor no longer allows. So visas granted on the dropped
+attributes are revoked instead of living until they expire. The revocation
+is as durable as the write that causes it: each such write is an operation
+on the visa service's control journal, committed in one transaction with
+its revoke records, so a cancelled RPC or a visa-service crash cannot
+separate the two, and VSS delivery then brings the revocation to the nodes
+(docs/VS_CONTROL_JOURNAL.md). The check ignores the attributes the visa
+service stamps itself (`zpr.*`, which change on every authentication) and
+ignores gains: a renewal that only gained a claim is not re-checked, so a
+`never allow` on a newly gained claim waits for the next policy or
+attribute event. A write that removes an actor (a Reset's teardown, any
+disconnect) revokes every visa of the removed actor in its commit, except
+its bootstrap visas, which are judged by the relay's peering and expire
+quickly. A grant that read state before such a write and stores its visa
+after the write's plan is caught by its commit check: the request's
+reading of the journal's in-progress mark shows that an operation covering
+the visa's actors overlapped it, so the visa is revoked and the request
+refused (the node re-requests)
+([zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248)). Until
+the control journal (org-zpr/zl-zipline#354) this was a durable revocation
+obligation and a reconciler sweep ([zl-zipline#289](https://github.com/org-zpr/zl-zipline/issues/289),
+[zl-zipline#290](https://github.com/org-zpr/zl-zipline/issues/290)). Unit
 tests: `test_session_replacement_revokes_user_visas_on_reconnect`,
 `..._on_reset`, `test_renewal_with_fewer_claims_revokes_visas`,
-`test_failed_reconnect_write_still_reports_the_drop`,
-`test_logout_cancelled_after_the_write_is_still_revoked`,
-`test_restart_reconciles_a_pending_obligation` and the `attributes_dropped`
-tests in `visaservice/`. End to end, `zode-login-test.sh` scenario 3
+`test_logout_cancelled_after_the_write_is_still_revoked`, the
+`journal/reauthorize.rs` tests and the `attributes_dropped` tests in
+`visaservice/`. End to end, `zode-login-test.sh` scenario 3
 sees a logout revoke the user flow's visa, and scenario 6 runs the session
 replacement path (a visa-service restart)
 ([zl-zipline#265](https://github.com/org-zpr/zl-zipline/issues/265)).
@@ -660,8 +657,8 @@ where deleting the Zode already handles a leaked key); the server generating
 the link key (it would then hold every Zode's private key); keeping the CA key
 in the database, encrypted with a server secret (key management for a key
 that re-provisioning replaces anyway).
-([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), gate
-g113 q3, q6 and q7; the 2026-11-13 entries in zipline's
+([org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), operator
+decisions of 2026-11-13; the 2026-11-13 entries in zipline's
 `docs/decisions/adapters.md`)
 
 **On ZIPLINE an endpoint is a node, and the node role gives it nothing an
@@ -734,7 +731,7 @@ service, and ends any session the visa service still holds for the joiner.
 relies on TLS, and that TLS does not authenticate either end.** A node's
 core visas (its VS-API pair and the visa service's VSS visa to it, with their
 renewals) are minted with an empty `KeySet`, like the bootstrap visas they
-supersede (gate g100). The bootstrap visas cannot carry keys, because the
+supersede (operator decision, 2026-11-13). The bootstrap visas cannot carry keys, because the
 joiner has not authenticated, and a Zode refuses to rebind a live stream onto
 a visa whose keys differ, so keys on the core visas would stop the supersede
 and force a rejoin every 5 minutes. The traffic on those flows is the VS-API
@@ -752,6 +749,11 @@ a connection from the node's own host is not visa-enforced. This holds on the
 relay too: the visa service's VSS dial binds `vs.zpr` (#228, below). A failed
 TLS handshake is logged and the listener keeps accepting
 (`core/libnode2/src/vss.rs`, `serve_vss`).
+Of the visa service's own VSS connections, the node hears only the worker of
+the newest registration in its VS-API session (`docs/VS_CONTROL_JOURNAL.md`,
+"The node fences VSS calls by registration"). That orders the visa service's
+workers; it is not a credential, since anything that can connect from
+`vs.zpr` can name any registration.
 Rejected: letting the rebind cross a key change for node-to-VS flows only (a
 special case in J11's guard).
 ([#252](https://github.com/org-zpr/zl-zipline/issues/252))
@@ -766,8 +768,8 @@ almost no new provisioning: the visa service verifies a node's VSS
 certificate against the registration key it already holds for that node, and
 the node verifies a visa service certificate signed by the per-network CA
 (ZIPLINE registration,
-[org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), gate
-g113 q2) against the CA certificate it already has. Rejected: binding the TLS
+[org-zpr/zipline#251](https://github.com/org-zpr/zipline/issues/251), operator
+decision, 2026-11-13) against the CA certificate it already has. Rejected: binding the TLS
 to the Noise link identity, which is per hop and so authenticates only the
 first link. ([#259](https://github.com/org-zpr/zl-zipline/issues/259),
 [#335](https://github.com/org-zpr/zl-zipline/issues/335))
@@ -801,10 +803,10 @@ clock sample reaches the expiry: the clock is read once per wakeup, so a
 batch that began just before the expiry still passes. The clock is the
 visa service's as the Zode estimates it, never behind it and at most one
 VS-API ping round trip ahead, so a skewed Zode clock no longer moves the
-cutoff ([#281](https://github.com/org-zpr/zl-zipline/issues/281)) (operator, gate g184;
+cutoff ([#281](https://github.com/org-zpr/zl-zipline/issues/281)) (operator decision, 2026-11-19;
 [#274](https://github.com/org-zpr/zl-zipline/issues/274)). The sweep that
 frees expired visas reclaims memory and enforces nothing. Rationale and the
-rejected options: ZODE_LINKS.md, "Design decisions" (pd plan p53).
+rejected options: ZODE_LINKS.md, "Design decisions".
 
 **The visa service mints a Zode's login nonce.** Every endpoint is a node, so
 "a compromised docking node" now includes every laptop; a nonce the endpoint
@@ -893,26 +895,25 @@ no static grant). A graceful stop deregisters through the caller-scoped
 Removal also releases a managed address, which may be handed to another
 actor; DNS answers for the old holder end within the cache TTL (DNS.md).
 
-**A revocation the visa service owes is not kept only in memory.** Every write
-that can make live visas unacceptable, a disconnect included, records a
-revocation obligation in the state store before it writes, and the reconciler
-deletes it only once a pass has completed and every revoke of a visa whose
-endpoint is gone is persisted (or replaces it with a smaller obligation for
-the work left, recorded before the original is deleted); a failed revoke write or a restart leaves it
-pending
+**A revocation the visa service owes is not kept only in memory.** Every
+write that can make live visas unacceptable, a disconnect and a policy
+install included, writes their revoke records in the same transaction as
+the write itself, so a write the store refuses leaves both undone and a
+landed one both done, across a crash and a restart. The visa service's
+control journal makes this so: one applier runs every such write as an
+operation in one MULTI/EXEC. A store that refuses the transaction (out of
+memory, read-only, the fence) refuses all of it, and the applier waits that
+out. MULTI/EXEC does not undo the commands that ran when one inside it
+fails, so a commit the store answers with an error may have landed in part:
+the applier then applies nothing in memory and stops until a restart (docs/VS_CONTROL_JOURNAL.md, "A commit lands
+whole or the applier stops"). A policy install is one operation, so a
+policy whose write landed with its reply lost is in force with its
+revocations, and a retry with the same identity gets its outcome. Until
+the control journal (org-zpr/zl-zipline#354) this was a durable obligation
+completed by a reconciler pass
 ([zl-zipline#289](https://github.com/org-zpr/zl-zipline/issues/289),
-[zl-zipline#290](https://github.com/org-zpr/zl-zipline/issues/290)). A policy
-obligation names the vinst it installs and completes only once that vinst is
-published, so a policy whose write landed with its reply lost is published and
-a pass run against it (or a later policy), never skipped. A disconnect whose obligation cannot be recorded
-still tears the actor down (fail closed on the node); its inline revoke is best
-effort (it does not run at all if the node-record removal fails first), so a
-revoke that does not land is left to the in-memory retry, if any, and past a
-restart to the visa's expiry. The remaining gaps are named in VISA_SERVICE.md, "A disconnect's
-revocation is durable; a policy obligation waits for its policy (#290)": an address held again before the
-next pass; a failed revoke of a visa that only transited the departed node
-(logged, not retried); and a disconnect whose actor-record removal itself
-failed (the actor is still found, so its visas are swept, not revoked).
+[zl-zipline#290](https://github.com/org-zpr/zl-zipline/issues/290)), with
+gaps named in VISA_SERVICE.md that the journal closed.
 
 **A visa the visa service revoked is never left in force by a race; the
 visa service keeps the revoke record, the Zode keeps nothing.** A grant could
@@ -921,11 +922,12 @@ the reply; a request that judged state from before a revoking write and stored
 its visa after that write's sweep listed the visas; and a VSS revoke reaching
 the node before its grant, which the node acks as done because it does not hold
 the visa. Each is closed in the visa service, with no protocol change
-([zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248), gate
-g235): the copy is granted by one compare-and-swap before the reply is built
+([zl-zipline#248](https://github.com/org-zpr/zl-zipline/issues/248), operator
+decision, 2026-11-20): the copy is granted by one compare-and-swap before the reply is built
 (a lost swap replies with an internal error and the node re-requests); a
-request reads the revocation generation before it reads any state and, if a
-revocation pass overlapped it, revokes its stored visa and refuses the request
+request reads the control journal's in-progress mark before it reads any
+state (the revocation generation before the journal) and, if an operation
+that can invalidate its visa overlapped it, revokes its stored visa and refuses the request
 rather than re-check it against state that may not show the change yet (the
 visa is stored marked uncommitted and withheld until the check passes, and the
 mark is persisted, so startup revokes a visa whose check a crash cut short);
@@ -936,6 +938,10 @@ open: a refused visa whose commit write applied with its reply lost, and
 whose refusal revoke also failed, is deliverable after a restart; and a batch
 of revoke acks whose teardown writes take more than 30 s can lose a later
 ID's second revoke (VISA_SERVICE.md, the #248 decision's "Not done").
+Since the control journal (org-zpr/zl-zipline#354) the visa store's writes
+are fenced on the visa service's instance lock, so a process that lost the
+lock writes no visa state (docs/VS_CONTROL_JOURNAL.md, "The takeover window
+is closed").
 The last step rests on a **node contract**: a node discards a VS-API reply that
 arrives after its RPC timeout, and that timeout stays under `GRANT_HORIZON`
 (core's `DEFAULT_RPC_TIMEOUT` is 10 s; the bootstrap request's 5 s). A node
@@ -944,8 +950,8 @@ on revoking it. See VISA_SERVICE.md, "A grant is atomic against revocation;
 the visa service keeps the revoke record (#248)".
 
 **A Zode answers a handshake only after a return-address check, and caps
-half-open handshakes per source** (pd plan p90,
-[zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291),
+half-open handshakes per source**
+([zl-zipline#291](https://github.com/org-zpr/zl-zipline/issues/291),
 [zl-zipline#286](https://github.com/org-zpr/zl-zipline/issues/286); the
 mechanism is in ZDP.md, "Keying").
 
@@ -1022,14 +1028,14 @@ not read the RFCs as a description of current guarantees.
 - **Revocation** — visa revocation over the VSS-API, plus administrative
   revocation of visas, endpoints, and trusted services without a policy
   install. The revocation a state change owes (a policy install, an actor
-  losing attributes, a trusted-service change, a disconnect) is a durable
-  obligation, recorded before the write and retried until a reconciler pass
-  completes it
+  losing attributes, a trusted-service change, a disconnect) is written in
+  the same transaction as the change, by an operation on the control
+  journal (docs/VS_CONTROL_JOURNAL.md); a trusted-service change makes what
+  it names unknown, and a deadline revokes what no refresh met. Until the
+  journal it was a durable obligation completed by a reconciler pass
   ([zl-zipline#289](https://github.com/org-zpr/zl-zipline/issues/289),
-  [zl-zipline#290](https://github.com/org-zpr/zl-zipline/issues/290)). A
-  policy obligation whose policy was stored completes only once that policy
-  (or a later one) is published and its pass has run; one whose write never
-  landed is dropped with no pass. See [VISA_SERVICE.md](VISA_SERVICE.md).
+  [zl-zipline#290](https://github.com/org-zpr/zl-zipline/issues/290)).
+  See [VISA_SERVICE.md](VISA_SERVICE.md).
 - **Visa expiry on every use of a visa** — every Zode on a stream's path
   drops its packets from the visa's expiry on, by its estimate of the visa
   service's clock (#281): each
@@ -1066,17 +1072,19 @@ not read the RFCs as a description of current guarantees.
   since the visa service never revokes an expired visa, a Zode kept
   admitting new flows under it; before #274 a stream bound before the
   expiry kept forwarding after it.
-- **Authentication expiry is enforced, not just recorded.** A periodic sweep
-  in the visa service revokes the authentication of every connected adapter
-  whose expiration has passed and drops the actor, batched one
-  `revokeAuthentication` per docking node and removed only on a positive ack,
-  so a transport outage defers rather than half-removes. The node honors the
-  revocation through its normal disconnect path. The same sweep enforces
+- **Authentication expiry is enforced, not just recorded.** The visa
+  service's housekeeper, which keeps these deadlines on one timer and queues
+  each as a disconnect on the control journal, drops every connected adapter
+  whose expiration has passed in that disconnect's commit, whether or not
+  its node answers. The revocation is then desired state: the node's VSS
+  worker sends it as `revokeAuthentication`, one actor per call, until the
+  node acks it, so a transport outage delays the notice, not the removal.
+  The node honors the revocation through its normal disconnect path. The housekeeper also enforces
   install-driven re-authentication (zipline#123): a policy install records the
-  new generation and a deadline, the sweep re-sends `requestAuthentication` to
+  new generation and a deadline, the housekeeper re-sends `requestAuthentication` to
   actors still authenticated under an older generation, and once the deadline
-  passes it revokes them — adapters through the same batched
-  `revokeAuthentication`, nodes by disconnect. This is what makes the
+  passes it disconnects them the same way: adapters removed in the commit
+  and their revocation delivered until acked, nodes by disconnect. This is what makes the
   identity-lifetime rule above an enforced bound rather than a stored value.
   Since zl-zipline#234 no adapter docks on a Zode, so a Zode acknowledges a
   `revokeAuthentication` without acting on it (`process_revoke_auth`), and
@@ -1100,12 +1108,13 @@ not read the RFCs as a description of current guarantees.
 - **Non-transit, visa-service half** — path computation passes only through
   nodes listed in `Policy.transitNodes`, and an unset or empty list means none
   ([zipline#255](https://github.com/org-zpr/zl-zipline/issues/255)). A policy
-  that takes a node off the list stops new routes through it at once, before
-  any step of the policy pass that can fail. The visas already through it are
-  then marked for revocation, and VSS housekeeping revokes them on the nodes,
+  that takes a node off the list stops new routes through it as the install lands: the install commits the
+  new transit set and the revoke records of the visas already through the
+  node in one transaction, and its apply updates the router (before the
+  control journal, the policy pass withdrew transit before any step that
+  could fail). VSS housekeeping revokes them on the nodes,
   so they stay usable until that reaches them; a failed revocation write is
-  quarantined and retried. Startup marks restored visas the same way, so a
-  pass cut short by a restart does not leave them unrevoked. A policy entry
+  quarantined and retried. Startup revokes restored visas the same way. A policy entry
   that is not an IP address fails the policy load. See
   ROUTING.md, "Path computation" and "Transit changes".
 - **A Zode's substrate address is policy's or the relay's observation,
@@ -1260,7 +1269,7 @@ not read the RFCs as a description of current guarantees.
   ([#283](https://github.com/org-zpr/zl-zipline/issues/283), core#144): the
   node sends type 13 to its own adapter over the local actor link, never
   on a Zode link (ZODE_LINKS.md F5). A **DLT ID has no quarantine**
-  (operator, gate g214). A packet can still reach a reused DLT slot: the
+  (operator decision, 2026-11-20). A packet can still reach a reused DLT slot: the
   fast path reads the DLT ID out of the PFT entry, and the slot can be
   unbound and granted to another binding before the DLT lookup. That packet
   is expanded with the new binding's classifier and checked with its A2A
@@ -1400,7 +1409,7 @@ not read the RFCs as a description of current guarantees.
 | Guarantee | Enforced in |
 |---|---|
 | Policy decision | `visaservice/libeval` |
-| Visa issuance and revocation | `visaservice/vs` — `visareq_worker.rs`, `visa_reconciler.rs`, `policy_mgr.rs` |
+| Visa issuance and revocation | `visaservice/vs` — `visareq_worker.rs`, `visa_mgr.rs`, `journal/` (every revocation in its operation's commit; the in-progress mark), `visa_reconciler.rs` (startup) |
 | Endpoint admission | `visaservice/vs/src/connection_control.rs`, `auth.rs` |
 | Attribute sourcing and expiry | `visaservice/vs/src/trusted_services/` |
 | A2A integrity | `core/adapter/ph` — `zdp.rs`, `fastpath.rs`, `adapter_tables.rs` |

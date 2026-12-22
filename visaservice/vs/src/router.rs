@@ -236,7 +236,7 @@ impl Router {
     /// - If link id already exists then this returns [TopologyError::LinkExists]
     ///
     /// Test helper: production code adds links through [Self::add_link_with_state] or
-    /// [Self::apply_link_batch] under the topology operation lock.
+    /// [Self::apply_link_batch], on the journal's applier.
     #[cfg(test)]
     pub fn add_link(
         &self,
@@ -437,12 +437,6 @@ impl Router {
         inner.link_to_cache_keys.clear();
         inner.topo_generation += 1;
         true
-    }
-
-    /// The ZPR addresses of the nodes currently transit-capable ([Router::set_transit_nodes]).
-    pub fn transit_nodes(&self) -> HashSet<IpAddr> {
-        let inner = self.inner.read().unwrap();
-        inner.topology.transit.iter().map(|nid| nid.0).collect()
     }
 
     /// Replace the set of transit-capable nodes: the only nodes a route may pass

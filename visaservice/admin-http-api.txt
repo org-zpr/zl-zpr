@@ -34,6 +34,19 @@ API KEY
   time (vsapikey create notify <owner> --service <id>). Read/write keys may
   also call that endpoint, for any id.
 
+Operation identity
+------------------
+  POST /admin/authrevoke/{cn}, DELETE /admin/authrevoke/{id} and
+  POST /admin/authrevoke/clear accept an optional `Idempotency-Key` header
+  naming the operation: 1 to 64 characters, each an ASCII letter or digit,
+  `-`, `_` or `.`. The name is scoped to the API key's owner. Sending the
+  same request again with the same name returns the first attempt's
+  response without running it again; the same name on a different request
+  gets 422. The first attempt's outcome is kept for 600 seconds after it
+  lands: a name used after that is a new operation, so a client must not
+  retry under the same name past that window and expect a replay. A malformed or repeated header gets 400. Without the header
+  each request is a new operation.
+
 Notes
 -----
   - DELETE /admin/visas and DELETE /admin/actors still return placeholder or
@@ -162,11 +175,40 @@ Common Types
 |                 |   MILLISECONDS. deny_code is one of NoReason, NoMatch,   |
 |                 |   Denied, SourceNotFound, DestNotFound, SourceAuthError, |
 |                 |   DestAuthError, QuotaExceeded, NoRoute.                 |
+|                 |                                                          |
+| JournalPage     | { "position": number, "queued": number,                  |
+|                 |   "operations": JournalEntry[] }                         |
+|                 |   position is the log position of the last committed     |
+|                 |   operation; queued is how many operations wait in the   |
+|                 |   queue; operations are newest first.                    |
+|                 |                                                          |
+| JournalEntry    | { "position": number, "time": number, "kind": string,    |
+|                 |   "id": string, "requested_by": string,                  |
+|                 |   "actors": string[], "epoch": number | null,            |
+|                 |   "cause": string | null, "outcome": string,             |
+|                 |   "reason": string | null,                               |
+|                 |   "invalidated": JournalInvalid | null }                 |
+|                 |   time is Unix seconds. kind is the operation kind, for  |
+|                 |   example "disconnect". requested_by is "node <addr>"    |
+|                 |   or "service <name>". actors are ZPR addresses. For a   |
+|                 |   disconnect, epoch is the generation of the session it  |
+|                 |   ends and cause its disconnect reason. outcome is one   |
+|                 |   of applied, rejected, superseded; reason says why for  |
+|                 |   the last two.                                          |
+|                 |                                                          |
+| JournalInvalid  | { "scope": string, "actors": string[],                   |
+|                 |   "links"?: string[], "visas": number }                  |
+|                 |   scope is "actors" (the visas of the listed actors),    |
+|                 |   "links" (the visas whose paths cross the listed links) |
+|                 |   or "all". Each link is "<addr> <-> <addr>", by node    |
+|                 |   ZPR address; links is left out when empty (every scope |
+|                 |   but "links"). visas is how many it revoked.            |
 +-----------------+----------------------------------------------------------+
 
   Type name notes:
     - ServiceDesc corresponds to ServiceDescriptor.
     - AuthRevokeDesc corresponds to AuthRevokeDescriptor.
+    - JournalInvalid corresponds to JournalInvalidated.
 
 
 Endpoints
@@ -481,6 +523,29 @@ GET /admin/stats
     entries are the service counters, keyed by counter name. All values
     are stringified.
 
+GET /admin/journal
+------------------
+  Summary
+    Returns the control journal's operations, newest first: what the visa
+    service's applier committed, with who asked, the outcome and the visas
+    each revoked.
+  Query
+    limit: number (optional; default 50, at most 1000)
+    before: number (optional; only operations at a log position below it)
+  Request
+    (none)
+  Response
+    200: JournalPage
+    400: malformed query value (non-numeric or negative limit/before)
+    403: permission denied (read permission required)
+  Notes
+    The last 1000 operations are kept. To page back, pass the position of
+    the last entry of a page as the next page's before.
+    A summary holds a fixed list of fields per operation kind, never a
+    token, key, challenge response or attribute value.
+    A queue that grows while position stays put is an applier held up, for
+    example by an unreachable store.
+
 GET /admin/policies
 -------------------
   Summary
@@ -561,14 +626,13 @@ POST /admin/authrevoke/{cn}
   Summary
     Revokes a bootstrap authentication root (zipline#136): the CN named in
     the path. The CN is recorded on a persisted denylist and every connected
-    actor the key admitted is revoked immediately through the revoke
-    pipeline -- no policy install and no reauth_deadline wait. Nodes admitted
-    under the CN are disconnected together with their docked adapters;
-    adapters are revoked on their docking node and removed on the positive
-    ack. A revocation the node did not ack is retried by the periodic sweep;
-    the response lists only what was revoked now.
+    actor the key admitted is removed, with its visas, in the same commit --
+    no policy install and no reauth_deadline wait. Nodes admitted under the
+    CN are disconnected together with their docked adapters; a removed
+    adapter's docking node is told to drop its authentication afterwards.
+    The response lists every actor removed.
 
-    The denylist is consulted on the connect and SS-renewal paths, so a
+    The denylist is consulted on the join, connect and SS-renewal paths, so a
     re-connect presenting the revoked key is refused even while a stale
     policy still carries it. Unlike admin actor disconnects (which clear on
     the next policy install), denylist entries deliberately PERSIST across
@@ -582,11 +646,13 @@ POST /admin/authrevoke/{cn}
   Response
     200: AuthRevokeResult -- { "id": number, "ty": "bootstrap",
          "cn": string, "revoked": [zpr_addr, ...] }
-    400: malformed body, ty != "bootstrap", or body/path cn mismatch
+    400: malformed body, ty != "bootstrap", body/path cn mismatch, or a
+         bad Idempotency-Key
     403: permission denied (write permission required)
+    422: Idempotency-Key already used for a different request
   Notes
     Adding an already-denylisted CN is idempotent: the existing entry id is
-    returned and enforcement re-runs (which retries deferred revocations).
+    returned and any actor the CN still admits is removed.
 
 POST /admin/authrevoke/clear
 ----------------------------
@@ -597,7 +663,9 @@ POST /admin/authrevoke/clear
     (none)
   Response
     200: ListEntry[] (the removed entry ids)
+    400: bad Idempotency-Key
     403: permission denied (write permission required)
+    422: Idempotency-Key already used for a different request
 
 DELETE /admin/authrevoke/{id}
 -----------------------------
@@ -608,6 +676,7 @@ DELETE /admin/authrevoke/{id}
     (none)
   Response
     200: ListEntry (the removed id)
-    400: non-numeric id
+    400: non-numeric id or bad Idempotency-Key
     403: permission denied (write permission required)
     404: no such entry
+    422: Idempotency-Key already used for a different request

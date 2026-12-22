@@ -1118,11 +1118,17 @@ RENEWAL_FAILED='Zode login: silent renewal failed'
 EXPIRED='Zode login: expired without a renewal'
 POLICY_RENEWAL='Zode login: policy re-authentication answered with a renewal'
 REVOKED='Revoked visa [0-9]+'
-# The visa service's re-check of every live visa (its visa sweep: one per
-# reconciler pass, which an attribute change's revocation obligation starts;
-# zl-zipline#289), and one that revokes a visa.
-VS_SWEEP='visa sweep vinst=[0-9]+: '
-VS_SWEEP_REVOKED="$VS_SWEEP.* revoked=[1-9]"
+# The visa service's re-check of an actor's visas after an attribute change
+# (vs/src/journal/refresh.rs, zl-zipline#360): the commit of a refresh
+# result, of a node's refresh its approval rejects, or of attributes left
+# unknown past their deadline. Each names the visas it revoked; the second
+# pattern matches one that revoked a visa.
+VS_SWEEP_HEAD='(refreshed [^ ]+ enriched at|refresh of [^ ]+: the node is no longer approved|attributes of [^ ]+ unknown past their deadline)'
+VS_SWEEP="$VS_SWEEP_HEAD.* [0-9]+ visas revoked \\(journal position"
+VS_SWEEP_REVOKED="$VS_SWEEP_HEAD.* [1-9][0-9]* visas revoked \\(journal position"
+# A login, renewal or logout the visa service committed that revoked visas
+# of the actor in the same commit (journal/reauthorize.rs; zl-zipline#357).
+VS_REAUTH_REVOKED='reauthorized .*, [1-9][0-9]* visas revoked'
 # A request to the fake IdP's authorization endpoint (an interactive login).
 AUTH_REQUEST='"GET /auth'
 URL_LINE='Open this URL to continue: '

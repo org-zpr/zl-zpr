@@ -191,33 +191,31 @@ persisted by `ActorMgr`/`NodeRepo`; only edges are persisted here.
 
 A link becomes live when **both** of its endpoints are connected nodes:
 
-1. A node authenticates over VSAPI (`connect`/`open`) and is added to the graph
-   as a bare vertex (`add_node_if_not_exists`).
-2. `install_policy_links_for_node` walks the peerings policy declares for that
-   node and, for each peer already in the connected-node list, calls
-   `add_linked_node` — which installs the edge in the router from the policy's
-   `LinkDescription` and write-throughs the adjacency to state. Peers not yet
-   connected are logged and deferred until they connect and run the same code.
-3. On restart, `restore_from_state` rebuilds from persisted edges; on every
-   policy install, `revalidate_against_policy` reconciles the union of persisted
-   and live edges against the new policy — refreshing id/attrs/cost, garbage-
+1. A node authenticates over VSAPI (`connect`); its join (`journal::join`) adds
+   it to the graph as a vertex.
+2. The join's plan walks the peerings policy declares for that node
+   (`TopologyMgr::join_links`) and, for each peer already in the connected-node
+   list, commits the edge with the join; once committed, the edge is installed
+   in the router from the policy's `LinkDescription`
+   (`TopologyMgr::install_join_links`). Peers not yet connected are logged and
+   deferred until they connect and run the same code.
+3. On restart, `restore_from_state` rebuilds from persisted edges; every
+   policy install's plan (`plan_policy_links`) reconciles the union of persisted
+   and live edges against the new policy, its commit writes the edges and its
+   apply (`apply_policy_links`) the router — refreshing id/attrs/cost, garbage-
    collecting links policy no longer declares, repairing router/persistence
    drift, and reporting orphaned nodes.
 
 An installed link is not yet a usable one: the router routes over it only
 once both ends report it up (see "Link-state reports" below). Every install
-path — `add_linked_node`, `restore_from_state` and `revalidate_against_policy`
-— starts a link down until then.
+path — `install_join_links`, `restore_from_state` and `apply_policy_links`
+— starts a link down until then. A join's edges are written in the join's
+own commit, so a commit the store refuses fails the join whole and leaves
+no edge missing from both the router and the store (until the control journal,
+org-zpr/zl-zipline#354, a failed `add_linked_node` was only logged).
 
-Two caveats, both documented in the code as TODOs:
+One caveat, documented in the code as a TODO:
 
-- **A failed `add_linked_node` is logged, not retried.** It leaves the edge in
-  neither the router nor state, and `revalidate_against_policy` only works the
-  union of those two — so the link stays missing until an endpoint reconnects.
-  Meanwhile the node *is* still told the link exists (topology messages come
-  from policy, not the router), so its visa requests over that link deny
-  `NoRoute` with nothing node-side to explain why.
-  (`visaservice/` issue 302.)
 - **Multi-homed nodes are not supported** by `substrate_addr_from_topology`,
   which takes a node's own substrate address from the first resolved link it
   finds.
@@ -282,47 +280,48 @@ its links up, and what it reports when, is
 - **Failed pairs (rule 13a).** The visa service owns the retry policy for
   direct links. A `failed` entry marks the unordered pair {reporter, the
   reporter's declared peer with that CN}, but only on a **new** failure: one
-  the reporter's previous snapshot did not already list as `failed`
-  (`LinkStateTable::record_failures`). A snapshot that repeats an old `failed`,
+  the reporter's previous snapshot did not already list as `failed` for the
+  same attempt (`LinkStateTable::record_failures`). A snapshot that repeats an old `failed`,
   sent for some other change, marks nothing, so a link proposed again is not
   dropped before it is tried. `topology_links`, which every `setTopology` goes
   through, leaves a marked pair out of **both** ends' topology, and dropping
-  it closes the link on the nodes (rule 12). A `failed` report never itself
-  sends topology, so a node and the visa service cannot loop. `up` and `down`
-  set and clear no mark. `TopologyMgr::clear_failed_pairs_for` is the one entry
-  point that clears a node's marks, when something about its pairs changed.
-  Today that is the node (re)connecting its VS-API session (`authenticate` and
-  `open`), or its VSS worker's first topology sync (`vss_worker::send_topology`,
-  [#287](https://github.com/org-zpr/zl-zipline/issues/287)), and the other end
-  of each cleared pair is sent `setTopology` again. A failed pair so gets one
-  more try per VSS worker start; a link's outcome never starts a worker, so
-  this cannot loop.
+  it closes the link on the nodes (rule 12). A `failed` report gives both ends
+  a topology without the link, which opens no attempt, so a node and the visa
+  service cannot loop. A `failed` naming an attempt older than the pair's
+  latest proposal to its owner is ignored (ZODE_LINKS.md rule 13a). `up` and
+  `down` set and clear no mark. `TopologyMgr::clear_failed_pairs_for` is the
+  one entry point that clears a node's marks, when something about its pairs
+  changed. Today that is the node (re)connecting its VS-API session
+  (`authenticate` and `open`), or its first topology acknowledgement under a
+  VSS registration (`journal::topology`,
+  [#287](https://github.com/org-zpr/zl-zipline/issues/287),
+  [#359](https://github.com/org-zpr/zl-zipline/issues/359)), and the topology
+  refresh after that operation gives the other end of each cleared pair a new
+  version. A failed pair so gets one more try per VSS registration; a link's
+  outcome never starts one, so this cannot loop.
   A changed substrate address also arrives only that way (see "Substrate
   address changes"). A policy install keeps the marks. The marks live in
   memory: a restart forgets them, so every link is proposed again.
 - **A `down` report re-proposes the link once (rules 10 and 13a).** Since
   [#268](https://github.com/org-zpr/zl-zipline/issues/268) (visaservice#71,
   release `v0.22.0-zodes.9`), a direct link that an end **newly** reports
-  `down` is proposed to both ends again. Newly means that the reporter's
+  `down` is proposed to its owner again. Newly means that the reporter's
   previous snapshot did not list that peer as `down`
   (`LinkStateTable::newly_down`); the CN is resolved to a peer as for `failed`.
   Either end's report is enough, because one `down` already makes the link
-  unusable. `report_link_states` marks the pair as pending under the topology
-  guard it already holds (`TopologyMgr::mark_repropose`), and a second report
-  for a pair already pending, from either end, adds nothing. For each new mark
-  it spawns `repropose_link_after_down`, which sleeps `LINK_REPROPOSE_DELAY`
-  (5 s, `vs/src/config.rs`) holding no lock. It then takes the guard, clears the
-  mark (`take_repropose`), and sends nothing if the pair is failed (rule 13a),
-  the link is up again, or policy no longer declares it. It drops the guard
-  before it sends, and sends nothing unless both ends have a live VSS worker:
-  an end without one proposes its links again at its next worker's first
-  topology sync. Otherwise it calls `send_topology_to` for both ends, and the owner makes one
-  more attempt (ZODE_LINKS.md rule 13). A link with the relay at either end is
+  unusable. Since [#359](https://github.com/org-zpr/zl-zipline/issues/359) the
+  report's apply schedules, after `LINK_REPROPOSE_DELAY` (5 s,
+  `vs/src/config.rs`), a re-proposal operation (`journal::Repropose`) naming
+  the owner's topology version at report time. The applier supersedes it if
+  the pair is failed (rule 13a), the link is up again, policy no longer
+  declares it, the owner has no registered VSS, or the pair was proposed to
+  the owner at a later version (which also coalesces the two ends' reports
+  into one re-proposal). Otherwise it gives the owner a new topology version,
+  and the owner makes one more attempt (ZODE_LINKS.md rule 13). A link with the relay at either end is
   never scheduled: its endpoint redials the initial link itself, and the rejoin
   proposes its links again. Each re-proposal needs a new `down`, and a new
   `down` needs the link to have been `up`. A failed attempt ends in `failed`,
-  which marks the pair, so one real `up` buys at most one retry. A `failed`
-  report still never sends topology itself.
+  which marks the pair, so one real `up` buys at most one retry.
 - **What a change does.** A link that is not usable stays in the graph and in
   persisted state with its id, attributes and cost; both route queries simply
   skip it, so policy revalidation does not mistake it for drift, and a policy
@@ -342,79 +341,64 @@ its links up, and what it reports when, is
   quarantined: it is never handed to a node, and every pending-visa read retries
   its revocation, independent of the link (which policy may remove meanwhile)
   and of further reports. A link is installed with its flag, and every report
-  is applied through its last router update, under the link-state lock, so
+  is an operation on the control journal, applied through its last router
+  update before the next one runs, so
   reports arriving at the same moment are never lost or applied out of order.
   A report is evaluated against one snapshot of the policy current when it is
   applied, read under that lock, so one link never mixes two policies' CNs.
-  Reports are ordered by VS-API session: each session id carries a generation
-  that only goes up, and a report from an older generation than the node's
-  latest is refused, so a late report from a session the node has replaced
+  Reports are ordered by VS-API session: a session's epoch is the log
+  position of the join or `open` that started it, which only goes up, and a
+  report from an older session than the node's latest is refused, so a late report from a session the node has replaced
   (a soft reconnect keeps its router node) never overwrites the new session's.
   The old snapshot stands until the new session's first report, which a node
   sends after every reconnect. A link coming back up affects new visas
   only; existing flows stay where they are until their visas expire or a later
-  policy sweep moves them. The admin network view shows a declared link that
+  policy install moves them. The admin network view shows a declared link that
   reports put down as DOWN, although it stays in the graph.
 - **Policy changes.** CNs come from policy, so a new policy can change which
-  reports match a link even when the link itself is unchanged. Policy
-  revalidation re-evaluates every link's flag against the current policy and
-  rebuilds any link whose flag changes in the same atomic batch. A pass whose
-  policy was superseded while it ran applies nothing — no removals, no flag
-  changes, no revocations — and leaves the topology to the pass for the current
-  policy. The links it takes from up to down, or
-  removes while up, have their visas revoked the same way as a reported link
-  going down: the policy sweep alone would miss a visa committed under the new
-  policy just before the link went down, because its generation gate counts
-  that visa as current.
-- **Transit changes.** A policy pass first takes transit away from every node
-  the new policy no longer lists, under a short topology guard of its own and
-  before any step that can fail: an error later in the pass ends it with no
-  retry, so the router would otherwise keep routing through that node. It then
-  revokes every live visa whose recorded path passes through a node that is
-  not transit-capable. Transit the policy grants waits until the pass has
-  reconciled the links, because the new policy may remove a link of that
-  node; it is applied before the cut-off check below. The revocation checks
-  every visa against the transit set as it is, not against what changed, so a
-  later run finds whatever an earlier one missed. Startup runs it after
-  restoring the topology: a service that stopped between a policy install and
-  its pass restores a router with the new transit set, so no pass would see
-  the change (`restore_topology`,
+  reports match a link even when the link itself is unchanged. A policy
+  install is one operation on the control journal (docs/VS_CONTROL_JOURNAL.md,
+  "A policy install is one operation"): its plan re-evaluates every link's
+  flag against the candidate policy and its commit writes the edges and the
+  revoke record of every live visa whose recorded path crosses a link it
+  takes down or removes, or passes through a node no longer transit-capable;
+  its apply then updates the router and the transit set at once
+  (`apply_policy_links`). An install whose base policy is no longer current
+  is superseded before it reads node state, and changes nothing.
+- **Transit changes.** The install's commit carries the whole transit set,
+  so a withdrawal and a grant land together with the links they depend on,
+  and the revocation checks every visa against the transit set as it is,
+  not against what changed. Startup revokes the restored visas through a
+  node that is not transit-capable too (`restore_topology`,
   `visa_reconciler::revoke_visas_through_non_transit`;
   [#255](https://github.com/org-zpr/zl-zipline/issues/255)).
-- **A node the pass cut off gets nothing.** A policy pass pushes each node's
-  topology, services and re-authentication request from a detached task of
-  its own, so a slow node never delays the pass or the install queued behind
-  it. A node at the end of a link the pass took down, or a node with a link up
-  that a transit withdrawal left unreachable, with no route left from the node
-  the visa service docks on (`event_mgr::nodes_cut_off`), is sent nothing:
-  its VSS worker is stopped, and the node rejoins through its relay
-  (ZODE_LINKS.md J10). Pushing to it would only wait out each call's timeout
-  over a link that is gone (gate g101,
-  [#252](https://github.com/org-zpr/zl-zipline/issues/252); VISA_SERVICE.md,
+- **A node the install cut off gets nothing.** A node at the end of a link
+  the install took down, or a node with a link up that a transit withdrawal
+  left unreachable, with no route left from the node the visa service docks
+  on (`journal::install::nodes_cut_off`), has its registration forgotten and
+  its VSS worker stopped before the new policy is published, and the node
+  rejoins through its relay (ZODE_LINKS.md J10). Every other node's VSS
+  worker is nudged to send what the node should now hold, built when it
+  sends, so a slow node never delays the install
+  ([#252](https://github.com/org-zpr/zl-zipline/issues/252); VISA_SERVICE.md,
   "A policy pass never waits on a node's VSS").
-- **One topology operation at a time.** The visa service runs its topology
-  operations one at a time under a single lock, each held from the operation's
-  first read to its last local write, including the visa revocations that write
-  calls for. Those operations are: authentication and connect (from the policy
-  recheck to the link install), `open` (actor lookup to session persist), a
-  link-state report (from the call's arrival to the last revocation, so reports
-  a node pipelines on one handle apply in the order sent), a policy pass
-  (policy, live-node set and node validity through disconnecting invalid nodes,
-  link reconciliation and revocations), a disconnect (actor lookup to the last
-  state removal), and the startup restore. Policy installs commit under the same
-  lock, so the policy an operation reads stays current until it finishes.
-  Authentication can query trusted services, so it reads policy before taking
-  the lock. Under the lock it checks that the policy it was approved under is
-  still current, and refuses with `temporarilyUnavailable` if not; the node
-  retries. A call a node makes on its VS-API handle (connecting a newcomer,
-  `notifyDisconnect`, `registerVss`, a link-state report) rechecks under the lock
-  that the handle's session is still current, and is refused with `authRequired`
-  if a reconnect replaced it. A policy pass whose policy was replaced while it
-  refreshed actor attributes applies nothing: the newer policy's own pass does
-  the work. Node RPCs and event-queue sends run after the lock is released:
-  stopping a disconnected node's VSS worker, `setTopology`, and `ActorJoins`.
-  Visa issuance is the one path outside the lock. It is not a topology write,
-  and the commit-time route check above covers it.
+- **One topology operation at a time.** Every topology, link-state and
+  session write is an operation on the control journal's single applier:
+  authentication and connect, `open`, a link-state report, a topology
+  acknowledgement, a re-proposal, a policy install and a disconnect. Each
+  decides in its plan from the state the applier holds and commits in one
+  fenced transaction, so operations never interleave and none holds a lock
+  while it waits on the network. Authentication can query trusted services,
+  so it prepares before the queue; its plan checks that the policy it was
+  approved under is still current, and is superseded with
+  `temporarilyUnavailable` if not; the node retries. A call a node makes on
+  its VS-API handle names the session it was made in, and is refused with
+  `authRequired` if a reconnect replaced it. Link-state reports are ordered
+  by their sequence number within a session. Node RPCs run outside the
+  applier, on the node's VSS worker. Visa issuance is the one path outside
+  the journal: it is not a topology write, and the in-progress mark, scoped
+  to the links a report takes down, and the commit-time route check above
+  cover it.
 - **Lifetime.** Reports live in the visa service's memory. A node's reports go
   when it disconnects or is reset; after a reconnect, the new session's first
   report replaces them. After a visa-service restart every link is down until
@@ -483,11 +467,10 @@ to propose (ZODE_LINKS.md rule 13b, `vss_worker::proposed_links`). A relay
 link is always proposed, with `peer` unset when the address is unknown. A
 direct link is proposed only when both ends' addresses are known. If a lookup
 fails, the send fails and the topology is sent again later: no address is
-guessed. When a node's session starts, and again at its VSS worker's first
-topology sync (`vss_worker::send_topology`), its policy peers that have a live
-VSS connection get a new `setTopology`
-(`vsapi_worker::repropose_links_to_peers`), which names the node at its known
-address.
+guessed. When a node's session starts, and again after its first topology
+acknowledgement under a VSS registration, the topology refresh after that
+operation (`NodeTopologies::refresh`) gives its policy peers whose links
+changed a new topology version, which names the node at its known address.
 
 ---
 
@@ -590,12 +573,12 @@ Reverse-direction binding for symmetric visas is undefined and refused
 interface. `FwdPep.symmetric` exists in the schema; the code always sets
 `OneWay` with a `TODO: Not sure when to set this to symmetric`.
 
-On policy install, `visa_reconciler` re-checks each live visa via
-`recheck_visa_allowed`: denied → revoke; still allowed but the newly derived
+On policy install, the install's plan re-checks each live visa
+(`visa_mgr::visa_verdict`): denied → revoke; still allowed but the newly derived
 path differs from the stored one → **revoke**. Routes are never edited in place.
 A bootstrap visa is the exception: its path was stitched from the peering,
 not routed, so it is rechecked against the peering, not the route, and kept
-while the relay's topology still names the joiner (gate g94; see "Bootstrap
+while the relay's topology still names the joiner (operator decision, 2026-11-13; see "Bootstrap
 routing").
 
 ---
@@ -775,8 +758,8 @@ circularity, on demand
   an unconnected node never carries a joiner's traffic. Joining across more
   than one hop is deferred until the visa service runs on its own Zode.
 - **The peering is the authorization.** Minting bypasses policy evaluation,
-  and a policy sweep rechecks the visas against the peering, not the route
-  (gate g94).
+  and a policy install rechecks the visas against the peering, not the route
+  (operator decision, 2026-11-13).
 - **Short-lived.** They live 5 minutes. Once the joiner has authenticated, the
   visa service issues the joiner its own VS-API visas, which are routed like
   any visa and supersede the bootstrap pair (ZODE_LINKS.md J5a, J11). The
@@ -913,7 +896,19 @@ divert their traffic to the relay path — which it could also do by dropping
 packets on the link — but it cannot keep a link alive that its peer denies.
 ([#224](https://github.com/org-zpr/zl-zipline/issues/224))
 
-**Topology operations are serialized under one lock.** Every operation that
+**Topology operations were serialized under one lock (history).** Since the
+control journal (org-zpr/zl-zipline#354) the lock (`TopoOps`) is gone, and so
+is `PolicyMgr::bind_topology_lock`: every topology, link-state and session
+write is an operation on the journal's single applier, which decides in the
+operation's plan from the state it holds and commits in one fenced
+transaction, so the queue serializes operations and no caller holds a lock
+while it waits on the network (docs/VS_CONTROL_JOURNAL.md). A link-state
+report revokes the visas over the links it takes down in its own commit,
+under a mark scoped to those links. The promise, one rule a reviewer can
+check instead of a recheck after every await, is kept. The rest of this
+entry records the design the journal replaced.
+
+Every operation that
 reads policy, link, actor or session state to decide a topology, link-state or
 session write holds one lock (`TopoOps` in `topology_mgr.rs`) from its first read
 to its last write, revocations included. Every mutating `TopologyMgr` method takes
@@ -932,7 +927,9 @@ reports and policy installs.
 Rules that come with it:
 - Read policy, actor and session state only after taking the lock.
 - The lock is not re-entrant: a caller that holds it passes the guard down
-  (`disconnect_locked`, the authentication undo).
+  (the authentication undo). A disconnect runs on the control journal's
+  applier, which takes the lock itself, so a caller releases it before it
+  queues one (`docs/VS_CONTROL_JOURNAL.md`).
 - An operation holding it waits only on local state writes. It never waits on
   the visa request queue, a trusted service, an event-queue send or a node RPC:
   those can be slow, and can wait on another operation that wants the lock.
@@ -972,12 +969,15 @@ the direct link comes back, so moving it is left to its visa's expiry or a
 later optimization. Since #268, a direct link reported down is also proposed
 to its ends once more after `LINK_REPROPOSE_DELAY`, so a short outage heals
 without a policy install. Only new visas take the link when it comes back.
+A loss counts even when the Zode's `down` report was replaced by a later `up`
+before it was sent: each report entry names the link's last loss (`lost`,
+ZODE_LINKS.md "Reporting contract"), and a newer one revokes as a `down` does.
 ([#224](https://github.com/org-zpr/zl-zipline/issues/224),
 [#268](https://github.com/org-zpr/zl-zipline/issues/268))
 
 **An unreported link counts as down.** #224 let an end that had never reported
-agree, so that links kept working until nodes reported (operator decision on
-pd gate g43). Once Zodes report
+agree, so that links kept working until nodes reported (operator decision,
+2026-11-11). Once Zodes report
 ([#250](https://github.com/org-zpr/zl-zipline/issues/250)), that rule only
 lets a link be routed before anyone has seen it come up, so it is gone: an end
 with no report agrees to none of its links (ZODE_LINKS.md rule 14). After a
@@ -1039,7 +1039,10 @@ They did, in [#256](https://github.com/org-zpr/zl-zipline/issues/256): zplc
 0.21.0 and a visa-service minimum of 0.21.0, together with the enforcement
 ([#255](https://github.com/org-zpr/zl-zipline/issues/255)).
 
-**A policy pass withdraws transit at once and grants it late.** Taking transit
+**A policy pass withdraws transit at once and grants it late** (history:
+since the control journal, org-zpr/zl-zipline#354, an install commits the
+whole transit set with its links in one transaction, so the order below no
+longer arises). Taking transit
 away can only remove routes, so it is applied first, before anything in the
 pass can fail. Granting it before the links are reconciled could build a route
 through the node over a link the new policy has removed, so a grant waits for
@@ -1053,6 +1056,13 @@ review)
 
 Implemented:
 
+- **Topology writes on the control journal**
+  ([org-zpr/zl-zipline#354](https://github.com/org-zpr/zl-zipline/issues/354)):
+  joins, connects, disconnects, link-state reports, topology
+  acknowledgements, re-proposals and policy installs are operations on one
+  applier, each committed in one fenced transaction with the revocations it
+  causes; the topology operation lock is gone (docs/VS_CONTROL_JOURNAL.md).
+
 - **Node-side topology** drives Zode links
   ([#250](https://github.com/org-zpr/zl-zipline/issues/250), see
   [ZODE_LINKS.md](ZODE_LINKS.md) "Implementation status").
@@ -1060,7 +1070,7 @@ Implemented:
   ([#252](https://github.com/org-zpr/zl-zipline/issues/252)): every Zode gets
   a VS-API session over its initial link, so each receives `setTopology` and
   reports its own links. Bootstrap visas are requested on demand (see
-  "Bootstrap routing"), `Link.visas` is gone, and a policy pass sends nothing
+  "Bootstrap routing"), `Link.visas` is gone, and a policy install sends nothing
   to a node it cut off. `zode-link-test.sh` runs the join and the rejoin in
   netns, and `zode-join-test.sh` two joiners at once (#254).
 - **Observed substrate addresses**
@@ -1072,7 +1082,7 @@ Implemented:
   the relay's next topology carries it as `Link.peer`.
 - **Non-transit routing in the visa service**
   ([#255](https://github.com/org-zpr/zl-zipline/issues/255)). Routes pass only
-  through nodes in `Policy.transitNodes` (see "Path computation"). A policy pass
+  through nodes in `Policy.transitNodes` (see "Path computation"). A policy install
   and startup revoke the visas through a node that is not transit-capable (see
   "Policy changes" and "Transit changes" under "Link-state reports").
 - **Peerings without a substrate address**
@@ -1164,15 +1174,15 @@ distributes next hops **per visa** instead. Nodes hold no routing table at all.
 | Route-constraint evaluator (unimplemented) | `libeval/src/eval_route.rs` |
 | Graph, Dijkstra, all-paths DFS, route cache, link up/down flag, transit set | `visaservice/vs/src/router.rs` |
 | `Policy.transitNodes` loaded (`is_transit_node`) | `visaservice/libeval/src/policy.rs` |
-| Transit in a policy pass (`withdraw_policy_transit`, `apply_policy_transit`) and at startup (`restore_topology`); revoking visas through a non-transit node | `vs/src/event_mgr.rs`, `vs/src/main.rs`, `vs/src/visa_reconciler.rs` (`revoke_visas_through_non_transit`) |
-| A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); re-proposal on session start and on a VSS worker's first topology sync (`send_topology`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/vsapi_worker.rs` (`repropose_links_to_peers`) |
-| Link-state snapshots, the both-ends rule, failed pairs (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, handled in `vs/src/vsapi_worker.rs` (`report_link_states`), revocation in `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
+| Transit in a policy install (`LinkPlan`, `apply_policy_links`) and at startup (`restore_topology`); revoking visas through a non-transit node | `vs/src/journal/install.rs`, `vs/src/topology_mgr.rs`, `vs/src/visa_reconciler.rs` (`revoke_visas_through_non_transit`) |
+| A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); topology versions and their refresh after each applied operation (`NodeTopologies`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/node_topology.rs` |
+| Link-state snapshots, the both-ends rule, failed pairs (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, decoded in `vs/src/vsapi_worker.rs` (`report_link_states`) and applied as an operation in `vs/src/journal/link_state.rs`, which revokes the visas over the links it takes down in its commit; at startup `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
 | Live graph, persistence, policy revalidation | `vs/src/topology_mgr.rs`, `vs/src/db/link.rs` |
 | DNS resolution of substrate hostnames | `vs/src/policy_mgr.rs` (`PolicyResolver`) |
 | Docking-node resolution, route selection, `NoRoute` | `vs/src/visa_policy.rs` |
 | Path orientation, per-node visa actualization, re-check | `vs/src/visa_mgr.rs` |
-| Bootstrap visas for a joining peer (`requestBootstrapVisas`) | `vs/src/visa_bootstrap.rs`, `vs/src/visa_mgr.rs` (`mint_bootstrap_visa`) |
-| Policy-pass pushes; nodes cut off by a removed link | `vs/src/event_mgr.rs` (`push_policy_to_nodes`, `nodes_cut_off`) |
+| Bootstrap visas for a joining peer (`requestBootstrapVisas`) | `vs/src/visa_bootstrap.rs`, `vs/src/journal/bootstrap.rs`, `vs/src/visa_mgr.rs` (`bootstrap_visa`) |
+| A policy install's pushes; nodes cut off by a removed link | `vs/src/journal/install.rs` (`push_policy_to_nodes`, `nodes_cut_off`) |
 | Node: the relay's request and the joiner's hand-off (ZDP 146) | `core/adapter/ph/src/bootstrap_handoff.rs` |
 | Link install on node connect | `vs/src/vsapi_worker.rs` |
 | `setTopology` send path | `vs/src/vss_worker.rs` |

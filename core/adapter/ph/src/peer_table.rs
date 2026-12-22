@@ -495,7 +495,7 @@ impl PeerTable {
     /// `link_id`, leaving the peer entry in place. A Zode link refused at
     /// `KeyingDone` does this while it finishes closing, so its owner's
     /// redial from the same address starts a new link (ZODE_LINKS.md rules
-    /// 3 and 6, gate g120).
+    /// 3 and 6, operator decision, 2026-11-13).
     pub fn unmap_substrate_addr(&self, link_id: LinkId) {
         if let Some(key) = self.inspect(link_id, |p| (p.substrate_addr, p.interface_addr)) {
             self.unmap_key(&key, link_id);

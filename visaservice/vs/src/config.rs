@@ -135,7 +135,7 @@ pub const LOGIN_POLICY_CHANGED_RETRY_SECS: u32 = 1;
 /// `down`, before it sends `setTopology` to both ends again so the owner makes one more
 /// attempt (zl-zipline#268; ZODE_LINKS.md rules 6, 13 and 13a).
 ///
-/// Why 5 s (operator, pd gate g149 q2):
+/// Why 5 s (operator decision, 2026-11-16):
 /// - A silent link is reported only once the Zodes' keep-alive gives up (3 s period, three
 ///   misses: about 9-12 s), but a closed connection is reported at once. Waiting keeps the
 ///   retry from landing in the same instant as the fault.
@@ -153,7 +153,7 @@ pub const LINK_REPROPOSE_DELAY: Duration = Duration::from_secs(5);
 /// with it the services it provides), its router node, its VSS worker, its visas and its
 /// managed address (zl-zipline#284; ZODE_LINKS.md "Loss").
 ///
-/// Why 10 s (operator, pd gate g193 q3):
+/// Why 10 s (operator decision, 2026-11-19):
 /// - A crashed Zode is noticed only once its peers' keep-alive gives up (about 9-12 s).
 ///   With this grace and a DNS cache period of 30 s on top, a crashed service stops
 ///   resolving within about 52 s, inside the 60 s the DNS demo allows. A 15 s grace would
@@ -247,6 +247,19 @@ pub const DENY_LOG_SIZE: usize = 500;
 /// new policy generation before it is revoked.
 pub const DEFAULT_REAUTH_DEADLINE_SECS: u64 = 300;
 
+/// The longest `reauth_deadline` the config accepts (zl-zipline#365): a
+/// hundred years. A policy install stamps its deadline as Unix milliseconds
+/// in its commit, so a value too long to stamp would stop the journal; this
+/// bound keeps every stamp far inside that range, and is longer than any
+/// window an operator means.
+pub const MAX_REAUTH_DEADLINE_SECS: u64 = 100 * 365 * 24 * 3600;
+
+/// Default for the `refresh_cap` setting: how many attribute refreshes the
+/// housekeeper keeps in flight to one trusted service at once. At 20 ms a
+/// lookup that is about 400 a second, which keeps 10,000 actors with 60-second
+/// attribute lifetimes fresh.
+pub const DEFAULT_REFRESH_CAP: usize = 8;
+
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields, default)]
 pub struct VSConfig {
@@ -309,8 +322,14 @@ pub struct CoreSection {
 
     /// Seconds a connected actor has, after a policy install, to
     /// re-authenticate under the new policy generation before it is revoked
-    /// (zipline#123). Default [DEFAULT_REAUTH_DEADLINE_SECS].
+    /// (zipline#123). Default [DEFAULT_REAUTH_DEADLINE_SECS], at most
+    /// [MAX_REAUTH_DEADLINE_SECS].
     pub reauth_deadline: Option<u64>,
+
+    /// How many attribute refreshes the housekeeper keeps in flight to one
+    /// trusted service at once (`docs/VS_CONTROL_JOURNAL.md`, "Attribute
+    /// refresh"). Default [DEFAULT_REFRESH_CAP]; 0 is refused.
+    pub refresh_cap: Option<usize>,
 }
 
 impl Default for VSConfig {
@@ -335,11 +354,17 @@ impl Default for CoreSection {
             ts_secrets_dir: Some(PathBuf::from(".")),
             oidc_refresh_seconds: None,
             reauth_deadline: Some(DEFAULT_REAUTH_DEADLINE_SECS),
+            refresh_cap: Some(DEFAULT_REFRESH_CAP),
         }
     }
 }
 
 impl VSConfig {
+    /// The refresh cap per trusted service ([CoreSection::refresh_cap]).
+    pub fn refresh_cap(&self) -> usize {
+        self.core.refresh_cap.unwrap_or(DEFAULT_REFRESH_CAP).max(1)
+    }
+
     /// Load configuration from a file. Relative paths in the file resolve
     /// relative to the directory containing the file, not the CWD.
     pub fn from_file(path: &std::path::Path) -> Result<Self, ServiceError> {
@@ -350,7 +375,23 @@ impl VSConfig {
         if let Some(base) = path.parent() {
             cfg.resolve_paths(base);
         }
+        cfg.check_ranges()?;
         Ok(cfg)
+    }
+
+    /// Refuse a setting outside the range the service can use: a
+    /// `reauth_deadline` beyond [MAX_REAUTH_DEADLINE_SECS], or a
+    /// `refresh_cap` of 0, which would never refresh an attribute.
+    fn check_ranges(&self) -> Result<(), ServiceError> {
+        if self.core.refresh_cap == Some(0) {
+            return Err(ServiceError::Param("refresh_cap must be at least 1".into()));
+        }
+        match self.core.reauth_deadline {
+            Some(secs) if secs > MAX_REAUTH_DEADLINE_SECS => Err(ServiceError::Param(format!(
+                "reauth_deadline {secs} is longer than the longest allowed, {MAX_REAUTH_DEADLINE_SECS} seconds"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Rebase every relative path setting onto `base` (the config file's
@@ -493,6 +534,40 @@ mod test {
         std::fs::write(&cfg_path, contents).unwrap();
         let cfg = VSConfig::from_file(&cfg_path).unwrap();
         (cfg, dir)
+    }
+
+    // A `reauth_deadline` too long to stamp as a deadline is refused at load
+    // (zl-zipline#365): stamped in the policy install's commit it stopped
+    // the journal, or panicked. The longest one allowed loads.
+    #[test]
+    fn test_a_reauth_deadline_out_of_range_is_refused_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("vs.toml");
+        for secs in [MAX_REAUTH_DEADLINE_SECS + 1, u64::MAX] {
+            std::fs::write(&cfg_path, format!("[core]\nreauth_deadline = {secs}\n")).unwrap();
+            assert!(
+                VSConfig::from_file(&cfg_path).is_err(),
+                "reauth_deadline = {secs} was loaded"
+            );
+        }
+        let (cfg, _dir) = load_from_temp_dir(&format!(
+            "[core]\nreauth_deadline = {MAX_REAUTH_DEADLINE_SECS}\n"
+        ));
+        assert_eq!(cfg.core.reauth_deadline, Some(MAX_REAUTH_DEADLINE_SECS));
+    }
+
+    /// The refresh cap per trusted service defaults to 8, is read from the
+    /// config, and 0 is refused at load.
+    #[test]
+    fn test_the_refresh_cap_is_configured_and_never_zero() {
+        assert_eq!(VSConfig::default().refresh_cap(), DEFAULT_REFRESH_CAP);
+        assert_eq!(DEFAULT_REFRESH_CAP, 8);
+        let (cfg, _dir) = load_from_temp_dir("[core]\nrefresh_cap = 3\n");
+        assert_eq!(cfg.refresh_cap(), 3);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("vs.toml");
+        std::fs::write(&cfg_path, "[core]\nrefresh_cap = 0\n").unwrap();
+        assert!(VSConfig::from_file(&cfg_path).is_err());
     }
 
     // Relative path fields in the config file must resolve relative to the

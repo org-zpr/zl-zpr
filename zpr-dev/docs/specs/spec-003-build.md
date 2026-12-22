@@ -691,8 +691,8 @@ the Zodes work merged, the pinned core kept `ph node`, `ph adapter` and the
 adapter-docked scripts, while `feature/zodes` deleted them and added their
 Zode ports, so for a while each core ran only the optional scripts it
 carried. Once #237 merged `feature/zodes`, no core had the adapter-docked
-scripts, and every build recorded seven permanent skips. Gate g223 q12's
-follow-up removed them and the optional list: every listed script is now
+scripts, and every build recorded seven permanent skips. The follow-up to an
+operator decision of 2026-11-20 removed them and the optional list: every listed script is now
 required, and a core missing one fails the tier instead of recording a skip
 that hides lost coverage.
 ([zl-zipline#234](https://github.com/org-zpr/zl-zipline/issues/234))
@@ -705,7 +705,7 @@ the `Commands:` section of `ph --help` and reads `ph zode --help`; a `ph`
 that does not list `zode`, or any `--help` that exits non-zero, is not
 clean, and the error says why: a check that cannot run must not report a
 pass. For a while it also accepted `node`, a dev-tool concession to cores
-from before the Zodes merge (operator, gate g167 q12); that was dropped once
+from before the Zodes merge (operator decision, 2026-11-18); that was dropped once
 no buildable commit had `ph node`, and a `ph` that lists only `node` is now
 refused.
 ([zl-zipline#234](https://github.com/org-zpr/zl-zipline/issues/234),
@@ -722,8 +722,6 @@ whatever they launch. The first Zodes build green on `unit`, `netns`
 ([zl-zipline#235](https://github.com/org-zpr/zl-zipline/issues/235))
 
 ### 9.5 Live dashboard (`--exciting`)
-
-From pd plan p107.
 
 **Events and listeners.** The build reports progress as events (phases,
 steps, each output line, the messages a person reads, and a final `Done`)

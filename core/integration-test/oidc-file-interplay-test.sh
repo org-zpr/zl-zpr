@@ -35,13 +35,13 @@
 #      code.
 #
 # Refresh cycles are driven deterministically through the admin API:
-# `vs-admin services --id happyfile --flush` records a revocation obligation,
-# whose reconciler pass reconciles stale or TTL-expired trusted attributes on
-# actors behind live visas (vs/src/event_mgr.rs). The final cycle first
-# waits out happyfile's expiration_seconds (90 s, chosen to exceed the
-# visa service's 60 s MIN_ATTRIBUTE_TTL while keeping this wait bounded),
-# so the TTL-expiry path is exercised too, not just the revision-moved
-# path.
+# `vs-admin services --id happyfile --flush` makes every actor's happyfile
+# attributes unknown, and the visa service's refresher re-queries them
+# before the change deadline (vs/src/attr_refresh.rs, zl-zipline#360). The
+# final leg waits out happyfile's expiration_seconds (90 s, chosen to
+# exceed the visa service's 60 s MIN_ATTRIBUTE_TTL while keeping this wait
+# bounded) with no flush, so the refresh ahead of expiry is exercised too,
+# not just the flushed path.
 #
 # The admin surface is the ZPR-address-keyed actor API (zipline#31):
 # `vs-admin actors --addr` returns the descriptor with attrs. Assertions go
@@ -128,36 +128,46 @@ function assert_user_actor() {
   return "$RESULT"
 }
 
-# What the visa service logs once a reconciler pass has refreshed the
-# actors behind live visas, and when it then re-checks the visas
-# (vs/src/event_mgr.rs, the visa sweep; zl-zipline#289).
-ACTORS_REFRESHED='reconcile: actors refreshed=[1-9]'
-VISA_SWEEP='visa sweep vinst=[0-9]+: '
+# What the visa service logs when a flush has made happyfile's attributes
+# unknown (vs/src/journal/notice.rs), and when it commits a refresh of an
+# actor (vs/src/journal/refresh.rs; zl-zipline#360): one enrichment, which
+# asks every queryable service, happyfile included, so the line names no
+# service. A refresh commit re-checks the actor's visas and names those it
+# revoked.
+HAPPYFILE_FLUSHED='attributes from happyfile changed for every actor\(s\)'
+HAPPYFILE_REFRESHED='refreshed [^ ]+ enriched at .* visas revoked \(journal position'
 
-# Drive one deterministic refresh cycle: flush happyfile's file store
-# (a revocation obligation: reconcile stale or TTL-expired attributes on
-# actors behind live visas). Wait for the visa service to refresh an actor
-# and to re-check the visas, and assert that the re-check revoked none and
-# failed or skipped as unresolved none: the lazy visa survives the
-# refresh.
-function refresh_cycle() {
-  local REFRESHES SWEEPS
-  # Let earlier reconciler passes (a login's) finish first, so their refresh
-  # and sweep lines are not taken for the flush's.
-  settle_sweeps vs.log "$VISA_SWEEP"
-  REFRESHES=$(log_count vs.log "$ACTORS_REFRESHED")
-  SWEEPS=$(log_count vs.log "$VISA_SWEEP")
-  vs_admin services --id happyfile --flush
-  wait_log_after 10 vs.log "$ACTORS_REFRESHED" "$REFRESHES" "the visa service refreshes zb's actor" || return 1
-  wait_log_after 10 vs.log "$VISA_SWEEP" "$SWEEPS" "the visa service re-checks the visas" || return 1
-  if grep -E -- "$VISA_SWEEP" vs.log | tail -n 1 \
-    | grep -qE ' revoked=0 .*skipped_unresolved=0 .*failed=0$'; then
-    echo "assertion OK: the re-check revokes no visa and fails on none"
+# Assert that no refresh the visa service committed after the first $2 of
+# them revoked a visa: the lazy visa survives the refreshes ($1 is the
+# phase label). Every refresh since the baseline is checked, not only the
+# last, so an unrelated actor's later refresh cannot hide a revocation.
+function assert_refresh_kept_visas() {
+  local REVOKING
+  REVOKING=$(grep -E -- "$HAPPYFILE_REFRESHED" vs.log | tail -n "+$(($2 + 1))" | grep -vE ' 0 visas revoked' || true)
+  if [[ -z "$REVOKING" ]]; then
+    echo "assertion OK: $1: the refreshes revoke no visa"
   else
-    echo "ASSERTION FAILED: the re-check revoked, could not resolve or failed on a visa:"
-    grep -E -- "$VISA_SWEEP" vs.log | tail -n 1
+    echo "ASSERTION FAILED: $1: a refresh revoked a visa:"
+    echo "$REVOKING"
     return 1
   fi
+}
+
+# Drive one deterministic refresh cycle: flush happyfile's file store,
+# which makes zb's happyfile attributes unknown. Wait for the visa service
+# to take the flush and to refresh the actor, and assert that the refresh
+# revoked no visa.
+function refresh_cycle() {
+  local FLUSHES REFRESHES
+  # Let earlier refreshes (a login's) settle first, so theirs are not taken
+  # for the flush's.
+  settle_sweeps vs.log "$HAPPYFILE_REFRESHED"
+  FLUSHES=$(log_count vs.log "$HAPPYFILE_FLUSHED")
+  REFRESHES=$(log_count vs.log "$HAPPYFILE_REFRESHED")
+  vs_admin services --id happyfile --flush
+  wait_log_after 10 vs.log "$HAPPYFILE_FLUSHED" "$FLUSHES" "the visa service takes the flush" || return 1
+  wait_log_after 10 vs.log "$HAPPYFILE_REFRESHED" "$REFRESHES" "the visa service refreshes zb's actor" || return 1
+  assert_refresh_kept_visas "flush" "$REFRESHES"
 }
 
 if [[ "$PASS" == 0 ]]; then
@@ -178,7 +188,7 @@ fi
 #
 
 if [[ "$PASS" == 0 ]]; then
-  echo "== 3. refresh cycle 1 (happyfile flush, reconcile)"
+  echo "== 3. refresh cycle 1 (happyfile flush, refresh)"
   refresh_cycle || PASS=1
   assert_user_actor "after refresh 1" || PASS=1
 fi
@@ -193,19 +203,28 @@ if [[ "$PASS" == 0 ]]; then
   assert_user_actor "after refresh 2" || PASS=1
 fi
 
-# TTL leg: wait out happyfile's expiration_seconds so the next reconcile
-# takes the TTL-expired path rather than the revision-moved one, then
-# assert again and check that zb still reaches Web. The lazy visa is
-# bounded by happyfile's TTL, so it has expired by now. While a stream
-# bound before the expiry still outlives it (zl-zipline#274), this ping
-# rides that stream, and the actor assertions (the lazy tag's expiry
-# included) are the evidence. Once ph drops an expired visa's streams, the
-# ping needs a new lazy visa, which only the refreshed attributes can get.
+# TTL leg: wait out happyfile's expiration_seconds with no flush. The visa
+# service refreshes the attributes of an actor behind a live visa ahead of
+# their expiry, so the lazy tag never expires: assert that it refreshed,
+# that the refresh revoked no visa, and that zb still reaches Web. The
+# lazy visa granted at login is bounded by happyfile's TTL, so it has
+# expired by now. While a stream bound before the expiry still outlives it
+# (zl-zipline#274), this ping rides that stream, and the actor assertions
+# (the lazy tag's expiry included) are the evidence. Once ph drops an
+# expired visa's streams, the ping needs a new lazy visa, which only the
+# refreshed attributes can get.
 if [[ "$PASS" == 0 ]]; then
-  echo "== 5. waiting out happyfile's TTL (${HAPPYFILE_TTL}s + slack), then refresh"
+  echo "== 5. waiting out happyfile's TTL (${HAPPYFILE_TTL}s + slack) with no flush"
+  REFRESHES=$(log_count vs.log "$HAPPYFILE_REFRESHED")
   sleep $((HAPPYFILE_TTL + 5))
-  refresh_cycle || PASS=1
-  assert_user_actor "after the TTL-expired refresh" || PASS=1
+  if log_count_above vs.log "$HAPPYFILE_REFRESHED" "$REFRESHES"; then
+    echo "assertion OK: the visa service refreshed zb's actor ahead of expiry"
+  else
+    echo "ASSERTION FAILED: no happyfile refresh while the TTL ran out"
+    PASS=1
+  fi
+  assert_refresh_kept_visas "ahead of expiry" "$REFRESHES" || PASS=1
+  assert_user_actor "after the refresh ahead of expiry" || PASS=1
   zode_ping zb "$RELAY_ZPR_ADDR" "zb still reaches Web" || PASS=1
 fi
 
