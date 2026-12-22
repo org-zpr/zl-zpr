@@ -264,6 +264,14 @@ fn wrong_type_err() -> redis::RedisError {
     )
 }
 
+/// The error a real server returns for an HSET with no field.
+fn empty_hset_err() -> redis::RedisError {
+    redis::make_extension_error(
+        "ERR".to_string(),
+        Some("wrong number of arguments for 'hset' command".to_string()),
+    )
+}
+
 impl Entry {
     #[allow(dead_code)]
     fn new(value: FakeDbValue) -> Self {
@@ -442,6 +450,14 @@ impl FakeDb {
                 }
             }
         }
+        // ValKey refuses an HSET with no field as it is queued, and then runs
+        // none of the transaction.
+        let has_empty_hset = ops.iter().any(
+            |op| matches!(op, DbOp::HSetMultiple { field_values, .. } if field_values.is_empty()),
+        );
+        if has_empty_hset {
+            return Err(empty_hset_err());
+        }
         // EXEC runs every queued command even when one fails (a key of the
         // wrong type), and reports the failure after: so does this.
         let mut failed = Ok(());
@@ -542,11 +558,16 @@ impl FakeDb {
         }
     }
 
+    /// Set several hash fields without taking the outer lock (caller holds
+    /// it). No field at all is an error that writes nothing, as in ValKey.
     async fn hset_multiple_with_lock(
         &self,
         key: &str,
         field_values: &[(String, String)],
     ) -> DbResult<()> {
+        if field_values.is_empty() {
+            return Err(empty_hset_err());
+        }
         self.remove_if_expired(key);
         let entry = self
             .store
@@ -1710,6 +1731,26 @@ mod test {
         hold(&db, &[], &["h", "s"]).await;
         db.del("h").await.unwrap();
         db.del("s").await.unwrap();
+        assert_eq!(land(&db).await, Fenced::Landed);
+    }
+
+    /// An HSET with no field is refused, as ValKey refuses it: it writes
+    /// nothing, makes no empty hash, and lets the commit land.
+    #[tokio::test]
+    async fn test_held_commit_and_a_refused_empty_hset() {
+        let db = store_with_each_kind().await;
+        hold(&db, &[], &["h", "none"]).await;
+        assert!(db.hset_multiple("h", &[]).await.is_err());
+        assert!(db.hset_multiple("none", &[]).await.is_err());
+        // In a pipeline it is refused as it is queued, so no op applies.
+        let del = DbOp::Del("h".to_string());
+        let empty = DbOp::HSetMultiple {
+            hash_key: "none".to_string(),
+            field_values: vec![],
+        };
+        assert!(db.atomic_pipeline(&[del, empty]).await.is_err());
+        assert!(db.exists("h").await.unwrap());
+        assert!(!db.exists("none").await.unwrap());
         assert_eq!(land(&db).await, Fenced::Landed);
     }
 }
