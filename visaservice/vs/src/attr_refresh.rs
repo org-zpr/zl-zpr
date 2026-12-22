@@ -22,7 +22,9 @@
 //! in flight ([crate::config::VSConfig::refresh_cap]), and at most one per
 //! actor, so a burst of nudges for an actor gives one refresh. A refresh
 //! that fails is retried with backoff, from [BACKOFF_MIN] doubling to
-//! [BACKOFF_MAX]; until a later one succeeds, the actor is unknown.
+//! [BACKOFF_MAX]; until a later one succeeds, the actor is unknown. A retry
+//! goes before the other nudged actors if its own was nudged, else before
+//! the rest of the scan's, until the next scan.
 //!
 //! An entry leaves its queue before its actor is judged, and an actor that
 //! still needs a refresh is always in a place that will act on it: a queue,
