@@ -1005,6 +1005,29 @@ restart the affected Zodes: the
   hairpins or policy declares their LAN addresses; otherwise they use the
   relay.
 
+### Fewer than two CPUs: refuse on Windows, warn elsewhere
+
+Operator decision, 2026-12-14
+([zl-zipline#363](https://github.com/org-zpr/zl-zipline/issues/363)). `ph`
+counts its usable CPUs right after it sets up logging, before it reads keys or
+creates the TUN, the async runtime or the fastpath threads
+(`core/adapter/ph/src/cpu_check.rs`). Below 2 CPUs:
+
+- **Windows: an ERROR in the log, and `ph` exits with a failure.** With one
+  CPU a Zode livelocks there: the management plane freezes shortly after the
+  TLS handshake with the visa service, its pings time out, the link is ended,
+  and the Zode starts over without saying why. Giving a single-CPU Windows VM
+  2 cores on one socket ended the loop. The suspected cause, a re-register loop
+  between tokio and mio's Windows backend, is unverified.
+- **Every other system: a WARN, and `ph` runs.** On Linux, five integration
+  scripts (`zode-join`, `zode-ping`, `zode-link`, `zode-rejoin`,
+  `zode-relay-restart`) passed with every `ph` pinned to one CPU, with the same
+  durations and ping errors as unpinned runs. macOS is untested.
+
+If the CPU count cannot be read, `ph` warns and runs. Known limit: on Windows
+the count may be too high when a process affinity mask or a job object limits
+the process, so such a process can pass the check with one usable CPU.
+
 ### Deferred
 
 Out-of-scope items from the Windows and macOS adapter and node plans, and

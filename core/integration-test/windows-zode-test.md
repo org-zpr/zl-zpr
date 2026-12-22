@@ -76,9 +76,11 @@ Windows VM:
 * The VM must expose **more than one logical CPU** to Windows — check with
   `(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors`.
   libvirt presents vCPUs as sockets by default and Windows 11 *Home* uses
-  only one socket, leaving 1 usable CPU; `ph` then livelocks (a tokio/mio
-  re-register loop starves the fastpath — the management side goes silent
-  for 13–25 s right after the VSAPI TLS handshake). libvirt fix:
+  only one socket, leaving 1 usable CPU. `ph` refuses to start below
+  2 CPUs on Windows, because it livelocks there: the management side goes
+  silent for 13–25 s right after the VSAPI TLS handshake (the suspected
+  cause, a tokio/mio re-register loop, is unverified). See
+  `docs/SYSTEM_OVERVIEW.md`, "Fewer than two CPUs". libvirt fix:
   `<topology sockets='1' cores='4'/>` in the domain XML.
 
 ## 1. Linux side: the relay and the visa service

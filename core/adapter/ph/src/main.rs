@@ -28,6 +28,7 @@ mod classifier;
 mod compress;
 mod config;
 mod counters;
+mod cpu_check;
 mod defs;
 mod example_config;
 mod fastpath;
@@ -88,6 +89,7 @@ mod fake_vs;
 
 use assembly::{Assembly, SelfAddressError};
 use capture_worker::CaptureWorker;
+use cpu_check::{CpuCheck, MIN_CPUS, cpu_check};
 use fastpath::FastpathWorkerConfig;
 use flow_control::FlowControl;
 use km_multiplexor::KmState;
@@ -133,6 +135,34 @@ fn main() -> ExitCode {
     // set up logging
     //
     let (reload_handle, logging_map) = logging::initialize(&mut config.logging);
+
+    //
+    // check the number of CPUs, before setting anything up (see [cpu_check])
+    //
+    match std::thread::available_parallelism() {
+        Ok(cpus) => match cpu_check(cpus.get(), std::env::consts::OS) {
+            CpuCheck::Ok => {}
+            CpuCheck::Warn => warn!(
+                target: STARTUP,
+                "found only {cpus} usable CPU: this is UNSUPPORTED and ph may stall; \
+                 give this host or VM at least {MIN_CPUS} CPUs"
+            ),
+            CpuCheck::Refuse => {
+                error!(
+                    target: STARTUP,
+                    "refusing to start: found only {cpus} usable CPU, and ph needs at least \
+                     {MIN_CPUS} on Windows; give this host or VM {MIN_CPUS} or more CPUs \
+                     (on a VM, as cores on one socket)"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        // Never refuse on an unknown count.
+        Err(e) => warn!(
+            target: STARTUP,
+            "cannot tell how many CPUs ph can use: {e}; it needs at least {MIN_CPUS}"
+        ),
+    }
 
     info!(target: STARTUP, "starting with PID {}", process::id());
 
