@@ -39,8 +39,7 @@ The service has answered these case by case: detached writes, undo records,
 post-commit hooks, a recheck before each commit, ordering locks between
 paths, a renewal marker, worker generations, and a durable ledger for visa
 revocations. Each answer is local, each brings its own rules, and the locks
-come with a lock order that every path must respect. Issues
-org-zpr/zl-zipline#350 and org-zpr/zl-zipline#323 list places still open.
+come with a lock order that every path must respect. 
 This document replaces the case-by-case approach with one model.
 
 ## The principle
