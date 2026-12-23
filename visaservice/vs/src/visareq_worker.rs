@@ -34,7 +34,7 @@ use libeval::route::Route;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use zpr::vsapi_types::{DenyCode, PacketDesc, Visa};
 
 use crate::assembly::Assembly;
@@ -72,7 +72,24 @@ pub struct VisaRequestJob {
     response_chan: oneshot::Sender<VisaRequestResult>,
 }
 
-// Visa requests come into the arena where they are processed by workers.
+/// Visa requests come into the arena where they are processed by workers, up to
+/// `max_concurrent` at a time.
+///
+/// A panic in one request's job ends that request only: it is logged, and the
+/// requester gets an error at once, because the dropped job closes its response
+/// channel. The next requests are answered as usual.
+///
+/// This does not keep a service running whose shared state a panic broke. A panic
+/// that holds a lock poisons it, and what needs that lock then panics too:
+/// - The in-progress mark ([crate::journal::mark]): the job's own [Reading] takes
+///   the lock again as the panic drops it, which aborts the process. The journal's
+///   applier takes it too, and it is a critical task: its panic stops the service
+///   ([crate::listeners::supervise]).
+/// - The visa store and the refresher's queue: the housekeeper, also a critical
+///   task, takes both, the store at every scan ([crate::attr_refresh::SCAN_PERIOD]).
+/// - The grant horizons and the quarantine list of [crate::visa_mgr::VisaMgr]: no
+///   critical task is sure to take them, so nothing that can panic may run under
+///   them. Today only map and set operations do.
 pub async fn launch_arena(
     asm: Arc<Assembly>,
     incoming: mpsc::Receiver<VisaRequestJob>,
@@ -83,7 +100,19 @@ pub async fn launch_arena(
     // TODO: This looks slick but we may want to know when we are under pressure.
     stream
         .for_each_concurrent(max_concurrent, |job| {
-            tokio::spawn(process_visa_request_job(asm.clone(), job)).map(|r| r.unwrap())
+            // Copied out before the job is moved, to name the request if it panics.
+            let requesting_node = job.requesting_node;
+            let five_tuple = job.packet_desc.five_tuple;
+            tokio::spawn(process_visa_request_job(asm.clone(), job)).map(move |ended| {
+                if let Err(e) = ended {
+                    error!(target: VREQ,
+                        "visa request from node {} for flow {} failed: {}",
+                        requesting_node,
+                        describe_five_tuple(&five_tuple),
+                        e
+                    );
+                }
+            })
         })
         .await;
 }
@@ -1206,6 +1235,40 @@ mod tests {
         assert_eq!(denies[0].dest_port, 80);
         assert_eq!(denies[0].deny_code, "NoMatch");
         assert_eq!(denies[0].count, 1);
+
+        arena.abort();
+    }
+
+    /// A request whose job panics is answered with an error at once, not left to
+    /// time out, and the arena answers the next request, here with its only worker.
+    #[tokio::test]
+    async fn a_panicking_request_fails_alone() {
+        let (vreq_tx, vreq_rx) = mpsc::channel(8);
+        let asm = Arc::new(new_assembly_for_tests(Some(vreq_tx)).await);
+        let arena = tokio::spawn(launch_arena(asm.clone(), vreq_rx, 1));
+        let request_from = async |node: IpAddr| {
+            let packet =
+                PacketDesc::new_tcp("fd5a:5052:3000::1", "fd5a:5052:3000::2", 12345, 80).unwrap();
+            let reading = asm.journal.mark.read();
+            request_visa_wait_response(&asm, &node, packet, reading, Duration::from_secs(5)).await
+        };
+
+        let panicking_node: IpAddr = "fd5a:5052::383a".parse().unwrap();
+        race_gate::arm_panic(panicking_node, race_gate::Point::BeforeRequest);
+        let failed = request_from(panicking_node).await;
+        race_gate::disarm(&panicking_node);
+        assert!(
+            matches!(failed, Err(ServiceError::Internal(_))),
+            "a panicked request is an error, and no timeout"
+        );
+
+        // Neither end is connected, so the ordinary answer is a deny.
+        let next = request_from("fd5a:5052::383b".parse().unwrap()).await;
+        assert!(
+            matches!(next, Ok(VisaDecision::Deny(DenyCode::SourceNotFound))),
+            "the next request must be answered: {:?}",
+            next.err()
+        );
 
         arena.abort();
     }

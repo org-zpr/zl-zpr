@@ -2407,6 +2407,10 @@ through it. The decisions:
 - **Rejected: a new reader for each evaluation.** Every request would pay for
   parsing the policy again, and errors in its content would still surface
   during a request.
+- **A panic in one visa request fails that request only.** It is logged, the
+  requester gets an error, and the request arena keeps serving. Before, it took
+  the whole service down (`launch_arena`, which also says what happens if the
+  panic poisoned a shared lock).
 
 ### Deferred
 
