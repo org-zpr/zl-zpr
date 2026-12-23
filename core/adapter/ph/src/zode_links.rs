@@ -147,13 +147,15 @@ pub fn punch_target(config: &Config, record: &LinkRecord) -> Option<SocketAddr> 
 /// candidates"): the peer's LAN candidate when the link is a topology link,
 /// this Zode is not a relay, and the link is not up; otherwise `None`.
 ///
-/// Both ends probe, so ownership is not tested: the owner to find a path to
-/// dial, the non-owner to open stateful firewalls in its direction. A relay
+/// Both ends probe: the owner to find a path to dial, the non-owner to open
+/// stateful firewalls in its direction. An owner still waiting for
+/// `Link.peer` ([Event::Held]) dials nothing, so it does not probe yet. A relay
 /// never gets LAN fields; it is refused here too, as [punch_target] refuses
 /// it on its own.
 pub fn probe_target(config: &Config, record: &LinkRecord) -> Option<SocketAddr> {
+    let held = record.owner == Owner::ThisZode && record.dial_addr.is_none();
     let eligible =
-        record.kind == Kind::Topology && !config.relay && record.state != RecordState::Up;
+        record.kind == Kind::Topology && !config.relay && !held && record.state != RecordState::Up;
     if eligible { record.lan_peer } else { None }
 }
 
@@ -734,9 +736,8 @@ fn drive(asm: &Arc<Assembly>, peer_cn: &str, serial: Option<u64>, event: Event) 
             match action {
                 Action::Dial => {
                     // Only the owner dials, and apply_topology never gives
-                    // the owner a record without an address unless the link
-                    // is up; should one slip through, the dial fails rather
-                    // than guess.
+                    // an owner without an address a window; should one slip
+                    // through, the dial fails rather than guess.
                     let dialed = match dial_addr {
                         Some(dial_addr) => dial(asm, peer_cn, dial_addr),
                         None => Err("no substrate address".to_owned()),
@@ -871,9 +872,12 @@ pub fn receive_topology(
 /// - a link with a pair key gets its answering window (re)opened, and a
 ///   probe run when a trigger says so (L1-L3, docs/ZBOLT.md "LAN
 ///   candidates", [probe_if_triggered]);
-/// - a link whose owner cannot be decided (equal addresses), or one this
-///   Zode owns that is not up and has no `peer` to dial (rule 13b), is
-///   logged and skipped, and the rest is applied;
+/// - a link this Zode owns that has no `peer` to dial (rule 13b) is not
+///   dialed. It keeps its record, if it has one, since it is still in the
+///   topology: an up link stays up, and any other waits, its last loss still
+///   reported ([Event::Held]). With no record it is logged and skipped;
+/// - a link whose owner cannot be decided (equal addresses) is logged and
+///   skipped, and the rest is applied;
 /// - the initial link's record is never touched: when the relay is also in
 ///   the topology, the initial-link rule wins.
 ///
@@ -896,15 +900,13 @@ fn apply_topology(asm: &Arc<Assembly>, version: u64) {
                 // Rule 13b: the visa service leaves `peer` unset when it does
                 // not know the peer's address. The non-owner never dials, so
                 // that is fine there; a link this Zode owns cannot be dialed.
-                // An up link needs no dial and stays: after a restart the
-                // visa service leaves `peer` unset until both ends have
-                // reported.
-                let is_up = || {
-                    asm.zode_links
-                        .record(&link.peer_cn)
-                        .is_some_and(|record| record.state == RecordState::Up)
-                };
-                if owner == Owner::ThisZode && dial_addr.is_none() && !is_up() {
+                // One with a record keeps it: the visa service can hold an
+                // address back until the peer has the link too, or, after a
+                // restart, until both ends have reported it up.
+                if owner == Owner::ThisZode
+                    && dial_addr.is_none()
+                    && asm.zode_links.record(&link.peer_cn).is_none()
+                {
                     warn!(target: LINK_STATE, "skipping topology link {} to {:?}: this Zode owns it, but it has no peer address to dial", link.link_id, link.peer_cn);
                     continue;
                 }
@@ -1020,7 +1022,13 @@ fn apply_topology(asm: &Arc<Assembly>, version: u64) {
             asm.zode_links.insert(&cn, record);
         }
         let window_before = asm.zode_links.record(&cn).as_ref().and_then(window_of);
-        drive(asm, &cn, None, Event::Start(link.owner));
+        let held = link.owner == Owner::ThisZode && link.dial_addr.is_none();
+        let event = if held {
+            Event::Held
+        } else {
+            Event::Start(link.owner)
+        };
+        drive(asm, &cn, None, event);
         let window_after = asm.zode_links.record(&cn).as_ref().and_then(window_of);
         // L2: the owner's record opened a new link-up window (a rule 13
         // retry, or the first window).
@@ -3852,7 +3860,8 @@ pub(crate) mod tests {
     /// have reported, so the owner of an up link can be sent it with `peer`
     /// unset (the delivery condition holds the address back). The link still
     /// names its peer, so it stays up, on the same connection and reported
-    /// `up`. Once it is lost, rule 13b holds as for any link.
+    /// `up`. Once it is lost it is not dialed until its address comes (rule
+    /// 13b), but the loss stays listed and named ("Reporting contract").
     #[tokio::test(start_paused = true)]
     async fn test_up_owned_link_survives_a_topology_without_its_peer_address() {
         LocalSet::new()
@@ -3872,7 +3881,11 @@ pub(crate) mod tests {
 
                 lose(&asm, link_id).await;
                 set_topology(&asm, vec![unaddressed("b", "fd5a::20")]);
-                assert!(asm.zode_links.record("b").is_none(), "nowhere to dial");
+                let record = record_of(&asm, "b");
+                assert_eq!(record.state, RecordState::Down);
+                assert!(record.lost > 0);
+                assert!(zode_connections(&asm).is_empty(), "nowhere to dial");
+                assert_eq!(listed(&asm), vec![("b".to_owned(), Reported::Down)]);
                 set_topology(&asm, vec![peer("b", "fd5a::20", 7501)]);
                 assert!(record_of(&asm, "b").link_id.is_some(), "dialed again");
             })
@@ -4002,8 +4015,8 @@ pub(crate) mod tests {
 
     /// The dial moves to this Zode. The visa service first names the link
     /// without `peer`, until the other end has acknowledged its topology: that
-    /// is skipped, and stops the punching. The version that carries `peer`
-    /// opens a window, which names that version as its attempt.
+    /// only stops the punching. The version that carries `peer` opens a
+    /// window, which names that version as its attempt.
     #[tokio::test(start_paused = true)]
     async fn test_flip_gives_the_dial_to_a_waiting_zode() {
         LocalSet::new()
@@ -4015,7 +4028,10 @@ pub(crate) mod tests {
 
                 let held = reversed(unaddressed("a", "fd5a::10"));
                 assert!(set_topology_at(&asm, vec![held], 2));
-                assert!(asm.zode_links.record("a").is_none());
+                let record = record_of(&asm, "a");
+                assert_eq!(record.owner, Owner::ThisZode);
+                assert_eq!(record.state, RecordState::Idle);
+                assert!(zode_connections(&asm).is_empty());
 
                 let ours = reversed(peer("a", "fd5a::10", 7510));
                 assert!(set_topology_at(&asm, vec![ours], 3));
@@ -4058,6 +4074,79 @@ pub(crate) mod tests {
                 assert_eq!(record_of(&asm, "b").lost, lost);
                 assert_eq!(listed(&asm), vec![("b".to_owned(), Reported::Down)]);
                 assert!(record_of(&asm, "b").link_id.is_some(), "ours to dial");
+            })
+            .await
+    }
+
+    /// The dial moves to this Zode while its peer's address is still held back,
+    /// after a loss no report has carried yet. The loss is still reported, and
+    /// so is it once the link is up again: the link never left the topology.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_loss_survives_a_flip_that_holds_the_address_back() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::20", "b", None);
+                set_topology(&asm, vec![peer("a", "fd5a::10", 7520)]);
+                let link_id = answered_up(&asm, "a", 7521);
+                lose(&asm, link_id).await;
+                let lost = record_of(&asm, "a").lost;
+                assert!(lost > 0);
+
+                set_topology(&asm, vec![reversed(unaddressed("a", "fd5a::10"))]);
+                assert!(zode_connections(&asm).is_empty(), "nowhere to dial");
+                let held = asm.zode_links.snapshot();
+                assert_eq!((held[0].state, held[0].lost), (Reported::Down, lost));
+
+                set_topology(&asm, vec![reversed(peer("a", "fd5a::10", 7520))]);
+                let link_id = record_of(&asm, "a").link_id.unwrap();
+                bring_up(&asm, link_id, "a");
+                let up = asm.zode_links.snapshot();
+                assert_eq!((up[0].state, up[0].lost), (Reported::Up, lost));
+            })
+            .await
+    }
+
+    /// An owned link whose address is held back inside its window closes the
+    /// attempt and lists nothing until the address is back.
+    #[tokio::test(start_paused = true)]
+    async fn test_holding_the_address_back_ends_the_window() {
+        LocalSet::new()
+            .run_until(async {
+                let (asm, _egress) = driven_zode("fd5a::10", "a", None);
+                set_topology(&asm, vec![peer("b", "fd5a::20", 7522)]);
+                assert_eq!(zode_connections(&asm).len(), 1);
+                set_topology(&asm, vec![unaddressed("b", "fd5a::20")]);
+                assert_eq!(record_of(&asm, "b").state, RecordState::Idle);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert!(zode_connections(&asm).is_empty());
+                assert_eq!(listed(&asm), vec![]);
+            })
+            .await
+    }
+
+    /// While the new owner's address is held back it does not probe, but the
+    /// link and its pair key are still in the topology: the replay cache
+    /// stays, so a nonce answered before the change is not answered again.
+    #[tokio::test(start_paused = true)]
+    async fn test_holding_the_address_back_keeps_the_replay_cache() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_a = sock("10.1.0.10:7523");
+                let (asm, mut egress) = driven_zode("fd5a::20", "b", None);
+                let link = lan_link("a", "fd5a::10", 7524, lan_a, 1);
+                set_topology(&asm, vec![link.clone()]);
+                settle().await;
+                assert_eq!(probes_to(&asm, &mut egress, lan_a), 1);
+                assert!(answers(&asm, 1, 7));
+
+                let mut held = reversed(link.clone());
+                held.peer = None;
+                set_topology(&asm, vec![held]);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert_eq!(probes_to(&asm, &mut egress, lan_a), 0);
+                set_topology(&asm, vec![reversed(link)]);
+                assert!(!answers(&asm, 1, 7), "a replayed nonce");
+                assert!(answers(&asm, 1, 8));
             })
             .await
     }

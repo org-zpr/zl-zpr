@@ -125,6 +125,9 @@ pub enum Event {
     /// `setTopology` that contains a topology link (rule 13). It carries who
     /// dials the link from now on; an up link keeps its owner.
     Start(Owner),
+    /// A `setTopology` names this Zode the owner, with no address to dial yet
+    /// (ZODE_LINKS.md rule 13b): unless the link is up, wait for a later one.
+    Held,
     /// The driver started an attempt; `LinkId` is its connection.
     Dialed(LinkId),
     /// The driver could not start an attempt; the text says why (for
@@ -169,9 +172,9 @@ pub struct LinkRecord {
     pub owner: Owner,
     /// The peer's substrate address, which the owner dials and the
     /// non-owner punches (docs/ZBOLT.md, "Punching"). `None` only
-    /// when the peer owns the link, or it is up: the visa service may not
-    /// know the address of a Zode that dials in (ZODE_LINKS.md rule 13b),
-    /// and after a restart it names an up link without one.
+    /// when the peer owns the link, it is up, or this Zode waits for the
+    /// address ([Event::Held]): the visa service may not know the address of
+    /// a Zode that dials in, or may hold one back (ZODE_LINKS.md rule 13b).
     pub dial_addr: Option<SocketAddr>,
     /// The peer's LAN candidate (`Link.lanPeer`, docs/ZBOLT.md), which both
     /// ends probe. Like `dial_addr` it is an input, rewritten by every
@@ -264,6 +267,8 @@ impl LinkRecord {
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
         match event {
             Event::Start(owner) => self.start(owner, now),
+            Event::Held if self.state == RecordState::Up => Vec::new(),
+            Event::Held => self.wait_as(Owner::ThisZode, now),
             Event::Dialed(link_id) => {
                 if self.is_retrying() {
                     self.link_id = Some(link_id);
@@ -338,7 +343,7 @@ impl LinkRecord {
     /// already up or under way is left alone.
     ///
     /// If `owner` is not the record's, the link changes owner first
-    /// ([LinkRecord::change_owner]), unless it is up: the new owner then
+    /// ([LinkRecord::wait_as]), unless it is up: the new owner then
     /// counts at the next start after a loss.
     ///
     /// With a LAN candidate, the owner's window opens the same way but its
@@ -347,7 +352,7 @@ impl LinkRecord {
     /// address.
     fn start(&mut self, owner: Owner, now: Instant) -> Vec<Action> {
         if owner != self.owner && self.state != RecordState::Up {
-            let closes = self.change_owner(owner, now);
+            let closes = self.wait_as(owner, now);
             // Only an owner has an attempt to close, so a new owner has none.
             if owner == Owner::Peer {
                 return closes;
@@ -388,13 +393,12 @@ impl LinkRecord {
         }
     }
 
-    /// The topology names `owner` as the end that dials this link, which is
-    /// not up, instead of the current one. The record starts over in place,
-    /// waiting: any window ends (its timers go stale), an attempt in flight is
+    /// `owner` dials this link, which is not up, from now on, but not yet. The
+    /// record starts over in place, waiting: any window ends (its timers go stale), an attempt in flight is
     /// closed, and `failed` is no longer listed. A `down`, `lost` and the last
     /// failure stay, so a loss the visa service has not heard of is still
     /// reported.
-    fn change_owner(&mut self, owner: Owner, now: Instant) -> Vec<Action> {
+    fn wait_as(&mut self, owner: Owner, now: Instant) -> Vec<Action> {
         self.set_owner(owner);
         let waiting = match self.outcome {
             Some(Outcome::Down) => RecordState::Down,
