@@ -32,7 +32,7 @@
 //!
 //! **Attempts.** Every link a node owns is recorded as proposed at each bump of
 //! the node, with or without its `peer`: a Zode restarts its owned links on
-//! every new version, and forgets the record of one held back, so a `failed`
+//! every new version, and ends the window of one held back, so a `failed`
 //! naming an older attempt is stale.
 //!
 //! **One delivery record per node.** A node's registration, the address of its
@@ -609,7 +609,7 @@ pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
 /// Record every link in `links` that `node` owns as proposed to it at
 /// `version`, with or without its `peer`: a Zode restarts each owned link
 /// that is `failed` or `down` on every new topology version (ZODE_LINKS.md
-/// rule 13), and forgets the record of one held back (rule 13b), so a
+/// rule 13), and ends the window of one held back (rule 13b), so a
 /// `failed` from an attempt before `version` is stale.
 fn propose_owned(
     asm: &Assembly,

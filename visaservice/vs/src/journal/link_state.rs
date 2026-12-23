@@ -464,7 +464,7 @@ mod tests {
     }
 
     /// Holding a link back changes the owner's entry for it, and the Zode
-    /// forgets the link's record when it applies that (ZODE_LINKS.md rule
+    /// ends the link's window when it applies that (ZODE_LINKS.md rule
     /// 13b): once a link is withdrawn and restored, and held back until the
     /// answering end acks it, a `failed` naming an attempt from before is
     /// stale, and the answering end's ack gives the owner the link again at

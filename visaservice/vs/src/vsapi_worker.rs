@@ -5182,6 +5182,47 @@ mod tests {
                 .await;
         }
 
+        /// A link held back from its new dialer stays listed `down` with the loss it
+        /// was listed with before (the Zode keeps its record while it waits). That is
+        /// no new loss: however often it is repeated, nothing is proposed again.
+        #[tokio::test(start_paused = true)]
+        async fn a_down_repeated_while_the_link_is_held_back_is_not_re_proposed() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, a) = build_with(true, R13A_PORT).await;
+                    let b = b_handle(&asm);
+                    ab_reported_up(&asm, &a, &b).await;
+                    let _a_vss = capture_vss(&asm, NODE_A);
+                    let _b_vss = capture_vss(&asm, NODE_B);
+                    let (node_a, node_b): (IpAddr, IpAddr) =
+                        (NODE_A.parse().unwrap(), NODE_B.parse().unwrap());
+                    let down = LinkStateReport {
+                        lost: 3,
+                        ..entry("node-a", LinkState::Down)
+                    };
+                    assert_eq!(send_report(&b, &[down.clone()]).await, Ok(()));
+
+                    // Another attempt of A's fails before that loss is answered, so B
+                    // dials next, once A acks that. A never does.
+                    let failed = LinkStateReport {
+                        attempt: asm.node_topologies.proposed(&node_a, &node_b).unwrap(),
+                        ..entry("node-b", LinkState::Failed)
+                    };
+                    assert_eq!(send_report(&a, &[failed]).await, Ok(()));
+                    let (_, links) = asm.node_topologies.desired(&node_b).unwrap();
+                    let link = links.iter().find(|link| link.zpr_addr == node_a).unwrap();
+                    assert!(link.reverse_dial && link.peer.is_none(), "held back");
+
+                    for _ in 0..3 {
+                        assert_eq!(send_report(&b, &[down.clone()]).await, Ok(()));
+                    }
+                    // The first report's re-proposal is superseded, as B dials now. One
+                    // made for a repeat would name B, and be applied.
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 0);
+                })
+                .await;
+        }
+
         /// The attempts after the re-proposal fail, one with each end dialing: the second
         /// `failed` marks the pair (R13a) and nothing more is proposed. The retry is bounded.
         #[tokio::test(start_paused = true)]
