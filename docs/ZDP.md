@@ -431,7 +431,8 @@ keep-alive as above. Who dials, what is accepted, and what happens on loss are
 in [ZODE_LINKS.md](ZODE_LINKS.md)
 ([#250](https://github.com/org-zpr/zl-zipline/issues/250)). A link is dialed
 only by its owner: the Zode whose initial link it is, or else the end with the
-lower ZPR address, and a relay never dials.
+lower ZPR address, or the higher one if the visa service sets
+`Link.reverseDial` (ZODE_LINKS.md, rules 1 and 13a). A relay never dials.
 
 - **Handshake marker.** The dialing Zode puts the five bytes `ZODE1`
   (`km_noise.rs`, `ZODE_HANDSHAKE_MARKER`) in the plaintext payload of the

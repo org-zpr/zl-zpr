@@ -1399,7 +1399,10 @@ The master plan that sequenced the build is retired; its full text is
   The owner's computed topology gives a link's `peer` only while the link
   is up, or once the answering end has acked, under its current
   registration, a version at or above the one at which its entry for the
-  link last changed (rule 13b keeps the owner off it until then). The
+  link last changed (without a `peer` the owner waits, rule 13b). The owner
+  is the end that dials the link now (`node_topology::owns`). When a failed
+  attempt gives the dial to the other end (rule 13a), both entries change, and
+  the old owner is the one that must ack. The
   service keeps that version per answering end and peer (`since`): a node
   has at most one link to a peer, so `since` is kept per peer. It depends
   on no ack, as the delivery condition never touches the answering
@@ -1420,14 +1423,15 @@ The master plan that sequenced the build is retired; its full text is
   answer `owner-window`).** The service records, per pair, the owner's
   version at which it last proposed the pair (`proposed[pair]`): at every
   bump of the owner, for every link it owns, with or without its `peer`.
-  Holding a link back changes the owner's entry, and the Zode forgets the
-  link's record when it applies that (rule 13b), so an attempt from before
-  is over. Each `failed` entry carries the
+  Holding a link back changes the owner's entry, and the Zode ends the
+  link's window when it applies that and keeps the record, waiting (rule
+  13b), so an attempt from before is over. Each `failed` entry carries the
   attempt it reports on: the version that opened the owner's window, or
   the newest version applied while it was open (a re-proposal in the middle
   of a window must not leave the attempt older than the proposal). A
   `failed` whose attempt is below `proposed[pair]` is stale and ignored
-  (#323's "late `failed`").
+  (#323's "late `failed`"), and so is one from an end that does not own the
+  link now (org-zpr/zl-zipline#382).
 - **A link-state report is an operation, ordered by a sequence number
   (J4a, gate answer `retried-only`).** `reportLinkStates` carries `seq`,
   increasing within a VS-API session. The plan supersedes a report from a
@@ -1447,15 +1451,17 @@ The master plan that sequenced the build is retired; its full text is
   that went down, whatever its state now. A report is taken when it is
   sent, so it needs no session of its own: what it says is true when it
   goes out, in whichever session carries it. The
-  service infers no event from two snapshots in a row. A `failed` report now gives both ends a topology
-  without the failed link, through the refresh after its apply: it opens no
-  attempt, so the two cannot loop.
+  service infers no event from two snapshots in a row. A
+  `failed` that counts gives both ends a new topology, through the refresh
+  after the report's apply: the first one with the other end dialing, the
+  second one without the link, which opens no attempt, so the two cannot
+  loop (`docs/ZODE_LINKS.md` rule 13a).
 - **A re-proposal is an operation (J4a).** A newly listed `down` of a direct
   link queues, after `LINK_REPROPOSE_DELAY`, the re-proposal of the pair at
   the owner's version at report time. It is superseded if the pair left
-  policy, an end is the relay, the pair was reported failed or is up again,
-  the owner has no registered VSS, or the pair was proposed above that
-  version since. Its apply moves the owner's desired version to its
+  policy, an end is the relay, the pair is failed or up again, the dial
+  changed ends since the report (which proposed the pair already), the owner
+  has no registered VSS, or the pair was proposed above that version since. Its apply moves the owner's desired version to its
   position and records the proposal. It bumps both ends: the answering
   end's links do not change, but it applies the new version, which re-arms
   its side of the link (a ZBOLT punch run and answering window restart on

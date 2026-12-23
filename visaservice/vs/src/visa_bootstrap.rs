@@ -468,7 +468,7 @@ mod tests {
         );
     }
 
-    /// R13a (ZODE_LINKS.md): once the owner reports a link `failed`, the visa service leaves
+    /// R13a (ZODE_LINKS.md): once a link failed with each end dialing, the visa service leaves
     /// it out of both ends' topology until the pair is cleared (a (re)connect of either end),
     /// and proposes it again after that. Other links of the same node are unaffected.
     #[tokio::test]
@@ -505,18 +505,20 @@ mod tests {
         assert_eq!(peers_of(relay).await, vec![a, b]);
         assert_eq!(peers_of(a).await, vec![relay]);
 
-        // The relay reports its link to A failed.
-        asm.topo_mgr.record_link_states(
-            &relay,
-            None,
-            vec![LinkStateReport {
-                peer_cn: "a.zpr".to_string(),
-                state: LinkState::Failed,
-                attempt: 0,
-                lost: 0,
-            }],
-            &|| asm.policy_mgr.get_current_snapshot(),
-        );
+        // The relay reports two attempts of its link to A failed.
+        for attempt in [0, 1] {
+            asm.topo_mgr.record_link_states(
+                &relay,
+                None,
+                vec![LinkStateReport {
+                    peer_cn: "a.zpr".to_string(),
+                    state: LinkState::Failed,
+                    attempt,
+                    lost: 0,
+                }],
+                &|| asm.policy_mgr.get_current_snapshot(),
+            );
+        }
         assert_eq!(
             peers_of(relay).await,
             vec![b],

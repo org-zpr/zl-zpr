@@ -960,17 +960,23 @@ struct Ack {
 
 struct Link {
   linkId   @0 :Text;     # unique, for debugging.
-  peer     @1 :SockAddr; # Substrate address of the peer, for the end that dials
-                         # this link. Unset when the receiving Zode never dials
-                         # it (the relay; a peer reached through the receiving
-                         # Zode's initial link). A Zode rejects and logs a link
-                         # it owns without one; set, it must be a concrete IP
+  peer     @1 :SockAddr; # Substrate address of the peer: the end that dials
+                         # this link dials it, the other end punches it. May be
+                         # unset when the receiving Zode never dials it (the
+                         # relay; a peer reached through the receiving Zode's
+                         # initial link), and is unset for the owner of a direct
+                         # link that must not dial yet, because the other end
+                         # has not acknowledged the link. A Zode never dials a link it
+                         # owns without one: an up link stays up, any other link
+                         # it has a record of waits, and one it has no record of
+                         # is logged and skipped. Set, it must be a concrete IP
                          # and a nonzero port. The visa service proposes a
-                         # direct link only when it knows the address the owner
-                         # must dial (ZODE_LINKS.md rule 13b).
+                         # direct link only when it knows both ends' addresses
+                         # (ZODE_LINKS.md rule 13b).
   role     @2 :LinkRole;
   zprAddr  @3 :IpAddr;   # Required. ZPR address of the peer; the node compares
-                         # it with its own to decide who dials (ZODE_LINKS.md).
+                         # it with its own, and reads reverseDial, to decide
+                         # who dials (ZODE_LINKS.md).
                          # A link without it is rejected and logged, and the
                          # rest of the topology is applied.
   peerCn   @4 :Text;     # Required, non-empty. CN on the peer's CA-signed link
@@ -1002,6 +1008,13 @@ struct Link {
                          # VS-API session start of either end. Never logged,
                          # never shown, never written to disk (H2). Any other
                          # length fails to decode.
+
+  # Which end dials a direct link (org-zpr/zl-zipline#382).
+  reverseDial @7 :Bool;  # False, or unset: the end with the lower ZPR address
+                         # dials. True: the higher one does. Binding, not a
+                         # hint: the other end never dials. The same at both
+                         # ends, and never set on a relay link. The rule is
+                         # zpr::addrs::dials; docs/ZODE_LINKS.md is the spec.
 }
 
 enum LinkRole {
@@ -1029,7 +1042,7 @@ struct LinkStateReport {
 }
 
 # Reported per ZODE_LINKS.md "Reporting summary". The owner of a topology link
-# is the end that dials it (the lower ZPR address; for an initial link, the end
+# is the end that dials it (see Link.reverseDial; for an initial link, the end
 # that has it configured).
 enum LinkState {
   up     @0;  # established and the peer's certificate verified with

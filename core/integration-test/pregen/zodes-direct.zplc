@@ -5,7 +5,7 @@
 #
 # zb and zc both have a substrate address here, so the visa service can
 # propose the zb-zc link (ZODE_LINKS.md rule 13b); zb, the lower ZPR
-# address, owns it and dials. While both ends report it up, zb-zc traffic
+# address, dials first, and zc after a failed attempt (rule 13a). While both ends report it up, zb-zc traffic
 # goes over it directly; when it drops, through the relay. Otherwise
 # identical to zodes-pair.zplc.
 #

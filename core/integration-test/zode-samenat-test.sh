@@ -18,16 +18,17 @@
 # service proposes the zb-zc link from the relay's observations. Both are
 # observed at SITE_WAN_ADDR, so its same-public-IP gate gives each end
 # the other's LAN candidate (the --self-addr it reported) and a pair key.
-# Both probe the other's LAN candidate; zb, the lower ZPR address, owns
-# the link and dials the LAN address it verified.
+# Both probe the other's LAN candidate; zb, the lower ZPR address, dials
+# first, to the LAN address it verified. If its attempt fails, the visa
+# service has zc dial once (ZODE_LINKS.md rule 13a, zl-zipline#382).
 #
 # Whether traffic crosses the relay is read from the bytes the relay
 # receives on br0 (relay_rx_bytes): LAN traffic behind site never reaches
 # br0 at all.
 #
-# Each leg runs from a clean start, in its own subdirectory (a failed
-# report marks the pair under rule 13a, and only a session start clears
-# it, so the legs cannot share one run):
+# Each leg runs from a clean start, in its own subdirectory (two failed
+# attempts leave the pair out of topology under rule 13a until an end
+# reconnects, so the legs cannot share one run):
 #   1. routed: zb on 192.168.2.0/24, zc on 192.168.3.0/24.
 #      a. The zb-zc link comes up, and each end's address for the other is
 #         the other's LAN address. Both probed, zc answered, zb verified a
@@ -38,8 +39,9 @@
 #         under the new pair key, so neither end kept a stale key.
 #   2. blocked, the negative control: as routed, but site drops all
 #      forwarding between its LANs (block_lan_forwarding). No probe
-#      crosses, zb's dial fails (v1 behaviour: no hairpin either), zb
-#      reports the link failed and the pair's traffic takes the relay.
+#      crosses, and zb's dial fails (v1 behaviour: no hairpin either), then
+#      zc's: each reports the link failed, and the pair's traffic takes the
+#      relay.
 #   3. flat: zb and zc on the same subnet, 192.168.2.0/24; their traffic is
 #      bridged by lan2 and never forwarded. As 1a.
 # In every leg: both Zodes were observed at SITE_WAN_ADDR (the gate's
@@ -81,8 +83,12 @@ LAN_VERIFIED='ZBOLT LAN Candidates Verified'
 REPORT_ZC_UP=$(link_report zc Up)
 REPORT_ZB_UP=$(link_report zb Up)
 REPORT_ZC_FAILED=$(link_report zc Failed)
+REPORT_ZB_FAILED=$(link_report zb Failed)
 VS_LINK_UP='link zb-zc between .* is now up'
-VS_FAILED_PAIR='reported failed; left out of topology'
+# The first failed attempt, zb's, gives the dial to zc; the second, zc's,
+# leaves the pair out (rule 13a).
+VS_REVERSED="link $ZB_ZPR_ADDR <-> $ZC_ZPR_ADDR reported failed; proposing it once more with $ZC_ZPR_ADDR dialing"
+VS_FAILED_PAIR="link $ZC_ZPR_ADDR <-> $ZB_ZPR_ADDR reported failed; left out of topology"
 FORWARD_ONLY='Visa inserted into VisaTable ID: [0-9]+, Type: ForwardOnly'
 
 # Make site drop everything it would forward from one LAN bridge to
@@ -260,8 +266,11 @@ function run_blocked_checks() {
   echo "== the zb-zc link fails when site drops LAN-to-LAN forwarding"
   # zb dials the public address after LAN_PROBE_GRACE with nothing
   # verified; site does not hairpin, so that fails too, and after its
-  # LINK_UP_WINDOW zb reports the link failed (rule 13a).
+  # LINK_UP_WINDOW zb reports the link failed. Then zc dials, probes as zb
+  # did, and fails the same way (rule 13a).
   wait_log_after 45 zb.log "$REPORT_ZC_FAILED" 0 "zb's attempt fails and it reports the link failed" || RESULT=1
+  wait_log_after 10 vs.log "$VS_REVERSED" 0 "the visa service proposes the link once more with zc dialing (rule 13a)" || RESULT=1
+  wait_log_after 30 zc.log "$REPORT_ZB_FAILED" 0 "zc's attempt fails too and it reports the link failed" || RESULT=1
   wait_log_after 10 vs.log "$VS_FAILED_PAIR" 0 "the visa service leaves the zb-zc pair out of topology (rule 13a)" || RESULT=1
   for ZODE in zb zc
   do
@@ -276,6 +285,7 @@ function run_blocked_checks() {
     assert_counter_steady "$ZODE" "$PROBES_SENT" 2 "$ZODE stopped probing" || RESULT=1
   done
   assert_counter_zero zb "$LAN_VERIFIED" || RESULT=1
+  assert_counter_zero zc "$LAN_VERIFIED" || RESULT=1
   # The pair's traffic takes the relay. The link never came up, so the
   # first visa is already routed through it.
   zode_ping zb "$ZC_ZPR_ADDR" "zb reaches zc through the relay" || RESULT=1

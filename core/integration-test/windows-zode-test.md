@@ -470,8 +470,10 @@ The real-router check of ZBOLT (`docs/ZBOLT.md`): the Windows Zode and a
 Linux Zode, each behind a NAT, join through a relay on the internet, and
 the visa service proposes the link between them from the addresses the
 relay observes. The Linux Zode `zb` (`fd5a:5052::3`, the lower ZPR address)
-owns the link and dials; the Windows Zode `zc` (`fd5a:5052::4`) is the
-non-owner, so its punch egress is what this tests. `zode-nat-test.sh` runs
+owns the link and dials first; the Windows Zode `zc` (`fd5a:5052::4`) is the
+non-owner, so its punch egress is what this tests. If zb's attempt fails, the
+visa service has zc dial once and zb punch (`docs/ZODE_LINKS.md` rule 13a); a
+link that comes up that way does not pass this section. `zode-nat-test.sh` runs
 the same topology with Linux NATs in network namespaces; this section is
 its counterpart through NATs the test does not control.
 
@@ -493,8 +495,8 @@ Three machines, none on another's LAN:
   On libvirt NAT the VM sits behind two NATs, libvirt's and the home
   router's; the Findings record which.
 
-**Both NATs must map endpoint-independently** (ZBOLT v1 covers no other
-kind, `docs/ZBOLT.md`): a datagram from one local port must leave with the
+**Both NATs must map endpoint-independently** (this section tests zb's dial
+through NAT A): a datagram from one local port must leave with the
 same external address and port whatever its destination, because the peer
 is told the address and port the relay saw. Check each NAT before the
 run, from the Zode's machine: send a STUN binding request from one local
@@ -504,8 +506,12 @@ port to two STUN servers at different IP addresses, over IPv4 from UDP
 The mapped address and port must be the same in both answers; that is
 evidence of endpoint-independent mapping, not proof. A NAT that maps a different port per
 destination (address-dependent, "symmetric") is expected to fail this
-check: the punches and the owner's dial go to ports that are not mapped
-for them, the link ends `failed`, and traffic stays on the relay.
+check. If NAT A is one, zb's dial goes to a port that is not mapped for it.
+The link can still come up with zc dialing, if NAT B maps
+endpoint-independently and does not filter by port (`docs/ZBOLT.md`, "When
+zc's NAT is hard"); record that as a finding, not as a pass. If NAT B is one
+too, or filters by port, both attempts end `failed` and traffic stays on the
+relay.
 
 ```
   Windows VM (zc, non-owner)                   Linux Zode (zb, owner)
@@ -567,9 +573,9 @@ than the first (a smaller one means the relay restarted: redo the check).
 
 Start zb only after zc is up with its firewall rules (6c): the link is
 proposed as soon as both have joined, and zc must be able to take the
-topology then. If zc misses the proposal, zb's window runs out and the
-pair is not proposed again until a Zode rejoins: restart both and
-start over.
+topology then. If zb's window runs out, the link is proposed once more with
+zc dialing, and after a second failure not again until a Zode rejoins:
+restart both and start over.
 
 On the default wildcard bind, so it reports no substrate address:
 
@@ -644,8 +650,9 @@ by itself show that the punches opened NAT A (a NAT that filters
 endpoint-independently admits zb's dial anyway). A failure is recorded as
 faithfully as a pass, with where it stopped: no
 proposal (`vs.log`), no punch sent (zc's counters and log), punches sent
-but no handshake (zb's dial attempts end `failed` in `zb.log`), or a
-failed handshake. Keep both Zodes' logs and `vs.log`.
+but no handshake (zb's attempt ends `failed` in `zb.log`, and then zc's in
+`zc.log`, unless zc's brings the link up), or a failed handshake. Keep both
+Zodes' logs and `vs.log`.
 
 ### 6e. Teardown
 
@@ -668,7 +675,7 @@ network namespaces; this section is its counterpart through a firewall the
 test does not control.
 
 Roles as section 6: the Linux Zode `zb` (`fd5a:5052::3`) owns the link and
-dials; the Windows Zode `zc` (`fd5a:5052::4`) is the non-owner. Both report
+dials first; the Windows Zode `zc` (`fd5a:5052::4`) is the non-owner. Both report
 a candidate, both probe and both answer, so the Windows side exercises
 candidate discovery and the probe and reply egress.
 
