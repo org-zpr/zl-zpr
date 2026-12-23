@@ -319,7 +319,7 @@ both ends, and it is binding, not a hint.
     drops, the pair spends one failed attempt before the dial changes ends
     again. Accepted: storing the direction would save that one attempt.
 
-    **The first-ack bound.** A pair gets two more attempts per VSS
+    **The first-ack bound.** A pair gets two more attempts that count per VSS
     registration: the node's first topology acknowledgement under a registration
     clears the failed attempts of its pairs, and the topology that follows gives
     the failed pairs back to both ends. A registration starts only on `registerVss` and on a VS-API
@@ -349,7 +349,13 @@ both ends, and it is binding, not a hint.
     only after it was `up`. A failed attempt ends in `failed`; the first gives
     the dial to the other end, the second leaves the pair out, and then nothing
     is proposed again. So a pair change or a real `up` buys at most two failed
-    attempts, one per direction, and the Zode and the visa service cannot loop.
+    attempts that count, one per direction. An attempt that fails just as the visa
+    service proposes the link to its owner again does not count (zl-zipline#323),
+    and the owner then opens one more window for the newer version. Each newer
+    proposal can excuse at most one attempt. It comes from a `down` report (at most
+    one re-proposal per end for each loss) or from another change to the owner's
+    topology, never from the uncounted failure itself, so the Zode and the visa
+    service cannot loop.
 
 ### Routing on link state
 
@@ -1121,6 +1127,7 @@ direct link depended on which end had the lower address. Rule 13a has the policy
 - **An `up` resets the attempts** (operator decision, 2026-12-23). Each pair
   change and each real `up` buys at most two attempts, one per direction. The
   direction is kept, so a later loss starts with the one that worked.
+- As built, the bound is on failures that count; see rule 13a, "The bound".
 - **The wire field is one Bool, `Link.reverseDial`, the same at both ends**
   (operator decision, 2026-12-23). False or unset, the lower address dials;
   true, the higher one.

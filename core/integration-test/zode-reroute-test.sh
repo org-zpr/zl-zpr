@@ -10,7 +10,8 @@
 # pregen/zodes-direct.zplc links the relay to zb and to zc, and zb to zc.
 # zb and zc both have a substrate address in the policy, so the visa
 # service proposes the zb-zc link (rule 13b); zb, the lower ZPR address,
-# owns it and dials zc. The relay is the only transit node.
+# dials zc first, and zc dials zb once an attempt of zb's failed (rule 13a).
+# The relay is the only transit node.
 #
 # Whether a transfer crosses the relay is read from the bytes the relay
 # receives on its substrate (relay_rx_bytes: br0's RX counter, which does
@@ -31,28 +32,32 @@
 #      revokes them too (rule 15, F4). The Zodes do not redial by themselves
 #      (rule 10): the visa service proposes the link to both ends again
 #      LINK_REPROPOSE_DELAY (5 s) after the first down report (rule 13).
-#      zb's one attempt cannot get through the block, so zb reports the link
-#      failed, and the visa service leaves the pair out of topology (rule
-#      13a). zb's next echo finds no visa and requests one (F6): the new
-#      route crosses the relay, which now inserts forward-only visas, and
-#      the ping succeeds again. The same bulk transfer now raises the
-#      relay's received bytes. By the end of the step, well past another
-#      delay, the link has been proposed again exactly once: the bound.
-#   4. The block is lifted. The failed mark holds until something about the
+#      zb's attempt cannot get through the block, so zb reports the link
+#      failed, and the visa service has zc dial. That fails too, and the
+#      visa service leaves the pair out of topology (rule 13a). zb's next
+#      echo finds no visa and requests one (F6): the new route crosses the
+#      relay, which now inserts forward-only visas, and the ping succeeds
+#      again. The same bulk transfer now raises the relay's received bytes.
+#      By the end of the step, well past another delay, the link has been
+#      proposed again exactly once and the dial has changed ends exactly
+#      once: the bound.
+#   4. The block is lifted. The pair stays left out until something about the
 #      pair changes (rule 13a; a policy install is not such a change), so
-#      zc restarts. Its new session clears the mark and the visa service
-#      proposes the link again. zb dials zc, both report the link up, and
-#      the visa service routes over it. The restarted zc has no visa yet,
-#      so its flow to zb is new: its bulk transfer leaves the relay's
-#      received bytes flat again (only new visas take the direct link:
-#      docs/ROUTING.md, Design decisions, "Link down revokes; link up does
-#      not").
+#      zc restarts. Its new session clears the failures and the visa service
+#      proposes the link again. The end that dials is kept from step 3, so
+#      zc dials zb, both report the link up, and the visa service routes
+#      over it. The restarted zc has no visa yet, so its flow to zb is new:
+#      its bulk transfer leaves the relay's received bytes flat again (only
+#      new visas take the direct link: docs/ROUTING.md, Design decisions,
+#      "Link down revokes; link up does not").
 #   5. A blip heals by itself. The link is blocked until both ends report
 #      it down, then unblocked at once. With no policy install and no
-#      restart, the visa service proposes it again, zb dials zc within its
-#      link-up window, and both report it up. This holds only for an outage
-#      that clears within about LINK_REPROPOSE_DELAY + LINK_UP_WINDOW
-#      (5 s + 10 s) of the first down report; a longer one ends as step 3.
+#      restart, the visa service proposes it again. zc, which dialed the
+#      link before, dials zb within its link-up window, and both report it
+#      up. This holds for an outage that clears within about
+#      LINK_REPROPOSE_DELAY + LINK_UP_WINDOW (5 s + 10 s) of the first down
+#      report. One that clears in the window after that (about 25 s) heals
+#      with zb dialing, and a longer one ends as step 3.
 # No Zode refuses a Stream ID Request as not from the visa's previous hop
 # in the whole run. The Stream ID Request Rejected counters are checked only
 # before the block: a request pending over the lost link is refused by
@@ -86,10 +91,14 @@ REPORT_ZB_DOWN=$(link_report zb Down)
 VS_LINK_UP='link zb-zc between .* is now up'
 VS_LINK_DOWN='link zb-zc between .* is now down'
 REPORT_ZC_FAILED=$(link_report zc Failed)
+REPORT_ZB_FAILED=$(link_report zb Failed)
 # The visa service's two lines for a down direct link (the re-proposal
-# operation, journal/topology.rs) and its rule-13a mark (topology_mgr.rs).
+# operation, journal/topology.rs), and what it does with the two failed
+# attempts of rule 13a (topology_mgr.rs): zb's gives the dial to zc, zc's
+# leaves the pair out.
 VS_REPROPOSED='proposing link .* again after a down report'
-VS_FAILED_PAIR='reported failed; left out of topology'
+VS_REVERSED="link $ZB_ZPR_ADDR <-> $ZC_ZPR_ADDR reported failed; proposing it once more with $ZC_ZPR_ADDR dialing"
+VS_FAILED_PAIR="link $ZC_ZPR_ADDR <-> $ZB_ZPR_ADDR reported failed; left out of topology"
 # Logged on every policy install that lands (journal/install.rs).
 VS_POLICY_INSTALL='policy installed, vinst='
 
@@ -130,8 +139,10 @@ if [[ "$PASS" == 0 ]]; then
   ZC_DOWN=$(log_count zc.log "$REPORT_ZB_DOWN")
   VS_DOWN=$(log_count vs.log "$VS_LINK_DOWN")
   VS_REPROPOSALS=$(log_count vs.log "$VS_REPROPOSED")
+  VS_REVERSALS=$(log_count vs.log "$VS_REVERSED")
   VS_FAILED=$(log_count vs.log "$VS_FAILED_PAIR")
   ZB_FAILED=$(log_count zb.log "$REPORT_ZC_FAILED")
+  ZC_FAILED=$(log_count zc.log "$REPORT_ZB_FAILED")
   block_pair zb zc
   wait_log_after 30 zb.log "$KEEPALIVE_LOST" "$ZB_LOST" "zb gives up on the silent link" || PASS=1
   wait_log_after 30 zc.log "$KEEPALIVE_LOST" "$ZC_LOST" "zc gives up on the silent link" || PASS=1
@@ -142,12 +153,15 @@ if [[ "$PASS" == 0 ]]; then
   wait_log_after 10 vs.log "$VS_LINK_DOWN" "$VS_DOWN" "the visa service stops routing over the zb-zc link" || PASS=1
   assert_active_links 0 zb "$RELAY_SUBSTRATE_ADDR" 1 "zb still has its link to the relay" || PASS=1
   assert_active_links 0 zc "$RELAY_SUBSTRATE_ADDR" 1 "zc still has its link to the relay" || PASS=1
-  # The visa service's one retry (rules 10 and 13), LINK_REPROPOSE_DELAY
-  # after the first down report; zb's attempt fails within its
-  # LINK_UP_WINDOW, and rule 13a marks the pair.
+  # The visa service's one re-proposal (rules 10 and 13),
+  # LINK_REPROPOSE_DELAY after the first down report. zb's attempt fails
+  # within its LINK_UP_WINDOW, then zc's within its own, and rule 13a leaves
+  # the pair out.
   wait_log_after 20 vs.log "$VS_REPROPOSED" "$VS_REPROPOSALS" \
     "the visa service proposes the zb-zc link again after the down report" || PASS=1
   wait_log_after 30 zb.log "$REPORT_ZC_FAILED" "$ZB_FAILED" "zb's attempt fails and it reports the link failed" || PASS=1
+  wait_log_after 10 vs.log "$VS_REVERSED" "$VS_REVERSALS" "the visa service proposes the link once more with zc dialing (rule 13a)" || PASS=1
+  wait_log_after 30 zc.log "$REPORT_ZB_FAILED" "$ZC_FAILED" "zc's attempt fails too and it reports the link failed" || PASS=1
   wait_log_after 10 vs.log "$VS_FAILED_PAIR" "$VS_FAILED" "the visa service leaves the zb-zc pair out of topology (rule 13a)" || PASS=1
   # The link is already down here, so the bound is the revoke and zb's
   # re-request (F6): 20 one-second warm-up echoes, then five that must all
@@ -162,6 +176,8 @@ if [[ "$PASS" == 0 ]]; then
   # failed report, so a second retry would have shown by now.
   assert_log_count vs.log "$VS_REPROPOSED" $((VS_REPROPOSALS + 1)) \
     "the visa service proposed the link again exactly once (rule 13a bounds it)" || PASS=1
+  assert_log_count vs.log "$VS_REVERSED" $((VS_REVERSALS + 1)) \
+    "the dial changed ends exactly once (rule 13a)" || PASS=1
 
   echo "== 4. the block is lifted and zc restarts"
   # Counted before the unblock, so only the link's return matches below.
@@ -171,14 +187,15 @@ if [[ "$PASS" == 0 ]]; then
   ZC_UP=$(log_count zc.log "$REPORT_ZB_UP")
   VS_UP=$(log_count vs.log "$VS_LINK_UP")
   unblock_pair zb zc || PASS=1
-  # The pair change rule 13a waits for: zc's new session clears the mark
-  # and the visa service proposes the link to both ends again.
+  # The pair change rule 13a waits for: zc's new session clears the
+  # failures and the visa service proposes the link to both ends again.
   kill_zode zc || PASS=1
   launch_zode zc "$ZC_SUBSTRATE_ADDR" "$ZC_ZPR_ADDR" "$PREGEN/zc-rsa-key.pem"
   wait_log_after 45 zc.log "$TOPOLOGY" "$ZC_TOPOLOGY" "the restarted zc joins and receives its topology" || PASS=1
   wait_log_after 30 zb.log "$TOPOLOGY" "$ZB_TOPOLOGY" "zb receives topology again" || PASS=1
   assert_active_links 30 zb "$ZC_SUBSTRATE_ADDR" 1 "zb has its link to zc again (rule 13)" || PASS=1
   assert_active_links 10 zc "$ZB_SUBSTRATE_ADDR" 1 "zc has its link to zb again" || PASS=1
+  assert_zode_link 5 zc zb "topology us up" "zc owns the link: the end that dials is kept (rule 13a)" || PASS=1
   wait_log_after 15 zb.log "$REPORT_ZC_UP" "$ZB_UP" "zb reports the zb-zc link up again" || PASS=1
   wait_log_after 15 zc.log "$REPORT_ZB_UP" "$ZC_UP" "zc reports the zb-zc link up again" || PASS=1
   wait_log_after 15 vs.log "$VS_LINK_UP" "$VS_UP" "the visa service routes over the zb-zc link again" || PASS=1
@@ -205,7 +222,8 @@ if [[ "$PASS" == 0 ]]; then
   wait_log_after 10 zc.log "$REPORT_ZB_DOWN" "$ZC_DOWN" "zc reports the zb-zc link down" || PASS=1
   wait_log_after 10 vs.log "$VS_LINK_DOWN" "$VS_DOWN" "the visa service stops routing over the zb-zc link" || PASS=1
   # At once: the outage must clear inside LINK_REPROPOSE_DELAY +
-  # LINK_UP_WINDOW of the first down report (see the header).
+  # LINK_UP_WINDOW of the first down report, for zc's attempt to heal the
+  # link (see the header).
   unblock_pair zb zc || PASS=1
   wait_log_after 20 vs.log "$VS_REPROPOSED" "$VS_REPROPOSALS" \
     "the visa service proposes the zb-zc link again, with no install or restart" || PASS=1
@@ -213,6 +231,7 @@ if [[ "$PASS" == 0 ]]; then
   wait_log_after 10 zc.log "$REPORT_ZB_UP" "$ZC_UP" "zc reports the zb-zc link up again" || PASS=1
   wait_log_after 10 vs.log "$VS_LINK_UP" "$VS_UP" "the visa service routes over the zb-zc link again" || PASS=1
   assert_active_links 5 zb "$ZC_SUBSTRATE_ADDR" 1 "zb has its link to zc again" || PASS=1
+  assert_zode_link 5 zc zb "topology us up" "zc dialed the link again" || PASS=1
   assert_log_count vs.log "$VS_POLICY_INSTALL" "$VS_INSTALLS" "no policy was installed during the blip" || PASS=1
 
   echo "== the whole run"
