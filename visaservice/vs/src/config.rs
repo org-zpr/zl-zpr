@@ -143,7 +143,8 @@ pub const LOGIN_POLICY_CHANGED_RETRY_SECS: u32 = 1;
 ///   5 s lets the second end's `down` coalesce into the pending re-proposal.
 /// - The owner then redials about once a second for its 10 s link-up window
 ///   (`LINK_UP_WINDOW` in `core/adapter/ph/src/zode_link_record.rs`), so an outage that clears within about 15 s of the
-///   first `down` heals by itself. A longer one ends in `failed`, and rule 13a stops
+///   first `down` heals by itself. A longer one ends in `failed`. Rule 13a then gives the
+///   other end one window to dial, so about 25 s in all, and after a second `failed` stops
 ///   proposing the link until something about the pair changes.
 /// - Much longer only keeps the pair on the relay for no benefit.
 pub const LINK_REPROPOSE_DELAY: Duration = Duration::from_secs(5);

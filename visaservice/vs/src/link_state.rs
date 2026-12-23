@@ -300,8 +300,8 @@ impl LinkStateTable {
 
     /// Forget a node's reports (it disconnected or was reset). Afterwards it counts as a
     /// non-reporter again, so its links are down until it reports again (R14). Its
-    /// pairs' attempts, and which failures it last listed, are kept: only a (re)connect
-    /// clears a pair (R13a).
+    /// pairs' attempts, and which failures it last listed, are kept: only a pair change
+    /// or the link coming up clears them (R13a).
     pub fn remove_node(&mut self, node: &IpAddr) {
         self.snapshots.remove(node);
         self.latest_session.remove(node);
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn forgetting_a_nodes_reports_keeps_its_failed_pairs() {
-        // Only a (re)connect clears a mark (R13a); a disconnect forgets the reports
+        // Only a pair change or an up clears a mark (R13a); a disconnect forgets the reports
         // but the visa service still must not propose the link again.
         let mut t = LinkStateTable::new();
         fail_both_ways(&mut t, A, B, 1);

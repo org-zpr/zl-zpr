@@ -605,7 +605,9 @@ than linking unverified. A CA signature only proves "some registered Zode of
 this network", so the CN is checked too, when keying finishes and before
 Hello, and the check depends on the direction. The answering end keeps an
 inbound link only if the CN equals a `Link.peerCn` in the topology the visa
-service last pushed and that peer owns the link; a relay owns no link, so it
+service last pushed and that peer owns the link, that is dials it (ZODE_LINKS.md rule
+1; the visa service decides which end, by `Link.reverseDial`); a relay owns no
+link, so it
 accepts any peer in its topology. The dialing end keeps a link only if the CN
 is the one it dialed for: the peer's `peerCn`, or for the initial link the
 relay CN in its own config. A `Link` with an empty `peerCn` is rejected. Every
@@ -1195,7 +1197,7 @@ not read the RFCs as a description of current guarantees.
     egress guard: 20/s with a burst of 120 per Zode, and 24 per 60 s per
     destination IP, compiled in (H1). A run is 3 probes, and starts only on
     a trigger (a new link, a new candidate or key, a new owner window, or
-    once per window an authenticated probe from the candidate, A2), not on
+    a new owner, once per window an authenticated probe from the candidate, A2), not on
     every `setTopology`. A link-layer test pushes a sink address two keys
     at a time for two minutes and checks it gets only probes, within the
     per-destination budget, and never a ZDP byte or a dial.
@@ -1224,7 +1226,10 @@ not read the RFCs as a description of current guarantees.
   the #255 demo).
   - **Why it is needed.** Without the rule, the dial from a peer with a lower
     ZPR address was dropped and the pair stayed on the relay (ZODE_LINKS.md
-    rules 1 and 13a).
+    rules 1 and 13a). Since
+    [zl-zipline#382](https://github.com/org-zpr/zl-zipline/issues/382) the
+    Windows Zode is asked to dial after that failure; the rule spares the pair
+    the failed attempt.
   - **What it exposes.** Anyone on the substrate can now reach `ph`'s
     substrate listener, as on Linux and macOS, where nothing filters it.
     Only the Zode link responder answers there: `mgmt/dispatch.rs` refuses

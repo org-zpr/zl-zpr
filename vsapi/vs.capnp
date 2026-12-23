@@ -960,14 +960,19 @@ struct Ack {
 
 struct Link {
   linkId   @0 :Text;     # unique, for debugging.
-  peer     @1 :SockAddr; # Substrate address of the peer, for the end that dials
-                         # this link. Unset when the receiving Zode never dials
-                         # it (the relay; a peer reached through the receiving
-                         # Zode's initial link). A Zode rejects and logs a link
-                         # it owns without one; set, it must be a concrete IP
+  peer     @1 :SockAddr; # Substrate address of the peer: the end that dials
+                         # this link dials it, the other end punches it. May be
+                         # unset when the receiving Zode never dials it (the
+                         # relay; a peer reached through the receiving Zode's
+                         # initial link), and is unset for the owner of a direct
+                         # link that must not dial yet, because the other end
+                         # has not acknowledged the link. A Zode never dials a link it
+                         # owns without one: an up link stays up, any other link
+                         # it has a record of waits, and one it has no record of
+                         # is logged and skipped. Set, it must be a concrete IP
                          # and a nonzero port. The visa service proposes a
-                         # direct link only when it knows the address the owner
-                         # must dial (ZODE_LINKS.md rule 13b).
+                         # direct link only when it knows both ends' addresses
+                         # (ZODE_LINKS.md rule 13b).
   role     @2 :LinkRole;
   zprAddr  @3 :IpAddr;   # Required. ZPR address of the peer; the node compares
                          # it with its own, and reads reverseDial, to decide

@@ -44,12 +44,13 @@ pub enum LinkRole {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
     pub link_id: String,
-    /// Substrate address of the peer, for the end that dials this link
-    /// (vs.capnp `Link.peer`). `None` when the receiving Zode never dials it: the
-    /// relay, or a peer reached through the receiving Zode's initial link. A Zode
-    /// rejects and logs a link it owns without one. When set, it is a concrete IP
-    /// and a nonzero port: the decoder rejects a link whose peer is not
-    /// (ZODE_LINKS.md rule 13b).
+    /// Substrate address of the peer, which the end that dials this link dials and
+    /// the other end punches (vs.capnp `Link.peer`). May be `None` when the
+    /// receiving Zode never dials it (the relay, or a peer reached through the
+    /// receiving Zode's initial link), and is `None` for an owner that must not
+    /// dial yet: it waits, or skips a link it has no record of. When set, it is a
+    /// concrete IP and a nonzero port: the decoder rejects a link whose peer is
+    /// not (ZODE_LINKS.md rule 13b).
     pub peer: Option<SockAddr>,
     pub role: LinkRole,
     /// ZPR address of the peer. Required: the node compares it with its own, and

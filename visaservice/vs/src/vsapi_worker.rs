@@ -1870,9 +1870,10 @@ impl vsapi::v_s_handle::Server for VSHandleImpl {
     /// The visa service routes over a link only while both ends report it up; a link
     /// that goes down has the visas crossing it revoked, so their flows re-request and
     /// get a route around it. A link coming up affects new visas only. A `failed` entry
-    /// marks the pair, which is then left out of both ends' topology until either end
-    /// reconnects or registers a new VSS (R13a). A `down` entry newly listed for a
-    /// direct link schedules one delayed re-proposal to its owner
+    /// of the end that dials a direct link counts as a failed attempt (R13a): after the
+    /// first the link is proposed with the other end dialing, after the second it is left
+    /// out of both ends' topology until either end reconnects or registers a new VSS. A
+    /// `down` entry newly listed for a direct link schedules one delayed re-proposal to its owner
     /// ([schedule_link_repropose], zl-zipline#268), so the owner tries once more.
     ///
     /// The report is an operation on the journal applier ([crate::journal::link_state]):

@@ -83,7 +83,8 @@ pub enum Kind {
 /// How a link is doing, as the record tracks it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RecordState {
-    /// Nothing under way: a non-owner waiting for its peer to dial.
+    /// Nothing under way: a non-owner waiting for its peer to dial, or an
+    /// owner waiting for the address to dial ([Event::Held]).
     Idle,
     /// Bringing the link up. For a topology link the owner's link-up window
     /// ends at `window_ends`; the initial link has no window.

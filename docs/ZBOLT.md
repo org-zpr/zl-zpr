@@ -33,9 +33,11 @@ the owner's next dial gets through.
 
 v1 targets NATs with endpoint-independent mapping (RFC 4787), with any
 filtering behaviour; v1.1 adds two Zodes behind the same NAT ("LAN
-candidates"). Address-dependent ("symmetric") NATs,
-port-mapping protocols and relaying other than through the relay are out of
-scope; "Design decisions" records why.
+candidates"). One Zode behind an address-dependent ("symmetric", or hard) NAT
+is covered in part, because the visa service has the other end dial after a
+failed attempt ("Punching"). Two such NATs, port-mapping protocols and relaying
+other than through the relay are out of scope; "Design decisions" and
+"Deferred" record why.
 
 ## A separate protocol on the ZDP socket
 
@@ -247,11 +249,14 @@ relay; the link is not this Zode's initial link; and the link's record is not
 **P2. Trigger.** Every `apply_topology` that leaves an eligible link starts
 (or restarts) its punch run: the first proposal, the re-proposal after a
 `down` (rule 13a), and every later `setTopology` the owner treats as a retry
-(rule 13). The owner is unchanged: its dial already opens its own NAT.
+(rule 13). The owner needs no punch: its dial already opens its own NAT. When
+the dial changes ends (`Link.reverseDial`, rule 13a), so does the punching: the
+old owner starts to punch when it applies that topology, before the new owner
+is given the address to dial (rule 13b).
 
 A link still in the topology that is no longer eligible (it has lost its
-`Link.peer`, say) is not punched either: `apply_topology` either starts or
-stops the run of every link it keeps.
+`Link.peer`, or this Zode now owns it, say) is not punched either:
+`apply_topology` either starts or stops the run of every link it keeps.
 
 **P3. Run.** A run sends one `Punch` at once, then one every second
 (`PUNCH_INTERVAL`), until `LINK_UP_WINDOW` (10 s) has passed since it
@@ -270,7 +275,7 @@ the same addresses an owner already dials. Each `setTopology` buys at most 10
 punches per eligible link. Failed pairs leave the topology (rule 13a), so
 their punching stops too.
 
-**Walkthrough.** zb (the owner, the lower ZPR address) and zc each sit
+**Walkthrough.** zb (the lower ZPR address, so the first owner) and zc each sit
 behind their own NAT; the relay observed them at `B:pb` and `C:pc`.
 
 1. The visa service sends both a `setTopology` with the zb-zc link:
@@ -285,6 +290,22 @@ behind their own NAT; the relay observed them at `B:pb` and `C:pc`.
    run as for any link, and both ends report `up`.
 5. Echo keep-alives hold both NAT mappings open, and the visa service
    routes over the link (rule 14).
+
+**When zc's NAT is hard.** A hard NAT gives every destination another external
+port, so `C:pc` is zc's port toward the relay only, and the end behind it must
+be the one that dials.
+
+1. zb's dial to `C:pc` is dropped at NAT-C, and zc's punches leave from another
+   port, so they do not help. After 10 s zb reports `failed`.
+2. The visa service gives the dial to zc (rule 13a). zb punches `C:pc`, which
+   opens NAT-B toward the address `C`.
+3. zc dials `B:pb`, from a new port `C:x`. If zb's router filters by address
+   only, or not at all, the dial gets in and the link comes up. The source port
+   does not matter to zb: an answering Zode takes the address from the packet
+   and checks the CN (rule 3).
+4. If zb's router filters by address and port, the punches opened it for `C:pc`
+   only. It drops `C:x`, and the pair stays on the relay. So does a pair whose
+   NATs are both hard: `B:pb` is then zb's port toward the relay only.
 
 ## LAN candidates
 
@@ -347,11 +368,12 @@ mechanics (wire, tags, budget, answering, runs and verification) are
   `zboltKey`, this Zode is not a relay, the link is not the initial link,
   and its record is not `Up` (`probe_target`). Both ends probe: the owner to
   find a path to dial, the non-owner to open stateful firewalls between the
-  subnets in its direction. A `lanPeer` outside the private ranges is
-  ignored and logged (defence in depth: the decoder refuses one too).
+  subnets in its direction. An owner that waits for its `Link.peer` (rule 13b)
+  dials nothing, so it does not probe yet; it still answers (L3). A `lanPeer`
+  outside the private ranges is ignored and logged (defence in depth: the decoder refuses one too).
 - **L2. Trigger and run.** A run starts when an eligible link first
-  appears, when its `lanPeer` or key changes (by key id), and when the
-  owner's record opens a new link-up window (the first, or a rule 13
+  appears, when its `lanPeer`, its key (by key id) or its owner changes, and
+  when the owner's record opens a new link-up window (the first, or a rule 13
   retry); not on every `setTopology`, since every peer's session start
   re-pushes topology and restarting on each would spend the
   per-destination budget on a busy site. A run (`probe_task`) sends
@@ -401,7 +423,7 @@ mechanics (wire, tags, budget, answering, runs and verification) are
   is an ordinary Zode link: the return-address check, Noise, the CN check,
   Hello, reporting and rules 12-14 are as today, and its keep-alives follow
   the peer entry's address, the LAN address. `LinkRecord.dial_addr` stays
-  `Link.peer`. A link that fails over every path is reported `failed` once.
+  `Link.peer`. An attempt that fails over every path is reported `failed` once.
 
 **Walkthrough.** zb (the owner) on `10.1.0.5`, zc on `10.2.0.7`, two subnets
 routed by one site firewall at public address `P`, which does not hairpin.
@@ -481,8 +503,10 @@ visa service already proposes the link with it (ZODE_LINKS.md rule 13b); a
 direct link between two NATed Zodes failed only because the non-owner never
 sends (rule 2). So the non-owner sends small punches toward the owner while
 the owner dials as before. Ownership, acceptance, keying, the return-address
-check, reporting and the visa service's retry policy are unchanged, and
-nothing crosses a component or schema boundary. Rejected: a punch timed by
+check, reporting and the visa service's retry policy were unchanged, and
+nothing crossed a component or schema boundary. (Since
+[zl-zipline#382](https://github.com/org-zpr/zl-zipline/issues/382) the visa
+service can change which end owns the link, and so which end punches.) Rejected: a punch timed by
 the visa service through a new VSS message (approach B, libp2p DCUtR
 style), because a flag day across vsapi, the visa service and core buys
 timing precision the owner's 10 s of redials does not need; and a punch as
@@ -709,8 +733,8 @@ that verifies the old run while the new one starts is not lost.
 **Two known limits, accepted** (planner ruling, 2026-12-09). A verified LAN candidate
 whose ZDP handshake then fails keeps the window's redials on the LAN
 address; rule 13a still reaches the relay. The non-owner does not re-probe
-on an unchanged re-proposal; A1's reopened answering window and the owner's
-run cover that case.
+on a re-proposal that changes neither its owner nor its LAN fields; A1's
+reopened answering window and the owner's run cover that case.
 [zl-zipline#342](https://github.com/org-zpr/zl-zipline/issues/342)
 
 **The constants** (coordinator calls; see "Sending" and "LAN candidates"
@@ -730,7 +754,7 @@ often); a rejoin loop reaches one new target per minute per Zode.
 
 **The same-NAT netns test runs separate legs from a clean start**
 (`zode-samenat-test.sh`). Routed, blocked (the negative control) and flat
-are separate runs, because a failed report's rule 13a mark survives until a
+are separate runs, because a pair's failed attempts (rule 13a) survive until a
 session start and live conntrack entries would carry over. It reuses the
 `zodes-nat` policy, and its routed leg rejoins one Zode to check that an
 ordinary rejoin leaves neither end on a stale key. Accepted limits of the
@@ -760,9 +784,14 @@ run brought the link up (the ordinary path; A2 covers the opposite order).
 
 ### Deferred
 
-- **Address-dependent ("symmetric") NATs, port-mapping protocols (UPnP IGD,
-  NAT-PMP, PCP), and delaying the owner's first dial** if the Linux-NAT
-  pitfall shows up in the field.
+- **Pairs with hard NATs that dialing from the other end does not help,
+  port-mapping protocols (UPnP IGD, NAT-PMP, PCP), and delaying the owner's
+  first dial** if the Linux-NAT pitfall shows up in the field. Since
+  [zl-zipline#382](https://github.com/org-zpr/zl-zipline/issues/382) one Zode
+  behind a hard NAT gets its direct link if the peer's router does not filter
+  by port ("Punching", "When zc's NAT is hard"). Two pairs still stay on the
+  relay: two hard NATs, and a hard NAT with a router that filters by IP and
+  port.
   [zl-zipline#339](https://github.com/org-zpr/zl-zipline/issues/339)
 - **The real-NAT acceptance run:** a Windows or macOS Zode and a Linux
   Zode behind endpoint-independent NATs bring up their direct link, and
@@ -783,11 +812,12 @@ run brought the link up (the ordinary path; A2 covers the opposite order).
   destination, and drop unsolicited input on their public side: the direct
   link comes up, only the non-owner punches, and the link survives a minute
   idle. A NAT that maps each destination to a random port (`fully-random`,
-  address-dependent mapping) is the negative control: the link fails,
-  traffic takes the relay, and punching stops within `LINK_UP_WINDOW`.
+  address-dependent mapping) is the negative control: the other NAT filters
+  by address and port, so the link fails in both directions, traffic takes
+  the relay, and punching stops within `LINK_UP_WINDOW`.
 - **Real NATs (org-zpr/zl-zipline#333, 2026-12-08):** one run of two Linux
   Zodes behind two real NATs, joined through a relay on the internet. Both
-  NATs turned out to be address-dependent ("symmetric"), which v1 does not
+  NATs turned out to be address-dependent ("symmetric"), a pair v1 does not
   cover, so the run is a real-NAT run of a v1 non-goal: the non-owner
   punched and the owner dialed the relay-observed addresses, nothing
   crossed between the NATs, the link ended `failed` at the end of the
@@ -797,6 +827,9 @@ run brought the link up (the ordinary path; A2 covers the opposite order).
   [org-zpr/zl-zipline#337](https://github.com/org-zpr/zl-zipline/issues/337).
   Findings and the procedure: `core/integration-test/windows-zode-test.md`
   (section 6). No Windows or macOS Zode has punched through a real NAT yet.
+- **Built (org-zpr/zl-zipline#382):** the attempt with the other end dialing
+  (ZODE_LINKS.md, rule 13a): punching and probing follow the owner. Unit and
+  link-layer tests only.
 - **Built (org-zpr/zl-zipline#341):** `Probe` and `ProbeReply` on the wire,
   their authentication, the answering windows and replay caches, the probe
   runs and reply verification, the probe budget at the egress guard, the
