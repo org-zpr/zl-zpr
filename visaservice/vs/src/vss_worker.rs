@@ -1328,6 +1328,7 @@ pub(crate) fn topology_links(
             peer_cn: peer_cn.to_string(),
             lan_peer: None,
             zbolt_key: None,
+            reverse_dial: false,
         });
     }
     links

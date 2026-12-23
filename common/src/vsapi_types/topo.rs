@@ -52,8 +52,9 @@ pub struct Link {
     /// (ZODE_LINKS.md rule 13b).
     pub peer: Option<SockAddr>,
     pub role: LinkRole,
-    /// ZPR address of the peer. Required: the node compares it with its own to
-    /// decide who dials (ZODE_LINKS.md). The decoder rejects a link without it.
+    /// ZPR address of the peer. Required: the node compares it with its own, and
+    /// reads `reverse_dial`, to decide who dials (ZODE_LINKS.md). The decoder
+    /// rejects a link without it.
     pub zpr_addr: IpAddr,
     /// CN the peer's CA-signed link certificate must carry. Required and non-empty:
     /// the decoder rejects a link without it.
@@ -70,6 +71,10 @@ pub struct Link {
     /// link has a LAN candidate. The same at both ends in steady state; a stale
     /// key is possible across races and fails closed.
     pub zbolt_key: Option<ZboltKey>,
+    /// Which end dials a direct link (vs.capnp `Link.reverseDial`): `false`, the
+    /// lower ZPR address; `true`, the higher ([addrs::dials]). Binding, the same
+    /// at both ends, and always `false` on a relay link.
+    pub reverse_dial: bool,
 }
 
 /// State of one link as a node reports it (vs.capnp `LinkState`).
@@ -211,6 +216,7 @@ impl TryFrom<v1::link::Reader<'_>> for Link {
             peer_cn,
             lan_peer,
             zbolt_key,
+            reverse_dial: reader.get_reverse_dial(),
         })
     }
 }
@@ -377,6 +383,7 @@ mod tests {
             peer_cn: "relay.zpr".to_string(),
             lan_peer: None,
             zbolt_key: None,
+            reverse_dial: false,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result, original);
@@ -397,6 +404,7 @@ mod tests {
             peer_cn: "host-b.zpr".to_string(),
             lan_peer: None,
             zbolt_key: None,
+            reverse_dial: false,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result, original);
@@ -417,6 +425,7 @@ mod tests {
             peer_cn: TEST_PEER_CN.to_string(),
             lan_peer: None,
             zbolt_key: None,
+            reverse_dial: false,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result.zpr_addr, zpr_ip);
@@ -452,6 +461,7 @@ mod tests {
             peer_cn: "endpoint-a.zpr".to_string(),
             lan_peer: None,
             zbolt_key: None,
+            reverse_dial: false,
         };
         let result = roundtrip_link(&original);
         assert_eq!(result.peer_cn, "endpoint-a.zpr");
@@ -535,6 +545,7 @@ mod tests {
             peer_cn: TEST_PEER_CN.to_string(),
             lan_peer: None,
             zbolt_key: None,
+            reverse_dial: false,
         };
         let mut msg = capnp::message::Builder::new_default();
         {
@@ -589,6 +600,7 @@ mod tests {
             peer_cn: TEST_PEER_CN.to_string(),
             lan_peer,
             zbolt_key,
+            reverse_dial: false,
         }
     }
 
@@ -625,6 +637,23 @@ mod tests {
                 || text.contains(&format!("{:02X}{:02X}", w[0], w[1]))
                 || text.contains(&format!("{}, {}", w[0], w[1]))
         })
+    }
+
+    /// Either value of `reverse_dial` round-trips.
+    #[test]
+    fn test_link_roundtrip_reverse_dial() {
+        for reverse_dial in [false, true] {
+            let mut original = link_with_lan(None, None);
+            original.reverse_dial = reverse_dial;
+            assert_eq!(roundtrip_link(&original), original);
+        }
+    }
+
+    /// A sender that never sets `reverseDial` (one built before the field) gives
+    /// `false`: the lower address dials.
+    #[test]
+    fn test_link_tryfrom_reverse_dial_unset_is_false() {
+        assert!(!decode_link_with_peer(None).unwrap().reverse_dial);
     }
 
     #[test]

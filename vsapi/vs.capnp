@@ -970,7 +970,8 @@ struct Link {
                          # must dial (ZODE_LINKS.md rule 13b).
   role     @2 :LinkRole;
   zprAddr  @3 :IpAddr;   # Required. ZPR address of the peer; the node compares
-                         # it with its own to decide who dials (ZODE_LINKS.md).
+                         # it with its own, and reads reverseDial, to decide
+                         # who dials (ZODE_LINKS.md).
                          # A link without it is rejected and logged, and the
                          # rest of the topology is applied.
   peerCn   @4 :Text;     # Required, non-empty. CN on the peer's CA-signed link
@@ -1002,6 +1003,13 @@ struct Link {
                          # VS-API session start of either end. Never logged,
                          # never shown, never written to disk (H2). Any other
                          # length fails to decode.
+
+  # Which end dials a direct link (org-zpr/zl-zipline#382).
+  reverseDial @7 :Bool;  # False, or unset: the end with the lower ZPR address
+                         # dials. True: the higher one does. Binding, not a
+                         # hint: the other end never dials. The same at both
+                         # ends, and never set on a relay link. The rule is
+                         # zpr::addrs::dials; docs/ZODE_LINKS.md is the spec.
 }
 
 enum LinkRole {
@@ -1029,7 +1037,7 @@ struct LinkStateReport {
 }
 
 # Reported per ZODE_LINKS.md "Reporting summary". The owner of a topology link
-# is the end that dials it (the lower ZPR address; for an initial link, the end
+# is the end that dials it (see Link.reverseDial; for an initial link, the end
 # that has it configured).
 enum LinkState {
   up     @0;  # established and the peer's certificate verified with

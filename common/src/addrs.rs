@@ -63,6 +63,27 @@ pub fn is_lan_candidate(addr: &SocketAddr) -> bool {
     }
 }
 
+/// Whether the Zode at ZPR address `own` is the end that dials its direct link
+/// to the Zode at `peer` (docs/ZODE_LINKS.md, "Who dials"). `None` when the
+/// addresses are equal: such a link is invalid and nobody dials it.
+///
+/// The lower address dials, or the higher one if `reverse_dial`
+/// (vs.capnp `Link.reverseDial`) is set. Addresses compare as 128-bit unsigned
+/// integers, an IPv4 address as its IPv4-mapped IPv6 form.
+///
+/// This is the one address rule for who dials: the Zodes and the visa service
+/// both call it. It knows nothing of relays or initial links; the caller decides
+/// those first, and they ignore `reverse_dial`.
+pub fn dials(own: IpAddr, peer: IpAddr, reverse_dial: bool) -> Option<bool> {
+    // The 128-bit integer an address is ordered by.
+    let order_key = |addr| match addr {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().to_bits(),
+        IpAddr::V6(v6) => v6.to_bits(),
+    };
+    let (own, peer) = (order_key(own), order_key(peer));
+    (own != peer).then_some((own < peer) != reverse_dial)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +150,42 @@ mod tests {
     fn lan_candidate_refuses_the_temp_local_address() {
         let addr = SocketAddr::new(ZPR_TEMP_LOCAL_ADDRESS.into(), 5001);
         assert!(!is_lan_candidate(&addr));
+    }
+
+    /// Without `reverse_dial` the lower address dials, with it the higher. IPv4
+    /// orders as its IPv4-mapped IPv6 form: `::ffff:10.0.0.1` is below
+    /// `fd5a::1` and above `::1`. For either flag value exactly one end dials.
+    #[test]
+    fn exactly_one_end_dials() {
+        for (lower, higher) in [
+            ("fd5a::1", "fd5a::2"),
+            ("10.0.0.1", "10.0.0.2"),
+            ("10.0.0.1", "fd5a::1"),
+            ("::1", "10.0.0.1"),
+        ] {
+            let (low, high) = (lower.parse().unwrap(), higher.parse().unwrap());
+            for reverse_dial in [false, true] {
+                let what = format!("{lower}, {higher}, reverse_dial {reverse_dial}");
+                assert_eq!(
+                    dials(low, high, reverse_dial),
+                    Some(!reverse_dial),
+                    "{what}"
+                );
+                assert_eq!(dials(high, low, reverse_dial), Some(reverse_dial), "{what}");
+            }
+        }
+    }
+
+    /// Equal addresses decide nothing: neither end dials, whatever the flag. An
+    /// IPv4 address equals its IPv4-mapped IPv6 form.
+    #[test]
+    fn nobody_dials_between_equal_addresses() {
+        for (own, peer) in [("fd5a::1", "fd5a::1"), ("10.0.0.1", "::ffff:10.0.0.1")] {
+            let (own, peer) = (own.parse().unwrap(), peer.parse().unwrap());
+            for reverse_dial in [false, true] {
+                assert_eq!(dials(own, peer, reverse_dial), None);
+                assert_eq!(dials(peer, own, reverse_dial), None);
+            }
+        }
     }
 }
