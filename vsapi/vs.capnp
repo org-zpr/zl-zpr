@@ -362,9 +362,10 @@
 # ###################################################
 
 interface VisaService {
-  # params - node should pass 'zpr_addr' (IpAddr). A node may also pass one
-  # 'lan_addr' (string, its own LAN candidate, ZBOLT v1.1) on connect or open;
-  # see VSHandle below. Any other param is ignored; see ParamT.
+  # params - on connect, node should pass 'zpr_addr' (IpAddr) and may pass
+  # 'a2a_dh_pubkey' (x25519Pubkey). A node may also pass one 'lan_addr' (string,
+  # its own LAN candidate, ZBOLT v1.1) on connect or open; see VSHandle below.
+  # Any other param is ignored; see ParamT.
   connect   @0 (req :VSConnectRequest) -> (resp :Result(VSGate));    # used in bootstrap
   open      @1 (req :VSConnectRequest) -> (resp :Result(VSHandle));  # used post bootstrap, skip auth
 }
