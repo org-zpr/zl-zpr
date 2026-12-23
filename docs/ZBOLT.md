@@ -828,8 +828,12 @@ run brought the link up (the ordinary path; A2 covers the opposite order).
   Findings and the procedure: `core/integration-test/windows-zode-test.md`
   (section 6). No Windows or macOS Zode has punched through a real NAT yet.
 - **Built (org-zpr/zl-zipline#382):** the attempt with the other end dialing
-  (ZODE_LINKS.md, rule 13a): punching and probing follow the owner. Unit and
-  link-layer tests only.
+  (ZODE_LINKS.md, rule 13a): punching and probing follow the owner. The third
+  leg of `zode-nat-test.sh` runs it: zc behind an address-dependent NAT and zb
+  public. zb's attempt fails, zc's brings the link up, and the link outlives a
+  visa-service restart. In the second leg, and in the blocked leg of
+  `zode-samenat-test.sh`, both attempts fail. Not yet run through a real NAT,
+  or with a Windows or macOS Zode.
 - **Built (org-zpr/zl-zipline#341):** `Probe` and `ProbeReply` on the wire,
   their authentication, the answering windows and replay caches, the probe
   runs and reply verification, the probe budget at the egress guard, the
