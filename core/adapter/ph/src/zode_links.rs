@@ -1122,8 +1122,8 @@ fn lan_fields(
 ///   is what answers the owner's rule 13a retry. Opening sends nothing;
 ///   replies stay metered (H1) and are sent once per nonce (H3).
 /// - Only when `triggered`, a probe run starts toward the peer's LAN
-///   candidate ([probe_target]), replacing any earlier one; with no target
-///   the run stops. Not every `setTopology` restarts a run: every peer's
+///   candidate ([probe_target]), replacing any earlier one. With no target
+///   the run stops, `triggered` or not. Not every `setTopology` restarts a run: every peer's
 ///   session start re-pushes topology, which would spend the
 ///   per-destination budget on a busy site.
 fn probe_if_triggered(asm: &Arc<Assembly>, config: &Config, peer_cn: &str, triggered: bool) {
@@ -1140,11 +1140,10 @@ fn probe_if_triggered(asm: &Arc<Assembly>, config: &Config, peer_cn: &str, trigg
         return;
     }
     asm.probes.answering.open(peer_cn, key.clone());
-    if triggered {
-        match probe_target(config, &record) {
-            Some(dst) => start_probing(asm, peer_cn, key, dst),
-            None => stop_probing(asm, peer_cn),
-        }
+    match probe_target(config, &record) {
+        Some(dst) if triggered => start_probing(asm, peer_cn, key, dst),
+        Some(_) => {}
+        None => stop_probing(asm, peer_cn),
     }
 }
 
@@ -4120,6 +4119,27 @@ pub(crate) mod tests {
                 tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
                 assert!(zode_connections(&asm).is_empty());
                 assert_eq!(listed(&asm), vec![]);
+            })
+            .await
+    }
+
+    /// An owner whose peer's address is withdrawn stops the probe run of the
+    /// window that ends with it (L1).
+    #[tokio::test(start_paused = true)]
+    async fn test_holding_the_address_back_stops_the_probe_run() {
+        LocalSet::new()
+            .run_until(async {
+                let lan_b = sock("10.1.0.20:7525");
+                let (asm, mut egress) = driven_zode("fd5a::10", "a", None);
+                let link = lan_link("b", "fd5a::20", 7526, lan_b, 1);
+                set_topology(&asm, vec![link.clone()]);
+                settle().await;
+                assert_eq!(probes_to(&asm, &mut egress, lan_b), 1);
+                let mut held = link;
+                held.peer = None;
+                set_topology(&asm, vec![held]);
+                tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
+                assert_eq!(probes_to(&asm, &mut egress, lan_b), 0);
             })
             .await
     }
