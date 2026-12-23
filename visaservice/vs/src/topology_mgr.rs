@@ -2045,6 +2045,7 @@ mod tests {
         for state in [LinkState::Down, LinkState::Up] {
             topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", state)], &cn_of);
             assert!(!topo.is_failed_pair(&a, &b), "{state:?} sets no mark");
+            assert!(!topo.is_reversed_pair(&a, &b), "nothing is counted");
         }
         fail_both_ways(&topo, a, b, &cn_of);
         let reports = |reporter: IpAddr, peer_cn: &str, state| {
@@ -2074,6 +2075,7 @@ mod tests {
             &cn_of,
         );
         assert!(!topo.is_failed_pair(&a, &b));
+        assert!(!topo.is_reversed_pair(&a, &b), "nothing is counted");
     }
 
     #[test]
@@ -2087,6 +2089,7 @@ mod tests {
             &cn_of,
         );
         assert!(!topo.is_failed_pair(&a, &b));
+        assert!(!topo.is_reversed_pair(&a, &b), "nothing is counted");
     }
 
     #[test]

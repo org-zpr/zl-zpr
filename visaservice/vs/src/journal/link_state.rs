@@ -421,6 +421,7 @@ mod tests {
             let outcome = report(&h.asm, a, next_report_seq(), stale).await;
             assert_eq!(outcome, Outcome::Applied);
             assert!(!h.asm.topo_mgr.is_failed_pair(&a, &b));
+            assert!(!h.asm.topo_mgr.is_reversed_pair(&a, &b), "not counted");
 
             let current = a_sees_b(LinkState::Failed, proposed);
             report(&h.asm, a, next_report_seq(), current).await;
@@ -498,6 +499,7 @@ mod tests {
             let stale = a_sees_b(LinkState::Failed, before);
             report(&h.asm, a, next_report_seq(), stale).await;
             assert!(!h.asm.topo_mgr.is_failed_pair(&a, &b));
+            assert!(!h.asm.topo_mgr.is_reversed_pair(&a, &b), "not counted");
 
             nodes[2].vss.set_reply(crate::test_harness::Reply::Ack);
             crate::test_harness::eventually("b's ack gives a the link's peer", || async {
@@ -642,6 +644,7 @@ mod tests {
             let stale = a_sees_b(LinkState::Failed, before);
             report(&h.asm, a, next_report_seq(), stale).await;
             assert!(!h.asm.topo_mgr.is_failed_pair(&a, &b));
+            assert!(!h.asm.topo_mgr.is_reversed_pair(&a, &b), "not counted");
         })
         .await;
     }
