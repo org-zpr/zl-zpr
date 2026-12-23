@@ -832,8 +832,10 @@ run brought the link up (the ordinary path; A2 covers the opposite order).
   leg of `zode-nat-test.sh` runs it: zc behind an address-dependent NAT and zb
   public. zb's attempt fails, zc's brings the link up, and the link outlives a
   visa-service restart. In the second leg, and in the blocked leg of
-  `zode-samenat-test.sh`, both attempts fail. Not yet run through a real NAT,
-  or with a Windows or macOS Zode.
+  `zode-samenat-test.sh`, both attempts fail. One run by hand on virtual
+  machines (2026-12-23) had a Windows Zode behind a hard NAT, a Linux router
+  VM, bring the link up by dialing a public Linux Zode. Not yet run through a
+  commercial router or over the internet, or with a macOS Zode.
 - **Built (org-zpr/zl-zipline#341):** `Probe` and `ProbeReply` on the wire,
   their authentication, the answering windows and replay caches, the probe
   runs and reply verification, the probe budget at the egress guard, the
