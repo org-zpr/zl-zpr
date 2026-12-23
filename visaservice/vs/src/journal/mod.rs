@@ -42,6 +42,8 @@ pub(crate) mod ask_reauth;
 pub(crate) mod bootstrap;
 pub(crate) mod connect;
 pub(crate) mod denylist;
+#[cfg(test)]
+mod dial_direction_tests;
 pub(crate) mod disconnect;
 pub(crate) mod install;
 pub(crate) mod join;

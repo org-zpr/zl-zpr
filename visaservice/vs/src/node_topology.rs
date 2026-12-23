@@ -18,8 +18,8 @@
 //! idle network commits no topology operation.
 //!
 //! **Delivery condition** (org-zpr/zl-zipline#323, the re-proposal before the
-//! corrected topology). The owner of a direct link (the lower address; a relay
-//! never owns, ZODE_LINKS.md rule 2) is given the link's `peer` only while the
+//! corrected topology). The owner of a direct link (the end that dials it, which
+//! changes when an attempt fails; a relay never owns: [owns]) is given the link's `peer` only while the
 //! link is up, or once the answering end, under its current registration,
 //! acked a version at or above the one at which its entry for the link (any
 //! field) last changed: every change bumps, a version names one link list, and
@@ -566,7 +566,8 @@ fn refresh_since(
         state.desired
     };
     // An unchanged entry keeps its version; one it owned until now (a relay
-    // change) was sent at the current version at the latest.
+    // change; a flipped dialer changes the entry) was sent at the current
+    // version at the latest.
     let since = answered
         .iter()
         .map(|link| {
@@ -592,9 +593,15 @@ fn bumped(desired: u64, position: u64) -> u64 {
 
 /// Whether `node` owns its direct link to `peer`, by the Zodes' rule
 /// (ZODE_LINKS.md rule 2): neither end is the relay, and `node` is the end that
-/// dials by address order ([zpr::addrs::dials]).
+/// dials ([zpr::addrs::dials]) in the pair's current direction
+/// ([crate::topology_mgr::TopologyMgr::is_reversed_pair]). Changes only on the
+/// journal's applier.
+///
+/// Takes the link-state lock, inside the [NodeTopologies] lock where the caller
+/// holds that one. Never call it with the link-state lock held.
 pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
-    zpr::addrs::dials(*node, *peer, false) == Some(true)
+    let reversed = asm.topo_mgr.is_reversed_pair(node, peer);
+    zpr::addrs::dials(*node, *peer, reversed) == Some(true)
         && !crate::visa_bootstrap::is_relay(asm, node)
         && !crate::visa_bootstrap::is_relay(asm, peer)
 }

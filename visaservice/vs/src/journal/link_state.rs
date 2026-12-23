@@ -187,11 +187,19 @@ fn check(asm: &Assembly, report: &LinkStates, epoch: u64) -> Result<(), Outcome>
     Ok(())
 }
 
-/// `report`'s entries without the `failed` ones about an attempt older than
-/// the pair's latest proposal to the reporter (org-zpr/zl-zipline#323 race
-/// 2): that proposal opened a new attempt, which the old one's failure says
-/// nothing about. Dropped, the entry leaves the link as not up, as it was,
-/// without marking the pair failed.
+/// `report`'s entries without the `failed` ones that are not about the pair's
+/// current attempt. Two kinds are dropped:
+/// - one from an end that does not dial the link now
+///   ([crate::node_topology::owns]): the direction it dialed in has failed
+///   already, or it never dialed (org-zpr/zl-zipline#382). That covers both
+///   ends of a relay link, which is redialed by its endpoint and never proposed
+///   again;
+/// - one about an attempt older than the pair's latest proposal to the reporter
+///   (org-zpr/zl-zipline#323 race 2): that proposal opened a new attempt, which
+///   the old one's failure says nothing about.
+///
+/// Dropped, the entry leaves the link as not up, as it was, without counting as
+/// a failure of the pair.
 fn current_attempts(asm: &Assembly, report: &LinkStates) -> Vec<LinkStateReport> {
     let psnap = asm.policy_mgr.get_current_snapshot();
     let cn_of = TopologyMgr::policy_cn_lookup(&psnap);
@@ -199,25 +207,26 @@ fn current_attempts(asm: &Assembly, report: &LinkStates) -> Vec<LinkStateReport>
         .policy()
         .get_peers_for_node(&report.reporter)
         .unwrap_or(&[]);
-    let proposed_after = |entry: &LinkStateReport| {
+    let not_current = |entry: &LinkStateReport| {
         peers
             .iter()
-            .filter(|peer| cn_of(&peer.remote_zpr_addr).as_deref() == Some(entry.peer_cn.as_str()))
-            .filter_map(|peer| {
-                asm.node_topologies
-                    .proposed(&report.reporter, &peer.remote_zpr_addr)
+            .map(|peer| &peer.remote_zpr_addr)
+            .filter(|peer| cn_of(peer).as_deref() == Some(entry.peer_cn.as_str()))
+            .any(|peer| {
+                let proposed = asm.node_topologies.proposed(&report.reporter, peer);
+                !crate::node_topology::owns(asm, &report.reporter, peer)
+                    || proposed.is_some_and(|proposed| entry.attempt < proposed)
             })
-            .any(|proposed| entry.attempt < proposed)
     };
     report
         .entries
         .iter()
         .filter(|entry| {
-            let stale = entry.state == LinkState::Failed && proposed_after(entry);
-            if stale {
-                debug!(target: JOURNAL, "link-state report {} of {}: failed attempt {} of a link proposed again since; ignored", report.seq, report.reporter, entry.attempt);
+            let ignored = entry.state == LinkState::Failed && not_current(entry);
+            if ignored {
+                debug!(target: JOURNAL, "link-state report {} of {}: failed attempt {} of a link proposed again since, or that it does not dial; ignored", report.seq, report.reporter, entry.attempt);
             }
-            !stale
+            !ignored
         })
         .cloned()
         .collect()
@@ -319,7 +328,7 @@ mod tests {
     use super::*;
     use crate::assembly::tests::new_assembly_on_db;
     use crate::journal::mark::VisaReach;
-    use crate::journal::topology::tests::settled;
+    use crate::journal::topology::tests::{attempt_fails, settled};
     use crate::test_harness::{NodeConn, local, next_report_seq};
     use crate::visareq_worker::race_gate;
     use std::time::Duration;
@@ -400,7 +409,8 @@ mod tests {
     }
 
     /// #323 race 2: a `failed` for an attempt older than the pair's latest
-    /// proposal changes nothing; one for that proposal marks the pair.
+    /// proposal changes nothing; one for that proposal counts (the pair fails
+    /// with the one of the other end's attempt).
     #[tokio::test]
     async fn test_a_failed_older_than_the_proposal_changes_nothing() {
         local(async {
@@ -414,6 +424,7 @@ mod tests {
 
             let current = a_sees_b(LinkState::Failed, proposed);
             report(&h.asm, a, next_report_seq(), current).await;
+            attempt_fails(&h.asm, &nodes[2], a, "a").await;
             assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
         })
         .await;
@@ -421,22 +432,17 @@ mod tests {
 
     /// A failure is new by its attempt: after the pair's mark is cleared and
     /// the link proposed again, a snapshot listing `failed` for the new
-    /// attempt marks the pair again, though no snapshot without the `failed`
+    /// attempt counts again, though no snapshot without the `failed`
     /// came in between (a Zode replaces an unacked snapshot with a newer one).
     #[tokio::test]
     async fn test_a_second_failure_marks_the_pair_without_a_report_in_between() {
         local(async {
             let (h, _net, nodes) = settled(20).await;
             let (a, b) = (nodes[1].addr, nodes[2].addr);
-            let first = h.asm.node_topologies.proposed(&a, &b).unwrap();
-            report(
-                &h.asm,
-                a,
-                next_report_seq(),
-                a_sees_b(LinkState::Failed, first),
-            )
-            .await;
+            attempt_fails(&h.asm, &nodes[1], b, "b").await;
+            attempt_fails(&h.asm, &nodes[2], a, "a").await;
             assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
+            let first = h.asm.node_topologies.proposed(&b, &a).unwrap();
 
             {
                 h.asm.topo_mgr.clear_failed_pairs_for(&a);
@@ -444,26 +450,14 @@ mod tests {
             h.asm
                 .node_topologies
                 .refresh(&h.asm, h.asm.journal.position());
-            // `a` is given the link's `peer` again once `b` acked the restored
-            // link; that bump opens the attempt.
-            crate::test_harness::eventually("a has the link's peer again", || async {
-                let (_, links) = h.asm.node_topologies.desired(&a)?;
-                links
-                    .iter()
-                    .any(|link| link.zpr_addr == b && link.peer.is_some())
-                    .then_some(())
-            })
-            .await;
-            let second = h.asm.node_topologies.proposed(&a, &b).unwrap();
+            // `b`, which dialed last, dials again. It is given the link's `peer`
+            // once `a` acked the restored link; that bump opens the attempt.
+            attempt_fails(&h.asm, &nodes[2], a, "a").await;
+            let second = h.asm.node_topologies.proposed(&b, &a).unwrap();
             assert!(second > first, "the pair is proposed again");
+            assert!(!h.asm.topo_mgr.is_failed_pair(&a, &b), "one failure");
 
-            report(
-                &h.asm,
-                a,
-                next_report_seq(),
-                a_sees_b(LinkState::Failed, second),
-            )
-            .await;
+            attempt_fails(&h.asm, &nodes[1], b, "b").await;
             assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
         })
         .await;

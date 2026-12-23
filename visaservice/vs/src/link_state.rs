@@ -22,12 +22,14 @@
 //! reports are forgotten ([LinkStateTable::remove_node]), that node's links are down
 //! until it reports again, which nodes do after every (re)connect.
 //!
-//! The table also remembers **failed pairs** (R13a): node pairs whose link the owner
-//! reported `failed`. The visa service leaves such a link out of both ends' topology
-//! until something about the pair changes ([LinkStateTable::clear_failed_for]), so a
-//! link that cannot come up is not proposed, and retried, over and over. Like the
-//! reports, the marks are in memory only: a visa-service restart forgets them, and
-//! every link is proposed again.
+//! The table also counts each pair's **failed attempts** (R13a, org-zpr/zl-zipline#382):
+//! the `failed` reports of the end that dials it. The first one flips which end dials, so
+//! the visa service proposes the link once more the other way round. The second makes it a
+//! **failed pair**: the visa service leaves the link out of both ends' topology until
+//! something about the pair changes ([LinkStateTable::clear_failed_for]) or the link comes
+//! up after all, so a link that cannot come up is not proposed, and retried, over and
+//! over. Like the reports, this is in memory only: a visa-service restart forgets it, and
+//! every link is proposed again, the lower address dialing.
 //!
 //! Finally it remembers which pairs have a **re-proposal pending** (zl-zipline#268): when
 //! an end newly reports a direct link `down` ([LinkStateTable::newly_down]), the visa
@@ -44,6 +46,39 @@ use std::net::IpAddr;
 
 use zpr::vsapi_types::{LinkState, LinkStateReport};
 
+/// How many attempts a pair gets before it is failed: one with each end dialing.
+const ATTEMPTS_PER_PAIR: u8 = 2;
+
+/// Who dials a node pair's direct link, and how many attempts have failed (R13a).
+///
+/// Every writer keeps this rule: `reversed` changes only with the first failure, and
+/// `failures` returns to 0 only when the pair changes or its link comes up. Written only
+/// on the journal's applier.
+#[derive(Debug, Default)]
+struct PairAttempts {
+    /// The higher ZPR address dials, not the lower (vs.capnp `Link.reverseDial`).
+    reversed: bool,
+    /// Attempts failed since the pair last changed or its link last came up, at most
+    /// [ATTEMPTS_PER_PAIR]: with that many the pair is failed.
+    failures: u8,
+}
+
+impl PairAttempts {
+    /// The dialer's attempt failed: count it, and after the first failure let the other
+    /// end dial.
+    fn count_failure(&mut self) {
+        if self.failures == 0 {
+            self.reversed = !self.reversed;
+        }
+        self.failures = (self.failures + 1).min(ATTEMPTS_PER_PAIR);
+    }
+
+    /// Both directions were tried and failed.
+    fn is_failed(&self) -> bool {
+        self.failures == ATTEMPTS_PER_PAIR
+    }
+}
+
 /// Latest link-state snapshot of every node that has reported.
 #[derive(Debug, Default)]
 pub struct LinkStateTable {
@@ -57,9 +92,9 @@ pub struct LinkStateTable {
     /// Node's ZPR address -> the session epoch and sequence number of the last
     /// report from it that was applied ([Self::is_new_report]).
     latest_seq: HashMap<IpAddr, (u64, u64)>,
-    /// Unordered node pairs whose link the owner reported `failed` (R13a), each stored
-    /// as (lower address, higher address); see [pair_key].
-    failed_pairs: HashSet<(IpAddr, IpAddr)>,
+    /// The dial direction and failed attempts of each unordered node pair (R13a), by
+    /// [pair_key]. A pair with no entry has not failed since the visa service started.
+    attempts: HashMap<(IpAddr, IpAddr), PairAttempts>,
     /// (reporter, peer, attempt) for every peer the reporter's latest accepted snapshot
     /// lists as `failed`, with the attempt it names, so a repeated `failed` does not count
     /// as a new failure ([Self::record_failures]). Kept across [Self::remove_node]: the
@@ -76,7 +111,7 @@ pub struct LinkStateTable {
     last_departure_token: u64,
 }
 
-/// The key of the unordered pair {a, b} in [LinkStateTable::failed_pairs] and the
+/// The key of the unordered pair {a, b} in [LinkStateTable::attempts] and the
 /// ZBOLT pair-key map
 /// (`TopologyMgr::zbolt_key`).
 pub(crate) fn pair_key(a: IpAddr, b: IpAddr) -> (IpAddr, IpAddr) {
@@ -106,40 +141,35 @@ impl LinkStateTable {
         self.snapshots.insert(reporter, snapshot);
     }
 
-    /// Remember that the link between `a` and `b` failed: its owner reported `failed`
-    /// after the link-up window (R13a). The mark stays until [Self::clear_failed_for]
-    /// clears it; `up` and `down` reports never touch it. Reports mark through
-    /// [Self::record_failures].
-    fn mark_failed(&mut self, a: IpAddr, b: IpAddr) {
-        self.failed_pairs.insert(pair_key(a, b));
-    }
-
     /// Apply the `failed` entries of `reporter`'s latest accepted snapshot (resolved to
-    /// `(peer address, attempt)`) and return the peers whose pair this newly marked
-    /// (R13a).
+    /// `(peer address, attempt)`) and return the peers whose failure this counted
+    /// (R13a; [PairAttempts::count_failure]). The caller has dropped the entries that are
+    /// not about the reporter's own current attempt (`journal::link_state`).
     ///
-    /// Only a **new** failure marks a pair: one the reporter's previous snapshot did not
+    /// Only a **new** failure counts: one the reporter's previous snapshot did not
     /// already list as failed for the same attempt. A snapshot sends every link again, so
     /// a repeated `failed` is the failure already accounted for; if the pair has been
     /// cleared since (the peer reconnected and the link is being proposed again),
-    /// re-marking it would leave the link out of the very topology that asks the owner to
-    /// retry.
+    /// counting it again would spend an attempt the pair has not made.
     ///
     /// The attempt (the topology version that opened the link's window, ZODE_LINKS.md
     /// R6) tells the failures apart: a retry runs under a newer version, so its failure
     /// is new even when no snapshot without the `failed` came in between (a Zode replaces
     /// an unacked snapshot with a newer one).
     pub fn record_failures(&mut self, reporter: IpAddr, failed: &[(IpAddr, u64)]) -> Vec<IpAddr> {
-        let mut newly_marked = Vec::new();
+        let mut counted = Vec::new();
         for (peer, attempt) in failed {
             if self.listed_failed.insert((reporter, *peer, *attempt)) {
-                self.mark_failed(reporter, *peer);
-                newly_marked.push(*peer);
+                self.attempts
+                    .entry(pair_key(reporter, *peer))
+                    .or_default()
+                    .count_failure();
+                counted.push(*peer);
             }
         }
         self.listed_failed
             .retain(|(r, p, a)| *r != reporter || failed.contains(&(*p, *a)));
-        newly_marked
+        counted
     }
 
     /// The peer CNs that `entries` (a snapshot from `reporter`, not yet stored) lists as
@@ -226,39 +256,51 @@ impl LinkStateTable {
     }
 
     /// The link between `a` and `b` is up: drop both ends' pending departure checks,
-    /// if any. Called wherever a router link is set up: a report's refresh, a link
-    /// install, and a policy install.
+    /// if any, and forget the pair's failed attempts, so a later loss gets both
+    /// directions again, starting with the one that worked. Called wherever a router
+    /// link is set up: a report's refresh, a link install, and a policy install.
     pub fn link_is_up(&mut self, a: &IpAddr, b: &IpAddr) {
         self.pending_departure.remove(a);
         self.pending_departure.remove(b);
+        if let Some(pair) = self.attempts.get_mut(&pair_key(*a, *b)) {
+            pair.failures = 0;
+        }
     }
 
-    /// True if the link between `a` and `b` is marked failed (in either order).
+    /// True if the pair of `a` and `b` (in either order) is failed: an attempt in each
+    /// direction failed since the pair last changed or its link last came up.
     pub fn is_failed(&self, a: &IpAddr, b: &IpAddr) -> bool {
-        self.failed_pairs.contains(&pair_key(*a, *b))
+        self.attempts
+            .get(&pair_key(*a, *b))
+            .is_some_and(PairAttempts::is_failed)
     }
 
-    /// Clear every failed pair `node` is part of, because something about those pairs
-    /// changed (R13a). Returns the other end of each cleared pair.
+    /// True if the higher address of `a` and `b` (in either order) dials their direct
+    /// link, not the lower (vs.capnp `Link.reverseDial`).
+    pub fn is_reversed(&self, a: &IpAddr, b: &IpAddr) -> bool {
+        self.attempts
+            .get(&pair_key(*a, *b))
+            .is_some_and(|pair| pair.reversed)
+    }
+
+    /// Forget the failed attempts of every pair `node` is part of, because something
+    /// about those pairs changed (R13a). Which end dials is kept. Returns the other end
+    /// of each pair that had any.
     pub fn clear_failed_for(&mut self, node: &IpAddr) -> Vec<IpAddr> {
         let mut others = Vec::new();
-        self.failed_pairs.retain(|&(x, y)| {
-            let other = if x == *node {
-                y
-            } else if y == *node {
-                x
-            } else {
-                return true;
-            };
-            others.push(other);
-            false
-        });
+        for (&(x, y), pair) in &mut self.attempts {
+            if pair.failures == 0 || (x != *node && y != *node) {
+                continue;
+            }
+            pair.failures = 0;
+            others.push(if x == *node { y } else { x });
+        }
         others
     }
 
     /// Forget a node's reports (it disconnected or was reset). Afterwards it counts as a
     /// non-reporter again, so its links are down until it reports again (R14). Its
-    /// failed pairs, and which failures it last listed, are kept: only a (re)connect
+    /// pairs' attempts, and which failures it last listed, are kept: only a (re)connect
     /// clears a pair (R13a).
     pub fn remove_node(&mut self, node: &IpAddr) {
         self.snapshots.remove(node);
@@ -597,11 +639,61 @@ mod tests {
 
     const C: &str = "fd5a:5052::3";
 
+    /// Both directions of the pair `a`, `b` are tried and fail, `a` dialing first,
+    /// the attempts numbered `attempt` and the one after it.
+    fn fail_both_ways(t: &mut LinkStateTable, a: &str, b: &str, attempt: u64) {
+        assert_eq!(t.record_failures(ip(a), &[(ip(b), attempt)]), vec![ip(b)]);
+        assert_eq!(
+            t.record_failures(ip(b), &[(ip(a), attempt + 1)]),
+            vec![ip(a)]
+        );
+    }
+
+    /// The table of org-zpr/zl-zipline#382: the first failure flips the dialer, the
+    /// second makes the pair failed and flips nothing. A pair change or the link coming
+    /// up forgets the failures, from any count, and keeps the direction.
+    #[test]
+    fn a_first_failure_flips_the_dialer_and_a_second_fails_the_pair() {
+        let change = |t: &mut LinkStateTable| {
+            t.clear_failed_for(&ip(B));
+        };
+        let up = |t: &mut LinkStateTable| t.link_is_up(&ip(B), &ip(A));
+        let resets: [fn(&mut LinkStateTable); 2] = [change, up];
+        for reset in resets {
+            for failures in 0..=2 {
+                let mut t = LinkStateTable::new();
+                assert!(!t.is_reversed(&ip(A), &ip(B)), "the lower address first");
+                if failures >= 1 {
+                    t.record_failures(ip(A), &[(ip(B), 1)]);
+                    assert!(t.is_reversed(&ip(A), &ip(B)));
+                    assert!(t.is_reversed(&ip(B), &ip(A)), "the pair is unordered");
+                    assert!(!t.is_failed(&ip(A), &ip(B)));
+                }
+                if failures == 2 {
+                    t.record_failures(ip(B), &[(ip(A), 2)]);
+                    assert!(t.is_reversed(&ip(A), &ip(B)), "the second flips nothing");
+                    assert!(t.is_failed(&ip(A), &ip(B)));
+                }
+
+                reset(&mut t);
+                let reversed = failures >= 1;
+                assert_eq!(t.is_reversed(&ip(A), &ip(B)), reversed, "kept");
+                assert!(!t.is_failed(&ip(A), &ip(B)));
+                // Two attempts again, the first in the direction the pair had.
+                t.record_failures(ip(A), &[(ip(B), 3)]);
+                assert_eq!(t.is_reversed(&ip(A), &ip(B)), !reversed);
+                assert!(!t.is_failed(&ip(A), &ip(B)), "after {failures} failures");
+                t.record_failures(ip(B), &[(ip(A), 4)]);
+                assert!(t.is_failed(&ip(A), &ip(B)));
+            }
+        }
+    }
+
     #[test]
     fn a_failed_pair_is_unordered() {
         let mut t = LinkStateTable::new();
         assert!(!t.is_failed(&ip(A), &ip(B)));
-        t.mark_failed(ip(B), ip(A));
+        fail_both_ways(&mut t, B, A, 1);
         assert!(t.is_failed(&ip(A), &ip(B)));
         assert!(t.is_failed(&ip(B), &ip(A)));
         assert!(!t.is_failed(&ip(A), &ip(C)));
@@ -610,9 +702,9 @@ mod tests {
     #[test]
     fn clearing_a_node_clears_only_its_pairs_and_returns_the_other_ends() {
         let mut t = LinkStateTable::new();
-        t.mark_failed(ip(A), ip(B));
-        t.mark_failed(ip(C), ip(A));
-        t.mark_failed(ip(B), ip(C));
+        fail_both_ways(&mut t, A, B, 1);
+        fail_both_ways(&mut t, C, A, 3);
+        fail_both_ways(&mut t, B, C, 5);
         let mut others = t.clear_failed_for(&ip(A));
         others.sort();
         assert_eq!(others, vec![ip(B), ip(C)]);
@@ -636,16 +728,18 @@ mod tests {
             vec![ip(B)],
             "new failure"
         );
-        assert!(t.is_failed(&ip(A), &ip(B)));
+        assert!(t.is_reversed(&ip(A), &ip(B)));
         t.clear_failed_for(&ip(B));
         assert!(
             t.record_failures(ip(A), &[(ip(B), 1)]).is_empty(),
             "stale repeat"
         );
         assert!(!t.is_failed(&ip(A), &ip(B)));
-        // A retries under a newer topology version, and that attempt fails too: a new
-        // failure, marked, with no snapshot without the `failed` in between.
-        assert_eq!(t.record_failures(ip(A), &[(ip(B), 2)]), vec![ip(B)]);
+        // A retries under newer topology versions, and those attempts fail too: new
+        // failures, counted, with no snapshot without the `failed` in between.
+        for attempt in [2, 3] {
+            assert_eq!(t.record_failures(ip(A), &[(ip(B), attempt)]), vec![ip(B)]);
+        }
         assert!(t.is_failed(&ip(A), &ip(B)));
     }
 
@@ -666,7 +760,7 @@ mod tests {
         // Only a (re)connect clears a mark (R13a); a disconnect forgets the reports
         // but the visa service still must not propose the link again.
         let mut t = LinkStateTable::new();
-        t.mark_failed(ip(A), ip(B));
+        fail_both_ways(&mut t, A, B, 1);
         t.remove_node(&ip(A));
         assert!(t.is_failed(&ip(A), &ip(B)));
     }

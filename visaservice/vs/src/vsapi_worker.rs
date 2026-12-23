@@ -492,7 +492,7 @@ async fn mint_login_nonce_for_handle(
 /// The steps of a VS-API session start (`authenticate`, or `open`) of `node` that must
 /// precede any topology built for the session, run on the journal's applier.
 /// In order:
-/// - clear `node`'s failed pairs (R13a: the pair changed);
+/// - forget the failed attempts of `node`'s pairs (R13a: the pair changed);
 /// - rotate the ZBOLT pair keys of `node`'s pairs, so a Zode that left or rejoined
 ///   holds no key a current peer still answers to (ZBOLT v1.1);
 /// - record the session's LAN candidate `lan_addr`, subject to the change limit
@@ -530,7 +530,8 @@ pub(crate) fn session_end_pair_change(asm: &Assembly, node: &IpAddr) {
 /// (zl-zipline#268; ZODE_LINKS.md rules 10, 13 and 13a): after
 /// [config::LINK_REPROPOSE_DELAY], queue its re-proposal to its owner
 /// ([crate::journal::Repropose]), which the applier supersedes if the link came up, was
-/// reported failed, left policy, or was proposed again since the report. Reports from
+/// reported failed (with the other end to dial, or for good), left policy, or was
+/// proposed again since the report. Reports from
 /// both ends of the pair therefore lead to one re-proposal. Spawning does not wait, so
 /// this is safe on the applier.
 ///
@@ -544,14 +545,14 @@ pub(crate) fn schedule_link_repropose(asm: &Arc<Assembly>, reporter: IpAddr, pee
         debug!(target: API, "relay link {reporter} <-> {peer} reported down: not proposed again");
         return;
     }
-    let owner = if crate::node_topology::owns(asm, &reporter, &peer) {
-        reporter
+    let (owner, answerer) = if crate::node_topology::owns(asm, &reporter, &peer) {
+        (reporter, peer)
     } else {
-        peer
+        (peer, reporter)
     };
     let request = crate::journal::Repropose {
-        a: reporter,
-        b: peer,
+        owner,
+        peer: answerer,
         after: asm.node_topologies.desired_version(&owner).unwrap_or(0),
     };
     info!(target: API, "link {reporter} <-> {peer} reported down: proposing it again in {:?}", config::LINK_REPROPOSE_DELAY);
@@ -4925,25 +4926,29 @@ mod tests {
             );
         }
 
-        /// A, the owner, reports its link to B `failed` through its handle, for
+        /// The A-B link fails with each end dialing: A, which dials first, reports
+        /// it `failed` through its handle `a`, then B does through its own, each for
         /// the attempt its current topology opened.
-        async fn a_reports_b_failed(asm: &Assembly, handle: &vsapi::v_s_handle::Client) {
-            let failed = LinkStateReport {
-                attempt: asm
-                    .node_topologies
-                    .desired_version(&NODE_A.parse().unwrap())
-                    .unwrap_or(0),
-                lost: 0,
-                ..entry("node-b", LinkState::Failed)
-            };
-            assert_eq!(send_report(handle, &[failed]).await, Ok(()));
+        async fn ab_fails_both_ways(asm: &Arc<Assembly>, a: &vsapi::v_s_handle::Client) {
+            let b = b_handle(asm);
+            for (node, handle, peer_cn) in [(NODE_A, a, "node-b"), (NODE_B, &b, "node-a")] {
+                let failed = LinkStateReport {
+                    attempt: asm
+                        .node_topologies
+                        .desired_version(&node.parse().unwrap())
+                        .unwrap_or(0),
+                    lost: 0,
+                    ..entry(peer_cn, LinkState::Failed)
+                };
+                assert_eq!(send_report(handle, &[failed]).await, Ok(()));
+            }
             assert!(
                 asm.topo_mgr
                     .is_failed_pair(&NODE_A.parse().unwrap(), &NODE_B.parse().unwrap())
             );
         }
 
-        /// A `failed` report marks the pair, and the topology either end is given
+        /// A `failed` report of each end marks the pair, and the topology either end is given
         /// next leaves the link out (R13a): the owner has already stopped, and a
         /// topology without the link opens no attempt, so nothing loops.
         #[tokio::test]
@@ -4953,7 +4958,7 @@ mod tests {
                     let (asm, handle) = build_with(true, R13A_PORT).await;
                     let _a_vss = capture_vss(&asm, NODE_A);
                     let _b_vss = capture_vss(&asm, NODE_B);
-                    a_reports_b_failed(&asm, &handle).await;
+                    ab_fails_both_ways(&asm, &handle).await;
                     for (node, peer) in [(NODE_A, NODE_B), (NODE_B, NODE_A)] {
                         let (_, links) =
                             asm.node_topologies.desired(&node.parse().unwrap()).unwrap();
@@ -4997,7 +5002,7 @@ mod tests {
                 tokio::task::LocalSet::new()
                     .run_until(async {
                         let (asm, handle) = build_with(true, R13A_PORT).await;
-                        a_reports_b_failed(&asm, &handle).await;
+                        ab_fails_both_ways(&asm, &handle).await;
                         let mut reconnecting_vss = capture_vss(&asm, reconnecting);
                         let mut other_vss = capture_vss(&asm, other);
                         reopen(&asm, reconnecting, cn).await;
@@ -5035,7 +5040,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    a_reports_b_failed(&asm, &handle).await;
+                    ab_fails_both_ways(&asm, &handle).await;
                     let mut a_vss = capture_vss(&asm, NODE_A);
                     let mut b_vss = capture_vss(&asm, NODE_B);
                     reopen(&asm, NODE_C, "node-c").await;
@@ -5177,8 +5182,8 @@ mod tests {
                 .await;
         }
 
-        /// The owner's attempt after the re-proposal fails: its `failed` report marks the
-        /// pair (R13a) and nothing more is proposed. The retry is bounded.
+        /// The attempts after the re-proposal fail, one with each end dialing: the second
+        /// `failed` marks the pair (R13a) and nothing more is proposed. The retry is bounded.
         #[tokio::test(start_paused = true)]
         async fn failed_after_the_re_proposal_sends_nothing_more() {
             tokio::task::LocalSet::new()
@@ -5194,14 +5199,14 @@ mod tests {
                     );
                     assert!(gets_topology_after_the_delay(&mut a_vss).await);
 
-                    a_reports_b_failed(&asm, &a).await;
+                    ab_fails_both_ways(&asm, &a).await;
 
                     assert_eq!(reproposals_past_the_delay(&asm).await, 1, "no more");
                 })
                 .await;
         }
 
-        /// A pair marked failed while the re-proposal is pending (an attempt from some
+        /// A pair marked failed while the re-proposal is pending (the attempts from some
         /// other trigger failed) is not proposed again: rule 13a wins.
         #[tokio::test(start_paused = true)]
         async fn pair_failed_during_the_delay_is_not_re_proposed() {
@@ -5215,7 +5220,7 @@ mod tests {
                         send_report(&a, &[entry("node-b", LinkState::Down)]).await,
                         Ok(())
                     );
-                    a_reports_b_failed(&asm, &a).await;
+                    ab_fails_both_ways(&asm, &a).await;
 
                     assert_eq!(reproposals_past_the_delay(&asm).await, 0);
                 })
@@ -7234,17 +7239,19 @@ mod tests {
                             "CN {cn:?}"
                         );
                     }
-                    asm.topo_mgr.record_link_states(
-                        &relay,
-                        None,
-                        vec![LinkStateReport {
-                            peer_cn: "zode.zpr".to_string(),
-                            state: LinkState::Failed,
-                            attempt: 0,
-                            lost: 0,
-                        }],
-                        &|| asm.policy_mgr.get_current_snapshot(),
-                    );
+                    for attempt in [0, 1] {
+                        asm.topo_mgr.record_link_states(
+                            &relay,
+                            None,
+                            vec![LinkStateReport {
+                                peer_cn: "zode.zpr".to_string(),
+                                state: LinkState::Failed,
+                                attempt,
+                                lost: 0,
+                            }],
+                            &|| asm.policy_mgr.get_current_snapshot(),
+                        );
+                    }
                     assert_eq!(
                         request(&handle, "zode.zpr").await.unwrap_err(),
                         vsapi::ErrorCode::NotFound,

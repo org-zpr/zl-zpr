@@ -200,8 +200,8 @@ impl TopologyMgr {
     /// (`LinkStateTable::accept_session`): a soft reconnect keeps the router node, so a
     /// late report from the replaced session must not overwrite the new one's.
     ///
-    /// A `failed` entry also marks the pair {reporter, that peer} failed (R13a). The
-    /// peer is the policy-declared peer of `reporter` whose CN (from the same policy
+    /// A `failed` entry also counts as a failed attempt of the pair {reporter, that peer}
+    /// (R13a, `LinkStateTable::record_failures`). The peer is the policy-declared peer of `reporter` whose CN (from the same policy
     /// snapshot) is the entry's `peerCn`. Recording a report never sends topology: the
     /// caller decides what to send for [LinkStateChanges::newly_down].
     pub fn record_link_states(
@@ -258,7 +258,7 @@ impl TopologyMgr {
     /// two overlapping reports cannot interleave and leave an older evaluation's flag
     /// on the router (table, then router: the same order as installs).
     ///
-    /// `declared_peers` are the reporter's peers; a `failed` entry marks the pair with
+    /// `declared_peers` are the reporter's peers; a `failed` entry is about the pair with
     /// the one whose CN it names (R13a).
     fn record_locked(
         &self,
@@ -281,7 +281,7 @@ impl TopologyMgr {
             debug!(target: TOPO, "link-state report from {reporter}: node is no longer connected; dropped");
             return LinkStateChanges::default();
         }
-        // R13a: remember each pair whose link the owner newly reports `failed`
+        // R13a: count each attempt its dialer newly reports `failed`
         // (LinkStateTable::record_failures).
         let failed: Vec<(IpAddr, u64)> = entries
             .iter()
@@ -297,7 +297,12 @@ impl TopologyMgr {
             })
             .collect();
         for peer in table.record_failures(*reporter, &failed) {
-            info!(target: TOPO, "link {reporter} <-> {peer} reported failed; left out of topology until either end reconnects");
+            if table.is_failed(reporter, &peer) {
+                info!(target: TOPO, "link {reporter} <-> {peer} reported failed; left out of topology until either end reconnects");
+            } else {
+                // The reporter dialed, so its peer is next (org-zpr/zl-zipline#382).
+                info!(target: TOPO, "link {reporter} <-> {peer} reported failed; proposing it once more with {peer} dialing");
+            }
         }
         // zl-zipline#268: the links this snapshot newly lists `down`, compared with the
         // stored snapshot it is about to replace.
@@ -461,16 +466,25 @@ impl TopologyMgr {
         table.edge_usable(a, a_cn.as_deref(), b, b_cn.as_deref())
     }
 
-    /// True if the owner of the link between `a` and `b` reported it `failed` and the
-    /// pair has not been cleared since (R13a): the link is left out of both ends'
-    /// topology. A read, like visa issuance.
+    /// True if the link between `a` and `b` failed with each end dialing and the pair has
+    /// not been cleared since (R13a): the link is left out of both ends' topology. A
+    /// read, like visa issuance.
     pub fn is_failed_pair(&self, a: &IpAddr, b: &IpAddr) -> bool {
         self.link_state.lock().unwrap().is_failed(a, b)
     }
 
-    /// Clear every failed pair `node` is part of (R13a): something about those pairs
-    /// changed, so the visa service proposes their links again. Returns the other end
-    /// of each cleared pair. The topology refresh after the operation that clears them
+    /// True if the higher address of `a` and `b` dials their direct link, not the lower
+    /// (`LinkStateTable::is_reversed`). Means nothing for a relay link; the caller rules
+    /// those out ([crate::node_topology::owns]). Takes the link-state lock, so never call
+    /// it, or `owns`, with that lock held.
+    pub fn is_reversed_pair(&self, a: &IpAddr, b: &IpAddr) -> bool {
+        self.link_state.lock().unwrap().is_reversed(a, b)
+    }
+
+    /// Forget the failed attempts of every pair `node` is part of (R13a): something about
+    /// those pairs changed, so each may be tried in both directions again, and the visa
+    /// service proposes the failed ones' links again. Returns the other end of each pair
+    /// that had any. The topology refresh after the operation that clears them
     /// sends the changed links ([crate::node_topology]).
     ///
     /// This is the one entry point for "the pair changed". Today there are two such
@@ -2000,39 +2014,52 @@ mod tests {
         (topo, a, b)
     }
 
+    /// `a` reports its link to `b` failed, then `b` its link to `a`: an attempt
+    /// in each direction failed, which marks the pair.
+    fn fail_both_ways(
+        topo: &TopologyMgr,
+        a: IpAddr,
+        b: IpAddr,
+        cn_of: &dyn Fn(&IpAddr) -> Option<String>,
+    ) {
+        for (reporter, peer) in [(a, b), (b, a)] {
+            assert!(!topo.is_failed_pair(&a, &b), "one failure does not mark");
+            let failed = vec![report(&cn_of(&peer).unwrap(), LinkState::Failed)];
+            topo.record_link_states_with_cns(&reporter, None, failed, cn_of);
+        }
+    }
+
     #[test]
     fn test_failed_report_marks_the_pair() {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
-        topo.record_link_states_with_cns(
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Failed)],
-            &cn_of,
-        );
+        fail_both_ways(&topo, a, b, &cn_of);
         assert!(topo.is_failed_pair(&a, &b));
         assert!(topo.is_failed_pair(&b, &a), "the pair is unordered");
     }
 
     #[test]
-    fn test_up_and_down_reports_neither_set_nor_clear_the_mark() {
+    fn test_only_an_up_from_both_ends_clears_the_mark() {
         let (topo, a, b) = two_linked_nodes();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr")]);
         for state in [LinkState::Down, LinkState::Up] {
             topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", state)], &cn_of);
             assert!(!topo.is_failed_pair(&a, &b), "{state:?} sets no mark");
         }
-        topo.record_link_states_with_cns(
-            &a,
-            None,
-            vec![report("b.zpr", LinkState::Failed)],
-            &cn_of,
+        fail_both_ways(&topo, a, b, &cn_of);
+        let reports = |reporter: IpAddr, peer_cn: &str, state| {
+            topo.record_link_states_with_cns(&reporter, None, vec![report(peer_cn, state)], &cn_of);
+        };
+        reports(b, "a.zpr", LinkState::Down);
+        reports(a, "b.zpr", LinkState::Down);
+        assert!(topo.is_failed_pair(&a, &b), "down clears no mark");
+        reports(b, "a.zpr", LinkState::Up);
+        assert!(topo.is_failed_pair(&a, &b), "nor does one end's up");
+        reports(a, "b.zpr", LinkState::Up);
+        assert!(
+            !topo.is_failed_pair(&a, &b),
+            "the link is up: both ends agree"
         );
-        for state in [LinkState::Down, LinkState::Up] {
-            topo.record_link_states_with_cns(&b, None, vec![report("a.zpr", state)], &cn_of);
-            topo.record_link_states_with_cns(&a, None, vec![report("b.zpr", state)], &cn_of);
-            assert!(topo.is_failed_pair(&a, &b), "{state:?} clears no mark");
-        }
     }
 
     #[test]
@@ -2069,15 +2096,8 @@ mod tests {
         topo.add_node(c).unwrap();
         topo.add_link(a, c, LinkId("ac".into()), vec![], 1).unwrap();
         let cn_of = cn_table(&[(a, "a.zpr"), (b, "b.zpr"), (c, "c.zpr")]);
-        topo.record_link_states_with_cns(
-            &a,
-            None,
-            vec![
-                report("b.zpr", LinkState::Failed),
-                report("c.zpr", LinkState::Failed),
-            ],
-            &cn_of,
-        );
+        fail_both_ways(&topo, a, b, &cn_of);
+        fail_both_ways(&topo, a, c, &cn_of);
         // C reconnects: only the A-C pair is cleared, and A is the end to tell.
         assert_eq!(topo.clear_failed_pairs_for(&c), vec![a]);
         assert!(!topo.is_failed_pair(&a, &c));
@@ -2098,7 +2118,7 @@ mod tests {
         let a_reports = |entries: Vec<LinkStateReport>| {
             topo.record_link_states_with_cns(&a, None, entries, &cn_of);
         };
-        a_reports(vec![report("b.zpr", LinkState::Failed)]);
+        fail_both_ways(&topo, b, a, &cn_of);
         assert!(topo.is_failed_pair(&a, &b));
         assert_eq!(topo.clear_failed_pairs_for(&b), vec![a]);
 
@@ -2106,6 +2126,14 @@ mod tests {
             report("b.zpr", LinkState::Failed),
             report("c.zpr", LinkState::Up),
         ]);
+        // B's retry fails: had A's stale failure counted, this would be the second.
+        topo.record_link_states_with_cns(&b, None, vec![], &cn_of);
+        topo.record_link_states_with_cns(
+            &b,
+            None,
+            vec![report("a.zpr", LinkState::Failed)],
+            &cn_of,
+        );
         assert!(
             !topo.is_failed_pair(&a, &b),
             "a stale failure re-marks nothing"
@@ -2132,9 +2160,14 @@ mod tests {
         topo.restore_from_state(&policy_mgr.get_current_snapshot(), &[a, b])
             .await
             .unwrap();
-        topo.record_link_states(&a, None, vec![report("b.zpr", LinkState::Failed)], &|| {
-            policy_mgr.get_current_snapshot()
-        });
+        for (reporter, peer_cn) in [(a, "b.zpr"), (b, "a.zpr")] {
+            topo.record_link_states(
+                &reporter,
+                None,
+                vec![report(peer_cn, LinkState::Failed)],
+                &|| policy_mgr.get_current_snapshot(),
+            );
+        }
         assert!(
             topo.is_failed_pair(&a, &b),
             "marked from the policy's peers"
