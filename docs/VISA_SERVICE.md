@@ -754,6 +754,11 @@ attribute refresh changes the actor's attributes (`Policy::join_services`), and,
 for every connected node, by a policy install's plan, before the node is
 judged (zl-zipline#273).
 
+Both kinds of rule are decoded in full when the policy is loaded, and
+evaluation reads only the decoded rules, so a policy that loads can be
+evaluated any number of times (see "A policy is decoded once, when it is loaded
+(#383)").
+
 ### Order of decision
 
 1. **All deny statements first.** Any match returns every matching statement in
@@ -2375,6 +2380,34 @@ same shape. The decisions:
   start (`docs/VS_CONTROL_JOURNAL.md`, "A commit lands whole or the applier
   stops").
 
+### A policy is decoded once, when it is loaded (#383)
+
+From
+[zl-zipline#383](https://github.com/org-zpr/zl-zipline/issues/383); approach
+decided by the operator, 2026-12-23. Before it, `Policy` kept the Cap'n Proto
+reader it was loaded with, and every evaluation read the communication rules
+through it. The decisions:
+
+- **No Cap'n Proto reader outlives the function that decodes it.** A reader's
+  read limit is a total for its lifetime, so evaluations sharing one used it
+  up: after enough of them, every request failed until a restart or a policy
+  install. `Policy::new_from_policy_bytes` copies the communication rules into
+  owned structs (`CPolicy`), as it already did for join policies, and drops the
+  reader.
+- **What cannot be read is refused at load.** An operator, scope type or scope
+  flag the schema does not define, or text that is not UTF-8, fails the load,
+  and evaluation has no such case left to handle. Before, such a rule made a
+  request panic, or silently never matched, even as a deny. A rule is never
+  skipped: rules are named by their index in the encoded policy. `zplc` does
+  not write such rules. A malformed policy that is already stored stops the
+  visa service from starting, as a malformed join policy always has.
+- **Rejected: a reader with no read limit.** The limit is what stops a small
+  message from expanding hugely while it is walked. It still applies during the
+  load.
+- **Rejected: a new reader for each evaluation.** Every request would pay for
+  parsing the policy again, and errors in its content would still surface
+  during a request.
+
 ### Deferred
 
 No tracker issues are filed for these unless linked. The adapter item at the
@@ -2469,6 +2502,7 @@ no adapter docks on a Zode.
 | Concern | Location |
 |---|---|
 | Decision logic | `libeval/src/eval.rs`, `eval_result.rs`, `eval_route.rs` |
+| Communication rules, decoded | `libeval/src/compolicy.rs` |
 | Join policy | `libeval/src/joinpolicy.rs` |
 | Policy loading | `libeval/src/pio.rs`, `policy.rs` |
 | Per-request path | `vs/src/visareq_worker.rs` |
