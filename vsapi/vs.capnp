@@ -362,9 +362,10 @@
 # ###################################################
 
 interface VisaService {
-  # params - node should pass 'zpr_addr' (IpAddr). A node may also pass one
-  # 'lan_addr' (string, its own LAN candidate, ZBOLT v1.1) on connect or open;
-  # see VSHandle below.
+  # params - on connect, node should pass 'zpr_addr' (IpAddr) and may pass
+  # 'a2a_dh_pubkey' (x25519Pubkey). A node may also pass one 'lan_addr' (string,
+  # its own LAN candidate, ZBOLT v1.1) on connect or open; see VSHandle below.
+  # Any other param is ignored; see ParamT.
   connect   @0 (req :VSConnectRequest) -> (resp :Result(VSGate));    # used in bootstrap
   open      @1 (req :VSConnectRequest) -> (resp :Result(VSHandle));  # used post bootstrap, skip auth
 }
@@ -391,8 +392,9 @@ interface VSGate {
 #     initial link as the relay's substrate socket saw it, sent as `observedAddr`
 #     on requestBootstrapVisas when that link comes up (J2).
 # With neither, the node has no known address and gets no direct links
-# (ZODE_LINKS.md rule 13b). There is no connect param for it: a `connect` or
-# `open` that carries a `substrate_addr` param is refused with paramError.
+# (ZODE_LINKS.md rule 13b). There is no connect param for it: a `substrate_addr`
+# param on `connect` or `open` is ignored like any unknown param (see ParamT), and
+# the visa service never reads it.
 #
 # `connect` and `open` accept one optional param `lan_addr` (ParamT.string, a
 # SocketAddr such as "10.1.0.5:5001"): the node's own LAN candidate (ZBOLT
@@ -616,6 +618,16 @@ enum VSConnT {
   reconnect @1; # reconnect, has state
 }
 
+# The visa service ignores a param of `connect` or `open` whose name it does not
+# know: it logs that it did, and does not tell the node (zl-zipline#381). So a node
+# may send a new param to an older visa service. Two rules for adding one:
+#   * use a type below, normally `string`. A type the visa service does not know is
+#     still a paramError, whatever the param's name, because every param is decoded
+#     before any name is looked at;
+#   * it must be safe to ignore. If the node depends on the visa service acting on
+#     it, for example because it restricts something, a param is the wrong mechanism:
+#     an older visa service drops it silently.
+# A visa service from before zl-zipline#381 refuses an unknown param with paramError.
 enum ParamT {
   string       @0;   # Text
   u64          @1;   # UInt64

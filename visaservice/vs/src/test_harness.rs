@@ -807,7 +807,18 @@ impl Harness {
         node: &TestNode,
         reconnect: bool,
     ) -> Result<NodeConn, ApiResponseError> {
-        let (vs, tasks, sent) = self.send_authenticate(node, reconnect).await?;
+        self.authenticate_with_params(node, reconnect, &[]).await
+    }
+
+    /// As [Harness::authenticate], with the params `extra` in the `connect` request,
+    /// before the ones a Zode always sends.
+    pub(crate) async fn authenticate_with_params(
+        &self,
+        node: &TestNode,
+        reconnect: bool,
+        extra: &[Param],
+    ) -> Result<NodeConn, ApiResponseError> {
+        let (vs, tasks, sent) = self.send_authenticate(node, reconnect, extra).await?;
         let reply = sent.promise.await.expect("authenticate RPC");
         let handle = match reply.get().unwrap().get_res().unwrap().which().unwrap() {
             vsapi::result::Which::Ok(handle) => handle.unwrap(),
@@ -828,7 +839,7 @@ impl Harness {
     /// run `yields` turns of it. Returns once the service has had time to finish
     /// whatever the dropped call left running.
     pub(crate) async fn authenticate_then_drop(&self, node: &TestNode, yields: usize) {
-        let Ok((_vs, tasks, sent)) = self.send_authenticate(node, false).await else {
+        let Ok((_vs, tasks, sent)) = self.send_authenticate(node, false, &[]).await else {
             panic!("{} is refused before it authenticates", node.cn);
         };
         let mut reply = std::pin::pin!(sent.promise);
@@ -851,13 +862,14 @@ impl Harness {
     }
 
     /// `connect`, `challenge` and the `authenticate` request of `node`, as in
-    /// [Harness::authenticate], with the authenticate request sent but its reply
+    /// [Harness::authenticate_with_params], with the authenticate request sent but its reply
     /// not awaited. Returns the connection, its tasks and the request in flight,
     /// or the error `connect` answered.
     async fn send_authenticate(
         &self,
         node: &TestNode,
         reconnect: bool,
+        extra: &[Param],
     ) -> Result<
         (
             vsapi::visa_service::Client,
@@ -876,8 +888,12 @@ impl Harness {
             } else {
                 vsapi::VSConnT::Reset
             });
-            Param::new_ip(zpr::vsapi_types::pname::ZPR_ADDR.to_string(), node.addr)
-                .write_to(&mut r.init_params(1).get(0));
+            let zpr_addr = Param::new_ip(zpr::vsapi_types::pname::ZPR_ADDR.to_string(), node.addr);
+            let count = u32::try_from(extra.len() + 1).expect("a few params");
+            let mut params = r.init_params(count);
+            for (i, param) in (0..).zip(extra.iter().chain([&zpr_addr])) {
+                param.write_to(&mut params.reborrow().get(i));
+            }
         }
         let reply = req.send().promise.await.expect("connect RPC");
         let gate = match reply.get().unwrap().get_resp().unwrap().which().unwrap() {

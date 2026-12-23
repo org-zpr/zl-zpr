@@ -415,9 +415,13 @@ and `open` then record the node's `zpr.substrate_addr` claim through one rule,
 `substrate_addr_for` (`vs/src/connection_control.rs`): policy's address, else
 the observation, else the claim already stored on the node's actor, else none
 (no claim, no direct links). A differing observation under a policy address
-is logged at `info`. `connect` and `open` accept only `lan_addr` besides
-their existing params (`connect`: `zpr_addr`, `a2a_dh_pubkey`; `open`: none),
-and refuse any other, `substrate_addr` included; `lan_addr` is not a
+is logged at `info`. `connect` reads the params `zpr_addr`, `a2a_dh_pubkey`
+and `lan_addr`, and `open` only `lan_addr`. Any other is ignored,
+`substrate_addr` included, and logged in one `warn` line per call that gives
+the number of params and the longest name's length, never their text
+([#381](https://github.com/org-zpr/zl-zipline/issues/381), operator decision,
+2026-12-23). The rules for adding a param are beside `ParamT` in
+`vsapi/vs.capnp`. `lan_addr` is not a
 substrate address and never becomes one (see "LAN candidates and pair keys"
 below). A rejoin's bootstrap request updates the stored claim at
 once, and a node's observation is forgotten when it disconnects. The stored
@@ -531,7 +535,10 @@ ZBOLT.md's.
   param, is a `paramError`), so a v1.1 Zode cannot join it. This change is
   released and deployed before any v1.1 Zode. A v1.1 visa service with v1
   Zodes behaves as before: they send no `lan_addr`, and ignore the new
-  `Link` fields.
+  `Link` fields. Params added later do not need this order: a visa service
+  with [#381](https://github.com/org-zpr/zl-zipline/issues/381) ignores a
+  param it does not know. Once that change is deployed, a Zode that sends a
+  new param can go first.
 
 ### Granting a visa
 

@@ -1265,9 +1265,11 @@ any host and port. Now:
   exactly that. The operator fix in such a deployment is to remove that NAT
   or, with hand-written policy, to declare policy addresses. Found on the libvirt testbed
   (org-zpr/zipline#289; see "On real machines").
-- **No backwards compatibility.** `connect` refuses a leftover
-  `substrate_addr`, and `ph` refuses `advertised_substrate_addr` as an unknown
-  key.
+- **No backwards compatibility.** `ph` refuses `advertised_substrate_addr` as
+  an unknown key. `connect` and `open` ignore a leftover `substrate_addr`, like
+  any param they do not know, and never read it
+  ([zl-zipline#381](https://github.com/org-zpr/zl-zipline/issues/381), operator
+  decision, 2026-12-23; before that they refused it).
 - **Not done.** NAT traversal beyond ZBOLT v1's case (ZBOLT.md,
   "Why"), and the issue's mitigations
   2-4 (rate-limiting changes, a public-address check, protecting rule 13a from
@@ -1987,7 +1989,7 @@ zl-zpr-demo#11 and this document.
 | The relay reads the joiner's link `substrate_addr` from the peer table and passes it as `observedAddr`, only while that link is Active for the joiner's CN (`start_relay_hand_off`) | `core/adapter/ph/src/bootstrap_handoff.rs`, `libnode2/src/vsconn.rs` |
 | `connect` and `open` carry no `substrate_addr`; `advertised_substrate_addr` and `--advertised-substrate-addr` are gone, and a config that still sets the key is refused by the unknown-key check | `core/libnode2/src/vsconn.rs`, `adapter/ph/src/config.rs`, `main_args.rs`, `main_argparse.rs` |
 | The observation recorded on a granted request, canonicalized from IPv4-mapped IPv6, an undialable one refused with `paramError` (`request_bootstrap_visas`, `Assembly::observed_substrate`); forgotten when the node disconnects | `visaservice/vs/src/visa_bootstrap.rs`, `assembly.rs`, `connection_control.rs` |
-| The one rule on `connect` and `open`: policy, else observation, else the stored claim, else none (`substrate_addr_for`); unknown `connect` params and any `open` param refused | `visaservice/vs/src/connection_control.rs`, `vsapi_worker.rs` |
+| The one rule on `connect` and `open`: policy, else observation, else the stored claim, else none (`substrate_addr_for`); unknown params ignored and logged (`log_ignored_params`, since #381) | `visaservice/vs/src/connection_control.rs`, `vsapi_worker.rs` |
 | A stored claim counts as known while its node is registered, that is has a stored node actor (`known_substrate_addr`, since #287); `db::Node.substrate_addr` is an `Option` | `visaservice/vs/src/vss_worker.rs`, `db/node.rs` |
 
 **Tests.** Unit tests in each PR, written first. Core: a relay given a
