@@ -122,8 +122,12 @@ pub enum Timer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Bring the link up: at startup for the initial link, and on every
-    /// `setTopology` that contains a topology link (rule 13).
-    Start,
+    /// `setTopology` that contains a topology link (rule 13). It carries who
+    /// dials the link from now on; an up link keeps its owner.
+    Start(Owner),
+    /// A `setTopology` names this Zode the owner, with no address to dial yet
+    /// (ZODE_LINKS.md rule 13b): unless the link is up, wait for a later one.
+    Held,
     /// The driver started an attempt; `LinkId` is its connection.
     Dialed(LinkId),
     /// The driver could not start an attempt; the text says why (for
@@ -162,12 +166,15 @@ pub enum Action {
 pub struct LinkRecord {
     /// Initial or topology link.
     pub kind: Kind,
-    /// Who dials it (see [crate::zode_links::link_owner]).
+    /// Who dials it (see [crate::zode_links::link_owner]). While the link is
+    /// up, the end that dialed it, even if the topology has since named the
+    /// other end (`Link.reverseDial`).
     pub owner: Owner,
     /// The peer's substrate address, which the owner dials and the
     /// non-owner punches (docs/ZBOLT.md, "Punching"). `None` only
-    /// when the peer owns the link: the visa service may not know the
-    /// address of a Zode that dials in (ZODE_LINKS.md rule 13b).
+    /// when the peer owns the link, it is up, or this Zode waits for the
+    /// address ([Event::Held]): the visa service may not know the address of
+    /// a Zode that dials in, or may hold one back (ZODE_LINKS.md rule 13b).
     pub dial_addr: Option<SocketAddr>,
     /// The peer's LAN candidate (`Link.lanPeer`, docs/ZBOLT.md), which both
     /// ends probe. Like `dial_addr` it is an input, rewritten by every
@@ -259,7 +266,9 @@ impl LinkRecord {
     /// Feed one event at time `now`, and return what the driver must do.
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
         match event {
-            Event::Start => self.start(now),
+            Event::Start(owner) => self.start(owner, now),
+            Event::Held if self.state == RecordState::Up => Vec::new(),
+            Event::Held => self.wait_as(Owner::ThisZode, now),
             Event::Dialed(link_id) => {
                 if self.is_retrying() {
                     self.link_id = Some(link_id);
@@ -333,11 +342,22 @@ impl LinkRecord {
     /// startup (rule 11). The non-owner never dials (rule 2), and a link
     /// already up or under way is left alone.
     ///
+    /// If `owner` is not the record's, the link changes owner first
+    /// ([LinkRecord::wait_as]), unless it is up: the new owner then
+    /// counts at the next start after a loss.
+    ///
     /// With a LAN candidate, the owner's window opens the same way but its
     /// first dial is held until the candidate verifies or
     /// [LAN_PROBE_GRACE] passes (L5), so the dial can go to the verified
     /// address.
-    fn start(&mut self, now: Instant) -> Vec<Action> {
+    fn start(&mut self, owner: Owner, now: Instant) -> Vec<Action> {
+        if owner != self.owner && self.state != RecordState::Up {
+            let closes = self.wait_as(owner, now);
+            // Only an owner has an attempt to close, so a new owner has none.
+            if owner == Owner::Peer {
+                return closes;
+            }
+        }
         if self.owner != Owner::ThisZode {
             return Vec::new();
         }
@@ -371,6 +391,38 @@ impl LinkRecord {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// `owner` dials this link, which is not up, from now on, but not yet. The
+    /// record starts over in place, waiting: any window ends (its timers go stale), an attempt in flight is
+    /// closed, and `failed` is no longer listed. A `down`, `lost` and the last
+    /// failure stay, so a loss the visa service has not heard of is still
+    /// reported.
+    fn wait_as(&mut self, owner: Owner, now: Instant) -> Vec<Action> {
+        self.set_owner(owner);
+        let waiting = match self.outcome {
+            Some(Outcome::Down) => RecordState::Down,
+            _ => {
+                self.outcome = None;
+                RecordState::Idle
+            }
+        };
+        self.enter(waiting, now);
+        self.abort_attempt()
+    }
+
+    /// Make `owner` the end that dials the link. The attempt belonged to the
+    /// old owner; the driver names the new one's when its window opens.
+    fn set_owner(&mut self, owner: Owner) {
+        self.owner = owner;
+        self.attempt = 0;
+    }
+
+    /// Close the attempt in flight, if there is one, and keep it as `aborted`
+    /// until its connection closes.
+    fn abort_attempt(&mut self) -> Vec<Action> {
+        self.aborted = self.link_id.take();
+        self.aborted.map(Action::Close).into_iter().collect()
     }
 
     /// An attempt failed before the link came up (or could not start), for
@@ -451,15 +503,22 @@ impl LinkRecord {
         self.outcome = Some(Outcome::Failed);
         // The aborted attempt may already be closing (refused just before
         // the end); its close reason completes this failure when it comes.
-        self.aborted = self.link_id.take();
-        self.aborted.map(Action::Close).into_iter().collect()
+        self.abort_attempt()
     }
 
     /// The connection `link_id` went Active with the CN verified (rules 7
-    /// and 8). A replacement connection (rule 5) takes over the record. The
-    /// last failure is forgotten.
+    /// and 8). A replacement connection (rule 5) takes over the record. If it
+    /// is not this Zode's attempt, the peer dialed it and owns the link: the
+    /// topology may have moved the dial while this Zode's own link was still
+    /// up. The last failure is forgotten.
     fn up(&mut self, link_id: LinkId, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
+        if self.kind == Kind::Topology
+            && self.owner == Owner::ThisZode
+            && self.link_id != Some(link_id)
+        {
+            self.set_owner(Owner::Peer);
+        }
         if let Some(previous) = self.link_id.filter(|id| *id != link_id) {
             // An attempt of ours that the up link made redundant.
             if self.state != RecordState::Up {
@@ -587,7 +646,7 @@ mod tests {
     fn owner_idle_to_dialing_on_start() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let actions = r.handle(Event::Start, now);
+        let actions = r.handle(Event::Start(r.owner), now);
         assert_eq!(
             r.state,
             RecordState::Dialing {
@@ -607,7 +666,7 @@ mod tests {
     fn owner_dialing_records_the_attempt() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         assert!(r.handle(Event::Dialed(7), now).is_empty());
         assert_eq!(r.link_id, Some(7));
     }
@@ -617,7 +676,7 @@ mod tests {
     fn owner_dialing_to_up() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(7), now);
         assert!(r.handle(Event::Up(7), now).is_empty());
         assert_eq!(r.state, RecordState::Up);
@@ -630,7 +689,7 @@ mod tests {
     fn owner_failed_attempt_redials_inside_window() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(7), now);
         let actions = r.handle(closed(7), now + Duration::from_millis(300));
         let (after, clock) = armed(&actions, Timer::Redial);
@@ -654,7 +713,7 @@ mod tests {
     fn owner_dial_failure_redials_inside_window() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         let actions = r.handle(dial_failed(), now);
         assert_eq!(armed(&actions, Timer::Redial).0, OWNER_REDIAL_INTERVAL);
     }
@@ -664,7 +723,7 @@ mod tests {
     fn owner_no_redial_past_the_window() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(7), now);
         assert!(
             r.handle(closed(7), now + LINK_UP_WINDOW - OWNER_REDIAL_INTERVAL / 2)
@@ -685,7 +744,7 @@ mod tests {
         const NON_OWNER_TOPOLOGY_LAG: Duration = Duration::from_millis(4500);
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(7), now);
         let actions = r.handle(closed(7), now + NON_OWNER_TOPOLOGY_LAG);
         assert_eq!(armed(&actions, Timer::Redial).0, OWNER_REDIAL_INTERVAL);
@@ -697,7 +756,7 @@ mod tests {
     fn owner_window_end_to_failed_aborts_attempt() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, window_clock) = armed(&start, Timer::WindowEnd);
         r.handle(Event::Dialed(7), now);
         let actions = r.handle(
@@ -732,7 +791,7 @@ mod tests {
     fn owner_attempt_started_after_window_is_closed() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(
             Event::Timer {
@@ -752,7 +811,7 @@ mod tests {
     fn owner_stale_timer_after_up_is_ignored() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(Event::Dialed(7), now);
         r.handle(Event::Up(7), now);
@@ -774,7 +833,7 @@ mod tests {
     fn owner_up_to_down_on_loss_without_redial() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(7), now);
         r.handle(Event::Up(7), now);
         assert!(r.handle(closed(7), now).is_empty());
@@ -791,7 +850,7 @@ mod tests {
         let mut r = record(Kind::Topology, Owner::ThisZode);
         r.state = RecordState::Down;
         r.outcome = Some(Outcome::Down);
-        let actions = r.handle(Event::Start, now);
+        let actions = r.handle(Event::Start(r.owner), now);
         assert_eq!(actions[0], Action::Dial);
         assert!(matches!(r.state, RecordState::Dialing { .. }));
         assert_eq!(r.outcome, Some(Outcome::Down));
@@ -804,7 +863,7 @@ mod tests {
     fn owner_failed_retry_is_unlisted_then_failed_again() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(
             Event::Timer {
@@ -816,7 +875,7 @@ mod tests {
         assert_eq!(r.outcome, Some(Outcome::Failed));
 
         let later = now + LINK_UP_WINDOW * 3;
-        let retry = r.handle(Event::Start, later);
+        let retry = r.handle(Event::Start(r.owner), later);
         assert_eq!(retry[0], Action::Dial);
         assert_eq!(r.outcome, None, "a retrying link is not listed");
 
@@ -837,11 +896,11 @@ mod tests {
     fn owner_start_leaves_up_and_dialing_alone() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
-        assert!(r.handle(Event::Start, now).is_empty());
+        r.handle(Event::Start(r.owner), now);
+        assert!(r.handle(Event::Start(r.owner), now).is_empty());
         r.handle(Event::Dialed(7), now);
         r.handle(Event::Up(7), now);
-        assert!(r.handle(Event::Start, now).is_empty());
+        assert!(r.handle(Event::Start(r.owner), now).is_empty());
         assert_eq!(r.state, RecordState::Up);
     }
 
@@ -850,7 +909,7 @@ mod tests {
     fn closed_of_untracked_connection_is_ignored() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(7), now);
         r.handle(Event::Up(7), now);
         assert!(r.handle(closed(99), now).is_empty());
@@ -864,7 +923,7 @@ mod tests {
     fn non_owner_never_dials() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::Peer);
-        assert!(r.handle(Event::Start, now).is_empty());
+        assert!(r.handle(Event::Start(r.owner), now).is_empty());
         assert_eq!(r.state, RecordState::Idle);
         assert!(r.handle(dial_failed(), now).is_empty());
     }
@@ -889,7 +948,7 @@ mod tests {
         assert!(r.handle(closed(4), now + LINK_UP_WINDOW * 2).is_empty());
         assert_eq!(r.state, RecordState::Down);
         assert!(
-            r.handle(Event::Start, now).is_empty(),
+            r.handle(Event::Start(r.owner), now).is_empty(),
             "the non-owner waits"
         );
         r.handle(Event::Up(5), now);
@@ -910,6 +969,138 @@ mod tests {
         assert_eq!(r.state, RecordState::Up);
     }
 
+    // ---- the owner changes (Link.reverseDial, org-zpr/zl-zipline#382) ----
+
+    /// The peer becomes the owner of a link in each state that is not up: any
+    /// attempt in flight is closed, `failed` is no longer listed, `down` is,
+    /// and the record waits. What it knows of past losses stays.
+    #[test]
+    fn losing_the_dial_leaves_the_record_waiting() {
+        let now = Instant::now();
+        let window = RecordState::Dialing {
+            window_ends: Some(now + LINK_UP_WINDOW),
+        };
+        let (down, failed) = (Some(Outcome::Down), Some(Outcome::Failed));
+        // (state, outcome, attempt in flight) -> (state, outcome)
+        for (state, outcome, link_id, state_after, outcome_after) in [
+            (RecordState::Idle, None, None, RecordState::Idle, None),
+            (window, None, Some(7), RecordState::Idle, None),
+            (window, None, None, RecordState::Idle, None),
+            (window, down, Some(7), RecordState::Down, down),
+            (RecordState::Failed, failed, None, RecordState::Idle, None),
+            (RecordState::Down, down, None, RecordState::Down, down),
+        ] {
+            let mut r = record(Kind::Topology, Owner::ThisZode);
+            (r.state, r.outcome, r.link_id) = (state, outcome, link_id);
+            (r.attempt, r.lost) = (4, 3);
+            r.last_failure = Some((now, "lost".to_owned()));
+            let actions = r.handle(Event::Start(Owner::Peer), now);
+            let what = format!("{state:?}, {outcome:?}");
+            let closes: Vec<Action> = link_id.map(Action::Close).into_iter().collect();
+            assert_eq!(actions, closes, "{what}");
+            assert_eq!(r.owner, Owner::Peer, "{what}");
+            assert_eq!((r.state, r.outcome), (state_after, outcome_after), "{what}");
+            assert_eq!(r.link_id, None, "{what}");
+            assert_eq!(r.attempt, 0, "{what}: a non-owner names no attempt");
+            assert_eq!(r.lost, 3, "{what}");
+            assert_eq!(last_failure(&r), Some((now, "lost")), "{what}");
+        }
+    }
+
+    /// This Zode becomes the owner of a link in each state a non-owner can be
+    /// in that is not up: it opens a window. A down link stays listed.
+    #[test]
+    fn gaining_the_dial_opens_a_window() {
+        let now = Instant::now();
+        for (state, outcome) in [
+            (RecordState::Idle, None),
+            (RecordState::Down, Some(Outcome::Down)),
+        ] {
+            let mut r = record(Kind::Topology, Owner::Peer);
+            (r.state, r.outcome, r.lost) = (state, outcome, 3);
+            let actions = r.handle(Event::Start(Owner::ThisZode), now);
+            assert_eq!(actions[0], Action::Dial, "{state:?}");
+            assert_eq!(armed(&actions, Timer::WindowEnd).0, LINK_UP_WINDOW);
+            assert_eq!(r.owner, Owner::ThisZode);
+            assert!(matches!(r.state, RecordState::Dialing { .. }), "{state:?}");
+            assert_eq!((r.outcome, r.lost), (outcome, 3), "{state:?}");
+        }
+    }
+
+    /// An up link keeps the owner that dialed it, whatever a topology says;
+    /// after a loss the next topology's owner counts.
+    #[test]
+    fn an_up_link_keeps_its_owner_until_it_is_lost() {
+        let now = Instant::now();
+        for (dialed_by, new_owner) in [
+            (Owner::ThisZode, Owner::Peer),
+            (Owner::Peer, Owner::ThisZode),
+        ] {
+            let mut r = record(Kind::Topology, dialed_by);
+            r.handle(Event::Start(dialed_by), now);
+            if dialed_by == Owner::ThisZode {
+                r.handle(Event::Dialed(7), now);
+            }
+            r.handle(Event::Up(7), now);
+            assert!(r.handle(Event::Start(new_owner), now).is_empty());
+            assert_eq!((r.state, r.owner), (RecordState::Up, dialed_by));
+            assert_eq!(r.link_id, Some(7));
+
+            r.handle(closed(7), now);
+            let actions = r.handle(Event::Start(new_owner), now);
+            assert_eq!(r.owner, new_owner);
+            assert_eq!(
+                actions.contains(&Action::Dial),
+                new_owner == Owner::ThisZode
+            );
+        }
+    }
+
+    /// Nothing from the old window acts after the peer became the owner: not
+    /// its timers, not a dial it held for the LAN candidate, and an attempt
+    /// that only now started is closed. Nor when the dial comes back: the new
+    /// window has timers of its own.
+    #[test]
+    fn a_window_ends_with_the_ownership() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        r.lan_peer = Some("10.1.0.7:5000".parse().unwrap());
+        let start = r.handle(Event::Start(Owner::ThisZode), now);
+        let (_, clock) = armed(&start, Timer::LanGrace);
+        let old_timers = [Timer::LanGrace, Timer::WindowEnd, Timer::Redial]
+            .map(|timer| Event::Timer { timer, clock });
+        r.handle(Event::Start(Owner::Peer), now);
+        for event in old_timers.iter().chain([&Event::PathVerified]) {
+            assert!(r.handle(event.clone(), now).is_empty(), "{event:?}");
+        }
+        assert_eq!(
+            r.handle(Event::Dialed(8), now),
+            vec![Action::Close(8)],
+            "a late dial"
+        );
+        assert_eq!((r.state, r.outcome), (RecordState::Idle, None));
+
+        r.handle(Event::Start(Owner::ThisZode), now);
+        for event in old_timers {
+            assert!(r.handle(event.clone(), now).is_empty(), "{event:?}");
+        }
+        assert!(matches!(r.state, RecordState::Dialing { .. }));
+    }
+
+    /// A connection the peer dialed that replaces one this Zode dialed (rule
+    /// 5) makes the peer the owner: `owner` names the end that dialed.
+    #[test]
+    fn a_replacement_the_peer_dialed_makes_it_the_owner() {
+        let now = Instant::now();
+        let mut r = record(Kind::Topology, Owner::ThisZode);
+        r.handle(Event::Start(Owner::ThisZode), now);
+        r.handle(Event::Dialed(7), now);
+        r.handle(Event::Up(7), now);
+        assert_eq!(r.owner, Owner::ThisZode);
+        r.handle(Event::Up(8), now);
+        assert_eq!((r.owner, r.link_id), (Owner::Peer, Some(8)));
+    }
+
     // ---- the initial link (rule 11) ----
 
     /// Initial: Idle -> Dialing on Start, with no window.
@@ -917,7 +1108,7 @@ mod tests {
     fn initial_idle_to_dialing() {
         let now = Instant::now();
         let mut r = record(Kind::Initial, Owner::ThisZode);
-        assert_eq!(r.handle(Event::Start, now), vec![Action::Dial]);
+        assert_eq!(r.handle(Event::Start(r.owner), now), vec![Action::Dial]);
         assert_eq!(r.state, RecordState::Dialing { window_ends: None });
     }
 
@@ -927,7 +1118,7 @@ mod tests {
     fn initial_backoff_doubles_to_the_cap() {
         let now = Instant::now();
         let mut r = record(Kind::Initial, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         let mut delays = Vec::new();
         for id in 1..=8 {
             r.handle(Event::Dialed(id), now);
@@ -970,7 +1161,7 @@ mod tests {
     fn initial_up_resets_backoff() {
         let now = Instant::now();
         let mut r = record(Kind::Initial, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         for id in 1..=3 {
             r.handle(Event::Dialed(id), now);
             r.handle(closed(id), now);
@@ -991,7 +1182,7 @@ mod tests {
     fn initial_loss_to_down_and_redial() {
         let now = Instant::now();
         let mut r = record(Kind::Initial, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(1), now);
         r.handle(Event::Up(1), now);
         let actions = r.handle(closed(1), now);
@@ -1013,7 +1204,7 @@ mod tests {
         assert_eq!(r.state, RecordState::Down);
         armed(&actions, Timer::Redial);
         assert!(
-            r.handle(Event::Start, now).is_empty(),
+            r.handle(Event::Start(r.owner), now).is_empty(),
             "the retry runs itself"
         );
     }
@@ -1023,7 +1214,7 @@ mod tests {
     fn initial_never_failed() {
         let now = Instant::now();
         let mut r = record(Kind::Initial, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         for clock in 0..4 {
             r.handle(
                 Event::Timer {
@@ -1041,7 +1232,7 @@ mod tests {
     fn redial_with_attempt_in_flight_does_nothing() {
         let now = Instant::now();
         let mut r = record(Kind::Initial, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(Event::Dialed(1), now);
         let actions = r.handle(closed(1), now);
         let (_, clock) = armed(&actions, Timer::Redial);
@@ -1080,7 +1271,7 @@ mod tests {
         let mut r = LinkRecord::new(Kind::Topology, Owner::ThisZode, None, mid_jitter, made);
         assert_eq!(r.since, made);
         let t1 = made + Duration::from_secs(1);
-        r.handle(Event::Start, t1);
+        r.handle(Event::Start(r.owner), t1);
         assert_eq!(r.since, t1, "Idle -> Dialing");
         r.handle(Event::Dialed(7), t1 + Duration::from_secs(1));
         r.handle(closed(7), t1 + Duration::from_secs(2));
@@ -1100,7 +1291,7 @@ mod tests {
     fn dial_failure_is_the_last_failure() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         let at = now + Duration::from_millis(5);
         r.handle(Event::DialFailed("cannot dial: no route".to_owned()), at);
         assert_eq!(last_failure(&r), Some((at, "cannot dial: no route")));
@@ -1113,7 +1304,7 @@ mod tests {
         for kind in [Kind::Topology, Kind::Initial] {
             let now = Instant::now();
             let mut r = record(kind, Owner::ThisZode);
-            r.handle(Event::Start, now);
+            r.handle(Event::Start(r.owner), now);
             r.handle(Event::Dialed(7), now);
             let at = now + Duration::from_secs(2);
             r.handle(
@@ -1134,7 +1325,7 @@ mod tests {
     fn window_end_is_the_last_failure() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(Event::Dialed(7), now);
         r.handle(
@@ -1156,7 +1347,7 @@ mod tests {
         );
 
         // A retry whose window ends without an attempt failing in it.
-        let start = r.handle(Event::Start, ends);
+        let start = r.handle(Event::Start(r.owner), ends);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         let ends = ends + LINK_UP_WINDOW;
         r.handle(
@@ -1176,7 +1367,7 @@ mod tests {
     fn aborted_attempt_closing_after_the_window_names_the_last_attempt() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(Event::Dialed(7), now);
         let ends = now + LINK_UP_WINDOW;
@@ -1203,7 +1394,7 @@ mod tests {
         );
 
         // Aborted again, but a retry starts before the close arrives.
-        let start = r.handle(Event::Start, closed_at);
+        let start = r.handle(Event::Start(r.owner), closed_at);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(Event::Dialed(8), closed_at);
         let ends = closed_at + LINK_UP_WINDOW;
@@ -1214,7 +1405,7 @@ mod tests {
             },
             ends,
         );
-        r.handle(Event::Start, ends);
+        r.handle(Event::Start(r.owner), ends);
         r.handle(Event::Closed(8, "refused: unknown CN".to_owned()), ends);
         assert_eq!(last_failure(&r), Some((ends, "the link-up window ended")));
     }
@@ -1225,7 +1416,7 @@ mod tests {
     fn aborted_attempt_closed_during_hello_names_the_last_attempt() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(Event::Dialed(7), now);
         let ends = now + LINK_UP_WINDOW;
@@ -1252,7 +1443,7 @@ mod tests {
     fn window_close_of_a_keying_attempt_keeps_the_earlier_failure() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(Event::Dialed(7), now);
         r.handle(
@@ -1288,13 +1479,13 @@ mod tests {
         for owner in [Owner::ThisZode, Owner::Peer] {
             let now = Instant::now();
             let mut r = record(Kind::Topology, owner);
-            r.handle(Event::Start, now);
+            r.handle(Event::Start(r.owner), now);
             r.handle(Event::Up(4), now);
             assert_eq!(last_failure(&r), None, "{owner:?}");
             let at = now + Duration::from_secs(9);
             r.handle(Event::Closed(4, "lost".to_owned()), at);
             assert_eq!(last_failure(&r), Some((at, "lost")), "{owner:?}");
-            r.handle(Event::Start, at);
+            r.handle(Event::Start(r.owner), at);
             assert_eq!(
                 last_failure(&r),
                 Some((at, "lost")),
@@ -1311,7 +1502,7 @@ mod tests {
     fn non_owner_has_no_attempt_failures() {
         let now = Instant::now();
         let mut r = record(Kind::Topology, Owner::Peer);
-        r.handle(Event::Start, now);
+        r.handle(Event::Start(r.owner), now);
         r.handle(dial_failed(), now);
         assert_eq!(last_failure(&r), None);
     }
@@ -1337,7 +1528,7 @@ mod tests {
     fn owner_with_lan_peer_holds_its_first_dial() {
         let now = Instant::now();
         let mut r = record_with_lan_peer(Owner::ThisZode);
-        let actions = r.handle(Event::Start, now);
+        let actions = r.handle(Event::Start(r.owner), now);
         assert_eq!(
             r.state,
             RecordState::Dialing {
@@ -1355,7 +1546,7 @@ mod tests {
     fn owner_held_dial_goes_at_the_grace_end() {
         let now = Instant::now();
         let mut r = record_with_lan_peer(Owner::ThisZode);
-        let (_, clock) = armed(&r.handle(Event::Start, now), Timer::LanGrace);
+        let (_, clock) = armed(&r.handle(Event::Start(r.owner), now), Timer::LanGrace);
         assert_eq!(
             r.handle(timer(Timer::LanGrace, clock), now + LAN_PROBE_GRACE),
             vec![Action::Dial]
@@ -1372,7 +1563,7 @@ mod tests {
     fn owner_path_verified_during_the_grace_dials_at_once() {
         let now = Instant::now();
         let mut r = record_with_lan_peer(Owner::ThisZode);
-        let (_, clock) = armed(&r.handle(Event::Start, now), Timer::LanGrace);
+        let (_, clock) = armed(&r.handle(Event::Start(r.owner), now), Timer::LanGrace);
         let at = now + Duration::from_millis(200);
         assert_eq!(r.handle(Event::PathVerified, at), vec![Action::Dial]);
         assert!(
@@ -1388,15 +1579,15 @@ mod tests {
     fn path_verified_outside_a_held_dial_does_nothing() {
         let now = Instant::now();
         let mut plain = record(Kind::Topology, Owner::ThisZode);
-        plain.handle(Event::Start, now);
+        plain.handle(Event::Start(plain.owner), now);
         assert!(plain.handle(Event::PathVerified, now).is_empty());
 
         let mut non_owner = record_with_lan_peer(Owner::Peer);
-        non_owner.handle(Event::Start, now);
+        non_owner.handle(Event::Start(non_owner.owner), now);
         assert!(non_owner.handle(Event::PathVerified, now).is_empty());
 
         let mut up = record_with_lan_peer(Owner::ThisZode);
-        up.handle(Event::Start, now);
+        up.handle(Event::Start(up.owner), now);
         up.handle(Event::Up(7), now);
         assert!(up.handle(Event::PathVerified, now).is_empty());
     }
@@ -1406,7 +1597,7 @@ mod tests {
     fn owner_retry_with_lan_peer_holds_again() {
         let now = Instant::now();
         let mut r = record_with_lan_peer(Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, clock) = armed(&start, Timer::WindowEnd);
         r.handle(
             timer(Timer::LanGrace, armed(&start, Timer::LanGrace).1),
@@ -1416,7 +1607,7 @@ mod tests {
         assert_eq!(r.state, RecordState::Failed);
 
         let later = now + LINK_UP_WINDOW * 2;
-        let actions = r.handle(Event::Start, later);
+        let actions = r.handle(Event::Start(r.owner), later);
         assert!(!actions.contains(&Action::Dial), "{actions:?}");
         let (_, clock) = armed(&actions, Timer::LanGrace);
         assert_eq!(
@@ -1435,13 +1626,13 @@ mod tests {
     fn stale_lan_grace_is_ignored() {
         let now = Instant::now();
         let mut r = record_with_lan_peer(Owner::ThisZode);
-        let start = r.handle(Event::Start, now);
+        let start = r.handle(Event::Start(r.owner), now);
         let (_, old_grace) = armed(&start, Timer::LanGrace);
         let (_, window) = armed(&start, Timer::WindowEnd);
         r.handle(Event::PathVerified, now);
         r.handle(timer(Timer::WindowEnd, window), now + LINK_UP_WINDOW);
         let later = now + LINK_UP_WINDOW * 2;
-        r.handle(Event::Start, later);
+        r.handle(Event::Start(r.owner), later);
         assert!(
             r.handle(timer(Timer::LanGrace, old_grace), later)
                 .is_empty()
