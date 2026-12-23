@@ -651,7 +651,8 @@ endpoint-independently admits zb's dial anyway). A failure is recorded as
 faithfully as a pass, with where it stopped: no
 proposal (`vs.log`), no punch sent (zc's counters and log), punches sent
 but no handshake (zb's attempt ends `failed` in `zb.log`, and then zc's in
-`zc.log`, unless zc's brings the link up), or a failed handshake. Keep both Zodes' logs and `vs.log`.
+`zc.log`, unless zc's brings the link up), or a failed handshake. Keep both
+Zodes' logs and `vs.log`.
 
 ### 6e. Teardown
 
