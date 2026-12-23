@@ -82,27 +82,13 @@ pub enum OwnerError {
 }
 
 /// Which end owns a link between ZPR addresses `self_addr` and `peer_addr`
-/// by address order alone: the lower address. Addresses compare as 128-bit
-/// unsigned integers, an IPv4 address as its IPv4-mapped IPv6 form.
+/// by address order alone: the end that dials it ([zpr::addrs::dials]).
 pub fn owner_of(self_addr: IpAddr, peer_addr: IpAddr) -> Result<Owner, OwnerError> {
-    let (ours, theirs) = (address_order_key(self_addr), address_order_key(peer_addr));
-    if ours == theirs {
-        return Err(OwnerError::EqualAddresses(self_addr));
+    match zpr::addrs::dials(self_addr, peer_addr, false) {
+        Some(true) => Ok(Owner::ThisZode),
+        Some(false) => Ok(Owner::Peer),
+        None => Err(OwnerError::EqualAddresses(self_addr)),
     }
-    Ok(if ours < theirs {
-        Owner::ThisZode
-    } else {
-        Owner::Peer
-    })
-}
-
-/// The 128-bit integer an address is ordered by (IPv4 as IPv4-mapped IPv6).
-fn address_order_key(addr: IpAddr) -> u128 {
-    let v6 = match addr {
-        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
-        IpAddr::V6(v6) => v6,
-    };
-    u128::from(v6)
 }
 
 /// Who owns this Zode's link to the peer whose certificate CN is `peer_cn`

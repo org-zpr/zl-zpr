@@ -591,14 +591,10 @@ fn bumped(desired: u64, position: u64) -> u64 {
 }
 
 /// Whether `node` owns its direct link to `peer`, by the Zodes' rule
-/// (ZODE_LINKS.md rule 2): neither end is the relay, and `node` has the lower
-/// address (IPv4 ordered as its IPv4-mapped IPv6 form).
+/// (ZODE_LINKS.md rule 2): neither end is the relay, and `node` is the end that
+/// dials by address order ([zpr::addrs::dials]).
 pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
-    let order = |addr: &IpAddr| match addr {
-        IpAddr::V4(v4) => u128::from(v4.to_ipv6_mapped()),
-        IpAddr::V6(v6) => u128::from(*v6),
-    };
-    order(node) < order(peer)
+    zpr::addrs::dials(*node, *peer, false) == Some(true)
         && !crate::visa_bootstrap::is_relay(asm, node)
         && !crate::visa_bootstrap::is_relay(asm, peer)
 }

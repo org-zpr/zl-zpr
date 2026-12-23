@@ -1040,6 +1040,7 @@ pub mod test {
             peer_cn: peer_cn.to_owned(),
             lan_peer: None,
             zbolt_key: None,
+            reverse_dial: false,
         }
     }
 }

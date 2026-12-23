@@ -40,6 +40,7 @@ impl WriteTo<v1::link::Builder<'_>> for Link {
         if let Some(key) = &self.zbolt_key {
             bldr.set_zbolt_key(key.as_bytes());
         }
+        bldr.set_reverse_dial(self.reverse_dial);
     }
 }
 
