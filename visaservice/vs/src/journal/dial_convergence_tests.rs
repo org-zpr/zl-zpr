@@ -3,8 +3,11 @@
 //! acks and reports. Whatever it did, once it stops both ends agree on the
 //! dialer, and the link is up if either direction can work and failed
 //! otherwise; at no time does a pair change or an `up` buy more than one
-//! attempt per direction. Which `failed` entries count is pinned one by one in
-//! [super::dial_direction_tests]: a miscounted one need not show here.
+//! attempt that counts per direction. An attempt that the re-proposal of a lost
+//! link overtakes does not count, and is followed by one more
+//! ([World::attempts_bought]; docs/ZODE_LINKS.md rule 13a, "The bound"). Which
+//! `failed` entries count is pinned one by one in [super::dial_direction_tests]:
+//! a miscounted one need not show here.
 //!
 //! `ph` is another crate, so the Zodes here are small models of its rules
 //! (docs/ZODE_LINKS.md rules 6-13 and "Reporting contract"; [Zode]). The visa

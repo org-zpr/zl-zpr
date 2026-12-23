@@ -307,7 +307,7 @@ its links up, and what it reports when, is
   [#287](https://github.com/org-zpr/zl-zipline/issues/287),
   [#359](https://github.com/org-zpr/zl-zipline/issues/359)), and the topology
   refresh after that operation gives the other end of each failed pair it
-  cleared a new version. A pair so gets two more attempts per VSS registration;
+  cleared a new version. A pair so gets two more attempts that count per VSS registration;
   a link's outcome never starts a registration, so this cannot loop.
   A changed substrate address also arrives only with a reconnect (see "Substrate
   address changes"). A `down` and a policy install keep the count and the
@@ -336,7 +336,9 @@ its links up, and what it reports when, is
   proposes its links again. Each re-proposal needs a new `down`, and a new
   `down` needs the link to have been `up`. If the attempt fails, the other end
   gets one, and then the pair is failed, so one real `up` buys at most two
-  failed attempts.
+  failed attempts that count. One that fails just as the link is proposed again
+  does not count, and is followed by one more (ZODE_LINKS.md rule 13a, "The
+  bound").
 - **What a change does.** A link that is not usable stays in the graph and in
   persisted state with its id, attributes and cost; both route queries simply
   skip it, so policy revalidation does not mistake it for drift, and a policy
@@ -1009,7 +1011,8 @@ topology link once per `setTopology` and keeps no retry logic of its own. The
 visa service counts a pair's failed attempts. After the first it proposes the
 link with the other end dialing; after the second it leaves the pair out of both
 ends' topology until something about the pair changes (ZODE_LINKS.md rule 13a).
-Two attempts per pair change or `up` is the bound, so the two cannot loop. Only
+Two failed attempts that count per pair change or `up` is the bound (rule 13a,
+"The bound", says which do not count), so the two cannot loop. Only
 a **new** failure counts: snapshots repeat entries, and a repeated `failed`
 from before the link was proposed again must not drop the retry before it is
 tried. This also is the v2 hook: once a rendezvous step says a pair can try
