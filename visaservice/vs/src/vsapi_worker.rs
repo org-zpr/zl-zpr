@@ -766,16 +766,21 @@ fn ipaddr_from_capnp(addr: vsapi::ip_addr::Reader) -> Result<std::net::IpAddr, c
     }
 }
 
-/// Log, in one line, that the visa service ignored the params named `names`, which the
-/// node `node_cn` sent on `call` (`connect` or `open`) and which that call does not know.
-/// Logs nothing if there are none.
+/// Log, in one line, that the visa service ignores the params in `params` that `call`
+/// (`connect` or `open`, sent by the node `node_cn`) does not know: those whose name is
+/// not in `known`. Logs nothing if there are none.
 ///
 /// Only their number and the length of the longest name: the text is the caller's,
 /// unbounded, and arrives before the node has authenticated, so it never goes into the
 /// log. One line per call, so one request cannot flood the log.
-fn log_ignored_params(call: &str, node_cn: &str, names: &[&str]) {
-    if let Some(longest) = names.iter().map(|name| name.len()).max() {
-        warn!(target: API, "node {node_cn} sent {} unknown param(s) on {call}: ignored (longest name: {longest} bytes)", names.len());
+fn log_ignored_params(call: &str, node_cn: &str, params: &[Param], known: &[&str]) {
+    let lengths: Vec<usize> = params
+        .iter()
+        .filter(|param| !known.contains(&param.name.as_str()))
+        .map(|param| param.name.len())
+        .collect();
+    if let Some(longest) = lengths.iter().max() {
+        warn!(target: API, "node {node_cn} sent {} unknown param(s) on {call}: ignored (longest name: {longest} bytes)", lengths.len());
     }
 }
 
@@ -798,7 +803,11 @@ impl VisaServiceImpl {
     ) -> Result<(IpAddr, Option<PublicKey>, Option<SocketAddr>), ServiceError> {
         let mut node_zpr_addr = None;
         let mut a2a_dh_pubkey = None;
-        let mut unknown = Vec::new();
+
+        // Before any param is checked, so that a call refused below logs them too. The
+        // names are those of the match arms.
+        let known = [pname::ZPR_ADDR, pname::A2A_DH_PUBKEY, pname::LAN_ADDR];
+        log_ignored_params("connect", node_cn, params, &known);
 
         for pp in params {
             match pp.name.as_str() {
@@ -827,10 +836,10 @@ impl VisaServiceImpl {
                 // Read by lan_addr_from_params below, which checks its type.
                 pname::LAN_ADDR => {}
 
-                name => unknown.push(name),
+                // Unknown: ignored, and logged above.
+                _ => {}
             }
         }
-        log_ignored_params("connect", node_cn, &unknown);
 
         let Some(node_zpr_addr) = node_zpr_addr else {
             return Err(ServiceError::Param("ZPR_ADDR param missing".into()));
@@ -1018,12 +1027,7 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
         // its own word (zl-zipline#264). Any other param is ignored and logged, as on
         // `connect` (zl-zipline#381).
         let params = vs_connect_request.params.as_deref().unwrap_or_default();
-        let unknown: Vec<&str> = params
-            .iter()
-            .map(|param| param.name.as_str())
-            .filter(|name| *name != pname::LAN_ADDR)
-            .collect();
-        log_ignored_params("open", &vs_connect_request.cn, &unknown);
+        log_ignored_params("open", &vs_connect_request.cn, params, &[pname::LAN_ADDR]);
         let lan_addr = crate::lan_candidates::lan_addr_from_params(params, &vs_connect_request.cn);
 
         let node_zpr_addr = self.remote.ip();
@@ -6615,6 +6619,21 @@ mod tests {
                         .expect_err("zpr_addr is required");
                     assert!(!err.to_string().contains("hostile"), "{err}");
                     check_log("connect");
+
+                    // A known param of the wrong type, ahead of the unknown ones, fails the
+                    // call; the unknown ones are logged all the same.
+                    for known in [pname::ZPR_ADDR, pname::A2A_DH_PUBKEY] {
+                        let mistyped = Param::new_str(known.into(), "x".into());
+                        let params: Vec<_> = std::iter::once(mistyped)
+                            .chain(unknown.map(|(n, v)| Param::new_str(n.into(), v.into())))
+                            .collect();
+                        let err = vs
+                            .parse_my_connect_params(&params, "zode")
+                            .expect_err("the type is wrong");
+                        assert!(err.to_string().contains(known), "{err}");
+                        assert!(!err.to_string().contains("hostile"), "{err}");
+                        check_log("connect");
+                    }
 
                     assert_eq!(open_with_str_params(&asm, node, &unknown).await, None);
                     check_log("open");
