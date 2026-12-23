@@ -264,6 +264,8 @@ struct World {
     failed_this_phase: u32,
     /// How many re-proposals the visa service had applied at the last look.
     reproposals: usize,
+    /// How many times an end lost the link. Each buys one re-proposal at most.
+    losses: usize,
 }
 
 impl World {
@@ -288,6 +290,7 @@ impl World {
             spent: [false; 2],
             failed_this_phase: 0,
             reproposals: 0,
+            losses: 0,
         };
         for i in 0..2 {
             world.join(i).await;
@@ -315,6 +318,7 @@ impl World {
         applied.retain(|entry| entry.outcome == "applied");
         if applied.len() > self.reproposals {
             self.reproposals = applied.len();
+            assert!(self.reproposals <= self.losses, "one per loss reported");
             self.attempts_bought();
             self.bought_at = applied.last().expect("not empty").position;
         }
@@ -326,7 +330,7 @@ impl World {
     /// which is not under test.
     async fn join(&mut self, i: usize) {
         if self.zodes[1 - i].state == State::Up {
-            self.zodes[1 - i].loses_link();
+            self.loses_link(1 - i);
         }
         let conn = self
             .h
@@ -412,7 +416,7 @@ impl World {
                     return;
                 }
                 if self.zodes[to].apply(version, &links) && self.zodes[1 - to].state == State::Up {
-                    self.zodes[1 - to].loses_link();
+                    self.loses_link(1 - to);
                 }
                 if !reply_lost {
                     self.wire.push(Msg::Ack(TopologyAck {
@@ -474,11 +478,17 @@ impl World {
         self.note_reproposals();
     }
 
+    /// Zode `i` loses the link, which is up.
+    fn loses_link(&mut self, i: usize) {
+        assert_eq!(self.zodes[i].state, State::Up);
+        self.zodes[i].loses_link();
+        self.losses += 1;
+    }
+
     /// Both ends lose the link, which is up.
     fn lose_link(&mut self) {
-        for zode in &mut self.zodes {
-            assert_eq!(zode.state, State::Up);
-            zode.loses_link();
+        for i in 0..2 {
+            self.loses_link(i);
         }
     }
 
@@ -563,6 +573,9 @@ impl World {
             assert_ne!(a.dials(at_a), b.dials(at_b), "one end dials");
             let dialer = usize::from(b.dials(at_b));
             assert!(self.reach.works(dialer), "it is one whose dial works");
+            // The visa service would have the same end dial after a loss.
+            let reversed = topo_mgr.is_reversed_pair(&a.addr, &b.addr);
+            assert_eq!(reversed, at_a.reverse_dial);
         } else {
             assert_eq!([a.state, b.state], [State::Waiting; 2]);
             assert!(topo_mgr.is_failed_pair(&a.addr, &b.addr));
