@@ -1123,8 +1123,12 @@ not read the RFCs as a description of current guarantees.
   `observedAddr` on `requestBootstrapVisas`. The visa service records it
   (refusing an unspecified IP or port 0 with `paramError`), and `connect` and
   `open` take policy's address first, then the observation, then the stored
-  claim (`substrate_addr_for`). `connect` refuses any unknown parameter,
-  including the old `substrate_addr`; `ph` has no option to set one. A stored
+  claim (`substrate_addr_for`). The guarantee is that no code reads a
+  substrate address from the node's own params: both calls ignore any parameter they do not
+  know, the old `substrate_addr` included, and log only how many there were
+  and the longest name's length, never the caller's text
+  ([zl-zipline#381](https://github.com/org-zpr/zl-zipline/issues/381),
+  operator decision, 2026-12-23). `ph` has no option to set one. A stored
   claim counts only while its node is registered (has a stored node actor,
   [zl-zipline#287](https://github.com/org-zpr/zl-zipline/issues/287); see
   "No party can aim another's traffic" above for the window). The claim does not record its

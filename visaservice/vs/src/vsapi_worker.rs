@@ -766,6 +766,19 @@ fn ipaddr_from_capnp(addr: vsapi::ip_addr::Reader) -> Result<std::net::IpAddr, c
     }
 }
 
+/// Log, in one line, that the visa service ignored the params named `names`, which the
+/// node `node_cn` sent on `call` (`connect` or `open`) and which that call does not know.
+/// Logs nothing if there are none.
+///
+/// Only their number and the length of the longest name: the text is the caller's,
+/// unbounded, and arrives before the node has authenticated, so it never goes into the
+/// log. One line per call, so one request cannot flood the log.
+fn log_ignored_params(call: &str, node_cn: &str, names: &[&str]) {
+    if let Some(longest) = names.iter().map(|name| name.len()).max() {
+        warn!(target: API, "node {node_cn} sent {} unknown param(s) on {call}: ignored (longest name: {longest} bytes)", names.len());
+    }
+}
+
 impl VisaServiceImpl {
     /// Helper for the connect routine -- returns the one connect param we require,
     /// zpr_addr, plus the node's A2A DH public key if it sent one, and the LAN
@@ -773,9 +786,11 @@ impl VisaServiceImpl {
     /// ([crate::lan_candidates::lan_addr_from_params]; an invalid one is ignored, never
     /// refused).
     ///
-    /// Any other param is refused, as ph refuses an unknown config key. That includes a
-    /// leftover `substrate_addr`: a node's substrate address is never its own word
-    /// (zl-zipline#264, [crate::connection_control::substrate_addr_for]).
+    /// Any other param is ignored and logged ([log_ignored_params]), so a node may send a
+    /// param this visa service does not know yet (zl-zipline#381). That includes a
+    /// leftover `substrate_addr`, which must never be read: a node's substrate address is
+    /// never its own word (zl-zipline#264,
+    /// [crate::connection_control::substrate_addr_for]).
     fn parse_my_connect_params(
         &self,
         params: &[Param],
@@ -783,6 +798,7 @@ impl VisaServiceImpl {
     ) -> Result<(IpAddr, Option<PublicKey>, Option<SocketAddr>), ServiceError> {
         let mut node_zpr_addr = None;
         let mut a2a_dh_pubkey = None;
+        let mut unknown = Vec::new();
 
         for pp in params {
             match pp.name.as_str() {
@@ -811,11 +827,10 @@ impl VisaServiceImpl {
                 // Read by lan_addr_from_params below, which checks its type.
                 pname::LAN_ADDR => {}
 
-                name => {
-                    return Err(ServiceError::Param(format!("unknown connect param {name}")));
-                }
+                name => unknown.push(name),
             }
         }
+        log_ignored_params("connect", node_cn, &unknown);
 
         let Some(node_zpr_addr) = node_zpr_addr else {
             return Err(ServiceError::Param("ZPR_ADDR param missing".into()));
@@ -857,7 +872,7 @@ impl VisaServiceImpl {
 
 impl vsapi::visa_service::Server for VisaServiceImpl {
     // Node connection request to the Visa Service.
-    // The node must pass its ZPR_ADDR as a connect param, and nothing unknown.
+    // The node must pass its ZPR_ADDR as a connect param. Unknown params are ignored.
     async fn connect(
         self: Rc<Self>,
         params: vsapi::visa_service::ConnectParams,
@@ -998,18 +1013,17 @@ impl vsapi::visa_service::Server for VisaServiceImpl {
             }
         };
 
-        // `open` takes no params but `lan_addr` (ZBOLT v1.1): the node is the source of
+        // `open` reads no param but `lan_addr` (ZBOLT v1.1): the node is the source of
         // this VS-API connection, already authenticated, and its substrate address is never
-        // its own word (zl-zipline#264). Any other param is refused, as `connect` refuses
-        // an unknown one.
+        // its own word (zl-zipline#264). Any other param is ignored and logged, as on
+        // `connect` (zl-zipline#381).
         let params = vs_connect_request.params.as_deref().unwrap_or_default();
-        if let Some(param) = params.iter().find(|p| p.name != pname::LAN_ADDR) {
-            return self.ok_with_open_error(
-                results,
-                vsapi::ErrorCode::ParamError,
-                &format!("unknown open param {}", param.name),
-            );
-        }
+        let unknown: Vec<&str> = params
+            .iter()
+            .map(|param| param.name.as_str())
+            .filter(|name| *name != pname::LAN_ADDR)
+            .collect();
+        log_ignored_params("open", &vs_connect_request.cn, &unknown);
         let lan_addr = crate::lan_candidates::lan_addr_from_params(params, &vs_connect_request.cn);
 
         let node_zpr_addr = self.remote.ip();
@@ -2831,27 +2845,101 @@ mod tests {
         );
     }
 
-    /// zl-zipline#264: `connect` takes `zpr_addr` and `a2a_dh_pubkey`, and refuses any
-    /// other param with a param error. That includes a leftover `substrate_addr`: a
-    /// node's substrate address is never its own word.
+    /// zl-zipline#381: a param `connect` does not know, `substrate_addr` included, is
+    /// ignored. The known params after it are still read, and `zpr_addr` is still
+    /// required.
     #[tokio::test]
-    async fn connect_refuses_an_unknown_param() {
+    async fn connect_ignores_unknown_params() {
         let vs = VisaServiceImpl {
             asm: Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await),
             remote: "[fd5a:5052::1]:1234".parse().unwrap(),
         };
-        let zpr_addr = || Param::new_ip(pname::ZPR_ADDR.into(), "fd5a:5052::1".parse().unwrap());
-        assert!(vs.parse_my_connect_params(&[zpr_addr()], "zode").is_ok());
+        let zpr_addr: IpAddr = "fd5a:5052::1".parse().unwrap();
+        let pubkey = [7u8; 32];
         for name in ["substrate_addr", pname::AAA_PREFIX, "no_such_param"] {
-            let extra = Param::new_str(name.into(), "192.0.2.66:7000".into());
+            let unknown = || Param::new_str(name.into(), "192.0.2.66:7000".into());
+            let params = [
+                unknown(),
+                Param::new_ip(pname::ZPR_ADDR.into(), zpr_addr),
+                Param::new_x25519_pubkey(pname::A2A_DH_PUBKEY.into(), pubkey.into()),
+                Param::new_str(pname::LAN_ADDR.into(), "10.1.0.5:5001".into()),
+            ];
+            let (addr, key, candidate) = vs
+                .parse_my_connect_params(&params, "zode")
+                .unwrap_or_else(|e| panic!("connect with {name}: {e}"));
+            assert_eq!(addr, zpr_addr, "{name}");
+            assert_eq!(
+                key.expect("the A2A key is read").public_key,
+                pubkey,
+                "{name}"
+            );
+            assert_eq!(candidate, Some("10.1.0.5:5001".parse().unwrap()), "{name}");
+
+            let err = vs
+                .parse_my_connect_params(&[unknown()], "zode")
+                .expect_err("zpr_addr is required");
+            assert!(
+                matches!(&err, ServiceError::Param(why) if why == "ZPR_ADDR param missing"),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    /// A param `connect` knows is still refused when its type is wrong: only unknown
+    /// names are ignored (zl-zipline#381).
+    #[tokio::test]
+    async fn connect_refuses_a_known_param_of_the_wrong_type() {
+        let vs = VisaServiceImpl {
+            asm: Arc::new(crate::assembly::tests::new_assembly_for_tests(None).await),
+            remote: "[fd5a:5052::1]:1234".parse().unwrap(),
+        };
+        for name in [pname::ZPR_ADDR, pname::A2A_DH_PUBKEY] {
+            let params = [
+                Param::new_ip(pname::ZPR_ADDR.into(), "fd5a:5052::1".parse().unwrap()),
+                Param::new_str(name.into(), "fd5a:5052::1".into()),
+            ];
             assert!(
                 matches!(
-                    vs.parse_my_connect_params(&[zpr_addr(), extra], "zode"),
+                    vs.parse_my_connect_params(&params, "zode"),
                     Err(ServiceError::Param(_))
                 ),
                 "{name}"
             );
         }
+    }
+
+    /// zl-zipline#264, zl-zipline#381: a node that sends `substrate_addr` on `connect`
+    /// joins, and the address it sent goes nowhere: its stored claim stays the one the
+    /// relay's observation gave it. The node has no policy address (its network has no
+    /// links) and no observation at the second join, so nothing else could hide a
+    /// param that was read.
+    #[tokio::test]
+    async fn a_join_with_substrate_addr_leaves_the_stored_claim() {
+        use crate::test_harness::{Harness, Net, local};
+        local(async {
+            let net = Net::new().node("zode", "fd5a:5052:3000::101");
+            let h = Harness::start(&net).await;
+            let zode = net.n("zode");
+            let observed: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+            h.asm.observed_substrate.insert(zode.addr, observed);
+            let _first = h.authenticate(zode, false).await.expect("the node joins");
+            h.asm.observed_substrate.remove(&zode.addr);
+            assert_eq!(
+                h.attr(zode.addr, key::SUBSTRATE_ADDR).await,
+                [observed.to_string()]
+            );
+
+            let own_word = Param::new_str("substrate_addr".into(), "192.0.2.66:7000".into());
+            let _second = h
+                .authenticate_with_params(zode, true, &[own_word])
+                .await
+                .expect("the node joins with a leftover substrate_addr");
+            assert_eq!(
+                h.attr(zode.addr, key::SUBSTRATE_ADDR).await,
+                [observed.to_string()]
+            );
+        })
+        .await;
     }
 
     /// ZBOLT v1.1 (zl-zipline#340): `connect` accepts one `lan_addr` and returns the
@@ -6385,13 +6473,12 @@ mod tests {
                 .await;
         }
 
-        /// Send `open` for the node at `node` with one string param `name` = `value`;
-        /// returns the error code, or `None` on success.
-        async fn open_with_str_param(
+        /// Send `open` for the node at `node` with the string params `params`, each
+        /// `(name, value)`; returns the error code, or `None` on success.
+        async fn open_with_str_params(
             asm: &Arc<Assembly>,
             node: std::net::IpAddr,
-            name: &str,
-            value: &str,
+            params: &[(&str, &str)],
         ) -> Option<vsapi::ErrorCode> {
             let vs: vsapi::visa_service::Client = capnp_rpc::new_client(VisaServiceImpl {
                 asm: asm.clone(),
@@ -6402,10 +6489,13 @@ mod tests {
                 let mut r = req.get().init_req();
                 r.set_cn("zode");
                 r.set_ctype(vsapi::VSConnT::Reconnect);
-                let mut p = r.init_params(1).get(0);
-                p.set_ptype(vsapi::ParamT::String);
-                p.set_name(name);
-                p.set_value_text(value);
+                let mut list = r.init_params(u32::try_from(params.len()).unwrap());
+                for (i, (name, value)) in (0..).zip(params) {
+                    let mut p = list.reborrow().get(i);
+                    p.set_ptype(vsapi::ParamT::String);
+                    p.set_name(name);
+                    p.set_value_text(value);
+                }
             }
             let resp = req.send().promise.await.unwrap();
             match resp.get().unwrap().get_resp().unwrap().which().unwrap() {
@@ -6414,18 +6504,19 @@ mod tests {
             }
         }
 
-        /// zl-zipline#264: `open` takes no params but `lan_addr`. A leftover
-        /// `substrate_addr` (or any other param) is a `paramError`, and the stored claim
-        /// is left as it was.
+        /// zl-zipline#264, zl-zipline#381: a param `open` does not know is ignored. A
+        /// leftover `substrate_addr` leaves the stored claim as it was, and an unknown
+        /// param does not hide the `lan_addr` after it.
         #[tokio::test]
-        async fn test_open_refuses_any_param_but_lan_addr() {
+        async fn test_open_ignores_unknown_params() {
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, node, _relay) = open_substrate_asm().await;
+                    let own_word = ("substrate_addr", "192.0.2.66:7000");
                     assert_eq!(
-                        open_with_str_param(&asm, node, "substrate_addr", "192.0.2.66:7000").await,
-                        Some(vsapi::ErrorCode::ParamError),
-                        "open with a param must fail"
+                        open_with_str_params(&asm, node, &[own_word]).await,
+                        None,
+                        "open with a leftover substrate_addr succeeds"
                     );
                     let stored = asm
                         .actor_mgr
@@ -6440,6 +6531,93 @@ mod tests {
                             .get_value()[0],
                         "[fd5a:5052:3000::101]:1234"
                     );
+
+                    let params = [("no_such_param", "x"), (pname::LAN_ADDR, "10.1.0.5:5001")];
+                    assert_eq!(open_with_str_params(&asm, node, &params).await, None);
+                    assert_eq!(
+                        asm.lan_candidates.get(&node),
+                        Some("10.1.0.5:5001".parse().unwrap())
+                    );
+                })
+                .await;
+        }
+
+        /// zl-zipline#381: a `connect` or `open` with unknown params logs one line, with
+        /// how many there were and the length of the longest name. Their names and values
+        /// are the caller's text, unbounded and sent before the node has authenticated,
+        /// so they reach neither the log nor an error.
+        #[tokio::test]
+        async fn test_unknown_params_are_logged_once_without_their_text() {
+            use std::sync::Mutex;
+            use tracing_subscriber::filter::targets::Targets;
+            use tracing_subscriber::prelude::*;
+
+            /// Collects the formatted log lines.
+            #[derive(Clone, Default)]
+            struct Capture(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Capture {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            // While only one dispatcher exists, `tracing` lets the first thread to reach a
+            // log site decide, for every thread, whether the site is enabled. A test
+            // running beside this one, with no subscriber, would turn it off. With a
+            // second dispatcher alive, `tracing` asks them all.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+
+            let capture = Capture::default();
+            let writer = capture.clone();
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .with_filter(Targets::new().with_target(API, tracing::Level::TRACE)),
+            );
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            // Each name and value holds "hostile", which nothing else here does.
+            let unknown = [
+                ("hostile_a", "hostile value 1"),
+                ("hostile_longest", "hostile value 2"),
+                ("hostile_b", "hostile value 3"),
+            ];
+            // What was logged since the last call: checks it, and leaves it empty.
+            let check_log = |call: &str| {
+                let log = String::from_utf8(std::mem::take(&mut *capture.0.lock().unwrap()))
+                    .expect("the log is text");
+                let lines: Vec<_> = log.lines().filter(|l| l.contains("unknown")).collect();
+                let [line] = lines[..] else {
+                    panic!("one line for {call}, got: {log}");
+                };
+                for part in ["WARN", call, "node zode", "3 unknown", "15 bytes"] {
+                    assert!(line.contains(part), "no {part:?} in: {line}");
+                }
+                assert!(!log.contains("hostile"), "the caller's text is in: {log}");
+            };
+
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, node, _relay) = open_substrate_asm().await;
+                    let vs = VisaServiceImpl {
+                        asm: asm.clone(),
+                        remote: SocketAddr::new(node, 1234),
+                    };
+                    let params =
+                        unknown.map(|(name, value)| Param::new_str(name.into(), value.into()));
+                    let err = vs
+                        .parse_my_connect_params(&params, "zode")
+                        .expect_err("zpr_addr is required");
+                    assert!(!err.to_string().contains("hostile"), "{err}");
+                    check_log("connect");
+
+                    assert_eq!(open_with_str_params(&asm, node, &unknown).await, None);
+                    check_log("open");
                 })
                 .await;
         }
@@ -6452,7 +6630,8 @@ mod tests {
                 .run_until(async {
                     let (asm, node, _relay) = open_substrate_asm().await;
                     assert_eq!(
-                        open_with_str_param(&asm, node, pname::LAN_ADDR, "10.1.0.5:5001").await,
+                        open_with_str_params(&asm, node, &[(pname::LAN_ADDR, "10.1.0.5:5001")])
+                            .await,
                         None,
                         "open with lan_addr succeeds"
                     );
@@ -6472,8 +6651,12 @@ mod tests {
                 .run_until(async {
                     let (asm, node, _relay) = open_substrate_asm().await;
                     assert_eq!(
-                        open_with_str_param(&asm, node, pname::LAN_ADDR, "[2001:db8::1]:5001")
-                            .await,
+                        open_with_str_params(
+                            &asm,
+                            node,
+                            &[(pname::LAN_ADDR, "[2001:db8::1]:5001")]
+                        )
+                        .await,
                         None,
                         "open with a refused lan_addr still succeeds"
                     );
@@ -6491,7 +6674,8 @@ mod tests {
                 .run_until(async {
                     let (asm, node, _relay) = open_substrate_asm().await;
                     assert_eq!(
-                        open_with_str_param(&asm, node, pname::LAN_ADDR, "10.1.0.5:5001").await,
+                        open_with_str_params(&asm, node, &[(pname::LAN_ADDR, "10.1.0.5:5001")])
+                            .await,
                         None
                     );
                     let stored = asm

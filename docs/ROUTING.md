@@ -435,8 +435,10 @@ restart), else none. A node with none gets no claim and no direct links: that
 is what a relay or a lone node needs, so it is not an error. When policy
 declares an address and the observation differs, the visa service logs both
 at `info`: that is how an operator spots a NAT that needs a policy address.
-`connect` refuses any parameter it does not know, a leftover `substrate_addr`
-included, and `open` takes none. Peers' `Link.peer` and the stored claim
+`connect` and `open` ignore any parameter they do not know
+([#381](https://github.com/org-zpr/zl-zipline/issues/381), operator decision,
+2026-12-23), a leftover `substrate_addr` included: no code reads it, so it
+never reaches the claim. Peers' `Link.peer` and the stored claim
 change at different times. Adding or changing a node's policy address changes
 `Link.peer` in the next topology at once, because `known_substrate_addr` reads
 policy first. The claim is rewritten only at `connect`, `open` and a rejoin's

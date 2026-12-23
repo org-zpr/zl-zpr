@@ -641,7 +641,11 @@ private candidate sends no `lan_addr` and joins, which proves nothing about
 the visa service's version). The visa-service change shipped to `main` on its
 own, ahead of the Zode work, and a v1.1 Zode does not retry without
 `lan_addr` on a `paramError`: no compatibility path is kept. A v1.1 visa
-service with v1 Zodes behaves as v1.
+service with v1 Zodes behaves as v1. Params added later do not need this
+order: a visa service with
+[zl-zipline#381](https://github.com/org-zpr/zl-zipline/issues/381) (operator
+decision, 2026-12-23) ignores a param it does not know. Once that change is
+deployed, a Zode that sends a new param can go first.
 [zl-zipline#340](https://github.com/org-zpr/zl-zipline/issues/340)
 
 **The candidate: one per Zode, private, never a claim** (coordinator
