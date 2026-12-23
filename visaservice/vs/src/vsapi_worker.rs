@@ -4204,13 +4204,16 @@ mod tests {
         /// down.
         #[tokio::test]
         async fn notify_disconnect_from_a_superseded_handle_is_refused() {
+            // Race gates are process-global and keyed by address, so this test needs
+            // a node address that no other test disconnects.
+            const GATED_NODE: &str = "fd5a:5052:3000::dc1";
             tokio::task::LocalSet::new()
                 .run_until(async {
                     let (asm, _rx) = new_assembly_with_event_rx(None).await;
                     let asm = Arc::new(asm);
-                    let node_addr: std::net::IpAddr = NODE_A.parse().unwrap();
+                    let node_addr: std::net::IpAddr = GATED_NODE.parse().unwrap();
                     let mut node_a =
-                        make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
+                        make_node_actor_defexp(GATED_NODE, "node-a", "[fd5a:5052:3000::101]:1234");
                     crate::test_helpers::stamp_test_session(&mut node_a);
                     asm.actor_mgr
                         .add_node(&node_a, false, &Default::default())
@@ -4233,7 +4236,7 @@ mod tests {
                     crate::visareq_worker::race_gate::disarm(&node_addr);
                     // The node reconnects meanwhile: a new session is persisted.
                     let mut renewed =
-                        make_node_actor_defexp(NODE_A, "node-a", "[fd5a:5052:3000::101]:1234");
+                        make_node_actor_defexp(GATED_NODE, "node-a", "[fd5a:5052:3000::101]:1234");
                     crate::test_helpers::stamp_test_session(&mut renewed);
                     asm.actor_mgr
                         .add_node(&renewed, true, &Default::default())
