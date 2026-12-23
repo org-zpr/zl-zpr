@@ -1201,14 +1201,18 @@ impl VisaMgr {
     /// `PendingRevoke`, held back until the horizon has passed, and the next heartbeat
     /// after it sends the revoke once more; that ack tears it down.
     pub async fn revoke_acked(&self, node_addr: IpAddr, visa_id: u64, sent_at: Instant) {
-        {
+        let may_still_land = {
             let mut horizons = self.horizons.lock().unwrap();
             let until = horizons.may_land_until(visa_id, &node_addr);
-            if sent_at < until {
+            let may_still_land = sent_at < until;
+            if may_still_land {
                 horizons.held.insert((visa_id, node_addr), until);
-                debug!(target: VISA, "visa {visa_id}: revoke acked by {node_addr} while its grant may still land; sending it once more after the grant horizon");
-                return;
             }
+            may_still_land
+        };
+        if may_still_land {
+            debug!(target: VISA, "visa {visa_id}: revoke acked by {node_addr} while its grant may still land; sending it once more after the grant horizon");
+            return;
         }
         if let Err(e) = self
             .repo

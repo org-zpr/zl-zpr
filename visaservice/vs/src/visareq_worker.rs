@@ -88,8 +88,15 @@ pub struct VisaRequestJob {
 /// - The visa store and the refresher's queue: the housekeeper, also a critical
 ///   task, takes both, the store at every scan ([crate::attr_refresh::SCAN_PERIOD]).
 /// - The grant horizons and the quarantine list of [crate::visa_mgr::VisaMgr]: no
-///   critical task is sure to take them, so nothing that can panic may run under
-///   them. Today only map and set operations do.
+///   critical task is sure to take them, so a panic under one could leave the
+///   service running and failing requests. Nothing prevents that but this rule:
+///   nothing that can panic may run under them. Today only map and set operations
+///   and the comparison of times do.
+/// - The router's topology ([crate::router::Router]): a request only reads under it,
+///   and a panic under a read guard poisons nothing. `Router::get_routes` writes its
+///   route cache under it, but only an evaluation that returns
+///   [libeval::eval_result::PartialEvalResult::NeedsRoute] calls that, and none does
+///   yet. Whoever makes one do so must check this lock again.
 pub async fn launch_arena(
     asm: Arc<Assembly>,
     incoming: mpsc::Receiver<VisaRequestJob>,
