@@ -5223,6 +5223,43 @@ mod tests {
                 .await;
         }
 
+        /// A reporter the visa service holds no snapshot of (it restarted, or forgot the
+        /// node's reports) has nothing to compare a `down` with, so its first `down`
+        /// counts, whatever loss it names: one re-proposal, and one departure check of
+        /// the peer. The same `down` again counts for nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_first_down_with_no_stored_snapshot_counts_once() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (asm, a) = build_with(true, R13A_PORT).await;
+                    let b = b_handle(&asm);
+                    ab_reported_up(&asm, &a, &b).await;
+                    let _a_vss = capture_vss(&asm, NODE_A);
+                    let _b_vss = capture_vss(&asm, NODE_B);
+                    asm.topo_mgr
+                        .forget_link_states(&NODE_B.parse().unwrap(), &|| {
+                            asm.policy_mgr.get_current_snapshot()
+                        });
+                    let down = LinkStateReport {
+                        lost: 3,
+                        ..entry("node-a", LinkState::Down)
+                    };
+                    assert_eq!(send_report(&b, &[down.clone()]).await, Ok(()));
+
+                    // Past the re-proposal, so a repeat that counted would add one.
+                    let repeat_after = config::LINK_REPROPOSE_DELAY + EPS;
+                    tokio::time::sleep(repeat_after).await;
+                    assert_eq!(send_report(&b, &[down]).await, Ok(()));
+                    // The first report's grace ends the check, not the repeat's.
+                    tokio::time::sleep(config::ZODE_DEPARTURE_GRACE - repeat_after - EPS).await;
+                    assert!(has_actor(&asm, NODE_A).await, "kept within the grace");
+                    tokio::time::sleep(EPS * 2).await;
+                    assert_removed(&asm, NODE_A).await;
+                    assert_eq!(reproposals_past_the_delay(&asm).await, 1);
+                })
+                .await;
+        }
+
         /// The attempts after the re-proposal fail, one with each end dialing: the second
         /// `failed` marks the pair (R13a) and nothing more is proposed. The retry is bounded.
         #[tokio::test(start_paused = true)]

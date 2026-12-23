@@ -26,14 +26,15 @@
 //! acks only rise, so that ack means the answering end holds its current entry,
 //! whatever was removed, re-added, changed or lost in between. That version is
 //! kept per answering end and peer (`since`): a node has at most one link to a
-//! peer, so `since` is kept per peer. Until then the owner skips the link (rule
-//! 13b), so it never dials an end that would refuse it. The answering end's ack
-//! bumps the owner through the refresh.
+//! peer, so `since` is kept per peer. Until then the owner waits, without
+//! dialing (rule 13b), so it never dials an end that would refuse it. The
+//! answering end's ack bumps the owner through the refresh.
 //!
 //! **Attempts.** Every link a node owns is recorded as proposed at each bump of
-//! the node, with or without its `peer`: a Zode restarts its owned links on
-//! every new version, and ends the window of one held back, so a `failed`
-//! naming an older attempt is stale.
+//! the node, with or without its `peer`: a new version restarts its owned
+//! links that are not up, and one held back has its window ended (the Zode
+//! keeps the link's record and waits), so a `failed` naming an older attempt
+//! is stale.
 //!
 //! **One delivery record per node.** A node's registration, the address of its
 //! VSS and the handle of the VSS worker that serves it are one entry, created,
@@ -609,8 +610,8 @@ pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
 /// Record every link in `links` that `node` owns as proposed to it at
 /// `version`, with or without its `peer`: a Zode restarts each owned link
 /// that is `failed` or `down` on every new topology version (ZODE_LINKS.md
-/// rule 13), and ends the window of one held back (rule 13b), so a
-/// `failed` from an attempt before `version` is stale.
+/// rule 13), and holding a link back ends the owner's window (rule 13b), so
+/// either way a `failed` from an attempt before `version` is stale.
 fn propose_owned(
     asm: &Assembly,
     proposed: &mut HashMap<(IpAddr, IpAddr), u64>,
