@@ -445,8 +445,8 @@ fn process_topology(asm: &Arc<Assembly>, links: Vec<Link>, version: u64) -> SetT
     Ok(())
 }
 
-/// One log line per link of a topology: its peer, ZPR address, CN and LAN
-/// fields. The pair key itself is never logged (H2).
+/// One log line per link of a topology: its peer, ZPR address, CN, LAN
+/// fields and `reverseDial`. The pair key itself is never logged (H2).
 fn describe_links(links: &[Link]) -> Vec<String> {
     let mut lines = Vec::with_capacity(links.len());
     for (i, link) in links.iter().enumerate() {
@@ -467,7 +467,7 @@ fn describe_links(links: &[Link]) -> Vec<String> {
         } else {
             "unset"
         };
-        lines.push(format!("[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}, lan peer {lan_peer}, pair key {pair_key}", link.zpr_addr, link.peer_cn));
+        lines.push(format!("[link {i}]-> peer {peer}, zpr addr {}, peer cn {:?}, lan peer {lan_peer}, pair key {pair_key}, reverse dial {}", link.zpr_addr, link.peer_cn, link.reverse_dial));
     }
     lines
 }
@@ -481,6 +481,16 @@ mod tests {
     use std::time::SystemTime;
     use tokio::task::LocalSet;
     use zpr_utils::net_defs::IpAddress;
+
+    /// The log line of a received link says which end the visa service asked
+    /// to dial.
+    #[test]
+    fn describe_links_shows_reverse_dial() {
+        let mut link = crate::peer_table::test::topology_link("b");
+        assert!(describe_links(&[link.clone()])[0].ends_with(", reverse dial false"));
+        link.reverse_dial = true;
+        assert!(describe_links(&[link])[0].ends_with(", reverse dial true"));
+    }
 
     /// Connect a VSS handle under `registration`, as the visa service's
     /// worker does: the handle's fence, or why the node refused it.
