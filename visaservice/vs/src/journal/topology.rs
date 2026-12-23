@@ -27,14 +27,15 @@ pub struct TopologyAck {
     pub version: u64,
 }
 
-/// Propose the direct link between `a` and `b` to its owner again, for the
-/// `down` reported when the owner's desired topology version was `after`
-/// (0 if it had none). A proposal of the pair at a newer version answers the
-/// report already.
+/// Propose the direct link between `owner`, the end that dialed it when a
+/// `down` was reported, and `peer` to `owner` again. The owner's desired
+/// topology version was then `after` (0 if it had none). A proposal of the pair
+/// at a newer version answers the report already, and so does one with the other
+/// end dialing.
 #[derive(Debug, Clone)]
 pub struct Repropose {
-    pub a: IpAddr,
-    pub b: IpAddr,
+    pub owner: IpAddr,
+    pub peer: IpAddr,
     pub after: u64,
 }
 
@@ -126,6 +127,7 @@ pub const NOT_IN_POLICY: &str = "policy no longer declares the link";
 pub const NO_OWNER: &str = "a relay link is not re-proposed";
 pub const FAILED_SINCE: &str = "the link was reported failed since";
 pub const UP_AGAIN: &str = "the link is up again";
+pub const DIALER_CHANGED: &str = "the link was proposed since with its other end dialing";
 pub const PROPOSED_SINCE: &str = "the link was proposed again since the down report";
 pub const OWNER_UNREGISTERED: &str = "the link's owner has no registered VSS";
 
@@ -134,7 +136,8 @@ pub const OWNER_UNREGISTERED: &str = "the link's owner has no registered VSS";
 /// reads and the bump.
 ///
 /// The plan supersedes it if policy no longer declares the link, an end is
-/// the relay, the pair was reported failed or is up, the pair was proposed to
+/// the relay, the other end dials the link by now (a failed attempt flipped the
+/// pair, which proposed it), the pair failed or is up, the pair was proposed to
 /// its owner since the down report (at a version above `after`), or the owner has no registered
 /// VSS. Apply moves both ends' desired versions to the operation's position,
 /// so the owner's next topology opens one more dial window (rules 6 and 13)
@@ -148,19 +151,21 @@ pub(super) async fn run_repropose(
     op: &Operation,
     request: &Repropose,
 ) -> Result<Committed, StoreError> {
-    let (outcome, pair) = match plan_repropose(asm, request) {
-        Ok(pair) => (Outcome::Applied, Some(pair)),
-        Err(why) => (Outcome::Superseded(why.into()), None),
+    let (owner, peer) = (request.owner, request.peer);
+    let planned = plan_repropose(asm, request);
+    let outcome = match planned {
+        Ok(()) => Outcome::Applied,
+        Err(why) => Outcome::Superseded(why.into()),
     };
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
-        &request.a,
+        &owner,
         crate::visareq_worker::race_gate::Point::AfterPlan,
     )
     .await;
     let about = About {
         kind: "linkRepropose",
-        actors: vec![request.a, request.b],
+        actors: vec![owner, peer],
         epoch: None,
         cause: Some(format!("down reported at owner version {}", request.after)),
         invalidated: None,
@@ -168,17 +173,17 @@ pub(super) async fn run_repropose(
     let committed = asm.journal.commit(op, outcome, about, Vec::new()).await?;
     #[cfg(test)]
     crate::visareq_worker::race_gate::pause_if_gated(
-        &request.a,
+        &owner,
         crate::visareq_worker::race_gate::Point::AfterCommit,
     )
     .await;
-    let bumped = pair.map_or_else(Vec::new, |(owner, peer)| {
-        asm.node_topologies
-            .repropose(asm, &owner, &peer, committed.position)
-    });
-    if let Some((owner, peer)) = pair
-        && !bumped.is_empty()
-    {
+    let bumped = match planned {
+        Ok(()) => asm
+            .node_topologies
+            .repropose(asm, &owner, &peer, committed.position),
+        Err(_) => Vec::new(),
+    };
+    if !bumped.is_empty() {
         info!(target: JOURNAL, "proposing link {owner} -> {peer} again after a down report (position {})", committed.position);
         for node in &bumped {
             if let Some(handle) = asm.node_topologies.worker(node) {
@@ -186,36 +191,35 @@ pub(super) async fn run_repropose(
             }
         }
     } else {
-        debug!(target: JOURNAL, "re-proposal of {} <-> {} at position {}: {:?}", request.a, request.b, committed.position, committed.outcome);
+        debug!(target: JOURNAL, "re-proposal of {} <-> {} at position {}: {:?}", owner, peer, committed.position, committed.outcome);
     }
     Ok(committed)
 }
 
-/// Decide a re-proposal from memory, with no I/O: the `(owner, peer)` pair
-/// to propose, or why it is superseded.
-fn plan_repropose(asm: &Assembly, request: &Repropose) -> Result<(IpAddr, IpAddr), &'static str> {
-    let (a, b) = (request.a, request.b);
+/// Decide a re-proposal from memory, with no I/O: `Ok` if the pair is to be
+/// proposed, or why it is superseded.
+fn plan_repropose(asm: &Assembly, request: &Repropose) -> Result<(), &'static str> {
+    let (owner, peer) = (request.owner, request.peer);
     let psnap = asm.policy_mgr.get_current_snapshot();
     let in_policy = psnap
         .policy()
-        .get_peers_for_node(&a)
+        .get_peers_for_node(&owner)
         .unwrap_or_default()
         .iter()
-        .any(|peer| peer.remote_zpr_addr == b);
+        .any(|declared| declared.remote_zpr_addr == peer);
     if !in_policy {
         return Err(NOT_IN_POLICY);
     }
-    let (owner, peer) = if crate::node_topology::owns(asm, &a, &b) {
-        (a, b)
-    } else if crate::node_topology::owns(asm, &b, &a) {
-        (b, a)
-    } else {
-        return Err(NO_OWNER);
-    };
-    if asm.topo_mgr.is_failed_pair(&a, &b) {
+    if asm.topo_mgr.is_failed_pair(&owner, &peer) {
         return Err(FAILED_SINCE);
     }
-    if asm.topo_mgr.link_up(&a, &b) {
+    if crate::node_topology::owns(asm, &peer, &owner) {
+        return Err(DIALER_CHANGED);
+    }
+    if !crate::node_topology::owns(asm, &owner, &peer) {
+        return Err(NO_OWNER);
+    }
+    if asm.topo_mgr.link_up(&owner, &peer) {
         return Err(UP_AGAIN);
     }
     if asm.node_topologies.registration(&owner).is_none() {
@@ -228,7 +232,7 @@ fn plan_repropose(asm: &Assembly, request: &Repropose) -> Result<(IpAddr, IpAddr
     {
         return Err(PROPOSED_SINCE);
     }
-    Ok((owner, peer))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -248,8 +252,8 @@ pub(crate) mod tests {
 
     /// A relay and two Zodes `a` and `b` with a direct link, all joined, under
     /// `fd5a:5052:b7:<n>::/64`, which no other test uses (`n` names the test:
-    /// 1-10 and 21-30 here, 11-20, 26 and 29 in [crate::journal::link_state]); `a` has the lower
-    /// address, so it owns the a-b link. Waits until every node holds its
+    /// 1-10, 21-30 and 41 here, 11-20, 26 and 29 in [crate::journal::link_state],
+    /// 31-40 in `dial_direction_tests`); `a` has the lower address, so it owns the a-b link. Waits until every node holds its
     /// topology. Returns the harness and the joined nodes.
     pub(crate) async fn settled(n: u8) -> (Harness, Net, Vec<crate::test_harness::NodeConn>) {
         let net = Net::new()
@@ -293,6 +297,35 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    /// Wait until `node`, which dials its link to `peer`, was given the address
+    /// to dial and every node acked its topology: `node`'s attempt is under way,
+    /// and no ack still to come opens a newer one.
+    pub(crate) async fn given_to_dial(asm: &Assembly, node: IpAddr, peer: IpAddr) {
+        eventually(
+            "the dialer was given the link, and every ack is in",
+            || async {
+                let (_, links) = asm.node_topologies.desired(&node)?;
+                let link = links.into_iter().find(|link| link.zpr_addr == peer)?;
+                (link.peer.is_some() && asm.node_topologies.settled()).then_some(())
+            },
+        )
+        .await;
+    }
+
+    /// `node` reports its attempt to dial `peer`, whose CN is `peer_cn`, failed
+    /// ([given_to_dial]).
+    pub(crate) async fn attempt_fails(
+        asm: &Assembly,
+        node: &crate::test_harness::NodeConn,
+        peer: IpAddr,
+        peer_cn: &str,
+    ) {
+        given_to_dial(asm, node.addr, peer).await;
+        node.report_links(&[("relay", LinkState::Up), (peer_cn, LinkState::Failed)])
+            .await
+            .unwrap();
+    }
+
     /// An ack of `node`'s desired version under a registration made for the
     /// test at the next position, which the node's own worker does not serve.
     fn fresh_ack(asm: &Assembly, node: IpAddr) -> TopologyAck {
@@ -329,10 +362,8 @@ pub(crate) mod tests {
             let (h, net, nodes) = settled(2).await;
             let h = std::rc::Rc::new(h);
             let (a, b) = (nodes[1].addr, nodes[2].addr);
-            nodes[1]
-                .report_links(&[("relay", LinkState::Up), ("b", LinkState::Failed)])
-                .await
-                .unwrap();
+            attempt_fails(&h.asm, &nodes[1], b, "b").await;
+            attempt_fails(&h.asm, &nodes[2], a, "a").await;
             assert!(h.asm.topo_mgr.is_failed_pair(&a, &b));
             assert!(!names(&h.asm, a, b), "the failed pair leaves a's topology");
             let sent_before = nodes[1].vss.received().len();
@@ -373,24 +404,76 @@ pub(crate) mod tests {
             let (h, _net, nodes) = settled(3).await;
             let (a, b) = (nodes[1].addr, nodes[2].addr);
             let after = owner_version(&h.asm, a);
-            let up = repropose(&h.asm, Repropose { a: b, b: a, after })
-                .await
-                .unwrap();
+            let up = repropose(
+                &h.asm,
+                Repropose {
+                    owner: a,
+                    peer: b,
+                    after,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(up, Outcome::Superseded(UP_AGAIN.into()));
 
             ab_down(&nodes).await;
             let after = owner_version(&h.asm, a);
             let desired = after;
-            let applied = repropose(&h.asm, Repropose { a: b, b: a, after })
-                .await
-                .unwrap();
+            let applied = repropose(
+                &h.asm,
+                Repropose {
+                    owner: a,
+                    peer: b,
+                    after,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(applied, Outcome::Applied);
             let bumped = h.asm.node_topologies.desired(&a).unwrap().0;
             assert!(bumped > desired, "the owner a is bumped");
             assert_eq!(h.asm.node_topologies.proposed(&a, &b), Some(bumped));
 
-            let again = repropose(&h.asm, Repropose { a, b, after }).await.unwrap();
+            let again = repropose(
+                &h.asm,
+                Repropose {
+                    owner: a,
+                    peer: b,
+                    after,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(again, Outcome::Superseded(PROPOSED_SINCE.into()));
+        })
+        .await;
+    }
+
+    /// A re-proposal to an end that no longer dials is superseded: the failed
+    /// attempt that flipped the pair while the re-proposal was pending has
+    /// proposed the link already, the other way round.
+    #[tokio::test]
+    async fn test_a_re_proposal_is_superseded_once_the_other_end_dials() {
+        local(async {
+            let (h, _net, nodes) = settled(41).await;
+            let (a, b) = (nodes[1].addr, nodes[2].addr);
+            ab_down(&nodes).await;
+            let request = Repropose {
+                owner: a,
+                peer: b,
+                after: owner_version(&h.asm, a),
+            };
+            attempt_fails(&h.asm, &nodes[1], b, "b").await;
+            given_to_dial(&h.asm, b, a).await;
+
+            let versions = [owner_version(&h.asm, a), owner_version(&h.asm, b)];
+            let outcome = repropose(&h.asm, request).await.unwrap();
+            assert_eq!(outcome, Outcome::Superseded(DIALER_CHANGED.into()));
+            assert_eq!(
+                [owner_version(&h.asm, a), owner_version(&h.asm, b)],
+                versions,
+                "nobody is bumped"
+            );
         })
         .await;
     }
@@ -413,7 +496,16 @@ pub(crate) mod tests {
             let sent_before = nodes[2].vss.received().len();
 
             let after = owner_version(&h.asm, a);
-            let applied = repropose(&h.asm, Repropose { a, b, after }).await.unwrap();
+            let applied = repropose(
+                &h.asm,
+                Repropose {
+                    owner: a,
+                    peer: b,
+                    after,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(applied, Outcome::Applied);
             assert!(
                 h.asm.node_topologies.desired(&b).unwrap().0 > answerer,
@@ -443,23 +535,26 @@ pub(crate) mod tests {
         local(async {
             let (h, _net, nodes) = settled(22).await;
             let (a, b) = (nodes[1].addr, nodes[2].addr);
-            let peer_of_b = |asm: &Assembly| {
+            // After a's failed attempt, b dials and a is the answering end.
+            attempt_fails(&h.asm, &nodes[1], b, "b").await;
+            given_to_dial(&h.asm, b, a).await;
+            let given_peer = |asm: &Assembly| {
                 asm.node_topologies
-                    .desired(&a)
+                    .desired(&b)
                     .unwrap()
                     .1
                     .into_iter()
-                    .find(|link| link.zpr_addr == b)
+                    .find(|link| link.zpr_addr == a)
                     .map(|link| link.peer.is_some())
             };
-            assert_eq!(peer_of_b(&h.asm), Some(true), "b acked the link");
+            assert_eq!(given_peer(&h.asm), Some(true), "a acked the link");
 
-            nodes[2].vss.set_reply(Reply::Refuse);
-            nodes[1]
-                .report_links(&[("relay", LinkState::Up), ("b", LinkState::Failed)])
+            nodes[1].vss.set_reply(Reply::Refuse);
+            nodes[2]
+                .report_links(&[("relay", LinkState::Up), ("a", LinkState::Failed)])
                 .await
                 .unwrap();
-            assert!(!names(&h.asm, b, a), "the failed pair leaves b's topology");
+            assert!(!names(&h.asm, a, b), "the failed pair leaves a's topology");
 
             {
                 h.asm.topo_mgr.clear_failed_pairs_for(&a);
@@ -467,8 +562,8 @@ pub(crate) mod tests {
             h.asm
                 .node_topologies
                 .refresh(&h.asm, h.asm.journal.position());
-            assert!(names(&h.asm, b, a), "the link is back in b's topology");
-            assert_eq!(peer_of_b(&h.asm), Some(false), "held back until b acks");
+            assert!(names(&h.asm, a, b), "the link is back in a's topology");
+            assert_eq!(given_peer(&h.asm), Some(false), "held back until a acks");
         })
         .await;
     }
@@ -483,26 +578,29 @@ pub(crate) mod tests {
             let (h, _net, nodes) = settled(25).await;
             let (a, b) = (nodes[1].addr, nodes[2].addr);
             let topologies = &h.asm.node_topologies;
-            // A registration of b that b's own worker does not serve: the
+            // After a's failed attempt, b dials and a is the answering end.
+            attempt_fails(&h.asm, &nodes[1], b, "b").await;
+            given_to_dial(&h.asm, b, a).await;
+            // A registration of a that a's own worker does not serve: the
             // test acks for it.
-            let ack = fresh_ack(&h.asm, b);
-            assert!(names(&h.asm, b, a), "the link is in b's topology");
+            let ack = fresh_ack(&h.asm, a);
+            assert!(names(&h.asm, a, b), "the link is in a's topology");
 
-            nodes[1]
-                .report_links(&[("relay", LinkState::Up), ("b", LinkState::Failed)])
+            nodes[2]
+                .report_links(&[("relay", LinkState::Up), ("a", LinkState::Failed)])
                 .await
                 .unwrap();
-            assert!(!names(&h.asm, b, a), "the failed pair leaves b's topology");
-            assert!(topologies.record_ack(&b, ack.registration, ack.version));
+            assert!(!names(&h.asm, a, b), "the failed pair leaves a's topology");
+            assert!(topologies.record_ack(&a, ack.registration, ack.version));
 
             {
                 h.asm.topo_mgr.clear_failed_pairs_for(&a);
             }
             topologies.refresh(&h.asm, h.asm.journal.position());
-            assert!(names(&h.asm, b, a), "the link is back in b's topology");
-            let (_, links) = topologies.desired(&a).unwrap();
-            let link = links.iter().find(|link| link.zpr_addr == b).unwrap();
-            assert!(link.peer.is_none(), "held back until b acks the link again");
+            assert!(names(&h.asm, a, b), "the link is back in a's topology");
+            let (_, links) = topologies.desired(&b).unwrap();
+            let link = links.iter().find(|link| link.zpr_addr == a).unwrap();
+            assert!(link.peer.is_none(), "held back until a acks the link again");
         })
         .await;
     }
@@ -564,7 +662,11 @@ pub(crate) mod tests {
                     OpKind::TopologyAck(fresh_ack(&h.asm, a))
                 } else {
                     let after = owner_version(&h.asm, a);
-                    OpKind::Repropose(Repropose { a, b, after })
+                    OpKind::Repropose(Repropose {
+                        owner: a,
+                        peer: b,
+                        after,
+                    })
                 };
                 let op = Operation::new(kind, Requester::Service("test"));
                 let (parked, resume) = race_gate::arm(a, point);
@@ -647,7 +749,16 @@ pub(crate) mod tests {
             let (registration, version) = (ack.registration, ack.version);
             topology_acked(&h.asm, ack).await.unwrap();
             let after = owner_version(&h.asm, a);
-            repropose(&h.asm, Repropose { a, b, after }).await.unwrap();
+            repropose(
+                &h.asm,
+                Repropose {
+                    owner: a,
+                    peer: b,
+                    after,
+                },
+            )
+            .await
+            .unwrap();
 
             let page = h.asm.journal.page(10, None);
             let ack_entry = page
@@ -684,14 +795,12 @@ pub(crate) mod tests {
             let (h, net, nodes) = settled(21).await;
             let (a, b) = (nodes[1].addr, nodes[2].addr);
             let registration = h.asm.node_topologies.registration(&a);
-            h.authenticate(net.n("a"), true).await.unwrap();
+            let reconnected = h.authenticate(net.n("a"), true).await.unwrap();
             assert_eq!(h.asm.node_topologies.registration(&a), registration);
 
             let sent_before = nodes[1].vss.received().len();
-            nodes[2]
-                .report_links(&[("relay", LinkState::Up), ("a", LinkState::Failed)])
-                .await
-                .unwrap();
+            attempt_fails(&h.asm, &reconnected, b, "b").await;
+            attempt_fails(&h.asm, &nodes[2], a, "a").await;
             eventually("a is sent its topology without b", || async {
                 nodes[1].vss.received()[sent_before..]
                     .iter()

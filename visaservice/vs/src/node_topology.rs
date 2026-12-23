@@ -18,22 +18,23 @@
 //! idle network commits no topology operation.
 //!
 //! **Delivery condition** (org-zpr/zl-zipline#323, the re-proposal before the
-//! corrected topology). The owner of a direct link (the lower address; a relay
-//! never owns, ZODE_LINKS.md rule 2) is given the link's `peer` only while the
+//! corrected topology). The owner of a direct link (the end that dials it, which
+//! changes when an attempt fails; a relay never owns: [owns]) is given the link's `peer` only while the
 //! link is up, or once the answering end, under its current registration,
 //! acked a version at or above the one at which its entry for the link (any
 //! field) last changed: every change bumps, a version names one link list, and
 //! acks only rise, so that ack means the answering end holds its current entry,
 //! whatever was removed, re-added, changed or lost in between. That version is
 //! kept per answering end and peer (`since`): a node has at most one link to a
-//! peer, so `since` is kept per peer. Until then the owner skips the link (rule
-//! 13b), so it never dials an end that would refuse it. The answering end's ack
-//! bumps the owner through the refresh.
+//! peer, so `since` is kept per peer. Until then the owner waits, without
+//! dialing (rule 13b), so it never dials an end that would refuse it. The
+//! answering end's ack bumps the owner through the refresh.
 //!
 //! **Attempts.** Every link a node owns is recorded as proposed at each bump of
-//! the node, with or without its `peer`: a Zode restarts its owned links on
-//! every new version, and forgets the record of one held back, so a `failed`
-//! naming an older attempt is stale.
+//! the node, with or without its `peer`: a new version restarts its owned
+//! links that are not up, and one held back has its window ended (the Zode
+//! keeps the link's record and waits), so a `failed` naming an older attempt
+//! is stale.
 //!
 //! **One delivery record per node.** A node's registration, the address of its
 //! VSS and the handle of the VSS worker that serves it are one entry, created,
@@ -566,7 +567,8 @@ fn refresh_since(
         state.desired
     };
     // An unchanged entry keeps its version; one it owned until now (a relay
-    // change) was sent at the current version at the latest.
+    // change; a flipped dialer changes the entry) was sent at the current
+    // version at the latest.
     let since = answered
         .iter()
         .map(|link| {
@@ -592,9 +594,15 @@ fn bumped(desired: u64, position: u64) -> u64 {
 
 /// Whether `node` owns its direct link to `peer`, by the Zodes' rule
 /// (ZODE_LINKS.md rule 2): neither end is the relay, and `node` is the end that
-/// dials by address order ([zpr::addrs::dials]).
+/// dials ([zpr::addrs::dials]) in the pair's current direction
+/// ([crate::topology_mgr::TopologyMgr::is_reversed_pair]). Changes only on the
+/// journal's applier.
+///
+/// Takes the link-state lock, inside the [NodeTopologies] lock where the caller
+/// holds that one. Never call it with the link-state lock held.
 pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
-    zpr::addrs::dials(*node, *peer, false) == Some(true)
+    let reversed = asm.topo_mgr.is_reversed_pair(node, peer);
+    zpr::addrs::dials(*node, *peer, reversed) == Some(true)
         && !crate::visa_bootstrap::is_relay(asm, node)
         && !crate::visa_bootstrap::is_relay(asm, peer)
 }
@@ -602,8 +610,8 @@ pub(crate) fn owns(asm: &Assembly, node: &IpAddr, peer: &IpAddr) -> bool {
 /// Record every link in `links` that `node` owns as proposed to it at
 /// `version`, with or without its `peer`: a Zode restarts each owned link
 /// that is `failed` or `down` on every new topology version (ZODE_LINKS.md
-/// rule 13), and forgets the record of one held back (rule 13b), so a
-/// `failed` from an attempt before `version` is stale.
+/// rule 13), and holding a link back ends the owner's window (rule 13b), so
+/// either way a `failed` from an attempt before `version` is stale.
 fn propose_owned(
     asm: &Assembly,
     proposed: &mut HashMap<(IpAddr, IpAddr), u64>,

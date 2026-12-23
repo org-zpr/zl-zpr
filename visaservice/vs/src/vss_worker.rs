@@ -1117,7 +1117,9 @@ async fn vss_do_set_topology(
 ///   the other end's known address, or unset if there is none (the relay never dials a
 ///   joiner);
 /// - a **direct link** is proposed only when both ends have a known address, and its
-///   `peer` is the other end's. Which end dials is the Zodes' rule, not copied here;
+///   `peer` is the other end's. `reverse_dial` says which end dials, the same at both
+///   ends ([crate::topology_mgr::TopologyMgr::is_reversed_pair]); a relay link never
+///   sets it;
 /// - a direct link gets the **LAN fields** (ZBOLT v1.1, org-zpr/zl-zipline#340) only
 ///   under the same-public-IP gate ([lan_gate_holds]) and when either end has a LAN
 ///   candidate: `lan_peer` is the peer's candidate, if it has one, and `zbolt_key` the
@@ -1168,6 +1170,8 @@ pub(crate) fn proposed_links(
             addr: addr.ip(),
             port: addr.port(),
         });
+        link.reverse_dial =
+            !is_relay_link && asm.topo_mgr.is_reversed_pair(node_addr, &link.zpr_addr);
         let peer_lan = asm.lan_candidates.get(&link.zpr_addr);
         if !is_relay_link
             && (own_lan.is_some() || peer_lan.is_some())
@@ -1278,9 +1282,9 @@ pub(crate) fn known_substrate_addr(
 
 /// The candidate `Link`s of `node_addr`'s topology message: one per resolved peer, each
 /// naming the peer's ZPR address and CN, with `peer` = the peer's policy address if
-/// policy declares one. No link carries visas (J8). A link whose owner reported it
-/// `failed` is left out until the pair is cleared (R13a, `TopologyMgr::is_failed_pair`).
-/// [proposed_links] decides which candidates are sent, and with which `peer`.
+/// policy declares one. No link carries visas (J8). A link that failed with each end
+/// dialing is left out until the pair is cleared (R13a, `TopologyMgr::is_failed_pair`).
+/// [proposed_links] decides which candidates are sent, with which `peer`, and who dials.
 ///
 /// `policy` must be the snapshot `peers` was computed from.
 pub(crate) fn topology_links(
@@ -1300,8 +1304,8 @@ pub(crate) fn topology_links(
             warn!(target: VSS, "no peer entry for link {link_id} under node {node_addr}; skipping it (zprAddr unknown)");
             continue;
         };
-        // R13a (ZODE_LINKS.md): the visa service owns the retry policy. The owner reported
-        // this link failed, so neither end is told about it until something about the pair
+        // R13a (ZODE_LINKS.md): the visa service owns the retry policy. Each end dialed
+        // this link and reported it failed, so neither end is told about it until something about the pair
         // changes; dropping it from topology also closes it (R12).
         if asm
             .topo_mgr
@@ -2015,26 +2019,24 @@ mod tests {
             registration
         }
 
-        /// A, the owner of the A-B link, sends a link-state snapshot listing B as `state`.
-        async fn a_reports_b(asm: &Assembly, state: zpr::vsapi_types::LinkState) {
-            asm.topo_mgr.record_link_states(
-                &ip(A),
-                None,
-                vec![zpr::vsapi_types::LinkStateReport {
-                    peer_cn: B.to_string(),
-                    state,
-                    attempt: 0,
-                    lost: 0,
-                }],
-                &|| asm.policy_mgr.get_current_snapshot(),
-            );
-        }
-
-        /// A, the owner of the A-B link, reports it `failed` (R13a). A report counts only
-        /// from a node in the topology, so A is added to it first.
-        async fn a_reports_b_failed(asm: &Assembly) {
-            asm.topo_mgr.add_node(ip(A)).unwrap();
-            a_reports_b(asm, zpr::vsapi_types::LinkState::Failed).await;
+        /// A, then B, reports the A-B link `failed`: it failed with each end dialing
+        /// (R13a). A report counts only from a node in the topology, so each is added
+        /// to it first.
+        async fn ab_fails_both_ways(asm: &Assembly) {
+            for (reporter, peer_cn) in [(A, B), (B, A)] {
+                asm.topo_mgr.add_node(ip(reporter)).unwrap();
+                asm.topo_mgr.record_link_states(
+                    &ip(reporter),
+                    None,
+                    vec![zpr::vsapi_types::LinkStateReport {
+                        peer_cn: peer_cn.to_string(),
+                        state: zpr::vsapi_types::LinkState::Failed,
+                        attempt: 0,
+                        lost: 0,
+                    }],
+                    &|| asm.policy_mgr.get_current_snapshot(),
+                );
+            }
             assert!(asm.topo_mgr.is_failed_pair(&ip(A), &ip(B)));
         }
 
@@ -2102,7 +2104,7 @@ mod tests {
                     let version = asm.node_topologies.to_send(&ip(A), old).unwrap().0;
                     asm.node_topologies
                         .register_for_test(&asm, ip(A), old + 1, None);
-                    a_reports_b_failed(&asm).await;
+                    ab_fails_both_ways(&asm).await;
                     let topologies = Rc::new(RefCell::new(Vec::new()));
                     let stub = start_stub(StubVss {
                         topologies: topologies.clone(),
@@ -2142,7 +2144,7 @@ mod tests {
                     let (asm, _db) = build().await;
                     connect(&asm, A, "192.0.2.10:7000").await;
                     connect(&asm, B, "198.51.100.20:7001").await;
-                    a_reports_b_failed(&asm).await;
+                    ab_fails_both_ways(&asm).await;
                     let b_registration = register(&asm, B);
                     let (version, _) = asm.node_topologies.desired(&ip(B)).unwrap();
                     asm.node_topologies
