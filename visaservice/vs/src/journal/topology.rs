@@ -649,26 +649,25 @@ pub(crate) mod tests {
             let after = owner_version(&h.asm, a);
             repropose(&h.asm, Repropose { a, b, after }).await.unwrap();
 
+            // The nodes' own workers go on committing acks and re-proposals, so
+            // the newest entry of a kind may be theirs. Find this test's own:
+            // the ack by its registration, the re-proposal by its version.
             let page = h.asm.journal.page(10, None);
             let ack_entry = page
                 .operations
                 .iter()
-                .find(|entry| entry.kind == "topologyAck")
+                .find(|entry| entry.kind == "topologyAck" && entry.epoch == Some(registration))
                 .unwrap();
             assert_eq!(ack_entry.actors, vec![a.to_string()]);
-            assert_eq!(ack_entry.epoch, Some(registration));
             assert_eq!(ack_entry.cause, Some(format!("version {version}")));
             assert_eq!(ack_entry.outcome, "applied");
+            let cause = Some(format!("down reported at owner version {after}"));
             let reproposal = page
                 .operations
                 .iter()
-                .find(|entry| entry.kind == "linkRepropose")
+                .find(|entry| entry.kind == "linkRepropose" && entry.cause == cause)
                 .unwrap();
             assert_eq!(reproposal.actors, vec![a.to_string(), b.to_string()]);
-            assert_eq!(
-                reproposal.cause,
-                Some(format!("down reported at owner version {after}"))
-            );
             assert_eq!(reproposal.outcome, "applied");
         })
         .await;
