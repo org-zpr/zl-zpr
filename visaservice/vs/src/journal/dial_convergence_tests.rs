@@ -31,9 +31,6 @@ const SEEDS: u64 = 100;
 /// How many random events each phase of a schedule has before it settles.
 const EVENTS: usize = 60;
 
-/// The most attempts a pair change or an `up` buys: one per direction.
-const ATTEMPTS: u32 = 2;
-
 /// The CNs of the two Zodes. The first has the lower address.
 const CNS: [&str; 2] = ["a", "b"];
 
@@ -260,8 +257,9 @@ struct World {
     wire: Vec<Msg>,
     /// Where the journal stood at the last event that buys attempts.
     bought_at: u64,
-    /// Windows opened since that event that ran out.
-    failed_attempts: u32,
+    /// Whether each Zode has spent the attempt that event bought it: a window
+    /// it opened since then ran out.
+    spent: [bool; 2],
     /// Windows that ran out since [World::settle] last returned.
     failed_this_phase: u32,
     /// How many re-proposals the visa service had applied at the last look.
@@ -287,7 +285,7 @@ impl World {
             rng: StdRng::seed_from_u64(seed),
             wire: Vec::new(),
             bought_at: 0,
-            failed_attempts: 0,
+            spent: [false; 2],
             failed_this_phase: 0,
             reproposals: 0,
         };
@@ -308,7 +306,7 @@ impl World {
     /// count (org-zpr/zl-zipline#323).
     fn attempts_bought(&mut self) {
         self.bought_at = self.h.asm.journal.position();
-        self.failed_attempts = 0;
+        self.spent = [false; 2];
     }
 
     /// Note the re-proposals the visa service applied since the last look.
@@ -463,13 +461,9 @@ impl World {
             self.note_reproposals();
             // A window opened before the event was bought by an earlier one.
             if attempt >= self.bought_at {
-                self.failed_attempts += 1;
+                assert!(!self.spent[i], "{} dialed twice in vain", CNS[i]);
+                self.spent[i] = true;
             }
-            assert!(
-                self.failed_attempts <= ATTEMPTS,
-                "{} attempts failed since the last pair change, up or re-proposal",
-                self.failed_attempts
-            );
         }
         true
     }
