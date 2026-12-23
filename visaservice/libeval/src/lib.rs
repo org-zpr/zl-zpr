@@ -1,5 +1,6 @@
 pub mod actor;
 pub mod attribute;
+pub mod compolicy;
 pub mod error;
 pub mod eval;
 pub mod eval_result;

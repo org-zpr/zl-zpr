@@ -1,7 +1,8 @@
 use crate::actor::Actor;
 use crate::attribute::{Attribute, NEVER_EXPIRES, ROLE_ADAPTER, ROLE_NODE, key};
+use crate::compolicy::CPolicy;
 use crate::error::EvalError;
-use crate::eval_result::{Direction, FinalDeny, Hit, PartialEvalResult, Signal};
+use crate::eval_result::{Direction, FinalDeny, Hit, PartialEvalResult};
 use crate::joinpolicy::JFlag;
 use crate::logging::targets::EVAL;
 use crate::policy::Policy;
@@ -16,8 +17,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-use zpr::policy::v1 as policy_capnp;
-use zpr::policy_types::{AttrExp, AttrOp};
+use zpr::policy_types::{AttrExp, AttrOp, Scope, ScopeFlag};
 
 /// True if this join-policy match expression PINS zpr.addr: key `zpr.addr`
 /// with exact-equality (`Eq`) semantics and at least one concrete, non-empty
@@ -45,27 +45,6 @@ enum ScopeMatchType {
     Reverse,
 }
 
-enum PAttrValue {
-    Atom(String),
-    Set(Vec<String>),
-}
-
-impl PAttrValue {
-    fn is_empty(&self) -> bool {
-        match self {
-            PAttrValue::Atom(s) => s.is_empty(),
-            PAttrValue::Set(vs) => vs.is_empty(),
-        }
-    }
-
-    fn as_slice(&self) -> &[String] {
-        match self {
-            PAttrValue::Atom(s) => std::slice::from_ref(s),
-            PAttrValue::Set(vs) => vs.as_slice(),
-        }
-    }
-}
-
 impl EvalContext {
     pub fn new(policy: Arc<Policy>) -> Self {
         EvalContext { policy }
@@ -89,28 +68,19 @@ impl EvalContext {
                 "only TCP/UDP/ICMPv6 protocols supported".into(),
             )));
         }
-        let rdr = match self.policy.get_policy_reader() {
-            Some(r) => r,
-            None => {
-                return Ok(PartialEvalResult::deny_no_match(
-                    "no policy available".into(),
-                ));
-            }
-        };
-        let policy = rdr.get_root::<policy_capnp::policy::Reader>()?;
-        if !policy.has_com_policies() {
+        if self.policy.com_policies().is_empty() {
             return Ok(PartialEvalResult::deny_no_match(
                 "no communication policies defined".into(),
             ));
         }
 
         // We will make two passes, once looking for denies, and then looking for allows (if needed).
-        let deny_hits = self.match_policies(false, src_actor, dst_actor, request, &policy)?;
+        let deny_hits = self.match_policies(false, src_actor, dst_actor, request);
         if !deny_hits.is_empty() {
             return Ok(PartialEvalResult::deny_hits(deny_hits));
         }
 
-        let allow_hits = self.match_policies(true, src_actor, dst_actor, request, &policy)?;
+        let allow_hits = self.match_policies(true, src_actor, dst_actor, request);
         // Different hits will have different constraints etc. We'll leave the picking of the
         // policy to apply to the caller.
         if !allow_hits.is_empty() {
@@ -126,17 +96,14 @@ impl EvalContext {
         hit: &Hit,
         request: &PacketDesc,
     ) -> Result<VisaProps, EvalError> {
-        let rdr = match self.policy.get_policy_reader() {
-            Some(r) => r,
-            None => {
-                return Err(EvalError::EmptyPolicy);
-            }
+        let Some(matched_pol) = self.policy.com_policies().get(hit.match_idx) else {
+            return Err(EvalError::InvalidRequest(format!(
+                "visa_info_for_hit called for policy #{}, which does not exist",
+                hit.match_idx
+            )));
         };
-        let policy = rdr.get_root::<policy_capnp::policy::Reader>()?;
 
-        let matched_pol = policy.get_com_policies().unwrap().get(hit.match_idx as u32);
-
-        if !matched_pol.get_allow() {
+        if !matched_pol.allow {
             return Err(EvalError::InvalidRequest(
                 "visa_info_for_hit called on a deny".into(),
             ));
@@ -196,7 +163,7 @@ impl EvalContext {
             dest_port: match_dest_port,
             constraints: None, // TODO
             comm_opts: None,   // TODO
-            zpl: matched_pol.get_zpl().unwrap().to_string().unwrap(),
+            zpl: matched_pol.zpl.clone(),
         })
     }
 
@@ -429,17 +396,18 @@ impl EvalContext {
         Ok(true)
     }
 
+    /// The communication rules that match `request` between the two actors, in
+    /// policy order: the allow rules if `allows`, else the deny rules.
     fn match_policies(
         &self,
         allows: bool,
         src_actor: &Actor,
         dst_actor: &Actor,
         request: &PacketDesc,
-        policy: &policy_capnp::policy::Reader,
-    ) -> Result<Vec<Hit>, EvalError> {
+    ) -> Vec<Hit> {
         let mut hits = Vec::new();
-        for (i, com_policy) in policy.get_com_policies().unwrap().iter().enumerate() {
-            if allows != com_policy.get_allow() {
+        for (i, com_policy) in self.policy.com_policies().iter().enumerate() {
+            if allows != com_policy.allow {
                 continue;
             }
             if allows {
@@ -447,7 +415,7 @@ impl EvalContext {
             } else {
                 debug!(target: EVAL, "trying to match deny policy #{i}");
             }
-            let service_id = com_policy.get_service_id().unwrap().to_str().unwrap();
+            let service_id = &com_policy.service_id;
             // Work out which way the packet flows relative to this policy's
             // service. Forward (a request): the destination port is in one of the
             // policy's scopes and the destination actor provides the service.
@@ -455,22 +423,22 @@ impl EvalContext {
             // against every scope before reverse is tried, so a client port that
             // happens to fall in one scope cannot hide a service port in another.
             let maybe_direction =
-                if self.policy_scope_matches(request, &com_policy, ScopeMatchType::Forward)
+                if policy_scope_matches(request, com_policy, ScopeMatchType::Forward)
                     && actor_provides_service(i, "FWD", dst_actor, service_id)
                 {
                     debug!(target: EVAL, "policy #{i} matches FWD scope");
                     // This policy matches only if all conditions match.
-                    if self.match_policy_conditions(src_actor, dst_actor, &com_policy, allows) {
+                    if self.match_policy_conditions(src_actor, dst_actor, com_policy, allows) {
                         Some(Direction::Forward)
                     } else {
                         None
                     }
-                } else if self.policy_scope_matches(request, &com_policy, ScopeMatchType::Reverse)
+                } else if policy_scope_matches(request, com_policy, ScopeMatchType::Reverse)
                     && actor_provides_service(i, "REV", src_actor, service_id)
                 {
                     debug!(target: EVAL, "policy #{i} matches REV scope");
                     // This policy matches only if all conditions match.
-                    if self.match_policy_conditions(dst_actor, src_actor, &com_policy, allows) {
+                    if self.match_policy_conditions(dst_actor, src_actor, com_policy, allows) {
                         Some(Direction::Reverse)
                     } else {
                         None
@@ -479,14 +447,9 @@ impl EvalContext {
                     None
                 };
             if let Some(direction) = maybe_direction {
-                if com_policy.has_signal() {
-                    let signal_rdr = com_policy.get_signal().unwrap();
-                    let signal = Signal {
-                        message: signal_rdr.get_msg().unwrap().to_string().unwrap(),
-                        service: signal_rdr.get_svc().unwrap().to_string().unwrap(),
-                    };
+                if let Some(signal) = &com_policy.signal {
                     debug!(target: EVAL, "policy #{i} hits {direction} with signal: {:?}", signal);
-                    hits.push(Hit::new_with_signal(i, direction, signal));
+                    hits.push(Hit::new_with_signal(i, direction, signal.clone()));
                 } else {
                     debug!(target: EVAL, "policy #{i} hits {direction} no signal");
                     hits.push(Hit::new_no_signal(i, direction));
@@ -494,7 +457,7 @@ impl EvalContext {
             }
         }
         debug!(target: EVAL, "matched {} policies", hits.len());
-        Ok(hits)
+        hits
     }
 
     /// Check that all conditions on the passed `com_policy` are satisfied by
@@ -507,26 +470,22 @@ impl EvalContext {
         &self,
         client_actor: &Actor,
         server_actor: &Actor,
-        com_policy: &policy_capnp::c_policy::Reader,
+        com_policy: &CPolicy,
         for_allow: bool,
     ) -> bool {
         // All conditions must match for the policy to match. Expired attributes must
         // not help satisfy an allow policy; denies are matched against all attributes,
         // expired or not, so they stay fail-closed.
-        if com_policy.has_client_conds() {
-            for cond in com_policy.get_client_conds().unwrap() {
-                if !self.match_condition_to_actor(&cond, client_actor, for_allow) {
-                    debug!(target: EVAL, "-- client condition not met: {:?}", cond);
-                    return false;
-                }
+        for cond in &com_policy.client_conds {
+            if !self.match_condition_to_actor(cond, client_actor, for_allow) {
+                debug!(target: EVAL, "-- client condition not met: {:?}", cond);
+                return false;
             }
         }
-        if com_policy.has_service_conds() {
-            for cond in com_policy.get_service_conds().unwrap() {
-                if !self.match_condition_to_actor(&cond, server_actor, for_allow) {
-                    debug!(target: EVAL, "-- service condition not met: {:?}", cond);
-                    return false;
-                }
+        for cond in &com_policy.service_conds {
+            if !self.match_condition_to_actor(cond, server_actor, for_allow) {
+                debug!(target: EVAL, "-- service condition not met: {:?}", cond);
+                return false;
             }
         }
         true
@@ -534,32 +493,8 @@ impl EvalContext {
 
     /// Returns TRUE if the policy condition is satisfied by the actor. `for_allow`
     /// marks this as part of the allow pass, where expired attributes cannot match.
-    fn match_condition_to_actor(
-        &self,
-        cond: &policy_capnp::attr_expr::Reader,
-        actor: &Actor,
-        for_allow: bool,
-    ) -> bool {
-        let value = if !cond.has_value() {
-            None
-        } else {
-            let val_list = cond.get_value().unwrap();
-            if val_list.len() == 0 {
-                None
-            } else if val_list.len() == 1 {
-                Some(PAttrValue::Atom(
-                    val_list.get(0).unwrap().to_str().unwrap().into(),
-                ))
-            } else {
-                Some(PAttrValue::Set(
-                    val_list
-                        .iter()
-                        .map(|v| v.unwrap().to_str().unwrap().into())
-                        .collect(),
-                ))
-            }
-        };
-        let key = cond.get_key().unwrap().to_str().unwrap();
+    fn match_condition_to_actor(&self, cond: &AttrExp, actor: &Actor, for_allow: bool) -> bool {
+        let key = cond.key.as_str();
 
         // An expired attribute is indeterminate: we can neither confirm nor rule out
         // its value, so it can never satisfy an allow condition. Note this is not the
@@ -576,94 +511,60 @@ impl EvalContext {
             return false;
         }
 
-        match cond.get_op().unwrap() {
-            policy_capnp::AttrOp::Eq => {
-                match value {
-                    None => {
-                        // TODO: This is not valid and should be rejected at policy install.
-                        warn!(target: EVAL, "INVALID ZPL: condition key '{}' has EQ op but no value", key);
-                        return !for_allow;
-                    }
-                    Some(PAttrValue::Set(_)) => {
-                        // EQ with a set is not supported for now, so this condition is
-                        // indeterminate: it cannot satisfy an allow, and a deny keyed on
-                        // it must still fire rather than silently disappear.
-                        return !for_allow;
-                    }
-                    Some(PAttrValue::Atom(s)) => {
-                        if !actor.has_attribute_value(key, s.as_str()) {
-                            return false;
-                        }
-                    }
+        // An empty value list means "no value", whatever the operator.
+        match cond.op {
+            AttrOp::Eq => match cond.value.as_slice() {
+                [] => {
+                    // TODO: This is not valid and should be rejected at policy install.
+                    warn!(target: EVAL, "INVALID ZPL: condition key '{}' has EQ op but no value", key);
+                    !for_allow
                 }
-            }
-            policy_capnp::AttrOp::Ne => {
-                match value {
-                    None => {
-                        // TODO: This is not valid and should be rejected at policy install.
-                        warn!(target: EVAL, "INVALID ZPL: condition key '{}' has NE op but no value", key);
-                        return !for_allow;
-                    }
-                    Some(PAttrValue::Set(_)) => {
-                        // NE with a set is not supported for now, so this condition is
-                        // indeterminate: it cannot satisfy an allow, and a deny keyed on
-                        // it must still fire rather than silently disappear.
-                        return !for_allow;
-                    }
-                    Some(PAttrValue::Atom(s)) => {
-                        if actor.has_attribute_value(key, s.as_str()) {
-                            return false;
-                        }
-                    }
+                [value] => actor.has_attribute_value(key, value),
+                // EQ with a set is not supported for now, so this condition is
+                // indeterminate: it cannot satisfy an allow, and a deny keyed on
+                // it must still fire rather than silently disappear.
+                _ => !for_allow,
+            },
+            AttrOp::Ne => match cond.value.as_slice() {
+                [] => {
+                    // TODO: This is not valid and should be rejected at policy install.
+                    warn!(target: EVAL, "INVALID ZPL: condition key '{}' has NE op but no value", key);
+                    !for_allow
                 }
-            }
-            policy_capnp::AttrOp::Has => {
-                let blank = match value {
-                    None => true,
-                    Some(ref v) => v.is_empty(),
-                };
-                if blank {
-                    // This means we match if the actor has the attribute key present.
-                    if !actor.has_attribute_named(key) {
-                        return false;
-                    }
-                } else {
-                    // HAS means the actor must have all the values set here.
-                    if !actor.has_attribute_values(key, value.as_ref().unwrap().as_slice()) {
-                        return false;
-                    }
-                }
-            }
-            policy_capnp::AttrOp::Excludes => {
-                // Any values in here must not be present in the actor.
-                // TODO: The compiler does not produce EXCLUDES or NE, so maybe we should remove them.
-                let Some(ref values) = value else {
-                    // Valueless EXCLUDES is indeterminate rather than a panic: it cannot
-                    // satisfy an allow, and a deny keyed on it must still fire.
+                [value] => !actor.has_attribute_value(key, value),
+                // NE with a set is not supported for now, so this condition is
+                // indeterminate, as for EQ.
+                _ => !for_allow,
+            },
+            AttrOp::Has => match cond.value.as_slice() {
+                // No value, so we match if the actor has the attribute key present.
+                // For HAS only, a single empty string also counts as no value.
+                [] => actor.has_attribute_named(key),
+                [value] if value.is_empty() => actor.has_attribute_named(key),
+                // HAS means the actor must have all the values set here.
+                values => actor.has_attribute_values(key, values),
+            },
+            // Any values in here must not be present in the actor.
+            // TODO: The compiler does not produce EXCLUDES or NE, so maybe we should remove them.
+            AttrOp::Excludes => match cond.value.as_slice() {
+                [] => {
+                    // Valueless EXCLUDES is indeterminate: it cannot satisfy an allow,
+                    // and a deny keyed on it must still fire.
                     warn!(target: EVAL, "INVALID ZPL: condition key '{}' has EXCLUDES op but no value", key);
-                    return !for_allow;
-                };
-                if actor.has_any_attribute_values(key, values.as_slice()) {
-                    return false;
+                    !for_allow
                 }
-            }
-        };
-        true
+                values => !actor.has_any_attribute_values(key, values),
+            },
+        }
     }
+}
 
-    /// True if any scope of `com_policy` matches `request` in direction `want`.
-    fn policy_scope_matches(
-        &self,
-        request: &PacketDesc,
-        com_policy: &policy_capnp::c_policy::Reader,
-        want: ScopeMatchType,
-    ) -> bool {
-        com_policy
-            .get_scope()
-            .unwrap()
-            .iter()
-            .any(|scope| scope_matches(request, &scope, &want))
-    }
+/// True if any scope of `com_policy` matches `request` in direction `want`.
+fn policy_scope_matches(request: &PacketDesc, com_policy: &CPolicy, want: ScopeMatchType) -> bool {
+    com_policy
+        .scopes
+        .iter()
+        .any(|scope| scope_matches(request, scope, &want))
 }
 
 /// True if `actor` provides `service_id`, the service named by policy #`idx`.
@@ -689,36 +590,27 @@ fn actor_provides_service(idx: usize, dir: &str, actor: &Actor, service_id: &str
 /// For ICMP the "port" fields carry ICMP types. A single-type scope only matches
 /// forward, on that type. A two-type scope (stored as a range) matches forward on
 /// its low (request) type and reverse on its high (response) type.
-fn scope_matches(
-    request: &PacketDesc,
-    scope: &policy_capnp::scope::Reader,
-    want: &ScopeMatchType,
-) -> bool {
-    if scope.get_protocol() != request.protocol() {
+fn scope_matches(request: &PacketDesc, scope: &Scope, want: &ScopeMatchType) -> bool {
+    if scope.protocol != request.protocol() {
         return false;
     }
     let is_icmp = request.protocol() == ip_proto::IPV6_ICMP;
-    let port_matches = match scope.which() {
-        Ok(policy_capnp::scope::Port(pnum)) => {
-            let allowed = pnum.get_port_num();
-            match (is_icmp, want) {
-                (true, ScopeMatchType::Forward) => request.source_port() == allowed,
-                (true, ScopeMatchType::Reverse) => false,
-                (false, ScopeMatchType::Forward) => request.dest_port() == allowed,
-                (false, ScopeMatchType::Reverse) => request.source_port() == allowed,
-            }
-        }
-        Ok(policy_capnp::scope::PortRange(pr)) => {
-            let (low, high) = (pr.get_low(), pr.get_high());
-            match (is_icmp, want) {
-                // ICMP: forward is SRC->DST using the REQUEST type, reverse the RESPONSE type.
-                (true, ScopeMatchType::Forward) => request.source_port() == low,
-                (true, ScopeMatchType::Reverse) => request.source_port() == high,
-                (false, ScopeMatchType::Forward) => (low..=high).contains(&request.dest_port()),
-                (false, ScopeMatchType::Reverse) => (low..=high).contains(&request.source_port()),
-            }
-        }
-        Err(::capnp::NotInSchema(_)) => false,
+    // A decoded scope has either a port or a port range.
+    let port_matches = match (scope.port, scope.port_range) {
+        (Some(allowed), _) => match (is_icmp, want) {
+            (true, ScopeMatchType::Forward) => request.source_port() == allowed,
+            (true, ScopeMatchType::Reverse) => false,
+            (false, ScopeMatchType::Forward) => request.dest_port() == allowed,
+            (false, ScopeMatchType::Reverse) => request.source_port() == allowed,
+        },
+        (None, Some((low, high))) => match (is_icmp, want) {
+            // ICMP: forward is SRC->DST using the REQUEST type, reverse the RESPONSE type.
+            (true, ScopeMatchType::Forward) => request.source_port() == low,
+            (true, ScopeMatchType::Reverse) => request.source_port() == high,
+            (false, ScopeMatchType::Forward) => (low..=high).contains(&request.dest_port()),
+            (false, ScopeMatchType::Reverse) => (low..=high).contains(&request.source_port()),
+        },
+        (None, None) => false,
     };
     if !port_matches {
         return false;
@@ -727,7 +619,7 @@ fn scope_matches(
     // If we are UDP and the UDP-one-way flag is set, then reverse match is not permitted.
     let one_way_reply = request.protocol() == ip_proto::UDP
         && *want == ScopeMatchType::Reverse
-        && matches!(scope.get_flag(), Ok(policy_capnp::ScopeFlag::UdpOneWay));
+        && scope.flag == Some(ScopeFlag::UdpOneWay);
     !one_way_reply
 }
 
@@ -742,6 +634,7 @@ mod test {
     use std::{path::Path, sync::Once};
     use tracing::Level;
     use tracing_subscriber::{filter::LevelFilter, fmt, prelude::*};
+    use zpr::policy::v1 as policy_capnp;
     use zpr::policy_types::{AttrExp, AttrOp};
 
     static TRACING_INIT: Once = Once::new();
@@ -1913,24 +1806,14 @@ mod test {
         assert!(!ctx.approve_connected(&actor).unwrap());
     }
 
-    /// Build a standalone `AttrExpr` message so a single condition can be evaluated
-    /// without compiling a whole policy.
-    fn cond_message(
-        key: &str,
-        op: policy_capnp::AttrOp,
-        values: &[&str],
-    ) -> capnp::message::Builder<capnp::message::HeapAllocator> {
-        let mut msg = capnp::message::Builder::new_default();
-        {
-            let mut expr = msg.init_root::<policy_capnp::attr_expr::Builder>();
-            expr.set_key(key);
-            expr.set_op(op);
-            let mut vlist = expr.init_value(values.len() as u32);
-            for (i, v) in values.iter().enumerate() {
-                vlist.set(i as u32, *v);
-            }
+    /// Build a single condition, so it can be evaluated without compiling a whole
+    /// policy.
+    fn condition(key: &str, op: AttrOp, values: &[&str]) -> AttrExp {
+        AttrExp {
+            key: key.to_string(),
+            op,
+            value: values.iter().map(|v| v.to_string()).collect(),
         }
-        msg
     }
 
     /// An actor that authenticates with a CN gets exactly the CN as its identity key,
@@ -2167,18 +2050,15 @@ mod test {
         let ctx = EvalContext::new(Arc::new(load_policy("basic.bin2")));
         let actor = Actor::new();
 
-        let cases: [(policy_capnp::AttrOp, &[&str]); 5] = [
-            (policy_capnp::AttrOp::Eq, &[]),
-            (policy_capnp::AttrOp::Ne, &[]),
-            (policy_capnp::AttrOp::Excludes, &[]),
-            (policy_capnp::AttrOp::Eq, &["a", "b"]),
-            (policy_capnp::AttrOp::Ne, &["a", "b"]),
+        let cases: [(AttrOp, &[&str]); 5] = [
+            (AttrOp::Eq, &[]),
+            (AttrOp::Ne, &[]),
+            (AttrOp::Excludes, &[]),
+            (AttrOp::Eq, &["a", "b"]),
+            (AttrOp::Ne, &["a", "b"]),
         ];
         for (op, values) in cases {
-            let msg = cond_message("user.zpr.tag", op, values);
-            let cond = msg
-                .get_root_as_reader::<policy_capnp::attr_expr::Reader>()
-                .unwrap();
+            let cond = condition("user.zpr.tag", op.clone(), values);
             assert!(
                 !ctx.match_condition_to_actor(&cond, &actor, true),
                 "{op:?} with {values:?} must not satisfy an allow"

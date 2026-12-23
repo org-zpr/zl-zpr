@@ -48,7 +48,7 @@ pub enum FinalDeny {
     Deny(Vec<Hit>),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[allow(dead_code)]
 pub struct Signal {
     pub message: String,

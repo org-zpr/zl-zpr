@@ -44,8 +44,10 @@ and returns a `FinalEvalResult` (`Allow`, `Deny`, or `NoMatch`).
   (`Forward`/`Reverse`), an optional signal, and an optional route.
 - **`VisaProps`** -- The information needed to create a visa (addresses, ports,
   protocol, constraints, communication options).
-- **`EvalError`** -- Typed errors covering Cap'n Proto decoding, unsupported
-  protocols, missing attributes/claims, and internal errors.
+- **`EvalError`** -- Typed errors covering unsupported protocols, invalid
+  requests, missing attributes/claims, and internal errors. There is none for
+  policy content: a policy that cannot be decoded is refused when it is loaded
+  (`PolicyError`).
 
 
 ## Usage

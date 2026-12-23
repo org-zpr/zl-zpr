@@ -19,6 +19,7 @@ pub struct Service {
 
 /// This struct mirrors what is in the capnp schema.
 /// Used in comm policies and join policies.
+#[derive(Debug)]
 pub struct Scope {
     pub protocol: u8,
     pub flag: Option<ScopeFlag>,
@@ -84,11 +85,11 @@ impl TryFrom<v1::scope::Reader<'_>> for Scope {
 
     fn try_from(reader: v1::scope::Reader<'_>) -> Result<Self, Self::Error> {
         let protocol = reader.get_protocol();
-        let flag = match reader.get_flag() {
-            Ok(v1::ScopeFlag::NoFlag) => None,
-            Ok(v1::ScopeFlag::UdpOneWay) => Some(ScopeFlag::UdpOneWay),
-            Ok(v1::ScopeFlag::IcmpRequestRepl) => Some(ScopeFlag::IcmpRequestReply),
-            Err(capnp::NotInSchema(_)) => None,
+        // A flag restricts the scope, so one we do not know must not be dropped.
+        let flag = match reader.get_flag()? {
+            v1::ScopeFlag::NoFlag => None,
+            v1::ScopeFlag::UdpOneWay => Some(ScopeFlag::UdpOneWay),
+            v1::ScopeFlag::IcmpRequestRepl => Some(ScopeFlag::IcmpRequestReply),
         };
         let (port, port_range) = match reader.which()? {
             v1::scope::Port(pnum) => (Some(pnum.get_port_num()), None),
@@ -389,6 +390,30 @@ mod test {
             assert_eq!(decoded.flag, Some(make()));
         }
         assert_eq!(round_trip_one_scope(scope(1, None, Some(0))).flag, None);
+    }
+
+    /// A flag the schema does not define is an error, not "no flag": it may be a
+    /// restriction.
+    #[test]
+    fn test_scope_with_unknown_flag_is_refused() {
+        let mut msg = capnp::message::Builder::new_default();
+        msg.init_root::<v1::scope::Builder>()
+            .set_flag(v1::ScopeFlag::UdpOneWay);
+        let mut words = capnp::serialize::write_message_to_words(&msg);
+        let decode = |words: &[u8]| {
+            let msg = capnp::serialize::read_message(words, Default::default()).unwrap();
+            Scope::try_from(msg.get_root::<v1::scope::Reader>().unwrap())
+        };
+        assert_eq!(decode(&words).unwrap().flag, Some(ScopeFlag::UdpOneWay));
+
+        // The builder cannot write such a flag, so patch the encoded one, the only
+        // field that is set. The segment table and the root pointer take 8 bytes each.
+        let flag_at = 16 + words[16..].iter().position(|byte| *byte != 0).unwrap();
+        words[flag_at] = 0xff;
+        assert!(matches!(
+            decode(&words),
+            Err(PolicyTypeError::NotInSchema(_))
+        ));
     }
 
     /// The wire union has no "neither" state and defaults to `port`, so a scope
