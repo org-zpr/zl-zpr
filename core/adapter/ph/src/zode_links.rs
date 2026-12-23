@@ -4157,7 +4157,9 @@ pub(crate) mod tests {
                 set_topology(&asm, vec![link.clone()]);
                 settle().await;
                 assert_eq!(probes_to(&asm, &mut egress, lan_a), 1);
-                assert!(answers(&asm, 1, 7));
+                let rng = aws_lc_rs::rand::SystemRandom::new();
+                let [nonce]: [u8; 1] = aws_lc_rs::rand::generate(&rng).unwrap().expose();
+                assert!(answers(&asm, 1, nonce));
 
                 let mut held = reversed(link.clone());
                 held.peer = None;
@@ -4165,8 +4167,8 @@ pub(crate) mod tests {
                 tokio::time::sleep(PAST_THE_WINDOW_AND_CLOSE).await;
                 assert_eq!(probes_to(&asm, &mut egress, lan_a), 0);
                 set_topology(&asm, vec![reversed(link)]);
-                assert!(!answers(&asm, 1, 7), "a replayed nonce");
-                assert!(answers(&asm, 1, 8));
+                assert!(!answers(&asm, 1, nonce), "a replayed nonce");
+                assert!(answers(&asm, 1, !nonce), "another nonce");
             })
             .await
     }
