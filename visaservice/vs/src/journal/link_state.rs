@@ -744,13 +744,9 @@ mod tests {
             let entry = h.asm.journal.page(1, None).operations.remove(0);
             assert_eq!(entry.cause, Some(format!("report {seq}")));
             assert_eq!(entry.invalidated.unwrap().visas, 1, "revoked in the commit");
-            let pending = h
-                .asm
-                .visa_mgr
-                .get_pending_revoke_visa_ids_for_node(&a)
-                .await
-                .unwrap();
-            assert!(pending.contains(&visa));
+            // Not read from the pending revokes: `a`'s VSS worker may have sent
+            // this one already, and an acked revoke is no longer listed there.
+            nodes[1].vss.wait_revoked(visa).await;
             assert!(h.asm.topo_mgr.link_up(&a, &b), "the link is up");
         })
         .await;
