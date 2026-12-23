@@ -1256,12 +1256,13 @@ fn has_policy_addr(psnap: &PolicySnapshot, node: &IpAddr) -> bool {
 /// link of it `down`, zl-zipline#284), or by the startup cull (`ActorMgr::refresh_state`,
 /// which runs only when the visa service starts and removes a node last seen more than
 /// 4 h before). The longer window: a Zode that left while the visa service was down has
-/// its actor restored at startup; a peer's dial to its old address ends `failed`, not
-/// `down`, and `failed` schedules no departure check, so the actor stays until a later
-/// visa-service start finds it stale, which may be never. The pair is marked failed
-/// (R13a) and left out, so the cost is one wasted dial per pair until a session start
-/// clears it. The window is safe because a dial that reaches whoever holds the address
-/// now is refused by the dialer's CN check (`check_keyed_peer`, `Refusal::WrongCn`, in
+/// its actor restored at startup, and its links stay proposed. It has no VSS registration,
+/// so a peer that owns the link is given no address to dial ([crate::node_topology],
+/// "Delivery condition"); a peer that does not own it only punches there. So no failed
+/// dial shows that it left: unless a peer still lists its link to it as `down`, which
+/// starts a departure check, the actor stays until a later visa-service start finds it
+/// stale, which may be never. The window is safe because a dial that reaches whoever
+/// holds the address now is refused by the dialer's CN check (`check_keyed_peer`, `Refusal::WrongCn`, in
 /// the core's `zode_links`): a peer is never linked to the wrong Zode. Upgrade path, if
 /// the window ever matters: gate on VS-API liveness instead (for example the node's
 /// last-seen time from its VS-API pings, every 5 s).

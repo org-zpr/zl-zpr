@@ -243,8 +243,9 @@ its links up, and what it reports when, is
   (ZODE_LINKS.md "Reporting summary" and "Reporting contract"):
   - the owner of a topology link lists it `up`, `down` once an up link is lost,
     or `failed` once a 10-second link-up window ends without the link coming
-    up. It lists nothing during the first window, or while a new
-    `setTopology` retries a `failed` link. A link retried from `down` stays
+    up. It lists nothing during the first window, or once a new
+    `setTopology` retries a `failed` link, gives its dial to the other end or
+    leaves its `peer` unset. A link retried from `down` stays
     listed `down` during its window;
   - the other end lists it `up`, or `down` after a loss, and nothing before it
     was first up. It never lists `failed`;
@@ -278,30 +279,42 @@ its links up, and what it reports when, is
   ([#242](https://github.com/org-zpr/zl-zipline/issues/242), done by
   [#250](https://github.com/org-zpr/zl-zipline/issues/250)).
 - **Failed pairs (rule 13a).** The visa service owns the retry policy for
-  direct links. A `failed` entry marks the unordered pair {reporter, the
-  reporter's declared peer with that CN}, but only on a **new** failure: one
-  the reporter's previous snapshot did not already list as `failed` for the
-  same attempt (`LinkStateTable::record_failures`). A snapshot that repeats an old `failed`,
-  sent for some other change, marks nothing, so a link proposed again is not
-  dropped before it is tried. `topology_links`, which every `setTopology` goes
-  through, leaves a marked pair out of **both** ends' topology, and dropping
-  it closes the link on the nodes (rule 12). A `failed` report gives both ends
-  a topology without the link, which opens no attempt, so a node and the visa
-  service cannot loop. A `failed` naming an attempt older than the pair's
-  latest proposal to its owner is ignored (ZODE_LINKS.md rule 13a). `up` and
-  `down` set and clear no mark. `TopologyMgr::clear_failed_pairs_for` is the
-  one entry point that clears a node's marks, when something about its pairs
-  changed. Today that is the node (re)connecting its VS-API session
+  direct links: one attempt with each end dialing
+  ([#382](https://github.com/org-zpr/zl-zipline/issues/382)). A `failed` entry
+  counts as a failed attempt of the unordered pair {reporter, the reporter's
+  declared peer with that CN}. The first one gives the dial to the other end:
+  both ends' next topology carries `Link.reverseDial` changed. The second one
+  makes the pair **failed**: `topology_links`, which every `setTopology` goes
+  through, leaves it out of **both** ends' topology, and dropping it closes the
+  link on the nodes (rule 12). That topology opens no attempt, so a node and the
+  visa service cannot loop.
+
+  An entry counts only if its reporter is the end that dials the link now
+  (`node_topology::owns`), its attempt is not older than the pair's latest
+  proposal to that end (`journal::link_state`, `current_attempts`), and it is a
+  **new** failure: one the reporter's previous snapshot did not already list as
+  `failed` for the same attempt (`LinkStateTable::record_failures`). A snapshot
+  that repeats an old `failed`, sent for some other change, counts for nothing,
+  so a link proposed again is not dropped before it is tried. No `failed` about
+  a relay link counts.
+
+  Two things set the count back to zero; both keep the direction. One is the
+  link coming up, that is both ends reporting it `up`
+  (`LinkStateTable::link_is_up`). The other is a change of the pair:
+  `TopologyMgr::clear_failed_pairs_for` is the one entry point for that. Today that is the node (re)connecting its VS-API session
   (`authenticate` and `open`), or its first topology acknowledgement under a
   VSS registration (`journal::topology`,
   [#287](https://github.com/org-zpr/zl-zipline/issues/287),
   [#359](https://github.com/org-zpr/zl-zipline/issues/359)), and the topology
-  refresh after that operation gives the other end of each cleared pair a new
-  version. A failed pair so gets one more try per VSS registration; a link's
-  outcome never starts one, so this cannot loop.
-  A changed substrate address also arrives only that way (see "Substrate
-  address changes"). A policy install keeps the marks. The marks live in
-  memory: a restart forgets them, so every link is proposed again.
+  refresh after that operation gives the other end of each failed pair it
+  cleared a new version. A pair so gets two more attempts per VSS registration;
+  a link's outcome never starts a registration, so this cannot loop.
+  A changed substrate address also arrives only with a reconnect (see "Substrate
+  address changes"). A `down` and a policy install keep the count and the
+  direction. Both
+  live in memory: a restart forgets them, so every link is proposed again with
+  the lower address dialing, and a link that is up stays up (ZODE_LINKS.md rule
+  13a).
 - **A `down` report re-proposes the link once (rules 10 and 13a).** Since
   [#268](https://github.com/org-zpr/zl-zipline/issues/268) (visaservice#71,
   release `v0.22.0-zodes.9`), a direct link that an end **newly** reports
@@ -313,15 +326,17 @@ its links up, and what it reports when, is
   report's apply schedules, after `LINK_REPROPOSE_DELAY` (5 s,
   `vs/src/config.rs`), a re-proposal operation (`journal::Repropose`) naming
   the owner's topology version at report time. The applier supersedes it if
-  the pair is failed (rule 13a), the link is up again, policy no longer
-  declares it, the owner has no registered VSS, or the pair was proposed to
-  the owner at a later version (which also coalesces the two ends' reports
+  the pair is failed (rule 13a), the other end dials the link by now (a failed
+  attempt gave it the dial, and that proposed the link), the link is up again,
+  policy no longer declares it, the owner has no registered VSS, or the pair was
+  proposed to the owner at a later version (which also coalesces the two ends' reports
   into one re-proposal). Otherwise it gives the owner a new topology version,
   and the owner makes one more attempt (ZODE_LINKS.md rule 13). A link with the relay at either end is
   never scheduled: its endpoint redials the initial link itself, and the rejoin
   proposes its links again. Each re-proposal needs a new `down`, and a new
-  `down` needs the link to have been `up`. A failed attempt ends in `failed`,
-  which marks the pair, so one real `up` buys at most one retry.
+  `down` needs the link to have been `up`. If the attempt fails, the other end
+  gets one, and then the pair is failed, so one real `up` buys at most two
+  failed attempts.
 - **What a change does.** A link that is not usable stays in the graph and in
   persisted state with its id, attributes and cost; both route queries simply
   skip it, so policy revalidation does not mistake it for drift, and a policy
@@ -639,10 +654,12 @@ fn process_topology(asm: &Arc<Assembly>, links: Vec<Link>) -> SetTopologyRespons
 is closed and forgotten (ZODE_LINKS.md rule 12). A new link this Zode owns is
 dialed (rule 6), and a `failed` or `down` link still in the topology gets one
 more attempt (rule 13); links that are up are untouched. The owner is the end
-with the lower ZPR address; a relay owns nothing and never dials. So a node is
+with the lower ZPR address, or the higher one if `Link.reverseDial` is set
+(rule 1); a relay owns nothing and never dials. A link this Zode owns that has
+no `peer` yet is not dialed (rule 13b). So a node is
 told its peers, their substrate addresses, their ZPR addresses and CNs, and
-brings its links up from that. Topology carries no visas: when a joiner's link
-to the relay comes up, the relay asks the visa service for the joiner's
+who dials, and brings its links up from that. Topology carries no visas: when a
+joiner's link to the relay comes up, the relay asks the visa service for the joiner's
 bootstrap visas (see "Bootstrap routing"). Forwarding over a Zode link is
 implemented ([#251](https://github.com/org-zpr/zl-zipline/issues/251),
 ZODE_LINKS.md "Forwarding over Zode links"): a visa's next hop resolves to the
@@ -989,14 +1006,16 @@ which they do on reconnect.
 
 **The visa service owns the retry policy for direct links.** A Zode tries a
 topology link once per `setTopology` and keeps no retry logic of its own. The
-visa service remembers pairs reported `failed` and leaves them out of both
+visa service counts a pair's failed attempts. After the first it proposes the
+link with the other end dialing; after the second it leaves the pair out of both
 ends' topology until something about the pair changes (ZODE_LINKS.md rule 13a).
-A `failed` report never sends topology itself, so the two cannot loop. Only a
-**new** failure marks a pair: snapshots repeat entries, and a repeated `failed`
+Two attempts per pair change or `up` is the bound, so the two cannot loop. Only
+a **new** failure counts: snapshots repeat entries, and a repeated `failed`
 from before the link was proposed again must not drop the retry before it is
 tried. This also is the v2 hook: once a rendezvous step says a pair can try
 again, the visa service just proposes the link again.
-([#250](https://github.com/org-zpr/zl-zipline/issues/250))
+([#250](https://github.com/org-zpr/zl-zipline/issues/250),
+[#382](https://github.com/org-zpr/zl-zipline/issues/382))
 
 **Policy cost decides direct versus relay; the router only breaks ties.** A
 direct endpoint link at the default cost (1) already beats two hops through the
@@ -1143,8 +1162,9 @@ Specified or designed, not working:
   back and new flows go direct again. **A link reported `down` is proposed
   again once** (ZODE_LINKS.md rules 10, 13 and 13a;
   [#268](https://github.com/org-zpr/zl-zipline/issues/268)). The test's long
-  block outlasts that one attempt, so the link ends `failed`, and zc
-  restarts to bring it back: a policy install keeps the failed mark. A short
+  block outlasts that attempt and the one with the other end dialing, so the
+  pair ends failed, and zc restarts to bring the link back: a policy install
+  keeps the pair failed. A short
   blip heals by itself, with no install or restart. Flows that moved to
   the relay stay there until their visas expire, because only new visas
   take the direct link ("Link down revokes; link up does not", above). ZRFC 6.4 §5.12
@@ -1178,7 +1198,7 @@ distributes next hops **per visa** instead. Nodes hold no routing table at all.
 | `Policy.transitNodes` loaded (`is_transit_node`) | `visaservice/libeval/src/policy.rs` |
 | Transit in a policy install (`LinkPlan`, `apply_policy_links`) and at startup (`restore_topology`); revoking visas through a non-transit node | `vs/src/journal/install.rs`, `vs/src/topology_mgr.rs`, `vs/src/visa_reconciler.rs` (`revoke_visas_through_non_transit`) |
 | A node's substrate address on `connect` and `open` (`substrate_addr_for`); the relay's observations (`Assembly::observed_substrate`, recorded by `visa_bootstrap::request_bootstrap_visas`); known addresses and which links are proposed (`known_substrate_addr`, `proposed_links`); topology versions and their refresh after each applied operation (`NodeTopologies`) | `vs/src/connection_control.rs`, `vs/src/visa_bootstrap.rs`, `vs/src/vss_worker.rs`, `vs/src/node_topology.rs` |
-| Link-state snapshots, the both-ends rule, failed pairs (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, decoded in `vs/src/vsapi_worker.rs` (`report_link_states`) and applied as an operation in `vs/src/journal/link_state.rs`, which revokes the visas over the links it takes down in its commit; at startup `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
+| Link-state snapshots, the both-ends rule, failed pairs and who dials (rule 13a) | `vs/src/link_state.rs` (`end_agrees`, `record_failures`, `PairAttempts`), `vs/src/topology_mgr.rs` (`clear_failed_pairs_for`), `vs/src/vss_worker.rs` (`topology_links`); applied by `vs/src/topology_mgr.rs`, decoded in `vs/src/vsapi_worker.rs` (`report_link_states`) and applied as an operation in `vs/src/journal/link_state.rs`, which revokes the visas over the links it takes down in its commit; at startup `vs/src/visa_reconciler.rs` (`revoke_visas_over_link`) |
 | Live graph, persistence, policy revalidation | `vs/src/topology_mgr.rs`, `vs/src/db/link.rs` |
 | DNS resolution of substrate hostnames | `vs/src/policy_mgr.rs` (`PolicyResolver`) |
 | Docking-node resolution, route selection, `NoRoute` | `vs/src/visa_policy.rs` |

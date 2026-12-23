@@ -76,8 +76,8 @@ pub struct NodeTopologies {
 struct Inner {
     nodes: HashMap<IpAddr, Registered>,
     /// `(owner, peer)` to the owner's version at which the link was last
-    /// proposed to it: given a dialable `peer`, by a change of its links or a
-    /// re-proposal. A link attempt names the version that opened its window,
+    /// proposed to it, with or without its `peer`: by a change of its links or a
+    /// re-proposal ([propose_owned]). A link attempt names the version that opened its window,
     /// so a `failed` naming an older one answers an earlier proposal.
     proposed: HashMap<(IpAddr, IpAddr), u64>,
 }
