@@ -28,28 +28,11 @@ impl TryFrom<v1::j_policy::Reader<'_>> for JPolicy {
     type Error = PolicyError;
 
     fn try_from(jp_rdr: v1::j_policy::Reader<'_>) -> Result<Self, Self::Error> {
-        let mut matches: Vec<AttrExp> = Vec::new();
-        if jp_rdr.has_match() {
-            for attr_rdr in jp_rdr.get_match()?.iter() {
-                let key = attr_rdr.get_key()?.to_string()?;
-                let op = match attr_rdr.get_op()? {
-                    v1::AttrOp::Eq => AttrOp::Eq,
-                    v1::AttrOp::Ne => AttrOp::Ne,
-                    v1::AttrOp::Has => AttrOp::Has,
-                    v1::AttrOp::Excludes => AttrOp::Excludes,
-                };
-                let mut values: Vec<String> = Vec::new();
-                for val in attr_rdr.get_value()?.iter() {
-                    values.push(val?.to_string()?);
-                }
-                let attr_exp = AttrExp {
-                    key,
-                    op,
-                    value: values,
-                };
-                matches.push(attr_exp);
-            }
-        }
+        let matches = jp_rdr
+            .get_match()?
+            .iter()
+            .map(AttrExp::try_from)
+            .collect::<Result<_, _>>()?;
         let services = if jp_rdr.has_provides() {
             let mut svc_ids: Vec<String> = Vec::new();
             for svc_rdr in jp_rdr.get_provides()?.iter() {

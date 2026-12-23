@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Error as IoError;
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use bytes::{Buf, Bytes};
 use openssl::pkey::{PKey, Public};
 use thiserror::Error;
 
 use crate::attribute::{Attribute, SOURCE_ZPR, key};
+use crate::compolicy::CPolicy;
 use crate::joinpolicy::{JFlag, JPolicy};
 use crate::logging::targets::EVAL;
 use tracing::warn;
@@ -53,10 +53,17 @@ pub enum PolicyError {
     LinkNotFound(String),
 }
 
+/// A policy, decoded in full when it is loaded.
+///
+/// No field holds a Cap'n Proto reader. A reader has a read limit for its whole
+/// lifetime, so a policy that kept one would stop working after enough reads.
 #[derive(Default)]
 pub struct Policy {
-    /// Buffer containing the encoded policy, if present
-    policy_rdr: Option<Arc<capnp::message::Reader<capnp::serialize::OwnedSegments>>>,
+    /// When the policy was created, as the compiler wrote it. `None` for an empty policy
+    /// and if it is not readable text.
+    created: Option<String>,
+    /// The policy's version number. `None` for an empty policy.
+    version: Option<u64>,
     vinst: u64,
     bootstrap_keys: HashMap<String, PKey<Public>>,
     join_policies: Vec<JPolicy>,
@@ -68,7 +75,9 @@ pub struct Policy {
     /// trusted services' `identity_attrs`. Precomputed at load: the per-connection path must
     /// not depend on `trusted_services` HashMap iteration order.
     identity_attr_keys: Vec<String>,
-    cpol_sources: Vec<String>,
+    /// The communication rules in policy order: entry `i` is rule `i` of the encoded
+    /// policy. Hits name a rule by this index.
+    com_policies: Vec<CPolicy>,
     serialized: Bytes,
     peer_table: Option<HashMap<IpAddr, Vec<Peer>>>, // zpr_addr -> peers
     link_attrs: Option<HashMap<String, Vec<AttrExp>>>, // link_id -> attributes
@@ -122,7 +131,9 @@ impl Policy {
         // TODO: Do we actually want the whole container?
         let serialized = encoded_policy_bytes.clone();
 
-        // parse the policy bytes using capnp
+        // Parse the policy bytes using capnp. The default read limit stays on: it keeps
+        // a small message from expanding hugely while it is decoded here. Everything
+        // is copied out of the reader, which is dropped when this function returns.
         let policy_reader = capnp::serialize::read_message(
             encoded_policy_bytes.reader(),
             capnp::message::ReaderOptions::new(),
@@ -136,7 +147,14 @@ impl Policy {
         let services = load_services(&policy)?;
         let trusted_services = load_trusted_services(&policy)?;
         let identity_attr_keys = resolve_identity_attr_keys(&trusted_services);
-        let cpol_sources = load_cpol_sources(&policy)?;
+        let com_policies = load_com_policies(&policy)?;
+        // Only shown to the operator, never evaluated, so text that cannot be read
+        // counts as missing rather than failing the load.
+        let created = policy
+            .get_created()
+            .ok()
+            .and_then(|created| created.to_string().ok());
+        let version = policy.get_version();
         let peerings = load_peerings(&policy)?;
         let transit_nodes = load_transit_nodes(&policy)?;
         let peer_table = if let Some(ref peerings) = peerings {
@@ -155,13 +173,14 @@ impl Policy {
         };
 
         Ok(Policy {
-            policy_rdr: Some(Arc::new(policy_reader)),
+            created,
+            version: Some(version),
             bootstrap_keys,
             join_policies,
             services,
             trusted_services,
             identity_attr_keys,
-            cpol_sources,
+            com_policies,
             serialized,
             peer_table,
             link_attrs,
@@ -169,12 +188,6 @@ impl Policy {
             transit_nodes,
             ..Default::default()
         })
-    }
-
-    pub fn get_policy_reader(
-        &self,
-    ) -> Option<Arc<capnp::message::Reader<capnp::serialize::OwnedSegments>>> {
-        self.policy_rdr.clone()
     }
 
     /// Returns the serialized Cap'n Proto `Policy` struct that created this [Policy].
@@ -264,39 +277,17 @@ impl Policy {
 
     /// Get the created timestamp string from the policy, if present.
     pub fn get_created(&self) -> Option<&str> {
-        if let Some(policy_rdr) = &self.policy_rdr {
-            if let Ok(policy) = policy_rdr.get_root::<policy_capnp::policy::Reader>() {
-                if let Ok(created) = policy.get_created() {
-                    return created.to_str().ok();
-                }
-            }
-        }
-        None
+        self.created.as_deref()
     }
 
     /// Get the version number from the policy, if present.
     pub fn get_version(&self) -> Option<u64> {
-        if let Some(policy_rdr) = &self.policy_rdr {
-            if let Ok(policy) = policy_rdr.get_root::<policy_capnp::policy::Reader>() {
-                return Some(policy.get_version());
-            }
-        }
-        None
+        self.version
     }
 
-    /// Get the metadata string from the policy, if present.
-    pub fn get_metadata(&self) -> Option<&str> {
-        if let Some(policy_rdr) = &self.policy_rdr {
-            if let Ok(policy) = policy_rdr.get_root::<policy_capnp::policy::Reader>() {
-                if let Ok(metadata) = policy.get_metadata() {
-                    match metadata.to_str() {
-                        Ok(s) => return Some(s),
-                        Err(_) => return None,
-                    }
-                }
-            }
-        }
-        None
+    /// The communication rules, in policy order.
+    pub(crate) fn com_policies(&self) -> &[CPolicy] {
+        &self.com_policies
     }
 
     /// List all services defined in this policy.
@@ -381,7 +372,7 @@ impl Policy {
 
     /// Get the ZPL source for the communication policy by policy index.
     pub fn get_cpol_source(&self, idx: usize) -> Option<&str> {
-        self.cpol_sources.get(idx).map(|s| s.as_str())
+        self.com_policies.get(idx).map(|com| com.zpl.as_str())
     }
 
     /// Get the attribute keys for the `client` and `service` conditions of the
@@ -392,38 +383,22 @@ impl Policy {
     ///
     /// It is up to caller to make sure the ComPolicy index passed here is valid for
     /// this policy.
-    ///
-    /// All parsing errors, etc are ignored here and most end up returning (None, None).
     pub fn get_condition_keys_for_com_policy(
         &self,
         idx: usize,
     ) -> (Option<Vec<String>>, Option<Vec<String>>) {
-        // Helper to pull the `key` field out of every attribute expression in a condition list.
-        fn keys(conds: capnp::struct_list::Reader<policy_capnp::attr_expr::Owned>) -> Vec<String> {
-            conds
-                .iter()
-                .filter_map(|c| c.get_key().ok()?.to_string().ok())
-                .collect()
+        /// The key of every condition in `conds`.
+        fn keys(conds: &[AttrExp]) -> Vec<String> {
+            conds.iter().map(|cond| cond.key.clone()).collect()
         }
 
-        let Some(rdr) = self.policy_rdr.as_ref() else {
-            return (None, None);
-        };
-        let Ok(proot) = rdr.get_root::<policy_capnp::policy::Reader>() else {
-            return (None, None);
-        };
-        let Ok(coms) = proot.get_com_policies() else {
-            return (None, None);
-        };
-        // struct_list::get panics when out of bounds, so bounds-check first.
-        if idx >= coms.len() as usize {
-            return (None, None);
+        match self.com_policies.get(idx) {
+            Some(com) => (
+                Some(keys(&com.client_conds)),
+                Some(keys(&com.service_conds)),
+            ),
+            None => (None, None),
         }
-        let com = coms.get(idx as u32);
-        (
-            com.get_client_conds().ok().map(keys),
-            com.get_service_conds().ok().map(keys),
-        )
     }
 
     /// Pass the node ZPR address to get the list of peers (if any).
@@ -684,15 +659,15 @@ fn load_transit_nodes(
     Ok(transit_nodes)
 }
 
-fn load_cpol_sources(policy: &policy_capnp::policy::Reader) -> Result<Vec<String>, PolicyError> {
-    let mut cpol_sources = Vec::new();
-    if policy.has_com_policies() {
-        for cp_rdr in policy.get_com_policies()?.iter() {
-            let zpl = cp_rdr.get_zpl()?.to_string()?;
-            cpol_sources.push(zpl);
-        }
-    }
-    Ok(cpol_sources)
+/// Decode the communication rules, in policy order. A rule that cannot be decoded
+/// fails the load rather than being skipped: skipping one could drop a deny, and
+/// would change the index of every rule after it.
+fn load_com_policies(policy: &policy_capnp::policy::Reader) -> Result<Vec<CPolicy>, PolicyError> {
+    policy
+        .get_com_policies()?
+        .iter()
+        .map(CPolicy::try_from)
+        .collect()
 }
 
 // Load (cache) the set of services found in the binary policy object. The services are

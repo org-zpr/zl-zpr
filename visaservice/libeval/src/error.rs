@@ -2,9 +2,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EvalError {
-    #[error("Cap'n Proto error: {0}")]
-    Capnp(#[from] capnp::Error),
-
     #[error("Unsupported protocol: {0}")]
     UnsupportedProtocol(String),
 
@@ -13,9 +10,6 @@ pub enum EvalError {
 
     #[error("Internal error: {0}")]
     InternalError(String),
-
-    #[error("empty policy")]
-    EmptyPolicy,
 
     #[error("attribute missing: {0}")]
     AttributeMissing(String),
