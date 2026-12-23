@@ -43,6 +43,8 @@ pub(crate) mod bootstrap;
 pub(crate) mod connect;
 pub(crate) mod denylist;
 #[cfg(test)]
+mod dial_convergence_tests;
+#[cfg(test)]
 mod dial_direction_tests;
 pub(crate) mod disconnect;
 pub(crate) mod install;
