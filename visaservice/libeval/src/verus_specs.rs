@@ -151,6 +151,9 @@ pub uninterp spec fn source_port(request: PacketDesc) -> u16;
 /// The packet's destination port, or its message code for ICMPv6.
 pub uninterp spec fn dest_port(request: PacketDesc) -> u16;
 
+/// The packet opens a TCP connection, as the requesting node reports it.
+pub uninterp spec fn opening(request: PacketDesc) -> bool;
+
 /// A time as a number that grows as time passes.
 pub uninterp spec fn instant(time: SystemTime) -> int;
 
@@ -275,6 +278,10 @@ pub assume_specification[ PacketDesc::source_port ](request: &PacketDesc) -> (po
 pub assume_specification[ PacketDesc::dest_port ](request: &PacketDesc) -> (port: u16)
     ensures port == dest_port(*request);
 
+// TRUSTED: returns a field.
+pub assume_specification[ PacketDesc::opening ](request: &PacketDesc) -> (opens: bool)
+    ensures opens == opening(*request);
+
 // ---- When a rule matches ----
 
 /// The only protocols the evaluator decides on.
@@ -388,7 +395,11 @@ pub open spec fn parties_match(
 }
 
 /// The direction in which the rule matches the packet, if it does. A request is tried first. A deny is then always
-/// tried as a reply too; an allow only if the packet can't be a request.
+/// tried as a reply too; an allow only if the packet can't be a request and doesn't open a TCP connection.
+///
+/// A reply is permission for the server to answer the client, not to open a flow to it. An opening TCP packet is
+/// therefore never allowed as a reply. A UDP packet doesn't show whether it starts a flow, so it is allowed as one.
+/// In both cases the receiving Zode has the last word, and no proof covers that.
 pub open spec fn rule_match(
     rule: CPolicy, src: Map<Seq<char>, Attribute>, dst: Map<Seq<char>, Attribute>, request: PacketDesc,
     vouched: Set<Seq<char>>, now: int,
@@ -396,7 +407,7 @@ pub open spec fn rule_match(
     let forward = rule_fits(rule, dst, request, Direction::Forward);
     if forward && parties_match(rule, src, dst, vouched, now) {
         Some(Direction::Forward)
-    } else if (!forward || !rule.allow) && rule_fits(rule, src, request, Direction::Reverse)
+    } else if (!rule.allow || (!forward && !opening(request))) && rule_fits(rule, src, request, Direction::Reverse)
         && parties_match(rule, dst, src, vouched, now) {
         Some(Direction::Reverse)
     } else {
@@ -423,12 +434,59 @@ pub open spec fn matches_among(
     }
 }
 
-/// Every allow (or deny) rule that matches, in policy order.
+/// Every allow (or deny) rule that matches: the matches as requests, then the matches as replies, in policy order within
+/// each.
 pub open spec fn all_matches(
     rules: Seq<CPolicy>, allow: bool, src: Map<Seq<char>, Attribute>, dst: Map<Seq<char>, Attribute>,
     request: PacketDesc, vouched: Set<Seq<char>>, now: int,
 ) -> Seq<(int, Direction)> {
-    matches_among(rules, rules.len(), allow, src, dst, request, vouched, now)
+    let found = matches_among(rules, rules.len(), allow, src, dst, request, vouched, now);
+    matched_as(found, Direction::Forward) + matched_as(found, Direction::Reverse)
+}
+
+/// The matches in direction `dir`, in the same order.
+pub open spec fn matched_as(found: Seq<(int, Direction)>, dir: Direction) -> Seq<(int, Direction)> {
+    found.filter(|m: (int, Direction)| m.1 == dir)
+}
+
+/// Adding a match adds it to the matches of its own direction and leaves those of the other as they were.
+pub proof fn lemma_matched_push(found: Seq<(int, Direction)>, last: (int, Direction), dir: Direction)
+    ensures
+        matched_as(found.push(last), dir)
+            == if last.1 == dir { matched_as(found, dir).push(last) } else { matched_as(found, dir) },
+{
+    reveal(Seq::filter);
+    assert(found.push(last).drop_last() =~= found);
+}
+
+/// Each of the matches in direction `dir` has that direction.
+pub proof fn lemma_matched_dir(found: Seq<(int, Direction)>, dir: Direction)
+    ensures forall|i: int| 0 <= i < matched_as(found, dir).len() ==> (#[trigger] matched_as(found, dir)[i]).1 == dir,
+    decreases found.len(),
+{
+    reveal(Seq::filter);
+    if found.len() > 0 {
+        lemma_matched_dir(found.drop_last(), dir);
+    }
+}
+
+/// No allow among the first `n` rules matches an opening packet as a reply.
+pub proof fn lemma_opening_is_no_reply(
+    rules: Seq<CPolicy>, n: nat, src: Map<Seq<char>, Attribute>, dst: Map<Seq<char>, Attribute>, request: PacketDesc,
+    vouched: Set<Seq<char>>, now: int,
+)
+    requires opening(request),
+    ensures matched_as(matches_among(rules, n, true, src, dst, request, vouched, now), Direction::Reverse).len() == 0,
+    decreases n,
+{
+    reveal(Seq::filter);
+    if 0 < n <= rules.len() {
+        lemma_opening_is_no_reply(rules, (n - 1) as nat, src, dst, request, vouched, now);
+        let earlier = matches_among(rules, (n - 1) as nat, true, src, dst, request, vouched, now);
+        if let Some(dir) = rule_match(rules[n - 1], src, dst, request, vouched, now) {
+            lemma_matched_push(earlier, (n - 1, dir), Direction::Reverse);
+        }
+    }
 }
 
 /// The two signals are both absent, or have the same message and service.

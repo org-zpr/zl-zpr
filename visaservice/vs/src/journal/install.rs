@@ -1087,9 +1087,9 @@ pub(crate) mod tests {
     use crate::event_mgr::tests::make_node_join_policy;
     use crate::journal::join::tests::bootstrap_node;
     use crate::test_helpers::{
-        TrustedServiceSpec, build_sweep_asm, create_sweep_visa, make_adapter_actor_defexp,
-        make_node_actor_defexp, make_trusted_services_policy_allowing,
-        policy_with_peerings_and_node_cns, stored_attr,
+        TrustedServiceSpec, build_ssh_and_web_asm, build_sweep_asm, create_sweep_visa,
+        make_adapter_actor_defexp, make_node_actor_defexp, make_trusted_services_policy_allowing,
+        policy_with_peerings_and_node_cns, stored_attr, web_to_ssh_packet,
     };
     use crate::visareq_worker::race_gate;
     use libeval::attribute::Attribute;
@@ -2350,6 +2350,91 @@ pub(crate) mod tests {
                 .contains(&id),
             "the visa to the deleted service is revoked"
         );
+    }
+
+    /// The policy that opens these services (TCP), in this order, to every client.
+    fn opening_services(services: &[(&str, u16)]) -> Vec<u8> {
+        make_trusted_services_policy_allowing(&[], services, None)
+    }
+
+    /// Request a visa for `pdesc` from `node`, which policy must allow. Returns the
+    /// visa's ID and the direction it was granted in.
+    async fn granted(
+        asm: &Arc<Assembly>,
+        node: IpAddr,
+        pdesc: zpr::vsapi_types::PacketDesc,
+    ) -> (u64, libeval::eval_result::Direction) {
+        use crate::visareq_worker::{VisaDecision, process_visa_request_for_test};
+        let decision = process_visa_request_for_test(asm.clone(), node, pdesc).await;
+        let visa = match decision {
+            Ok(VisaDecision::Allow(visa, _)) => visa,
+            Ok(VisaDecision::Deny(code)) => panic!("the visa request is denied: {code:?}"),
+            Err(e) => panic!("the visa request failed: {e}"),
+        };
+        let metadata = asm
+            .visa_mgr
+            .get_visa_metadata_by_id(visa.issuer_id)
+            .await
+            .unwrap()
+            .expect("the visa is stored");
+        (visa.issuer_id, metadata.direction)
+    }
+
+    /// An install keeps a visa only if the new policy still allows it in the visa's
+    /// own role. A reply visa stays while the rule on its service does, even if the
+    /// packet it was issued for can by then also be a request, which comes first;
+    /// once only a request rule covers that packet, the visa is revoked.
+    #[tokio::test]
+    async fn test_an_install_judges_a_reply_visa_as_a_reply() {
+        use libeval::eval_result::Direction;
+        let (web, ssh) = (("svc:web", 80), ("svc:ssh", 22));
+        let (asm, node) = build_ssh_and_web_asm(None).await;
+        install_policy(&asm, opening_services(&[web])).await;
+        let (visa, direction) = granted(&asm, node, web_to_ssh_packet(false)).await;
+        assert_eq!(direction, Direction::Reverse);
+
+        install_policy(&asm, opening_services(&[ssh, web])).await;
+        assert!(!revoked(&asm, node, visa).await, "still allowed as a reply");
+
+        install_policy(&asm, opening_services(&[ssh])).await;
+        assert!(revoked(&asm, node, visa).await, "allowed only as a request");
+    }
+
+    /// The two visas of an ordinary connection, for its requests and its replies,
+    /// survive an install that keeps their rule.
+    #[tokio::test]
+    async fn test_an_install_keeps_both_visas_of_a_connection() {
+        use libeval::eval_result::Direction;
+        use zpr::vsapi_types::PacketDesc;
+        let (client, server) = ("fd5a:5052:4000::a", "fd5a:5052:4000::b");
+        let (asm, node) = build_ssh_and_web_asm(None).await;
+        install_policy(&asm, opening_services(&[("svc:web", 80)])).await;
+        let mut opening = PacketDesc::new_tcp(client, server, 40000, 80).unwrap();
+        opening.opening = true;
+        let (request, direction) = granted(&asm, node, opening).await;
+        assert_eq!(direction, Direction::Forward);
+        let answer = PacketDesc::new_tcp(server, client, 80, 40000).unwrap();
+        let (reply, direction) = granted(&asm, node, answer).await;
+        assert_eq!(direction, Direction::Reverse);
+
+        install_policy(&asm, opening_services(&[("svc:ssh", 22), ("svc:web", 80)])).await;
+        assert_eq!(revoked_on(&asm, &node).await, Vec::<u64>::new());
+        for visa in [request, reply] {
+            assert!(asm.visa_mgr.get_visa_by_id(visa).await.unwrap().is_some());
+        }
+    }
+
+    /// A packet that can be a request or a reply gets a request visa, also if the
+    /// rule that makes it a reply comes first in the policy.
+    #[tokio::test]
+    async fn test_a_request_visa_is_preferred_to_a_reply_visa() {
+        use libeval::eval_result::Direction;
+        let (asm, node) = build_ssh_and_web_asm(None).await;
+        install_policy(&asm, opening_services(&[("svc:web", 80), ("svc:ssh", 22)])).await;
+        for opening in [false, true] {
+            let (_, direction) = granted(&asm, node, web_to_ssh_packet(opening)).await;
+            assert_eq!(direction, Direction::Forward, "opening: {opening}");
+        }
     }
 
     /// zl-zipline#255: an install sets the router's transit set from the
