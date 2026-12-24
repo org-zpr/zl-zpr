@@ -15,6 +15,7 @@ zl-zpr/                 org-zpr/zl-zpr, default branch main
 ├── coredns.ref         the zl-zpr-coredns commit this tree works with
 ├── AGENTS.md  CLAUDE.md
 ├── docs/               cross-cutting technical documents (this file)
+│   └── agents/         configuration the engineering agent skills read
 ├── skills/             agent workflows
 ├── zpr-dev/            the zpr-dev build tool
 ├── common/             the shared `zpr` crate
