@@ -223,12 +223,14 @@ impl EndpointLookupTable {
     /// Do not call it while holding an entry of this table: that can
     /// deadlock ([DashMap::remove_if]).
     ///
-    /// The stream itself stays bound, unused, until its visa ends.
+    /// The stream itself stays bound, unused, until its visa ends. Like any
+    /// idle stream, it moves onto a visa that supersedes that one (J11).
     // ponytail: a refused opening that alternates with replies on one
     // five-tuple leaves one unused stream per round, until the reply visa
-    // ends. A link's stream table holds about a million, and only a program
-    // on this host can do it. If that matters: keep the reply entry beside
-    // the pending one, and restore it when the bind is refused.
+    // or its last successor ends. A link's stream table holds about a
+    // million, and only a program on this host can do it. If that matters:
+    // keep the reply entry beside the pending one, and restore it when the
+    // bind is refused.
     pub fn remove_active_reply(&self, five_tuple: &FiveTuple) -> bool {
         self.table
             .remove_if(

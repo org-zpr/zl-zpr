@@ -1266,7 +1266,8 @@ matching visas of one role, the one with the highest ID wins.
   the Zode removes that table entry and treats the packet as a new flow, in the
   order above (`remove_active_reply`). An entry bound for requests is used, and
   one still waiting for its bind is kept.
-  - *The old stream* stays bound, unused, until its reply visa ends. Its
+  - *The old stream* stays bound, unused, until its reply visa ends. Like any
+    idle stream, it moves onto a visa that supersedes that one (J11). Its
     withdrawal then finds no table entry, or leaves the new one alone, because
     the new stream has another ID.
   - *If the new bind is refused*, no table entry is left. The next packet that

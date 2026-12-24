@@ -309,7 +309,9 @@ impl FastpathWorker {
         // The receiving Zode drops a packet that opens a TCP connection on a
         // stream for replies. So such a packet ends a reply entry left by an
         // earlier connection with the same addresses and ports, finds no
-        // entry below, and is bound as a new flow (zl-zipline#384).
+        // entry below, and is bound as a new flow (zl-zipline#384). If a
+        // reply's pending bind completes between this step and the lookup
+        // below, this one packet is still lost, and TCP's retry ends the entry.
         if classification.is_opening() {
             let five_tuple = pkt.metadata().five_tuple();
             if self.asm.elt.remove_active_reply(five_tuple) {
