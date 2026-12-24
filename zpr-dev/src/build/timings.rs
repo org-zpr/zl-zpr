@@ -115,7 +115,7 @@ impl TimingsRecorder {
                 match phase {
                     Phase::Unit => state.timings.unit_results = Some(state.unit_results),
                     Phase::Build => state.timings.crates = Some(state.crates),
-                    Phase::Netns | Phase::Docker => {}
+                    Phase::Proof | Phase::Netns | Phase::Docker => {}
                 }
             }
             Event::StepStarted { phase, step } => {

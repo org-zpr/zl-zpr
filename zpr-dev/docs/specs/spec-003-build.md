@@ -40,7 +40,7 @@ commit sha, and the check that the staged `ph` is not a security-testing build
 Implemented as specified. The history of the multi-repository version (build
 sets, compatibility gates, the B1–B6 stages) is summarized in §9.1.
 
-### 1.3 Out of scope (recorded, not scheduled; see §9.8)
+### 1.3 Out of scope (recorded, not scheduled; see §9.9)
 
 No container build; no CI wiring; no `target/` reuse across builds; no
 signing or publishing; no fetch.
@@ -149,8 +149,10 @@ resolved:                      # diagnostics
   tests_requested: unit,netns  # the literal --test value; "default" when absent
   tests_skipped:               # every known tier that did not execute, and why
     docker: "not selected (--test unit,netns)"
+    proof: "not selected (--test unit,netns)"
   notes:                       # the shortcomings, in plain words; read this first
     - "netns integration tests ran in a privileged Docker container, not on the host (host route unavailable: missing: unprivileged user namespaces (unshare -nr failed; on Ubuntu 24.04+ set kernel.apparmor_restrict_unprivileged_userns=0))"
+    - "formal proofs did NOT run: not selected (--test unit,netns)"
     - "docker end-to-end tests did NOT run: not selected (--test unit,netns)"
     - "docker tier run by hand on the operator workstation"   # from --note
   tiers:
@@ -201,7 +203,7 @@ per repository, the version line of each tool found. Normative behavior:
   coverage note of §5) — followed by the operator's `--note` text verbatim.
   Both `tests_skipped` and `notes` are omitted when empty, so their absence
   means a clean, full run. A report from `--test unit` alone therefore says,
-  in its own words, that the integration tiers never ran.
+  in its own words, that the proof and integration tiers never ran.
 
 The **tag message** `dist/tag-message.txt` is the body of the annotated
 `v*` tag that marks the commit known-good (`docs/BUILD.md`, "Versions and
@@ -275,6 +277,7 @@ risk.
 | Tier | What runs | Prerequisites | Default |
 |---|---|---|---|
 | `unit` | the root `make test` in the `zl-zpr` worktree; `make test` in the CoreDNS worktree | none beyond the build | runs |
+| `proof` | the listed proof scripts (`PROOFS`) in the `zl-zpr` worktree | Linux x86-64, `curl`, `unzip`, `rustup` | runs; skipped with the reason when the probe fails |
 | `netns` | the listed `core/integration-test/` scripts (`NETNS_SCRIPTS`) against `dist/` | Linux, and either (unprivileged user namespaces — `unshare -nr true` succeeds — `valkey-server`, `python3`, nftables NAT in a user namespace) or a reachable Docker daemon | runs; skipped with the reason when the probe fails |
 | `docker` | `demo/dns-demo` deploy, `test-dns.sh`, `docker compose down -v` | `docker`, `docker compose` | runs; skipped with the reason when the probe fails |
 
@@ -296,6 +299,13 @@ risk.
   `zplc`. That compile is the dynamic check that the compiler and the visa
   service agree on a policy format; the static one is the visa service's
   `compiler_version_satisfies_policy_minimum` test (§9.1).
+- `proof` checks the formal proofs of the sources, not the binaries in
+  `dist/`. Each script runs from the worktree's root and is recorded under its
+  component's name (`tiers.proof.repos`), with its log in
+  `logs/<component>-verify.log`; a failure does not stop the others. The list
+  is guarded against drift: planning the tier fails when the commit has a
+  `verify.sh` that is not in `PROOFS`, and a listed script the commit lacks
+  fails its run (§9.8).
 - `netns` binaries come from `dist/` via `PH_BIN` / `VS_BIN` /
   `VS_ADMIN_BIN` / `VALKEY_SERVER_BIN`; nothing is copied into
   `integration-test/`. The script list is explicit, not globbed, and it is
@@ -840,7 +850,23 @@ are built in a clean worktree at that sha, so the check would only test
 `build-info`; add it if a mismatched stamp ever shows up.
 ([zl-zipline#328](https://github.com/org-zpr/zl-zipline/issues/328))
 
-### 9.8 Deferred
+### 9.8 The proof tier
+
+**The formal proofs are a tier of their own, in the default selection**
+(operator request, 2026-12-24). Before, only CI and a run by hand checked
+them, so `zpr-dev build` could write a tag message for a commit whose proofs
+did not hold. A consequence: the proofs need Linux x86-64, so only such a host
+can prove a commit known-good. They are not part of `unit`, because
+`make test` must keep working on hosts that cannot run the verifier.
+
+**An explicit list, one script per component.** The proofs of other components
+will follow, possibly with other verifiers. The tier therefore knows only a
+name and a script; the verifier, its version and what counts as success belong
+to the script. Running every `verify.sh` found was the alternative, but then a
+deleted or renamed script would shrink the coverage in silence. If a later
+verifier needs other programs than those of `PROOF_TOOLS`, add them there.
+
+### 9.9 Deferred
 
 Recorded, not scheduled; none has an open issue.
 
