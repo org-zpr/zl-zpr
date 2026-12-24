@@ -46,7 +46,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         coredns: Option<PathBuf>,
 
-        /// Test tiers: none | default | unit | netns | docker | all
+        /// Test tiers: none | default | unit | proof | netns | docker | all
         #[arg(long, value_name = "LIST")]
         test: Option<String>,
 

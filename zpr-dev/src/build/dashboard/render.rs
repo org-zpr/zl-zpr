@@ -888,6 +888,7 @@ fn phase_name(phase: Phase) -> &'static str {
     match phase {
         Phase::Build => "build",
         Phase::Unit => "unit",
+        Phase::Proof => "proof",
         Phase::Netns => "netns",
         Phase::Docker => "docker",
     }
@@ -1008,7 +1009,13 @@ mod tests {
     use crate::build::timings::Timings;
 
     /// Every phase, as `--test all` selects them.
-    const ALL: [Phase; 4] = [Phase::Build, Phase::Unit, Phase::Netns, Phase::Docker];
+    const ALL: [Phase; 5] = [
+        Phase::Build,
+        Phase::Unit,
+        Phase::Proof,
+        Phase::Netns,
+        Phase::Docker,
+    ];
 
     /// The supported sizes the tests draw at, smallest first.
     const SIZES: [(u16, u16); 5] = [(80, 20), (80, 24), (80, 30), (120, 40), (200, 60)];
@@ -1114,6 +1121,11 @@ mod tests {
             300,
             Event::PhaseFinished(Phase::Unit, PhaseOutcome::of(!failing)),
         );
+        apply(300, Event::PhaseStarted(Phase::Proof));
+        apply(
+            300,
+            Event::PhaseFinished(Phase::Proof, PhaseOutcome::Passed),
+        );
         apply(300, Event::PhaseStarted(Phase::Netns));
         apply(
             300,
@@ -1162,6 +1174,8 @@ mod tests {
             (1, Event::PhaseFinished(Phase::Build, PhaseOutcome::Passed)),
             (1, Event::PhaseStarted(Phase::Unit)),
             (2, Event::PhaseFinished(Phase::Unit, PhaseOutcome::Passed)),
+            (2, Event::PhaseStarted(Phase::Proof)),
+            (2, Event::PhaseFinished(Phase::Proof, PhaseOutcome::Passed)),
             (
                 2,
                 Event::PhaseFinished(Phase::Netns, PhaseOutcome::Skipped("no userns".into())),
@@ -1568,7 +1582,7 @@ mod tests {
                 "{width}x{height}\n{text}"
             );
             assert!(text.contains("alpha::fails"), "{width}x{height}\n{text}");
-            for name in ["build", "unit", "netns", "docker"] {
+            for name in ["build", "unit", "proof", "netns", "docker"] {
                 assert!(text.lines().nth(1).unwrap().contains(name), "{text}");
             }
         }

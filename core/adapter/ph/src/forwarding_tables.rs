@@ -420,20 +420,20 @@ mod tests {
 
         assert_eq!(pft.quarantined_len(), 0);
         assert_eq!(pft.len(), 0);
-        // The slab frees a slot once no reader of an older generation
-        // is left (RCU), so the ID comes back after some churn, not
-        // necessarily on the very next insert.
-        let mut reused = false;
-        for _ in 0..100_000 {
-            let other = pft.insert(live_pep()).unwrap();
-            if other == quarantined {
-                reused = true;
-                break;
-            }
-            pft.quarantine(other, start);
-            pft.release_quarantined_at(start + STREAM_ID_REUSE_GRACE);
+        // The slab frees a slot once no reader of an older generation is
+        // left (RCU). The epoch is global, so other tests' threads can hold
+        // it back for a while: retry for up to 30 seconds.
+        let slot = quarantined as usize - 1;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pft.table.lock().unwrap().vacant_key().ok() != Some(slot) {
+            assert!(
+                Instant::now() < deadline,
+                "the slot of stream ID {quarantined} was never freed"
+            );
+            crossbeam_epoch::pin().flush();
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(reused, "stream ID {quarantined} is never handed out again");
+        assert_eq!(pft.insert(live_pep()).unwrap(), quarantined);
     }
 
     /// zl-zipline#282: a quarantined entry forwards nothing. Lookups do

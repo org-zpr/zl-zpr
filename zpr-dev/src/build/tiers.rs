@@ -20,12 +20,12 @@ use super::recipes;
 /// all — means every implemented tier, and since B5 the `netns` and `docker`
 /// end-to-end tiers are implemented, joining the default selection with
 /// probe-gated skip-with-reason.
-const IMPLEMENTED: &[&str] = &["unit", "netns", "docker"];
+const IMPLEMENTED: &[&str] = &["unit", "proof", "netns", "docker"];
 
 /// Every tier spec-003 names, in run order. Now identical to
 /// `IMPLEMENTED` — B5 landed the last two — but kept separate so the
 /// unknown-name error and any future tier land in the right place.
-const KNOWN: &[&str] = &["unit", "netns", "docker"];
+const KNOWN: &[&str] = &["unit", "proof", "netns", "docker"];
 
 /// Which tiers a run executes, parsed from `--test` (spec-003). Empty
 /// means `--test none`: build only, no tier runs and none is reported.
@@ -149,6 +149,7 @@ pub fn known() -> &'static [&'static str] {
 pub fn label(tier: &str) -> &'static str {
     match tier {
         "unit" => "unit tests",
+        "proof" => "formal proofs",
         "netns" => "netns integration tests",
         "docker" => "docker end-to-end tests",
         // KNOWN is the only source of tier names; a new tier must add its
@@ -158,16 +159,21 @@ pub fn label(tier: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Prerequisite probes for the end-to-end tiers (issue62 step 2)
+// Prerequisite probes for the probe-gated tiers (issue62 step 2)
 // ---------------------------------------------------------------------------
 
-/// What the host offers the end-to-end tiers, gathered once per run by
+/// What the host offers the probe-gated tiers, gathered once per run by
 /// [`Probes::gather`] and consumed by the pure gate functions below —
 /// separated so the gating logic is testable with injected results.
 #[derive(Debug)]
 pub struct Probes {
     /// The target OS is Linux (the netns scripts create network namespaces).
     pub linux: bool,
+    /// The target architecture is x86-64 (the proof scripts download a Verus
+    /// release built for Linux x86-64).
+    pub x86_64: bool,
+    /// The programs of [`PROOF_TOOLS`] that are not on `PATH`.
+    pub missing_proof_tools: Vec<&'static str>,
     /// `unshare -nr true` succeeded: this user may create an unprivileged
     /// user + network namespace, which is all the netns scripts need since
     /// they re-exec themselves under `unshare -nr` (zipline#190/#191/#192).
@@ -216,6 +222,12 @@ impl Probes {
         let unprivileged_userns = command_succeeds("unshare", &["-nr", "true"]);
         Probes {
             linux: cfg!(target_os = "linux"),
+            x86_64: cfg!(target_arch = "x86_64"),
+            missing_proof_tools: PROOF_TOOLS
+                .iter()
+                .copied()
+                .filter(|tool| find_on_path(tool).is_none())
+                .collect(),
             unprivileged_userns,
             valkey_server,
             python3: find_on_path("python3").is_some(),
@@ -516,6 +528,21 @@ pub fn docker_gate(probes: &Probes) -> TierGate {
     TierGate::Run
 }
 
+/// Gates the proof tier: Linux x86-64 and every program of [`PROOF_TOOLS`].
+/// The reason names everything that is missing. Pure — probes are injected.
+pub fn proof_gate(probes: &Probes) -> TierGate {
+    let mut missing: Vec<&str> = Vec::new();
+    if !(probes.linux && probes.x86_64) {
+        missing.push("linux x86-64 (the proof scripts use a Verus release built for it)");
+    }
+    missing.extend(&probes.missing_proof_tools);
+    if missing.is_empty() {
+        TierGate::Run
+    } else {
+        TierGate::Skip(format!("missing: {}", missing.join(", ")))
+    }
+}
+
 /// Applies a gate under the approved Q1 policy (zipline#62): a failing probe
 /// on a default-selected tier is a skip carrying its reason (`Ok(Some(..))`),
 /// the same failure on an explicitly requested tier is an error carrying the
@@ -535,8 +562,8 @@ pub fn check_gate(tier: &str, gate: TierGate, explicit: bool) -> Result<Option<S
 // The unit tier (task B4 steps 1-2)
 // ---------------------------------------------------------------------------
 
-/// One command the unit tier runs, with the repository's worktree as the
-/// working directory. `name` labels the log file and attributes a failure.
+/// One command the unit or proof tier runs, with the repository's worktree as
+/// the working directory. `name` labels the log file and attributes a failure.
 #[derive(Debug)]
 pub struct TierStep {
     pub name: &'static str,
@@ -544,19 +571,21 @@ pub struct TierStep {
     pub args: Vec<String>,
 }
 
-/// One repository's part of the unit-tier plan: the commands to run in its
+/// One entry of the unit or proof tier's plan: the commands to run in a
 /// worktree.
 #[derive(Debug)]
 pub struct RepoPlan {
+    /// What the result is recorded under: the repository in the unit tier,
+    /// the proven component in the proof tier.
     pub repo: String,
     pub worktree: PathBuf,
-    /// Run in order; the first failure fails the repository and the sweep
+    /// Run in order; the first failure fails the entry and the sweep
     /// moves on to the next one.
     pub steps: Vec<TierStep>,
 }
 
-/// The unit tier's outcome: overall pass/fail and the per-repository
-/// breakdown that lands in the emitted manifest's `tiers.unit.repos`
+/// A tier's outcome: overall pass/fail and the per-entry breakdown (per
+/// repository in the unit tier) that lands in the report's `tiers.<name>.repos`
 /// (approved Q3 on zipline#61).
 #[derive(Debug)]
 pub struct TierOutcome {
@@ -592,12 +621,18 @@ pub fn unit_plan(
         .collect()
 }
 
-/// Runs a unit-tier plan: each repository's steps in order, logging through
-/// the same shape as the build steps (`logs/<repo>-<step>.log`, reported to
-/// `listener`). A failing step fails its repository naming the step, and the
-/// sweep **keeps going** so one run reports every broken repository rather
-/// than only the first (issue step 2). Sends one message per repository.
-pub fn run_unit(plans: &[RepoPlan], logs: &Path, listener: &dyn Listener) -> TierOutcome {
+/// Runs the unit or proof tier's plan (`phase` says which): each entry's
+/// steps in order, logging through the same shape as the build steps
+/// (`logs/<repo>-<step>.log`, reported to `listener`). A failing step fails
+/// its entry naming the step, and the sweep **keeps going** so one run
+/// reports every broken repository or proof rather than only the first
+/// (issue step 2). Sends one message per entry.
+pub fn run_plans(
+    phase: Phase,
+    plans: &[RepoPlan],
+    logs: &Path,
+    listener: &dyn Listener,
+) -> TierOutcome {
     let mut outcome = TierOutcome {
         passed: true,
         repos: BTreeMap::new(),
@@ -615,7 +650,7 @@ pub fn run_unit(plans: &[RepoPlan], logs: &Path, listener: &dyn Listener) -> Tie
             let spec = CommandSpec {
                 label: repo,
                 name: step.name,
-                phase: Phase::Unit,
+                phase,
                 program: step.program,
                 args: os_args(&step.args),
                 env: &[],
@@ -643,6 +678,82 @@ pub fn run_unit(plans: &[RepoPlan], logs: &Path, listener: &dyn Listener) -> Tie
         }
     }
     outcome
+}
+
+// ---------------------------------------------------------------------------
+// The proof tier
+// ---------------------------------------------------------------------------
+
+/// One component whose formal proofs the proof tier checks.
+#[derive(Debug)]
+pub struct Proof {
+    /// Names the component in the report, the output and the log file.
+    pub name: &'static str,
+    /// The script that checks its proofs, relative to the repository root.
+    /// It must be named [`PROOF_SCRIPT`], exit 0 only when every proof
+    /// holds, and need no arguments.
+    pub script: &'static str,
+}
+
+/// Every proof the tier checks, in run order. To add the proofs of another
+/// component, give it a `verify.sh` and add a line here, and run the script
+/// in CI's `proof` job too. The list is explicit, like [`NETNS_SCRIPTS`], so
+/// a proof cannot disappear unnoticed: a listed script that the worktree
+/// lacks fails the tier, and so does a script missing from this list
+/// ([`proof_plan`]).
+const PROOFS: &[Proof] = &[
+    // The packet decision and connection approval of the policy evaluator.
+    Proof {
+        name: "libeval",
+        script: "visaservice/libeval/verify.sh",
+    },
+];
+
+/// The file name every proof script has, which is how [`proof_plan`] finds
+/// one that is missing from [`PROOFS`].
+const PROOF_SCRIPT: &str = "verify.sh";
+
+/// The programs the proof scripts need beyond those of the build: `curl` and
+/// `unzip` fetch the pinned verifier, `rustup` installs the Rust it runs on.
+const PROOF_TOOLS: &[&str] = &["curl", "unzip", "rustup"];
+
+/// The proof tier's plan for the `zl-zpr` worktree: each script of
+/// [`PROOFS`], run from the worktree's root. Fails when the worktree has a
+/// proof script that is not listed.
+pub fn proof_plan(worktree: &Path) -> Result<Vec<RepoPlan>> {
+    plan_proofs(worktree, PROOFS)
+}
+
+/// [`proof_plan`] over an explicit list, so tests can supply their own.
+fn plan_proofs(worktree: &Path, proofs: &[Proof]) -> Result<Vec<RepoPlan>> {
+    // Tracked files only: the build's own output under target/ is not source.
+    // `-z` keeps git from quoting unusual names, which would hide a script.
+    let pattern = format!(":(glob)**/{PROOF_SCRIPT}");
+    let tracked = crate::git::git(worktree, &["ls-files", "-z", "--", &pattern])?;
+    let unlisted: Vec<&str> = tracked
+        .split('\0')
+        .filter(|path| !path.is_empty() && !proofs.iter().any(|proof| proof.script == *path))
+        .collect();
+    if !unlisted.is_empty() {
+        bail!(
+            "the list of proofs has drifted: {} in {} is not listed; add it to PROOFS \
+             in zpr-dev/src/build/tiers.rs",
+            unlisted.join(", "),
+            worktree.display()
+        );
+    }
+    Ok(proofs
+        .iter()
+        .map(|proof| RepoPlan {
+            repo: proof.name.to_string(),
+            worktree: worktree.to_path_buf(),
+            steps: vec![TierStep {
+                name: "verify",
+                program: "bash",
+                args: vec![proof.script.to_string()],
+            }],
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -979,7 +1090,7 @@ pub fn netns_plan(
 }
 
 /// Runs a netns plan, logging each script as `logs/netns-<script>.log` in
-/// `run_unit`'s shape. Prep builds (a2a's security-testing `ph`) run first,
+/// `run_plans`'s shape. Prep builds (a2a's security-testing `ph`) run first,
 /// one at a time, on the host; then the scripts whose prep passed run on
 /// up to `plan.jobs` worker threads, each taking the next script in plan
 /// order. A failing script — or a failing prep build — fails the tier and
@@ -1267,7 +1378,7 @@ pub const DOCKER_STEPS: [&str; 4] = ["stage", "deploy", "test", "teardown"];
 /// — then teardown **unconditionally**, recorded separately from a test
 /// failure (zipline#62). Compose down is safe when nothing is up, so
 /// even a stage failure tears down: a previous run's leftovers must not
-/// survive. Steps log as `logs/docker-<step>.log` in `run_unit`'s shape.
+/// survive. Steps log as `logs/docker-<step>.log` in `run_plans`'s shape.
 pub fn run_docker(plan: &DockerPlan, logs: &Path, listener: &dyn Listener) -> TierOutcome {
     let mut outcome = TierOutcome {
         passed: true,
@@ -1342,16 +1453,16 @@ mod tests {
     use super::*;
     use crate::build::progress::{PlainListener, Recorder};
 
-    /// The flag absent entirely selects every implemented tier — `unit`,
-    /// `netns` and `docker` since B5 (approved Q1 on zipline#62: the two
-    /// end-to-end tiers join the default selection with probe-gated skips).
+    /// The flag absent entirely selects every implemented tier (approved Q1
+    /// on zipline#62: the probe-gated tiers join the default selection and
+    /// are skipped when their probe fails).
     /// A default-selected tier is not *explicit*: its probe failing skips
     /// it with a reason rather than failing the run.
     #[test]
     fn absent_flag_selects_the_implemented_tiers() {
         let selection = Selection::parse(None).unwrap();
         assert!(!selection.is_empty());
-        for tier in ["unit", "netns", "docker"] {
+        for tier in ["unit", "proof", "netns", "docker"] {
             assert!(selection.contains(tier), "{tier} missing from default");
             assert!(
                 !selection.is_explicit(tier),
@@ -1379,17 +1490,16 @@ mod tests {
     #[test]
     fn all_selects_every_tier_explicitly() {
         let selection = Selection::parse(Some("all")).unwrap();
-        for tier in ["unit", "netns", "docker"] {
+        for tier in ["unit", "proof", "netns", "docker"] {
             assert!(selection.contains(tier), "{tier} missing from all");
             assert!(selection.is_explicit(tier), "{tier} must be explicit");
         }
     }
 
-    /// The netns and docker tiers are selectable by name, alone and in a
-    /// list, now that B5 has landed.
+    /// The probe-gated tiers are selectable by name, alone and in a list.
     #[test]
-    fn netns_and_docker_are_selectable_by_name() {
-        for flag in ["netns", "docker", "unit,netns,docker"] {
+    fn probe_gated_tiers_are_selectable_by_name() {
+        for flag in ["proof", "netns", "docker", "unit,proof,netns,docker"] {
             let selection = Selection::parse(Some(flag)).unwrap();
             assert!(!selection.is_empty(), "{flag}");
         }
@@ -1428,8 +1538,9 @@ mod tests {
     /// rather than a bare tier name.
     #[test]
     fn every_known_tier_has_a_label() {
-        assert_eq!(known(), &["unit", "netns", "docker"]);
+        assert_eq!(known(), &["unit", "proof", "netns", "docker"]);
         assert_eq!(label("unit"), "unit tests");
+        assert_eq!(label("proof"), "formal proofs");
         assert_eq!(label("netns"), "netns integration tests");
         assert_eq!(label("docker"), "docker end-to-end tests");
     }
@@ -1460,7 +1571,7 @@ mod tests {
 
     /// A known tier whose stage has not landed used to be rejected naming
     /// the stage; both stages have landed, so this behaviour is gone —
-    /// covered by `netns_and_docker_are_selectable_by_name` and
+    /// covered by `probe_gated_tiers_are_selectable_by_name` and
     /// `all_selects_every_tier_explicitly` above. (The two B5-era tests were
     /// replaced in this change; their RED failure was the proof the
     /// behaviour changed.)
@@ -1485,7 +1596,7 @@ mod tests {
     }
 
     /// `all` used to be an error while tiers were unimplemented; every tier
-    /// has landed, so `all` now selects all three explicitly — see
+    /// has landed, so `all` now selects them all explicitly — see
     /// `all_selects_every_tier_explicitly` above.
 
     // -- the prerequisite probes (issue62 step 2) -------------------------------
@@ -1494,6 +1605,8 @@ mod tests {
     fn all_present() -> Probes {
         Probes {
             linux: true,
+            x86_64: true,
+            missing_proof_tools: Vec::new(),
             unprivileged_userns: true,
             valkey_server: Some(PathBuf::from("/usr/bin/valkey-server")),
             python3: true,
@@ -1520,12 +1633,114 @@ mod tests {
         assert!(!probes.docker_daemon);
     }
 
-    /// With every prerequisite present both tiers gate to `Run`.
+    /// With every prerequisite present each probe-gated tier gates to `Run`.
     #[test]
     fn gates_run_when_every_prerequisite_is_present() {
         let probes = all_present();
         assert!(matches!(netns_gate(&probes), TierGate::Run));
         assert!(matches!(docker_gate(&probes), TierGate::Run));
+        assert!(matches!(proof_gate(&probes), TierGate::Run));
+    }
+
+    /// The proof tier needs Linux x86-64 and its programs; the skip reason
+    /// names each one that is missing.
+    #[test]
+    fn proof_gate_names_each_missing_prerequisite() {
+        for (linux, x86_64) in [(false, true), (true, false)] {
+            let probes = Probes {
+                linux,
+                x86_64,
+                ..all_present()
+            };
+            let TierGate::Skip(reason) = proof_gate(&probes) else {
+                panic!("proof must skip off linux x86-64");
+            };
+            assert!(reason.starts_with("missing: linux x86-64"), "{reason}");
+        }
+        let probes = Probes {
+            missing_proof_tools: vec!["unzip", "rustup"],
+            ..all_present()
+        };
+        let TierGate::Skip(reason) = proof_gate(&probes) else {
+            panic!("proof must skip without its programs");
+        };
+        assert_eq!(reason, "missing: unzip, rustup");
+    }
+
+    /// A repository whose tracked files are `files`, for the proof planner.
+    fn repo_with(files: &[&str]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::git::git(tmp.path(), &["init", "-q"]).unwrap();
+        for file in files {
+            let path = tmp.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "exit 0\n").unwrap();
+        }
+        crate::git::git(tmp.path(), &["add", "-A"]).unwrap();
+        tmp
+    }
+
+    /// Each listed proof is planned under its own name, in list order, run
+    /// from the worktree's root. A listed script that is missing is still
+    /// planned, so its run fails the tier.
+    #[test]
+    fn proof_plan_runs_every_listed_script() {
+        let repo = repo_with(&["a/verify.sh"]);
+        let proofs = [
+            Proof {
+                name: "a",
+                script: "a/verify.sh",
+            },
+            Proof {
+                name: "gone",
+                script: "gone/verify.sh",
+            },
+        ];
+        let plans = plan_proofs(repo.path(), &proofs).unwrap();
+        let names: Vec<&str> = plans.iter().map(|plan| plan.repo.as_str()).collect();
+        assert_eq!(names, ["a", "gone"]);
+        assert_eq!(plans[0].worktree, repo.path());
+        assert_eq!(plans[0].steps[0].args, ["a/verify.sh"]);
+
+        let logs = tempfile::tempdir().unwrap();
+        let listener = PlainListener::new(true);
+        let outcome = run_plans(Phase::Proof, &plans, logs.path(), &listener);
+        assert!(!outcome.passed);
+        assert_eq!(outcome.repos["a"], "passed");
+        assert!(outcome.repos["gone"].starts_with("failed at `verify`"));
+        assert!(logs.path().join("a-verify.log").is_file());
+    }
+
+    /// A tracked proof script that is not listed fails planning by name, at
+    /// any depth and with a name git would quote; untracked files and other
+    /// scripts are not judged.
+    #[test]
+    fn proof_plan_refuses_an_unlisted_script() {
+        for stray in ["verify.sh", "x/y/verify.sh", "é/verify.sh"] {
+            let repo = repo_with(&[stray]);
+            let error = plan_proofs(repo.path(), &[]).unwrap_err().to_string();
+            assert!(error.contains(stray), "{error}");
+        }
+        let repo = repo_with(&["x/verify-trees.sh"]);
+        std::fs::create_dir_all(repo.path().join("target")).unwrap();
+        std::fs::write(repo.path().join("target/verify.sh"), "").unwrap();
+        assert!(plan_proofs(repo.path(), &[]).unwrap().is_empty());
+    }
+
+    /// The list matches this repository: planning finds no unlisted script,
+    /// and every listed one exists, has the name the planner looks for, and
+    /// has a component name of its own (results are recorded by name).
+    #[test]
+    fn the_proof_list_matches_this_repository() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert_eq!(proof_plan(root).unwrap().len(), PROOFS.len());
+        let mut names = std::collections::BTreeSet::new();
+        for proof in PROOFS {
+            let script = Path::new(proof.script);
+            assert!(root.join(script).is_file(), "{proof:?}");
+            assert_eq!(script.file_name().unwrap(), PROOF_SCRIPT, "{proof:?}");
+            assert!(names.insert(proof.name), "{proof:?} is listed twice");
+        }
     }
 
     /// Each missing netns prerequisite lands in the skip reason by name, so
@@ -3020,13 +3235,13 @@ mod tests {
     /// A passing sweep: every repository records `passed`, the tier passes,
     /// and each step's output landed in its log.
     #[test]
-    fn run_unit_records_passes_and_writes_logs() {
+    fn run_plans_records_passes_and_writes_logs() {
         let tmp = tempfile::tempdir().unwrap();
         let logs = tmp.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
 
         let plans = vec![fixture_plan("repo-a", tmp.path(), "test", "echo tested")];
-        let outcome = run_unit(&plans, &logs, &PlainListener::new(true));
+        let outcome = run_plans(Phase::Unit, &plans, &logs, &PlainListener::new(true));
         assert!(outcome.passed);
         assert_eq!(outcome.repos["repo-a"], "passed");
         let log = std::fs::read_to_string(logs.join("repo-a-test.log")).unwrap();
@@ -3037,7 +3252,7 @@ mod tests {
     /// log path in its entry — and the sweep keeps going, so a later
     /// repository still runs and reports (issue step 2).
     #[test]
-    fn run_unit_keeps_going_after_a_failure_and_names_the_step() {
+    fn run_plans_keeps_going_after_a_failure_and_names_the_step() {
         let tmp = tempfile::tempdir().unwrap();
         let logs = tmp.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
@@ -3046,7 +3261,7 @@ mod tests {
             fixture_plan("repo-bad", tmp.path(), "pregen", "echo mismatch; exit 1"),
             fixture_plan("repo-good", tmp.path(), "test", "echo fine"),
         ];
-        let outcome = run_unit(&plans, &logs, &PlainListener::new(true));
+        let outcome = run_plans(Phase::Unit, &plans, &logs, &PlainListener::new(true));
         assert!(!outcome.passed);
         let bad = &outcome.repos["repo-bad"];
         assert!(bad.starts_with("failed"), "{bad}");
@@ -3060,7 +3275,7 @@ mod tests {
     /// failing means its `make test` must not run against stale fixtures —
     /// while the sweep still proceeds to other repositories.
     #[test]
-    fn run_unit_stops_a_repository_at_its_first_failing_step() {
+    fn run_plans_stops_a_repository_at_its_first_failing_step() {
         let tmp = tempfile::tempdir().unwrap();
         let logs = tmp.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
@@ -3082,7 +3297,7 @@ mod tests {
                 },
             ],
         }];
-        let outcome = run_unit(&plans, &logs, &PlainListener::new(true));
+        let outcome = run_plans(Phase::Unit, &plans, &logs, &PlainListener::new(true));
         assert!(!outcome.passed);
         assert!(outcome.repos["repo-vs"].contains("pregen"));
         assert!(!marker.exists(), "test step ran after pregen failed");
