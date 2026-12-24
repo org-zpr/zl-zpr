@@ -12,6 +12,11 @@ pub const TAG_PREFIX: &str = "#";
 ///
 /// Note this only supports KEY:VALUE attributes, not TAG attributes.
 ///
+/// An empty value means "the key is present, with any value", like `clearance:` in ZPL,
+/// and becomes an attribute without values. It must not be kept as a real value `""`:
+/// [squash_attributes] would merge that into the values of a multi-valued attribute
+/// (`{"", server}`) instead of letting the real value take precedence.
+///
 /// TODO: This should be done in config parsing.
 pub fn vec_to_attributes(v: &[(String, String)]) -> Result<Vec<Attribute>, CompilationError> {
     let mut attrs = Vec::new();
@@ -28,8 +33,11 @@ pub fn vec_to_attributes(v: &[(String, String)]) -> Result<Vec<Attribute>, Compi
                 crate::zpl::KATTR_ADDR
             )));
         }
-        let attr = Attribute::tuple(k).single().value(v).build()?;
-        attrs.push(attr);
+        let mut builder = Attribute::tuple(k).single();
+        if !v.is_empty() {
+            builder = builder.value(v);
+        }
+        attrs.push(builder.build()?);
     }
     Ok(attrs)
 }
@@ -136,6 +144,29 @@ mod test {
             .values(vals.iter().map(|v| v.to_string()).collect())
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn test_empty_config_value_is_key_presence() {
+        // An empty provider value asks only that the key be present. Kept as a real
+        // value it would be merged into `{"", server}`, which is not a set anyone
+        // can mean to require.
+        let mut from_config = vec_to_attributes(&[("device.tags".to_string(), "".to_string())])
+            .expect("an empty provider value is allowed");
+        assert_eq!(from_config.len(), 1);
+        assert_eq!(from_config[0].get_values(), None);
+
+        // Resolution marks the attribute multi-valued before squashing.
+        from_config[0].set_multi_valued().unwrap();
+        let empty = from_config.remove(0);
+        let server = tags_attr(&["server"], true);
+        for attrs in [
+            vec![empty.clone(), server.clone()],
+            vec![server.clone(), empty.clone()],
+        ] {
+            let map = squash_attributes(&attrs, &FPos::default()).unwrap();
+            assert_eq!(map["device.tags"].zpl_values(), vec!["server"]);
+        }
     }
 
     #[test]
