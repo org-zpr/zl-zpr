@@ -1487,7 +1487,7 @@ not read the RFCs as a description of current guarantees.
 | Link crypto and key management | `core/adapter/ph` — `km_noise.rs`, `km_cert_exchange.rs`, `pki.rs` |
 | Per-packet visa enforcement | `core/libnode2`, and the node side of `ph` in `core/adapter/ph` |
 | Visa expiry on every packet; the expiry sweep | `core/adapter/ph` — `fastpath.rs` (`forward`), `forwarding_tables.rs` (`PftPep`), `visa_table.rs` (`bind`, `commit_supersede`, `handle_expirations`), `visa_mgmt.rs` |
-| A visa's role, on every TCP and UDP packet delivered | `core/adapter/ph` — `fastpath.rs` (`actor_input`, `reply_refusal`), `adapter_tables.rs` (`has_active_request`), `tc.rs` |
+| A visa's role, on every TCP and UDP packet delivered | `core/adapter/ph` — `fastpath.rs` (`actor_input`, `reply_refusal`, `has_live_request`), `adapter_tables.rs` (`active_request_stream`), `tc.rs` |
 | What policy can express | `compiler/` — see [ZPL.md](ZPL.md) |
 
 [ZDP.md](ZDP.md), "Flow setup", traces a flow's first packet and is the best

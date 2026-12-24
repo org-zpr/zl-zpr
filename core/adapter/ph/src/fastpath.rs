@@ -740,7 +740,8 @@ impl FastpathWorker {
     /// - TCP: a packet that opens a connection is refused.  No state is
     ///   kept, so an idle connection is not affected.
     /// - UDP: a packet is refused unless this host has a stream bound under
-    ///   a visa for requests for exactly the reverse flow.
+    ///   an unexpired visa for requests for exactly the reverse flow
+    ///   ([FastpathWorker::has_live_request]).
     ///
     /// Other protocols, ICMP among them, have no role and are not checked.
     fn reply_refusal(
@@ -752,11 +753,34 @@ impl FastpathWorker {
             net_defs::ip_number::TCP if classification.is_opening() => {
                 Some(FastpathCounterType::ReplyStreamTcpOpening)
             }
-            net_defs::ip_number::UDP if !self.asm.elt.has_active_request(&five_tuple.reverse()) => {
+            net_defs::ip_number::UDP if !self.has_live_request(&five_tuple.reverse()) => {
                 Some(FastpathCounterType::ReplyStreamUdpUnrequested)
             }
             _ => None,
         }
+    }
+
+    /// Whether this host has a stream bound under an unexpired visa for
+    /// requests for exactly the flow `five_tuple`.
+    ///
+    /// The expiry is read from the stream's PFT entry, as
+    /// [FastpathWorker::forward] does for each packet sent on it: an ELT entry
+    /// outlives its visa until the sweep withdraws the stream, and the sweep
+    /// enforces nothing (zl-zipline#274).
+    fn has_live_request(&self, five_tuple: &crate::defs::FiveTuple) -> bool {
+        // No ELT guard is held past this line.
+        let Some(stream_id) = self.asm.elt.active_request_stream(five_tuple) else {
+            return false;
+        };
+        self.asm
+            .peer_table
+            .get(LOCAL_ACTOR_LINK_ID)
+            .is_some_and(|actor| {
+                actor
+                    .pft
+                    .get(stream_id)
+                    .is_some_and(|pep| self.now_ms < pep.target().0)
+            })
     }
 
     /// Egress a ZDP packet on the given link ID, according to the given ZPI.
@@ -2578,10 +2602,35 @@ mod test {
         [header, l4].concat()
     }
 
-    /// A fresh assembly for the role tests.
+    /// A fresh assembly for the role tests, with the local actor's link.
     fn role_test_assembly() -> Arc<Assembly> {
         use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
-        Arc::new(create_assembly(TestAssemblyBuilder::new()))
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        asm.peer_table
+            .insert_internal_peer_pair(|_, _| std::future::pending::<()>());
+        asm
+    }
+
+    /// Bind `flow` as a stream the local actor of `asm` sends on, under a
+    /// visa for requests if `is_request`, which expires at `expires`. Returns
+    /// the stream's ID.
+    fn bind_sending_stream(
+        asm: &Assembly,
+        txn_mgr: &Arc<crate::mgmt::txn_mgr::TxnMgr>,
+        flow: crate::defs::FiveTuple,
+        is_request: bool,
+        expires: SystemTime,
+    ) -> StreamId {
+        let pep = crate::forwarding_tables::PftPep::new(ForwardingEntry(9, 9), 7000, expires);
+        let actor = asm.peer_table.get(LOCAL_ACTOR_LINK_ID).unwrap();
+        let stream = actor.pft.insert(pep).ok().unwrap();
+        crate::adapter_tables::test::insert_active(&asm.elt, txn_mgr, flow, is_request, stream);
+        stream
+    }
+
+    /// An hour from now: the expiry of a live visa in the role tests.
+    fn in_an_hour() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3600)
     }
 
     /// Bind a stream with the classifier `tc` on `asm`, and send it `body`
@@ -2688,7 +2737,6 @@ mod test {
     /// reverse flow. Anything less is dropped and counted.
     #[tokio::test(flavor = "local")]
     async fn test_reply_stream_delivers_only_requested_udp() {
-        use crate::adapter_tables::test::insert_active;
         use crate::mgmt::core::new_heap_packet;
         let txn_mgr = Arc::new(crate::mgmt::txn_mgr::TxnMgr::new());
         let dropped = || Err(vec![FastpathCounterType::ReplyStreamUdpUnrequested]);
@@ -2704,7 +2752,7 @@ mod test {
 
                 // A request from another client port, to another service
                 // port, over TCP, and the reply's own flow, not reversed.
-                for (tether_id, other) in [
+                for other in [
                     crate::defs::FiveTuple {
                         src_port: CLIENT_PORT + 1,
                         ..request
@@ -2718,12 +2766,8 @@ mod test {
                         ..request
                     },
                     flow,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let tether_id = 100 + tether_id as StreamId;
-                    insert_active(&asm.elt, &txn_mgr, other, true, tether_id);
+                ] {
+                    bind_sending_stream(&asm, &txn_mgr, other, true, in_an_hour());
                     assert_eq!(receive(), dropped(), "only {other} is bound: {tc}");
                 }
 
@@ -2734,17 +2778,39 @@ mod test {
                 assert_eq!(receive(), dropped(), "pending: {tc}");
                 asm.elt.remove(&request).unwrap();
 
-                insert_active(&asm.elt, &txn_mgr, request, false, 1);
+                let stream = bind_sending_stream(&asm, &txn_mgr, request, false, in_an_hour());
                 assert_eq!(receive(), dropped(), "bound for replies: {tc}");
-                assert_eq!(asm.elt.remove_by_tether_id(1), Some(request));
+                assert_eq!(asm.elt.remove_by_tether_id(stream), Some(request));
 
-                insert_active(&asm.elt, &txn_mgr, request, true, 2);
+                let stream = bind_sending_stream(&asm, &txn_mgr, request, true, in_an_hour());
                 assert_eq!(receive(), Ok(()), "bound for requests: {tc}");
 
-                assert_eq!(asm.elt.remove_by_tether_id(2), Some(request));
+                assert_eq!(asm.elt.remove_by_tether_id(stream), Some(request));
                 assert_eq!(receive(), dropped(), "withdrawn: {tc}");
             }
         }
+    }
+
+    /// A UDP reply is refused from the moment the visa of this host's request
+    /// stream expires, not only once the sweep has withdrawn the stream. If a
+    /// newer visa takes the stream over (J11), its expiry counts.
+    #[tokio::test(flavor = "local")]
+    async fn test_reply_is_refused_once_the_request_visa_expired() {
+        let txn_mgr = Arc::new(crate::mgmt::txn_mgr::TxnMgr::new());
+        let asm = role_test_assembly();
+        let flow = service_to_client(L3Type::Ipv6, net_defs::ip_number::UDP);
+        let packet = packet_of_flow(&flow, 0);
+        let receive = || receive(&asm, crate::tc::Ip5TupleTc::new(flow, false), &packet);
+
+        let expired = SystemTime::now() - Duration::from_secs(1);
+        let stream = bind_sending_stream(&asm, &txn_mgr, flow.reverse(), true, expired);
+        let refused = Err(vec![FastpathCounterType::ReplyStreamUdpUnrequested]);
+        assert_eq!(receive(), refused);
+
+        let actor = asm.peer_table.get(LOCAL_ACTOR_LINK_ID).unwrap();
+        let pep = actor.pft.get(stream).unwrap();
+        pep.rebind(ForwardingEntry(9, 9), 7001, in_an_hour());
+        assert_eq!(receive(), Ok(()));
     }
 
     /// A visa that does not say which end is the client gets the checks of a
@@ -2813,7 +2879,6 @@ mod test {
     /// a reply stream.
     #[tokio::test(flavor = "local")]
     async fn test_actor_input_records_only_delivered_udp_requests() {
-        use crate::adapter_tables::test::insert_active;
         use crate::defs::FiveTuple;
         use crate::tc::Ip5TupleTc;
         let txn_mgr = Arc::new(crate::mgmt::txn_mgr::TxnMgr::new());
@@ -2855,7 +2920,7 @@ mod test {
             let refused = Err(vec![FastpathCounterType::ReplyStreamUdpUnrequested]);
             assert_eq!(on_reply_stream(), refused);
             assert!(!recorded(&request));
-            insert_active(&asm.elt, &txn_mgr, request.reverse(), true, 1);
+            bind_sending_stream(&asm, &txn_mgr, request.reverse(), true, in_an_hour());
             assert_eq!(on_reply_stream(), Ok(()));
             assert!(!recorded(&request));
         }

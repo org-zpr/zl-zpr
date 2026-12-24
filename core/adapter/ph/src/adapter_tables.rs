@@ -189,15 +189,16 @@ impl EndpointLookupTable {
         self.table.get(five_tuple).map(EltEntryGuard)
     }
 
-    /// Whether this host has a stream bound under a visa for requests for
-    /// exactly this five-tuple.  A pending stream does not count, nor does
-    /// one bound under a visa for replies.
-    pub fn has_active_request(&self, five_tuple: &FiveTuple) -> bool {
-        self.inspect(
-            five_tuple,
-            |entry| matches!(entry, EltEntry::Active(pep) if pep.is_request),
-        )
-        .unwrap_or(false)
+    /// The ID of the stream bound under a visa for requests for exactly this
+    /// five-tuple, if there is one.  A pending stream does not count, nor does
+    /// one bound under a visa for replies.  The visa may have expired: the
+    /// stream's PFT entry has its expiry.
+    pub fn active_request_stream(&self, five_tuple: &FiveTuple) -> Option<StreamId> {
+        self.inspect(five_tuple, |entry| match entry {
+            EltEntry::Active(pep) if pep.is_request => Some(pep.tether_id),
+            _ => None,
+        })
+        .flatten()
     }
 
     pub fn remove(&self, five_tuple: &FiveTuple) -> Result<EltEntry, RemoveError> {
@@ -528,7 +529,7 @@ pub mod test {
         let pep = EltPep::new(CompressionMode::default(), true, 11, None);
         elt.set_active(&ft, pep).unwrap();
         assert!(!elt.remove_active_tether(&ft, 10));
-        assert!(elt.has_active_request(&ft));
+        assert_eq!(elt.active_request_stream(&ft), Some(11));
 
         // The entry's own withdrawal still removes it.
         assert_eq!(elt.remove_by_tether_id(11), Some(ft));
