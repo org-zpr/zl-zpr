@@ -104,6 +104,8 @@ pub enum FastpathCounterType {
     UnknownStreamId,
     BadStructure,
     ClassifierMismatch, // the packet does not match its stream's classifier (zl-zipline#283)
+    ReplyStreamTcpOpening, // a packet that opens a TCP connection, on a stream for replies (zl-zipline#384)
+    ReplyStreamUdpUnrequested, // a UDP packet that answers no request, on a stream for replies (zl-zipline#384)
     OtherError,
 
     TtlExpired,
@@ -238,6 +240,8 @@ impl FastpathCounterType {
             Self::UnknownStreamId => "Unknown Stream ID",
             Self::BadStructure => "Fastpath Bad Structure",
             Self::ClassifierMismatch => "Classifier Mismatch",
+            Self::ReplyStreamTcpOpening => "TCP Openings Dropped (Reply Stream)",
+            Self::ReplyStreamUdpUnrequested => "Unrequested UDP Dropped (Reply Stream)",
             Self::OtherError => "Fastpath Other Error",
 
             Self::TtlExpired => "TTL Reached 0",

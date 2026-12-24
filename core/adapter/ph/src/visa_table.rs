@@ -1109,7 +1109,7 @@ pub mod tests {
     /// A full TCP visa `visa_id` for `source:source_port -> dest:dest_port`
     /// (0 is the wildcard port), with no forwarding PEP and no previous hop,
     /// expiring at `expiration_ms` after the Unix epoch.
-    fn make_tcp_visa(
+    pub(crate) fn make_tcp_visa(
         visa_id: u64,
         source: &Ipv6Addr,
         source_port: u16,
