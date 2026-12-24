@@ -44,6 +44,7 @@ pub mod pcap_writer;
 pub mod peer_table;
 pub mod pki;
 pub mod prelude;
+pub mod request_record;
 pub mod sample_ring;
 pub mod signal_worker;
 pub mod slot_ids;

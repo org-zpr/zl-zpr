@@ -169,29 +169,28 @@ impl Ip5TupleTc {
         Ok(Self::new(five_tuple, is_request))
     }
 
-    /// Does the specified packet body match this classifier.
-    pub fn classify_packet(&self, l3_type: L3Type, body: &[u8]) -> bool {
+    /// The five-tuple of the specified packet body, with the packet's own
+    /// ports, if the packet matches this classifier.
+    pub fn classify_packet(&self, l3_type: L3Type, body: &[u8]) -> Option<defs::FiveTuple> {
         // Derive the 5-tuple from the packet body.  Reject if packet is malformed.
         let mut ft = defs::FiveTuple::default();
-        let Ok(classification) = classifier::classify(&mut ft, body) else {
-            return false;
-        };
+        let classification = classifier::classify(&mut ft, body).ok()?;
 
         // We do not accept fragments non-IP packets.
         if !matches!(
             classification,
             ClassifierResult::OK { .. } | ClassifierResult::UnclassifiedL4
         ) {
-            return false;
+            return None;
         }
 
         // The classifier guesses the L3 type from the packet body; confirm it matches
         // the claimed L3 type from the upper layer.
         if ft.l3_type != l3_type {
-            return false;
+            return None;
         }
 
-        self.classify_5t(&ft)
+        self.classify_5t(&ft).then_some(ft)
     }
 
     /// Does a packet with the specified 5-tuple match this classifier.

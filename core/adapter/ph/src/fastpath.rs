@@ -688,12 +688,19 @@ impl FastpathWorker {
         }
 
         // Deliver only what this stream's classifier admits (see above).
-        if !pep
+        let Some(five_tuple) = pep
             .tc
             .classify_packet(pep.tc.five_tuple().l3_type, pkt.body())
-        {
+        else {
             drop(pep);
             return self.drop_and_count(pkt, FastpathCounterType::ClassifierMismatch);
+        };
+
+        // Every check has passed. Record a UDP request before it is delivered,
+        // so that the bind of its reply finds it (zl-zipline#384). Keep this
+        // last: a dropped packet must never be recorded.
+        if pep.tc.is_request() && five_tuple.l4_protocol == net_defs::ip_number::UDP {
+            self.asm.received_udp_requests.record(&five_tuple);
         }
 
         // queue decapsulated packet for send to actor
@@ -2418,6 +2425,94 @@ mod test {
                 worker.actor_input_q.is_empty(),
                 "{desc}: nothing is delivered"
             );
+        }
+    }
+
+    /// What [actor_input_records_a_request] delivers a packet on.
+    #[derive(Clone, Copy)]
+    struct Delivery {
+        /// The role of the stream.
+        is_request: bool,
+        /// Whether the stream's classifier has the client's port as a
+        /// wildcard, as a visa from the visa service has.
+        wildcard_client_port: bool,
+        /// Whether the packet arrives intact.
+        intact: bool,
+    }
+
+    /// Deliver the `desc` test packet through `actor_input` as `delivery`
+    /// says, and return whether the reply to it is then on record
+    /// ([crate::request_record]). Checks that an intact packet is delivered
+    /// and any other dropped.
+    fn actor_input_records_a_request(desc: &str, delivery: Delivery) -> bool {
+        use crate::adapter_tables::DltPep;
+        use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+        use crate::tc::Ip5TupleTc;
+        let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
+        let (_, body) = compress::tests::TEST_CASES
+            .iter()
+            .find(|(d, _)| *d == desc)
+            .unwrap();
+        let mut tuple = crate::defs::FiveTuple::default();
+        classifier::classify(&mut tuple, body).unwrap();
+        let mut admitted = tuple;
+        if delivery.wildcard_client_port {
+            admitted.src_port = 0;
+        }
+        let pep = DltPep::new(Ip5TupleTc::new(admitted, delivery.is_request), None);
+        let compression_mode = pep.tc.compression_mode();
+        let tether_id = asm.dlt.insert(pep).unwrap();
+
+        let mut pkt = Packet::new(
+            Box::new([0u8; PACKET_BUFFER_SIZE]),
+            config::DEFAULT_MESSAGE_HEADROOM,
+        );
+        pkt.put(*body);
+        let mut micv = *blake3::hash(pkt.body()).as_bytes();
+        if !delivery.intact {
+            micv[0] ^= 1;
+        }
+        compress::compress(compression_mode, tuple.l3_type, tuple.l4_protocol, &mut pkt);
+        pkt.put(&micv[..zdp::ZDP_A2A_MAC_SIZE]);
+        pkt.alloc_zeroed_header::<zdp::ZdpA2aHeader>().a2a_said = 0;
+
+        let mut worker = test_worker(asm.clone());
+        worker.actor_input(tether_id, pkt);
+        assert_eq!(worker.actor_input_q.len(), usize::from(delivery.intact));
+        asm.received_udp_requests.take(&tuple.reverse())
+    }
+
+    /// A UDP packet delivered on a request stream is recorded under its exact
+    /// reply, with the client's real port even where the stream's classifier
+    /// has a wildcard. Nothing else is: not a dropped packet, not one on a
+    /// reply stream, not a TCP or ICMP packet.
+    #[tokio::test(flavor = "local")]
+    async fn test_actor_input_records_only_delivered_udp_requests() {
+        const UDP: &str = "UDP (NTP)";
+        let request = Delivery {
+            is_request: true,
+            wildcard_client_port: true,
+            intact: true,
+        };
+        let exact_ports = Delivery {
+            wildcard_client_port: false,
+            ..request
+        };
+        let reply = Delivery {
+            is_request: false,
+            ..request
+        };
+        let dropped = Delivery {
+            intact: false,
+            ..request
+        };
+
+        assert!(actor_input_records_a_request(UDP, request));
+        assert!(actor_input_records_a_request(UDP, exact_ports));
+        assert!(!actor_input_records_a_request(UDP, dropped));
+        assert!(!actor_input_records_a_request(UDP, reply));
+        for not_udp in ["TCP mid-stream (TLS)", "ICMP Echo (ping) request"] {
+            assert!(!actor_input_records_a_request(not_udp, exact_ports));
         }
     }
 
