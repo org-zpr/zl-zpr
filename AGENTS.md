@@ -130,3 +130,18 @@ Three rules that apply to every task above:
 - **A change to what policy can express usually spans three components** --
   the grammar and compiler in `compiler/`, the schema in `policy/`, and the
   evaluator in `visaservice/`. See `docs/LAYOUT.md`.
+
+
+## Agent skills
+
+### Issue tracker
+
+GitHub issues in the private `org-zpr/zl-zipline`, never in this repository; `skills/zpr/SKILL.md` governs the workflow. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default labels; `ready-for-agent` means fully specified, not approved to start. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `docs/TERMINOLOGY.md` is the glossary and `docs/DECISIONS.md` indexes the decisions. See `docs/agents/domain.md`.
