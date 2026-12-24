@@ -791,9 +791,6 @@ is kept (`EvalContext::approve_connection`).
   past result cannot justify itself. An actor that matches nothing may stay only
   as an adapter that provides no service (operator decision, 2026-12-24).
 
-The contracts on these functions are proven with Verus; they and their
-assumptions are in `libeval/src/verus_specs.rs`.
-
 ### Expired and undeclared attributes
 
 An expired attribute is indeterminate: it cannot satisfy an allow condition
@@ -852,6 +849,34 @@ final result. **It is a scaffold and not yet implemented** — `over` clauses
 (ZPL link constraints) therefore do not yet reach a route-aware verdict inside
 `libeval`, though the visa service does check routability through the topology
 manager.
+
+### What is proven
+
+These functions are proven with Verus to match the contracts written on them,
+for every policy, actor and packet:
+
+| Function | Proven |
+|---|---|
+| `EvalContext::eval_request` | Every matching deny wins, else every matching allow, else no match. An expired or unvouched attribute never helps an allow, and still fires a deny. |
+| `EvalContext::approve_connection` | The role and services are exactly what the matching join policies give. An address the peer only asked for is kept only if a matching join policy pins it. The actor always has an identity key and records the policy's version. |
+| `EvalContext::approve_connected` | True exactly if policy still gives the actor its role and every service it provides. |
+| `Policy::join_services_for_role` | Exactly the services policy grants an actor of that role. |
+
+**Proven means "matches the contract", not "secure".** The contracts state the
+rules this document describes. If a rule is wrong, the proof holds and the
+decision is still wrong.
+
+Not proven:
+
+- The ports and addresses of a visa (`EvalContext::visa_info_for_hit`), policy
+  loading, and the index of node addresses (`Policy::node_cn_for_addr`).
+- Anything in `vs`, in the nodes or in the compiler.
+- That a decision uses a fresh reading of the clock.
+- That two actors never share a fallback identity: it is a 64-bit hash.
+
+The proofs also assume what `libeval/trusted.txt` lists: mostly getters, the
+clock, log messages, and the functions that change an `Actor`, which have unit
+tests. How to work with the proofs: `visaservice/libeval/AGENTS.md`.
 
 ---
 
@@ -2436,6 +2461,23 @@ through it. The decisions:
   requester gets an error, and the request arena keeps serving. Before, it took
   the whole service down (`launch_arena`, which also says what happens if the
   panic poisoned a shared lock).
+
+### The evaluator's decisions are proven in place (Verus)
+
+Every issuance and join decision goes through `libeval`, so an error there is a
+security hole that tests may not hit. Operator decisions, 2026-12-23 and
+2026-12-24:
+
+- **The proof is on the code that ships**, with Verus, not on a model or a
+  copy. A model can drift from the code, and nothing would notice.
+- **A contract or an assumption changes only with the operator's approval.** The
+  contracts are the specification. If whoever changes the code may also change
+  the contract to fit, the proof guarantees nothing.
+- **CI checks the proofs on every PR** (the `proof` job), the list of
+  assumptions included.
+
+The cost: the `vstd` dependency, a pinned Verus release with its own Rust
+version, and index loops where the verifier needs them.
 
 ### Deferred
 

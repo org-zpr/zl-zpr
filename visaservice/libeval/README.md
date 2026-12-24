@@ -81,7 +81,7 @@ match partial {
 
 ## Supported Protocols
 
-- **TCP** -- Port-based matching with SYN/ACK flag awareness.
+- **TCP** -- Port-based matching. TCP flags are not looked at.
 - **UDP** -- Port-based matching.
 - **ICMPv6** -- Type/code matching (source port = ICMP type, dest port = ICMP
   code).
@@ -92,3 +92,9 @@ match partial {
 ```bash
 make all
 ```
+
+
+## Proofs
+
+The decisions of `EvalContext` are formally proven with Verus. `./verify.sh`
+checks the proofs. Read [`AGENTS.md`](AGENTS.md) before changing this crate.

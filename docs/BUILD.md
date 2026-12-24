@@ -117,8 +117,9 @@ each deliberately wrong example (`pdd_refute` in the sources). A change to
 script's header says how to write the list again. The first run
 downloads the pinned Verus release and installs the Rust version it runs on,
 which is not the one in `rust-toolchain.toml`. If a proof fails, either the
-change breaks a contract or the proof needs a new hint; don't weaken a contract
-to make it pass. To move to another Verus release, change the versions at the top
+change breaks a contract or the proof needs a new hint. A contract or an
+assumption changes only with the operator's approval; the rules are in
+`visaservice/libeval/AGENTS.md`. To move to another Verus release, change the versions at the top
 of the script and `vstd` in `visaservice/libeval/Cargo.toml` together.
 
 ### Component make targets
