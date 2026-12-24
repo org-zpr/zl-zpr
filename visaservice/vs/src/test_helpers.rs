@@ -1123,6 +1123,45 @@ pub async fn build_sweep_asm_on(asm: Assembly, with_link: bool) -> (Arc<Assembly
     (Arc::new(asm), node_a)
 }
 
+/// Build an assembly with one node and two adapters docked at it: `::4000::a`
+/// offers `svc:ssh`, `::4000::b` offers `svc:web`. Visa requests go to
+/// `vreq_tx`. Under a policy that opens both services (TCP 22 and 80), a packet
+/// from b's port 80 to a's port 22 can be a reply from `svc:web` or a request to
+/// `svc:ssh` ([web_to_ssh_packet]). Returns the assembly and the node.
+pub async fn build_ssh_and_web_asm(
+    vreq_tx: Option<tokio::sync::mpsc::Sender<crate::visareq_worker::VisaRequestJob>>,
+) -> (Arc<Assembly>, IpAddr) {
+    let asm = crate::assembly::tests::new_assembly_for_tests(vreq_tx).await;
+    let node: IpAddr = "fd5a:5052:3000::1".parse().unwrap();
+    asm.actor_mgr
+        .add_node(
+            &make_node_actor_defexp("fd5a:5052:3000::1", "na", "10.0.0.1:1"),
+            false,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    asm.topo_mgr.add_node(node).unwrap();
+    for (addr, service, cn) in [
+        ("fd5a:5052:4000::a", "svc:ssh", "src"),
+        ("fd5a:5052:4000::b", "svc:web", "dst"),
+    ] {
+        let host = make_actor_with_services_defexp(ROLE_ADAPTER, addr, &[service], cn);
+        asm.actor_mgr
+            .add_adapter_via_node(&host, &node, &Default::default())
+            .await
+            .unwrap();
+    }
+    (Arc::new(asm), node)
+}
+
+/// The packet of [build_ssh_and_web_asm]; `opening` says whether it opens a connection.
+pub fn web_to_ssh_packet(opening: bool) -> PacketDesc {
+    let mut pdesc = PacketDesc::new_tcp("fd5a:5052:4000::b", "fd5a:5052:4000::a", 80, 22).unwrap();
+    pdesc.opening = opening;
+    pdesc
+}
+
 // ---- transit fixtures (zl-zipline#255) ----
 
 /// The third node of [build_transit_asm]: linked to both sweep nodes, so the only

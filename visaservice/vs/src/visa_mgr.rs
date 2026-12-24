@@ -239,7 +239,8 @@ pub enum VisaRecheck {
     SkipUnresolvedActor,
     /// Still allowed and the selected route is unchanged.
     AllowSameRoute,
-    /// Denied, or allowed but the selected route changed -- revoke.
+    /// Denied, allowed only in the other role, or allowed but the selected route
+    /// changed -- revoke.
     Revoke,
 }
 
@@ -299,8 +300,9 @@ fn path_from_ingress(
 ///
 /// A bootstrap visa ([BOOTSTRAP_VISA_ZPL]) is judged against the relay's
 /// peering alone (`visa_bootstrap::bootstrap_visa_authorized`). Any other is
-/// revoked if policy denies it now, or allows it on a route other than its
-/// stored path.
+/// kept only if policy still allows its packet in the visa's own role
+/// (`metadata.direction`: for requests or for replies), and on its stored
+/// path. An allow in the other role does not count: it would give another visa.
 ///
 /// ## Errors
 /// An evaluation error, or the error of `actor_at`.
@@ -322,6 +324,8 @@ pub(crate) fn visa_verdict(
         );
     }
     // TODO: comm_flags is not persisted; for now default to BiDirectional.
+    // Nor is `opening`: it is a fact of one packet, and the visa covers a whole
+    // flow. The visa's direction, checked below, decides instead.
     let pkt = PacketDesc {
         five_tuple: metadata.five_tuple.clone(),
         comm_flags: CommFlag::BiDirectional,
@@ -334,7 +338,7 @@ pub(crate) fn visa_verdict(
     };
 
     let policy = psnap.policy_arc();
-    let (hits, default_route, src_dock) =
+    let (mut hits, default_route, src_dock) =
         match evaluate_against_policy(asm, &src, &dst, &src_zpr, &dst_zpr, &pkt, &policy)? {
             PolicyOutcome::Allow {
                 hits,
@@ -346,6 +350,12 @@ pub(crate) fn visa_verdict(
             } => (hits, default_route, src_dock),
             PolicyOutcome::Deny(_) => return Ok(VisaRecheck::Revoke),
         };
+
+    // Only a rule that allows the packet in the visa's own role keeps the visa.
+    hits.retain(|hit| hit.direction == metadata.direction);
+    if hits.is_empty() {
+        return Ok(VisaRecheck::Revoke);
+    }
 
     // Still allowed: revoke iff the newly-selected route differs from the
     // stored path. Derive the new path exactly as create_visa did so the
@@ -1247,8 +1257,9 @@ impl VisaMgr {
     /// ### returns
     /// - `SkipUnresolvedActor` = an actor could not be resolved (skip, don't bump)
     /// - `AllowSameRoute` = still allowed on the same route
-    /// - `Revoke` = denied, or allowed but the selected route changed. Denial
-    ///   already folds in an undocked endpoint or missing route.
+    /// - `Revoke` = denied, allowed only in the other role, or allowed but the
+    ///   selected route changed. Denial already folds in an undocked endpoint or
+    ///   missing route.
     ///
     /// A still-allowed visa whose newly-selected route differs from the stored
     /// `metadata.path` is treated as a revoke: rather than migrate a single visa

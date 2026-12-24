@@ -9,7 +9,7 @@ src/eval.rs: #[verifier::external_body] fn empty_policy() -> (ctx: EvalContext)
 src/eval.rs: #[verifier::external_body] fn host(color: Color, expired: bool) -> (actor: Actor)
 src/eval.rs: #[verifier::external_body] fn no_authenticated_claims() -> EvalError {
 src/eval.rs: #[verifier::external_body] fn node_policy(pinned: bool) -> (ctx: EvalContext)
-src/eval.rs: #[verifier::external_body] fn request(number: u8, from: u16, to: u16) -> (request: PacketDesc)
+src/eval.rs: #[verifier::external_body] fn packet(number: u8, from: u16, to: u16, opens: bool) -> (request: PacketDesc)
 src/eval_log.rs: #[verifier::external_body] pub(crate) fn address_scrubbed(count: usize) {
 src/eval_log.rs: #[verifier::external_body] pub(crate) fn claim_dropped(error: &AttributeError) {
 src/eval_log.rs: #[verifier::external_body] pub(crate) fn condition_lapsed(key: &str) {
@@ -59,6 +59,7 @@ src/verus_specs.rs: pub assume_specification[ Attribute::get_key ](attr: &Attrib
 src/verus_specs.rs: pub assume_specification[ Attribute::get_value ](attr: &Attribute) -> (values: &[String])
 src/verus_specs.rs: pub assume_specification[ Attribute::is_expired_at ](attr: &Attribute, now: SystemTime) -> (expired: bool)
 src/verus_specs.rs: pub assume_specification[ PacketDesc::dest_port ](request: &PacketDesc) -> (port: u16)
+src/verus_specs.rs: pub assume_specification[ PacketDesc::opening ](request: &PacketDesc) -> (opens: bool)
 src/verus_specs.rs: pub assume_specification[ PacketDesc::protocol ](request: &PacketDesc) -> (number: u8)
 src/verus_specs.rs: pub assume_specification[ PacketDesc::source_port ](request: &PacketDesc) -> (port: u16)
 src/verus_specs.rs: pub assume_specification[ Policy::com_policies ](policy: &Policy) -> (rules: &[CPolicy])
@@ -79,6 +80,7 @@ src/verus_specs.rs: pub uninterp spec fn is_address_text(text: Seq<char>) -> boo
 src/verus_specs.rs: pub uninterp spec fn join_conds(join: JPolicy) -> Seq<AttrExp>;
 src/verus_specs.rs: pub uninterp spec fn join_grants(join: JPolicy) -> Seq<String>;
 src/verus_specs.rs: pub uninterp spec fn join_makes_node(join: JPolicy) -> bool;
+src/verus_specs.rs: pub uninterp spec fn opening(request: PacketDesc) -> bool;
 src/verus_specs.rs: pub uninterp spec fn policy_identity_keys(policy: Policy) -> Seq<Seq<char>>;
 src/verus_specs.rs: pub uninterp spec fn policy_joins(policy: Policy) -> Seq<JPolicy>;
 src/verus_specs.rs: pub uninterp spec fn policy_rules(policy: Policy) -> Seq<CPolicy>;

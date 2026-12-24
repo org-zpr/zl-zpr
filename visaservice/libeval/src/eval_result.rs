@@ -12,7 +12,8 @@ pub enum PartialEvalResult {
     /// Denied no matter what route, can proceed without further eval.
     Deny(FinalDeny),
 
-    /// Allowed no matter what route, can proceed without further eval.
+    /// Allowed no matter what route, can proceed without further eval. The hits as
+    /// requests come first, then those as replies, in policy order within each.
     AllowWithoutRoute(Vec<Hit>),
 
     /// Needs further evaluation.
@@ -23,7 +24,8 @@ pub enum PartialEvalResult {
 /// over a route.
 ///
 /// Note that this does not select a winner when where are multiple
-/// policy hits.  The hits are returned in policy order.
+/// policy hits.  The hits are returned in the order of the partial result:
+/// requests first, then replies, in policy order within each.
 #[derive(Debug)]
 pub enum FinalEvalResult {
     /// All matching allow permissions are returned.
@@ -57,7 +59,14 @@ pub struct Signal {
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Direction {
+    /// A request: the packet goes from the client to the service.
     Forward,
+
+    /// A reply: the packet goes from the service to the client. It is permission
+    /// for the server to answer the client, not to open a flow to it. The evaluator
+    /// refuses a packet that opens a TCP connection; a UDP packet doesn't show
+    /// whether it starts a flow, so it is allowed as a reply. In both cases the
+    /// receiving Zode has the last word.
     Reverse,
 }
 
