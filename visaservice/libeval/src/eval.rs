@@ -3123,6 +3123,92 @@ mod join_spots {
         runtime_assert(matches!(ctx.approve_connected(&node), Ok(false)));
     }
 
+    /// The CN alone meets the one join policy. The address alone doesn't.
+    proof fn lemma_node_refresh(policy: Policy, cn: Attribute, address: Attribute)
+        requires
+            is_node_policy(policy, false),
+            is_claim(cn, key::CN@, NODE_CN@), is_claim(address, key::ZPR_ADDR@, NODE_ADDR@),
+        ensures
+            some_makes_node(seq![policy_joins(policy)[0]]),
+            some_grants(seq![policy_joins(policy)[0]], "web"@),
+            seq![policy_joins(policy)[0]].filter(|jp: JPolicy| !join_makes_node(jp)).len() == 0,
+            forall|now: int| #[trigger] clock_read(now) ==> {
+                &&& joins_matched(policy_joins(policy), seq![cn].to_set(), vouched_sources(policy), now)
+                    == seq![policy_joins(policy)[0]]
+                &&& joins_matched(policy_joins(policy), seq![address].to_set(), vouched_sources(policy), now).len() == 0
+            },
+    {
+        reveal_strlit("zpr.addr");
+        reveal_strlit("device.zpr.adapter.cn");
+        assert(key::CN@.len() != key::ZPR_ADDR@.len());
+        let (join, vouched) = (policy_joins(policy)[0], vouched_sources(policy));
+        assert(seq![join][0] == join);
+        assert(join_grants(join)[0]@ == "web"@);
+        reveal_with_fuel(Seq::filter, 2);
+        assert(seq![cn][0] == cn);
+        assert(texts(join_conds(join)[0].value@) =~= texts(attr_values(cn)));
+        assert forall|now: int| #[trigger] clock_read(now) implies {
+            &&& joins_matched(policy_joins(policy), seq![cn].to_set(), vouched, now) == seq![join]
+            &&& joins_matched(policy_joins(policy), seq![address].to_set(), vouched, now).len() == 0
+        } by {
+            assert(seq![cn].to_set().contains(cn));
+            assert(join_cond_met(join_conds(join)[0], seq![cn].to_set(), vouched, now));
+            assert(join_met(join, seq![cn].to_set(), vouched, now));
+            assert(joins_matched(policy_joins(policy), seq![cn].to_set(), vouched, now) =~= seq![join]);
+            assert(!join_cond_met(join_conds(join)[0], seq![address].to_set(), vouched, now));
+            assert(!join_met(join, seq![address].to_set(), vouched, now));
+        }
+    }
+
+    /// pdd_spot: a refresh grants the node policy's service to a node that still matches it. An adapter that matches
+    /// it gets nothing from it, and neither does a node that no longer matches.
+    #[test]
+    fn spot_refresh_by_role() {
+        let ctx = node_policy(false);
+        let (cn, address) = ([cn_claim()], [address_claim()]);
+        proof {
+            assert(cn@ =~= seq![cn[0]] && address@ =~= seq![address[0]]);
+            lemma_node_refresh(ctx.spec_policy(), cn[0], address[0]);
+        }
+        let mut actor = Actor::new();
+        actor.set_services(ctx.policy.join_services_for_role(cn.as_slice(), true));
+        runtime_assert(actor.provides("web"));
+        actor.set_services(ctx.policy.join_services_for_role(cn.as_slice(), false));
+        runtime_assert(!actor.provides("web"));
+        actor.set_services(ctx.policy.join_services_for_role(address.as_slice(), true));
+        runtime_assert(!actor.provides("web"));
+    }
+
+    /// pdd_refute: the contract doesn't grant an adapter the service of a node policy.
+    #[cfg(pdd_refute = "node_service_for_adapter")]
+    #[test]
+    fn refute_node_service_for_adapter() {
+        let ctx = node_policy(false);
+        let (cn, address) = ([cn_claim()], [address_claim()]);
+        proof {
+            assert(cn@ =~= seq![cn[0]] && address@ =~= seq![address[0]]);
+            lemma_node_refresh(ctx.spec_policy(), cn[0], address[0]);
+        }
+        let mut actor = Actor::new();
+        actor.set_services(ctx.policy.join_services_for_role(cn.as_slice(), false));
+        runtime_assert(actor.provides("web")); // must fail: node_service_for_adapter
+    }
+
+    /// pdd_refute: the contract doesn't let a node keep a service when it matches no node policy.
+    #[cfg(pdd_refute = "lapsed_node_keeps_service")]
+    #[test]
+    fn refute_lapsed_node_keeps_service() {
+        let ctx = node_policy(false);
+        let (cn, address) = ([cn_claim()], [address_claim()]);
+        proof {
+            assert(cn@ =~= seq![cn[0]] && address@ =~= seq![address[0]]);
+            lemma_node_refresh(ctx.spec_policy(), cn[0], address[0]);
+        }
+        let mut actor = Actor::new();
+        actor.set_services(ctx.policy.join_services_for_role(address.as_slice(), true));
+        runtime_assert(actor.provides("web")); // must fail: lapsed_node_keeps_service
+    }
+
     /// pdd_refute: the contract doesn't let an address through that no join policy pins.
     #[cfg(pdd_refute = "unpinned_address_kept")]
     #[test]

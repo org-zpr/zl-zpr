@@ -117,9 +117,13 @@ for name in $wrong; do
   cfgs+=(--cfg "pdd_refute=\"$name\"")
 done
 run_verus -- "${cfgs[@]}" || true
-# Where the errors are, and where they must be, as file:line.
-grep -rnE '// must fail: ' src tests | cut -d: -f1,2 | sed "s|^|$(git rev-parse --show-prefix)|" | sort >"$work/expected"
-awk '/^error/ && !/^error: could not compile/ { what = $0; getline; print ($1 == "-->" ? $2 : what) }' "$log" |
+# The errors there must be, and those there are: what, and where as file:line.
+# `runtime_assert` requires its argument to be true, so that is the error of an
+# assertion that doesn't hold. Any other error, such as one of the compiler,
+# says nothing about the example.
+prefix="error: precondition not satisfied at $(git rev-parse --show-prefix)"
+grep -rnE 'runtime_assert\(.*// must fail: ' src tests | cut -d: -f1,2 | sed "s|^|$prefix|" | sort >"$work/expected"
+awk '/^error/ && !/^error: could not compile/ { what = $0; getline; print what " at " ($1 == "-->" ? $2 : "?") }' "$log" |
   sed -E 's/:[0-9]+$//' | sort -u >"$work/found"
 if ! diff -u "$work/expected" "$work/found"; then
   cat "$log"

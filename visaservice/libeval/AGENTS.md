@@ -52,7 +52,7 @@ item already on it goes unnoticed by the script, so look for it in review.
   the contracts alone, and `cargo test` runs it on the real code.
 - `/// pdd_refute:` marks a wrong example. It shows that the contracts rule out
   a wrong answer. Give the test `#[cfg(pdd_refute = "<name>")]`, and end the
-  line of the one assertion that must fail with `// must fail: <name>`.
+  line of the one `runtime_assert` that must fail with `// must fail: <name>`.
   `verify.sh` fails if the verifier rejects anything else, or accepts it.
 
 A new or changed contract needs both kinds.
