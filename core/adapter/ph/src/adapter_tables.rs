@@ -189,6 +189,17 @@ impl EndpointLookupTable {
         self.table.get(five_tuple).map(EltEntryGuard)
     }
 
+    /// Whether this host has a stream bound under a visa for requests for
+    /// exactly this five-tuple.  A pending stream does not count, nor does
+    /// one bound under a visa for replies.
+    pub fn has_active_request(&self, five_tuple: &FiveTuple) -> bool {
+        self.inspect(
+            five_tuple,
+            |entry| matches!(entry, EltEntry::Active(pep) if pep.is_request),
+        )
+        .unwrap_or(false)
+    }
+
     pub fn remove(&self, five_tuple: &FiveTuple) -> Result<EltEntry, RemoveError> {
         let (_, entry) = self.table.remove(five_tuple).ok_or(RemoveError::NotFound)?;
 
@@ -388,11 +399,13 @@ pub mod test {
     }
 
     /// Insert an Active ELT entry for `five_tuple` bound to `tether_id`,
-    /// going through the real Pending -> Active lifecycle.
-    fn insert_active(
+    /// under a visa for requests if `is_request`, going through the real
+    /// Pending -> Active lifecycle.
+    pub fn insert_active(
         elt: &EndpointLookupTable,
         txn_mgr: &Arc<TxnMgr>,
         five_tuple: FiveTuple,
+        is_request: bool,
         tether_id: StreamId,
     ) {
         let txn = txn_mgr.try_open().unwrap();
@@ -400,7 +413,7 @@ pub mod test {
             .unwrap();
         elt.set_active(
             &five_tuple,
-            EltPep::new(CompressionMode::default(), false, tether_id, None),
+            EltPep::new(CompressionMode::default(), is_request, tether_id, None),
         )
         .unwrap();
     }
@@ -414,8 +427,8 @@ pub mod test {
         let txn_mgr = Arc::new(TxnMgr::new());
         let ft_a = five_tuple(1000);
         let ft_b = five_tuple(2000);
-        insert_active(&elt, &txn_mgr, ft_a, 10);
-        insert_active(&elt, &txn_mgr, ft_b, 20);
+        insert_active(&elt, &txn_mgr, ft_a, false, 10);
+        insert_active(&elt, &txn_mgr, ft_b, false, 20);
 
         assert_eq!(elt.remove_by_tether_id(10), Some(ft_a));
         assert!(elt.get(&ft_a).is_none(), "matched entry must be removed");
@@ -428,7 +441,7 @@ pub mod test {
         let elt = EndpointLookupTable::new();
         let txn_mgr = Arc::new(TxnMgr::new());
         let ft = five_tuple(1000);
-        insert_active(&elt, &txn_mgr, ft, 10);
+        insert_active(&elt, &txn_mgr, ft, false, 10);
 
         assert_eq!(elt.remove_by_tether_id(99), None);
         assert!(elt.get(&ft).is_some(), "non-matching entry must survive");
