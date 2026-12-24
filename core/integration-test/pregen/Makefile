@@ -4,7 +4,7 @@ HERE := $(dir $(lastword $(MAKEFILE_LIST)))
 ZPLC ?= $(abspath $(HERE)../../../target/debug/zplc)
 KEY := zpr-rsa-key.pem
 
-OBJS := oidc-file-interplay.bin2 attr-query.bin2 zodes-policy-reauth.bin2 zodes-policy-reauth-no-zb.bin2 zodes-policy-reauth-no-zc.bin2 zodes.bin2 zodes-unlinked.bin2 zodes-pair.bin2 zodes-direct.bin2 zodes-nat.bin2 zodes-login.bin2 zodes-rejoin.bin2 zodes-ping.bin2
+OBJS := oidc-file-interplay.bin2 attr-query.bin2 zodes-policy-reauth.bin2 zodes-policy-reauth-no-zb.bin2 zodes-policy-reauth-no-zc.bin2 zodes.bin2 zodes-unlinked.bin2 zodes-pair.bin2 zodes-direct.bin2 zodes-nat.bin2 zodes-login.bin2 zodes-rejoin.bin2 zodes-ping.bin2 zodes-visa-role.bin2
 
 info:
 	@echo Makefile to help with compiling the ZPR policies
@@ -128,3 +128,8 @@ zodes-policy-reauth-no-zc.bin2: zodes-policy-reauth-no-zc.zplc zodes-policy-reau
 # whose RSA authentication key is checked in like zb's and zc's.
 zodes-ping.bin2: zodes-ping.zplc zodes-ping.zpl zb-rsa-pubkey.pem zc-rsa-pubkey.pem zd-rsa-pubkey.pem
 	$(ZPLC) -c zodes-ping.zplc -k $(KEY) -f v2 -o $@ zodes-ping.zpl
+
+# Visa-role fixture: zodes-pair's topology, with TCP and UDP services on zb
+# and zc.
+zodes-visa-role.bin2: zodes-visa-role.zplc zodes-visa-role.zpl zb-rsa-pubkey.pem zc-rsa-pubkey.pem
+	$(ZPLC) -c zodes-visa-role.zplc -k $(KEY) -f v2 -o $@ zodes-visa-role.zpl
