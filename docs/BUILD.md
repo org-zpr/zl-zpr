@@ -102,6 +102,25 @@ cargo build --workspace --locked
 make test
 ```
 
+After a change in `visaservice/libeval`, also check its proofs (Linux x86-64
+only):
+
+```bash
+visaservice/libeval/verify.sh
+```
+
+It checks that the assumptions behind the proofs are the ones listed in
+`trusted.txt`, checks the contracts written on the evaluator's functions with
+[Verus](https://github.com/verus-lang/verus), then checks that Verus rejects
+each deliberately wrong example (`pdd_refute` in the sources). A change to
+`trusted.txt` changes what the proofs take on trust, so review it as such; the
+script's header says how to write the list again. The first run
+downloads the pinned Verus release and installs the Rust version it runs on,
+which is not the one in `rust-toolchain.toml`. If a proof fails, either the
+change breaks a contract or the proof needs a new hint; don't weaken a contract
+to make it pass. To move to another Verus release, change the versions at the top
+of the script and `vstd` in `visaservice/libeval/Cargo.toml` together.
+
 ### Component make targets
 
 Each component keeps a `Makefile` that runs cargo for **its own crates only**
@@ -155,6 +174,7 @@ own run and must be shown green. Its jobs:
 | `dashboard` | `go test` and `make build` in `visaservice/zpr-dashboard` |
 | `integration` | every top-level `core/integration-test/*-test.sh`, one runner per script, against debug binaries built once by `integration-build` (and a security-testing `ph` for `a2a-pubkey-test.sh`). The list comes from the glob, so a new script runs without a workflow change |
 | `zpr-dev` | `cargo test -p zpr-dev` |
+| `proof` | `visaservice/libeval/verify.sh`: the Verus proofs of the policy evaluator |
 
 `.github/workflows/release.yml` runs on a pushed `v<major>.<minor>.<patch>`
 tag: it builds `zplc` and `zpdump` for `x86_64-unknown-linux-gnu` and publishes

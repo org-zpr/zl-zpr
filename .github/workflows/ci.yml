@@ -11,6 +11,7 @@
 #   dashboard    the visa service's Go dashboard
 #   integration  the netns integration scripts, one runner each
 #   zpr-dev      the zpr-dev tool's tests
+#   proof        the Verus proofs of the policy evaluator, libeval
 #
 # macOS and Windows build only the crates that ship there (`-p`), never the
 # whole workspace: most members are Linux-only.
@@ -397,3 +398,22 @@ jobs:
 
     - name: Test
       run: cargo test --locked -p zpr-dev
+
+  # The script pins Verus by checksum and installs the Rust it runs on. No
+  # build cache: a proof is always checked from scratch, which takes minutes.
+  proof:
+    name: Proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v7
+
+    # libeval's dependency zpr builds the schemas with capnp.
+    - name: Install capnp
+      timeout-minutes: 5
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y capnproto
+
+    - name: Check the proofs of libeval
+      run: visaservice/libeval/verify.sh
