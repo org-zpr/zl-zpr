@@ -151,7 +151,12 @@ pub fn install_tether(
         }
     };
 
-    let pep = EltPep::new(tc.compression_mode(), tether_id, a2a_shared_secret);
+    let pep = EltPep::new(
+        tc.compression_mode(),
+        tc.is_request(),
+        tether_id,
+        a2a_shared_secret,
+    );
 
     let Ok(initial_packet) = asm.elt.set_active(&five_tuple, pep) else {
         // The only way for a transaction to have exited pending (i.e.,
@@ -213,5 +218,63 @@ pub fn deny_tether(
     match asm.elt.remove(&five_tuple) {
         Ok(_) => Ok(()),
         Err(_) => Err(InstallTetherError::NoSuchTransaction),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter_tables::EltEntry;
+    use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
+    use crate::defs::FiveTuple;
+    use crate::mgmt::core::new_heap_packet;
+
+    /// The role in the classifier the node sends reaches the receiving table
+    /// (DLT) unchanged.
+    #[tokio::test(flavor = "local")]
+    async fn test_bind_egress_stream_keeps_the_role() {
+        for is_request in [false, true] {
+            // The response to the node goes over the hairpin.
+            let (hairpin_tx, _hairpin_rx) = tokio::sync::mpsc::channel(8);
+            let mut builder = TestAssemblyBuilder::new();
+            builder.mgmt_hairpin_dispatch = Some(queues::MgmtHairpinDispatch::new(hairpin_tx));
+            let asm = Arc::new(create_assembly(builder));
+            let (_actor, dock) = asm
+                .peer_table
+                .insert_internal_peer_pair(|_, _| std::future::pending());
+            let tc = tc::Ip5TupleTc::new(FiveTuple::default(), is_request);
+
+            bind_egress_stream(&asm, dock, 7, tc, None);
+
+            // The first tether ID a fresh table gives out.
+            let tether_id = crate::adapter_tables::DltSlotIds::new().id(0).get();
+            let pep = asm.dlt.get(tether_id).expect("the stream is bound");
+            assert_eq!(pep.tc.is_request(), is_request);
+        }
+    }
+
+    /// The role in the classifier the node answers with reaches the sending
+    /// table (ELT) unchanged.
+    #[tokio::test(flavor = "local")]
+    async fn test_install_tether_keeps_the_role() {
+        for is_request in [false, true] {
+            // The flow's first packet, held until now, is queued again.
+            let (requeue_tx, _requeue_rx) = crate::packet_queue::packet_queue(8);
+            let mut builder = TestAssemblyBuilder::new();
+            builder.actor_output_requeue = Some(queues::ActorOutputRequeue::new([requeue_tx]));
+            let asm = Arc::new(create_assembly(builder));
+            let txn_mgr = Arc::new(txn_mgr::TxnMgr::new());
+            let txn = txn_mgr.try_open().unwrap();
+            let five_tuple = FiveTuple::default();
+            asm.elt
+                .insert_pending(five_tuple, new_heap_packet(), &txn)
+                .unwrap();
+            let tc = tc::Ip5TupleTc::new(five_tuple, is_request);
+
+            install_tether(&asm, &txn, 42, tc, None).unwrap();
+
+            let entry = asm.elt.get(&five_tuple).expect("the stream is bound");
+            assert!(matches!(&*entry, EltEntry::Active(pep) if pep.is_request == is_request));
+        }
     }
 }

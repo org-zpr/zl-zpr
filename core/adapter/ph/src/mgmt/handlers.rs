@@ -1169,7 +1169,7 @@ mod test {
         asm.elt
             .set_active(
                 &five_tuple,
-                EltPep::new(CompressionMode::default(), 42, None),
+                EltPep::new(CompressionMode::default(), false, 42, None),
             )
             .unwrap();
 

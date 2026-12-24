@@ -388,10 +388,11 @@ pub(crate) mod tests {
                 Ok(cls_res) => cls_res,
                 Err(err) => panic!("{desc}: classify() failed: {err:?}"),
             };
-            assert!(
-                cls_res == classifier::ClassifierResult::OK
-                    || cls_res == classifier::ClassifierResult::UnclassifiedL4
-            );
+            assert!(matches!(
+                cls_res,
+                classifier::ClassifierResult::OK { .. }
+                    | classifier::ClassifierResult::UnclassifiedL4
+            ));
             let ft = *pkt.metadata().five_tuple();
 
             for compression_mode in [

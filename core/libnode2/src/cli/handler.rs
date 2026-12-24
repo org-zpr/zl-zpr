@@ -96,6 +96,7 @@ pub async fn run_handler(
                             let pdesc = PacketDesc {
                                 five_tuple,
                                 comm_flags: CommFlag::BiDirectional,
+                                opening: false,
                             };
                             let req = VisaRequest {
                                 pdesc,

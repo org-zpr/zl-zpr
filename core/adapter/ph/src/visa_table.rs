@@ -184,10 +184,13 @@ impl Visa {
     }
 
     /// The traffic classifier for the flow this visa admits, which an
-    /// adapter needs to bind it. `None` for a forward-only visa: it has no
-    /// flow, so it can only join two node links.
+    /// adapter needs to bind it, with the visa's role
+    /// ([tc::Ip5TupleTc::is_request]). `None` for a forward-only visa: it has
+    /// no flow, so it can only join two node links.
     pub fn get_tc(&self) -> Option<tc::Ip5TupleTc> {
-        self.ftuple.map(|ftuple| tc::Ip5TupleTc::new(ftuple.into()))
+        let is_request = self.visa.dock_pep.as_ref()?.is_request();
+        self.ftuple
+            .map(|ftuple| tc::Ip5TupleTc::new(ftuple.into(), is_request))
     }
 
     /// The visa's previous hop: the ZPR address of the Zode the visa
@@ -2260,6 +2263,40 @@ pub mod tests {
             .unwrap()
             .pft
             .inspect(stream, |pep| (pep.next_hop(), pep.visa_id()))
+    }
+
+    /// A visa's classifier says whether the visa is for requests. The role
+    /// comes from the dock PEP alone: the same ports, with or without a
+    /// wildcard, can be either. No role is not a request.
+    #[test]
+    fn test_classifier_carries_the_visas_role() {
+        use vsapi_types::{DockPepType, EndpointT, IcmpPep, TcpUdpPep};
+
+        let is_request = |pep: DockPepType| {
+            let mut visa = tcp_visa(7000, CLIENT, 0, SERVICE, 80);
+            visa.dock_pep.as_mut().unwrap().pep = pep;
+            Visa::new(visa).unwrap().get_tc().unwrap().is_request()
+        };
+        for (src_port, dst_port) in [(0, 80), (80, 0), (40000, 80)] {
+            for (endpoint, expected) in [
+                (EndpointT::Client, true),
+                (EndpointT::Server, false),
+                (EndpointT::Any, false),
+            ] {
+                let pep = TcpUdpPep::new(src_port, dst_port, endpoint);
+                assert_eq!(
+                    is_request(DockPepType::TCP(pep.clone())),
+                    expected,
+                    "{pep:?}"
+                );
+                assert_eq!(
+                    is_request(DockPepType::UDP(pep.clone())),
+                    expected,
+                    "{pep:?}"
+                );
+            }
+        }
+        assert!(!is_request(DockPepType::ICMP(IcmpPep::new(128, 0))));
     }
 
     /// J11: a visa supersedes a held one only if its dock-PEP five-tuple is

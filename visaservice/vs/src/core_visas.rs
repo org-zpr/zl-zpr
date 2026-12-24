@@ -304,6 +304,7 @@ fn packet_for(ft: &VsapiFiveTuple) -> PacketDesc {
     PacketDesc {
         five_tuple: *ft,
         comm_flags: CommFlag::BiDirectional,
+        opening: false,
     }
 }
 

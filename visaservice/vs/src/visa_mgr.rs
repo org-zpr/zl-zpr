@@ -325,6 +325,7 @@ pub(crate) fn visa_verdict(
     let pkt = PacketDesc {
         five_tuple: metadata.five_tuple.clone(),
         comm_flags: CommFlag::BiDirectional,
+        opening: false,
     };
     let src_zpr = metadata.five_tuple.source_addr;
     let dst_zpr = metadata.five_tuple.dest_addr;
@@ -573,6 +574,7 @@ impl VisaMgr {
         let pkt_data = PacketDesc {
             five_tuple: ft,
             comm_flags: CommFlag::BiDirectional,
+            opening: false,
         };
         build_visa(
             visa_id,

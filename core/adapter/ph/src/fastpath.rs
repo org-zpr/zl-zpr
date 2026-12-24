@@ -284,7 +284,7 @@ impl FastpathWorker {
         };
 
         match classification {
-            ClassifierResult::OK | ClassifierResult::UnclassifiedL4 => (),
+            ClassifierResult::OK { .. } | ClassifierResult::UnclassifiedL4 => (),
 
             ClassifierResult::FirstFragment | ClassifierResult::SubsequentFragment => {
                 // TODO: handle fragments!
@@ -2130,7 +2130,7 @@ mod test {
         };
         let tether_id = asm
             .dlt
-            .insert(DltPep::new(crate::tc::Ip5TupleTc::new(tcp), None))
+            .insert(DltPep::new(crate::tc::Ip5TupleTc::new(tcp, false), None))
             .unwrap();
         let mut worker = test_worker(asm);
 
@@ -2159,7 +2159,7 @@ mod test {
         use crate::adapter_tables::test::remove_and_free_slot;
         use crate::assembly::test::{TestAssemblyBuilder, create_assembly};
         let asm = Arc::new(create_assembly(TestAssemblyBuilder::new()));
-        let pep = || DltPep::new(crate::tc::Ip5TupleTc::new(Default::default()), None);
+        let pep = || DltPep::new(crate::tc::Ip5TupleTc::new(Default::default(), false), None);
         let stale_id = asm.dlt.insert(pep()).unwrap();
         remove_and_free_slot(&asm.dlt, stale_id);
         let new_id = asm.dlt.insert(pep()).unwrap();
@@ -2219,7 +2219,7 @@ mod test {
         // Both bindings have the same A2A peer, so the same MICV key.
         let peer = x25519_dalek::PublicKey::from(&x25519_dalek::ReusableSecret::random());
         let old_pep = DltPep::new(
-            Ip5TupleTc::new(old_tuple),
+            Ip5TupleTc::new(old_tuple, false),
             Some(asm.a2a_dh_keypair.diffie_hellman(&peer)),
         );
         let micv_key = old_pep.a2a_micv_key.unwrap();
@@ -2264,7 +2264,7 @@ mod test {
             .test_set_generation(slot, DltSlotIds::MAX_GENERATION);
         remove_and_free_slot(&asm.dlt, tether_id);
         let new_pep = DltPep::new(
-            Ip5TupleTc::new(new_tuple(&old_tuple)),
+            Ip5TupleTc::new(new_tuple(&old_tuple), false),
             Some(asm.a2a_dh_keypair.diffie_hellman(&peer)),
         );
         assert_eq!(
@@ -2372,7 +2372,7 @@ mod test {
             classifier::classify(metadata.five_tuple_mut(), pkt_body).unwrap();
             let tuple = *pkt.metadata().five_tuple();
             let pep = DltPep::new(
-                Ip5TupleTc::new(tuple),
+                Ip5TupleTc::new(tuple, false),
                 Some(asm.a2a_dh_keypair.diffie_hellman(&peer)),
             );
             let micv_key = pep.a2a_micv_key.unwrap();

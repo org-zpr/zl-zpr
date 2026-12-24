@@ -148,8 +148,12 @@ pub fn bind_actor_address(
     let classifier_options =
         classifier::ClassifierOptions::default().ignore_truncated_packets(true);
 
-    match classifier::classify_with_options(&mut five_tuple, packet_body, &classifier_options) {
-        Ok(classifier::ClassifierResult::OK) => (),
+    let opening = match classifier::classify_with_options(
+        &mut five_tuple,
+        packet_body,
+        &classifier_options,
+    ) {
+        Ok(result @ classifier::ClassifierResult::OK { .. }) => result.is_opening(),
         Ok(classifier::ClassifierResult::UnclassifiedL4) => {
             warn!(target: FLOW_MGMT, "{}: bind request: unsupported IP protocol {}", asm.formatted_link_id(ingress_link_id.get()), five_tuple.l4_protocol);
             return requested_visa_denied(asm, ingress_link_id, txn_id);
@@ -158,7 +162,7 @@ pub fn bind_actor_address(
             warn!(target: FLOW_MGMT, "{}: bind request: invalid initial packet", asm.formatted_link_id(ingress_link_id.get()));
             return requested_visa_denied(asm, ingress_link_id, txn_id);
         }
-    }
+    };
 
     let Some(peer_state) = asm.peer_table.get(ingress_link_id.get()) else {
         return;
@@ -235,26 +239,7 @@ pub fn bind_actor_address(
         packet_body.len()
     );
 
-    let comm_flags = match five_tuple.l4_protocol {
-        p if p == vsapi_ip_number::ICMP || p == vsapi_ip_number::IPV6_ICMP => {
-            CommFlag::UniDirectional
-        }
-        _ => CommFlag::BiDirectional,
-    };
-    let visa_req = VisaRequest {
-        pdesc: PacketDesc {
-            five_tuple: VsapiFiveTuple::new(
-                five_tuple.l3_type,
-                five_tuple.src_address.into(),
-                five_tuple.dst_address.into(),
-                five_tuple.l4_protocol,
-                five_tuple.src_port,
-                five_tuple.dst_port,
-            ),
-            comm_flags,
-        },
-        previous_id: None,
-    };
+    let visa_req = visa_request_for(&five_tuple, opening);
 
     asm.counters.management[ManagementCounterType::VisaRequested].increment();
 
@@ -277,6 +262,33 @@ pub fn bind_actor_address(
 
     // Finish instantiating the bind request state.
     bind_st_entry.insert(BindRequestState::AwaitingVisaResponse(jh));
+}
+
+/// The visa request for a new flow whose first packet has the given
+/// five-tuple. `opening` says whether that packet opens a TCP connection
+/// ([classifier::ClassifierResult::is_opening]).
+fn visa_request_for(five_tuple: &FiveTuple, opening: bool) -> VisaRequest {
+    let comm_flags = match five_tuple.l4_protocol {
+        p if p == vsapi_ip_number::ICMP || p == vsapi_ip_number::IPV6_ICMP => {
+            CommFlag::UniDirectional
+        }
+        _ => CommFlag::BiDirectional,
+    };
+    VisaRequest {
+        pdesc: PacketDesc {
+            five_tuple: VsapiFiveTuple::new(
+                five_tuple.l3_type,
+                five_tuple.src_address.into(),
+                five_tuple.dst_address.into(),
+                five_tuple.l4_protocol,
+                five_tuple.src_port,
+                five_tuple.dst_port,
+            ),
+            comm_flags,
+            opening,
+        },
+        previous_id: None,
+    }
 }
 
 /// Request a visa, on behalf of a bind request from the given link and transaction ID.
@@ -3060,6 +3072,32 @@ mod tests {
         pkt.extend_from_slice(&80u16.to_be_bytes());
         pkt.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0]);
         pkt
+    }
+
+    /// The visa request for a new flow says whether the flow's first packet
+    /// opens a TCP connection, and carries the packet's five-tuple.
+    #[test]
+    fn test_visa_request_reports_an_opening_packet() {
+        /// Offset of the flags in [client_syn]: an IPv6 header, then 13 bytes.
+        const FLAGS: usize = 40 + 13;
+        const SYN: u8 = 0x02;
+        const SYN_ACK: u8 = 0x12;
+
+        for (flags, opening) in [(SYN, true), (SYN_ACK, false)] {
+            let mut pkt = client_syn();
+            pkt[FLAGS] = flags;
+            let mut five_tuple = FiveTuple::default();
+            let options = classifier::ClassifierOptions::default().ignore_truncated_packets(true);
+            let result =
+                classifier::classify_with_options(&mut five_tuple, &pkt, &options).unwrap();
+
+            let pdesc = visa_request_for(&five_tuple, result.is_opening()).pdesc;
+
+            assert_eq!(pdesc.opening(), opening);
+            assert_eq!(pdesc.protocol(), vsapi_ip_number::TCP);
+            assert_eq!((pdesc.source_port(), pdesc.dest_port()), (40000, 80));
+            assert_eq!(pdesc.comm_flags, CommFlag::BiDirectional);
+        }
     }
 
     /// zl-zipline#271: a bind whose first packet matches an expired visa is

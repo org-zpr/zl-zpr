@@ -2597,6 +2597,7 @@ mod spots {
                 dest_port: to,
             },
             comm_flags: CommFlag::BiDirectional,
+            opening: false,
         }
     }
 

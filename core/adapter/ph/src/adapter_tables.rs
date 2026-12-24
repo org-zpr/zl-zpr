@@ -24,6 +24,9 @@ const DOCK_LOOKUP_TABLE_SIZE: usize = 1 << 20; // 1 million
 
 pub struct EltPep {
     pub compression_mode: CompressionMode,
+    /// Whether the stream is bound under a visa for requests
+    /// ([tc::Ip5TupleTc::is_request]).
+    pub is_request: bool,
     pub tether_id: StreamId,
     pub a2a_shared_secret: Option<x25519_dalek::SharedSecret>,
     pub a2a_micv_key: Option<[u8; blake3::KEY_LEN]>,
@@ -33,6 +36,7 @@ impl EltPep {
     /// Constructor for an EltPep. The a2a_micv_key is derived from the a2a_shared_secret, if present.
     pub fn new(
         compression_mode: CompressionMode,
+        is_request: bool,
         tether_id: StreamId,
         a2a_shared_secret: Option<x25519_dalek::SharedSecret>,
     ) -> Self {
@@ -41,6 +45,7 @@ impl EltPep {
             .map(|secret| blake3::derive_key(zdp::ZDP_A2A_MICV_KEY_CONTEXT, secret.as_bytes()));
         Self {
             compression_mode,
+            is_request,
             tether_id,
             a2a_shared_secret,
             a2a_micv_key,
@@ -217,6 +222,8 @@ impl EndpointLookupTable {
 }
 
 pub struct DltPep {
+    /// The flow the stream admits, and whether it is for requests
+    /// ([tc::Ip5TupleTc::is_request]).
     pub tc: tc::Ip5TupleTc,
     pub a2a_shared_secret: Option<x25519_dalek::SharedSecret>,
     pub a2a_micv_key: Option<[u8; blake3::KEY_LEN]>,
@@ -393,7 +400,7 @@ pub mod test {
             .unwrap();
         elt.set_active(
             &five_tuple,
-            EltPep::new(CompressionMode::default(), tether_id, None),
+            EltPep::new(CompressionMode::default(), false, tether_id, None),
         )
         .unwrap();
     }
@@ -448,7 +455,7 @@ pub mod test {
     #[test]
     fn test_dlt_remove_then_insert_is_visible() {
         let dlt = DockLookupTable::new();
-        let pep = || DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000)), None);
+        let pep = || DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000), false), None);
         let removed = dlt.insert(pep()).unwrap();
         let retained = dlt.insert(pep()).unwrap();
 
@@ -471,7 +478,10 @@ pub mod test {
     fn test_dlt_remove_keeps_old_guards_valid() {
         let dlt = DockLookupTable::new();
         let id = dlt
-            .insert(DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000)), None))
+            .insert(DltPep::new(
+                tc::Ip5TupleTc::new(five_tuple(1000), false),
+                None,
+            ))
             .unwrap();
         let old_guard = dlt.get(id).unwrap();
 
@@ -484,7 +494,7 @@ pub mod test {
 
     /// A DLT entry for the five-tuple with source port `src_port`.
     fn dlt_pep(src_port: u16) -> DltPep {
-        DltPep::new(tc::Ip5TupleTc::new(five_tuple(src_port)), None)
+        DltPep::new(tc::Ip5TupleTc::new(five_tuple(src_port), false), None)
     }
 
     /// Remove `tether_id`'s entry and wait until its slot is free again,
@@ -573,7 +583,10 @@ pub mod test {
     fn test_dlt_remove_absent_id_is_noop() {
         let dlt = DockLookupTable::new();
         let id = dlt
-            .insert(DltPep::new(tc::Ip5TupleTc::new(five_tuple(1000)), None))
+            .insert(DltPep::new(
+                tc::Ip5TupleTc::new(five_tuple(1000), false),
+                None,
+            ))
             .unwrap();
         dlt.remove(id);
 

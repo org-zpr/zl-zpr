@@ -1634,7 +1634,7 @@ pub mod test {
             let dlt_id = asm
                 .dlt
                 .insert(crate::adapter_tables::DltPep::new(
-                    crate::tc::Ip5TupleTc::new(crate::defs::FiveTuple::default()),
+                    crate::tc::Ip5TupleTc::new(crate::defs::FiveTuple::default(), false),
                     None,
                 ))
                 .unwrap();
