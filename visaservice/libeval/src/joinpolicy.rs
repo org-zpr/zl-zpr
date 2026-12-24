@@ -1,12 +1,15 @@
 //! Structs for managing the "join policy" records from ZPR policy.
 //! Only as much as is needed for libeval to do its work.
 use enumset::{EnumSet, EnumSetType};
-use std::collections::HashMap;
+use std::time::SystemTime;
+use vstd::prelude::*;
 use zpr::policy::v1;
 use zpr::policy_types::{AttrExp, AttrOp};
 
 use crate::attribute::Attribute;
-use crate::policy::PolicyError;
+use crate::policy::{Policy, PolicyError};
+#[cfg(verus_only)]
+use crate::verus_specs::*;
 
 /// JPolicy is a simplified join policy used for connection authentication.
 #[derive(Debug)]
@@ -63,39 +66,117 @@ impl TryFrom<v1::j_policy::Reader<'_>> for JPolicy {
     }
 }
 
-/// True if `vals` includes exactly the values from this AttrExp. Order not important.
-/// If there are duplicates in `vals` there must also be duplicates in `attr_exp.value`
-/// and vice versa.
-///
-/// Note that there should never normally be duplicates in `attr_exp.value`
-/// since AttrExprs are created by the compiler and duplicates are not generated.
+/// [same_values] over the values of an expression, for the tests.
+#[cfg(test)]
 pub fn contains_exactly<S: AsRef<str>>(attr_exp: &AttrExp, vals: &[S]) -> bool {
-    if vals.len() != attr_exp.value.len() {
-        return false;
-    }
-
-    let mut m = HashMap::<String, usize>::new();
-    for s in vals {
-        *m.entry(s.as_ref().to_owned()).or_insert(0) += 1;
-    }
-
-    let mut n: HashMap<String, usize> = HashMap::<String, usize>::new();
-    for s in &attr_exp.value {
-        *n.entry(s.to_owned()).or_insert(0) += 1;
-    }
-
-    m == n
+    let vals: Vec<String> = vals.iter().map(|v| v.as_ref().to_string()).collect();
+    same_values(&attr_exp.value, &vals)
 }
 
-/// True if `attr_exp` carries no value: an empty list, or a single empty string.
+impl JPolicy {
+    /// [JPolicy::matches_at] now, for the tests: under a policy that declares no trusted
+    /// service, with `vouched` able to reject more attributes.
+    #[cfg(test)]
+    pub fn matches(&self, attrs: &[Attribute], vouched: impl Fn(&Attribute) -> bool) -> bool {
+        attrs.iter().all(vouched) && self.matches_at(attrs, &Policy::new_empty(), SystemTime::now())
+    }
+}
+
+verus! {
+
+/// True if the two lists hold the same values, each equally often. The order is not important.
+///
+/// Note that there should never normally be duplicates in the values of an [AttrExp]
+/// since they are created by the compiler and duplicates are not generated.
+pub(crate) fn same_values(wanted: &[String], held: &[String]) -> (same: bool)
+    ensures same == same_texts(wanted@, held@),
+{
+    if wanted.len() != held.len() {
+        proof {
+            texts(wanted@).to_multiset_ensures();
+            texts(held@).to_multiset_ensures();
+        }
+        return false;
+    }
+    // Cross each wanted value off the held ones.
+    let mut left: Vec<&str> = Vec::new();
+    for i in 0..held.len()
+        invariant
+            // The values copied so far.
+            left@.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] left@[j]@ == held@[j]@,
+    {
+        left.push(held[i].as_str());
+    }
+    proof {
+        assert(views(left@) =~= texts(held@));
+        lemma_nothing_in_empty(texts(wanted@.take(0)));
+    }
+    for i in 0..wanted.len()
+        invariant
+            wanted@.len() == held@.len(),
+            left@.len() == held@.len() - i,
+            // The values crossed off and those left make up the held ones.
+            views(left@).to_multiset().add(texts(wanted@.take(i as int)).to_multiset())
+                =~= texts(held@).to_multiset(),
+    {
+        proof { lemma_take_text(wanted@, i as int); }
+        let mut at = 0;
+        while at < left.len() && left[at] != wanted[i].as_str()
+            invariant
+                at <= left@.len(),
+                i < wanted@.len(),
+                // None of the values looked at so far is the wanted one.
+                forall|j: int| 0 <= j < at ==> #[trigger] left@[j]@ != wanted@[i as int]@,
+            decreases left@.len() - at,
+        {
+            at += 1;
+        }
+        if at == left.len() {
+            proof { lemma_value_missing(wanted@, held@, views(left@), i as int); }
+            return false;
+        }
+        let ghost before = left@;
+        left.remove(at);
+        proof {
+            assert(views(left@) =~= views(before).remove(at as int));
+            views(before).to_multiset_ensures();
+            assert(views(before)[at as int] == wanted@[i as int]@);
+            assert(views(before).contains(wanted@[i as int]@));
+        }
+    }
+    proof {
+        assert(wanted@.take(wanted@.len() as int) =~= wanted@);
+        lemma_nothing_in_empty(views(left@));
+        assert(texts(held@).to_multiset() =~= texts(wanted@).to_multiset());
+    }
+    true
+}
+
+/// True if the values of an expression mean "any value": there are none, or only one empty string.
 ///
 /// An empty string beside a real value does not count. Treating `["", "server"]` as
 /// "no value" would drop the requirement for `server`, so a HAS would match any value.
-fn is_empty_value(attr_exp: &AttrExp) -> bool {
-    match attr_exp.value.as_slice() {
-        [] => true,
-        [value] => value.is_empty(),
-        _ => false,
+fn is_empty_value(attr_exp: &AttrExp) -> (valueless: bool)
+    ensures valueless == no_value(attr_exp.value@),
+{
+    let values = attr_exp.value.as_slice();
+    values.is_empty() || (values.len() == 1 && values[0].is_empty())
+}
+
+/// True if an attribute with the expression's key satisfies the expression.
+fn attribute_fits(exp: &AttrExp, attr: &Attribute) -> (fits: bool)
+    ensures fits == join_value_fits(*exp, *attr),
+{
+    match exp.op {
+        AttrOp::Eq => same_values(exp.value.as_slice(), attr.get_value()),
+        AttrOp::Ne => !same_values(exp.value.as_slice(), attr.get_value()),
+        // HAS - the attribute must have all the values present in the attr exp.
+        // ALSO, if the AttrExp is (KEY, HAS, "") that is a match for any values on the attr.
+        AttrOp::Has => is_empty_value(exp) || attr.value_has_all(exp.value.as_slice()),
+        // EXCLUDES - the attribute must not have any of the values present in the AttrExp.
+        // ALSO, if the AttrExp is (KEY, EXCLUDES, "") that means we exclude the key, so it's a fail.
+        AttrOp::Excludes => !is_empty_value(exp) && !attr.value_has_any(exp.value.as_slice()),
     }
 }
 
@@ -113,73 +194,97 @@ impl JPolicy {
     ///
     /// Duplicates should be dealt with before calling this. For example `(foo, eq, (a,b))` will not match `foo:(a,a,b)`.
     ///
-    /// An attribute `vouched` rejects (one from a source the policy does not
-    /// declare, [crate::policy::Policy::vouches_for]) is treated as expired.
-    pub fn matches(&self, attrs: &[Attribute], vouched: impl Fn(&Attribute) -> bool) -> bool {
-        for jp_exp in &self.matches {
-            // continue so long as we keep matching the jp_exp's
-            let mut found = false;
-
-            for attr in attrs {
-                if attr.get_key() == jp_exp.key {
-                    // An expired attribute, or one from a source the policy does not
-                    // vouch for, is indeterminate -- it cannot satisfy any expression,
-                    // so this policy cannot grant the join. Returning false rather than
-                    // leaving `found` unset matters: the !found branch below lets an
-                    // empty-value EXCLUDES succeed, which would make expiry grant
-                    // access.
-                    if attr.is_expired() || !vouched(attr) {
-                        return false;
-                    }
-                    // We assume the key appears only once in the incoming list.
-                    found = true;
-
-                    match jp_exp.op {
-                        AttrOp::Eq => {
-                            if !contains_exactly(jp_exp, &attr.get_value()) {
-                                return false;
-                            }
-                        }
-                        AttrOp::Ne => {
-                            if contains_exactly(jp_exp, &attr.get_value()) {
-                                return false;
-                            }
-                        }
-                        AttrOp::Has => {
-                            // HAS - the attribute must have all the values present in the attr exp.
-                            // ALSO, if the AttrExp is (KEY, HAS, "") that is a match for any values on the attr.
-                            if !is_empty_value(jp_exp) {
-                                if !attr.value_has_all(&jp_exp.value) {
-                                    return false;
-                                }
-                            }
-                        }
-                        AttrOp::Excludes => {
-                            // EXCLUDES - the attribute must not have any of the values present in the AttrExp.
-                            // ALSO, if the AttrExp is (KEY, EXCLUDES, "") that means we exclude the key, so it's a fail.
-                            if is_empty_value(jp_exp) {
-                                return false;
-                            }
-                            if attr.value_has_any(&jp_exp.value) {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            if !found {
-                // EXCLUDES with an empty value matches not-having the attribute.
-                if jp_exp.op == AttrOp::Excludes && is_empty_value(jp_exp) {
-                    continue;
-                }
-                // Fail - all keys must be present.
+    /// If a key appears more than once in `attrs`, each of its attributes must satisfy the expression.
+    ///
+    /// An attribute that has expired by `now`, or one from a source `policy` does not
+    /// vouch for ([Policy::vouches_for]), cannot satisfy any expression.
+    pub(crate) fn matches_at(&self, attrs: &[Attribute], policy: &Policy, now: SystemTime) -> (met: bool)
+        ensures met == join_met(*self, attrs@.to_set(), vouched_sources(*policy), instant(now)),
+    {
+        let exps = self.expressions();
+        for i in 0..exps.len()
+            invariant
+                exps@ == join_conds(*self),
+                // Every expression looked at so far is satisfied.
+                forall|j: int| 0 <= j < i ==> join_cond_met(
+                    #[trigger] exps@[j], attrs@.to_set(), vouched_sources(*policy), instant(now),
+                ),
+        {
+            if !expression_met(&exps[i], attrs, policy, now) {
                 return false;
             }
         }
-
         true
     }
+
+    /// The expressions an actor's attributes must all satisfy.
+    // TRUSTED: returns the `matches` field.
+    #[verifier::external_body]
+    pub(crate) fn expressions(&self) -> (exps: &[AttrExp])
+        ensures exps@ == join_conds(*self),
+    {
+        &self.matches
+    }
+
+    /// The services this policy grants.
+    // TRUSTED: returns the `services` field, with no list read as an empty one.
+    #[verifier::external_body]
+    pub(crate) fn granted(&self) -> (services: &[String])
+        ensures services@ == join_grants(*self),
+    {
+        self.services.as_deref().unwrap_or_default()
+    }
+
+    /// True if this policy makes the actors that match it nodes.
+    // TRUSTED: tests one flag of the `flags` field.
+    #[verifier::external_body]
+    pub(crate) fn makes_node(&self) -> (node: bool)
+        ensures node == join_makes_node(*self),
+    {
+        self.flags.contains(JFlag::IsNode)
+    }
 }
+
+/// True if the attributes satisfy one expression. See [JPolicy::matches_at].
+fn expression_met(exp: &AttrExp, attrs: &[Attribute], policy: &Policy, now: SystemTime) -> (met: bool)
+    ensures met == join_cond_met(*exp, attrs@.to_set(), vouched_sources(*policy), instant(now)),
+{
+    let mut found = false;
+    for i in 0..attrs.len()
+        invariant
+            found == exists|j: int| 0 <= j < i && attr_key(#[trigger] attrs@[j]) == exp.key@,
+            // Every attribute with the key looked at so far satisfies the expression.
+            forall|j: int| 0 <= j < i && attr_key(#[trigger] attrs@[j]) == exp.key@ ==>
+                !lapsed(attrs@[j], vouched_sources(*policy), instant(now)) && join_value_fits(*exp, attrs@[j]),
+    {
+        let attr = &attrs[i];
+        if attr.get_key() == exp.key.as_str() {
+            // An expired attribute, or one from a source the policy does not
+            // vouch for, is indeterminate -- it cannot satisfy any expression,
+            // so this policy cannot grant the join. Failing here rather than
+            // leaving `found` unset matters: an empty-value EXCLUDES succeeds
+            // when the key is absent, which would make expiry grant access.
+            if attr.is_expired_at(now) || !policy.vouches_for(attr) || !attribute_fits(exp, attr) {
+                proof { assert(attrs@.to_set().contains(attrs@[i as int])); }
+                return false;
+            }
+            found = true;
+        }
+    }
+    proof {
+        assert forall|a: Attribute| #[trigger] attrs@.to_set().contains(a) implies
+            exists|j: int| 0 <= j < attrs@.len() && attrs@[j] == a by {}
+        if found {
+            let j = choose|j: int| 0 <= j < attrs@.len() && attr_key(#[trigger] attrs@[j]) == exp.key@;
+            assert(attrs@.to_set().contains(attrs@[j]));
+        }
+    }
+    // All keys must be present, except that EXCLUDES with an empty value matches
+    // not-having the attribute.
+    found || (matches!(exp.op, AttrOp::Excludes) && is_empty_value(exp))
+}
+
+} // verus!
 
 #[cfg(test)]
 mod tests {
@@ -587,5 +692,22 @@ mod tests {
         let policy = jpolicy(AttrOp::Excludes, vec![""]);
         assert!(policy.matches(&[attr("k2", vec!["a"])], |_| true));
         assert!(!policy.matches(&[expired_attr("k1", vec!["a"])], |_| true));
+    }
+
+    // Only an empty list or a single empty string means "any value". An empty string
+    // beside other values is a value like them, as in the packet rules, so it must not
+    // make the others irrelevant (operator decision, 2026-12-24).
+    #[test]
+    fn test_jpolicy_leading_empty_value_is_not_valueless() {
+        let other = [attr("k1", vec!["guest"])];
+        assert!(!jpolicy(AttrOp::Has, vec!["", "admin"]).matches(&other, |_| true));
+        assert!(!jpolicy(AttrOp::Has, vec!["admin", ""]).matches(&other, |_| true));
+        assert!(
+            jpolicy(AttrOp::Has, vec!["", "admin"])
+                .matches(&[attr("k1", vec!["admin", ""])], |_| true)
+        );
+        // EXCLUDES needs the key unless it is valueless.
+        assert!(!jpolicy(AttrOp::Excludes, vec!["", "admin"]).matches(&[], |_| true));
+        assert!(jpolicy(AttrOp::Excludes, vec!["", "admin"]).matches(&other, |_| true));
     }
 }

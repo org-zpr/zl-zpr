@@ -84,18 +84,6 @@ pub struct Hit {
     pub route: Option<Route>,
 }
 
-impl PartialEvalResult {
-    pub fn deny_no_match(msg: String) -> Self {
-        PartialEvalResult::Deny(FinalDeny::NoMatch(msg))
-    }
-    pub fn deny_hits(hits: Vec<Hit>) -> Self {
-        PartialEvalResult::Deny(FinalDeny::Deny(hits))
-    }
-    pub fn allow_hits(hits: Vec<Hit>) -> Self {
-        PartialEvalResult::AllowWithoutRoute(hits)
-    }
-}
-
 impl Hit {
     /// Create Hit without a signal and without a route.
     pub fn new_no_signal(index: usize, direction: Direction) -> Self {

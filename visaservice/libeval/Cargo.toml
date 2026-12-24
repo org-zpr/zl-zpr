@@ -7,6 +7,8 @@ rust-version.workspace = true
 description = "Packet/Actor evaluator library; a component of the ZPR visa service"
 
 [dependencies]
+# The standard library of the Verus release that verify.sh pins; change both together.
+vstd = "=0.0.0-2026-11-29-0413"
 base64.workspace = true
 bytes.workspace = true
 capnp.workspace = true
@@ -19,3 +21,9 @@ zpr = { workspace = true, features = ["vsapi", "policy"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(pdd_refute, values(any()))'] }

@@ -1,8 +1,12 @@
+#[cfg(verus_only)]
+mod verus_specs;
+
 pub mod actor;
 pub mod attribute;
 pub mod compolicy;
 pub mod error;
 pub mod eval;
+mod eval_log;
 pub mod eval_result;
 pub mod eval_route;
 pub mod joinpolicy;

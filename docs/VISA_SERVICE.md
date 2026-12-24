@@ -750,7 +750,7 @@ Given source and destination actors plus packet details, `libeval` compares
 them to a compiled policy. A policy holds **communication rules** and **join
 policies** — the latter govern whether an actor may connect and what attributes
 and services it receives on joining. The services are recomputed whenever an
-attribute refresh changes the actor's attributes (`Policy::join_services`), and,
+attribute refresh changes the actor's attributes (`Policy::join_services_for_role`), and,
 for every connected node, by a policy install's plan, before the node is
 judged (zl-zipline#273).
 
@@ -764,14 +764,35 @@ evaluated any number of times (see "A policy is decoded once, when it is loaded
 1. **All deny statements first.** Any match returns every matching statement in
    policy order with its signals. The visa service takes the first and denies.
 2. **Then allow statements.** Every match is returned in policy order, each
-   carrying its path constraints, communication properties (addresses, ports,
-   reverse-pinhole flag), signals, and the expiration a resulting visa should
-   use.
+   carrying the rule's index, the direction it matched in, and its signal. The
+   addresses and ports of a visa come from `EvalContext::visa_info_for_hit`,
+   and its expiration from the visa service.
 3. The visa service takes the first allow match that the topology manager also
    permits. If none is routable, the visa is denied.
 
 Matching is required to be **deterministic**: the same policy, actors, and
 packet must always select the same policies in the same order.
+
+### Join policies
+
+An actor matches a join policy if it meets every condition. All matches count
+together: they decide the role, the services, and whether a requested address
+is kept (`EvalContext::approve_connection`).
+
+- `Has` or `Excludes` means "any value" only with no value or a single empty
+  string. An empty string beside other values is a value like them (operator
+  decision, 2026-12-24).
+- For `Has` this is the rule of communication rules too. `Excludes` differs:
+  here, with values, it needs the attribute to be present; in a communication
+  rule it doesn't, an empty string is always a value, and `Excludes` with no
+  value is invalid, which fails an allow and fires a deny.
+- `EvalContext::approve_connected` judges a connected actor again. It leaves out
+  the attributes an earlier run of policy stamped (`key::POLICY_STAMPED`), so a
+  past result cannot justify itself. An actor that matches nothing may stay only
+  as an adapter that provides no service (operator decision, 2026-12-24).
+
+The contracts on these functions are proven with Verus; they and their
+assumptions are in `libeval/src/verus_specs.rs`.
 
 ### Expired and undeclared attributes
 
@@ -808,8 +829,12 @@ UDP, a destination port mapping to a service on the destination actor is
 **forward** communication, and a source port mapping to a service on the source
 actor is **reverse**. For ICMP the TYPE field selects the candidate services.
 
-Supported today: TCP with SYN/ACK flag awareness, UDP, and ICMPv6 (source port
-carries the type, destination port the code).
+A packet between two actors that both host the service, with a service port at each
+end, fits both ways. A deny is tried in both directions and fires if either matches;
+an allow is tried only as forward (operator decision, 2026-12-23).
+
+Supported today: TCP, UDP, and ICMPv6 (source port carries the type, destination
+port the code). The evaluator doesn't look at TCP flags.
 
 ### Two-stage API
 
