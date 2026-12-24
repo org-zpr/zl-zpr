@@ -1,0 +1,99 @@
+# -*- mode: toml -*-
+#
+# Visa-role Zode netns fixture, used by zode-visa-role-test.sh. Compiles
+# zodes-visa-role.zpl. The topology is zodes-pair.zplc's: zb and zc join
+# through the relay, which docks the visa service. The ports are the ones
+# the test names at its top.
+
+[resolver]
+order = ["hosts", "dns"]
+
+[resolver.hosts]
+"relay.zpr" = "fd5a:5052::2"
+"zb.zpr" = "fd5a:5052::3"
+"zc.zpr" = "fd5a:5052::4"
+
+[nodes.relay]
+provider = [ [ "device.zpr.adapter.cn", "relay" ] ]
+zpr_address = "relay.zpr"
+transit = true
+
+[nodes.relay.substrate_addrs]
+i0 = "10.2.0.1:5000"
+
+[nodes.zb]
+provider = [ [ "device.zpr.adapter.cn", "zb" ] ]
+zpr_address = "zb.zpr"
+
+[nodes.zb.substrate_addrs]
+i0 = "10.2.0.2:5000"
+
+[nodes.zc]
+provider = [ [ "device.zpr.adapter.cn", "zc" ] ]
+zpr_address = "zc.zpr"
+
+[nodes.zc.substrate_addrs]
+i0 = "10.2.0.3:5000"
+
+[links.relay-zb]
+peers = [ { node = "relay" }, { node = "zb" } ]
+
+[links.relay-zc]
+peers = [ { node = "relay" }, { node = "zc" } ]
+
+[trusted_services.default]
+cert_path = "ca-cert.pem"
+
+[visa_service]
+dock_node = "relay"
+
+[bootstrap]
+"relay" = "node-rsa-pubkey.pem"
+"zb" = "zb-rsa-pubkey.pem"
+"zc" = "zc-rsa-pubkey.pem"
+"vs.zpr" = "actorvs.pem"
+
+[protocols.tcp-zc]
+l4protocol = "TCP"
+port = 7000
+
+[services.TcpZc]
+protocol = "tcp-zc"
+
+[protocols.udp-zc]
+l4protocol = "UDP"
+port = 7001
+
+[services.UdpZc]
+protocol = "udp-zc"
+
+[protocols.tcp-zb]
+l4protocol = "TCP"
+port = 7100
+
+[services.TcpZb]
+protocol = "tcp-zb"
+
+[protocols.tcp-control]
+l4protocol = "TCP"
+port = 7101
+
+[services.TcpControlZb]
+protocol = "tcp-control"
+
+[protocols.udp-control]
+l4protocol = "UDP"
+port = 7102
+
+[services.UdpControlZb]
+protocol = "udp-control"
+
+[protocols.ntp]
+l4protocol = "UDP"
+port = 123
+
+[services.NtpZc]
+protocol = "ntp"
+
+[services.NtpZb]
+protocol = "ntp"

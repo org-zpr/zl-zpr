@@ -703,6 +703,9 @@ const NETNS_SCRIPTS: &[&str] = &[
     // addresses; LAN-to-LAN forwarding dropped is the negative control
     // (zl-zipline#343).
     "zode-samenat-test.sh",
+    // Only the client end of a visa opens a flow, checked with TCP and UDP
+    // packets from chosen source ports (zl-zipline#384).
+    "zode-visa-role-test.sh",
 ];
 
 /// Top-level `integration-test/*-test.sh` scripts the netns tier
@@ -2091,8 +2094,8 @@ mod tests {
     /// `zode-rejoin-test.sh` (zl-zipline#271), and the three Zode ports of
     /// the deleted adapter-docked scripts (zl-zipline#234: ping, OIDC,
     /// policy re-auth), `zode-relay-restart-test.sh` (zl-zipline#276),
-    /// `zode-nat-test.sh` (zl-zipline#332) and `zode-samenat-test.sh`
-    /// (zl-zipline#343).
+    /// `zode-nat-test.sh` (zl-zipline#332), `zode-samenat-test.sh`
+    /// (zl-zipline#343) and `zode-visa-role-test.sh` (zl-zipline#384).
     #[test]
     fn netns_plan_lists_the_scripts_in_order() {
         let plan = netns_plan(
@@ -2129,6 +2132,7 @@ mod tests {
                 "zode-relay-restart-test.sh",
                 "zode-nat-test.sh",
                 "zode-samenat-test.sh",
+                "zode-visa-role-test.sh",
             ]
         );
         assert_eq!(plan.dir, Path::new("/wt/zl-zpr/core/integration-test"));
