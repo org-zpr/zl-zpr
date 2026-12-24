@@ -34,6 +34,9 @@ Evaluation is split into two stages to support route-aware policy decisions:
 `FinalDeny` distinguishes between a deny-policy match (`Deny(hits)`) and no
 matching policy at all (`NoMatch(msg)`).
 
+The hits are in a fixed order: matches as requests, then matches as replies, in
+policy order within each. Build the visa on the first hit of an allow.
+
 **Stage 2 — `RouteResidualEvaluator::eval_route`** (scaffold, not yet
 implemented) takes the residual evaluator from stage 1 along with a `Route`
 and returns a `FinalEvalResult` (`Allow`, `Deny`, or `NoMatch`).
@@ -81,8 +84,11 @@ match partial {
 
 ## Supported Protocols
 
-- **TCP** -- Port-based matching. TCP flags are not looked at.
-- **UDP** -- Port-based matching.
+- **TCP** -- Port-based matching. A packet that opens a connection, as the
+  requesting node reports it (`PacketDesc::opening`), is never allowed as a
+  reply.
+- **UDP** -- Port-based matching. A packet doesn't show whether it starts a flow,
+  so it can be allowed as a reply.
 - **ICMPv6** -- Type/code matching (source port = ICMP type, dest port = ICMP
   code).
 

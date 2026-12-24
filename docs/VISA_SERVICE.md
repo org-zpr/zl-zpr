@@ -552,8 +552,18 @@ claims whose freshness is unknown are marked expired (zl-zipline#360).
 
 The evaluator receives the current policy, both actors with their attributes,
 and a description of the attempt: source and destination ZPR addresses, ports
-(or ICMP type and code), protocol, and a request flag —
-`bidirectional_request`, `unidirectional_request`, or `re_request`.
+(or ICMP type and code), protocol, a request flag —
+`bidirectional_request`, `unidirectional_request`, or `re_request` — and
+whether the packet opens a TCP connection, SYN set and ACK not set
+(`PacketDesc.opening`, as the requesting node reports it).
+
+A TCP or UDP visa has a **role**, stored in the visa as the end of the flow its
+source is: the client (a request visa) or the server (a reply visa). A request
+visa names the service's port as destination and leaves the source port open; a
+reply visa names the service's port as source and leaves the destination port
+open. A `unidirectional_request` gets both ports exact, so the open port does
+not tell the role. An ICMP visa has no role: it names the exact type and code.
+The receiving Zode enforces the role ([ZDP.md](ZDP.md), "Delivery").
 
 `visareq_worker` enumerates the outcomes: an actor missing or disconnected; no
 route between them; attributes needing refresh; expired authentication; an
@@ -658,7 +668,10 @@ Revocation is different — it is an administrative action or a push from a
 trusted service. Installing a policy can revoke visas by newly disallowing a
 communication, by changing trusted services in a way that invalidates prior
 authentications, or by changing topology so an existing path is no longer
-valid. The visa service sends revocation messages over the VSS-API listing
+valid. A visa that is judged again is kept only if policy still allows its
+packet in the visa's own direction, request or reply, and on its stored path
+(`visa_mgr::visa_verdict`); a rule that allows only the other direction would
+give another visa. The visa service sends revocation messages over the VSS-API listing
 revoked visa IDs; nodes stop forwarding immediately and tear down the sessions.
 
 A trusted-service change revokes visas too, with no policy install. A
@@ -716,7 +729,7 @@ J5b, J9; `vs/src/core_visas.rs`):
   "Keeping the two paths consistent"). A failed mint or push
   is retried on the next heartbeat. A node with no VS-API session gets none.
   The new visa is pushed as an ordinary install. Nothing names the visa it
-  replaces: the Zode matches the two by five-tuple (J11).
+  replaces: the Zode matches the two by five-tuple and role (J11).
 - **Not the relay** ([#279](https://github.com/org-zpr/zl-zipline/issues/279)).
   The node `vs.zpr` docks on, the relay that hosts the visa service
   (`visa_bootstrap::is_relay`), gets no core visas: its VS-API session
@@ -761,14 +774,19 @@ evaluated any number of times (see "A policy is decoded once, when it is loaded
 
 ### Order of decision
 
-1. **All deny statements first.** Any match returns every matching statement in
-   policy order with its signals. The visa service takes the first and denies.
-2. **Then allow statements.** Every match is returned in policy order, each
-   carrying the rule's index, the direction it matched in, and its signal. The
-   addresses and ports of a visa come from `EvalContext::visa_info_for_hit`,
-   and its expiration from the visa service.
-3. The visa service takes the first allow match that the topology manager also
-   permits. If none is routable, the visa is denied.
+1. **All deny statements first**, each tried in both directions. Any match
+   denies, and every matching statement is returned with its signals.
+2. **Then allow statements.** Every match is returned, each carrying the rule's
+   index, the direction it matched in, and its signal. The addresses and ports
+   of a visa come from `EvalContext::visa_info_for_hit`, and its expiration
+   from the visa service.
+3. The visa service builds the visa on the first allow match, if the topology
+   manager has a route between the two actors. Without a route it denies the
+   visa.
+
+In both lists the matches as requests come first, then the matches as replies,
+in policy order within each. So a packet gets a reply visa only if no rule
+allows it as a request.
 
 Matching is required to be **deterministic**: the same policy, actors, and
 packet must always select the same policies in the same order.
@@ -823,15 +841,24 @@ the actor's visas that would outlive it.
 Actors are clients or servers, and a server must have a service registered
 through policy. If neither actor hosts a service there is no match. For TCP and
 UDP, a destination port mapping to a service on the destination actor is
-**forward** communication, and a source port mapping to a service on the source
-actor is **reverse**. For ICMP the TYPE field selects the candidate services.
+**forward** communication, a request, and a source port mapping to a service on
+the source actor is **reverse**, a reply. For ICMP the TYPE field selects the
+candidate services.
 
 A packet between two actors that both host the service, with a service port at each
 end, fits both ways. A deny is tried in both directions and fires if either matches;
 an allow is tried only as forward (operator decision, 2026-12-23).
 
+A reply is permission for the server to answer the client, not to open a flow to
+it. So an allow never matches a packet that opens a TCP connection as a reply.
+Denies are tried in both directions for such a packet too. The evaluator does
+not read TCP flags: it uses `opening` from the request. A UDP packet does not
+show whether it starts a flow, so the evaluator allows it as a reply. In both
+cases the receiving Zode has the last word (SECURITY_MODEL.md, "The receiving
+Zode enforces a visa's role").
+
 Supported today: TCP, UDP, and ICMPv6 (source port carries the type, destination
-port the code). The evaluator doesn't look at TCP flags.
+port the code).
 
 ### Two-stage API
 
@@ -857,7 +884,7 @@ for every policy, actor and packet:
 
 | Function | Proven |
 |---|---|
-| `EvalContext::eval_request` | Every matching deny wins, else every matching allow, else no match. An expired or unvouched attribute never helps an allow, and still fires a deny. |
+| `EvalContext::eval_request` | Every matching deny wins, else every matching allow, else no match. A deny is tried in both directions. A packet reported as opening a TCP connection is never allowed as a reply. Matches as requests come before matches as replies. An expired or unvouched attribute never helps an allow, and still fires a deny. |
 | `EvalContext::approve_connection` | The role and services are exactly what the matching join policies give. An address the peer only asked for is kept only if a matching join policy pins it. The actor always has an identity key and records the policy's version. |
 | `EvalContext::approve_connected` | True exactly if policy still gives the actor its role and every service it provides. |
 | `Policy::join_services_for_role` | Exactly the services policy grants an actor of that role. |
@@ -870,7 +897,9 @@ Not proven:
 
 - The ports and addresses of a visa (`EvalContext::visa_info_for_hit`), policy
   loading, and the index of node addresses (`Policy::node_cn_for_addr`).
-- Anything in `vs`, in the nodes or in the compiler.
+- Anything in `vs`, in the nodes or in the compiler. That includes two things
+  the reply rules rest on: that a node reports `opening` truthfully, and that
+  the receiving Zode enforces the visa's role.
 - That a decision uses a fresh reading of the clock.
 - That two actors never share a fallback identity: it is a 64-bit hash.
 
@@ -2475,6 +2504,11 @@ security hole that tests may not hit. Operator decisions, 2026-12-23 and
   the contract to fit, the proof guarantees nothing.
 - **CI checks the proofs on every PR** (the `proof` job), the list of
   assumptions included.
+- **The rules on replies are part of the contract** (operator decision,
+  2026-12-24, org-zpr/zl-zipline#384): an opening is never allowed as a reply,
+  and requests come before replies. They are in `libeval`, not in `vs`, so the
+  proof covers them. They rest on one more assumption, that the getter
+  `PacketDesc::opening` returns what the node reported.
 
 The cost: the `vstd` dependency, a pinned Verus release with its own Rust
 version, and index loops where the verifier needs them.
@@ -2505,10 +2539,11 @@ no adapter docks on a Zode.
   zipline#78 (see ATTRIBUTE_SERVICE.md). The RFC's network trusted-service API
   was never implemented, and the compiler rejects any `api` other than `file`,
   `oidc` and `zpr-attr/1`.
-- **Renewal is a new visa matched by five-tuple, not a replacement message.**
+- **Renewal is a new visa matched by five-tuple and role, not a replacement
+  message.**
   The design sends a renewal as a replacement naming the visa it replaces.
   For a Zode's core visas the visa service pushes the new visa as an ordinary install, and the Zode
-  supersedes the older visa with the same five-tuple (ZODE_LINKS.md J9, J11;
+  supersedes the older visa with the same five-tuple and role (ZODE_LINKS.md J9, J11;
   [#252](https://github.com/org-zpr/zl-zipline/issues/252)).
 - **A transit hop frees an expired visa late, and no node re-requests
   early.** As designed, every Zode stops forwarding a stream at its visa's

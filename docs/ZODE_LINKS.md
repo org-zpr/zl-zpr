@@ -821,17 +821,20 @@ J10. **Fallback: a broken session means rejoin.** If a Zode's VS-API session
 **Core tenet: visas are immutable** (operator). Once granted, a visa is never changed: not its expiry, not its binding to an actor, nothing. Renewing or upgrading a visa always means issuing a **new** visa, and the old one is revoked or left to expire. A visa ID from the visa service always names the same visa: a Zode never compares two visas with the same ID, and when asked to install an ID it already holds it drops the incoming visa and answers success, so install is idempotent for the visa service (operator decision, 2026-11-13).
 
 J11. The visas from J5a (after authentication) and J9 (renewal) have the **same
-     five-tuple** as visas the Zode already uses for a live VS-API or VSS
-     connection. A newer visa for an identical five-tuple **supersedes** the
-     older one. Each Zode on the path moves the existing stream binding onto the
+     five-tuple and role** as visas the Zode already uses for a live VS-API or
+     VSS connection. A newer visa for an identical five-tuple and role (request
+     or reply) **supersedes** the older one. Visas of different roles never
+     supersede one another, even with the same five-tuple: both ends learn a
+     stream's role when it is bound, and a rebind does not tell them a new one.
+     Each Zode on the path moves the existing stream binding onto the
      new visa ID **atomically**: a `Stream ID Request` for the new visa ID goes
      down the path, and each hop swaps its forwarding entry once the answer
      comes back, so packets are never left without a binding. Only then does the
      older visa stop being used, and it expires on its own. If the rebind fails
      at any hop, the old binding stays until it expires. If that kills the
      session, J10's rejoin recovers.
-     This is general: it applies to any same-five-tuple visa replacement, not
-     only the core visas.
+     This is general: it applies to any visa replacement with the same
+     five-tuple and role, not only the core visas.
      *Built differently at non-ingress hops (operator decision, 2026-11-13):* only the ingress
      swaps its forwarding entry. It sends the `Stream ID Request` for the new
      visa and, when the answer comes back, moves the stream onto the new next
@@ -864,8 +867,8 @@ J11. The visas from J5a (after authentication) and J9 (renewal) have the **same
      (join, restart and forced-drop rejoin), which also checks that no rebind
      fails and that the relay holds no VS-API or VSS visa (#279). `zode-rejoin-test.sh` (#271) sends two
      concurrent queries per round to a UDP service, whose reply visas
-     (`zc:53 -> zb:*`, a wildcard port) share a five-tuple and can supersede
-     one another at zc.
+     (`zc:53 -> zb:*`, a wildcard port) share a five-tuple and role and can
+     supersede one another at zc.
 
 ### Answered at the planning gate
 
@@ -1238,6 +1241,35 @@ fetching an expired visa again by ID (the visa service no longer has it);
 and revoking a visa locally when a next hop refuses it with "visa N not
 found" (that is [#257](https://github.com/org-zpr/zl-zipline/issues/257)'s
 question, and the match-time check already ends the expired case).
+
+**A new flow takes a request visa first** (operator decision, 2026-12-24;
+[#384](https://github.com/org-zpr/zl-zipline/issues/384)). A Zode can hold a
+request visa and a reply visa that both match a flow's first packet. The
+receiving Zode checks the role (SECURITY_MODEL.md, "The receiving Zode enforces
+a visa's role"), so a request sent under a reply visa can be dropped. The
+ingress Zode therefore chooses in a fixed order (`held_visa_for`):
+
+1. A held request visa, or an ICMP visa, which has no role.
+2. Otherwise a held reply visa, except for a packet that opens a TCP connection.
+   For a UDP packet, only if the record below holds the request it answers.
+3. Otherwise it asks the visa service, and binds the flow under the visa it is
+   granted. If an opening is granted a reply visa, by a visa service that
+   ignores `PacketDesc.opening`, the Zode installs the visa and refuses the
+   bind.
+
+An expired match is ejected and the choice is made again, as above. Among
+matching visas of one role, the one with the highest ID wins.
+
+- **The record of received UDP requests.** UDP has no flag that tells a reply
+  from a new request. So the Zode notes each UDP packet it delivers on a request
+  stream, just before delivery, under the exact five-tuple of the reply. Choosing
+  a held reply visa takes the entry out. The record is a fixed table of 16,384
+  keyed hashes in memory, and a new entry overwrites an old one in its slot.
+- **The record is a hint, never a permission.** A lost entry costs one visa
+  request. A wrong or old one can only pick a reply visa that the flow matches
+  anyway, and the receiving Zode still checks each packet.
+- **Rejected:** asking the visa service whenever only a reply visa fits. A DNS
+  server would then need a visa request for nearly every lookup.
 
 Decisions for #234
 ([#234](https://github.com/org-zpr/zl-zipline/issues/234)):
@@ -1906,8 +1938,9 @@ ID returns success before it parses anything, so a duplicate leaves no trace.
 #252's J11 adds one `commit_supersede(old, new, ...)` under the same lock: it
 moves a binding onto the superseding visa's ID and swaps the ingress PFT entry
 onto the new next-hop stream under the same Stream ID, replacing the visa
-without editing either one. The supersede state (`current`, `successors`)
-lives beside the visas in `VisaTable`.
+without editing either one. The supersede state (`current`, `newest`,
+`held_per_flow`) lives beside the visas in `VisaTable`, keyed by five-tuple and
+role (`FlowKey`).
 
 Decided while building it:
 

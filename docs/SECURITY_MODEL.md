@@ -66,7 +66,9 @@ Three properties follow that are hard to get otherwise:
 
 - **The expensive work happens once.** Policy compliance is determined at
   issuance. Per-packet enforcement is a table lookup plus a check of local
-  circumstances (time, sometimes a traffic count).
+  circumstances (time, sometimes a traffic count) and, where the packet is
+  delivered, of the visa's role ("The receiving Zode enforces a visa's role",
+  below).
 - **Nodes never hold the policy.** Every node enforces policy without policy
   being distributed to it.
 - **Revocation is immediate.** Unlike TLS or HTTPS sessions, which survive the
@@ -75,9 +77,9 @@ Three properties follow that are hard to get otherwise:
 
 A granted visa is never changed. Replacing one means issuing a new visa, and
 a Zode keeps per-stream state beside the visa, never in it (ZODE_LINKS.md,
-"visas are immutable"). A newer visa for an identical five-tuple supersedes
-the older one: the ingress Zode moves a live stream onto it without editing
-either visa, and the older one is revoked or expires (ZODE_LINKS.md J11,
+"visas are immutable"). A newer visa for an identical five-tuple and role
+supersedes the older one: the ingress Zode moves a live stream onto it without
+editing either visa, and the older one is revoked or expires (ZODE_LINKS.md J11,
 [#252](https://github.com/org-zpr/zl-zipline/issues/252)). The rebind is
 refused if the two visas' session keys differ, since the stream's endpoints
 still hold the old keys.
@@ -810,6 +812,60 @@ cutoff ([#281](https://github.com/org-zpr/zl-zipline/issues/281)) (operator deci
 frees expired visas reclaims memory and enforces nothing. Rationale and the
 rejected options: ZODE_LINKS.md, "Design decisions".
 
+**The receiving Zode enforces a visa's role.** A TCP or UDP visa is for
+requests, from a client to a service, or for replies, from the service to the
+client. A reply visa leaves the client's port open, because one visa serves all
+of a client's connections to the service. The Zode that delivers a packet
+limits it to replies (operator decision, 2026-12-24;
+[org-zpr/zl-zipline#384](https://github.com/org-zpr/zl-zipline/issues/384)). On
+a stream that is not marked as a request stream:
+
+- a TCP packet that opens a connection (SYN set, ACK not set) is dropped;
+- a UDP packet is delivered only if this Zode has a live stream of its own, bound
+  under a request visa, for exactly the reverse flow: the same two addresses
+  and the same two ports.
+
+*Why there.* The receiving Zode runs on the machine being protected, so the
+check holds whatever the sending Zode does, and a Zode has it as soon as it is
+upgraded, whatever version its peers run. The visa service refuses a reply visa
+for a TCP opening too, and an honest sending Zode never uses one for it. Those
+two give a clean, logged denial and save useless visas. They are not the
+protection, because they rely on what the sending node reports.
+
+*Fail closed.* A stream counts as a request stream only if its visa says so. A
+TCP or UDP visa with no role gets the reply checks; the visa service issues
+none. ICMP visas have no role and name the exact type and code, so these checks
+do not apply to them.
+
+*Rejected:*
+
+- Visas with both ports exact: two visa requests for every connection, and no
+  new connection while the visa service is down.
+- Refusing replies only to known service ports: the other ports stay open.
+- Connection tracking for TCP: its timeouts would break idle connections. The
+  TCP check keeps no state.
+
+*Accepted limits:*
+
+- A TCP packet that is not an opening is delivered with no matching connection.
+  The client's operating system rejects it.
+- A UDP port that sent a request stays reachable from that service, at that
+  service's port, until the request's stream goes: at the latest when its visa
+  expires, at most 24 hours.
+- A server that keeps sending UDP to a client that has gone silent is no longer
+  heard once the client's request visa ends, until the client sends again.
+- A sending Zode keeps the stream it first bound for an exact five-tuple. If
+  that is a reply stream, a later request with the same addresses and ports in
+  the same direction goes out on it. A TCP opening is then dropped until the
+  reply stream ends. A UDP request (NTP from port 123 to port 123, for example)
+  is dropped only once the peer's own request stream has ended, until the reply
+  stream ends too.
+
+A service that opens a connection to its client, or sends it UDP that it did not
+ask for, needs a rule of its own ([ZPL.md](ZPL.md), "`allow` — permissions").
+How a sending Zode picks a visa: ZODE_LINKS.md, "A new flow takes a request
+visa first".
+
 **The visa service mints a Zode's login nonce.** Every endpoint is a node, so
 "a compromised docking node" now includes every laptop; a nonce the endpoint
 mints itself cannot stop it replaying a stolen `id_token`. The operator chose
@@ -1022,9 +1078,15 @@ not read the RFCs as a description of current guarantees.
 - **Enforcement at the ingress Zode** — the Zode where a flow enters ZPR
   matches it against a visa when the flow binds, and every Zode on the path
   drops and counts a packet whose stream it does not know or whose visa has
-  expired. The visa's other constraints are not rechecked per packet
+  expired. Apart from the role, checked on delivery (next entry), the visa's
+  other constraints are not rechecked per packet
   (`fastpath.rs::forward` still has a `TODO: policy enforcement`;
   [ZDP.md](ZDP.md#forwarding)). There are no docks since zl-zipline#234.
+- **Enforcement at the receiving Zode** — every packet is checked against its
+  stream's classifier, and every TCP and UDP packet on a stream that is not for
+  requests against the visa's role (*Design decisions*, "The receiving Zode
+  enforces a visa's role"; [ZDP.md](ZDP.md#delivery)). It is covered by unit
+  tests, and with real packets in netns by `zode-visa-role-test.sh`.
 - **Bootstrap authentication** — CN-to-RSA-public-key mapping with challenge
   signing, for the components that must connect before trusted services exist.
 - **Revocation** — visa revocation over the VSS-API, plus administrative
@@ -1425,6 +1487,7 @@ not read the RFCs as a description of current guarantees.
 | Link crypto and key management | `core/adapter/ph` — `km_noise.rs`, `km_cert_exchange.rs`, `pki.rs` |
 | Per-packet visa enforcement | `core/libnode2`, and the node side of `ph` in `core/adapter/ph` |
 | Visa expiry on every packet; the expiry sweep | `core/adapter/ph` — `fastpath.rs` (`forward`), `forwarding_tables.rs` (`PftPep`), `visa_table.rs` (`bind`, `commit_supersede`, `handle_expirations`), `visa_mgmt.rs` |
+| A visa's role, on every TCP and UDP packet delivered | `core/adapter/ph` — `fastpath.rs` (`actor_input`, `reply_refusal`), `adapter_tables.rs` (`has_active_request`), `tc.rs` |
 | What policy can express | `compiler/` — see [ZPL.md](ZPL.md) |
 
 [ZDP.md](ZDP.md), "Flow setup", traces a flow's first packet and is the best

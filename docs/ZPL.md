@@ -208,6 +208,21 @@ allow cleared government users to access Timesheet-load-balancer.
 allow Timesheet-load-balancer to access Timesheet-database.
 ```
 
+**An `allow` lets the client open the flow, and the service answer it.** It does
+not let the service open a flow to the client. For TCP, only the client can open
+a connection; once it is open, either end may send first. For UDP, the service
+can send only to a port from which the client has sent it a request. A server
+that opens flows of its own to a client, such as a callback or an unrequested
+UDP notification, needs its own rule, with the client's end defined as a
+service:
+
+```zpl
+allow notification-servers to access notification-listeners.
+```
+
+The visa service and the receiving Zode enforce this (SECURITY_MODEL.md, "The
+receiving Zode enforces a visa's role").
+
 ### `over` — link constraints
 
 ```zpl

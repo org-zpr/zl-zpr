@@ -593,7 +593,8 @@ interface. `FwdPep.symmetric` exists in the schema; the code always sets
 `OneWay` with a `TODO: Not sure when to set this to symmetric`.
 
 On policy install, the install's plan re-checks each live visa
-(`visa_mgr::visa_verdict`): denied → revoke; still allowed but the newly derived
+(`visa_mgr::visa_verdict`): denied, or allowed only in the other direction
+(request or reply) → revoke; still allowed but the newly derived
 path differs from the stored one → **revoke**. Routes are never edited in place.
 A bootstrap visa is the exception: its path was stitched from the peering,
 not routed, so it is rechecked against the peering, not the route, and kept
